@@ -87,7 +87,7 @@ struct TokenUsageExperimentHealthView: View {
                         cohortView(cohort)
                     }
                 }
-                Text("Forecasts assume the current qualifying rate continues. Family gates count distinct qualifying families; repeated runs do not advance them. SRM uses enrolled families and the current split; historical split changes can explain a warning.")
+                Text("Forecasts assume each gate sample continues to arrive at its observed rate. Repeated runs do not advance family gates. Eligibility rates exclude unmeasured runs. SRM uses enrolled families and the current split; historical split changes can explain a warning.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -121,19 +121,19 @@ struct TokenUsageExperimentHealthView: View {
 extension ExperimentComparisonBuilder {
     /// Synthetic values for the isolated capture and decoding tests.
     static func previewSnapshotForHealth() -> ExperimentComparisonSnapshot {
-        let stalled = ExperimentGateProjection(requiredPerArm: 15, unit: "families", observed: 10,
-            notProjectedReason: "0 qualifying events in window")
+        let pending = ExperimentGateProjection(requiredPerArm: 15, unit: "families", observed: 10,
+            daysRemaining: 1, projectedEpochS: 1_796_406_400)
         let reached = ExperimentGateProjection(requiredPerArm: 15, unit: "families", observed: 30,
             daysRemaining: 0)
-        let guardrail = ExperimentGateProjection(requiredPerArm: 40, unit: "qualifying families", observed: 1,
-            daysRemaining: 78, projectedEpochS: 1_803_254_400)
+        let guardrail = ExperimentGateProjection(requiredPerArm: 40, unit: "enrolled families", observed: 30,
+            daysRemaining: 2.0 / 3.0, projectedEpochS: 1_796_377_600)
         let arms = [
             ExperimentArmHealth(arm: "treatment", qualifyingEvents: 1, unknownQualificationRuns: 0,
                 qualifyingEventsPerDay: 0.5, windowDays: 2, comparisonProjection: reached, guardrailProjection: guardrail),
             ExperimentArmHealth(arm: "control", qualifyingEvents: 0, unknownQualificationRuns: 0,
-                qualifyingEventsPerDay: 0, windowDays: 2, comparisonProjection: stalled,
-                guardrailProjection: ExperimentGateProjection(requiredPerArm: 40, unit: "qualifying families", observed: 0,
-                    notProjectedReason: "0 qualifying events in window"))
+                qualifyingEventsPerDay: 0, windowDays: 2, comparisonProjection: pending,
+                guardrailProjection: ExperimentGateProjection(requiredPerArm: 40, unit: "enrolled families", observed: 10,
+                    daysRemaining: 6, projectedEpochS: 1_796_838_400))
         ]
         let cohort = ExperimentCohortHealth(sampleRatio: ExperimentSampleRatio(treatmentFamilies: 30,
             controlFamilies: 10, expectedTreatmentShare: 0.5, twoSidedPValue: 0.002221433773, warning: true),

@@ -192,6 +192,12 @@ pub fn build_experiment_outcomes_in_window(
 /// arms, qualifying families, and per-run stage statistics.
 #[derive(Debug, Clone, Default, bon::Builder)]
 pub struct ExperimentOutcomesOptions<'a> {
+    #[builder(required, default = None)]
+    pub event_records: Option<&'a [boss_engine_storage_values::ExperimentEventRecord]>,
+    #[builder(required, default = None)]
+    pub guardrail: Option<boss_feature_flags::GuardrailSample>,
+    #[builder(required, default = None)]
+    pub qualification_source: Option<boss_feature_flags::QualificationSource>,
     pub expected_treatment_share: Option<f64>,
     pub observed_at_epoch_s: Option<i64>,
     pub experiment: Option<&'a str>,
@@ -2216,8 +2222,8 @@ mod tests {
         let control = &health.overall.arms[1];
         assert_eq!(control.qualifying_events, Some(1));
         assert_eq!(control.unknown_qualification_runs, 1);
-        assert_eq!(control.qualifying_events_per_day, None);
-        assert_eq!(control.comparison_projection.days_remaining, None);
+        assert_eq!(control.qualifying_events_per_day, Some(86_400.0 / 172_790.0));
+        assert_eq!(control.comparison_projection.days_remaining, Some(28.0));
     }
 
     #[test]
@@ -2255,7 +2261,7 @@ mod tests {
         assert_eq!(empty.arms[0].comparison_projection.days_remaining, None);
         assert_eq!(
             empty.arms[0].comparison_projection.not_projected_reason.as_deref(),
-            Some("0 qualifying events in window")
+            Some("0 comparison families in window")
         );
     }
 
@@ -2307,6 +2313,6 @@ mod tests {
         let legacy = build_experiment_outcomes_with_options(&[f], &options).health.unwrap();
         assert_eq!(legacy.overall.arms[0].unknown_qualification_runs, 2);
         assert_eq!(legacy.overall.arms[0].qualifying_events_per_day, None);
-        assert_eq!(legacy.overall.arms[0].comparison_projection.days_remaining, None);
+        assert_eq!(legacy.overall.arms[0].comparison_projection.days_remaining, Some(14.0));
     }
 }

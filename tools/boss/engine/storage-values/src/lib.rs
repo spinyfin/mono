@@ -365,3 +365,12 @@ pub struct Host {
 }
 
 pub mod audit_text;
+
+/// A run and its recorded launch eligibility, independent of PR publication.
+#[derive(Debug, Clone)]
+pub struct ExperimentEventRecord {
+    pub run: CostRunRecord,
+    pub arm: Option<String>,
+    pub experiment_matches: Option<Vec<String>>,
+    pub investigation_routing: Option<bool>,
+}

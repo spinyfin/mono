@@ -291,10 +291,29 @@ impl ExperimentRunPredicate {
     }
 }
 
+/// Population used by the documented rate guardrail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardrailSample {
+    Families,
+    MergedFamilies,
+    QualifyingRuns,
+}
+
+/// Source of recorded launch eligibility, independent of arm assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QualificationSource {
+    #[default]
+    PrimaryStage,
+    ExperimentMatches,
+    InvestigationRouting,
+}
+
 /// Where an experiment's treatment takes effect, grouped so the registry
 /// entry stays small and a const-constructible literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExperimentFocus {
+    pub guardrail: Option<GuardrailSample>,
+    pub qualification_source: QualificationSource,
     /// The pipeline stage (a `pipeline_stage` usage dimension value) in which
     /// the treatment is expected to move tokens. Outcome readouts show this
     /// stage's delta first: a whole-family total is dominated by the stages the
@@ -355,6 +374,8 @@ central_experiments! {
         requires: &["review_batch_fanout"],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: Some(GuardrailSample::MergedFamilies),
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "pre_merge_review",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -366,6 +387,8 @@ central_experiments! {
         requires: &[],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: Some(GuardrailSample::QualifyingRuns),
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::Only(&["claude"]),
             run_predicate: None,
@@ -377,6 +400,8 @@ central_experiments! {
         requires: &[],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: None,
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "review_supervisor",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -388,6 +413,8 @@ central_experiments! {
         requires: &["review_batch_fanout"],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: None,
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "pre_merge_review",
             // Review providers are independent of the family's author driver.
             // Enrol every family; only eligible Codex members change model.
@@ -401,6 +428,8 @@ central_experiments! {
         requires: &[],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: Some(GuardrailSample::Families),
+            qualification_source: QualificationSource::ExperimentMatches,
             primary_stage: "ci_fix_revision",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: Some(ExperimentRunPredicate::CiFixNoFailingCheck),
@@ -412,6 +441,8 @@ central_experiments! {
         requires: &[],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: Some(GuardrailSample::QualifyingRuns),
+            qualification_source: QualificationSource::InvestigationRouting,
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::Only(&["claude"]),
             run_predicate: None,
@@ -423,6 +454,8 @@ central_experiments! {
         requires: &[],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: Some(GuardrailSample::MergedFamilies),
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "review_finding_revision",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -434,6 +467,8 @@ central_experiments! {
         requires: &[],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: Some(GuardrailSample::MergedFamilies),
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "pre_merge_review",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -445,6 +480,8 @@ central_experiments! {
         requires: &[],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: None,
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::Only(&["claude", "codex"]),
             run_predicate: None,
@@ -456,6 +493,8 @@ central_experiments! {
         requires: &[],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: Some(GuardrailSample::Families),
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -467,6 +506,8 @@ central_experiments! {
         requires: &[],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: Some(GuardrailSample::Families),
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -478,6 +519,8 @@ central_experiments! {
         requires: &[],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: Some(GuardrailSample::Families),
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "ci_fix_revision",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -1053,6 +1096,8 @@ mod tests {
         requires: &[],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: None,
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -1064,6 +1109,8 @@ mod tests {
         requires: &[],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: None,
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -1075,6 +1122,8 @@ mod tests {
         requires: &["review_batch_fanout"],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: None,
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -1086,6 +1135,8 @@ mod tests {
         requires: &[],
         splits: false,
         focus: ExperimentFocus {
+            guardrail: None,
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -1107,6 +1158,8 @@ mod tests {
         requires: &[],
         splits: false,
         focus: ExperimentFocus {
+            guardrail: None,
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -1137,6 +1190,8 @@ mod tests {
             requires: &[],
             splits: true,
             focus: ExperimentFocus {
+                guardrail: None,
+                qualification_source: QualificationSource::PrimaryStage,
                 primary_stage: "filed_work",
                 applicable_drivers: ApplicableDrivers::All,
                 run_predicate: None,
@@ -1269,6 +1324,8 @@ mod tests {
             requires: &["other_flag"],
             splits: false,
             focus: ExperimentFocus {
+                guardrail: None,
+                qualification_source: QualificationSource::PrimaryStage,
                 primary_stage: "filed_work",
                 applicable_drivers: ApplicableDrivers::All,
                 run_predicate: None,
@@ -1280,6 +1337,8 @@ mod tests {
             requires: &[],
             splits: false,
             focus: ExperimentFocus {
+                guardrail: None,
+                qualification_source: QualificationSource::PrimaryStage,
                 primary_stage: "filed_work",
                 applicable_drivers: ApplicableDrivers::All,
                 run_predicate: None,
@@ -1729,6 +1788,8 @@ mod tests {
         requires: &[],
         splits: false,
         focus: ExperimentFocus {
+            guardrail: None,
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -1740,6 +1801,8 @@ mod tests {
         requires: &[],
         splits: false,
         focus: ExperimentFocus {
+            guardrail: None,
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
@@ -1751,6 +1814,8 @@ mod tests {
         requires: &[],
         splits: true,
         focus: ExperimentFocus {
+            guardrail: None,
+            qualification_source: QualificationSource::PrimaryStage,
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,

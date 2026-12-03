@@ -17,8 +17,13 @@ final class TokenUsageExperimentTests: XCTestCase {
         let decoded = try decoder.decode(ExperimentHealth.self, from: data)
         XCTAssertEqual(decoded, health)
         XCTAssertTrue(decoded.overall.sampleRatio.warning)
-        XCTAssertTrue(decoded.overall.arms[1].comparisonProjection.summary.contains("not projected: 0 qualifying events"))
-        XCTAssertTrue(decoded.overall.arms[0].guardrailProjection!.summary.contains("~78.0 days"))
+        XCTAssertEqual(decoded.overall.arms[1].qualifyingEvents, 0)
+        XCTAssertEqual(decoded.overall.arms[1].comparisonProjection.daysRemaining, 1)
+        XCTAssertEqual(decoded.overall.arms[1].guardrailProjection?.observed, 10)
+        XCTAssertTrue(decoded.overall.arms[0].guardrailProjection!.summary.contains("~0.7 days"))
+        let stalled = ExperimentGateProjection(requiredPerArm: 40, unit: "qualifying events", observed: 0,
+            notProjectedReason: "0 qualifying events in window")
+        XCTAssertTrue(stalled.summary.contains("not projected: 0 qualifying events"))
         var outcomes = ExperimentOutcomes(experiment: "alpha")
         outcomes.health = decoded
         let snapshot = ExperimentComparisonBuilder.buildExperiment(key: "alpha", usageReport: nil,

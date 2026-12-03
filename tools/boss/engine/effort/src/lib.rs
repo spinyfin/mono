@@ -787,10 +787,7 @@ pub fn resolve_spawn_config_in(
         });
     }
 
-    let effort_value = if input.design_reasoning_effort_xhigh
-        && matches!(input.kind, Some(TaskKind::Design))
-        && input.pool_model_override.is_none()
-    {
+    let effort_value = if explicit_xhigh {
         Some("xhigh")
     } else if let Some(routed) = routing.and_then(|routing| routing.effort_value) {
         Some(routed)

@@ -12,14 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// keeps the recurrence stable even when the endpoint probability underflows.
 fn binomial_p(treatment: u64, control: u64, p: f64) -> Option<f64> {
     let n = treatment + control;
-    if n == 0 || !(0.0..=1.0).contains(&p) {
+    if n == 0 || !(0.0..1.0).contains(&p) || p == 0.0 {
         return None;
-    }
-    if p == 0.0 {
-        return Some(if treatment == 0 { 1.0 } else { 0.0 });
-    }
-    if p == 1.0 {
-        return Some(if control == 0 { 1.0 } else { 0.0 });
     }
     let mode = (((n + 1) as f64 * p).floor() as u64).min(n);
     let log_step = |k: u64| ((n - k) as f64 / (k + 1) as f64).ln() + p.ln() - (-p).ln_1p();
@@ -79,6 +73,13 @@ pub(super) fn build(
         .map(|f| f.first_driver.as_deref().unwrap_or(UNKNOWN_DRIVER))
         .collect();
     drivers.extend(options.applicable_drivers.into_iter().flatten().copied());
+    drivers.extend(
+        options
+            .event_records
+            .into_iter()
+            .flatten()
+            .map(|event| event.run.driver.as_deref().unwrap_or(UNKNOWN_DRIVER)),
+    );
     ExperimentHealth {
         overall: cohort(&all, None, options, scope, days, end),
         by_driver: drivers
@@ -116,103 +117,147 @@ fn cohort(
             options.since_epoch_s.is_none_or(|s| run.created_at_epoch_s >= s)
                 && end.is_none_or(|e| run.created_at_epoch_s < e)
         };
-        let mut events = 0;
-        let mut qualifying = 0;
+        let source = options
+            .qualification_source
+            .or_else(|| {
+                options
+                    .experiment
+                    .and_then(boss_feature_flags::experiment_spec)
+                    .map(|spec| spec.focus.qualification_source)
+            })
+            .unwrap_or_default();
+        let qualification = |family: &FamilyOutcomeRecord, run: &super::CostRunRecord| {
+            use boss_feature_flags::QualificationSource;
+            match source {
+                QualificationSource::InvestigationRouting => {
+                    family.run_investigation_routing_qualification.get(&run.run_id).copied()
+                }
+                QualificationSource::ExperimentMatches => family
+                    .run_experiment_matches
+                    .get(&run.run_id)
+                    .map(|keys| keys.iter().any(|key| Some(key.as_str()) == options.experiment)),
+                QualificationSource::PrimaryStage if scope.is_some_and(|s| s.use_run_predicate) => family
+                    .run_experiment_matches
+                    .get(&run.run_id)
+                    .map(|keys| keys.iter().any(|key| Some(key.as_str()) == options.experiment)),
+                QualificationSource::PrimaryStage => Some(true),
+            }
+        };
+        let mut measured = Vec::new();
         let mut unknown = 0;
         if let Some(scope) = scope {
-            for family in &enrolled {
-                if scope.experiment == "investigation_routing" {
-                    let mut count = 0;
-                    for run in family.runs.iter().filter(in_window) {
-                        match family.run_investigation_routing_qualification.get(&run.run_id) {
-                            Some(true) => count += 1,
-                            Some(false) => {}
-                            None if super::run_stage(run) == scope.primary_stage => unknown += 1,
-                            None => {}
-                        }
+            if let Some(records) = options.event_records {
+                for event in records.iter().filter(|event| {
+                    event.arm.as_deref() == Some(arm)
+                        && driver.is_none_or(|d| event.run.driver.as_deref().unwrap_or(UNKNOWN_DRIVER) == d)
+                        && options
+                            .applicable_drivers
+                            .is_none_or(|drivers| event.run.driver.as_deref().is_some_and(|d| drivers.contains(&d)))
+                        && in_window(&&event.run)
+                        && super::run_stage(&event.run) == scope.primary_stage
+                }) {
+                    use boss_feature_flags::QualificationSource;
+                    let qualifies = match source {
+                        QualificationSource::InvestigationRouting => event.investigation_routing,
+                        QualificationSource::ExperimentMatches => event
+                            .experiment_matches
+                            .as_ref()
+                            .map(|keys| keys.iter().any(|key| key == scope.experiment)),
+                        QualificationSource::PrimaryStage => Some(true),
+                    };
+                    match qualifies {
+                        Some(value) => measured.push((event.run.created_at_epoch_s, value)),
+                        None => unknown += 1,
                     }
-                    events += count;
-                    qualifying += u64::from(count > 0);
-                    continue;
                 }
-                let matching = scope.matching_runs(family);
-                let count = matching.iter().copied().filter(in_window).count() as u64;
-                events += count;
-                qualifying += u64::from(count > 0);
-                if scope.use_run_predicate {
-                    unknown += family
+            } else {
+                for family in &enrolled {
+                    for run in family
                         .runs
                         .iter()
                         .chain(&family.post_merge_runs)
                         .filter(in_window)
                         .filter(|run| super::run_stage(run) == scope.primary_stage)
-                        .filter(|run| !family.run_experiment_matches.contains_key(&run.run_id))
-                        .count() as u64;
+                    {
+                        match qualification(family, run) {
+                            Some(value) => measured.push((run.created_at_epoch_s, value)),
+                            None => unknown += 1,
+                        }
+                    }
                 }
             }
         }
-        let reason = if scope.is_none() {
+        let events = measured.iter().filter(|(_, qualifies)| *qualifies).count() as u64;
+        // Legacy measurements are excluded, never interpreted as negative eligibility.
+        // Once measurement exists, use only its observed span for the event rate.
+        let rate_start = if unknown > 0 {
+            measured.iter().map(|(at, _)| *at).min()
+        } else {
+            options
+                .since_epoch_s
+                .or_else(|| measured.iter().map(|(at, _)| *at).min())
+        };
+        let event_days = if unknown == 0 && options.since_epoch_s.is_some() {
+            days
+        } else {
+            rate_start
+                .zip(end)
+                .and_then(|(start, end)| (end > start).then_some((end - start) as f64 / 86400.0))
+        };
+        let event_rate = scope.and(event_days).map(|d| events as f64 / d);
+        let event_reason = if scope.is_none() {
             Some("affected stage is not recorded")
-        } else if unknown > 0 {
-            Some("qualifying-event data is incomplete")
+        } else if measured.is_empty() && unknown > 0 {
+            Some("no recorded eligibility measurements; select a window after measurement began with --since")
         } else if events == 0 {
             Some("0 qualifying events in window")
+        } else if event_days.is_none() {
+            Some("observation window is unknown")
+        } else {
+            None
+        };
+        // Project the exact existing comparison gate, including its stage predicate.
+        let comparison_count = enrolled
+            .iter()
+            .filter(|family| !options.reached_stage || scope.is_none_or(|s| s.family_qualifies(family)))
+            .count() as u64;
+        let comparison_rate = days.map(|d| comparison_count as f64 / d);
+        let comparison_reason = if comparison_count == 0 {
+            Some("0 comparison families in window")
         } else if days.is_none() {
             Some("observation window is unknown")
         } else {
             None
         };
-        let event_rate = if reason.is_none() {
-            days.map(|d| events as f64 / d)
-        } else if scope.is_some() && unknown == 0 {
-            days.map(|_| 0.0)
-        } else {
-            None
-        };
-        let family_rate = days.map(|d| qualifying as f64 / d);
-        let comparison_count = if options.reached_stage && scope.is_some() {
-            enrolled
-                .iter()
-                .filter(|family| scope.is_some_and(|s| s.family_qualifies(family)))
-                .count() as u64
-        } else {
-            enrolled.len() as u64
-        };
-        // token-experiments.md: rate guardrails require 40 units per arm.
-        // PR outcome guardrails use families; run-grain guardrails use runs.
-        let family_guardrail = matches!(
-            options.experiment,
-            Some(
-                "delta_rereview"
-                    | "revision_gate_bar"
-                    | "min_review_changed_lines"
-                    | "ci_fix_standard_tier"
-                    | "ci_as_build"
-                    | "terse_worker_output"
-            )
-        );
-        let run_guardrail = matches!(
-            options.experiment,
-            Some(
-                "claude_lean_environment"
-                    | "claude_lean_environment_v2"
-                    | "investigation_routing"
-                    | "post_merge_review_slim"
-            )
-        );
-        let guardrail = scope.filter(|_| family_guardrail || run_guardrail).map(|_| {
-            projection(
-                40,
-                if family_guardrail {
-                    "qualifying families"
-                } else {
-                    "qualifying events"
-                },
-                if family_guardrail { qualifying } else { events },
-                if family_guardrail { family_rate } else { event_rate },
-                end,
-                reason,
-            )
+        let sample = options.guardrail.or_else(|| {
+            options
+                .experiment
+                .and_then(boss_feature_flags::experiment_spec)
+                .and_then(|spec| spec.focus.guardrail)
+        });
+        let guardrail = sample.map(|sample| {
+            use boss_feature_flags::GuardrailSample;
+            let (unit, count, rate, reason) = match sample {
+                GuardrailSample::QualifyingRuns => ("qualifying events", events, event_rate, event_reason),
+                GuardrailSample::Families | GuardrailSample::MergedFamilies => {
+                    let merged = sample == GuardrailSample::MergedFamilies;
+                    let count = enrolled.iter().filter(|f| !merged || f.merged).count() as u64;
+                    let reason = if count == 0 {
+                        Some("0 guardrail families in window")
+                    } else if days.is_none() {
+                        Some("observation window is unknown")
+                    } else {
+                        None
+                    };
+                    (
+                        if merged { "merged families" } else { "enrolled families" },
+                        count,
+                        days.map(|d| count as f64 / d),
+                        reason,
+                    )
+                }
+            };
+            projection(40, unit, count, rate, end, reason)
         });
         arms.push(
             ExperimentArmHealth::builder()
@@ -220,14 +265,14 @@ fn cohort(
                 .maybe_qualifying_events(scope.map(|_| events))
                 .unknown_qualification_runs(unknown)
                 .maybe_qualifying_events_per_day(event_rate)
-                .maybe_window_days(days)
+                .maybe_window_days(event_days)
                 .comparison_projection(projection(
                     super::MIN_COMPARABLE_FAMILIES_PER_ARM,
                     "families",
                     comparison_count,
-                    family_rate,
+                    comparison_rate,
                     end,
-                    reason,
+                    comparison_reason,
                 ))
                 .maybe_guardrail_projection(guardrail)
                 .build(),
@@ -310,7 +355,7 @@ fn projection(
                 .map(|(d, e)| e.saturating_add((d * 86400.0).ceil() as i64)),
         )
         .maybe_not_projected_reason(if days.is_none() {
-            Some(reason.unwrap_or("qualifying-family rate is unknown").to_owned())
+            Some(reason.unwrap_or("sample arrival rate is unknown").to_owned())
         } else {
             None
         })
@@ -320,6 +365,146 @@ fn projection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn family(merged: bool, stage: Option<&str>) -> FamilyOutcomeRecord {
+        FamilyOutcomeRecord::builder()
+            .family_root("root")
+            .launch_arms(vec![RecordedLaunchArm::Arm(TREATMENT.into())])
+            .opened_at_epoch_s(0)
+            .merged(merged)
+            .revisions(0)
+            .review_batches(0)
+            .findings(0)
+            .followups(0)
+            .runs(stage.map(|stage| vec![run(stage, 10)]).unwrap_or_default())
+            .build()
+    }
+
+    fn run(stage: &str, at: i64) -> super::super::CostRunRecord {
+        super::super::CostRunRecord::builder()
+            .run_id(format!("run-{at}"))
+            .execution_id("execution")
+            .work_item_id("item")
+            .execution_kind("task_implementation")
+            .execution_status("completed")
+            .run_status("completed")
+            .created_at_epoch_s(at)
+            .pipeline_stage(stage)
+            .build()
+    }
+
+    #[test]
+    fn guardrail_counts_merged_zero_revision_families_and_excludes_unmerged() {
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("revision_gate_bar"),
+            primary_stage: Some("review_finding_revision"),
+            since_epoch_s: Some(0),
+            until_epoch_s: Some(172_800),
+            ..Default::default()
+        };
+        let records = vec![family(true, None); 40];
+        let report = super::super::build_experiment_outcomes_with_options(&records, &options);
+        let arm = &report.health.unwrap().overall.arms[0];
+        assert_eq!(arm.qualifying_events, Some(0));
+        assert_eq!(arm.guardrail_projection.as_ref().unwrap().observed, 40);
+        assert_eq!(arm.guardrail_projection.as_ref().unwrap().days_remaining, Some(0.0));
+        let records = vec![family(false, Some("review_finding_revision")); 40];
+        let report = super::super::build_experiment_outcomes_with_options(&records, &options);
+        let arm = &report.health.unwrap().overall.arms[0];
+        assert_eq!(arm.qualifying_events, Some(40));
+        assert_eq!(arm.guardrail_projection.as_ref().unwrap().observed, 0);
+        assert_eq!(arm.guardrail_projection.as_ref().unwrap().days_remaining, None);
+    }
+
+    #[test]
+    fn comparison_forecasts_the_applied_gate_without_qualifying_events() {
+        let records = vec![family(false, None); 10];
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("ci_fix_standard_tier"),
+            primary_stage: Some("ci_fix_revision"),
+            since_epoch_s: Some(0),
+            until_epoch_s: Some(172_800),
+            ..Default::default()
+        };
+        let report = super::super::build_experiment_outcomes_with_options(&records, &options);
+        let arm = &report.health.unwrap().overall.arms[0];
+        assert_eq!(arm.qualifying_events, Some(0));
+        assert_eq!(arm.comparison_projection.observed, 10);
+        assert_eq!(arm.comparison_projection.days_remaining, Some(1.0));
+    }
+
+    #[test]
+    fn investigation_reached_stage_forecasts_the_existing_filed_work_gate() {
+        let records = vec![family(false, Some("filed_work")); 10];
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("investigation_routing"),
+            primary_stage: Some("filed_work"),
+            reached_stage: true,
+            since_epoch_s: Some(0),
+            until_epoch_s: Some(172_800),
+            ..Default::default()
+        };
+        let report = super::super::build_experiment_outcomes_with_options(&records, &options);
+        let arm = &report.health.unwrap().overall.arms[0];
+        assert_eq!(arm.qualifying_events, Some(0));
+        assert_eq!(arm.comparison_projection.observed, 10);
+        assert_eq!(arm.comparison_projection.days_remaining, Some(1.0));
+    }
+
+    #[test]
+    fn legacy_runs_are_excluded_from_the_measured_event_rate() {
+        use boss_engine_storage_values::ExperimentEventRecord;
+        let events = vec![
+            ExperimentEventRecord {
+                run: run("filed_work", 0),
+                arm: Some(TREATMENT.into()),
+                experiment_matches: None,
+                investigation_routing: None,
+            },
+            ExperimentEventRecord {
+                run: run("filed_work", 86_400),
+                arm: Some(TREATMENT.into()),
+                experiment_matches: Some(vec![]),
+                investigation_routing: Some(true),
+            },
+            ExperimentEventRecord {
+                run: run("filed_work", 172_800),
+                arm: Some(TREATMENT.into()),
+                experiment_matches: Some(vec![]),
+                investigation_routing: Some(false),
+            },
+        ];
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("investigation_routing"),
+            primary_stage: Some("filed_work"),
+            event_records: Some(&events),
+            observed_at_epoch_s: Some(259_200),
+            ..Default::default()
+        };
+        let report = super::super::build_experiment_outcomes_with_options(&[], &options);
+        let arm = &report.health.unwrap().overall.arms[0];
+        assert_eq!(arm.unknown_qualification_runs, 1);
+        assert_eq!(arm.qualifying_events, Some(1));
+        assert_eq!(arm.window_days, Some(2.0));
+        assert_eq!(arm.qualifying_events_per_day, Some(0.5));
+        assert_eq!(arm.guardrail_projection.as_ref().unwrap().days_remaining, Some(78.0));
+    }
+
+    #[test]
+    fn all_treatment_has_no_sample_ratio_test() {
+        assert_eq!(binomial_p(10, 10, 1.0), None);
+        let report = super::super::build_experiment_outcomes_with_options(
+            &[family(false, None)],
+            &ExperimentOutcomesOptions {
+                experiment: Some("example"),
+                expected_treatment_share: Some(1.0),
+                ..Default::default()
+            },
+        );
+        let ratio = report.health.unwrap().overall.sample_ratio;
+        assert_eq!(ratio.two_sided_p_value, None);
+        assert!(!ratio.warning);
+    }
     #[test]
     fn known_binomial_probabilities() {
         assert!((binomial_p(30, 10, 0.5).unwrap() - 0.0022214337732293643).abs() < 1e-12);

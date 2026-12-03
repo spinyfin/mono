@@ -261,6 +261,47 @@ struct LedgerFamily {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Runs in the requested window with recorded launch arms and eligibility,
+    /// independent of PR publication or the family opening date.
+    pub fn experiment_event_records(
+        &self,
+        experiment: &str,
+        since: Option<i64>,
+        until: Option<i64>,
+    ) -> Result<Vec<boss_engine_storage_values::ExperimentEventRecord>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COST_RECORD_COLUMNS},
+             (SELECT role FROM pr_review_batch_members WHERE execution_id = we.id) AS review_role,
+             t.created_via, we.experiment_arms, wr.experiment_matches
+             FROM work_runs wr JOIN work_executions we ON we.id = wr.execution_id
+             LEFT JOIN tasks t ON t.id = COALESCE(we.owner_task_id, we.work_item_id)
+             WHERE (?1 IS NULL OR CAST(wr.created_at AS INTEGER) >= ?1)
+               AND (?2 IS NULL OR CAST(wr.created_at AS INTEGER) < ?2)
+             ORDER BY CAST(wr.created_at AS INTEGER), wr.id"
+        ))?;
+        let records = stmt
+            .query_map(params![since, until], |row| {
+                let arms: Option<String> = row.get("experiment_arms")?;
+                let measurement: Option<String> = row.get("experiment_matches")?;
+                Ok(boss_engine_storage_values::ExperimentEventRecord {
+                    run: map_staged_cost_run_record(row)?,
+                    arm: arms
+                        .as_deref()
+                        .and_then(execution_launch_config::parse_arm_set)
+                        .and_then(|set| set.get(experiment).cloned()),
+                    experiment_matches: measurement
+                        .as_deref()
+                        .and_then(execution_launch_config::parse_experiment_matches),
+                    investigation_routing: measurement
+                        .as_deref()
+                        .and_then(execution_launch_config::parse_investigation_routing_qualification),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(records)
+    }
+
     /// Every PR family in the ledger as outcome facts, oldest first.
     ///
     /// Optional `since_epoch_s` / `until_epoch_s` bound the family's first

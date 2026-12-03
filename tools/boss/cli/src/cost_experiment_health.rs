@@ -45,7 +45,7 @@ pub(super) fn lines(health: &ExperimentHealth, tz: &DisplayTz) -> Vec<String> {
             }
         }
     }
-    lines.push("  Projections assume the current qualifying rate continues; family gates use distinct qualifying families, not repeated runs. SRM uses enrolled families and the current configured split; historical split changes can explain a warning.".into());
+    lines.push("  Projections assume the observed arrival rate of each gate sample continues; repeated runs do not advance family gates. Eligibility rates exclude unmeasured runs and use the measured span when legacy data exists. SRM uses enrolled families and the current configured split; historical split changes can explain a warning.".into());
     lines
 }
 
