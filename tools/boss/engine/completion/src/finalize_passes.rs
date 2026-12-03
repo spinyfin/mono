@@ -2347,9 +2347,18 @@ pub(super) async fn pure_rebase_skip_gate(
             }
         };
         let Some(attempt) = attempt else { return none };
-        match Some(crate::work::merge_queue_rebounce_pr_head(&attempt.head_sha_at_trigger).to_owned())
-            .filter(|s| !s.is_empty())
-        {
+        let trigger = attempt.head_sha_at_trigger.trim();
+        let resolved_pre_head = if trigger.starts_with("trunk:") {
+            producing
+                .pr_head_before
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            Some(crate::work::merge_queue_rebounce_pr_head(trigger).trim().to_owned()).filter(|s| !s.is_empty())
+        };
+        match resolved_pre_head {
             // `ci_remediations` never stamps a base branch — resolved
             // live below via `fetch_pr_base_ref`.
             Some(pre_head) => (pre_head, None),

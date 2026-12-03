@@ -859,6 +859,7 @@ dependencies = [
  "async-trait",
  "bon",
  "boss-backoff",
+ "boss-ci-log-reader",
  "boss-dispatch-events",
  "boss-engine-driver",
  "boss-engine-effort",

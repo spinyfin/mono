@@ -680,6 +680,14 @@ pub trait BranchVerifier: Send + Sync {
     /// moved" from a resolution that introduced real content.
     async fn fetch_diff_signature(&self, repo_slug: &str, base: &str, head: &str) -> Result<String>;
 
+    /// GitHub compare `.files[]` JSON for `base...head`, using the same jq
+    /// projection as [`fetch_diff_signature`]. Used to classify a CI-fix
+    /// push as a suppression-only change. Unsupported by default so test
+    /// verifiers leave the stored classification `unavailable`.
+    async fn fetch_compare_files_json(&self, _repo_slug: &str, _base: &str, _head: &str) -> Result<String> {
+        Err(anyhow!("compare files lookup unsupported by this verifier"))
+    }
+
     /// Returns `(title, body)` of PR `pr_number` in `repo_slug` in a single
     /// `gh pr view` call. The body is used by the metadata-only CI-fix
     /// finalize gate (issue #1252) to detect an operator-visible
@@ -692,10 +700,13 @@ pub trait BranchVerifier: Send + Sync {
     /// error), unlike the head-ref fetches.
     async fn fetch_pr_title_and_body(&self, repo_slug: &str, pr_number: u64) -> Result<(String, String)>;
 
-    /// True when `base` is an ancestor of (or identical to) `head`, from
-    /// GitHub's compare status (`ahead` / `identical`). Used by the queue-CI
-    /// evidence audit to confirm a verified tree really contained `main`.
-    /// Unsupported by default so verifiers that cannot answer skip the audit.
+    /// Merge base of a compare, used to check files changed upstream during a repair.
+    async fn fetch_merge_base(&self, _repo_slug: &str, _base: &str, _head: &str) -> Result<String> {
+        Err(anyhow!("merge base lookup unsupported by this verifier"))
+    }
+
+    /// True when `base` is an ancestor of `head`, from GitHub compare status.
+    /// Unsupported verifiers skip the queue-CI ancestry audit.
     async fn fetch_is_ancestor(&self, _repo_slug: &str, _base: &str, _head: &str) -> Result<bool> {
         Err(anyhow!("ancestry lookup unsupported by this verifier"))
     }
@@ -787,6 +798,10 @@ impl BranchVerifier for CommandBranchVerifier {
         fetch_diff_signature_cmd(repo_slug, base, head).await
     }
 
+    async fn fetch_compare_files_json(&self, repo_slug: &str, base: &str, head: &str) -> Result<String> {
+        fetch_compare_files_json_cmd(repo_slug, base, head).await
+    }
+
     async fn fetch_pr_title_and_body(&self, repo_slug: &str, pr_number: u64) -> Result<(String, String)> {
         fetch_pr_title_and_body_cmd(repo_slug, pr_number).await
     }
@@ -795,6 +810,14 @@ impl BranchVerifier for CommandBranchVerifier {
         gh_scope(
             callers::COMPLETION,
             boss_github::gh_runner::post_pr_comment(pr_url, body),
+        )
+        .await
+    }
+
+    async fn fetch_merge_base(&self, repo_slug: &str, base: &str, head: &str) -> Result<String> {
+        gh_scope(
+            callers::COMPLETION,
+            gh_compare_jq(repo_slug, base, head, ".merge_base_commit.sha"),
         )
         .await
     }
@@ -866,14 +889,17 @@ struct DiffSignatureFile {
 /// `head` values (same `base`) mean the content introduced is identical,
 /// i.e. nothing changed but the base.
 async fn fetch_diff_signature_cmd(repo_slug: &str, base: &str, head: &str) -> Result<String> {
-    let trimmed = gh_scope(
-        callers::COMPLETION,
-        gh_compare_jq(repo_slug, base, head, "[.files[] | {filename, status, patch}]"),
-    )
-    .await?;
-    let endpoint = format!("repos/{repo_slug}/compare/{base}...{head}");
-    let mut files: Vec<DiffSignatureFile> = serde_json::from_str(&trimmed)
-        .with_context(|| format!("unexpected output from `gh api {endpoint}`: {trimmed:?}"))?;
+    let trimmed = fetch_compare_files_json_cmd(repo_slug, base, head).await?;
+    diff_signature_from_json(&trimmed)
+}
+
+fn diff_signature_from_json(trimmed: &str) -> Result<String> {
+    let mut files: Vec<DiffSignatureFile> =
+        serde_json::from_str(trimmed).with_context(|| format!("unexpected compare files: {trimmed:?}"))?;
+    anyhow::ensure!(
+        files.len() < 300 && files.iter().all(|f| f.patch.as_deref().is_some_and(|p| !p.is_empty())),
+        "incomplete compare cannot establish patch identity"
+    );
     files.sort_by(|a, b| a.filename.cmp(&b.filename));
     Ok(files
         .iter()
@@ -883,6 +909,16 @@ async fn fetch_diff_signature_cmd(repo_slug: &str, base: &str, head: &str) -> Re
         })
         .collect::<Vec<_>>()
         .join("\u{1e}"))
+}
+
+/// GitHub compare `.files[]` JSON (`filename`, `status`, `patch`) for band-aid classification.
+async fn fetch_compare_files_json_cmd(repo_slug: &str, base: &str, head: &str) -> Result<String> {
+    let trimmed = gh_scope(
+        callers::COMPLETION,
+        gh_compare_jq(repo_slug, base, head, "[.files[] | {filename, status, patch}]"),
+    )
+    .await?;
+    Ok(trimmed)
 }
 
 /// Strip the numeric line-position range out of every unified-diff hunk

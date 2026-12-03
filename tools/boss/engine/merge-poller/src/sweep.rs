@@ -2024,10 +2024,11 @@ pub async fn update_pr_poll_state(
     // active, the authoritative combined state is failing even though the
     // PR-head rollup is normally green. Do not let the latter overwrite the
     // former on every lifecycle poll.
+    let raw_ci_state = ci_state_str(&open.ci);
     let ci_state = if active_queue_failure.is_some() {
         "fail"
     } else {
-        ci_state_str(&open.ci)
+        raw_ci_state
     };
     let review_state = probe.review.as_db_str();
     let mergeable_state = mergeable_state_str(open.mergeability);
@@ -2170,7 +2171,7 @@ pub async fn update_pr_poll_state(
     }
     let preserve_merge_queue_state = preserve_trunk_merge_queue_state || preserve_github_merge_queue_state;
 
-    let outcome = match work_db.update_task_pr_poll_state(
+    let outcome = match work_db.update_task_pr_poll_state_with_raw_ci(
         &candidate.work_item_id,
         PrPollStateInput {
             caller,
@@ -2187,6 +2188,7 @@ pub async fn update_pr_poll_state(
             pr_head_sha: probe.head_ref_oid.as_deref(),
             pr_updated_at: probe.updated_at.as_deref(),
         },
+        Some(raw_ci_state),
     ) {
         Ok(outcome) => outcome,
         Err(err) => {

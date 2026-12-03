@@ -264,11 +264,14 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         if execution.status.is_terminal() {
+            let mut pending = PendingEvents::new();
             if matches!(target, WorkerPrCompletionTarget::Done) {
-                let mut pending = PendingEvents::new();
                 merge_evidence::record_and_stage(&mut pending, &tx, &execution.work_item_id, pr_url, &now_string())?;
-                commit_and_publish(tx, pending, &self.event_bus)?;
             }
+            if let Some(task) = query_task(&tx, &execution.work_item_id)? {
+                ci_repair_outcomes::maybe_record_push_from_completion(&tx, &execution, &task, pr_head_after)?;
+            }
+            commit_and_publish(tx, pending, &self.event_bus)?;
             return Ok(None);
         }
         if !execution.status.is_live() {
@@ -431,6 +434,8 @@ impl WorkDb {
         if let Some(verdict) = review_verdict.as_ref() {
             Self::insert_review_verdict_in_tx(&tx, execution_id, &work_item_id, verdict)?;
         }
+
+        ci_repair_outcomes::maybe_record_push_from_completion(&tx, &execution, &task, pr_head_after)?;
 
         let updated_execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         let updated_task = query_task(&tx, &work_item_id).require("task", &work_item_id)?;
@@ -1942,6 +1947,20 @@ impl WorkDb {
     /// Retain each last known value before comparing the row, so a transient
     /// observation neither moves Review cards nor publishes an invalidation.
     pub fn update_task_pr_poll_state(&self, work_item_id: &str, input: PrPollStateInput) -> Result<PrPollStateOutcome> {
+        self.update_task_pr_poll_state_with_raw_ci(work_item_id, input, None)
+    }
+
+    /// Variant of [`Self::update_task_pr_poll_state`] that also accepts the raw
+    /// PR-head CI state before any queue-side failure override (e.g.
+    /// `merge_queue_rebounce` forcing `"fail"` on the task row while the
+    /// PR-head rollup itself is `"success"` or `"in_progress"`). `None` means
+    /// `input.ci_required_state` already reflects the raw PR-head rollup.
+    pub fn update_task_pr_poll_state_with_raw_ci(
+        &self,
+        work_item_id: &str,
+        input: PrPollStateInput,
+        raw_pr_head_ci_state: Option<&str>,
+    ) -> Result<PrPollStateOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
@@ -1954,6 +1973,8 @@ impl WorkDb {
                 input.ci_required_state,
             )?;
             family_outcomes::observe_ci(&tx, work_item_id, input.pr_head_sha, input.ci_required_state)?;
+            let observed_pr_head_ci = raw_pr_head_ci_state.unwrap_or(input.ci_required_state);
+            ci_repair_outcomes::observe_ci(&tx, work_item_id, input.pr_head_sha, observed_pr_head_ci)?;
         }
         let prior_ci_state = before.as_ref().and_then(|row| row.ci_required_state.clone());
         let prior_mergeable = before.as_ref().and_then(|row| row.pr_mergeable_state.as_deref());
