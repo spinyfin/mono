@@ -355,6 +355,13 @@ pub fn init(registry: &Registry) {
 /// first real reading.
 pub(crate) static RATE_LIMIT_REMAINING: AtomicI64 = AtomicI64::new(i64::MAX);
 
+// Transport fixtures must not change the cadence of concurrently running
+// scheduler tests. Keep their quota observations local to the async test.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_RATE_LIMIT_REMAINING: AtomicI64;
+}
+
 /// Requests reserved as headroom for every OTHER GitHub consumer sharing
 /// this token (ci_watch, conflict_watch, review flows, worker `gh` calls,
 /// and out-of-process users of the same personal token such as the
@@ -396,6 +403,10 @@ pub(crate) fn throttle_factor_for(remaining: i64, low_water: i64) -> f64 {
 /// Current poll-cadence multiplier from the last-observed GitHub quota
 /// reading. See [`throttle_factor_for`].
 pub(crate) fn rate_limit_throttle_factor() -> f64 {
+    #[cfg(test)]
+    if let Ok(remaining) = TEST_RATE_LIMIT_REMAINING.try_with(|quota| quota.load(Ordering::Relaxed)) {
+        return throttle_factor_for(remaining, RATE_LIMIT_LOW_WATER);
+    }
     throttle_factor_for(RATE_LIMIT_REMAINING.load(Ordering::Relaxed), RATE_LIMIT_LOW_WATER)
 }
 
@@ -437,6 +448,11 @@ pub(crate) fn record_rate_limit(body: &serde_json::Value) {
 /// "rate_limit_rejection", …) so a threshold crossing is attributable to
 /// the call that caused it rather than just "something set it".
 pub(crate) fn record_rate_limit_remaining(remaining: i64, source: &str) {
+    #[cfg(test)]
+    let previous = TEST_RATE_LIMIT_REMAINING
+        .try_with(|quota| quota.swap(remaining, Ordering::Relaxed))
+        .unwrap_or_else(|_| RATE_LIMIT_REMAINING.swap(remaining, Ordering::Relaxed));
+    #[cfg(not(test))]
     let previous = RATE_LIMIT_REMAINING.swap(remaining, Ordering::Relaxed);
     if remaining < RATE_LIMIT_LOW_WATER && previous >= RATE_LIMIT_LOW_WATER {
         tracing::warn!(

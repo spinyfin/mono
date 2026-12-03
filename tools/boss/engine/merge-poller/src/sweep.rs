@@ -134,7 +134,7 @@ pub async fn reconcile_one(
 
 /// [`reconcile_one`] for a whole due set at once: the same scoped detection
 /// paths, but **one** batched lifecycle probe and **one** batched
-/// merge-queue dequeue query covering every PR in `pr_urls`.
+/// bounded merge-queue dequeue batch walk covering every PR in `pr_urls`.
 ///
 /// This is the shape the cost argument turns on. GitHub bills a GraphQL
 /// query `max(1, nodes/100)` points, so a query for one PR costs the same
@@ -278,7 +278,7 @@ pub async fn reconcile_batch(
     }
     // See the matching gate in `run_one_pass`: a `trunk_queue` product's
     // dequeue/eviction signal is owned by the Trunk queue poller, not
-    // GitHub's merge-queue timeline. One batched dequeue query for the whole
+    // GitHub's merge-queue timeline. Bounded dequeue batches cover the
     // due set, exactly like the full sweep's.
     run_merge_queue_rebounce_pass(work_db, publisher, &in_review, &blocked_ci, None, &mut outcome).await;
 

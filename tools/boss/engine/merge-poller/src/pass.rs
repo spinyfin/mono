@@ -1025,7 +1025,7 @@ pub async fn run_one_pass_tracked(
                                 trace.finish_item();
                             }
                         }
-                        // Merge-queue rebounce: one batched GraphQL round trip, then
+                        // Merge-queue rebounce: bounded GraphQL batches, then
                         // per-candidate checks. Refresh parked rows first so a row
                         // parked during the open walk is not bounced.
                         UpkeepPhase::QueueRebounce => {
