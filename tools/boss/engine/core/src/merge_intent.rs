@@ -18,7 +18,7 @@ use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::{
     MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
     MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_NO_DECISION, MergeIntent, ReviewSection, Task,
-    TaskStatus, WorkItem,
+    WorkItem,
 };
 
 use crate::work::{MergeIntentEnd, MergeIntentRemediation, PendingMergeCheck, WorkDb};
@@ -128,9 +128,10 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, remediation: MergeIn
 /// A GitHub merge-queue eviction keeps a `queue_rejected_*` badge on the
 /// standing request, which `classify_review_section` places in Blocked even
 /// after the PR is mergeable and green again. Settling still has to run in
-/// that window or the request never ends as `needs_review`. Other Blocked
-/// reasons (failed CI, a live conflict, a blocked item, a stuck revision)
-/// still skip settle.
+/// that window or the request never ends as `needs_review`. The exception is
+/// "the card would be Ready if the queue-rejection label were absent": AI
+/// review, in-progress revisions, failed CI and other Ready gates stay in
+/// one place. Other Blocked reasons still skip settle.
 fn review_section_allows_settle(task: &Task) -> bool {
     match task.review_section {
         Some(ReviewSection::Ready) => true,
@@ -139,11 +140,7 @@ fn review_section_allows_settle(task: &Task) -> bool {
                 .merge_blocking_state
                 .as_ref()
                 .is_some_and(|state| state.blocks_review_progress())
-                && task.pr_mergeable_state.as_deref() == Some("mergeable")
-                && task.ci_required_state.as_deref() == Some("success")
-                && task.blocked_reason.is_none()
-                && task.status != TaskStatus::Blocked
-                && !task.has_in_progress_revision =>
+                && crate::work::would_be_ready_without_queue_rejection(task) =>
         {
             true
         }
@@ -227,9 +224,11 @@ fn settle(db: &WorkDb, candidate: &PendingMergeCheck) -> anyhow::Result<Option<M
 mod tests {
     use super::*;
     use crate::work::{
-        CiRemediationInsertInput, ConflictResolutionInsertInput, CreateExecutionInput, ExecutionStatus,
-        GithubMergeIntentInsertInput, PrPollStateInput, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
-        REVIEW_GATE_OUTCOME_SKIPPED_NOOP, ReviewVerdictInput, WorkItemPatch,
+        AI_REVIEW_STATE_NOT_REVIEWED, AI_REVIEW_STATE_REVIEW_QUEUED, AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS,
+        AI_REVIEW_STATE_REVIEWING, CiRemediationInsertInput, ConflictResolutionInsertInput, CreateExecutionInput,
+        ExecutionStatus, GithubMergeIntentInsertInput, PrPollStateInput, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+        REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS, REVIEW_GATE_OUTCOME_SKIPPED_NOOP, ReviewVerdictInput,
+        WorkItemPatch,
     };
     use boss_execution_contracts::NoopExecutionPublisher;
     use boss_protocol::{
@@ -729,6 +728,117 @@ mod tests {
             shown.reason.as_deref(),
             Some(MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE)
         );
+    }
+
+    #[tokio::test]
+    async fn queue_eviction_does_not_settle_while_ai_review_is_due() {
+        for (label, expected_state) in [
+            ("not_reviewed", AI_REVIEW_STATE_NOT_REVIEWED),
+            ("review_queued", AI_REVIEW_STATE_REVIEW_QUEUED),
+            ("reviewing", AI_REVIEW_STATE_REVIEWING),
+            ("reviewed_with_findings", AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS),
+        ] {
+            let f = fixture(APPROVED);
+            let id = &f.candidate.work_item_id;
+            match label {
+                "not_reviewed" => {
+                    // An unknown PR head is still due for review (`not_reviewed`).
+                    // Observing a new SHA on an in-review card with no batch is
+                    // `review_not_required`, which Ready would still accept.
+                    f.db.connect()
+                        .unwrap()
+                        .execute("UPDATE tasks SET pr_head_sha = NULL WHERE id = ?1", [id])
+                        .unwrap();
+                }
+                "review_queued" => {
+                    f.db.create_execution(
+                        CreateExecutionInput::builder()
+                            .work_item_id(id)
+                            .kind(ExecutionKind::PrReview)
+                            .status(ExecutionStatus::Ready)
+                            .build(),
+                    )
+                    .unwrap();
+                }
+                "reviewing" => {
+                    let execution =
+                        f.db.create_execution(
+                            CreateExecutionInput::builder()
+                                .work_item_id(id)
+                                .kind(ExecutionKind::PrReview)
+                                .status(ExecutionStatus::Ready)
+                                .build(),
+                        )
+                        .unwrap();
+                    f.db.connect()
+                        .unwrap()
+                        .execute(
+                            "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+                            [&execution.id],
+                        )
+                        .unwrap();
+                }
+                "reviewed_with_findings" => {
+                    let execution =
+                        f.db.create_execution(
+                            CreateExecutionInput::builder()
+                                .work_item_id(id)
+                                .kind(ExecutionKind::PrReview)
+                                .status(ExecutionStatus::Ready)
+                                .build(),
+                        )
+                        .unwrap();
+                    f.db.connect()
+                        .unwrap()
+                        .execute(
+                            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                            [&execution.id],
+                        )
+                        .unwrap();
+                    let conn = f.db.connect().unwrap();
+                    WorkDb::insert_review_verdict_in_tx(
+                        &conn,
+                        &execution.id,
+                        id,
+                        &ReviewVerdictInput {
+                            head_sha: Some(APPROVED.to_owned()),
+                            findings_count: 1,
+                            revision_warranted: true,
+                            gate_outcome: REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+                        },
+                    )
+                    .unwrap();
+                }
+                other => panic!("unknown setup {other}"),
+            }
+            f.db.record_merge_intent(id, PR, Some(APPROVED)).unwrap();
+            f.db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE merge_intents SET created_at = CAST(created_at AS INTEGER) - 2",
+                    [],
+                )
+                .unwrap();
+            f.db.note_merge_intent_left_queue(
+                id,
+                PR,
+                "merge_conflict",
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+            )
+            .unwrap();
+            match f.db.get_work_item(id).unwrap() {
+                WorkItem::Task(task) | WorkItem::Chore(task) => {
+                    assert_eq!(task.ai_review_state.as_deref(), Some(expected_state), "{label}");
+                    assert_eq!(task.review_section, Some(ReviewSection::Blocked), "{label}");
+                }
+                other => panic!("expected a chore, got {other:?}"),
+            }
+            f.settle().await;
+            assert!(
+                f.standing().is_some(),
+                "{label}: queue rejection must not settle while AI review is still due"
+            );
+        }
     }
 
     #[tokio::test]

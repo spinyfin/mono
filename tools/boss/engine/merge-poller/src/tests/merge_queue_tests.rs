@@ -1308,6 +1308,98 @@ async fn observed_github_dequeue_retires_intent_and_clears_merging() {
     );
 }
 
+/// A PR queued through GitHub itself, with no Boss standing merge request,
+/// still shows a queue-rejection badge when GitHub evicts it for a merge
+/// conflict, and a later GitHub resubmit clears that badge.
+#[tokio::test]
+async fn github_originated_conflict_eviction_badges_the_card_without_a_merge_intent() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_with_repo(&db, "GitHubOriginEvict", Some("git@github.com:foo/bar.git"));
+    let pr_url = "https://github.com/foo/bar/pull/8";
+    let task = chore_in_review_for_product(&db, &product.id, "T", pr_url);
+    db.update_task_pr_poll_state(
+        &task,
+        crate::work::PrPollStateInput {
+            caller: "github_origin_evict_test",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            pr_mergeable_state: "mergeable",
+            pr_head_sha: Some("head-8"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.record_github_merge_intent(
+        crate::work::GithubMergeIntentInsertInput::builder()
+            .work_item_id(task.clone())
+            .pr_url(pr_url)
+            .head_sha("head-8")
+            .build(),
+        "{}",
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE github_merge_intents SET created_at = '100' WHERE work_item_id = ?1",
+            [&task],
+        )
+        .unwrap();
+    assert!(
+        db.active_merge_intent(&task, pr_url).unwrap().is_none(),
+        "this path is a GitHub-originated submission with no Boss merge request"
+    );
+
+    let candidate = PendingMergeCheck {
+        work_item_id: task.clone(),
+        product_id: product.id.clone(),
+        pr_url: pr_url.to_owned(),
+    };
+    let event_created_at = chrono::DateTime::from_timestamp(200, 0).unwrap().to_rfc3339();
+    let events = HashMap::from([(
+        pr_url.to_owned(),
+        vec![MergeQueueDequeueEvent {
+            queue_base_oid: None,
+            reason: "MERGE_CONFLICT".to_owned(),
+            created_at: Some(event_created_at),
+            pr_head_oid: Some("head-8".to_owned()),
+            before_commit_oid: None,
+        }],
+    )]);
+    let publisher = RecordingPublisher::default();
+    clear_github_merge_intent_on_observed_dequeue(&db, &publisher, &candidate, &events).await;
+
+    match db.get_work_item(&task).unwrap() {
+        crate::work::WorkItem::Task(card) | crate::work::WorkItem::Chore(card) => {
+            assert_eq!(
+                card.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+                Some(boss_protocol::MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT)
+            );
+            assert!(card.merge_intent.is_none());
+        }
+        other => panic!("expected a chore, got {other:?}"),
+    }
+
+    db.record_github_merge_intent(
+        crate::work::GithubMergeIntentInsertInput::builder()
+            .work_item_id(task.clone())
+            .pr_url(pr_url)
+            .head_sha("head-9")
+            .build(),
+        "{}",
+    )
+    .unwrap();
+    match db.get_work_item(&task).unwrap() {
+        crate::work::WorkItem::Task(card) | crate::work::WorkItem::Chore(card) => {
+            assert_eq!(
+                card.merge_blocking_state, None,
+                "a newer GitHub submission clears the eviction"
+            );
+        }
+        other => panic!("expected a chore, got {other:?}"),
+    }
+}
+
 /// The submission ends with the dequeue; whether the person's request behind
 /// it ends too depends on why the PR left. Failed checks are the engine's to
 /// fix, so the request stands. A removal nobody asked the engine to undo

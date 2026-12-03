@@ -98,6 +98,7 @@ pub(crate) fn record_github_merge_intent_in_tx(
            AND status = 'active' AND reason = 'waiting_for_checks'",
         params![input.work_item_id, input.pr_url, input.head_sha],
     )?;
+    crate::merge_blocking::clear_github_queue_departure(tx, &input.work_item_id, &input.pr_url)?;
 
     let changed = tx.execute(
         "UPDATE tasks
@@ -189,6 +190,7 @@ impl WorkDb {
         }
         if matches!(status, "merged" | "closed") {
             crate::merge_intent::end_on_pr_terminal(&tx, work_item_id, pr_url, status == "merged")?;
+            crate::merge_blocking::clear_github_queue_departure(&tx, work_item_id, pr_url)?;
         }
         tx.commit()?;
         Ok(rows > 0)

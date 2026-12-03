@@ -14,7 +14,7 @@ use boss_protocol::{
     MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, MERGE_INTENT_ACTIVE, MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED,
     MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MergeBlockingState, Task, TaskKind,
 };
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::merge_conflict_merging::RESOLVING_MERGE_CONFLICT;
 use crate::schema_init::{table_exists, table_has_column};
@@ -22,8 +22,9 @@ use crate::trunk_merge_intents::{TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERS
 use crate::{Result, collect_rows};
 
 pub(crate) const MIGRATION_ID: &str = "20261202_1800_merge_blocking_board_journal";
+pub(crate) const QUEUE_DEPARTURES_MIGRATION_ID: &str = "20261202_2200_github_queue_departures";
 
-/// GitHub merge-queue dequeue cause stored on `merge_intents.last_dequeue_reason`.
+/// GitHub merge-queue dequeue cause stored independently of a Boss merge request.
 const GITHUB_DEQUEUE_FAILED_CHECKS: &str = "failed_checks";
 const GITHUB_DEQUEUE_MERGE_CONFLICT: &str = "merge_conflict";
 
@@ -32,6 +33,83 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
         conn.execute_batch("ALTER TABLE merge_intents ADD COLUMN last_dequeue_reason TEXT")?;
     }
     install_journal_triggers(conn)
+}
+
+/// Observed GitHub dequeue cause scoped to the PR, whether or not a Boss
+/// standing merge request exists. A later enqueue, submission, or merge
+/// deletes the row.
+pub(super) fn migrate_github_queue_departures(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS github_queue_departures (
+            work_item_id TEXT NOT NULL,
+            pr_url TEXT NOT NULL,
+            head_sha TEXT,
+            dequeue_reason TEXT NOT NULL,
+            dequeued_at INTEGER NOT NULL,
+            PRIMARY KEY (work_item_id, pr_url)
+         );",
+    )?;
+    if table_exists(conn, "merge_intents")? && table_has_column(conn, "merge_intents", "last_dequeue_reason")? {
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO github_queue_departures
+                (work_item_id, pr_url, dequeue_reason, dequeued_at)
+             SELECT work_item_id, pr_url, lower(last_dequeue_reason), COALESCE(last_dequeue_at, 0)
+             FROM merge_intents
+             WHERE last_dequeue_reason IS NOT NULL AND status = 'active'",
+        )?;
+    }
+    install_journal_triggers(conn)
+}
+
+/// Record a GitHub merge-queue departure for this PR. Newer events replace
+/// older ones; an older replay is ignored.
+pub(crate) fn persist_github_queue_departure(
+    tx: &Connection,
+    work_item_id: &str,
+    pr_url: &str,
+    queue_reason: &str,
+    event_created_at: i64,
+) -> Result<bool> {
+    if !table_exists(tx, "github_queue_departures")? {
+        return Ok(false);
+    }
+    let reason = queue_reason.to_ascii_lowercase();
+    let head_sha: Option<String> = tx
+        .query_row(
+            "SELECT NULLIF(pr_head_sha, '') FROM tasks WHERE id = ?1",
+            [work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let changed = tx.execute(
+        "INSERT INTO github_queue_departures
+            (work_item_id, pr_url, head_sha, dequeue_reason, dequeued_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(work_item_id, pr_url) DO UPDATE SET
+            head_sha = excluded.head_sha,
+            dequeue_reason = excluded.dequeue_reason,
+            dequeued_at = excluded.dequeued_at
+         WHERE github_queue_departures.dequeued_at < excluded.dequeued_at",
+        rusqlite::params![work_item_id, pr_url, head_sha, reason, event_created_at],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Drop a stored GitHub dequeue once the PR is resubmitted or merged.
+pub(crate) fn clear_github_queue_departure(tx: &Connection, work_item_id: &str, pr_url: &str) -> Result<()> {
+    if !table_exists(tx, "github_queue_departures")? {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM github_queue_departures WHERE work_item_id = ?1 AND pr_url = ?2",
+        rusqlite::params![work_item_id, pr_url],
+    )?;
+    Ok(())
+}
+
+fn github_dequeue_is(reason: Option<&str>, expected: &str) -> bool {
+    reason.is_some_and(|value| value.eq_ignore_ascii_case(expected))
 }
 
 /// Item-scoped board_changes for Trunk intents and conflict-resolution rows
@@ -58,6 +136,29 @@ pub(super) fn install_journal_triggers(conn: &Connection) -> Result<()> {
              AFTER DELETE ON trunk_merge_intents BEGIN
              INSERT INTO board_changes(item_id, source)
              SELECT OLD.work_item_id, 'trunk_merge_intents' WHERE OLD.work_item_id IS NOT NULL;
+             END;",
+        )?;
+    }
+    if table_exists(conn, "github_queue_departures")? {
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS board_changes_github_queue_departures_INSERT
+             AFTER INSERT ON github_queue_departures BEGIN
+             INSERT INTO board_changes(item_id, source)
+             SELECT NEW.work_item_id, 'github_queue_departures' WHERE NEW.work_item_id IS NOT NULL;
+             END;
+             CREATE TRIGGER IF NOT EXISTS board_changes_github_queue_departures_UPDATE
+             AFTER UPDATE OF work_item_id, pr_url, dequeue_reason ON github_queue_departures BEGIN
+             INSERT INTO board_changes(item_id, source)
+             SELECT value, 'github_queue_departures' FROM (
+               WITH affected(value) AS (
+                 SELECT OLD.work_item_id UNION SELECT NEW.work_item_id
+               ) SELECT value FROM affected
+             ) WHERE value IS NOT NULL;
+             END;
+             CREATE TRIGGER IF NOT EXISTS board_changes_github_queue_departures_DELETE
+             AFTER DELETE ON github_queue_departures BEGIN
+             INSERT INTO board_changes(item_id, source)
+             SELECT OLD.work_item_id, 'github_queue_departures' WHERE OLD.work_item_id IS NOT NULL;
              END;",
         )?;
     }
@@ -196,9 +297,32 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
         result.entry(id).or_default().has_active_conflict_resolution = true;
     }
 
-    // 3. Standing merge_intents carrying a GitHub merge-queue dequeue cause
-    //    (`failed_checks` via last_dequeue_reason or fix_owed_since;
-    //    `merge_conflict` via last_dequeue_reason).
+    // 3. GitHub merge-queue dequeue cause, stored per PR independently of a
+    //    Boss standing request (`github_queue_departures`) and still mirrored
+    //    on an active merge_intents row (`failed_checks` via last_dequeue_reason
+    //    or fix_owed_since; `merge_conflict` via last_dequeue_reason).
+    if table_exists(conn, "github_queue_departures")? {
+        let dep_sql = format!(
+            "SELECT work_item_id, pr_url, dequeue_reason
+             FROM github_queue_departures
+             WHERE work_item_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&dep_sql)?;
+        let dep_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?)?;
+        for (id, pr_url, dequeue_reason) in dep_rows {
+            if pr_by_id.get(id.as_str()).copied() != Some(pr_url.as_str()) {
+                continue;
+            }
+            let entry = result.entry(id).or_default();
+            apply_github_dequeue_reason(entry, Some(&dequeue_reason), None);
+        }
+    }
     let gh_eviction_sql = format!(
         "SELECT work_item_id, last_dequeue_reason, fix_owed_since
          FROM merge_intents
@@ -214,16 +338,26 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
         ))
     })?)?;
     for (id, last_dequeue_reason, fix_owed_since) in gh_rows {
-        let entry = result.entry(id).or_default();
-        match last_dequeue_reason.as_deref() {
-            Some(GITHUB_DEQUEUE_MERGE_CONFLICT) => entry.has_github_conflict_eviction = true,
-            Some(GITHUB_DEQUEUE_FAILED_CHECKS) => entry.has_github_ci_eviction = true,
-            _ if fix_owed_since.is_some() => entry.has_github_ci_eviction = true,
-            _ => {}
-        }
+        apply_github_dequeue_reason(
+            result.entry(id).or_default(),
+            last_dequeue_reason.as_deref(),
+            fix_owed_since,
+        );
     }
 
     Ok(result)
+}
+
+fn apply_github_dequeue_reason(
+    entry: &mut MergeBlockingSignals,
+    last_dequeue_reason: Option<&str>,
+    fix_owed_since: Option<String>,
+) {
+    if github_dequeue_is(last_dequeue_reason, GITHUB_DEQUEUE_MERGE_CONFLICT) {
+        entry.has_github_conflict_eviction = true;
+    } else if github_dequeue_is(last_dequeue_reason, GITHUB_DEQUEUE_FAILED_CHECKS) || fix_owed_since.is_some() {
+        entry.has_github_ci_eviction = true;
+    }
 }
 
 /// Pure state-to-card mapping for merge-blocking states.
@@ -242,7 +376,14 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     let is_conflict_blocked = task.blocked_reason.as_deref() == Some("merge_conflict");
     let is_trunk_conflict = has_active_trunk_intent
         && trunk_intent.and_then(|i| i.last_trunk_state.as_deref()) == Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT);
-    let in_merge_queue = task.merge_queue_state.as_deref() == Some("queued");
+    // Any live GitHub submission (queued or auto-merge armed) is a resubmit.
+    // `resolving_conflicts` is the engine still fixing the eviction, not a
+    // new submission, so it does not clear the badge here — rule 1 already
+    // mapped that case to Resolving conflict.
+    let live_github_submission = task
+        .merge_queue_state
+        .as_deref()
+        .is_some_and(|state| state != RESOLVING_MERGE_CONFLICT);
 
     // 1. Boss is already resolving the conflict (running or queued).
     let is_resolving_conflict = task.merge_queue_state.as_deref() == Some(RESOLVING_MERGE_CONFLICT)
@@ -289,9 +430,9 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
 
     // 3. GitHub merge-queue eviction. Conflict eviction is independent of
     // current mergeability; a later resubmission (new intent) or a live
-    // queue membership clears it. An in-flight resolution already matched
-    // rule 1.
-    if !in_merge_queue {
+    // GitHub submission (queued / auto-merge armed) clears it. An in-flight
+    // resolution already matched rule 1.
+    if !live_github_submission {
         if has_github_conflict_eviction {
             return Some(queue_rejected_conflict());
         }
@@ -301,6 +442,8 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     }
 
     // 4. Ended standing merge request that needs attention on this card.
+    // A lapsed hand removal is informational: the PR is mergeable again and
+    // the person can merge when ready. It must not demote Ready.
     if let Some(intent) = task.merge_intent.as_ref()
         && matches!(
             intent.status.as_str(),
@@ -312,7 +455,12 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
                 .detail
                 .clone()
                 .unwrap_or_else(|| "Removed from the merge queue".to_owned());
-            return Some(queue_rejected(&detail, &detail));
+            return Some(MergeBlockingState {
+                kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
+                badge_label: "Merge blocked".to_owned(),
+                status_line: detail.clone(),
+                tooltip: detail,
+            });
         }
         let detail = intent
             .detail
@@ -404,7 +552,7 @@ mod tests {
     use crate::test_support::{create_test_chore_manual, create_test_product_named};
     use boss_protocol::{
         CreateExecutionInput, ExecutionKind, ExecutionStatus, MERGE_BLOCKING_KIND_CONFLICT,
-        MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_BLOCKING_KIND_QUEUE_REJECTED, MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI,
+        MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI,
         MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, MERGE_INTENT_INVALIDATED,
         MERGE_INTENT_LAPSED, MERGE_INTENT_REASON_ATTEMPT_ENDED, MergeIntent, ReviewSection, TaskStatus, WorkItemPatch,
     };
@@ -760,7 +908,7 @@ mod tests {
                 expect: Some(MERGE_BLOCKING_KIND_CONFLICT),
             },
             Case {
-                name: "removed_from_merge_queue ended intent is queue_rejected",
+                name: "removed_from_merge_queue ended intent is merge_blocked",
                 task: {
                     let mut t = base_task();
                     t.merge_intent = Some(ended_intent(
@@ -771,7 +919,7 @@ mod tests {
                     t
                 },
                 signals: MergeBlockingSignals::default(),
-                expect: Some(MERGE_BLOCKING_KIND_QUEUE_REJECTED),
+                expect: Some(MERGE_BLOCKING_KIND_MERGE_BLOCKED),
             },
             Case {
                 name: "lapsed ended intent is merge_blocked",
@@ -846,6 +994,19 @@ mod tests {
                 },
                 expect: None,
             },
+            Case {
+                name: "auto_merge_enabled after a conflict eviction is treated as resubmitted",
+                task: {
+                    let mut t = base_task();
+                    t.merge_queue_state = Some("auto_merge_enabled".to_owned());
+                    t
+                },
+                signals: MergeBlockingSignals {
+                    has_github_conflict_eviction: true,
+                    ..MergeBlockingSignals::default()
+                },
+                expect: None,
+            },
         ];
         for case in cases {
             assert_eq!(
@@ -903,6 +1064,110 @@ mod tests {
         db.record_merge_intent(&chore_id, PR, Some("bbbbbbb")).unwrap();
         let after = get_chore(&db, &product_id, &chore_id);
         assert_eq!(after.merge_blocking_state, None);
+    }
+
+    #[test]
+    fn github_conflict_eviction_without_merge_intent_and_clears_on_github_resubmit() {
+        let db = test_db();
+        let (product_id, chore_id) = seed_review_chore(&db, "gh-origin-evict");
+        db.note_merge_intent_left_queue(&chore_id, PR, "MERGE_CONFLICT", i64::MAX / 2)
+            .unwrap();
+
+        let item = get_chore(&db, &product_id, &chore_id);
+        let blocking = item.merge_blocking_state.as_ref().unwrap();
+        assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT);
+        assert!(item.merge_intent.is_none());
+        assert!(!item.ready_for_review);
+        assert_eq!(item.review_section, Some(ReviewSection::Blocked));
+
+        db.record_github_merge_intent(
+            crate::GithubMergeIntentInsertInput::builder()
+                .work_item_id(chore_id.clone())
+                .pr_url(PR)
+                .head_sha("bbbbbbb")
+                .build(),
+            "{}",
+        )
+        .unwrap();
+        let after = get_chore(&db, &product_id, &chore_id);
+        assert_eq!(after.merge_blocking_state, None);
+    }
+
+    #[test]
+    fn uppercase_github_dequeue_reasons_badge_and_survive_fix_owed_clear() {
+        let db = test_db();
+        let (product_id, chore_id) = seed_review_chore(&db, "gh-case");
+        db.record_merge_intent(&chore_id, PR, Some("aaaaaaa")).unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET created_at = CAST(created_at AS INTEGER) - 2",
+                [],
+            )
+            .unwrap();
+        db.note_merge_intent_left_queue(&chore_id, PR, "MERGE_CONFLICT", i64::MAX / 2)
+            .unwrap();
+        let conflict = get_chore(&db, &product_id, &chore_id);
+        assert_eq!(
+            conflict.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+            Some(MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT)
+        );
+
+        db.record_merge_intent(&chore_id, PR, Some("bbbbbbb")).unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET created_at = CAST(created_at AS INTEGER) - 2",
+                [],
+            )
+            .unwrap();
+        db.note_merge_intent_left_queue(&chore_id, PR, "FAILED_CHECKS", i64::MAX / 2)
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE merge_intents SET fix_owed_since = NULL", [])
+            .unwrap();
+        let ci = get_chore(&db, &product_id, &chore_id);
+        assert_eq!(
+            ci.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+            Some(MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI),
+            "uppercase FAILED_CHECKS must keep the CI badge after the owed fix is satisfied"
+        );
+    }
+
+    #[test]
+    fn auto_merge_enabled_after_conflict_dequeue_clears_the_eviction_badge() {
+        let db = test_db();
+        let (product_id, chore_id) = seed_review_chore(&db, "gh-rearm");
+        db.record_merge_intent(&chore_id, PR, Some("aaaaaaa")).unwrap();
+        db.note_merge_intent_left_queue(&chore_id, PR, "merge_conflict", i64::MAX / 2)
+            .unwrap();
+        db.set_task_merge_queue_state(&chore_id, Some("auto_merge_enabled"), Some("{}"))
+            .unwrap();
+        let item = get_chore(&db, &product_id, &chore_id);
+        assert_eq!(item.merge_blocking_state, None);
+        assert_eq!(item.merge_queue_state.as_deref(), Some("auto_merge_enabled"));
+    }
+
+    #[test]
+    fn lapsed_removed_from_merge_queue_stays_ready() {
+        let db = test_db();
+        let (product_id, chore_id) = seed_review_chore(&db, "gh-lapsed-removal");
+        db.record_merge_intent(&chore_id, PR, Some("aaaaaaa")).unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET created_at = CAST(created_at AS INTEGER) - 2",
+                [],
+            )
+            .unwrap();
+        db.note_merge_intent_left_queue(&chore_id, PR, "manual_removal", i64::MAX / 2)
+            .unwrap();
+        let item = get_chore(&db, &product_id, &chore_id);
+        let blocking = item.merge_blocking_state.as_ref().unwrap();
+        assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+        assert!(item.ready_for_review);
+        assert_eq!(item.review_section, Some(ReviewSection::Ready));
     }
 
     #[test]

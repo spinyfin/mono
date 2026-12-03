@@ -252,11 +252,16 @@ struct WorkCardSnapshot: Equatable {
 
     // MARK: - Builder
 
-    /// Engine wait phrases on Review cards (`Waiting — review complete; …`).
-    /// Live worker/dispatch lines (including a queued revision's "Next up")
-    /// do not use this prefix.
-    static func isGenericWaitingStatus(_ status: String) -> Bool {
-        status.hasPrefix("Waiting —")
+    /// Engine merge-handoff wait codes. These produce the generic
+    /// "Waiting — …" line on Review cards; the merge-blocking status
+    /// outranks them. Live worker/dispatch waits use other codes.
+    static func isMergeHandoffWait(_ reason: String?) -> Bool {
+        switch reason {
+        case "review_complete", "conflict_deferred", "awaiting_merge":
+            return true
+        default:
+            return false
+        }
     }
 
     /// Build a snapshot from a `WorkTask` plus the already-resolved
@@ -297,9 +302,10 @@ struct WorkCardSnapshot: Equatable {
         // A merge request that ended explains why the card is back in
         // Review. A live worker or dispatch status (including a queued
         // revision's "Next up") is newer, so it outranks that sentence and
-        // the merge-blocking line. The blocking line only replaces generic
-        // waiting text (`Waiting — …`) and shares the ended-merge-request
-        // slot. A disarm failure outranks both the live status and ended
+        // the merge-blocking line. The blocking line only replaces merge-handoff
+        // waits (`review_complete`, `conflict_deferred`, `awaiting_merge`) and
+        // shares the ended-merge-request slot. A disarm failure outranks both
+        // the live status and ended
         // sentence: GitHub may still merge, so keep the engine's warning
         // visible. The sentence still outranks a leftover "Merge paused"
         // label. A request that still stands is only a fallback line. In
@@ -325,7 +331,7 @@ struct WorkCardSnapshot: Equatable {
             if MergeQueueDetail.parse(task.mergeQueueDetail)?.disarmError != nil {
                 return queueLabel ?? mergeBlockingLine ?? context.liveStatus ?? endedMergeRequest
             }
-            if let live = context.liveStatus, !Self.isGenericWaitingStatus(live) {
+            if let live = context.liveStatus, !Self.isMergeHandoffWait(context.runtime?.dispatchWaitReason) {
                 return live
             }
             return mergeBlockingLine

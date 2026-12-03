@@ -23,6 +23,18 @@ final class MergeBlockingBadgeTests: XCTestCase {
         return try XCTUnwrap(client.parseTask(payload))
     }
 
+    private static func mergeHandoffRuntime(reason: String) -> WorkTaskRuntime {
+        WorkTaskRuntime(
+            workItemID: "task_mb_1",
+            executionStatus: nil,
+            runStatus: nil,
+            executionID: nil,
+            dispatchRetryAt: nil,
+            dispatchWaitReason: reason,
+            dispatchWaitSince: nil
+        )
+    }
+
     func testParsesMergeBlockingStateAndReplacesGenericWaitLine() throws {
         let task = try makeReviewTask(mergeBlockingPayload: [
             "kind": "queue_rejected_conflict",
@@ -35,6 +47,7 @@ final class MergeBlockingBadgeTests: XCTestCase {
         XCTAssertEqual(task.mergeBlockingState?.badgeLabel, "Queue rejected: conflict")
 
         var context = WorkCardSnapshotContext(column: .review)
+        context.runtime = Self.mergeHandoffRuntime(reason: "review_complete")
         context.liveStatus = "Waiting — review complete; waiting for checks and merge handling"
         let snapshot = WorkCardSnapshot.build(task: task, context: context)
         XCTAssertEqual(snapshot.liveStatus, "Merge queue rejected due to a merge conflict")
@@ -115,12 +128,47 @@ final class MergeBlockingBadgeTests: XCTestCase {
             "tooltip": "This pull request has merge conflicts with its base branch. Resolution waits until someone asks to merge.",
         ])
         var context = WorkCardSnapshotContext(column: .review)
+        context.runtime = Self.mergeHandoffRuntime(reason: "conflict_deferred")
         context.liveStatus = "Waiting — review complete; waiting for checks and merge handling"
         let snapshot = WorkCardSnapshot.build(task: task, context: context)
         XCTAssertEqual(
             snapshot.liveStatus,
             "Pull request has merge conflicts; resolution waits for a merge request"
         )
+    }
+
+    func testMergeHandoffWaitCodesYieldToMergeBlockingLine() throws {
+        let task = try makeReviewTask(mergeBlockingPayload: [
+            "kind": MergeBlockingKind.conflict,
+            "badge_label": "Conflict",
+            "status_line": "Pull request has merge conflicts",
+            "tooltip": "This pull request has merge conflicts with its base branch.",
+        ])
+        for reason in ["review_complete", "conflict_deferred", "awaiting_merge"] {
+            var context = WorkCardSnapshotContext(column: .review)
+            context.runtime = Self.mergeHandoffRuntime(reason: reason)
+            context.liveStatus = "Checks and merge handling own the next step"
+            let snapshot = WorkCardSnapshot.build(task: task, context: context)
+            XCTAssertEqual(
+                snapshot.liveStatus,
+                "Pull request has merge conflicts",
+                "reason=\(reason) must yield to the blocking line even without a Waiting prefix"
+            )
+        }
+    }
+
+    func testNonHandoffWaitKeepsLiveStatusOverMergeBlockingLine() throws {
+        let task = try makeReviewTask(mergeBlockingPayload: [
+            "kind": MergeBlockingKind.conflict,
+            "badge_label": "Conflict",
+            "status_line": "Pull request has merge conflicts",
+            "tooltip": "This pull request has merge conflicts with its base branch.",
+        ])
+        var context = WorkCardSnapshotContext(column: .review)
+        context.runtime = Self.mergeHandoffRuntime(reason: "pool_exhausted")
+        context.liveStatus = "Queued — worker pool full"
+        let snapshot = WorkCardSnapshot.build(task: task, context: context)
+        XCTAssertEqual(snapshot.liveStatus, "Queued — worker pool full")
     }
 
     func testDoingResolvingShowsASingleChip() throws {
