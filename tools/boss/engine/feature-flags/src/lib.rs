@@ -923,7 +923,7 @@ impl FeatureFlagsStore {
     /// any flag with a `capability_id` will report
     /// `capability_present: Some(false)` in that case.
     pub fn snapshot_all(&self, capabilities: Option<&CapabilityRegistry>) -> Vec<FeatureFlagSnapshot> {
-        self.snapshot_registry(REGISTRY, capabilities)
+        self.snapshot_registry(&REGISTRY, capabilities)
     }
 
     fn snapshot_registry(

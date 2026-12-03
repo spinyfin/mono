@@ -7,7 +7,7 @@ fn snapshot_sorts_every_category_and_preserves_section_order() {
     let store = FeatureFlagsStore::new(tmp.path().join("flags.toml"));
     let snapshots = store.snapshot_all(None);
     let mut categories = Vec::new();
-    for spec in REGISTRY {
+    for spec in REGISTRY.iter() {
         if !categories.contains(&spec.category) {
             categories.push(spec.category);
         }
