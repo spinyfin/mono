@@ -23,6 +23,7 @@ struct CoordinatorChatMessageImage: Equatable, Sendable {
 enum CoordinatorChatAttachmentRejectionReason: Equatable, Sendable {
     case tooManyAttachments(maxAttachments: Int)
     case totalTooLarge(maxBytes: UInt64)
+    case unknown
     case fileAccess
     case notRegularFile
     case unsupportedFormat
@@ -35,6 +36,8 @@ enum CoordinatorChatAttachmentRejectionReason: Equatable, Sendable {
             return "Too many images (max \(maxAttachments))."
         case let .totalTooLarge(maxBytes):
             return "These images together are too large (max \(Self.formatBytes(maxBytes)))."
+        case .unknown:
+            return "The coordinator couldn’t accept these images. Remove or replace them and try again."
         case .fileAccess:
             return "Couldn't read this image."
         case .notRegularFile:
@@ -98,18 +101,7 @@ enum CoordinatorChatImagePaths {
             return url.deletingLastPathComponent()
                 .appendingPathComponent("\(stem).\(storeDirectoryName)", isDirectory: true)
         }
-        // Compute the production root here. `DispatchEventsPaths.stateRoot()`
-        // also branches on isolation, so calling it would hide the production
-        // path whenever this process itself is an isolated engine.
-        return productionStateRoot().appendingPathComponent(storeDirectoryName, isDirectory: true)
-    }
-
-    private static func productionStateRoot() -> URL {
-        let appSupport = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
-            .first ?? URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent("Library/Application Support")
-        return appSupport.appendingPathComponent("Boss", isDirectory: true)
+        return LogViewerPaths.stateRoot().appendingPathComponent(storeDirectoryName, isDirectory: true)
     }
 
     /// Absolute URL for a stored image. Rejects path traversal and anything
@@ -165,15 +157,16 @@ enum CoordinatorChatImageStaging {
     static func ingest(from pasteboard: NSPasteboard, remaining: Int) -> [CoordinatorChatDraftAttachment] {
         guard remaining > 0 else { return [] }
         var attachments: [CoordinatorChatDraftAttachment] = []
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] {
+        if let urls = fileURLs(on: pasteboard), !urls.isEmpty {
             for url in urls where attachments.count < remaining {
                 if let attachment = stageCopy(of: url) {
                     attachments.append(attachment)
                 }
             }
+            return attachments
         }
         if attachments.isEmpty, let image = NSImage(pasteboard: pasteboard) {
-            if let attachment = stagePNG(image, filename: defaultPastedFilename(on: pasteboard)) {
+            if let attachment = stagePNG(image, filename: "pasted.png") {
                 attachments.append(attachment)
             }
         }
@@ -181,12 +174,19 @@ enum CoordinatorChatImageStaging {
     }
 
     static func containsImage(_ pasteboard: NSPasteboard) -> Bool {
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
-           urls.contains(where: isImageFile)
-        {
-            return true
+        if let urls = fileURLs(on: pasteboard), !urls.isEmpty {
+            return urls.contains(where: isImageFile)
         }
         return NSImage(pasteboard: pasteboard) != nil
+    }
+
+    static func fileURLs(on pasteboard: NSPasteboard) -> [URL]? {
+        pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+    }
+
+    static func containsOnlyImageFiles(_ pasteboard: NSPasteboard) -> Bool {
+        guard let urls = fileURLs(on: pasteboard), !urls.isEmpty else { return false }
+        return urls.allSatisfy(isImageFile)
     }
 
     @MainActor
@@ -195,8 +195,10 @@ enum CoordinatorChatImageStaging {
         var attachments: [CoordinatorChatDraftAttachment] = []
         for provider in providers {
             if attachments.count >= remaining { break }
-            if let url = await loadFileURL(from: provider), let attachment = stageCopy(of: url) {
-                attachments.append(attachment)
+            if let url = await loadFileURL(from: provider) {
+                if let attachment = stageCopy(of: url) {
+                    attachments.append(attachment)
+                }
                 continue
             }
             if let image = await loadImage(from: provider),
@@ -218,7 +220,7 @@ enum CoordinatorChatImageStaging {
         let url = source.standardizedFileURL
         guard isImageFile(url) else { return nil }
         let filename = url.lastPathComponent
-        let dest = stagingDirectory().appendingPathComponent(uniqueName(preservingExtensionOf: filename))
+        let dest = stagingDirectory().appendingPathComponent(filename)
         do {
             try FileManager.default.copyItem(at: url, to: dest)
         } catch {
@@ -234,7 +236,7 @@ enum CoordinatorChatImageStaging {
 
     static func stagePNG(_ image: NSImage, filename: String) -> CoordinatorChatDraftAttachment? {
         guard let data = pngData(from: image) else { return nil }
-        let dest = stagingDirectory().appendingPathComponent(uniqueName(preservingExtensionOf: filename))
+        let dest = stagingDirectory().appendingPathComponent(filename)
         do {
             try data.write(to: dest, options: .atomic)
         } catch {
@@ -263,17 +265,6 @@ enum CoordinatorChatImageStaging {
         return type.conforms(to: .image)
     }
 
-    private static func defaultPastedFilename(on pasteboard: NSPasteboard) -> String {
-        if pasteboard.data(forType: .png) != nil { return "pasted.png" }
-        return "pasted.png"
-    }
-
-    private static func uniqueName(preservingExtensionOf filename: String) -> String {
-        let ext = (filename as NSString).pathExtension
-        let suffix = ext.isEmpty ? "png" : ext
-        return "\(UUID().uuidString).\(suffix)"
-    }
-
     /// Tests write under `TEST_TMPDIR` (the sandbox's writable root). The
     /// running app uses the process temporary directory.
     static func writableRoot() -> URL {
@@ -285,6 +276,7 @@ enum CoordinatorChatImageStaging {
 
     private static func stagingDirectory() -> URL {
         let dir = writableRoot().appendingPathComponent(directoryName, isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(
             at: dir,
             withIntermediateDirectories: true,
@@ -295,18 +287,11 @@ enum CoordinatorChatImageStaging {
 
     @MainActor
     private static func loadFileURL(from provider: NSItemProvider) async -> URL? {
-        guard provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else { return nil }
+        guard provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+              provider.canLoadObject(ofClass: NSURL.self) else { return nil }
         let path: String? = await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                if let url = item as? URL {
-                    continuation.resume(returning: url.path)
-                } else if let data = item as? Data,
-                          let url = URL(dataRepresentation: data, relativeTo: nil)
-                {
-                    continuation.resume(returning: url.path)
-                } else {
-                    continuation.resume(returning: nil)
-                }
+            _ = provider.loadObject(ofClass: NSURL.self) { object, _ in
+                continuation.resume(returning: (object as? URL)?.path)
             }
         }
         return path.map { URL(fileURLWithPath: $0) }

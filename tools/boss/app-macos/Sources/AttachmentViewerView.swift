@@ -86,11 +86,6 @@ enum AttachmentImageCache {
         thumbnail(at: url, maxPixelSize: maxPixelSize, key: .file(url, maxPixelSize: maxPixelSize))
     }
 
-    /// The full-resolution image at `url`, cached by file path.
-    static func fullImage(at url: URL) -> NSImage? {
-        fullImage(at: url, identity: "path:\(url.standardizedFileURL.path)")
-    }
-
     /// The full-resolution image for `attachment`, cached by content
     /// digest. Used by the detail pane, where a large image is legitimately
     /// wanted at full size — but only decoded once, not on every re-render.

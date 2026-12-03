@@ -1149,9 +1149,9 @@ extension EngineClient {
     func parseCoordinatorChatAttachmentRejection(_ payload: [String: Any]) -> CoordinatorChatAttachmentRejection? {
         guard let index = parseCoordinatorInt(payload["attachment_index"]),
               index >= 0,
-              let reasonPayload = payload["reason"] as? [String: Any],
-              let reason = parseCoordinatorChatAttachmentRejectionReason(reasonPayload)
+              let reasonPayload = payload["reason"] as? [String: Any]
         else { return nil }
+        let reason = parseCoordinatorChatAttachmentRejectionReason(reasonPayload) ?? .unknown
         return CoordinatorChatAttachmentRejection(attachmentIndex: index, reason: reason)
     }
 
@@ -1183,7 +1183,7 @@ extension EngineClient {
             }
             return .invalidDimensions(maxDimension: maxDimension)
         default:
-            return nil
+            return .unknown
         }
     }
 }

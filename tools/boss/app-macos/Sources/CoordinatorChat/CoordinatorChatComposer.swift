@@ -21,6 +21,12 @@ struct CoordinatorChatComposer: View {
             }
             .padding(.horizontal, 10)
             .padding(.top, model.draftAttachments.isEmpty ? 0 : 8)
+            if let message = model.draftAttachmentLimitMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 10)
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 ZStack(alignment: .topLeading) {
                     CoordinatorChatComposerTextView(
@@ -218,18 +224,44 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
 final class CoordinatorChatComposerNSTextView: NSTextView {
     var imagePasteHandler: ((NSPasteboard) -> Void)?
 
+    var pasteboardProvider: () -> NSPasteboard = { .general }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(paste(_:)),
+           CoordinatorChatImageStaging.containsImage(pasteboardProvider()) {
+            return true
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if CoordinatorChatImageStaging.containsImage(sender.draggingPasteboard) { return .copy }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if CoordinatorChatImageStaging.containsImage(sender.draggingPasteboard) { return .copy }
+        return super.draggingUpdated(sender)
+    }
+
     override func paste(_ sender: Any?) {
-        let pasteboard = NSPasteboard.general
+        let pasteboard = pasteboardProvider()
         if CoordinatorChatImageStaging.containsImage(pasteboard) {
             imagePasteHandler?(pasteboard)
             // Mixed paste of image plus typed text still inserts the text.
             // Image-only paste (a screenshot, a Finder file) must not also
             // insert a path or a graphic into the composer.
-            if pasteboard.string(forType: .string) == nil {
+            if CoordinatorChatImageStaging.containsOnlyImageFiles(pasteboard)
+                || pasteboard.string(forType: .string) == nil {
                 return
             }
         }
         super.paste(sender)
+    }
+
+    override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if CoordinatorChatImageStaging.containsImage(sender.draggingPasteboard) { return true }
+        return super.prepareForDragOperation(sender)
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {

@@ -328,6 +328,153 @@ final class CoordinatorChatAttachmentTests: XCTestCase {
         XCTAssertEqual(model.draftAttachments.count, 8)
     }
 
+    @MainActor
+    func testPNGOnlyPasteValidatesAndReachesTextViewHandler() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setData(try pngData(), forType: .png)
+        let view = CoordinatorChatComposerNSTextView()
+        view.isRichText = false
+        view.importsGraphics = false
+        view.pasteboardProvider = { board }
+        var staged: [CoordinatorChatDraftAttachment] = []
+        view.imagePasteHandler = {
+            staged = CoordinatorChatImageStaging.ingest(from: $0, remaining: 8)
+        }
+        let item = NSMenuItem(title: "Paste", action: #selector(NSTextView.paste(_:)), keyEquivalent: "v")
+        XCTAssertTrue(view.validateUserInterfaceItem(item))
+        view.paste(nil)
+        XCTAssertEqual(staged.count, 1)
+        XCTAssertEqual(view.string, "")
+        CoordinatorChatImageStaging.removeIfStaged(staged)
+        let drag = ImageDragInfo(pasteboard: board)
+        XCTAssertEqual(view.draggingEntered(drag), .copy)
+        XCTAssertEqual(view.draggingUpdated(drag), .copy)
+        XCTAssertTrue(view.prepareForDragOperation(drag))
+        XCTAssertTrue(view.performDragOperation(drag))
+        XCTAssertEqual(staged.count, 1)
+        CoordinatorChatImageStaging.removeIfStaged(staged)
+    }
+
+    @MainActor
+    func testFinderFileClipboardDoesNotStageIconsOrInsertImageFilenames() throws {
+        for isImage in [false, true] {
+            let url = isImage ? try writePNG(named: "finder.png") :
+                CoordinatorChatImageStaging.writableRoot().appendingPathComponent("notes.txt")
+            if !isImage { try Data("notes".utf8).write(to: url) }
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            board.writeObjects([url as NSURL])
+            board.setString(url.lastPathComponent, forType: .string)
+            let image = try XCTUnwrap(NSImage(data: pngData()))
+            board.setData(image.tiffRepresentation, forType: .tiff)
+            XCTAssertEqual(CoordinatorChatImageStaging.containsImage(board), isImage)
+            let staged = CoordinatorChatImageStaging.ingest(from: board, remaining: 8)
+            XCTAssertEqual(staged.count, isImage ? 1 : 0)
+            XCTAssertEqual(staged.first?.fileURL.lastPathComponent, isImage ? url.lastPathComponent : nil)
+            if isImage {
+                let view = CoordinatorChatComposerNSTextView()
+                view.pasteboardProvider = { board }
+                var handled = false
+                view.imagePasteHandler = { _ in handled = true }
+                view.paste(nil)
+                XCTAssertTrue(handled)
+                XCTAssertEqual(view.string, "")
+            }
+            CoordinatorChatImageStaging.removeIfStaged(staged)
+        }
+    }
+
+    @MainActor
+    func testRejectionPreservesPopulatedDraftAndBlocksOversizedSend() throws {
+        let (model, wire) = makeLiveModel()
+        let image = try XCTUnwrap(NSImage(data: pngData()))
+        let sent = try (0..<8).map { _ in
+            try XCTUnwrap(CoordinatorChatImageStaging.stagePNG(image, filename: "sent.png"))
+        }
+        let pasted = try XCTUnwrap(CoordinatorChatImageStaging.stagePNG(image, filename: "new.png"))
+        defer { CoordinatorChatImageStaging.removeIfStaged(sent + [pasted]) }
+        model.draftAttachments = sent
+        XCTAssertTrue(model.submitDraft())
+        model.draftAttachments = [pasted]
+        model.apply(.attachmentsRejected(clientMessageId: "client-1", rejections: [
+            CoordinatorChatAttachmentRejection(attachmentIndex: 99, reason: .fileAccess),
+        ]), requestId: "send-1")
+        XCTAssertEqual(model.draftAttachments.map(\.id), (sent + [pasted]).map(\.id))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pasted.fileURL.path))
+        XCTAssertEqual(model.draftAttachments.prefix(8).map(\.rejection), Array(repeating: .unknown, count: 8))
+        XCTAssertFalse(model.canSubmitDraft)
+        XCTAssertNotNil(model.draftAttachmentLimitMessage)
+        XCTAssertFalse(model.submitDraft())
+        XCTAssertEqual(wire.sends.count, 1)
+        model.removeDraftAttachment(id: pasted.id)
+        XCTAssertTrue(model.canSubmitDraft)
+        XCTAssertNil(model.draftAttachmentLimitMessage)
+        XCTAssertTrue(model.submitDraft())
+    }
+
+    @MainActor
+    func testStopRestoresMoreThanEightImagesAndPreservesOutgoingNames() throws {
+        let (model, _) = makeLiveModel(phase: .working)
+        let url = try writePNG(named: "queued.png")
+        for batch in 1...2 {
+            model.draftAttachments = (0..<5).map { index in
+                CoordinatorChatDraftAttachment(
+                    id: "\(batch)-\(index)", fileURL: url,
+                    filename: "original-\(batch)-\(index).png", isStaged: false
+                )
+            }
+            XCTAssertTrue(model.submitDraft())
+            model.apply(.sent(clientMessageId: "client-\(batch)"), requestId: "send-\(batch)")
+        }
+        XCTAssertTrue(model.requestStop())
+        model.apply(.cancelled(returnedToComposer: (1...2).map { batch in
+            CoordinatorChatReturnedDraft(clientMessageId: "client-\(batch)", text: "", images: (0..<5).map { index in
+                CoordinatorChatMessageImage(
+                    path: "images/\(batch)-\(index).image", mimeType: "image/png",
+                    filename: "engine-uuid.png", byteLen: 12, pixelWidth: 16, pixelHeight: 10
+                )
+            })
+        }), requestId: "cancel-1")
+        XCTAssertEqual(model.draftAttachments.count, 10)
+        XCTAssertEqual(model.draftAttachments.map(\.filename), (1...2).flatMap { batch in
+            (0..<5).map { "original-\(batch)-\($0).png" }
+        })
+        XCTAssertTrue(model.outgoing.isEmpty)
+        XCTAssertFalse(model.canSubmitDraft)
+    }
+
+    @MainActor
+    func testDroppedFileProviderPreservesOriginalFilename() async throws {
+        let url = try writePNG(named: "provider.png")
+        let attachments = await CoordinatorChatImageStaging.ingest(
+            providers: [NSItemProvider(object: url as NSURL)], remaining: 8
+        )
+        defer { CoordinatorChatImageStaging.removeIfStaged(attachments) }
+        XCTAssertEqual(attachments.count, 1)
+        XCTAssertEqual(attachments.first?.filename, url.lastPathComponent)
+        XCTAssertEqual(attachments.first?.fileURL.lastPathComponent, url.lastPathComponent)
+    }
+
+    @MainActor
+    func testImageProviderWithWebURLUsesImageRepresentation() async throws {
+        let image = try XCTUnwrap(NSImage(data: pngData()))
+        let provider = NSItemProvider(object: image)
+        provider.registerObject(NSURL(string: "https://example.com/image.png")!, visibility: .all)
+        let attachments = await CoordinatorChatImageStaging.ingest(providers: [provider], remaining: 8)
+        defer { CoordinatorChatImageStaging.removeIfStaged(attachments) }
+        XCTAssertEqual(attachments.count, 1)
+        XCTAssertEqual(attachments.first?.filename, "pasted.png")
+    }
+
+    @MainActor
+    func testUnknownRejectionReasonIsRetained() {
+        let client = EngineClient(socketPath: "/tmp/unused-chat-rejection.sock")
+        XCTAssertEqual(client.parseCoordinatorChatAttachmentRejection([
+            "attachment_index": 0, "reason": ["type": "future_reason"],
+        ])?.reason, .unknown)
+    }
+
     // MARK: - Helpers
 
     @MainActor
@@ -418,4 +565,36 @@ final class CoordinatorChatAttachmentTests: XCTestCase {
         try pngData().write(to: url)
         return url
     }
+}
+
+/// Supplies an image-only drag to the actual AppKit destination overrides.
+@MainActor
+private final class ImageDragInfo: NSObject, NSDraggingInfo {
+    let draggingPasteboard: NSPasteboard
+    var draggingDestinationWindow: NSWindow? { nil }
+    var draggingSourceOperationMask: NSDragOperation { .copy }
+    var draggingLocation: NSPoint { .zero }
+    var draggedImageLocation: NSPoint { .zero }
+    nonisolated var draggedImage: NSImage? { nil }
+    var draggingSource: Any? { nil }
+    var draggingSequenceNumber: Int { 1 }
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+
+    init(pasteboard: NSPasteboard) {
+        draggingPasteboard = pasteboard
+    }
+
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    nonisolated override func namesOfPromisedFilesDropped(atDestination dropDestination: URL) -> [String]? { nil }
+    func resetSpringLoading() {}
+    func enumerateDraggingItems(
+        options enumOpts: NSDraggingItemEnumerationOptions,
+        for view: NSView?,
+        classes classArray: [AnyClass],
+        searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+        using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
+    ) {}
 }

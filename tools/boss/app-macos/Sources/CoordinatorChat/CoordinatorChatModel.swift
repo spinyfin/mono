@@ -761,7 +761,12 @@ final class CoordinatorChatModel: ObservableObject {
     var canSend: Bool { sendUnavailableReason == nil }
 
     var canSubmitDraft: Bool {
-        canSend && (!Self.isBlank(draft) || !draftAttachments.isEmpty)
+        canSend && draftAttachmentLimitMessage == nil && (!Self.isBlank(draft) || !draftAttachments.isEmpty)
+    }
+
+    var draftAttachmentLimitMessage: String? {
+        guard draftAttachments.count > CoordinatorChatImagePaths.maxAttachments else { return nil }
+        return "Too many images (max \(CoordinatorChatImagePaths.maxAttachments)). Remove images before sending."
     }
 
     var statusSummary: CoordinatorChatStatusSummary {
@@ -811,7 +816,8 @@ final class CoordinatorChatModel: ObservableObject {
     /// when the chat backend is not live or the request could not be written.
     @discardableResult
     func send(text: String, attachments: [CoordinatorChatDraftAttachment] = []) -> Bool {
-        guard canSend, !Self.isBlank(text) || !attachments.isEmpty else { return false }
+        guard canSend, attachments.count <= CoordinatorChatImagePaths.maxAttachments,
+              !Self.isBlank(text) || !attachments.isEmpty else { return false }
         let clientMessageId = makeClientMessageId()
         let sendGeneration = awaitingPostReconnectFetch ? nil : generation
         sendLedger.beginSend(
@@ -1051,11 +1057,19 @@ final class CoordinatorChatModel: ObservableObject {
         for returnedDraft in drafts {
             let outgoing = sendLedger.removeReturned(returnedDraft)
             var restored: [CoordinatorChatDraftAttachment] = []
-            for image in returnedDraft.images {
-                if let attachment = CoordinatorChatImagePaths.draftAttachment(
+            for (index, image) in returnedDraft.images.enumerated() {
+                if var attachment = CoordinatorChatImagePaths.draftAttachment(
                     from: image,
                     generation: generation
                 ) {
+                    if let outgoing, outgoing.attachments.indices.contains(index) {
+                        attachment = CoordinatorChatDraftAttachment(
+                            id: attachment.id,
+                            fileURL: attachment.fileURL,
+                            filename: outgoing.attachments[index].filename,
+                            isStaged: false
+                        )
+                    }
                     restored.append(attachment)
                 }
             }
@@ -1080,8 +1094,15 @@ final class CoordinatorChatModel: ObservableObject {
         guard let message = sendLedger.remove(clientMessageId: clientMessageId) else { return }
         draft = Self.prependingToDraft(message.text, to: draft)
         var restored = message.attachments
+        var placedRejection = false
         for rejection in rejections where restored.indices.contains(rejection.attachmentIndex) {
             restored[rejection.attachmentIndex].rejection = rejection.reason
+            placedRejection = true
+        }
+        if !placedRejection {
+            for index in restored.indices {
+                restored[index].rejection = .unknown
+            }
         }
         restoreDraftAttachments(restored, clearingRejections: false)
         publishOutgoing()
@@ -1100,11 +1121,6 @@ final class CoordinatorChatModel: ObservableObject {
             }
             : attachments
         draftAttachments = restored + draftAttachments
-        if draftAttachments.count > CoordinatorChatImagePaths.maxAttachments {
-            let overflow = Array(draftAttachments.suffix(from: CoordinatorChatImagePaths.maxAttachments))
-            draftAttachments = Array(draftAttachments.prefix(CoordinatorChatImagePaths.maxAttachments))
-            CoordinatorChatImageStaging.removeIfStaged(overflow)
-        }
     }
 
     /// If the socket dropped after Stop was sent and before its response
