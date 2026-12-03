@@ -189,8 +189,9 @@ APP="${PAYLOAD_STAGING}/Boss.app"
 # ── steps 1–2: codesign every Mach-O (inside-out), then the bundle ───────────
 # sign-boss-app.sh finds every Mach-O in the bundle itself, so a newly bundled
 # tool cannot be left out of a hand-kept list. It signs each one and then the
-# bundle with the hardened runtime and a secure timestamp, applies the
-# entitlements to the bundle only, and reads every signature back to check it
+# bundle with the hardened runtime and a secure timestamp, applies
+# app.entitlements to the bundle and adapter.entitlements (JIT) to the bundled
+# claude-agent-acp only, and reads every signature back to check it
 # is the stable Developer ID form. See design doc §Q2 "Order matters".
 
 # A miss here is a hard failure, not a skip: silently omitting the engine

@@ -470,18 +470,9 @@ async fn run_real_preflight(adapter_cmd: Option<&[String]>) -> Result<ChatPrefli
     })?;
     ensure_executable(&agent_host_bin, "boss-agent-host")?;
 
-    let engine_path = std::env::current_exe().context("resolving engine path for ACP adapter")?;
-    let workspace = std::env::var_os("BUILD_WORKSPACE_DIRECTORY").map(PathBuf::from);
-    let bin_dir = std::env::var_os(boss_engine_worker_bin::BOSS_BIN_DIR_ENV).map(PathBuf::from);
     let (adapter_program, adapter_args) = resolve_adapter_command(
         adapter_cmd,
-        boss_engine_worker_bin::ResolvePaths {
-            engine_path: &engine_path,
-            workspace_dir: workspace.as_deref(),
-            env_override: None,
-            boss_bin_dir: bin_dir.as_deref(),
-            stable_bin_dir: None,
-        },
+        boss_engine_worker_bin::resolve_claude_agent_acp_from_process,
     )?;
     ensure_executable(&adapter_program, "ACP adapter")?;
 
@@ -500,7 +491,7 @@ async fn run_real_preflight(adapter_cmd: Option<&[String]>) -> Result<ChatPrefli
 
 fn resolve_adapter_command(
     adapter_cmd: Option<&[String]>,
-    paths: boss_engine_worker_bin::ResolvePaths<'_>,
+    resolve_bundled: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<(PathBuf, Vec<String>)> {
     match adapter_cmd {
         Some(argv) => {
@@ -516,13 +507,7 @@ fn resolve_adapter_command(
             Ok((resolved, args.to_vec()))
         }
         None => {
-            let resolved = boss_engine_worker_bin::resolve_engine_binary(
-                DEFAULT_ADAPTER_PROGRAM,
-                "tools/boss/claude-agent-acp/claude-agent-acp",
-                paths,
-                true,
-            )
-            .ok_or_else(|| {
+            let resolved = resolve_bundled().ok_or_else(|| {
                 anyhow!(
                     "chat backend preflight failed: bundled ACP adapter `{DEFAULT_ADAPTER_PROGRAM}` was not found; \
                      reinstall Boss or set {COORDINATOR_ACP_ADAPTER_CMD_ENV} to an adapter command (>= 0.110.0)"

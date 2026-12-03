@@ -1012,7 +1012,7 @@ Estimated size: ~7 files / ~700 changed lines
 
 Effort hint: `medium`
 
-Dependencies: Handoff and engine prompts on the chat backend; Chat panel: image attachments
+Dependencies: Handoff and engine prompts on the chat backend; Chat panel: image attachments; Bundle a pinned adapter with Boss
 
 Scope: in-scope
 
