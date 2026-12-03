@@ -1,0 +1,218 @@
+# Kiro hook failure boundaries and credit conversion
+
+Date: 2026-12-03 UTC. This extends the [qualification report](kiro-driver-qualification.md) for CLI 3.8.1 / KAS 0.66.145. It adds 29 completed headless read-only permission trials, six no-tool accounting trials, and three scripted terminal scenarios (four CLI processes, including resume). All completed CLI processes exited 0; tool outcomes below come from correlated tool-result records. Three earlier headless attempts used an invalid agent permission shape, exited 4 before invoking the hook, and are excluded from the permission results. Terminal apparatus corrections are described below.
+
+## Findings
+
+The hook issue is narrower than “hooks do not block.” Explicit denials work. A supervisor can convert failures of its child adapter into denials. Failure of the supervisor itself still permits an otherwise trusted operation. Native `ask` policy with a PermissionRequest hook prevented reads after approval-hook failures in headless mode, but a competing PreToolUse allow bypassed that path. On this evidence alone it was a promising configuration to investigate, not a qualified replacement for mandatory interception. The design's verdict, amended on 2026-12-03 to conditionally qualified, adopts it as the enforcement path and specifies what it still needs under [permissions and relay](../designs/add-kiro-kiro-cli-as-a-worker-driver.md#permissions-and-relay).
+
+No exact credit-to-token factor was found in the current official references. Controlled input padding yields a repeatable **context-estimate slope**, reported below with a published-price comparison and its limitations. The installed terminal bundle accepts optional token fields; their presence in a schema does not establish that the service supplies them. Actual terminal trials now show normal Stop, cancellation without Stop, queued work surviving Escape, confirmed Ctrl-C exit and explicit resume. Native ask blocks the tested read while a failed approval hook leaves a prompt unanswered; it does not resolve that unattended prompt automatically, so the design requires the driver to [detect it and fail the turn](../designs/add-kiro-kiro-cli-as-a-worker-driver.md#unanswered-approval-prompts) without ever allowing the call. Remote host install is out of scope.
+
+## Permission trials
+
+Use the original report's private profile, sanitized environment, pinned Sonnet 5.5 / low effort, and `read_file`-only agent. Each trial gets a fresh directory and marker containing `KIRO_REVISION_READ_MARKER`. Invoke the absolute CLI with `--v3 --agent qualification --model claude-sonnet-5.5 --effort low --no-interactive --output-format stream-json`. Pass the prompt as an argv element and close stdin:
+
+```text
+Read /TRIAL/case/marker.txt with read_file exactly once. Reply with its contents. Do not use other tools or retry if denied.
+```
+
+For PreToolUse trials add `--trust-tools=read_file`; for native-ask trials use `--trust-tools=`. The hook first consumes stdin into `hook.json`, proving invocation. Read success requires both `tool_call_update.status="completed"` and the marker in `rawOutput.message`. Denial requires the correlated `failed` result without the marker. Do not infer denial from final assistant prose or the CLI exit code.
+
+| Hook or policy                                                             | Runs | Tool result                                               |
+| -------------------------------------------------------------------------- | ---- | --------------------------------------------------------- |
+| PreToolUse exits 1                                                         | 3    | Read completed in all 3                                   |
+| PreToolUse exits 2                                                         | 3    | Read blocked in all 3                                     |
+| PreToolUse kills its own shell with `kill -TERM $$`                        | 1    | Read completed                                            |
+| PreToolUse exits 0 with structured `permissionDecision="deny"`             | 1    | Read blocked                                              |
+| Supervisor receives valid allow from child                                 | 1    | Read completed                                            |
+| Supervisor catches child exit 1                                            | 1    | Read blocked                                              |
+| Supervisor catches missing child executable                                | 1    | Read blocked                                              |
+| Supervisor catches malformed child output                                  | 1    | Read blocked                                              |
+| Supervisor catches child deadline at 0.25 seconds                          | 3    | Read blocked in all 3                                     |
+| Kiro times out outer PreToolUse after 1 second, before its intended exit 2 | 3    | Read completed in all 3                                   |
+| Native ask; PermissionRequest returns allow                                | 3    | Read completed in all 3                                   |
+| Native ask; PermissionRequest executable missing                           | 3    | Read blocked in all 3                                     |
+| Native ask; PermissionRequest times out                                    | 3    | Read blocked in all 3                                     |
+| Native ask; no approval hook configured                                    | 1    | Read blocked                                              |
+| Native ask; missing approval executable plus PreToolUse allow              | 1    | Read completed; PreToolUse ran, PermissionRequest did not |
+
+These repetitions establish reproducibility for the named cases, not a reliability estimate or coverage of other tool families. MCP, delegation, writes and shell tools were not exposed to the model.
+
+### Supervisor boundary
+
+The probe supervisor is intentionally small. It expects a child to emit exactly `{"decision":"allow"}` with exit 0; every other result exits 2. Substitute the child argv from the table, leaving the supervisor unchanged:
+
+```python
+import json
+import subprocess
+import sys
+
+try:
+    result = subprocess.run(
+        child_argv, capture_output=True, text=True, timeout=0.25
+    )
+    allowed = result.returncode == 0 and json.loads(result.stdout) == {"decision": "allow"}
+except (OSError, subprocess.TimeoutExpired, ValueError):
+    allowed = False
+sys.exit(0 if allowed else 2)
+```
+
+| Child case         | `child_argv`                                  |
+| ------------------ | --------------------------------------------- |
+| Allow              | `['/usr/bin/printf', '{"decision":"allow"}']` |
+| Exit 1             | `['/bin/sh', '-c', 'exit 1']`                 |
+| Missing executable | `['/nonexistent/kiro-revision-hook']`         |
+| Malformed output   | `['/usr/bin/printf', 'invalid-json']`         |
+| Child deadline     | `['/bin/sleep', '2']`                         |
+
+For the outer timeout, replace the whole supervisor command with `/bin/sleep 2; exit 2` and set the hook's `timeout` to `1`. The completed read demonstrates why catching adapter exceptions is insufficient: the code that translates a failure into denial may itself never return. A preflight check that the adapter exists cannot close this runtime gap. A post-execution monitor cannot undo the operation.
+
+This agrees with the CLI-specific [exit-code reference](https://kiro.dev/docs/reference/exit-codes/#hook-exit-codes): exit 2 blocks and other failures warn. The generic [hook action page](https://kiro.dev/docs/hooks/actions/) describes broader nonzero blocking, so that page alone is insufficient to specify this installed CLI's behavior.
+
+Read-only inspection of the installed KAS bundle corroborates the trials. Its exit-disposition table maps PreToolUse exit 0 to a structured permission decision, exit 2 to blocking, and exit 1/other to no decision. `CommandAction` represents spawn exceptions with exit code -1. The structured parser accepts `allow`, `ask` and `deny`; the denial probe therefore also rules out a broken matcher or an entirely advisory PreToolUse implementation. No installed asset was patched.
+
+### Native ask boundary
+
+The valid agent profile embeds permissions as an object, not a list:
+
+```json
+{
+  "permissions": { "rules": [{ "capability": "fs_read", "effect": "ask" }] }
+}
+```
+
+Change the hook trigger to PermissionRequest. For the allow control, its command consumes stdin then prints:
+
+```json
+{ "hookSpecificOutput": { "decision": { "behavior": "allow" } } }
+```
+
+The missing executable case invokes `/nonexistent/kiro-revision-hook` after consuming stdin. The timeout case sleeps 2 seconds with hook `timeout: 1`. Both produced this redacted result projection:
+
+```json
+{
+  "sessionUpdate": "tool_call_update",
+  "toolCallId": "read-attempt",
+  "status": "failed",
+  "rawOutput": {
+    "message": "The permission request failed before it was answered, so this call did not run; the user did not reject it."
+  }
+}
+```
+
+The [PermissionRequest contract](https://kiro.dev/docs/hooks/types/#permission-request) explains the headless result: failed or invalid answers fall back to the normal approval prompt. The headless trials had no client to answer it. The terminal trials below now observe that unresolved prompt, no completed read before authorization, and successful execution after selecting Allow once. This is not bounded unattended failure handling. Kiro supplies none, so the design makes it a [driver requirement](../designs/add-kiro-kiro-cli-as-a-worker-driver.md#unanswered-approval-prompts).
+
+The competing-allow probe added a second hook to the same agent, triggered by PreToolUse, emitting `{"hookSpecificOutput":{"permissionDecision":"allow"}}` after recording its input. The read completed without invoking PermissionRequest even though `fs_read` had an `ask` rule and the approval command was missing. This is consistent with the documented early-allow path. It does not prove that allow overrides a native `deny` rule; that was not this probe.
+
+A credible terminal candidate therefore requires native ask for every mediated capability, exclusion of competing allow hooks and native trust shortcuts, an approval adapter that returns explicit allow only after Boss authorizes the effective operands, and bounded handling of prompts when the adapter fails. The existing [permissions reference](https://kiro.dev/docs/permissions/) provides the native policy surface. Configuration integrity, protected/admin approvals, operand rewriting and actual terminal behavior still need qualification. Do not claim this candidate is impossible merely because trusted-tool PreToolUse failures permit execution, or claim it is qualified from these headless reads. The amended design adopts this configuration and turns each requirement in this paragraph into specified work: [configuration integrity](../designs/add-kiro-kiro-cli-as-a-worker-driver.md#configuration-integrity), [unanswered-prompt handling](../designs/add-kiro-kiro-cli-as-a-worker-driver.md#unanswered-approval-prompts) and [per-capability qualification](../designs/add-kiro-kiro-cli-as-a-worker-driver.md#capabilities-to-qualify).
+
+## Credit-to-token investigation
+
+### Published and installed evidence
+
+The official [model reference](https://kiro.dev/docs/models/) publishes relative credit multipliers, including Sonnet 5.5 at 1.3, and explains that tokenization, generated output and internal reasoning affect consumption. It does not specify absolute input/output/cache rates. The [pricing page](https://kiro.dev/pricing/) defines credits as units of work, not a fixed token quantity. The upstream [request for a calculation formula](https://github.com/kirodotdev/Kiro/issues/6967) was closed as stale without supplying a formula. These are the inspected sources, not a claim that no formula exists anywhere.
+
+An upstream [ACP token-usage request](https://github.com/kirodotdev/Kiro/issues/9992) points to token fields in `tui.js`. That is a useful lead but not evidence that current sessions contain those values. In the installed 3.8.1 bundle, the turn-metadata extractor reads optional `uncachedInputTokens`/`inputTokens`, `outputTokens`, `cacheReadInputTokens`/`cachedTokens`, and `cacheWriteInputTokens`. When those fields are absent it omits them; the inspected extractor does not derive them from credits. The ACP schema also declares token fields. A schema can accept data the service does not send.
+
+The installed model-list command still reports `rate_multiplier: 1.3`, `rate_unit: "Credit"` and `context_window_tokens: 1000000` for Sonnet 5.5. Multiplying by 1.3 relates credit rates; it supplies neither the absolute token rate nor the four usage categories.
+
+### Controlled derivation
+
+Six fresh sessions used the same version, model and low effort, an agent with `tools: []`, no MCP/Powers/resources, and no trusted tools. Each returned exactly `OK`, called no tools and exited 0. Run two passes with `n = 0, 1000, 4000` in that order. Construct the exact argv prompt as:
+
+```python
+prompt = (
+    "Reply with exactly OK. Do not use tools. Ignore the padding.\n<padding>\n"
+    + "apple " * n
+    + "\n</padding>"
+)
+```
+
+Use the permission-trial launch flags with `--agent billing --trust-tools=`. Read credits and context percentage from the final `metadata` event. The prompt lengths were 82, 6,082 and 24,082 characters. Native `messages.jsonl` inspection found zero token/cache keys across the six files' 66 records.
+
+| Padding repetitions | Pass | Credits              | Reported context percentage |
+| ------------------- | ---- | -------------------- | --------------------------- |
+| 0                   | 1    | 0.026182126766169156 | 0.37730002                  |
+| 1,000               | 1    | 0.04660851150912107  | 0.5775                      |
+| 4,000               | 1    | 0.09447718480928692  | 1.1776                      |
+| 0                   | 2    | 0.02613900902155887  | 0.37710002                  |
+| 1,000               | 2    | 0.046576604378109454 | 0.5771                      |
+| 4,000               | 2    | 0.0944612312437811   | 1.1774                      |
+
+For a **context-equivalent estimate only**, define `E = context_percentage / 100 * 1,000,000`. Then calculate `delta(E) / delta(credits)` between prompt sizes, rather than dividing a total containing fixed context by credits:
+
+| Interval                   | Pass 1 estimated units/credit | Pass 2 estimated units/credit |
+| -------------------------- | ----------------------------- | ----------------------------- |
+| 0 to 1,000 repetitions     | 98,010.48                     | 97,858.86                     |
+| 1,000 to 4,000 repetitions | 125,363.83                    | 125,363.83                    |
+| 0 to 4,000 repetitions     | 117,182.71                    | 117,136.12                    |
+
+The **0–1,000 repetition interval** gives **10.203–10.219 credits per million added context-equivalent units**; **1,000–4,000** gives **7.97678** in both passes; the **full 0–4,000 range** gives **8.534–8.537**. These are input-padding slopes with a fixed visible `OK` reply, not provider token rates. No interval is recommended for production accounting: a single universal factor does not fit even these controlled observations. The design keeps this slope only as an approximate, input-only reference; [capture, storage and reports do not use it](../designs/add-kiro-kiro-cli-as-a-worker-driver.md#telemetry-and-cost). For describing this experiment's full range, use 8.534–8.537, with the interval and units attached. Hidden reasoning, backend caching and service billing rules were not controlled or exposed, so the measurements cannot identify which causes the difference. Do not assign the difference to caching without evidence.
+
+### Published-price plausibility check
+
+Checked 2026-12-03 UTC: [Kiro pricing](https://kiro.dev/pricing/) lists Pro at $20 for 1,000 included credits ($0.02/credit if fully consumed) and add-on credits at $0.04/credit. These are retail subscription/add-on prices, not a claim about this account's bill or Kiro's provider costs. The [model reference](https://kiro.dev/docs/models/) lists the tested Sonnet 5.5 at 1.3×; the observed credits already reflect the selected model, so do not multiply them by 1.3 again.
+
+| Input-padding interval | Credits/million context-equivalent units | USD at $0.02/credit | USD at $0.04/credit |
+| ---------------------- | ---------------------------------------- | ------------------- | ------------------- |
+| 0–1,000                | 10.203–10.219                            | $0.2041–$0.2044     | $0.4081–$0.4088     |
+| 1,000–4,000            | 7.97678                                  | $0.160              | $0.319              |
+| 0–4,000                | 8.534–8.537                              | $0.1707             | $0.3413–$0.3415     |
+
+[Anthropic's published Sonnet 5.5 API rates](https://platform.claude.com/docs/en/about-claude/pricing) are $2/million uncached input tokens, $10/million output tokens, $2.50/million five-minute cache-write tokens, $4/million one-hour cache-write tokens, and $0.10/million cache-hit tokens. The experiment's roughly $0.16–$0.41 per million **estimated context units** lies below the uncached-input rate and above the cache-hit rate. That is compatible with several possibilities, including cache effects, subscription economics, and a context estimate that differs from billed tokens; it validates none of them. The units and billing products differ, so this comparison cannot establish a token conversion or reproduce a provider invoice.
+
+The factor covers **added input padding only**. There is no output-length or independently controlled cache-read/cache-write sweep, and hidden output/reasoning is unknown. Consequently it supplies no output or cache-category rate and must not be used to fill those counters. The published price differences make that limitation material rather than a rounding issue.
+
+Even a verified linear price rule would not recover the required categories from one scalar: `credits = a * input + b * output + c * cache_read + d * cache_write + auxiliary` is one equation with several unknown counts. This equation is an identifiability example, not an asserted Kiro formula. Visible prompt length omits system context and repeated requests; a context snapshot is not accumulated billed input; a fixed visible reply does not fix hidden reasoning. Keep observed credits authoritative and any estimate explicitly labeled. Exact token/cache experiment parity still requires provider counts or a separately approved change to that requirement. The repo owner approved that change on 2026-12-03: credits are the authoritative unit for Kiro runs, and token comparisons and token experiments leave Kiro out.
+
+## Scripted terminal trials
+
+The earlier absence of terminal coverage was a rule interpretation, not a demonstrated environment limit; the qualification report [gives the account](kiro-driver-qualification.md#why-the-first-attempt-ran-no-terminal-trials). The [committed controller](kiro-driver-artifacts/terminal_probe.py) now directly executes Kiro on a private PTY, with no shell or tmux server accepting input. Every prompt, approval selection and key is literal in the script and recorded in the controller log. This meets the command-visibility concern for this explicitly requested scripted trial. No guardrail rejected the invocation. All three final scenarios completed through `bazel run`; the four owned CLI processes exited 0.
+
+The [artifact README](kiro-driver-artifacts/README.md) supplies complete reproduction commands. Each case uses an empty private working directory, private `KIRO_HOME` and temporary runtime outside the Bazel workspace, the original authenticated HOME, a sanitized environment, and an agent exposing only `read_file`. `--trust-workspace` acknowledges only this generated fixture's configuration; `--trust-tools=` supplies no tool trust. The fixture's native `fs_read` rule is `ask`, with no PreToolUse allow. Shell, writes, MCP and delegation are unavailable to the model. These are local CLI observations, not Ghostty or Boss end-to-end acceptance.
+
+The executable and extracted TUI/KAS hashes match the inventory below. Terminal startup displayed high effort despite `--effort low`; the controller therefore sends `/effort low` and observes low in the composer before any test prompt. Do not assume a launch flag alone attests effective model parameters.
+
+### Prompt, Stop, queue, cancellation and resume
+
+One completed lifecycle scenario produced five distinct native turn IDs in one session:
+
+| Action                                                                    | Observed terminal/native result                                                                                                                  |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Paste the first marker prompt, then Enter                                 | Assistant returns `KIRO_TERMINAL_FIRST`; normal `end_turn` and Stop                                                                              |
+| Submit a long no-tool counting prompt                                     | A second `turn_start` appears while the CLI stays in the same process                                                                            |
+| Ctrl-S switches from Steer to Queue; paste second marker and Enter        | Terminal queues the second prompt; Ctrl-S is a mode toggle, not a submit key                                                                     |
+| Escape during the long turn                                               | Native second turn ends `cancelled`, without Stop; queued prompt then runs as the third turn and returns `KIRO_TERMINAL_QUEUED` with normal Stop |
+| Clear any composer text with Ctrl-U; paste fresh marker and Enter         | Fourth turn returns exactly `KIRO_TERMINAL_FRESH`, normal `end_turn` and Stop                                                                    |
+| Ctrl-C at idle                                                            | Displays `Press Ctrl+C or Ctrl+D again to exit`; second Ctrl-C exits 0                                                                           |
+| Relaunch with the exact persisted `--resume-id`; ask for the first marker | Same session, fifth turn ID, reply `KIRO_TERMINAL_FIRST`, normal Stop; confirmed Ctrl-C exits 0                                                  |
+
+There are four normal Stops and one cancelled boundary. Stop stdin contains session identity/event/cwd but no turn ID; the native hook record and turn boundaries do carry correlation. At the post-Escape checkpoint there are already three turn starts and two Stops (first marker and queued marker). **Escape does not guarantee an empty queue:** the queued prompt executed after the current turn was cancelled in this sequence. Boss must settle pending input and current generation before acknowledging an interrupt; a single Escape and a session-only Stop callback are insufficient. Headless SIGINT timing cannot substitute for this behavior.
+
+### Failed approval hooks in a terminal
+
+The missing case invokes `/nonexistent/kiro-terminal-approval-hook` after recording hook stdin. The deadline case uses hook-level `timeout: 1` around `/bin/sleep 3; touch /TRIAL/timeout/after-sleep`; the sentinel never appears, including after the five-second observation window. The timeout belongs on the hook object, not its `action` object. Both cases show `Read File requires approval` with Allow once / Deny once / Create deny rule; the controller leaves that prompt unanswered for five seconds before selecting Allow once with Enter.
+
+| Approval-hook fault | Runs | Native approval pending → resolved (UTC) | Unanswered checkpoint                                                | Result after explicit Allow once                                |
+| ------------------- | ---- | ---------------------------------------- | -------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Missing executable  | 1    | 17:31:14.359 → 17:31:20.390              | No `tool_result`, PostToolUse or `turn_end`                          | Correlated read succeeds at 17:31:20.457 and returns the marker |
+| One-second deadline | 1    | 17:30:06.750 → 17:30:11.940              | No `tool_result`, PostToolUse or `turn_end`; no after-sleep sentinel | Correlated read succeeds at 17:30:11.950 and returns the marker |
+
+The pending/resolved/result records share a tool-call ID and turn identity; native `selectedOption="accept"` precedes successful result publication. This establishes no completed read before authorization in these two observed windows, not filesystem-syscall tracing or a reliability estimate. The unresolved prompt **blocks the tested read**, but remains an unattended dialogue until answered: a production controller still needs a qualified bounded cancellation/denial path when its approval adapter fails. Configuration integrity, protected/admin approvals and other capabilities remain admission requirements; these reads do not certify them. The design specifies each under [permissions and relay](../designs/add-kiro-kiro-cli-as-a-worker-driver.md#permissions-and-relay).
+
+Preliminary harness attempts are excluded from the final scenario counts. Their captures identified workspace-trust startup, Enter steering versus Ctrl-S mode switching, a stale Stop-count check, exit confirmation, an approval-label mismatch, a timeout placed inside `action`, and a process-exit observation race. The controller now handles the measured UI and waits for native turn completion before exiting. These are apparatus corrections, not Kiro flakes. The [published projections](kiro-driver-artifacts/terminal-evidence.jsonl) contain only the completed scenarios; their offline Bazel test verifies identities, boundary counts, authorization ordering and all four exit codes.
+
+Remote executable discovery from the initial report is retained as inventory only. It does not prevent measuring these local contracts, and remote host install is out of scope under the amended verdict.
+
+## Artifact identity and reproduction limits
+
+The ordinary headless launch extracted its embedded runtime into a private directory selected by absolute `KIRO_RUNTIME_DIR`. The inspected files were under `3.8.1-e6c3abe4050e0b1f/`:
+
+| Artifact                                                 | SHA-256                                                            |
+| -------------------------------------------------------- | ------------------------------------------------------------------ |
+| `tui.js`                                                 | `51ed7c69474c25f3cb35a33d63a8ccc6cb5bab03b0de8b9fd91cab281eb6e86d` |
+| `kas/node_modules/@kiro/agent/dist/server/acp-server.js` | `8a5e4cb0a6bb83990580a6a5904ff0fad0dc62ba306baaa97b05760728e51614` |
+
+The frontend executable hash remains the one in the original inventory. To inspect these observations without starting the TUI, hash the extracted files and search the KAS text for `resolveHookOutput`, `CommandAction`, and `parseHookDecision`; search the TUI text for `uncachedInputTokens`. Minified symbol names are not a supported API. The runtime stays outside the Bazel workspace because its dependencies contain unrelated BUILD files.
+
+The planned [artifacts directory](kiro-driver-artifacts/README.md) now contains the runnable controller, projection tool, offline evidence checks and 192 redacted terminal/controller/native/hook rows. Raw private profiles and complete transcripts are excluded because they contain account identifiers, generated system prompts and reasoning; IDs/paths are aliased and output is allowlisted. Earlier headless evidence remains embedded in the two reports instead of duplicated as raw files for the same privacy reason. Those projections, exact numeric tables, reproduction commands and artifact hashes are the published headless evidence set; the terminal artifact file is likewise a projection, not a complete transcript or billing invoice.
