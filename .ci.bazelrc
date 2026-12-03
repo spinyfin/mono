@@ -13,7 +13,11 @@
 # .buildkite/linux-agents-runbook.md, "Disk-cache GC sizing".
 build:ci --experimental_disk_cache_gc_max_size=3T
 build:ci --experimental_disk_cache_gc_max_age=60d
-build:ci --experimental_disk_cache_gc_idle_delay=5m
+# Disk-cache GC is an idle task. The CI server exits after
+# --max_idle_secs=300 (CI_BAZEL_MAX_IDLE_SECS) and does not wait for idle
+# tasks, so this delay must stay strictly below that TTL. 1m leaves about
+# four minutes for a GC pass; a new command interrupts the pass cleanly.
+build:ci --experimental_disk_cache_gc_idle_delay=1m
 
 # ==========================================
 # CI ENVIRONMENT OPTIMIZATIONS

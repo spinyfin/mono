@@ -101,11 +101,14 @@ sh_test(
 # Script-level test for the bazel startup options ci-env.sh and
 # mac-app-build-decide.sh share: the idle time, the per-OS startup rc file
 # when the checkout has one, and that neither script builds its own list.
+# Also that .ci.bazelrc's disk-cache GC idle delay is strictly less than
+# the idle time, so GC can finish before the server exits.
 sh_test(
     name = "bazel_startup_flags_test",
     size = "small",
     srcs = ["bazel_startup_flags_test.sh"],
     data = [
+        "//:.ci.bazelrc",
         "//.buildkite/steps:bazel-startup-flags.sh",
         "//.buildkite/steps:ci-env.sh",
         "//.buildkite/steps:mac-app-build-decide.sh",

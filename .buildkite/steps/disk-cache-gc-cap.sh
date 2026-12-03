@@ -17,10 +17,13 @@
 # cache is not the only thing on that filesystem: on Linux the Bazel output
 # bases (~10 GB each, one per agent on the host) and the repository cache share
 # it, and the GC only runs once the server has been idle for
-# --experimental_disk_cache_gc_idle_delay, so the cache can overshoot the cap by
-# whatever the builds in between wrote. Reserving 20% leaves headroom while
-# letting large dedicated cache disks retain more build outputs. A disk is
-# "too small" only when 80% of it rounds down to 0 GB; that is
+# --experimental_disk_cache_gc_idle_delay (1m in .ci.bazelrc). That delay
+# must stay strictly below CI_BAZEL_MAX_IDLE_SECS (5 minutes): Bazel's idle
+# shutdown does not wait for idle tasks, so a matching delay would start GC
+# at the same moment the server exits. The cache can therefore overshoot the
+# cap by whatever the builds in between wrote. Reserving 20% leaves headroom
+# while letting large dedicated cache disks retain more build outputs. A disk
+# is "too small" only when 80% of it rounds down to 0 GB; that is
 # a configuration error, not a host to size the cache for.
 #
 # Darwin's cache lives under /Volumes/<name>/... (an external volume). If that

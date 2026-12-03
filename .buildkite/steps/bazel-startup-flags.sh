@@ -18,6 +18,12 @@
 # builds default to 2 hours via `startup --max_idle_secs=7200` in the root
 # .bazelrc. CI passes the flag on the command line so it overrides that local
 # default; startup options can't be selected via --config.
+#
+# Disk-cache GC is an idle task scheduled after
+# --experimental_disk_cache_gc_idle_delay in .ci.bazelrc (1m). The server
+# does not wait for idle tasks when this TTL expires, so that delay must
+# stay strictly below this value or GC starts at the same moment the
+# server shuts down and never finishes.
 CI_BAZEL_MAX_IDLE_SECS=300
 
 # ci_bazel_startup_rc <os_type>
