@@ -635,7 +635,11 @@ impl WorkDb {
                 || super::review_batches::has_live_pre_merge_review_batch_in(&tx, &cycle_root)?
             {
                 tx.commit()?;
-                return Ok(ProviderLimitRequeue::OrphanedForRoleRecovery);
+                return Ok(if dead.status == ExecutionStatus::Orphaned {
+                    ProviderLimitRequeue::AlreadySettled
+                } else {
+                    ProviderLimitRequeue::OrphanedForRoleRecovery
+                });
             }
         }
 

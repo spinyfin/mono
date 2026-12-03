@@ -121,3 +121,78 @@ async fn raw_agy_tool_only_tail_is_activity_on_positive_retry() {
     assert!(nudged.is_empty());
     assert!(reaped.is_empty());
 }
+
+fn review_batch_input(cycle_root_id: &str) -> crate::work::ReviewBatchCreateInput {
+    crate::work::ReviewBatchCreateInput::builder()
+        .cycle_root_id(cycle_root_id)
+        .base_sha("base-sha")
+        .classification(
+            boss_protocol::ReviewClassification::builder()
+                .changed_files(vec!["tools/boss/engine/work-db/src/driver_exhaustion.rs".to_owned()])
+                .complexity_flags(vec![])
+                .has_production_code(true)
+                .metadata_missing(vec![])
+                .production_languages(vec![boss_protocol::ReviewLanguageBucket::Rust])
+                .profile(boss_protocol::ReviewProfile::Light)
+                .subsystem_buckets(vec!["tools/boss/engine".to_owned()])
+                .additions(8)
+                .deletions(1)
+                .build(),
+        )
+        .phase(boss_protocol::ReviewBatchPhase::PreMerge)
+        .pr_number(42)
+        .pr_url("https://github.com/example/repo/pull/42")
+        .target_sha("head-sha")
+        .build()
+}
+
+#[tokio::test]
+async fn quota_batch_member_is_orphaned_without_counting_a_resume() {
+    let (dir, db) = open_db();
+    let product_id = create_product(&db);
+    let root = create_active_chore(&db, &product_id, "review quota");
+    let crate::work::ReviewBatchDispatch::Created { batch, .. } = db
+        .create_pre_merge_review_batch(review_batch_input(&root), "https://github.com/example/repo")
+        .unwrap()
+    else {
+        panic!("expected a batch")
+    };
+    let member = db
+        .review_batch_members(&batch.id)
+        .unwrap()
+        .into_iter()
+        .find(|member| member.requested_driver == "claude")
+        .unwrap();
+    let exec_id = member.execution_id.unwrap();
+    let transcript = write_transcript(&dir, "batch.jsonl", &[QUOTA_LINE]);
+    db.start_execution_run_on_host(
+        &exec_id,
+        "worker-1",
+        "repo-1",
+        "lease-1",
+        "mono-agent-007",
+        "/tmp/mono-agent-007",
+        "local",
+    )
+    .unwrap();
+    db.set_run_transcript_path_if_unset(&exec_id, &transcript).unwrap();
+    db.force_started_at_for_test(&exec_id, boss_engine_utils::epoch_time::now_epoch_secs() - 600)
+        .unwrap();
+    let db = Arc::new(db);
+    let live = Arc::new(LiveWorkerStateRegistry::new());
+    let coordinator = make_coordinator(db.clone(), 2);
+    let worker_id = coordinator.worker_pool().claim_worker(&exec_id, None).await.unwrap();
+    let slot_id = boss_execution_contracts::slot_id_from_worker_id(&worker_id).unwrap();
+    register_idle_slot(&live, slot_id, &exec_id, &root);
+    let execution_count = db.list_executions(Some(&root)).unwrap().len();
+    let nudger = RecordingNudger::new();
+    let (outcome, sink, reaped) = run_pass(&db, &live, &coordinator, &nudger, &mut HashSet::new()).await;
+    assert_eq!(outcome.resumed, 0);
+    assert_eq!(outcome.escalated, 0);
+    assert_eq!(db.get_execution(&exec_id).unwrap().status, ExecutionStatus::Orphaned);
+    assert_eq!(db.list_executions(Some(&root)).unwrap().len(), execution_count);
+    assert_eq!(reaped, vec![exec_id]);
+    let events = sink.events().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].details["action"], "orphaned_for_role_recovery");
+}

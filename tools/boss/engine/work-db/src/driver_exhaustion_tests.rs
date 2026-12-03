@@ -876,6 +876,11 @@ fn provider_limit_on_a_batch_member_keeps_role_scoped_recovery() {
         db.get_execution(&execution_id).unwrap().status,
         ExecutionStatus::Orphaned
     );
+    assert!(matches!(
+        db.requeue_provider_limit(&execution_id, "codex", &quota(None), now(), "duplicate quota")
+            .unwrap(),
+        ProviderLimitRequeue::AlreadySettled
+    ));
     let rebound = db.review_batch_member_for_execution(&execution_id).unwrap().unwrap();
     assert_eq!(rebound.id, member.id);
     let ready_after = db
@@ -1139,6 +1144,48 @@ fn allocation_audit_records_the_exhausted_drivers_the_decision_skipped() {
                 .is_none_or(|text| !text.starts_with("claude: quota exhausted"))
         }),
         "the chosen driver was not exhausted; got {snapshot}"
+    );
+}
+
+#[test]
+fn allocation_audit_does_not_exclude_its_reserved_probe_after_split_change() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 0, 0, 100))
+        .unwrap();
+    let product = create_test_product(&db);
+    record_exhaustion(&db.connect().unwrap(), "agy", "failed", &quota(None), now() - 3600).unwrap();
+    let task = create_test_chore(&db, &product.id, "audit reserved probe");
+    let exec = create_ready_chore_execution(&db, &task.id);
+    assert_eq!(
+        db.claim_execution_for_dispatch(&exec.id).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+    assert_eq!(
+        db.list_driver_exhaustion().unwrap()["agy"]
+            .probe_execution_id
+            .as_deref(),
+        Some(exec.id.as_str())
+    );
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 50, 0, 50))
+        .unwrap();
+    db.refresh_execution_driver_decision(&exec.id).unwrap();
+    let raw: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT split_at_decision FROM execution_driver_decisions WHERE execution_id=?1",
+            [&exec.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        snapshot["exclusions"].as_array().unwrap().iter().all(|value| {
+            value
+                .as_str()
+                .is_none_or(|text| !text.starts_with("agy: quota exhausted"))
+        }),
+        "the reserved probe stays eligible; got {snapshot}"
     );
 }
 

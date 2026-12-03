@@ -202,8 +202,7 @@ fn load_and_reconcile_exhaustion(conn: &Connection) -> Result<BTreeMap<String, D
 }
 
 /// Drivers still usable for this probe, plus the subset of `drivers` that
-/// currently have an unexpired exhaustion entry (including a probe that is
-/// allowed through anyway).
+/// are excluded by an unexpired exhaustion entry. The probe owner stays available.
 pub(crate) struct AvailableDrivers<'a> {
     pub available: Vec<&'a str>,
     pub exhausted: Vec<String>,
@@ -216,21 +215,12 @@ pub(crate) fn available_drivers<'a>(
 ) -> Result<AvailableDrivers<'a>> {
     let entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let exhausted: Vec<String> = drivers
-        .iter()
-        .copied()
-        .filter(|driver| entries.get(*driver).is_some_and(|entry| entry.until_epoch_s > now))
-        .map(str::to_owned)
-        .collect();
-    let available: Vec<_> = drivers
-        .iter()
-        .copied()
-        .filter(|driver| {
-            entries.get(*driver).is_none_or(|entry| {
-                probe.is_some_and(|id| entry.probe_execution_id.as_deref() == Some(id)) || entry.until_epoch_s <= now
-            })
+    let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
+        entries.get(*driver).is_none_or(|entry| {
+            probe.is_some_and(|id| entry.probe_execution_id.as_deref() == Some(id)) || entry.until_epoch_s <= now
         })
-        .collect();
+    });
+    let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
         return Err(DriverAllocationWait {
             drivers: drivers.iter().map(|s| (*s).to_owned()).collect(),

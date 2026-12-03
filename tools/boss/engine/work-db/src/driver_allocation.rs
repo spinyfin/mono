@@ -49,9 +49,9 @@
 //! member's `requested_driver` with reason `pool`. Unbound reviewers and
 //! automation triage then dispatch on
 //! [`boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id`]'s fixed
-//! driver. Both checks run before the tasks-row lookup, so a pool-routed
-//! kind that previously reached the row path (and could record
-//! `default_no_override`) now records `pool`. See [`decide_execution_driver`]
+//! driver. Both checks run before the tasks-row lookup, so pool-routed
+//! kinds, including automation triage attached to a task, record `pool`.
+//! See [`decide_execution_driver`]
 //! for the full order.
 //!
 //! One thing allocation itself still declines, and it is not a claim about
@@ -540,9 +540,8 @@ pub fn pin_is_honourable(
 ///    records the member's `requested_driver` with reason `pool`.
 /// 2. If the execution kind dispatches on a pool with a fixed driver
 ///    (`pr_review`, `automation_triage`), record that pool driver. This
-///    check runs before the tasks-row lookup, so a pool-routed kind that
-///    previously fell through to `default_no_override` (for example
-///    automation triage on a tasks row) now records `pool`.
+///    check runs before the tasks-row lookup, so pool-routed kinds,
+///    including automation triage attached to a task, record `pool`.
 ///    [`boss_engine_storage_values::pool_policy::kind_always_dispatches_on_pool_driver`]
 ///    covers those kinds. Their `pool` decision names the driver the
 ///    worker actually runs on, matching what the events-socket resolver
@@ -570,10 +569,13 @@ pub fn pin_is_honourable(
 ///    instead of stalling at the spawn-time gate. Respecting a pin that
 ///    *does* clear the gate is also what makes the shipped default split
 ///    byte-for-byte behaviour-preserving for ordinary kinds.
-/// 5. Otherwise, place the work item's own id on the split's bucket line,
+/// 5. An honourable pin has already returned. A trimmed, non-empty
+///    `model_override` restricts candidates through [`eligible_drivers_for`]
+///    and `model_belongs_to_driver` before applying the split.
+/// 6. Otherwise, place the work item's own id on the split's bucket line,
 ///    renormalised over exactly the drivers eligible for the row's
 ///    [`TaskKind`] ([`eligible_drivers_for`]).
-/// 6. Not a `tasks` row at all — no override.
+/// 7. Not a `tasks` row at all — no override.
 ///
 /// Errors when the kind is unrecognised, no driver is eligible, or eligible
 /// drivers hold no share. Model, reasoning, and `launch_implemented()`

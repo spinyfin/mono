@@ -563,7 +563,7 @@ async fn process_state(
             crate::driver::format_quota_terminal_detail(driver_name, &signal)
         );
         match work_db.requeue_provider_limit(&execution_id, driver_name, &signal, now_epoch_secs, &reason) {
-            Ok(ProviderLimitRequeue::Requeued(_) | ProviderLimitRequeue::OrphanedForRoleRecovery) => {
+            Ok(ProviderLimitRequeue::Requeued(_)) => {
                 outcome.resumed += 1;
                 dispatch_events
                     .emit(
@@ -571,6 +571,18 @@ async fn process_state(
                             .with_work_item(&execution.work_item_id)
                             .with_details(serde_json::json!({"class": "provider_limit", "driver": driver_name,
                         "reset_epoch_s": signal.reset_epoch_s, "error": signal.provider_message})),
+                    )
+                    .await;
+                coordinator.kick();
+            }
+            Ok(ProviderLimitRequeue::OrphanedForRoleRecovery) => {
+                dispatch_events
+                    .emit(
+                        DispatchEvent::new(Stage::TransientRecovery, Outcome::Ok, &execution_id)
+                            .with_work_item(&execution.work_item_id)
+                            .with_details(serde_json::json!({"class": "provider_limit", "driver": driver_name,
+                                "action": "orphaned_for_role_recovery", "reset_epoch_s": signal.reset_epoch_s,
+                                "error": signal.provider_message})),
                     )
                     .await;
                 coordinator.kick();
