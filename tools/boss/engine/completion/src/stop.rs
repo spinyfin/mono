@@ -809,7 +809,7 @@ impl WorkerCompletionHandler {
                      declaration yet; declaration remains required — deferring proposal \
                      finalization",
                 );
-                return on_heap(|| self.await_run_done_declaration(&execution, &proposed_pr_url)).await;
+                return on_heap(|| self.await_run_done_declaration(&execution, &proposed_pr_url, true)).await;
             }
             let proposal_outcome = on_heap(|| {
                 self.finalize_pr_transition(
@@ -940,7 +940,7 @@ impl WorkerCompletionHandler {
                          declaration yet; declaration remains required — deferring staged \
                          finalization",
                     );
-                    return on_heap(|| self.await_run_done_declaration(&execution, &staged_url)).await;
+                    return on_heap(|| self.await_run_done_declaration(&execution, &staged_url, true)).await;
                 }
                 let staged_outcome = on_heap(|| {
                     self.finalize_pr_transition(
@@ -1432,7 +1432,7 @@ impl WorkerCompletionHandler {
                     return outcome;
                 }
                 if awaiting_declaration {
-                    return on_heap(|| self.await_run_done_declaration(&execution, &pr_url)).await;
+                    return on_heap(|| self.await_run_done_declaration(&execution, &pr_url, true)).await;
                 }
                 tracing::info!(
                     execution_id,
@@ -1563,7 +1563,7 @@ impl WorkerCompletionHandler {
                         return outcome;
                     }
                     if awaiting_declaration {
-                        return on_heap(|| self.await_run_done_declaration(&execution, &bound_pr_url)).await;
+                        return on_heap(|| self.await_run_done_declaration(&execution, &bound_pr_url, true)).await;
                     }
                     tracing::warn!(
                         execution_id, %bound_pr_url,
