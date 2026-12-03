@@ -94,8 +94,8 @@ fn coordinator_chat_turn_bursts_preserve_delivery_text_and_the_next_turn() {
     );
     drain(&mut queue);
 
-    // The operator queues a message behind the current turn. Only the later
-    // journalled prompt proves delivery; an Idle state cannot acknowledge it.
+    // A message queued behind the current turn is delivered only when its
+    // prompt is journalled; an Idle state cannot acknowledge it.
     reducer.apply_intent_record(&IntentRecord {
         seq: 1,
         ts_ms: 0,
