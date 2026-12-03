@@ -75,6 +75,8 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     let compactions: Int64?
     let experimentArms: String?
     var coordinatorContext: CoordinatorContextFigures? = nil
+    var toolCalls: ToolCallStats? = nil
+    var runToolCalls: RunToolCalls? = nil
 
     var sortName: String { name }
     var sortDriver: String { driver }
@@ -260,7 +262,8 @@ enum TokenUsageTree {
             measurement: group.measurement,
             children: children.isEmpty ? nil : children,
             inputConvention: convention(of: children),
-            calls: group.calls
+            calls: group.calls,
+            toolCalls: group.toolCalls
         )
     }
 
@@ -333,7 +336,8 @@ enum TokenUsageTree {
             firstCallContextTokens: nil,
             firstCallCacheWriteTokens: nil,
             compactions: nil,
-            experimentArms: nil
+            experimentArms: nil,
+            toolCalls: task.toolCalls
         )
     }
 
@@ -433,12 +437,14 @@ enum TokenUsageTree {
             firstCallContextTokens: nil,
             firstCallCacheWriteTokens: nil,
             compactions: nil,
-            experimentArms: execution.experimentArms
+            experimentArms: execution.experimentArms,
+            toolCalls: execution.toolCalls
         )
     }
 
     private static func runNode(_ run: RunUsageRow, execution: ExecutionUsageNode, path: String) -> TokenUsageTableNode {
         var node = baseRunNode(run, execution: execution, path: path)
+        node.runToolCalls = run.toolCalls
         if execution.kind == Self.coordinatorKind {
             node.coordinatorContext = CoordinatorContextFigures(
                 peakContextTokens: run.peakContextTokens,
@@ -750,7 +756,8 @@ enum TokenUsageTree {
         measurement: CostMeasurement,
         children: [TokenUsageTableNode]?,
         inputConvention: InputConvention?,
-        calls: CallStats? = nil
+        calls: CallStats? = nil,
+        toolCalls: ToolCallStats? = nil
     ) -> TokenUsageTableNode {
         let childList = children ?? []
         return TokenUsageTableNode(
@@ -810,7 +817,8 @@ enum TokenUsageTree {
             firstCallContextTokens: nil,
             firstCallCacheWriteTokens: nil,
             compactions: nil,
-            experimentArms: nil
+            experimentArms: nil,
+            toolCalls: toolCalls
         )
     }
 

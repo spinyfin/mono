@@ -46,6 +46,11 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case endReason = "end-reason"
     case captureBoundary = "capture-boundary"
     case inspector
+    case toolCounts = "tool-counts"
+    case toolBytes = "tool-bytes"
+    case toolTime = "tool-time"
+    case toolInspector = "tool-inspector"
+    case toolUnknown = "tool-unknown"
     /// Breakdown grouped by experiment arm for historical `batched_search` arms.
     case byArm = "by-arm"
     /// Breakdown grouped by experiment arm, then pipeline stage.
@@ -106,6 +111,7 @@ struct TokenUsageWindow: View {
     @EnvironmentObject private var chatModel: ChatViewModel
     @AppStorage("boss.tokenUsage.visible", store: BossDefaults.store) private var isOpen = false
 
+    @State private var toolColumns: TokenUsageColumnSet = .tokens
     @State private var tab: TokenUsageTab
     @State private var range: TokenUsageRangePreset
     @State private var customSince: Date
@@ -158,6 +164,12 @@ struct TokenUsageWindow: View {
 
     init(captureScene: TokenUsageCaptureScene? = nil) {
         self.captureScene = captureScene
+        switch captureScene {
+        case .toolCounts, .toolInspector, .toolUnknown: _toolColumns = State(initialValue: .toolCounts)
+        case .toolBytes: _toolColumns = State(initialValue: .toolBytes)
+        case .toolTime: _toolColumns = State(initialValue: .toolTime)
+        default: break
+        }
         let now = Date()
         if captureScene == .noExperiments {
             // Window covering only the pre-capture seed row (1784000000), before
@@ -182,6 +194,11 @@ struct TokenUsageWindow: View {
             _range = State(initialValue: .d7)
         }
         switch captureScene {
+        case .toolCounts, .toolBytes, .toolTime:
+            _groupPrimary = State(initialValue: .driver)
+            _groupSecondary = State(initialValue: nil)
+            _selectedExperiment = State(initialValue: nil)
+            _selectedComparisonTarget = State(initialValue: nil)
         case .grouped:
             _groupPrimary = State(initialValue: .driver)
             _groupSecondary = State(initialValue: .model)
@@ -371,6 +388,14 @@ struct TokenUsageWindow: View {
         if TokenUsageTree.mixesInputConventions(roots) {
             mixedConventionNote
         }
+        if toolColumns != .tokens {
+            Text("Groups, tasks and executions show averages over recorded runs; run rows show totals. Unknown means no measurement. ≈ marks approximate shell classification.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
         HSplitView {
             table
                 .opacity(chatModel.tokenUsage.error != nil && chatModel.tokenUsage.report != nil ? 0.55 : 1)
@@ -553,6 +578,14 @@ struct TokenUsageWindow: View {
                         .buttonStyle(.borderless)
                     }
                     Spacer()
+                    if tab == .breakdown {
+                        Picker("Columns", selection: $toolColumns) {
+                            ForEach(TokenUsageColumnSet.allCases) { columns in
+                                Text(columns.rawValue).tag(columns)
+                            }
+                        }
+                        .frame(width: 215)
+                    }
                     if chatModel.tokenUsage.loading || (tab == .overTime && chatModel.tokenUsageSeries.loading) {
                         ProgressView()
                             .controlSize(.small)
@@ -799,7 +832,16 @@ struct TokenUsageWindow: View {
 
     // MARK: - Table
 
+    @ViewBuilder
     private var table: some View {
+        if toolColumns != .tokens {
+            TokenUsageToolCallTable(nodes: roots, columns: toolColumns, selection: $selection)
+        } else {
+            tokenTable
+        }
+    }
+
+    private var tokenTable: some View {
         // SwiftUI's TableColumnBuilder accepts at most 10 columns per
         // buildBlock, so columns are split across four builder groups.
         Table(roots, children: \.children, selection: $selection, sortOrder: $sortOrder) {
@@ -1411,6 +1453,15 @@ struct TokenUsageWindow: View {
 
     private func applyCaptureSelection() {
         switch captureScene {
+        case .toolInspector, .toolUnknown:
+            let measured = captureScene == .toolInspector
+            if let run = TokenUsageTree.firstNode(in: roots, where: {
+                $0.kind == .run && (measured
+                    ? $0.runToolCalls?.waitWallGapMs != nil && $0.runToolCalls?.pollWallGapMs != nil
+                    : $0.runToolCalls == nil)
+            }) {
+                selection = [run.id]
+            }
         case .inspector:
             if let synthetic = TokenUsageTree.firstNode(in: roots, where: { $0.modelIsSynthetic && $0.kind == .run }) {
                 selection = [synthetic.id]
@@ -1752,6 +1803,8 @@ struct TokenUsageInspector: View {
 
     @ViewBuilder
     private var runInspector: some View {
+        TokenUsageToolCallInspector(calls: node.runToolCalls)
+        Divider()
         labeled("Status", node.status)
         labeled("Model", node.model)
         labeled("Host", node.hostId ?? "not recorded")

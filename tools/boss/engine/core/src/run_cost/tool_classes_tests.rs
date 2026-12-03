@@ -839,3 +839,33 @@ fn heredoc_bodies_are_not_classified_as_shell_commands() {
     let tab_stripped_heredoc = "cat > /tmp/pr.md <<-'END'\n\tgh pr checks 123\n\tEND\n";
     assert_eq!(classify_shell_command(tab_stripped_heredoc), ToolCallClass::Edit);
 }
+
+#[test]
+fn wait_wall_time_is_observed_not_inferred_from_requested_sleep() {
+    let transcript = format!(
+        "{}{}{}",
+        claude_call(
+            "2026-07-29T16:52:00Z",
+            "msg-wait",
+            "wait",
+            "Bash",
+            json!({"command": "sleep 30"})
+        ),
+        claude_result("2026-07-29T16:52:05Z", "wait", json!("interrupted")),
+        claude_call(
+            "2026-07-29T16:53:00Z",
+            "msg-unfinished",
+            "unfinished",
+            "Bash",
+            json!({"command": "sleep 60"})
+        ),
+    );
+    let summary = tool_calls_of(&transcript).unwrap();
+    assert_eq!(summary.wait.calls, 2);
+    assert_eq!(summary.wait_wall_gap_ms, Some(5_000));
+    assert_eq!(summary.poll_wall_gap_ms, None);
+    let missing = tool_calls_of(&claude_call("", "msg", "wait", "Bash", json!({"command": "sleep 30"}))).unwrap();
+    assert_eq!(missing.wait_wall_gap_ms, None);
+    let legacy = RunToolCalls::decode_json(r#"{"wait":{"calls":1,"result_bytes":0}}"#).unwrap();
+    assert_eq!(legacy.wait_wall_gap_ms, None);
+}

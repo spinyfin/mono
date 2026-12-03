@@ -1660,6 +1660,7 @@ fn tool_call_stats_average_only_over_runs_that_recorded_them_and_keep_nulls_null
             .shell_classes_approximate(true)
             .poll_requested_yield_ms(180_000)
             .poll_wall_gap_ms(66_000)
+            .wait_wall_gap_ms(12_000)
             .build(),
     );
     // Grok has NULL tool_calls_json: must stay NULL on the run row and never
@@ -1695,6 +1696,9 @@ fn tool_call_stats_average_only_over_runs_that_recorded_them_and_keep_nulls_null
     assert_eq!(overall.runs_with_poll_wall_gap, 1);
     assert_eq!(overall.poll_wall_gap_ms, 66_000);
     assert_eq!(overall.poll_wall_gap_ms_per_run, Some(66_000.0));
+    assert_eq!(overall.runs_with_wait_wall_gap, 1);
+    assert_eq!(overall.wait_wall_gap_ms, 12_000);
+    assert_eq!(overall.wait_wall_gap_ms_per_run, Some(12_000.0));
 
     // Tree nodes: root direct has Claude + Grok (1 recorded run), inclusive has all 3 (2 recorded runs).
     let root = &report.tasks[0];
@@ -1751,6 +1755,7 @@ fn a_recorded_zero_tool_calls_run_contributes_to_the_denominator_while_null_does
     assert_eq!(report.overall_tool_calls.file_read.calls_per_run, Some(0.0));
     assert_eq!(report.overall_tool_calls.poll_requested_yield_ms_per_run, None);
     assert_eq!(report.overall_tool_calls.poll_wall_gap_ms_per_run, None);
+    assert_eq!(report.overall_tool_calls.wait_wall_gap_ms_per_run, None);
 }
 
 // ── Wire shape ────────────────────────────────────────────────────────────
