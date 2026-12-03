@@ -298,3 +298,72 @@ fn run_records_includes_unmeasured_runs_without_a_tasks_row() {
         ]
     );
 }
+
+#[test]
+fn cost_row_mapping_preserves_every_owned_field_and_null() {
+    let conn = Connection::open_in_memory().unwrap();
+    let record: boss_engine_storage_values::CostRunRecord = conn
+        .query_row(
+            "SELECT 'run-a', 'exec-a', 'task-a', 'Work name', 'task_implementation',
+                    'completed', 'orphaned', 100, 42, 'model-a', 'high', 'medium',
+                    0, 11, 12, 5, 7, 13, 14, 99, 'grok', NULL, 2, 80, 60, 1, 'launch-model', 120",
+            [],
+            map_cost_run_record,
+        )
+        .unwrap();
+    let builder: boss_engine_storage_values::CostRunRecordBuilder =
+        boss_engine_storage_values::CostRunRecord::builder();
+    let expected = builder
+        .run_id("run-a")
+        .execution_id("exec-a")
+        .work_item_id("task-a")
+        .work_item_name("Work name")
+        .execution_kind("task_implementation")
+        .execution_status("completed")
+        .run_status("orphaned")
+        .created_at_epoch_s(100)
+        .work_item_short_id(42)
+        .model("model-a")
+        .reasoning("high")
+        .effort_level("medium")
+        .input_tokens(0)
+        .output_tokens(11)
+        .cache_creation_tokens(12)
+        .cache_creation_5m_tokens(5)
+        .cache_creation_1h_tokens(7)
+        .cache_read_tokens(13)
+        .agent_active_ms(14)
+        .started_at_epoch_s(99)
+        .driver("grok")
+        .rounds(2)
+        .peak_context_tokens(80)
+        .first_call_context_tokens(60)
+        .compactions(1)
+        .execution_model("launch-model")
+        .finished_at_epoch_s(120)
+        .build();
+    assert_eq!(record, expected);
+
+    let absent = conn
+        .query_row(
+            "SELECT 'run-a', 'exec-a', 'task-a', NULL, 'task_implementation',
+                    'completed', 'orphaned', 100, NULL, NULL, NULL, NULL,
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL",
+            [],
+            map_cost_run_record,
+        )
+        .unwrap();
+    assert_eq!(
+        absent,
+        CostRunRecord::builder()
+            .run_id("run-a")
+            .execution_id("exec-a")
+            .work_item_id("task-a")
+            .execution_kind("task_implementation")
+            .execution_status("completed")
+            .run_status("orphaned")
+            .created_at_epoch_s(100)
+            .build(),
+        "a run with no task keeps a NULL name"
+    );
+}

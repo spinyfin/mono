@@ -111,7 +111,7 @@ pub(super) use crate::types::WorkRun;
 pub(super) use crate::types::WorkerContextBundle;
 pub(super) use crate::types::WorkerProposal;
 
-pub(crate) fn default_pool_size() -> i64 {
+pub(super) fn default_pool_size() -> i64 {
     1
 }
 
@@ -121,7 +121,7 @@ pub(crate) fn default_pool_size() -> i64 {
 /// interrupting behaviour rather than the old wait-for-a-boundary one. That
 /// direction is deliberate: the boundary-only path is the one that silently
 /// lost probes, so an unspecified request must not opt into it by accident.
-pub(crate) fn default_probe_interrupt() -> bool {
+pub(super) fn default_probe_interrupt() -> bool {
     true
 }
 pub(super) use crate::types::WorkerTierDenial;
