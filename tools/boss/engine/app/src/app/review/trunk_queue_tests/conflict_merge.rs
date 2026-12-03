@@ -447,10 +447,7 @@ async fn an_untyped_refusal_only_releases_a_deferred_conflict() {
 
     assert_resolving(press_merge(&state, &deferred).await);
     let deferred_task = chore(&state, &deferred);
-    assert_eq!(
-        deferred_task.merge_queue_state.as_deref(),
-        Some("resolving_conflicts")
-    );
+    assert_eq!(deferred_task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
     let detail = deferred_task.merge_queue_detail.expect("a status label");
     assert!(detail.contains("Resolving conflicts with main"), "{detail}");
     let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();

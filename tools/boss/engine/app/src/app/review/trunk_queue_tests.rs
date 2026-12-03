@@ -126,8 +126,8 @@ async fn merge_preflight_failures_are_plain_language() {
 }
 
 mod auto_merge_disabled;
-mod plain_refusals;
 mod conflict_merge;
+mod plain_refusals;
 
 use std::time::Duration;
 
