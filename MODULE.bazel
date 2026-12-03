@@ -115,6 +115,13 @@ host_claude_repository = use_repo_rule(
 
 host_claude_repository(name = "host_claude")
 
+host_grok_repository = use_repo_rule(
+    "//tools/test-sandbox:repositories.bzl",
+    "host_grok_repository",
+)
+
+host_grok_repository(name = "host_grok")
+
 codex_probe_runtime_repository = use_repo_rule(
     "//tools/test-sandbox:repositories.bzl",
     "codex_probe_runtime_repository",

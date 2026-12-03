@@ -2040,3 +2040,58 @@ fn worker_output_directive_is_delivered_as_a_rules_argument() {
     );
     assert_eq!(treated, expected);
 }
+
+#[test]
+fn treated_commands_preserve_directives_when_permissions_are_merged() {
+    use crate::{AgentDriver, CodexDriver, WorkerKind};
+    let directive = "Quiet; it's \"quoted\". $HOME `tick` --sandbox bogus --deny bogus -m fake < input\nnext";
+    let request = SpawnRequest {
+        model: "model",
+        effort: None,
+        settings_path: None,
+        non_opus_auto_mode: false,
+        permission_mode_override: None,
+        run_id: Some("directive-permissions"),
+    };
+    let options = LaunchOptions {
+        worker_output_directive: Some(directive),
+        ..LaunchOptions::default()
+    };
+    let workspace = Path::new("/tmp/workspace");
+    let cases = [
+        (
+            CodexDriver::default()
+                .spawn_invocation_with_options(request, &options)
+                .command,
+            crate::codex::codex_sandbox_extra_args(WorkerKind::Standard, true),
+        ),
+        (
+            crate::grok::build_grok_pane_command_with_options(&request, workspace, "session", &options),
+            permissions::extra_args(WorkerKind::Standard, None, workspace, false),
+        ),
+    ];
+    for (command, extras) in cases {
+        assert!(!extras.is_empty());
+        let merged = crate::apply_permission_extra_args(&command, &extras);
+        let argv = |line: &str| {
+            let output = std::process::Command::new("python3")
+                .args([
+                    "-c",
+                    "import json,shlex,sys; print(json.dumps(shlex.split(sys.argv[1])))",
+                    line,
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            serde_json::from_slice::<Vec<String>>(&output.stdout).unwrap()
+        };
+        let mut expected = argv(&command);
+        expected.extend(extras);
+        // Insertion position may differ, but every original argument and
+        // every permission value must remain a separate, intact argument.
+        expected.sort();
+        let mut actual = argv(&merged);
+        actual.sort();
+        assert_eq!(actual, expected, "{merged}");
+    }
+}

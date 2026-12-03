@@ -116,7 +116,7 @@ fn codex_cli_binary() -> Option<std::path::PathBuf> {
 }
 
 fn require_grok_cli() -> bool {
-    truthy_env("BOSS_REQUIRE_GROK_CLI")
+    truthy_env("BOSS_REQUIRE_GROK_CLI") || std::env::var_os("BOSS_GROK_BIN").is_some_and(|v| !v.is_empty())
 }
 
 fn require_agy_cli() -> bool {
@@ -141,6 +141,15 @@ fn claude_cli_binary() -> Option<std::path::PathBuf> {
         return Some(path.canonicalize().unwrap_or(path));
     }
     which("claude")
+}
+
+/// Explicit binary supplied by the opt-in Grok live conformance twin.
+fn grok_cli_binary() -> Option<std::path::PathBuf> {
+    if let Some(raw) = std::env::var_os("BOSS_GROK_BIN").filter(|v| !v.is_empty()) {
+        let path = std::path::PathBuf::from(raw);
+        return Some(path.canonicalize().unwrap_or(path));
+    }
+    which("grok")
 }
 
 /// Resolve the agy CLI the live pin exercises: `BOSS_AGY_BIN` first (the

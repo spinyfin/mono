@@ -577,22 +577,33 @@ host_lsof_repository = repository_rule(
     local = True,
 )
 
-def _host_claude_repository_impl(repository_ctx):
-    # Only the explicitly selected inbox compatibility test receives this
-    # executable; it is never added to the shared test runtime or PATH.
-    binary = repository_ctx.which("claude")
+def _host_agent_repository(repository_ctx, name, display_name):
+    # Only explicitly selected live tests receive this executable; it is
+    # never added to the shared test runtime or PATH.
+    binary = repository_ctx.which(name)
     if binary:
-        repository_ctx.symlink(binary.realpath, "claude")
+        repository_ctx.symlink(binary.realpath, name)
     else:
         repository_ctx.file(
-            "claude",
-            content = "#!/bin/sh\nprintf '%s\\n' 'Claude Code is not installed on this host' >&2\nexit 127\n",
+            name,
+            content = "#!/bin/sh\nprintf '%s\\n' '{} is not installed on this host' >&2\nexit 127\n".format(display_name),
             executable = True,
         )
     repository_ctx.file(
         "BUILD.bazel",
-        content = 'exports_files(["claude"], visibility = ["@@//tools/boss/engine/core:__pkg__"])\n',
+        content = 'exports_files(["{}"], visibility = ["@@//tools/boss/engine/core:__pkg__"])\n'.format(name),
     )
+
+def _host_claude_repository_impl(repository_ctx):
+    _host_agent_repository(repository_ctx, "claude", "Claude Code")
+
+def _host_grok_repository_impl(repository_ctx):
+    _host_agent_repository(repository_ctx, "grok", "Grok")
+
+host_grok_repository = repository_rule(
+    implementation = _host_grok_repository_impl,
+    local = True,
+)
 
 host_claude_repository = repository_rule(
     implementation = _host_claude_repository_impl,
