@@ -84,21 +84,28 @@ fn treated_ci_fix_brief_renders_jobs_targets_and_guardrails() {
 
 #[test]
 fn treated_ci_fix_brief_falls_back_to_control_when_detail_is_not_ok() {
-    let mut attempt = sample_ci_attempt();
-    attempt.failure_detail = Some(r#"{"ok":false,"reason":"log_fetch_failed"}"#.into());
-    let prompt = treated_prompt(&attempt);
-    assert!(
-        prompt.contains("### Failing required checks"),
-        "fallback must keep today's check list:\n{prompt}",
-    );
-    assert!(
-        prompt.contains("ERROR: test failed at line 42"),
-        "fallback must keep today's log tail:\n{prompt}",
-    );
-    assert!(
-        !prompt.contains("### Detailed failure"),
-        "fallback must not render a detailed section:\n{prompt}",
-    );
+    for reason in [
+        "log_fetch_failed",
+        "host_fetch_failed",
+        "gather_timeout",
+        "not_gathered_on_path",
+    ] {
+        let mut attempt = sample_ci_attempt();
+        attempt.failure_detail = Some(format!(r#"{{"ok":false,"reason":"{reason}"}}"#));
+        let prompt = treated_prompt(&attempt);
+        assert!(
+            prompt.contains("### Failing required checks"),
+            "fallback must keep today's check list:\n{prompt}",
+        );
+        assert!(
+            prompt.contains("ERROR: test failed at line 42"),
+            "fallback must keep today's log tail:\n{prompt}",
+        );
+        assert!(
+            !prompt.contains("### Detailed failure"),
+            "fallback must not render a detailed section:\n{prompt}",
+        );
+    }
 }
 
 #[test]

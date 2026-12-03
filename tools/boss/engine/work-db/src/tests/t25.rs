@@ -361,26 +361,29 @@ fn set_ci_remediation_log_excerpt_no_ops_on_unknown_id() {
 }
 
 #[test]
-fn set_ci_remediation_failure_detail_stores_and_overwrites() {
+fn failure_detail_retry_cannot_erase_initial_fallback() {
     let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-detail");
     let chore = create_test_chore(&db, product.clone(), "detail").id;
     let attempt = seed_pending_remediation(&db, &product, &chore, "sha-detail-1");
-
+    let fallback = r#"{"ok":false,"reason":"host_fetch_failed"}"#;
     let first = db
-        .set_ci_remediation_failure_detail(&attempt, r#"{"ok":true}"#)
+        .set_ci_remediation_failure_detail(&attempt, fallback)
         .unwrap()
-        .expect("detail lands on a known attempt");
-    assert_eq!(first.failure_detail.as_deref(), Some(r#"{"ok":true}"#));
-
-    let second = db
-        .set_ci_remediation_failure_detail(&attempt, r#"{"ok":false,"reason":"log_fetch_failed"}"#)
-        .unwrap()
-        .expect("overwrite lands");
+        .unwrap();
+    assert_eq!(first.failure_detail.as_deref(), Some(fallback));
+    assert!(
+        db.set_ci_remediation_failure_detail(&attempt, r#"{"ok":true}"#)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
-        second.failure_detail.as_deref(),
-        Some(r#"{"ok":false,"reason":"log_fetch_failed"}"#),
-        "a second call overwrites the snapshot"
+        db.get_ci_remediation(&attempt)
+            .unwrap()
+            .unwrap()
+            .failure_detail
+            .as_deref(),
+        Some(fallback)
     );
 }
 

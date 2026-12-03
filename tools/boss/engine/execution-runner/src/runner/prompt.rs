@@ -2530,36 +2530,34 @@ fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Opt
     if let Some(md) = detailed_section.as_deref() {
         out.push_str(md);
     }
-    {
-        out.push_str("### Failing required checks\n\n");
-        match captured_checks {
-            Some(md) => out.push_str(&md),
-            None => {
-                if is_trunk_eviction {
-                    out.push_str(&format!(
-                        "_The engine did not capture the failing checks for this Trunk queue eviction. \
-                     Do NOT use `gh pr checks` — it shows the PR-head checks, which are green. \
-                     Instead, discover the failing build directly on Buildkite (org-wide, since more \
-                     than one pipeline may build the episode branch): \
-                     `bk api \"/builds?branch=trunk-merge/pr-{pr_num}/<episode-uuid>\"` if the episode \
-                     uuid is known, otherwise `bk api \"/builds?state[]=failed&state[]=failing&per_page=100\"` \
-                     filtered client-side to a branch starting with `trunk-merge/pr-{pr_num}/` (do NOT \
-                     match `trunk-temp/*` — that is a different, non-gating branch). **A single page — \
-                     especially an empty or truncated one — is not proof no such build exists.** Page \
-                     with `&page=N` until a page comes back with fewer than `per_page` results, or state \
-                     explicitly how many pages you searched, before concluding there is none._\n",
-                        pr_num = attempt.pr_number,
-                    ));
-                } else {
-                    out.push_str(
-                        "_The engine did not record a parseable `failed_checks` blob for this attempt. \
-                     Read `gh pr checks` to enumerate the failing required checks before deciding the fix._\n",
-                    );
-                }
+    out.push_str("### Failing required checks\n\n");
+    match captured_checks {
+        Some(md) => out.push_str(&md),
+        None => {
+            if is_trunk_eviction {
+                out.push_str(&format!(
+                    "_The engine did not capture the failing checks for this Trunk queue eviction. \
+                 Do NOT use `gh pr checks` — it shows the PR-head checks, which are green. \
+                 Instead, discover the failing build directly on Buildkite (org-wide, since more \
+                 than one pipeline may build the episode branch): \
+                 `bk api \"/builds?branch=trunk-merge/pr-{pr_num}/<episode-uuid>\"` if the episode \
+                 uuid is known, otherwise `bk api \"/builds?state[]=failed&state[]=failing&per_page=100\"` \
+                 filtered client-side to a branch starting with `trunk-merge/pr-{pr_num}/` (do NOT \
+                 match `trunk-temp/*` — that is a different, non-gating branch). **A single page — \
+                 especially an empty or truncated one — is not proof no such build exists.** Page \
+                 with `&page=N` until a page comes back with fewer than `per_page` results, or state \
+                 explicitly how many pages you searched, before concluding there is none._\n",
+                    pr_num = attempt.pr_number,
+                ));
+            } else {
+                out.push_str(
+                    "_The engine did not record a parseable `failed_checks` blob for this attempt. \
+                 Read `gh pr checks` to enumerate the failing required checks before deciding the fix._\n",
+                );
             }
         }
-        out.push('\n');
     }
+    out.push('\n');
 
     if let Some(bk_cmds) = render_bk_log_commands(&attempt.failed_checks) {
         out.push_str(&bk_cmds);

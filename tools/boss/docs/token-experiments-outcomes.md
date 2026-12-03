@@ -205,8 +205,9 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 ### `ci_fix_detailed_brief`
 
+- **What it is:** a bounded, immutable CI failure snapshot gathered before revision minting to avoid repeated worker discovery, with control-brief fallback.
 - **Status:** registered, disabled by default, in the worker-prompt lane.
-- **Measures:** tokens per CI-fix run, elapsed repair time, first terminal CI on the pushed repair head, and suppression-only diff rate from durable repair outcomes. The CLI reports denominators and missing observations; treated fallback families are excluded from CI repair metrics and counted separately.
+- **Measures:** tokens per CI-fix run, elapsed repair time, first terminal CI on the pushed repair head, and suppression-only diff rate from durable repair outcomes. The CLI reports denominators and missing observations; fallback families remain in intent-to-treat arm metrics and are also counted as a diagnostic.
 - **Outcome so far:** no rollout measurement yet.
 - **Decision:** none.
 

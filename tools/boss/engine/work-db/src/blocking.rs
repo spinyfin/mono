@@ -2231,8 +2231,8 @@ impl WorkDb {
     }
 
     /// Store the mint-time failure-detail JSON on a `ci_remediations` row.
-    /// Best-effort: overwriting is fine while the row is `pending`. `Ok(None)`
-    /// when the id is missing.
+    /// Write once before linking a revision; retries cannot replace a used snapshot.
+    /// Returns `Ok(None)` when missing, linked, or already gathered.
     pub fn set_ci_remediation_failure_detail(
         &self,
         attempt_id: &str,
@@ -2243,7 +2243,9 @@ impl WorkDb {
         let rows = tx.execute(
             "UPDATE ci_remediations
                 SET failure_detail = ?2
-              WHERE id = ?1",
+              WHERE id = ?1 AND revision_task_id IS NULL
+                AND (failure_detail IS NULL OR
+                     json_extract(failure_detail, '$.reason') = 'not_gathered_on_path')",
             params![attempt_id, failure_detail],
         )?;
         finish_attempt_update(tx, rows, attempt_id, query_ci_remediation)

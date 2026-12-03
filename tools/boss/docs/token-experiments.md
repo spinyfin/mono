@@ -348,13 +348,25 @@ The tier is applied when the revision launches, from the arm that same launch re
 
 ### `ci_fix_detailed_brief`
 
-The treatment supplements the complete failing-check list with bounded job and target evidence and root-cause guardrails. It holds the `worker_prompt` lane and remains independent of model-tier routing.
+| Property              | Value                                                                                                                                                                                                                       |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Source                | Token-consumption investigation: avoid repeated CI failure discovery.                                                                                                                                                       |
+| Lane                  | `worker_prompt`; independent of model-tier routing.                                                                                                                                                                         |
+| Requires              | `token_experiments`.                                                                                                                                                                                                        |
+| Runs it changes       | Eligible treated families receiving a CI-fix revision for PR-branch CI.                                                                                                                                                     |
+| Treatment             | Before minting the revision, gather a bounded snapshot of failing jobs, validated host metadata, Bazel targets and associated diagnostic excerpts; include root-cause guardrails. Launches consume that immutable snapshot. |
+| Control               | The complete failing-check list and first failing job’s 100-line log tail. No detailed gather.                                                                                                                              |
+| Estimated saving      | Fewer discovery tokens per CI-fix run; no measured saving yet.                                                                                                                                                              |
+| Risk                  | Incorrect or incomplete evidence could misdirect a repair; provider requests could delay minting.                                                                                                                           |
+| What shows the effect | Driver-normalized tokens per CI-fix run, elapsed repair time, next-CI green rate, and CI-fix loops per family, compared intent-to-treat.                                                                                    |
+| Guardrail             | Repeat CI-fix revisions, next-CI green rate, suppression-only diffs, and launch failures; report missing observations and fallback counts alongside arm metrics.                                                            |
+| Stop early when       | After 40 families per arm, repeat CI-fix revisions exceed 1.5× control or next-CI green falls by a third; hard stop on a treated launch failure.                                                                            |
 
-Only treated CI-fix worker launches fetch detailed logs, using the existing provider readers. Control launches keep the first failing job's 100-line tail. Missing job IDs (including build-only URLs), fetch failures, job-limit overflow, and logs without parsed targets record a fallback and keep the control brief. Other remediation prompt paths record `unsupported_brief_path`; every newly minted attempt starts with `not_gathered_on_path` until gathering succeeds. No check-name-based flakiness inference is shown.
+Gathering has a 45-second deadline. Missing job IDs, failed log or metadata fetches, job-limit overflow, missing targets, or diagnostics that cannot be associated reliably retain the control brief and record a fallback. Optional database writes are best-effort. A retry cannot replace an initial fallback with later evidence. Late flag enablement uses the existing fallback snapshot; disabling the flag restores the control brief at the next launch. No check-name-based flakiness inference is shown.
 
-The report uses durable CI repair outcomes: the first terminal CI result on a pushed code-fix head, tri-state suppression detection, and elapsed execution duration. It shows measured denominators, unobserved CI, unavailable diffs, and retrigger/rebase/no-push exclusions. Families with treated fallback launches are excluded from CI repair metrics, with fallback counts shown separately; other family outcome metrics retain them.
+Durable repair outcomes measure the first terminal CI on a pushed repair head, suppression detection, and elapsed execution duration. The report shows measured denominators, unobserved CI, unavailable diffs, and retrigger/rebase/no-push exclusions. Fallback families remain in every arm comparison.
 
-**Ships inert.** The treatment is disabled until `ci_fix_detailed_brief` is enabled in Debug → Feature Flags. Its split flag defaults on; disabling the split treats every eligible family. An earlier enabled worker-prompt experiment holds this treatment off.
+**Ships inert.** The repo owner can enable `ci_fix_detailed_brief` in Debug → Feature Flags. Its split flag defaults on; disabling the split treats every eligible family. An earlier enabled worker-prompt experiment holds this treatment off.
 
 ### `investigation_routing`
 

@@ -310,23 +310,31 @@ pub struct FamilyOutcomeRecord {
     /// Pushed code repairs whose first terminal CI result was green.
     #[builder(default)]
     pub ci_fix_succeeded: u64,
-    /// Pushed code repairs with an observed first terminal CI result.
+    /// Repairs with a measured next-CI result (green-rate denominator).
     #[builder(default)]
     pub ci_fix_attempts: u64,
+    /// Repair diffs measured as suppression-only changes.
     #[builder(default)]
     pub ci_fix_bandaid_detected: u64,
+    /// Repair diffs with a known suppression classification (rate denominator).
     #[builder(default)]
     pub ci_fix_bandaid_measured: u64,
+    /// Repair diffs whose suppression classification could not be measured.
     #[builder(default)]
     pub ci_fix_bandaid_unavailable: u64,
+    /// Pushed repairs without an observed terminal next-CI result.
     #[builder(default)]
     pub ci_fix_unobserved: u64,
+    /// Retrigger attempts excluded from code-repair outcomes.
     #[builder(default)]
     pub ci_fix_retriggers: u64,
+    /// Rebase-only attempts excluded from code-repair outcomes.
     #[builder(default)]
     pub ci_fix_rebases: u64,
+    /// Attempts without a repair push, excluded from code-repair outcomes.
     #[builder(default)]
     pub ci_fix_no_push: u64,
+    /// Attempts launched in treatment with an immutable fallback snapshot.
     #[builder(default)]
     pub ci_fix_fallbacks: u64,
 }

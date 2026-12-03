@@ -1031,6 +1031,35 @@ async fn maybe_spawn_ci_revision(
         // chain root's mode.
         ReasoningMode::Standard
     };
+    // Gather before the revision exists, so no scheduler can launch it with
+    // an unfinished snapshot. Control families keep their existing fetch path.
+    let root = work_db.review_cycle_root_id(&candidate.work_item_id);
+    let detailed = publisher.experiment_treated("ci_fix_detailed_brief", &root);
+    if detailed {
+        let detail = if attempt.failure_kind.as_deref().unwrap_or("pr_branch_ci") == "pr_branch_ci"
+            && attempt.attempt_kind == "fix"
+        {
+            match tokio::time::timeout(std::time::Duration::from_secs(45), async {
+                fetch_and_store_log_excerpt(work_db, attempt, failures, resolve_ci_log_reader_factory()).await;
+                crate::ci_log_reader::failure_detail::collect_snapshot(
+                    &attempt.failed_checks,
+                    resolve_ci_log_reader_factory(),
+                )
+                .await
+            })
+            .await
+            {
+                Ok(detail) => detail,
+                Err(_) => crate::ci_log_reader::FailureDetail::fallback("gather_timeout").to_json(),
+            }
+        } else {
+            crate::ci_log_reader::FailureDetail::fallback("unsupported_brief_path").to_json()
+        };
+        if let Err(err) = work_db.set_ci_remediation_failure_detail(&attempt.id, &detail) {
+            tracing::warn!(attempt_id = %attempt.id, ?err,
+                "ci_watch: optional failure detail could not be stored; keeping control brief");
+        }
+    }
     let revision = match work_db.create_revision(
         CreateRevisionInput::builder()
             .parent_task_id(candidate.work_item_id.clone())
@@ -1097,7 +1126,9 @@ async fn maybe_spawn_ci_revision(
     // dispatches the revision, so the revision directive can show a
     // concrete excerpt to the worker. Best-effort — a failure here is
     // logged at debug and does not prevent the revision from running.
-    fetch_and_store_log_excerpt(work_db, attempt, failures, resolve_ci_log_reader_factory()).await;
+    if !detailed {
+        fetch_and_store_log_excerpt(work_db, attempt, failures, resolve_ci_log_reader_factory()).await;
+    }
 
     // Nudge the scheduler so the reconcile loop dispatches the revision's
     // `revision_implementation` execution promptly.

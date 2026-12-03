@@ -96,6 +96,8 @@ pub struct BuildkiteLogReader {
     binary: String,
     pipeline_slug: String,
     build_number: String,
+    build_url: Option<String>,
+    metadata: std::sync::Arc<tokio::sync::OnceCell<Result<ValidatedBuildkiteBuild, String>>>,
 }
 
 impl BuildkiteLogReader {
@@ -104,6 +106,8 @@ impl BuildkiteLogReader {
             binary: "bk".to_owned(),
             pipeline_slug: pipeline_slug.into(),
             build_number: build_number.into(),
+            build_url: None,
+            metadata: Default::default(),
         }
     }
 
@@ -118,6 +122,8 @@ impl BuildkiteLogReader {
             binary: binary.into(),
             pipeline_slug: pipeline_slug.into(),
             build_number: build_number.into(),
+            build_url: None,
+            metadata: Default::default(),
         }
     }
 }
@@ -146,27 +152,25 @@ impl CiLogReader for BuildkiteLogReader {
     }
 
     async fn read_host(&self, job_id: &str) -> Result<(Option<String>, Option<String>)> {
-        let path = format!("/pipelines/{}/builds/{}", self.pipeline_slug, self.build_number);
-        let raw = run_capture(&self.binary, &["api", &path]).await?;
-        let build: serde_json::Value = serde_json::from_str(&raw)?;
-        let job = build["jobs"]
-            .as_array()
-            .and_then(|jobs| jobs.iter().find(|j| j["id"] == job_id));
-        Ok(job
-            .map(|j| {
-                (
-                    j["agent"]["name"].as_str().map(str::to_owned),
-                    j["agent"]["meta_data"]
-                        .as_array()
-                        .and_then(|tags| {
-                            tags.iter()
-                                .filter_map(|t| t.as_str())
-                                .find_map(|t| t.strip_prefix("os="))
-                        })
-                        .map(str::to_owned),
-                )
+        let url = self
+            .build_url
+            .as_deref()
+            .context("Buildkite metadata requires the original build URL")?;
+        let metadata = self
+            .metadata
+            .get_or_init(|| async {
+                fetch_validated_buildkite_build(&self.binary, url)
+                    .await
+                    .map_err(|err| format!("{err:#}"))
             })
-            .unwrap_or_default())
+            .await
+            .as_ref()
+            .map_err(|err| anyhow!("{err}"))?;
+        metadata
+            .hosts
+            .get(job_id)
+            .cloned()
+            .context("job missing from validated Buildkite build")
     }
 
     async fn retrigger(&self, id: &str) -> Result<String> {
@@ -458,7 +462,9 @@ pub fn reader_for_with_binaries(
             parse_buildkite_build_id(target_url),
         ) {
             (Some(pipeline_slug), Some(build_number)) => {
-                Box::new(BuildkiteLogReader::with_binary(bk_binary, pipeline_slug, build_number))
+                let mut reader = BuildkiteLogReader::with_binary(bk_binary, pipeline_slug, build_number);
+                reader.build_url = Some(target_url.split('#').next().unwrap_or(target_url).to_owned());
+                Box::new(reader)
             }
             _ => Box::new(UnparseableCoordinatesReader::new(format!(
                 "could not parse pipeline slug and build number from target_url {target_url:?}"
@@ -840,9 +846,13 @@ pub fn buildkite_build_api_path(url: &str) -> Result<String> {
 
 /// Fetch the build (with its job records) that `url` points at.
 pub async fn fetch_buildkite_build(binary: &str, url: &str) -> Result<BuildkiteBuild> {
+    Ok(script_jobs(fetch_validated_buildkite_build(binary, url).await?))
+}
+
+async fn fetch_validated_buildkite_build(binary: &str, url: &str) -> Result<ValidatedBuildkiteBuild> {
     let endpoint = buildkite_build_api_path(url)?;
     let output = run_capture(binary, &["api", &endpoint]).await?;
-    parse_buildkite_build(&output, url)
+    parse_validated_buildkite_build(&output, url)
 }
 
 /// Parse a build response, rejecting one from a different organization
@@ -851,8 +861,11 @@ pub async fn fetch_buildkite_build(binary: &str, url: &str) -> Result<BuildkiteB
 /// Keeps command (`type == "script"`) jobs only: retry and classifier
 /// consumers act on runnable jobs, not waiters, triggers, or prompts.
 pub fn parse_buildkite_build(output: &str, url: &str) -> Result<BuildkiteBuild> {
-    let parsed = parse_validated_buildkite_build(output, url)?;
-    Ok(BuildkiteBuild {
+    Ok(script_jobs(parse_validated_buildkite_build(output, url)?))
+}
+
+fn script_jobs(parsed: ValidatedBuildkiteBuild) -> BuildkiteBuild {
+    BuildkiteBuild {
         number: parsed.number,
         branch: parsed.branch,
         state: parsed.state,
@@ -862,7 +875,7 @@ pub fn parse_buildkite_build(output: &str, url: &str) -> Result<BuildkiteBuild> 
             .into_iter()
             .filter_map(|(job_type, job)| (job_type.as_str() == "script").then_some(job))
             .collect(),
-    })
+    }
 }
 
 /// Shared JSON parse and organization `web_url` guard. Returns every job
@@ -898,21 +911,46 @@ fn parse_validated_buildkite_build(output: &str, url: &str) -> Result<ValidatedB
             ))
         })
         .collect();
+    let hosts = build["jobs"]
+        .as_array()
+        .context("missing jobs")?
+        .iter()
+        .filter_map(|job| {
+            Some((
+                job["id"].as_str()?.to_owned(),
+                (
+                    job["agent"]["name"].as_str().map(str::to_owned),
+                    job["agent"]["meta_data"]
+                        .as_array()
+                        .and_then(|tags| {
+                            tags.iter()
+                                .filter_map(|tag| tag.as_str())
+                                .find_map(|tag| tag.strip_prefix("os="))
+                        })
+                        .map(str::to_owned),
+                ),
+            ))
+        })
+        .collect();
     Ok(ValidatedBuildkiteBuild {
         number: build["number"].as_u64().unwrap_or(0),
         branch: build["branch"].as_str().unwrap_or_default().to_owned(),
         state: build["state"].as_str().unwrap_or_default().to_owned(),
         web_url: requested.to_owned(),
         jobs,
+        hosts,
     })
 }
 
+#[derive(Debug, bon::Builder)]
+#[builder(on(String, into))]
 struct ValidatedBuildkiteBuild {
     number: u64,
     branch: String,
     state: String,
     web_url: String,
     jobs: Vec<(String, BuildkiteJob)>,
+    hosts: std::collections::HashMap<String, (Option<String>, Option<String>)>,
 }
 
 /// Retry exactly one job (`bk job retry <job-uuid>`), never the whole

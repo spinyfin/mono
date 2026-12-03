@@ -1,4 +1,4 @@
-//! Treatment CI-fix brief: render the launch-time failure-detail JSON.
+//! Treatment CI-fix brief: render the mint-time failure-detail JSON.
 
 use crate::work::CiRemediation;
 

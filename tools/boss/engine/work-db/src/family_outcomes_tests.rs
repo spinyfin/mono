@@ -941,10 +941,17 @@ fn treated_fallbacks_are_counted_from_launched_revision_attempts() {
     db.set_ci_remediation_revision_task_id(&attempt.id, &rev.id).unwrap();
     let records = db.family_outcome_records(None, None, None).unwrap();
     assert_eq!(records[0].ci_fix_fallbacks, 1);
-    db.set_ci_remediation_failure_detail(&attempt.id, r#"{"ok":true}"#)
-        .unwrap();
+    assert!(
+        db.set_ci_remediation_failure_detail(&attempt.id, r#"{"ok":true}"#)
+            .unwrap()
+            .is_none(),
+        "a later fetch cannot replace a launch-used snapshot"
+    );
     let records = db.family_outcome_records(None, None, None).unwrap();
-    assert_eq!(records[0].ci_fix_fallbacks, 0);
+    assert_eq!(
+        records[0].ci_fix_fallbacks, 1,
+        "the original fallback stays in reporting"
+    );
 }
 
 #[test]

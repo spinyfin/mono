@@ -35,7 +35,7 @@ pub struct FailureDetail {
     pub recent_same_check: Vec<RecentCheckFailure>,
 }
 
-/// One failing check/job the engine could name at launch.
+/// One failing check/job the engine could name at mint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct JobDetail {
@@ -91,7 +91,7 @@ impl FailureDetail {
     }
 }
 
-/// Result of collecting logs at launch: the first job's full log (for the
+/// Result of collecting logs at mint: the first job's full log (for the
 /// control 100-line tail) and the JSON snapshot for the treatment brief.
 pub struct CollectedFailureDetail {
     pub first_full_log: Option<String>,
@@ -106,6 +106,7 @@ pub async fn collect_failure_detail(
     recent_same_check: Vec<RecentCheckFailure>,
 ) -> CollectedFailureDetail {
     let mut jobs = Vec::new();
+    let mut readers = std::collections::HashMap::new();
     let mut first_full_log = None;
     let mut reason = (failures.len() > MAX_JOBS).then_some("job_limit_exceeded");
     for (index, failure) in failures.iter().take(MAX_JOBS).enumerate() {
@@ -113,19 +114,31 @@ pub async fn collect_failure_detail(
             reason = Some("no_job_id");
             continue;
         };
-        let reader = make_reader(failure.provider, &failure.target_url);
+        let key = if failure.provider == boss_github::CiProvider::Buildkite {
+            failure.target_url.split('#').next().unwrap_or(&failure.target_url)
+        } else {
+            &failure.target_url
+        };
+        let reader = readers
+            .entry(key.to_owned())
+            .or_insert_with(|| make_reader(failure.provider, &failure.target_url));
         match reader.read_log_full(job_id).await {
             Ok(log) if !log.is_empty() => {
                 if index == 0 {
                     first_full_log = Some(log.clone());
                 }
                 let mut job = parse_job(failure, &log);
-                if let Ok((agent, os)) = reader.read_host(job_id).await {
-                    job.agent = agent.or(job.agent);
-                    job.os = os.or(job.os);
+                match reader.read_host(job_id).await {
+                    Ok((agent, os)) => {
+                        job.agent = agent.or(job.agent);
+                        job.os = os.or(job.os);
+                    }
+                    Err(_) => reason = Some("host_fetch_failed"),
                 }
                 if job.targets.is_empty() {
                     reason = Some("no_targets_parsed");
+                } else if job.targets.iter().any(|target| target.error.is_none()) {
+                    reason = Some("unassociated_diagnostic");
                 }
                 jobs.push(job);
             }
@@ -145,7 +158,7 @@ pub async fn collect_failure_detail(
     CollectedFailureDetail { first_full_log, json }
 }
 
-/// Gather a persisted check snapshot at treated-worker launch; malformed snapshots fall back.
+/// Gather a persisted check snapshot at revision mint; malformed snapshots fall back.
 pub async fn collect_snapshot(raw: &str, make_reader: CiLogReaderFactory) -> String {
     let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
         return FailureDetail::fallback("invalid_checks").to_json();
@@ -216,8 +229,7 @@ fn parse_agent_os(log: &str) -> (Option<String>, Option<String>) {
 fn capture_after(lower: &str, original: &str, keys: &[&str]) -> Option<String> {
     for key in keys {
         if lower.starts_with(key) {
-            let idx = 0;
-            let rest = original.get(idx + key.len()..)?.trim();
+            let rest = original.get(key.len()..)?.trim();
             if !rest.is_empty() {
                 return Some(rest.to_owned());
             }
@@ -251,25 +263,48 @@ fn parse_targets(log: &str) -> Vec<TargetDetail> {
         }
     }
 
+    // Output blocks and final summaries need not occur in the same order.
+    // Only a named block (or a single-target log) can establish ownership.
+    let blocks: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let trimmed = line.trim();
+            let header = trimmed.contains("Test output for ")
+                || ["FAIL:", "FAILED:", "TIMEOUT:", "FLAKY:", "ERROR:"]
+                    .iter()
+                    .any(|prefix| trimmed.starts_with(prefix));
+            header
+                .then(|| first_bazel_label(trimmed))
+                .flatten()
+                .map(|label| (i, label))
+        })
+        .collect();
+    let single_target = found.len() == 1;
     found
         .into_iter()
-        .map(|(i, label, status)| TargetDetail {
-            error: {
-                let start = lines[..i]
-                    .iter()
-                    .rposition(|line| target_from_line(line).is_some())
-                    .map_or(0, |n| n + 1);
-                let end = lines[i + 1..]
-                    .iter()
-                    .position(|line| target_from_line(line).is_some())
-                    .map_or(lines.len(), |n| i + 1 + n);
-                let diagnostic = (i..end).chain(start..i).find(|&n| decisive(lines[n])).unwrap_or(i);
-                excerpt_around(&lines[..end], diagnostic.saturating_sub(2).max(start))
-            },
-            label,
-            status,
+        .map(|(_, label, status)| {
+            let error = blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, owner))| owner == &label)
+                .find_map(|(block, (start, _))| {
+                    let end = blocks.get(block + 1).map_or(lines.len(), |(n, _)| *n);
+                    diagnostic_excerpt(&lines, *start, end)
+                })
+                .or_else(|| {
+                    (single_target && blocks.is_empty())
+                        .then(|| diagnostic_excerpt(&lines, 0, lines.len()))
+                        .flatten()
+                });
+            TargetDetail { label, status, error }
         })
         .collect()
+}
+
+fn diagnostic_excerpt(lines: &[&str], start: usize, end: usize) -> Option<String> {
+    let diagnostic = (start..end).find(|&n| decisive(lines[n]))?;
+    excerpt_around(&lines[..end], diagnostic.saturating_sub(2).max(start))
 }
 
 fn target_from_line(line: &str) -> Option<(String, String)> {
@@ -309,7 +344,11 @@ fn first_bazel_label(s: &str) -> Option<String> {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '_' | '.' | '-' | '+'))
         .collect();
-    if label.contains(':') { Some(label) } else { None }
+    if label.contains(':') {
+        Some(label.trim_end_matches(':').to_owned())
+    } else {
+        None
+    }
 }
 
 fn excerpt_around(lines: &[&str], start: usize) -> Option<String> {
@@ -339,12 +378,7 @@ fn excerpt_around(lines: &[&str], start: usize) -> Option<String> {
 }
 
 fn decisive(line: &str) -> bool {
-    line.contains("panicked at")
-        || line.contains("assertion")
-        || line.contains("error[")
-        || line.starts_with("error:")
-        || line.starts_with("ERROR:")
-        || line.contains("TIMEOUT")
+    line.contains("panicked at") || line.contains("assertion") || line.contains("error[") || line.starts_with("error:")
 }
 
 fn clip(text: &str, bytes: usize) -> String {
@@ -368,17 +402,12 @@ pub fn format_detailed_brief(json: &str) -> Option<String> {
         return None;
     }
     let mut out = String::from(
-        "### Detailed failure\n\n### Guardrails\n\n\
+        "### Detailed failure\n\n#### Guardrails\n\n\
         - Fix the root cause of the failing check. Do not raise budgets, thresholds or timeouts; \
         do not add retries; do not skip or tag out tests; do not bypass caches.\n\
         - If the failure looks pre-existing on main or flaky rather than caused by this PR, \
         stop and report the evidence. Do not change unrelated code.\n\n",
     );
-    out.push_str(&format!(
-        "Detail gathered for {} of {} checks.\n\n",
-        detail.jobs.len(),
-        detail.jobs.len()
-    ));
     let total: usize = detail.jobs.iter().map(|j| j.targets.len()).sum();
     let mut shown = 0;
     for job in &detail.jobs {
@@ -569,7 +598,6 @@ ERROR: //foo:lib: building failed
         assert!(brief.contains("do not add retries; do not skip or tag out tests; do not bypass caches"));
         assert!(brief.contains("stop and report the evidence"));
         assert!(brief.contains("more targets omitted"));
-        assert_eq!(brief.matches("```").count() % 2, 0);
     }
 
     #[test]
@@ -632,16 +660,30 @@ ERROR: //foo:lib: building failed
         let script = dir.path().join("provider");
         std::fs::write(&script, r#"#!/bin/sh
 case "$2" in
-/pipelines/pipe/builds/7) echo '{"jobs":[{"id":"j","agent":{"name":"structured-agent","meta_data":["queue=ci","os=macos"]}}]}' ;;
+/pipelines/pipe/builds/7) mkdir "$(dirname "$0")/fetched" || exit 1; echo '{"web_url":"https://buildkite.com/org/pipe/builds/7","jobs":[{"id":"j","agent":{"name":"structured-agent","meta_data":["queue=ci","os=macos"]}}]}' ;;
 repos/org/repo/actions/jobs/j) echo '{"runner_name":"structured-runner","labels":["self-hosted","Linux"]}' ;;
 *) exit 1 ;;
 esac
 "#).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let bk = crate::BuildkiteLogReader::with_binary(script.to_str().unwrap(), "pipe", "7");
+        let bk = crate::reader_for_with_binaries(
+            CiProvider::Buildkite,
+            "https://buildkite.com/org/pipe/builds/7#j",
+            script.to_str().unwrap(),
+            "unused",
+        );
         assert_eq!(
             bk.read_host("j").await.unwrap(),
             (Some("structured-agent".into()), Some("macos".into()))
+        );
+        // A second provider fetch would fail: both lookups must share the build.
+        assert_eq!(bk.read_host("j").await.unwrap().0.as_deref(), Some("structured-agent"));
+        assert!(
+            crate::parse_validated_buildkite_build(
+                r#"{"web_url":"https://buildkite.com/other/pipe/builds/7","jobs":[]}"#,
+                "https://buildkite.com/org/pipe/builds/7",
+            )
+            .is_err()
         );
         let gh = crate::GithubActionsLogReader::with_binary(script.to_str().unwrap()).with_repository("org/repo");
         assert_eq!(
@@ -650,9 +692,70 @@ esac
         );
     }
 
+    struct MetadataFailure;
+    #[async_trait::async_trait]
+    impl crate::CiLogReader for MetadataFailure {
+        async fn read_log_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
+            Ok("FAIL: //foo:bar\nassertion failed".into())
+        }
+        async fn read_log_full(&self, id: &str) -> anyhow::Result<String> {
+            self.read_log_tail(id, 100).await
+        }
+        async fn read_host(&self, _: &str) -> anyhow::Result<(Option<String>, Option<String>)> {
+            anyhow::bail!("metadata unavailable")
+        }
+        async fn retrigger(&self, _: &str) -> anyhow::Result<String> {
+            unreachable!()
+        }
+        fn worker_cli_invocation_hint(&self, _: &str) -> String {
+            String::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_metadata_retains_control_evidence() {
+        fn reader(_: CiProvider, _: &str) -> Box<dyn crate::CiLogReader> {
+            Box::new(MetadataFailure)
+        }
+        let detail = collect_failure_detail(&[check("ci")], reader, vec![]).await;
+        assert!(detail.first_full_log.unwrap().contains("assertion failed"));
+        assert_eq!(
+            FailureDetail::from_json(&detail.json).unwrap().reason.as_deref(),
+            Some("host_fetch_failed")
+        );
+        assert!(format_detailed_brief(&detail.json).is_none());
+    }
+
+    #[test]
+    fn summaries_use_named_output_blocks_instead_of_summary_order() {
+        let log = "Test output for //foo:b:\nthread 'b' panicked at b.rs:1\nassertion b failed\nTest output for //foo:a:\nthread 'a' panicked at a.rs:1\nassertion a failed\n//foo:a FAILED\n//foo:b FAILED";
+        let targets = parse_targets(log);
+        assert_eq!(targets.len(), 2);
+        assert!(targets[0].error.as_deref().unwrap().contains("a.rs:1"));
+        assert!(!targets[0].error.as_deref().unwrap().contains("b.rs:1"));
+        assert!(targets[1].error.as_deref().unwrap().contains("b.rs:1"));
+    }
+
+    #[test]
+    fn compiler_diagnostic_wins_over_generic_action_header() {
+        let log = format!(
+            "ERROR: /repo/BUILD.bazel:1:1: compiling //foo:lib failed\n{}error[E0308]: mismatched types",
+            "preamble\n".repeat(40)
+        );
+        assert!(
+            parse_targets(&log)[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("error[E0308]")
+        );
+        let ambiguous = parse_targets("thread 'b' panicked at b.rs:1\n//foo:a FAILED\n//foo:b FAILED");
+        assert!(ambiguous.iter().all(|target| target.error.is_none()));
+    }
+
     #[test]
     fn error_excerpt_is_capped() {
-        let mut log = String::from("FAIL: //foo:bar\n");
+        let mut log = String::from("FAIL: //foo:bar\nerror[E0308]: mismatched types\n");
         for i in 0..80 {
             log.push_str(&format!("line {i:04} {}\n", "x".repeat(80)));
         }

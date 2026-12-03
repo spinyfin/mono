@@ -1649,7 +1649,7 @@ fn family_outcome_line(
         _ => format!("{} families", metrics.families),
     };
     format!(
-        "{label}: {family_counts}, {} merged ({}); first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens} (median {}, trimmed mean {}); output tokens/merged family {output_tokens}; cache-read tokens/merged family {cache_read_tokens}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}",
+        "{label}: {family_counts}, {} merged ({}); first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens} (median {}, trimmed mean {}); output tokens/merged family {output_tokens}; cache-read tokens/merged family {cache_read_tokens}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}",
         metrics.merged_families,
         format_optional_share(metrics.merge_rate),
         metrics.first_attempt_ci_passes,

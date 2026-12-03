@@ -100,8 +100,7 @@ pub const CI_FIX_STANDARD_TIER_EXPERIMENT: &str = "ci_fix_standard_tier";
 pub const CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG: &str = "ci_fix_standard_tier_ab_split";
 
 /// Key of the experiment that gives a treated family's CI-fix revision a
-/// detailed failure brief (failing jobs, Bazel targets, capped error excerpt,
-/// cheap flakiness) instead of today's short "Fix failing CI: …" context.
+/// detailed failure brief (failing jobs, Bazel targets and capped error excerpts) instead of today's short "Fix failing CI: …" context.
 pub const CI_FIX_DETAILED_BRIEF_EXPERIMENT: &str = "ci_fix_detailed_brief";
 
 /// Splits [`CI_FIX_DETAILED_BRIEF_EXPERIMENT`] between half of families and all.
