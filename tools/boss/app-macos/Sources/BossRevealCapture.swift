@@ -95,6 +95,10 @@ enum BossRevealCapture {
             BossExitedWorkerCapture.start(path: path)
             return
         }
+        if state == "card-pulse" {
+            BossCardPulseCapture.start(path: path)
+            return
+        }
         if state == "card-status" {
             BossCardStatusCapture.start(path: path)
             return

@@ -32,7 +32,9 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
                     Image(systemName: status.symbol)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(status.tone.color)
-                        .symbolEffect(.pulse, options: .repeating, isActive: status.tone == .progress && !reduceMotion)
+                        // The default layer pulse leaves filled enclosed glyphs visually static.
+                        // Pulse the whole symbol consistently for every progress status.
+                        .symbolEffect(.pulse.wholeSymbol, options: .repeating, isActive: status.tone == .progress && !reduceMotion)
                         .overlay(alignment: .topTrailing) {
                             if let position = status.position {
                                 Text(String(position)).font(.system(size: 8, weight: .bold))
