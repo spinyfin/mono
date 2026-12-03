@@ -26,11 +26,12 @@ pub mod rows;
 pub mod series;
 
 pub use classify::{
-    CaveatInput, PricedTokens, UsdEstimateResult, UsdEstimator, cause, caveat, input_convention, price_run_tokens,
-    run_caveats, run_coverage, spend_class,
+    CaveatInput, PricedTokens, UsdEstimateResult, UsdEstimator, cause, caveat, input_convention, normalise_run_tokens,
+    price_run_tokens, run_caveats, run_coverage, spend_class,
 };
+pub use dimensions::{PIPELINE_STAGES, pipeline_stage_of};
 pub use end_reason::{EndReason, EndReasonInput, classify_end_reason, code as end_reason_code};
-pub use fold::{CallFold, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome, median};
+pub use fold::{CallFold, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome, median, trimmed_mean};
 pub use record::{
     RecordedDriver, UsageExecutionInterval, UsageExecutionRecord, UsageRunRecord, UsageSeriesRecords, UsageTaskRecord,
     UsageWindowRecords,

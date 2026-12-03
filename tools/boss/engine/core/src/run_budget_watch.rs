@@ -315,6 +315,34 @@ mod tests {
     }
 
     #[test]
+    fn codex_cache_reads_do_not_trigger_a_false_budget_alarm() {
+        let (_dir, db) = open_db();
+        let (_flag_dir, flags) = make_flags(true);
+        let product = create_product(&db);
+        let task = create_active_chore(&db, &product, "cached Codex run");
+        let execution = create_spawned_execution(&db, &task, 60);
+        db.record_execution_launch(&crate::work::ExecutionLaunchRecord {
+            execution_id: &execution,
+            driver: "codex",
+            model: "gpt-6.1-sol",
+            effort_level: None,
+            experiment_arms: None,
+        })
+        .unwrap();
+        set_cost(&db, &execution, Some(20_000_000), Some(19_000_000), Some(20));
+        let live_states = LiveWorkerStateRegistry::new();
+        register_live_slot(&live_states, 1, &execution, &task);
+        let snapshots = db.live_run_cost_snapshots(std::slice::from_ref(&execution)).unwrap();
+        assert_eq!(snapshots[0].total_tokens, Some(20_000_000));
+        let outcome = run_one_pass(&db, &live_states, &flags, &RunBudgetThresholds::default());
+        assert_eq!(outcome.within_budget, 1);
+        assert_eq!(budget_items_count(&db, &execution), 0);
+        set_cost(&db, &execution, Some(26_000_000), Some(19_000_000), Some(20));
+        let outcome = run_one_pass(&db, &live_states, &flags, &RunBudgetThresholds::default());
+        assert_eq!(outcome.signaled, 1);
+    }
+
+    #[test]
     fn round_budget_exceeded_files_once_per_execution() {
         let (_dir, db) = open_db();
         let (_flag_dir, flags) = make_flags(true);

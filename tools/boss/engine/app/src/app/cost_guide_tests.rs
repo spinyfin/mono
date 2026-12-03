@@ -10,7 +10,7 @@ const SINCE: i64 = 1_000;
 const UNTIL: i64 = 9_000;
 
 /// One task with an implementation run (18 tokens), a completed review guide
-/// run (650 tokens), a failed guide attempt whose run recorded no usage, and
+/// run (450 tokens once its 200 cached tokens, which Codex already counts in its input, are taken out), a failed guide attempt whose run recorded no usage, and
 /// an answer agent run that belongs to no task (10 tokens).
 const SEED: &str = "
     INSERT INTO products (id, name, slug, status, created_at, updated_at)
@@ -96,7 +96,9 @@ async fn the_window_report_counts_review_guide_runs_under_their_own_kind() {
             .measurement
     };
     let guide = kind("pr_review_guide");
-    assert_eq!(guide.total_tokens, 650);
+    // Stored as 400 input (200 of them cache reads) + 50 output + 200 cache
+    // reads: the Codex cache reads count once, so 200 + 50 + 200.
+    assert_eq!(guide.total_tokens, 450);
     assert_eq!(
         (
             guide.runs_total,
@@ -111,9 +113,9 @@ async fn the_window_report_counts_review_guide_runs_under_their_own_kind() {
     assert_eq!(kind("chore_implementation").total_tokens, 18);
 
     assert_eq!(report.overall.runs_total, 4);
-    assert_eq!(report.overall.total_tokens, 18 + 650 + 10);
+    assert_eq!(report.overall.total_tokens, 18 + 450 + 10);
     let driver = |label: &str| report.by_driver.iter().find(|bucket| bucket.label == label).unwrap();
-    assert_eq!(driver("codex").measurement.total_tokens, 650);
+    assert_eq!(driver("codex").measurement.total_tokens, 450);
     assert_eq!(
         report.by_model.iter().map(|b| b.measurement.runs_total).sum::<u32>(),
         4,
@@ -154,7 +156,7 @@ async fn the_top_report_ranks_review_guide_runs_against_their_owning_task() {
     assert_eq!(
         rows,
         [
-            ("r_guide", "pr_review_guide", "task_owner", "Fix cursor flicker", 650),
+            ("r_guide", "pr_review_guide", "task_owner", "Fix cursor flicker", 450),
             ("r_impl", "chore_implementation", "task_owner", "Fix cursor flicker", 18),
             ("r_answer", "answer_agent", "comment_1", "(no task)", 10),
         ]
@@ -184,10 +186,10 @@ async fn the_top_report_ranks_review_guide_runs_against_their_owning_task() {
         impl_row.caveats
     );
     let guide_row = report.rows.iter().find(|row| row.run_id == "r_guide").unwrap();
-    assert_eq!(guide_row.input_convention, boss_protocol::InputConvention::Gross);
+    assert_eq!(guide_row.input_convention, boss_protocol::InputConvention::Net);
     assert!(
-        guide_row.caveats.iter().any(|c| c.code == "gross_input"),
-        "a Codex ranked run must carry gross_input, got {:?}",
+        guide_row.caveats.iter().all(|c| c.code != "gross_input"),
+        "a Codex ranked run is normalised, so it carries no gross_input, got {:?}",
         guide_row.caveats
     );
 }
@@ -224,15 +226,15 @@ async fn a_tasks_cost_report_includes_the_review_guides_generated_for_its_pr() {
         executions,
         [
             ("e_impl", "chore_implementation", 18, 0),
-            ("e_guide", "pr_review_guide", 650, 0),
+            ("e_guide", "pr_review_guide", 450, 0),
             ("e_guide_failed", "pr_review_guide", 0, 1),
         ]
     );
-    assert_eq!(report.overall.total_tokens, 18 + 650);
+    assert_eq!(report.overall.total_tokens, 18 + 450);
     assert_eq!((report.overall.runs_total, report.overall.runs_unmeasured), (3, 1));
     assert!(
-        report.overall.contains_gross,
-        "the item includes a Codex guide run, so the total is gross"
+        !report.overall.contains_gross,
+        "the item includes a Codex guide run, but its input is normalised"
     );
     assert_eq!(report.first_run_created_at_epoch_s, Some(2000));
     assert_eq!(report.last_run_created_at_epoch_s, Some(2700));
@@ -258,13 +260,13 @@ async fn usage_rows_list_review_guide_executions_under_their_owning_task() {
         panic!("expected TokenUsageRows, got {payload:?}");
     };
     assert_eq!(report.overall.runs_total, 4);
-    assert_eq!(report.overall.total_tokens, 18 + 650 + 10);
+    assert_eq!(report.overall.total_tokens, 18 + 450 + 10);
     assert_eq!(report.tasks.len(), 1);
     let task = &report.tasks[0];
     assert_eq!(task.task_id, "task_owner");
     let kinds: Vec<&str> = task.executions.iter().map(|e| e.kind.as_str()).collect();
     assert_eq!(kinds, ["chore_implementation", "pr_review_guide", "pr_review_guide"]);
-    assert_eq!(task.direct.total_tokens, 18 + 650);
+    assert_eq!(task.direct.total_tokens, 18 + 450);
     let failed = &task.executions[2].runs[0];
     assert_eq!(failed.coverage, RunCoverage::Unmeasured);
     assert_eq!(failed.total_tokens, None, "unknown, never zero");
@@ -285,7 +287,7 @@ async fn usage_rows_list_review_guide_executions_under_their_owning_task() {
         .iter()
         .find(|group| group.key[0].value == "pr_review_guide")
         .expect("review guides form their own execution-kind group");
-    assert_eq!((guide.measurement.total_tokens, guide.measurement.runs_total), (650, 2));
+    assert_eq!((guide.measurement.total_tokens, guide.measurement.runs_total), (450, 2));
 }
 
 #[tokio::test]
@@ -314,7 +316,7 @@ async fn the_usage_series_counts_review_guide_runs_and_charges_them_to_the_compl
         .position(|group| group == "pr_review_guide")
         .unwrap_or_else(|| panic!("no pr_review_guide group in {:?}", report.groups));
     let guide = &report.buckets[0].cells[index];
-    assert_eq!(guide.measurement.total_tokens, 650);
+    assert_eq!(guide.measurement.total_tokens, 450);
     assert_eq!(
         (guide.measurement.runs_total, guide.measurement.runs_unmeasured),
         (2, 1)
@@ -324,11 +326,11 @@ async fn the_usage_series_counts_review_guide_runs_and_charges_them_to_the_compl
     let cells = &report.buckets[0].cells;
     assert_eq!(
         cells.iter().map(|c| c.measurement.total_tokens).sum::<i64>(),
-        18 + 650 + 10
+        18 + 450 + 10
     );
     assert_eq!(
         cells.iter().map(|c| c.tasks_completed_cost.total_tokens).sum::<i64>(),
-        18 + 650,
+        18 + 450,
         "the completed task's cost includes its guides and not the answer agent"
     );
 }
@@ -380,10 +382,10 @@ async fn a_ranked_run_with_a_null_launch_tuple_carries_the_resolved_driver() {
         Some("codex"),
         "a NULL launch tuple on a review guide resolves to the same slug the Breakdown shows"
     );
-    assert_eq!(unresolved.input_convention, boss_protocol::InputConvention::Gross);
+    assert_eq!(unresolved.input_convention, boss_protocol::InputConvention::Net);
     assert!(
-        unresolved.caveats.iter().any(|c| c.code == "gross_input"),
-        "resolved Codex must still carry gross_input, got {:?}",
+        unresolved.caveats.iter().all(|c| c.code != "gross_input"),
+        "resolved Codex is normalised, so it carries no gross_input, got {:?}",
         unresolved.caveats
     );
 }
@@ -447,7 +449,7 @@ async fn a_work_item_cost_report_folds_in_revision_runs_only_when_asked() {
 }
 
 #[tokio::test]
-async fn window_prices_null_launch_tuples_and_preserves_gross_input() {
+async fn window_prices_null_launch_tuples_and_normalises_codex_input() {
     let (state, _dir) = seeded_state();
     state
         .work_db
@@ -477,7 +479,7 @@ async fn window_prices_null_launch_tuples_and_preserves_gross_input() {
     assert!((implementation.estimated_usd.unwrap() - 0.0001454).abs() < 1e-12);
     assert!(!implementation.estimated_usd_partial);
     assert!(!report.pricing_gaps.iter().any(|m| m == "claude-opus-5-5"));
-    assert!(report.overall.contains_gross);
+    assert!(!report.overall.contains_gross);
     assert_eq!(
         report
             .by_driver
@@ -486,7 +488,7 @@ async fn window_prices_null_launch_tuples_and_preserves_gross_input() {
             .unwrap()
             .measurement
             .total_tokens,
-        650
+        450
     );
 }
 

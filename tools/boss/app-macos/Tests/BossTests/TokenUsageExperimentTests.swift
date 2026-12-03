@@ -45,6 +45,55 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertNil(sol.controlFamilies)
     }
 
+    func testStageTokensDecodeAndPrimaryStageLeadsFamilyTotals() throws {
+        let stage = StageTokens(stage: "pre_merge_review", totalTokens: 80,
+                                meanTokensPerMergedFamily: 40, medianTokensPerMergedFamily: 35)
+        var treatment = sampleMetrics(families: 2, merged: 2)
+        treatment.stageTokens = [stage, StageTokens(stage: "filed_work", meanTokensPerMergedFamily: 100)]
+        var control = treatment
+        control.stageTokens[0].meanTokensPerMergedFamily = 60
+        let report = ExperimentOutcomesReport(
+            masterSwitchOn: true, experiments: [],
+            outcomes: ExperimentOutcomes(
+                primaryStage: "pre_merge_review", experiment: "alpha",
+                arms: [ArmOutcomes(arm: "treatment", outcomes: treatment, byDriver: []),
+                       ArmOutcomes(arm: "control", outcomes: control, byDriver: [])],
+                comparable: true,
+                deltas: ExperimentOutcomeDeltas(stageTokens: [
+                    StageTokens(stage: "pre_merge_review", meanTokensPerMergedFamily: -20)
+                ])
+            )
+        )
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let wire = try JSONSerialization.jsonObject(with: encoder.encode(report))
+        let decoded = try XCTUnwrap(ExperimentOutcomesReport.parse(wire))
+        XCTAssertEqual(decoded, report)
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha", usageReport: nil, outcomesReport: decoded, estimateUsd: false
+        )
+        XCTAssertEqual(snapshot.outcomeRows[0].id, "outcome-stage-pre_merge_review")
+        XCTAssertEqual(snapshot.outcomeRows[1].id, "outcome-stage-filed_work")
+        XCTAssertEqual(snapshot.outcomeRows[2].id, "outcome-tokens-per-family")
+        XCTAssertEqual(snapshot.outcomeRows[0].treatment.text, "40")
+        XCTAssertEqual(snapshot.outcomeRows[0].control.text, "60")
+        XCTAssertEqual(snapshot.outcomeRows[0].delta?.text, "-20")
+        XCTAssertEqual(snapshot.outcomeRows[0].displayedDeltaTone, .better)
+
+        var legacy = try XCTUnwrap(wire as? [String: Any])
+        legacy["outcomes"] = ["deltas": [:]]
+        let old = try XCTUnwrap(ExperimentOutcomesReport.parse(legacy))
+        XCTAssertNil(old.outcomes.primaryStage)
+        XCTAssertEqual(old.outcomes.deltas?.stageTokens, [])
+
+        var skipped = decoded
+        skipped.outcomes.arms[1].outcomes.stageTokens = []
+        let skippedStage = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha", usageReport: nil, outcomesReport: skipped, estimateUsd: false
+        )
+        XCTAssertEqual(skippedStage.outcomeRows[0].control.text, "0")
+    }
+
     // MARK: - Wire decoding
 
     func testExperimentOutcomesReportDecodesEngineWirePayload() throws {
@@ -411,6 +460,8 @@ final class TokenUsageExperimentTests: XCTestCase {
                     reviewFindingsPerPr: -0.5,
                     postMergeFollowupsPerMergedPr: -0.1,
                     tokensPerMergedFamily: -120_000.0,
+                    medianTokensPerMergedFamily: -90_000.0,
+                    trimmedMeanTokensPerMergedFamily: -100_000.0,
                     outputTokensPerMergedFamily: -8_500.0,
                     cacheReadTokensPerMergedFamily: -95_000.0
                 ),
@@ -441,6 +492,10 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertNil(snapshot.notComparableReason)
         let tokensDelta = snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family" }?.delta
         XCTAssertEqual(tokensDelta?.text, "-120,000")
+        XCTAssertEqual(
+            snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family-median" }?.delta?.text, "-90,000")
+        XCTAssertEqual(
+            snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family-trimmed" }?.delta?.text, "-100,000")
         let outputRow = snapshot.outcomeRows.first { $0.id == "outcome-output-tokens-per-family" }
         XCTAssertEqual(outputRow?.treatment.text, "25,000")
         XCTAssertEqual(outputRow?.delta?.text, "-8,500")
@@ -478,7 +533,7 @@ final class TokenUsageExperimentTests: XCTestCase {
     }
 
     func testOutcomeMetricCatalogDeclaresADirectionForEveryRow() {
-        XCTAssertEqual(FamilyOutcomeMetric.allCases.count, 12)
+        XCTAssertEqual(FamilyOutcomeMetric.allCases.count, 14)
         for metric in FamilyOutcomeMetric.allCases {
             _ = metric.betterWhen
             _ = metric.title
@@ -487,6 +542,8 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(FamilyOutcomeMetric.firstAttemptCiPassRate.betterWhen, .higher)
         for metric in [
             FamilyOutcomeMetric.tokensPerFinishedFamily,
+            .medianTokensPerFinishedFamily,
+            .trimmedMeanTokensPerFinishedFamily,
             .outputTokensPerFinishedFamily,
             .cacheReadTokensPerFinishedFamily,
             .revisionsPerFamily,

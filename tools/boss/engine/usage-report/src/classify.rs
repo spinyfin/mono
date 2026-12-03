@@ -26,10 +26,6 @@ pub mod caveat {
     pub const PRE_CAPTURE: &str = "pre_capture";
     /// The execution recorded no driver, so its input convention is unknown.
     pub const DRIVER_NOT_RECORDED: &str = "driver_not_recorded";
-    /// The driver reports `input` inclusive of cache reads, so a total that
-    /// adds the cache-read class counts those tokens twice and is not
-    /// comparable with a net-input driver's.
-    pub const GROSS_INPUT: &str = "gross_input";
     /// Claude subagent transcripts are not tailed, so a Claude run's figure
     /// omits their tokens.
     pub const SUBAGENTS_EXCLUDED: &str = "subagents_excluded";
@@ -181,8 +177,7 @@ impl RunFacts<'_> {
     pub(crate) fn calls(&self) -> RunCalls {
         let tokens = run_tokens(self.rec);
         let known_tokens = match self.convention {
-            InputConvention::Net => tokens.is_measured().then(|| tokens.known_total()),
-            InputConvention::Gross => normalized_gross_tokens(&tokens),
+            InputConvention::Net | InputConvention::Gross => tokens.is_measured().then(|| tokens.known_total()),
             InputConvention::Unknown => None,
         };
         // A coordinator slice is an hour of one session, not a run: its peak
@@ -365,44 +360,57 @@ pub fn spend_class(kind: &str) -> SpendClass {
     }
 }
 
-/// How a driver reports `input`. Claude, Grok (ACP `inputTokens` minus cached
-/// reads) and Antigravity (planner-step fresh input) report it net of cache
-/// reads; Codex preserves the provider's gross field. See
-/// `tools/boss/docs/run-token-usage.md`.
+/// How a driver's token classes read once [`normalise_run_tokens`] has been
+/// applied: whether `input` excludes cache reads (`Net`). Every driver the
+/// engine runs reports (or is normalised to) net, so a sum of the four classes
+/// counts each token once. `Gross` is no longer produced here; it stays on the
+/// wire enum for compatibility. See `tools/boss/docs/run-token-usage.md`.
 pub fn input_convention(driver: Option<&str>) -> InputConvention {
     match driver {
-        Some(DRIVER_SLUG_CLAUDE | DRIVER_SLUG_GROK | DRIVER_SLUG_AGY) => InputConvention::Net,
-        Some(DRIVER_SLUG_CODEX) => InputConvention::Gross,
+        Some(DRIVER_SLUG_CLAUDE | DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_CODEX) => InputConvention::Net,
         _ => InputConvention::Unknown,
     }
 }
 
-fn run_tokens(rec: &UsageRunRecord) -> RunTokens {
-    RunTokens {
-        input: rec.input_tokens,
-        output: rec.output_tokens,
-        cache_creation: rec.cache_creation_tokens,
-        cache_read: rec.cache_read_tokens,
+/// Whether the driver's stored `input_tokens` already includes its cache
+/// reads. Codex's provider `input_tokens` is gross and is stored verbatim at
+/// ingest, so its `cache_read_tokens` is a subset of `input_tokens`.
+fn stores_gross_input(driver: Option<&str>) -> bool {
+    driver == Some(DRIVER_SLUG_CODEX)
+}
+
+/// The run's stored token classes on the net convention, so summing the four
+/// classes counts every token once.
+///
+/// Codex stores the provider's gross `input_tokens`, which contains the cached
+/// reads also stored in `cache_read_tokens`; subtracting them leaves the fresh
+/// input. Done here, at read time, rather than at ingest so historical rows are
+/// corrected without a data migration and the verbatim provider figures stay in
+/// the database. When either figure is unreported the other is left as is: the
+/// run's coverage already marks it partial. Every cost and usage figure derives
+/// its tokens through this function.
+pub fn normalise_run_tokens(driver: Option<&str>, tokens: RunTokens) -> RunTokens {
+    if !stores_gross_input(driver) {
+        return tokens;
+    }
+    match (tokens.input, tokens.cache_read) {
+        (Some(input), Some(cached)) => RunTokens {
+            input: Some((input - cached).max(0)),
+            ..tokens
+        },
+        _ => tokens,
     }
 }
 
-/// Normalise a `Gross`-input run (such as Codex) before summing for
-/// `tokens_per_round`: `input` already includes `cache_read`, so subtract
-/// `cache_read` from `input` when both are present to count cached reads once.
-fn normalized_gross_tokens(tokens: &RunTokens) -> Option<i64> {
-    if !tokens.is_measured() {
-        return None;
-    }
-    let fresh_input = match (tokens.input, tokens.cache_read) {
-        (Some(input), Some(cached)) => Some(input.saturating_sub(cached)),
-        (input, _) => input,
-    };
-    Some(
+fn run_tokens(rec: &UsageRunRecord) -> RunTokens {
+    normalise_run_tokens(
+        rec.driver.slug(),
         RunTokens {
-            input: fresh_input,
-            ..*tokens
-        }
-        .known_total(),
+            input: rec.input_tokens,
+            output: rec.output_tokens,
+            cache_creation: rec.cache_creation_tokens,
+            cache_read: rec.cache_read_tokens,
+        },
     )
 }
 
@@ -430,13 +438,14 @@ pub(crate) fn is_event_only_coordinator_slice(rec: &UsageRunRecord) -> bool {
 
 /// The run's token classes, `None` when unmeasured.
 pub(crate) fn token_classes(rec: &UsageRunRecord, coverage: RunCoverage) -> Option<TokenClasses> {
+    let tokens = run_tokens(rec);
     (coverage != RunCoverage::Unmeasured).then_some(TokenClasses {
-        input: rec.input_tokens,
-        output: rec.output_tokens,
-        cache_creation: rec.cache_creation_tokens,
+        input: tokens.input,
+        output: tokens.output,
+        cache_creation: tokens.cache_creation,
         cache_creation_5m: rec.cache_creation_5m_tokens,
         cache_creation_1h: rec.cache_creation_1h_tokens,
-        cache_read: rec.cache_read_tokens,
+        cache_read: tokens.cache_read,
     })
 }
 
@@ -560,7 +569,6 @@ pub(crate) fn visit_run_caveats(
     mut visit: impl FnMut(&'static str, &dyn Fn() -> Option<String>),
 ) {
     let measured = input.tokens.is_measured();
-    let convention = input_convention(input.driver);
     let overlapping = input.overlapping_executions.unwrap_or(&[]);
 
     if input.created_at_epoch_s < input.capture_start_epoch_s {
@@ -568,9 +576,6 @@ pub(crate) fn visit_run_caveats(
     }
     if input.driver.is_none() {
         visit(caveat::DRIVER_NOT_RECORDED, &|| None);
-    }
-    if measured && convention == InputConvention::Gross {
-        visit(caveat::GROSS_INPUT, &|| None);
     }
     if measured && input.driver == Some(DRIVER_SLUG_CLAUDE) && input.execution_kind != COORDINATOR_USAGE_KIND {
         visit(caveat::SUBAGENTS_EXCLUDED, &|| None);
@@ -906,7 +911,7 @@ mod tests {
         r_pre.execution_model = Some("opus".to_owned());
         r_pre.usage_unavailable = Some("transcript missing".to_owned());
 
-        // 2. Codex gross_input + tokens_partial
+        // 2. Codex tokens_partial (its gross input is normalised, so no input caveat)
         let mut r_codex = base_run("r_codex", capture_start + 10);
         r_codex.driver = RecordedDriver::LaunchTuple(DRIVER_SLUG_CODEX.to_owned());
         r_codex.input_tokens = Some(100);
@@ -951,7 +956,6 @@ mod tests {
         let expected_all: std::collections::BTreeSet<String> = [
             caveat::PRE_CAPTURE,
             caveat::DRIVER_NOT_RECORDED,
-            caveat::GROSS_INPUT,
             caveat::SUBAGENTS_EXCLUDED,
             caveat::SYNTHETIC_MODEL,
             caveat::MODEL_FROM_LAUNCH_TUPLE,

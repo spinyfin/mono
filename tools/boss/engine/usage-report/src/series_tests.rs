@@ -564,14 +564,11 @@ fn distinct_prs_deduplicates_urls_and_grouping_computes_bucket_shares() {
         "an unmeasured group must not get share 0.0"
     );
 
-    // Coverage caveat counts expose gross_input for Codex so mix shifts show comparability.
-    let gross_count = report
-        .coverage
-        .by_caveat
-        .iter()
-        .find(|c| c.code == caveat::GROSS_INPUT)
-        .map(|c| c.runs);
-    assert_eq!(gross_count, Some(1));
+    // Codex's gross input is normalised, so no caveat marks it as incomparable.
+    assert!(
+        report.coverage.by_caveat.iter().all(|c| c.code != "gross_input"),
+        "no run carries a gross_input caveat"
+    );
 
     // Filtering restricts runs, executions and tasks consistently.
     let filtered_q = UsageSeriesQuery {

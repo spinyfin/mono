@@ -212,8 +212,20 @@ impl WorkDb {
     ) -> Result<Vec<FamilyOutcomeRecord>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-        let records = read_family_outcomes(&tx, experiment, since_epoch_s, until_epoch_s)?;
+        let mut records = read_family_outcomes(&tx, experiment, since_epoch_s, until_epoch_s)?;
         tx.commit()?;
+        drop(conn);
+        let counts: Vec<_> = records.iter().map(|family| family.runs.len()).collect();
+        let mut runs: Vec<_> = records
+            .iter_mut()
+            .flat_map(|family| std::mem::take(&mut family.runs))
+            .collect();
+        self.resolve_cost_record_drivers(&mut runs);
+        let mut runs = runs.into_iter();
+        // Restore each family's run partition after the single batched resolution.
+        for (family, count) in records.iter_mut().zip(counts) {
+            family.runs = runs.by_ref().take(count).collect();
+        }
         Ok(records)
     }
 }
@@ -548,7 +560,10 @@ fn read_merged_family_runs(conn: &Connection, ids: &str) -> Result<HashMap<Strin
     let mut runs: HashMap<String, Vec<CostRunRecord>> = HashMap::new();
     for join in [task_execution_join("we"), guide_execution_join("we")] {
         let mut stmt = conn.prepare(&format!(
-            "{} SELECT {COST_RECORD_COLUMNS}, roots.cycle_root_id
+            "{} SELECT {COST_RECORD_COLUMNS},
+                    (SELECT role FROM pr_review_batch_members WHERE execution_id = we.id),
+                    t.created_via,
+                    roots.cycle_root_id
              FROM roots
              JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id AND o.merged_at IS NOT NULL
              {join}
@@ -558,9 +573,17 @@ fn read_merged_family_runs(conn: &Connection, ids: &str) -> Result<HashMap<Strin
             family_cte_of_bound_roots()
         ))?;
         let rows = stmt.query_map([ids], |row| {
-            // The family root is the one column after the run's own.
-            let root = row.as_ref().column_count() - 1;
-            Ok((map_cost_run_record(row)?, row.get::<_, String>(root)?))
+            // After the run's own columns: its review-batch role, its task's
+            // provenance, then the family root.
+            let columns = row.as_ref().column_count();
+            let mut run = map_cost_run_record(row)?;
+            let role: Option<String> = row.get(columns - 3)?;
+            let created_via: Option<String> = row.get(columns - 2)?;
+            run.pipeline_stage = Some(
+                boss_usage_report::pipeline_stage_of(&run.execution_kind, role.as_deref(), created_via.as_deref())
+                    .to_owned(),
+            );
+            Ok((run, row.get::<_, String>(columns - 1)?))
         })?;
         for row in rows {
             let (run, root) = row?;

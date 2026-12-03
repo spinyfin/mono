@@ -385,13 +385,15 @@ enum ExperimentComparisonBuilder {
         let outcomeRows = buildOutcomeRows(
             treatment: treatmentMetrics,
             control: controlMetrics,
-            deltas: deltas
+            deltas: deltas,
+            primaryStage: matchedOutcomes?.primaryStage
         )
 
         let driverBreakdowns = buildDriverBreakdowns(
             treatment: treatmentOutcomeArm?.byDriver ?? [],
             control: controlOutcomeArm?.byDriver ?? [],
-            comparisons: matchedOutcomes?.byDriver ?? []
+            comparisons: matchedOutcomes?.byDriver ?? [],
+            primaryStage: matchedOutcomes?.primaryStage
         )
 
         let excluded: ExperimentExcludedCounts? = matchedOutcomes.map {
@@ -493,7 +495,7 @@ enum ExperimentComparisonBuilder {
             ExperimentComparisonRow(
                 id: "usage-tokens",
                 metric: "Tokens",
-                detail: "All recorded runs of merged PR families (Codex gross input)",
+                detail: "All recorded runs of merged PR families",
                 treatment: solTokens,
                 control: astraTokens
             ),
@@ -890,11 +892,44 @@ enum ExperimentComparisonBuilder {
     private static func buildOutcomeRows(
         treatment: FamilyOutcomeMetrics?,
         control: FamilyOutcomeMetrics?,
-        deltas: ExperimentOutcomeDeltas?
+        deltas: ExperimentOutcomeDeltas?,
+        primaryStage: String? = nil
     ) -> [ExperimentComparisonRow] {
         let hasDeltas = deltas != nil
         let reasons = OutcomeUnknownReasons.experiment
-        return FamilyOutcomeMetric.allCases.map { metric in
+        let stages = Set((treatment?.stageTokens ?? []).map(\.stage))
+            .union((control?.stageTokens ?? []).map(\.stage))
+            .union((deltas?.stageTokens ?? []).map(\.stage))
+        var orderedStages = stages.sorted()
+        if let primaryStage, stages.contains(primaryStage) {
+            orderedStages.removeAll { $0 == primaryStage }
+            orderedStages.insert(primaryStage, at: 0)
+        }
+        let stageRows = orderedStages.map { stage in
+            let t = treatment?.stageTokens.first { $0.stage == stage }
+            let c = control?.stageTokens.first { $0.stage == stage }
+            let d = deltas?.stageTokens.first { $0.stage == stage }
+            return ExperimentComparisonRow(
+                id: "outcome-stage-\(stage)",
+                metric: "\(stage) tokens per finished family",
+                detail: stage == primaryStage
+                    ? "Primary stage; mean over fully measured merged families"
+                    : "Mean over fully measured merged families",
+                treatment: TokenUsageFormatter.tokensPerFamily(
+                    t?.meanTokensPerMergedFamily ?? (treatment?.tokensPerMergedFamily != nil ? 0 : nil),
+                    unmeasuredMerged: treatment?.mergedFamiliesTokensUnmeasured ?? 0,
+                    unknownReason: reasons.noMerged
+                ),
+                control: TokenUsageFormatter.tokensPerFamily(
+                    c?.meanTokensPerMergedFamily ?? (control?.tokensPerMergedFamily != nil ? 0 : nil),
+                    unmeasuredMerged: control?.mergedFamiliesTokensUnmeasured ?? 0,
+                    unknownReason: reasons.noMerged
+                ),
+                delta: hasDeltas ? TokenUsageFormatter.signedTokenDelta(d?.meanTokensPerMergedFamily) : nil,
+                betterWhen: .lower
+            )
+        }
+        return stageRows + FamilyOutcomeMetric.allCases.map { metric in
             ExperimentComparisonRow(
                 id: metric.rowId,
                 metric: metric.title,
@@ -910,7 +945,8 @@ enum ExperimentComparisonBuilder {
     private static func buildDriverBreakdowns(
         treatment: [DriverOutcomes],
         control: [DriverOutcomes],
-        comparisons: [DriverComparison]
+        comparisons: [DriverComparison],
+        primaryStage: String? = nil
     ) -> [ExperimentDriverComparison] {
         let treatmentByDriver = Dictionary(uniqueKeysWithValues: treatment.map { ($0.driver, $0.outcomes) })
         let controlByDriver = Dictionary(uniqueKeysWithValues: control.map { ($0.driver, $0.outcomes) })
@@ -925,7 +961,7 @@ enum ExperimentComparisonBuilder {
                 label: TokenUsageFormatter.experimentDriverLabel(driver),
                 treatmentFamilies: t?.families ?? 0,
                 controlFamilies: c?.families ?? 0,
-                rows: buildOutcomeRows(treatment: t, control: c, deltas: deltas)
+                rows: buildOutcomeRows(treatment: t, control: c, deltas: deltas, primaryStage: primaryStage)
             )
         }
     }

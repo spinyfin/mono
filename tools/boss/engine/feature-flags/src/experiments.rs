@@ -200,6 +200,13 @@ pub struct ExperimentSpec {
     /// treats every family while it is on, with no control arm. For singletons
     /// such as the coordinator, which are compared week against week.
     pub splits: bool,
+    /// The pipeline stage (a `pipeline_stage` usage dimension value) in which
+    /// the treatment is expected to move tokens. Outcome readouts show this
+    /// stage's delta first: a whole-family total is dominated by the stages the
+    /// experiment does not touch, so a real saving in the primary stage can be
+    /// invisible there. Every registered value must name a known stage; the
+    /// usage-report crate's tests enforce it.
+    pub primary_stage: &'static str,
 }
 
 /// Name of the flag that switches `key` between half of families and all.
@@ -221,72 +228,84 @@ pub const EXPERIMENTS: &[ExperimentSpec] = &[
         lane: None,
         requires: &[],
         splits: true,
+        primary_stage: "filed_work",
     },
     ExperimentSpec {
         key: REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
         lane: None,
         requires: &[],
         splits: true,
+        primary_stage: "review_guide",
     },
     ExperimentSpec {
         key: DELTA_REREVIEW_EXPERIMENT,
         lane: Some(ExperimentLane::PreMergeReview),
         requires: &["review_batch_fanout"],
         splits: true,
+        primary_stage: "pre_merge_review",
     },
     ExperimentSpec {
         key: CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         lane: None,
         requires: &[],
         splits: true,
+        primary_stage: "filed_work",
     },
     ExperimentSpec {
         key: SUPERVISOR_STANDARD_TIER_EXPERIMENT,
         lane: None,
         requires: &[],
         splits: true,
+        primary_stage: "review_supervisor",
     },
     ExperimentSpec {
         key: CI_FIX_STANDARD_TIER_EXPERIMENT,
         lane: None,
         requires: &[],
         splits: true,
+        primary_stage: "ci_fix_revision",
     },
     ExperimentSpec {
         key: INVESTIGATION_ROUTING_EXPERIMENT,
         lane: None,
         requires: &[],
         splits: true,
+        primary_stage: "filed_work",
     },
     ExperimentSpec {
         key: POST_MERGE_REVIEW_SLIM_EXPERIMENT,
         lane: Some(ExperimentLane::PostMergeReview),
         requires: &["review_batch_fanout"],
         splits: true,
+        primary_stage: "post_merge_review",
     },
     ExperimentSpec {
         key: REVISION_GATE_BAR_EXPERIMENT,
         lane: Some(ExperimentLane::PreMergeReview),
         requires: &[],
         splits: true,
+        primary_stage: "review_finding_revision",
     },
     ExperimentSpec {
         key: MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
         lane: Some(ExperimentLane::PreMergeReview),
         requires: &[],
         splits: true,
+        primary_stage: "pre_merge_review",
     },
     ExperimentSpec {
         key: BLOCKING_WAITS_EXPERIMENT,
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
         splits: true,
+        primary_stage: "filed_work",
     },
     ExperimentSpec {
         key: TERSE_WORKER_OUTPUT_EXPERIMENT,
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
         splits: true,
+        primary_stage: "filed_work",
     },
 ];
 
@@ -730,24 +749,28 @@ mod tests {
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
         splits: true,
+        primary_stage: "filed_work",
     };
     const BETA: ExperimentSpec = ExperimentSpec {
         key: "beta",
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
         splits: true,
+        primary_stage: "filed_work",
     };
     const GAMMA: ExperimentSpec = ExperimentSpec {
         key: "gamma",
         lane: Some(ExperimentLane::PreMergeReview),
         requires: &["review_batch_fanout"],
         splits: true,
+        primary_stage: "filed_work",
     };
     const DELTA: ExperimentSpec = ExperimentSpec {
         key: "delta",
         lane: None,
         requires: &[],
         splits: false,
+        primary_stage: "filed_work",
     };
     const SPECS: &[ExperimentSpec] = &[ALPHA, BETA, GAMMA, DELTA];
 
@@ -764,6 +787,7 @@ mod tests {
         lane: Some(ExperimentLane::CoordinatorContext),
         requires: &[],
         splits: false,
+        primary_stage: "filed_work",
     };
 
     #[test]
@@ -789,6 +813,7 @@ mod tests {
             lane: Some(ExperimentLane::CoordinatorContext),
             requires: &[],
             splits: true,
+            primary_stage: "filed_work",
         };
         let specs = [split_coord];
         let on = [TOKEN_EXPERIMENTS_FLAG, "coord_split", "coord_split_ab_split"];
@@ -916,12 +941,14 @@ mod tests {
             lane: Some(ExperimentLane::WorkerPrompt),
             requires: &["other_flag"],
             splits: false,
+            primary_stage: "filed_work",
         };
         const LATER: ExperimentSpec = ExperimentSpec {
             key: "later",
             lane: Some(ExperimentLane::WorkerPrompt),
             requires: &[],
             splits: false,
+            primary_stage: "filed_work",
         };
         let specs = [NEEDS_FLAG, LATER];
         let on = [TOKEN_EXPERIMENTS_FLAG, "needs_flag", "later"];
@@ -1239,6 +1266,7 @@ mod tests {
         assert!(spec.splits);
         assert!(spec.requires.is_empty());
         assert_eq!(ab_split_flag_name(spec.key), BLOCKING_WAITS_AB_SPLIT_FLAG);
+        assert_eq!(spec.primary_stage, "filed_work");
     }
 
     #[test]
@@ -1300,18 +1328,21 @@ mod tests {
         lane: Some(ExperimentLane::CoordinatorContext),
         requires: &[],
         splits: false,
+        primary_stage: "filed_work",
     };
     const COORD_BETA: ExperimentSpec = ExperimentSpec {
         key: "coord_beta",
         lane: Some(ExperimentLane::CoordinatorContext),
         requires: &[],
         splits: false,
+        primary_stage: "filed_work",
     };
     const COORD_SPLIT: ExperimentSpec = ExperimentSpec {
         key: "coord_split",
         lane: Some(ExperimentLane::CoordinatorContext),
         requires: &[],
         splits: true,
+        primary_stage: "filed_work",
     };
     const COORD_SPECS: &[ExperimentSpec] = &[COORD_ALPHA, COORD_BETA, ALPHA, DELTA];
 
