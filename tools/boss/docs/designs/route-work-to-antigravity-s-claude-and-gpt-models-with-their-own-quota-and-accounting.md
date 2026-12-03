@@ -338,7 +338,7 @@ Likely changed files:
 - `tools/boss/engine/driver/src/agy/hooks.rs`
 - `tools/boss/engine/driver/src/agy/adapter.py`
 - `tools/boss/engine/driver/src/agy/turn_boundary.rs`
-- `tools/boss/engine/driver/src/agy/testdata/*` (~6 new fixtures)
+- `tools/boss/engine/driver/src/agy/testdata/*` (~6 files)
 - `tools/boss/engine/driver/BUILD.bazel`
 - `tools/boss/engine/core/src/conformance/agy_goldens.rs`
 - `tools/boss/engine/core/src/conformance/fixtures.rs`
@@ -526,7 +526,7 @@ Likely changed files:
 - `tools/boss/docs/driver-traffic-and-api-key-settings.md`
 - `tools/boss/docs/agy-driver-quota.md`
 - `tools/boss/docs/agy-worker-credentials.md`
-- `tools/boss/engine/driver/src/agy/*` (~4 files, only if faults are found)
+- `tools/boss/engine/driver/src/agy/*` (~4 files) only if faults are found
 
 Estimated size: ~9 files / ~600 changed lines
 
@@ -554,7 +554,14 @@ Likely changed files:
 - `tools/boss/app-macos/Sources/DriverTrafficSplit.swift`
 - `tools/boss/app-macos/Sources/Settings/SettingsView.swift`
 - `tools/boss/docs/driver-traffic-and-api-key-settings.md`
-- further engine, protocol and test files (~10)
+- `tools/boss/protocol/src/wire.rs`
+- `tools/boss/protocol/src/request_contract.rs`
+- `tools/boss/engine/work-db/src/driver_allocation/traffic_split_migration.rs`
+- `tools/boss/engine/work-db/src/driver_exhaustion.rs`
+- `tools/boss/engine/app/src/app/driver_availability.rs`
+- `tools/boss/engine/app/src/app/tests/driver_traffic_split.rs`
+- `tools/boss/engine/execution-runner/src/runner/worker_spawn/traffic_split_tests.rs`
+- `tools/boss/app-macos/Tests/BossTests/DriverTrafficSplitTests.swift`
 
 Estimated size: ~18 files / ~900 changed lines
 
@@ -580,8 +587,14 @@ Likely changed files:
 - `tools/boss/engine/work-db/src/cost_report_db.rs`
 - `tools/boss/cli/src/cost_cmds.rs`
 - `tools/boss/app-macos/Sources/TokenUsageFormatter.swift`
+- `tools/boss/app-macos/Sources/TokenUsageModels.swift`
 - `tools/boss/app-macos/Sources/TokenUsageSeriesMapper.swift`
-- further engine, protocol and test files (~8)
+- `tools/boss/protocol/src/types.rs`
+- `tools/boss/engine/core/src/cost_report.rs`
+- `tools/boss/engine/core/src/cost_report/outcomes.rs`
+- `tools/boss/engine/app/src/app/cost.rs`
+- `tools/boss/engine/work-db/src/cost_report_guide_tests.rs`
+- `tools/boss/engine/work-db/src/run_rows.rs`
 
 Estimated size: ~15 files / ~700 changed lines
 
@@ -604,7 +617,7 @@ Likely changed files:
 
 - `tools/boss/engine/driver/src/agy/model_menu_3p.rs`
 - `tools/boss/engine/driver/src/agy/classify_error.rs`
-- `tools/boss/engine/driver/src/agy/testdata/*` (~4 new fixtures)
+- `tools/boss/engine/driver/src/agy/testdata/*` (~4 files)
 - `tools/boss/engine/core/src/conformance/agy_goldens.rs`
 - `tools/boss/docs/investigations/agy-claude-model-qualification.md`
 
