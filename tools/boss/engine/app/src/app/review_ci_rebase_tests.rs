@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::super::review::handle_merge_when_ready;
+use super::super::review::{assert_plain_merge_message, handle_merge_when_ready};
 use super::super::*;
 
 struct FakeDirectMergeBehavior {
@@ -735,9 +735,10 @@ async fn ci_failure_up_to_date_branch_refuses_without_rebasing() {
         match envelope.payload {
             FrontendEvent::WorkError { message } => {
                 assert!(
-                    message.contains("CI is failing on an up-to-date branch"),
+                    message.contains("up to date but its checks are failing"),
                     "unexpected refusal message: {message}"
                 );
+                assert_plain_merge_message(&message);
             }
             other => panic!("expected WorkError refusal, got {other:?}"),
         }
@@ -1224,9 +1225,10 @@ async fn mechanical_rebase_flag_off_refuses_behind_ci_failed_merge() {
     match envelope.payload {
         FrontendEvent::WorkError { message } => {
             assert!(
-                message.contains("mechanical rebase is disabled; rebase manually"),
+                message.contains("rebase it manually"),
                 "unexpected refusal message: {message}"
             );
+            assert_plain_merge_message(&message);
         }
         other => panic!("expected WorkError refusal, got {other:?}"),
     }
@@ -1266,9 +1268,10 @@ async fn lagged_github_head_after_rebase_refuses_without_arming() {
         chore_of(&state.work_db, &chore_id)
             .blocked_detail
             .as_deref()
-            .is_some_and(|d| d.contains("GitHub still reports the pre-rebase head"))
+            .is_some_and(|d| d.contains("GitHub has not picked up the updated PR yet"))
     })
     .await;
+    assert_plain_merge_message(chore_of(&state.work_db, &chore_id).blocked_detail.as_deref().unwrap());
     assert_eq!(cube.rebase_calls(), 1);
     assert!(direct_executor.calls().is_empty(), "must not arm merge on a stale head");
     // The push succeeded, so the rebase record is persisted with
@@ -1317,7 +1320,7 @@ async fn direct_merge_executor_returning_pre_rebase_head_is_refused() {
         chore_of(&state.work_db, &chore_id)
             .blocked_detail
             .as_deref()
-            .is_some_and(|d| d.contains("GitHub still reports the pre-rebase head"))
+            .is_some_and(|d| d.contains("GitHub has not picked up the updated PR yet"))
     })
     .await;
     assert_eq!(direct_executor.calls(), vec![pr_url.to_owned()]);
@@ -1547,7 +1550,7 @@ async fn retry_after_head_wait_timeout_arms_rebased_pr_without_rebasing_again() 
         chore_of(&state.work_db, &chore_id)
             .blocked_detail
             .as_deref()
-            .is_some_and(|d| d.contains("GitHub still reports the pre-rebase head"))
+            .is_some_and(|d| d.contains("GitHub has not picked up the updated PR yet"))
     })
     .await;
     assert_eq!(cube.rebase_calls(), 1);
@@ -1648,9 +1651,10 @@ async fn trunk_merge_refuses_before_rebasing_while_withdraw_cancel_is_pending() 
     match envelope.payload {
         FrontendEvent::WorkError { message } => {
             assert!(
-                message.contains("a previous queue withdrawal is still pending"),
+                message.contains("still leaving the merge queue"),
                 "unexpected refusal message: {message}"
             );
+            assert_plain_merge_message(&message);
         }
         other => panic!("expected WorkError refusal, got {other:?}"),
     }
@@ -1741,7 +1745,7 @@ async fn trunk_retry_after_head_wait_timeout_submits_once_after_card_returns_to_
         chore_of(&state.work_db, &chore_id)
             .blocked_detail
             .as_deref()
-            .is_some_and(|d| d.contains("GitHub still reports the pre-rebase head"))
+            .is_some_and(|d| d.contains("GitHub has not picked up the updated PR yet"))
     })
     .await;
     assert_eq!(cube.rebase_calls(), 1);
@@ -1810,7 +1814,7 @@ async fn direct_retry_after_head_wait_timeout_arms_when_card_returned_to_review(
         chore_of(&state.work_db, &chore_id)
             .blocked_detail
             .as_deref()
-            .is_some_and(|d| d.contains("GitHub still reports the pre-rebase head"))
+            .is_some_and(|d| d.contains("GitHub has not picked up the updated PR yet"))
     })
     .await;
 
@@ -2032,7 +2036,7 @@ async fn merge_click_replies_rebasing_onto_base_before_slow_rebase_completes() {
         .unwrap()
         .expect("expected duplicate click refusal");
     assert!(
-        matches!(&dup.payload, FrontendEvent::WorkError { message } if message.contains("already in progress")),
+        matches!(&dup.payload, FrontendEvent::MergeWhenReadyAccepted { action, .. } if action == "merge_in_progress"),
         "expected immediate refusal for in-flight rebase, got {:?}",
         dup.payload
     );
@@ -2052,6 +2056,77 @@ async fn merge_click_replies_rebasing_onto_base_before_slow_rebase_completes() {
     assert_eq!(
         chore_of(&state.work_db, &chore_id).blocked_detail.as_deref(),
         Some("Rebased onto main; merge armed, waiting for CI")
+    );
+}
+
+/// An unrelated conflict-resolution row is not a merge in progress: refuse
+/// with a retry instruction instead of claiming the PR is already preparing
+/// to merge, and do not record a merge intent.
+#[tokio::test]
+async fn unrelated_conflict_resolution_refuses_ci_merge_rebase_without_claiming_in_progress() {
+    let server = MockServer::start().await;
+    let pr_url = "https://github.com/spinyfin/mono/pull/429";
+    let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-rebased"));
+    let cube = RebaseCube::clean_pushed();
+    let probe = ScriptedMergeProbe::new(failing_probe(pr_url, "head-old", "BEHIND"), true)
+        .with_after_rebase_head("head-rebased");
+    let (state, _temp) = test_server(
+        trunk_client_for(server.uri()),
+        direct_executor.clone(),
+        cube.clone(),
+        probe.clone(),
+    );
+    let (product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-unrelated-conflict", pr_url, false, false);
+    state
+        .work_db
+        .insert_conflict_resolution(boss_work_db::ConflictResolutionInsertInput {
+            product_id,
+            work_item_id: chore_id.clone(),
+            pr_url: pr_url.to_owned(),
+            pr_number: 429,
+            head_branch: "boss/feature".to_owned(),
+            base_branch: "main".to_owned(),
+            base_sha_at_trigger: Some("base-conflict".to_owned()),
+            head_sha_before: Some("head-conflict".to_owned()),
+        })
+        .unwrap()
+        .expect("unrelated conflict resolution row");
+    let sink = make_session_sink();
+    handle_merge_when_ready(
+        dispatch_ctx(&state, &sink),
+        FrontendRequest::MergeWhenReady {
+            work_item_id: chore_id.clone(),
+            confirmed_revisions: vec![],
+        },
+    )
+    .await;
+    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
+        .await
+        .unwrap()
+        .expect("expected refusal");
+    match envelope.payload {
+        FrontendEvent::WorkError { message } => {
+            assert_eq!(
+                message,
+                "Boss is resolving conflicts on this PR; click Merge again once it finishes."
+            );
+            assert_plain_merge_message(&message);
+        }
+        other => panic!("expected WorkError for unrelated conflict, got {other:?}"),
+    }
+    assert_eq!(
+        cube.rebase_calls(),
+        0,
+        "must not rebase while a conflict is being resolved"
+    );
+    assert!(direct_executor.calls().is_empty(), "must not arm merge");
+    assert!(
+        state
+            .work_db
+            .get_active_github_merge_intent(&chore_id, pr_url)
+            .unwrap()
+            .is_none(),
+        "unrelated conflict must not record a merge intent"
     );
 }
 
@@ -2250,7 +2325,7 @@ async fn ci_merge_rebase_refusal_outcomes_leave_expected_card_state() {
             RefusalCase::DeferredForLiveWriter,
             424u64,
             "ci_failure",
-            Some("a worker is currently active on this PR's branch"),
+            Some("This PR is being updated"),
         ),
         (
             RefusalCase::HaltedForSignoff,
@@ -2262,7 +2337,7 @@ async fn ci_merge_rebase_refusal_outcomes_leave_expected_card_state() {
             RefusalCase::LockfileRegenerationFailed,
             426u64,
             "merge_conflict",
-            Some("couldn't regenerate the lockfile"),
+            Some("This PR's lockfile could not be updated"),
         ),
     ];
 
@@ -2298,6 +2373,29 @@ async fn ci_merge_rebase_refusal_outcomes_leave_expected_card_state() {
                 )
                 .unwrap();
         }
+        if matches!(case, RefusalCase::LockfileRegenerationFailed) {
+            let seeded = state
+                .work_db
+                .insert_conflict_resolution(boss_work_db::ConflictResolutionInsertInput {
+                    product_id: _product_id.clone(),
+                    work_item_id: chore_id.clone(),
+                    pr_url: pr_url.clone(),
+                    pr_number: pr_num as i64,
+                    head_branch: "boss/feature".to_owned(),
+                    base_branch: "main".to_owned(),
+                    base_sha_at_trigger: Some("base-injected".to_owned()),
+                    head_sha_before: Some("head-injected".to_owned()),
+                })
+                .unwrap()
+                .expect("injected lockfile failure row");
+            state
+                .work_db
+                .mark_conflict_resolution_failed(
+                    &seeded.id,
+                    "lockfile_regeneration_failed: last_trunk_state=boss:secret https://github.com/private intent_id=abc head_sha=deadbeef",
+                )
+                .unwrap();
+        }
 
         let sink = make_session_sink();
         handle_merge_when_ready(
@@ -2328,11 +2426,13 @@ async fn ci_merge_rebase_refusal_outcomes_leave_expected_card_state() {
             task.blocked_detail
         );
         if let Some(substr) = expected_detail_substr {
+            let detail = task.blocked_detail.as_deref().unwrap_or("");
             assert!(
-                task.blocked_detail.as_deref().unwrap_or("").contains(substr),
+                detail.contains(substr),
                 "expected blocked_detail containing {substr:?}, got {:?}",
                 task.blocked_detail
             );
+            assert_plain_merge_message(detail);
         }
         assert!(direct_executor.calls().is_empty(), "refusal outcome must not arm merge");
 
@@ -2412,6 +2512,23 @@ async fn ci_merge_rebase_refusal_outcomes_leave_expected_card_state() {
                 );
             }
             RefusalCase::LockfileRegenerationFailed => {
+                assert_eq!(
+                    task.blocked_detail.as_deref(),
+                    Some("This PR's lockfile could not be updated; resolve it manually and try merging again.")
+                );
+                let reasons: Vec<String> = state
+                    .work_db
+                    .list_conflict_resolutions(None, &[], Some(&chore_id), None)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|row| row.failure_reason)
+                    .collect();
+                assert!(
+                    reasons.iter().any(|reason| {
+                        reason.contains("last_trunk_state=") && reason.contains("boss:") && reason.contains("https://")
+                    }),
+                    "test must inject internal tokens into a stored lockfile failure_reason, got {reasons:?}"
+                );
                 let items = state.work_db.list_attention_items_for_work_item(&chore_id).unwrap();
                 assert!(
                     items.iter().any(|item| {
@@ -2481,7 +2598,9 @@ async fn late_arm_failure_after_ci_unblocks_files_attention_item() {
                 item.kind == "ci_merge_rebase_failed"
                     && item.status == "open"
                     && item.resolved_at.is_none()
-                    && item.body_markdown.contains("GitHub refused the merge request")
+                    && item
+                        .body_markdown
+                        .contains("This PR could not be merged; check it on GitHub and try again.")
             })
     })
     .await;

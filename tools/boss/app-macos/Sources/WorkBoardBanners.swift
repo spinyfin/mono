@@ -264,12 +264,11 @@ struct WorkDragRefusalBanner: View {
 
 /// Inline confirmation banner shown on the card whose
 /// `merge_when_ready_accepted` reply just arrived (`ChatViewModel.mergeFeedbackNotice`),
-/// e.g. "Submitted to Trunk merge queue" — typically already routed into the
-/// Merging section by the engine's optimistic queue-state write rather than
-/// still sitting in Review (see `mergeFeedbackNotice`'s doc comment). Auto-
-/// dismissed after 5s; the close button lets the user clear it early. Mirrors
-/// `WorkDragRefusalBanner`'s shape with a positive (green, checkmark)
-/// treatment instead of a warning.
+/// e.g. "The merge request for this PR is already recorded." — typically already
+/// routed into the Merging section by the engine's optimistic queue-state write
+/// rather than still sitting in Review (see `mergeFeedbackNotice`'s doc comment).
+/// Auto-dismissed after 5s; the close button lets the user clear it early. Uses a
+/// neutral information notice for merge progress and duplicate requests.
 
 struct WorkMergeFeedbackBanner: View {
     let message: String
@@ -277,8 +276,8 @@ struct WorkMergeFeedbackBanner: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 6) {
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+            Image(systemName: "info.circle")
+                .foregroundStyle(.secondary)
                 .font(.caption)
                 .padding(.top, 1)
             Text(message)
@@ -299,10 +298,10 @@ struct WorkMergeFeedbackBanner: View {
         .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.green.opacity(0.12))
+                .fill(Color.secondary.opacity(0.12))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.green.opacity(0.4), lineWidth: 1)
+                        .strokeBorder(Color.secondary.opacity(0.4), lineWidth: 1)
                 )
         )
         .accessibilityElement(children: .combine)

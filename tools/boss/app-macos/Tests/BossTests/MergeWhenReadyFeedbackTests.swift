@@ -7,11 +7,35 @@ import XCTest
 /// `merge_when_ready_accepted` reply (`MergeAction::as_str()` on the
 /// engine) drives an inline confirmation banner on the originating card
 /// (`ChatViewModel.mergeFeedbackNotice`), with `"trunk_enqueued"` getting
-/// its own "Submitted to Trunk merge queue" copy and
-/// `"trunk_already_enqueued"` getting "Already in Trunk merge queue" so a
+/// its own "This PR was added to the merge queue." copy and
+/// `"trunk_already_enqueued"` getting "This PR is already in the merge queue." so a
 /// duplicate click is not presented as a fresh submission.
 @MainActor
 final class MergeWhenReadyFeedbackTests: XCTestCase {
+    func testMergeStatusesArePlainLanguageAndNeverWarnings() {
+        let model = makeModel()
+        let cases = [
+            ("resolving_conflicts", "Boss is resolving conflicts and will merge this PR afterwards."),
+            ("merge_request_recorded", "The merge request for this PR is already recorded."),
+            ("merge_in_progress", "Boss is already preparing this PR to merge."),
+            ("rebase_waiting_for_checks", "This PR has been updated and is waiting for checks."),
+            ("trunk_already_enqueued", "This PR is already in the merge queue."),
+            ("trunk_enqueued", "This PR was added to the merge queue."),
+            ("already_merged", "This PR is already merged."),
+            ("rebasing_onto_base", "Boss is updating this PR before merging."),
+            ("merge_requested", "The merge request for this PR was accepted.")
+        ]
+        for (action, expected) in cases {
+            model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "card", prURL: "u", action: action))
+            XCTAssertEqual(model.mergeFeedbackNotice?.message, expected)
+            XCTAssertNil(model.workErrorMessage)
+            XCTAssertNil(model.mergeErrorNoticesByTaskID["card"])
+            for token in ["merge_when_ready:", "last_trunk_state=", "boss:", "https://"] {
+                XCTAssertFalse(expected.contains(token))
+            }
+        }
+    }
+
     func testProgressInvalidatesBothCardAndBadgeStrip() {
         let snapshot = WorkCardSnapshot.build(task: makeMergeTask(id: "progress"), context: WorkCardSnapshotContext(column: .review))
         XCTAssertNotEqual(
@@ -40,7 +64,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         XCTAssertEqual(sends, 1)
         model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: task.id, prURL: "u", action: "merge_requested"))
         XCTAssertFalse(published)
-        XCTAssertEqual(model.mergeFeedbackNotice?.message, "Merge requested")
+        XCTAssertEqual(model.mergeFeedbackNotice?.message, "The merge request for this PR was accepted.")
         withExtendedLifetime(subscription) {}
     }
 
@@ -52,7 +76,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         let first = model.mergeRequestStartedAt[task.id]!
         model.expireMergeRequest(for: task.id, startedAt: first)
         XCTAssertFalse(model.mergingWhenReadyIDs.contains(task.id))
-        XCTAssertTrue(model.mergeErrorNoticesByTaskID[task.id]!.contains("timed out"))
+        XCTAssertEqual(model.mergeErrorNoticesByTaskID[task.id], "This PR’s merge request timed out; check the PR on GitHub before trying again.")
         model.mergeWhenReady(for: task)
         model.expireMergeRequest(for: task.id, startedAt: first)
         XCTAssertTrue(model.mergingWhenReadyIDs.contains(task.id))
@@ -120,7 +144,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         ))
 
         XCTAssertEqual(model.mergeFeedbackNotice?.taskID, "task_1")
-        XCTAssertEqual(model.mergeFeedbackNotice?.message, "Submitted to Trunk merge queue")
+        XCTAssertEqual(model.mergeFeedbackNotice?.message, "This PR was added to the merge queue.")
         XCTAssertFalse(model.mergingWhenReadyIDs.contains("task_1"), "in-flight guard must clear on any accepted action")
     }
 
@@ -134,7 +158,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
             action: "trunk_already_enqueued"
         ))
 
-        XCTAssertEqual(model.mergeFeedbackNotice?.message, "Already in Trunk merge queue")
+        XCTAssertEqual(model.mergeFeedbackNotice?.message, "This PR is already in the merge queue.")
         XCTAssertFalse(model.mergingWhenReadyIDs.contains("task_1"), "in-flight guard must clear on any accepted action")
     }
 
@@ -142,13 +166,13 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         let model = makeModel()
 
         model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "t", prURL: "u", action: "merge_requested"))
-        XCTAssertEqual(model.mergeFeedbackNotice?.message, "Merge requested")
+        XCTAssertEqual(model.mergeFeedbackNotice?.message, "The merge request for this PR was accepted.")
     }
 
     func testUnrecognisedActionFallsBackRatherThanCrashing() {
         let model = makeModel()
         model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "t", prURL: "u", action: "some_future_action"))
-        XCTAssertEqual(model.mergeFeedbackNotice?.message, "Merge requested")
+        XCTAssertEqual(model.mergeFeedbackNotice?.message, "The merge request for this PR was accepted.")
     }
 
     func testClearMergeFeedbackDismissesNotice() {
@@ -166,7 +190,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "task_2", prURL: "u", action: "merge_requested"))
 
         XCTAssertEqual(model.mergeFeedbackNotice?.taskID, "task_2")
-        XCTAssertEqual(model.mergeFeedbackNotice?.message, "Merge requested")
+        XCTAssertEqual(model.mergeFeedbackNotice?.message, "The merge request for this PR was accepted.")
     }
 
     /// A failed merge, then a retry that is accepted, must leave the error
@@ -536,6 +560,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         model.mergeWhenReady(for: makeMergeTask(id: "task_dc"), origin: .board)
         XCTAssertFalse(model.mergingWhenReadyIDs.contains("task_dc"))
         XCTAssertNil(model.mergeRevisionConfirmationOrigins["task_dc"])
+        XCTAssertEqual(model.mergeErrorNoticesByTaskID["task_dc"], "This PR’s merge request could not be sent; reconnect to Boss and try again.")
     }
 
     func testOpenReviewTerminalWhileDisconnectedLeavesNoLoadingState() {

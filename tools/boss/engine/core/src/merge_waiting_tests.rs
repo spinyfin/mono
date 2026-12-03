@@ -23,6 +23,12 @@ impl DirectMergeExecutor for Executor {
                 "permission" => super::super::MergeFailure::Permission.into(),
                 "policy" => super::super::MergeFailure::BranchRules.into(),
                 "other" => super::super::MergeFailure::Other.into(),
+                "ProbeUnavailable" => MergeFailure::ProbeUnavailable.into(),
+                "ProbeAccessDenied" => MergeFailure::ProbeAccessDenied.into(),
+                "IncompletePr" => MergeFailure::IncompletePr.into(),
+                "MissingHead" => MergeFailure::MissingHead.into(),
+                "RequiredChecksUnreadable" => MergeFailure::RequiredChecksUnreadable.into(),
+                "RequiredChecksUnconfirmed" => MergeFailure::RequiredChecksUnconfirmed.into(),
                 "waiting" => WaitingForChecks { head_sha: head.into() }.into(),
                 _ => anyhow::anyhow!(failure),
             });
@@ -163,22 +169,39 @@ async fn readiness_without_a_live_request_never_merges() {
 
 #[tokio::test]
 async fn temporary_network_failure_preserves_approval_for_next_sweep() {
-    let (_dir, db, candidate, mut executor) = fixture();
-    executor.failure = Some("temporary GitHub connection failure");
-    let observed = probe(&candidate, OpenPrStatus::clean());
-    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
-    assert!(
-        db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
-            .unwrap()
-            .is_some()
-    );
-    executor.failure = None;
-    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
-    assert!(
-        db.get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)
-            .unwrap()
-            .is_some()
-    );
+    for failure in [
+        "ProbeUnavailable",
+        "ProbeAccessDenied",
+        "IncompletePr",
+        "MissingHead",
+        "RequiredChecksUnreadable",
+        "RequiredChecksUnconfirmed",
+        "temporary GitHub connection failure",
+        "other",
+    ] {
+        let (_dir, db, candidate, mut executor) = fixture();
+        executor.failure = Some(failure);
+        let observed = probe(&candidate, OpenPrStatus::clean());
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+        assert!(
+            db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+                .unwrap()
+                .is_none()
+        );
+        executor.failure = None;
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+        assert!(
+            db.get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(*executor.heads.lock().unwrap(), ["approved-head", "approved-head"]);
+    }
 }
 
 #[tokio::test]
@@ -281,7 +304,7 @@ async fn detail_after_sweeps(candidate_state: &str, review: PrReviewState, sweep
 #[tokio::test]
 async fn definite_refusal_states_pause_immediately_with_a_reason() {
     for (state, review, expected) in [
-        ("BEHIND", PrReviewState::Unknown, "behind its base"),
+        ("BEHIND", PrReviewState::Unknown, "needs an update from its base branch"),
         ("DRAFT", PrReviewState::Unknown, "ready for review"),
         ("BLOCKED", PrReviewState::Required, "approving review"),
     ] {
@@ -327,4 +350,46 @@ async fn unclassified_refusals_do_not_touch_automatic_merges() {
         .unwrap()
         .unwrap();
     assert_eq!(intent.automatic_merges, 0);
+}
+
+#[tokio::test]
+async fn repeated_temporary_failures_pause_at_refusal_limit() {
+    for failure in [
+        "ProbeUnavailable",
+        "ProbeAccessDenied",
+        "IncompletePr",
+        "MissingHead",
+        "RequiredChecksUnreadable",
+        "RequiredChecksUnconfirmed",
+        "temporary GitHub connection failure",
+        "other",
+    ] {
+        let (_dir, db, candidate, mut executor) = fixture();
+        executor.failure = Some(failure);
+        let observed = probe(&candidate, OpenPrStatus::clean());
+        for sweep in 1..=UNCLASSIFIED_REFUSAL_LIMIT {
+            resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+            assert_eq!(
+                db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+                    .unwrap()
+                    .is_some(),
+                sweep < UNCLASSIFIED_REFUSAL_LIMIT,
+                "{failure}: sweep {sweep}"
+            );
+        }
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+        assert_eq!(
+            executor.heads.lock().unwrap().len(),
+            UNCLASSIFIED_REFUSAL_LIMIT as usize
+        );
+        assert!(
+            db.get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+                .unwrap()
+                .is_none()
+        );
+        let boss_protocol::WorkItem::Chore(task) = db.get_work_item(&candidate.work_item_id).unwrap() else {
+            panic!("chore");
+        };
+        assert_eq!(task.merge_intent.unwrap().status, MERGE_INTENT_NEEDS_REVIEW);
+    }
 }

@@ -18,6 +18,12 @@ pub enum MergeFailure {
     ReviewRequired,
     ChangesRequested,
     FailedChecks,
+    ProbeUnavailable,
+    ProbeAccessDenied,
+    IncompletePr,
+    MissingHead,
+    RequiredChecksUnreadable,
+    RequiredChecksUnconfirmed,
 }
 
 fn is_transport_failure(text: &str) -> bool {
@@ -116,29 +122,84 @@ impl MergeFailure {
 impl std::fmt::Display for MergeFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::AlreadyClean | Self::Other => {
-                "GitHub could not complete the merge. Check the PR on GitHub and try again."
-            }
+            Self::AlreadyClean | Self::Other => "This PR could not be merged; check it on GitHub and try again.",
             Self::AutoMergeDisabled | Self::Pending => "Merge is waiting for required checks or branch requirements.",
             Self::Conflict => "Resolve the PR conflicts before merging again.",
             Self::Closed => "This PR is closed and cannot be merged.",
-            Self::Permission => "GitHub did not allow the merge. Check your sign-in and repository permissions.",
+            Self::Permission => "GitHub did not allow this PR to merge; check your sign-in and repository permissions.",
             Self::BranchRules | Self::PushRestriction { .. } => {
-                "GitHub's branch rules are blocking this merge. Check the PR on GitHub."
+                "GitHub’s branch rules are blocking this PR; check its merge requirements on GitHub."
             }
-            Self::BehindBase => "This PR is behind its base branch. Update it, then merge again.",
+            Self::BehindBase => "This PR needs an update from its base branch before merging again.",
             Self::MergeMethodNotAllowed => {
-                "Boss merges with squash, but this repository does not allow squash merges. Allow squash merging in the repository settings, then merge again."
+                "This PR cannot be squash merged; enable squash merging in the repository settings and try again."
             }
             Self::Draft => "Mark the PR ready for review before merging.",
             Self::ReviewRequired => "This PR needs an approving review before it can merge.",
             Self::ChangesRequested => "Address the requested review changes before merging again.",
-            Self::FailedChecks => "Required checks failed. Fix them before merging again.",
-            Self::HeadChanged => "The PR changed since the merge was requested. Review it and merge again.",
+            Self::FailedChecks => "This PR’s required checks failed; fix them before merging again.",
+            Self::HeadChanged => "This PR changed since the merge was requested; review it and merge again.",
+            Self::ProbeUnavailable => {
+                "Could not read the PR from GitHub; check your connection and sign-in, then try again."
+            }
+            Self::ProbeAccessDenied => {
+                "Could not read the PR from GitHub; check your connection and repository access, then try again."
+            }
+            Self::IncompletePr => "GitHub returned incomplete PR information; try again shortly.",
+            Self::MissingHead => "GitHub has not reported the PR head yet; try again shortly.",
+            Self::RequiredChecksUnreadable => "Required checks could not be read; try merging again shortly.",
+            Self::RequiredChecksUnconfirmed => {
+                "Required checks could not be confirmed; check the PR on GitHub and try again."
+            }
         })
     }
 }
 impl std::error::Error for MergeFailure {}
+
+#[cfg(test)]
+#[test]
+fn every_merge_failure_has_plain_language_display() {
+    for failure in [
+        MergeFailure::AlreadyClean,
+        MergeFailure::AutoMergeDisabled,
+        MergeFailure::Pending,
+        MergeFailure::Conflict,
+        MergeFailure::Closed,
+        MergeFailure::Permission,
+        MergeFailure::HeadChanged,
+        MergeFailure::Other,
+        MergeFailure::PushRestriction {
+            github_output: "merge_when_ready: last_trunk_state=boss:secret https://github.com/private".into(),
+        },
+        MergeFailure::BranchRules,
+        MergeFailure::BehindBase,
+        MergeFailure::MergeMethodNotAllowed,
+        MergeFailure::Draft,
+        MergeFailure::ReviewRequired,
+        MergeFailure::ChangesRequested,
+        MergeFailure::FailedChecks,
+        MergeFailure::ProbeUnavailable,
+        MergeFailure::ProbeAccessDenied,
+        MergeFailure::IncompletePr,
+        MergeFailure::MissingHead,
+        MergeFailure::RequiredChecksUnreadable,
+        MergeFailure::RequiredChecksUnconfirmed,
+    ] {
+        let message = failure.to_string();
+        for token in [
+            "merge_when_ready:",
+            "last_trunk_state=",
+            "boss:",
+            "https://",
+            "github_output",
+            "head_sha",
+        ] {
+            assert!(!message.contains(token), "{failure:?}: {message}");
+        }
+        assert_eq!(message.matches('.').count(), 1, "{message}");
+        assert!(message.len() < 150, "{message}");
+    }
+}
 
 /// The command could not queue the merge; the caller must durably hold it.
 #[derive(Debug)]

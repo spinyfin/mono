@@ -258,30 +258,44 @@ fn insert_ci_merge_rebase_attempt(
     Ok(attempt)
 }
 
+/// Why a Merge-click rebase cannot start for this PR right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiMergeRebaseBusy {
+    /// An in-flight `ci_merge_rebase` already owns this PR (the first Merge
+    /// click's own rebase). The banner reports merge-in-progress.
+    MergeInProgress,
+    /// A live conflict-resolution revision, or any other active conflict
+    /// resolution, owns this PR. That work is not a merge in progress.
+    UnrelatedConflictResolution,
+}
+
+impl CiMergeRebaseBusy {
+    /// Engine-log wording; includes the base branch the click wanted.
+    pub fn log_reason(self, base_branch: &str) -> String {
+        match self {
+            Self::MergeInProgress => format!("a rebase onto {base_branch} is already in progress for this PR"),
+            Self::UnrelatedConflictResolution => {
+                format!("rebase onto {base_branch} failed: a conflict resolution is already active for this PR")
+            }
+        }
+    }
+}
+
 /// Refuse a second Merge-click rebase when this PR already has a live
 /// conflict revision or a non-terminal `conflict_resolutions` row.
 ///
 /// A `ci_merge_rebase` row is the first click's own in-flight rebase, not a
-/// merge conflict, so the message says a rebase is already in progress
-/// rather than that conflict resolution is already active.
-pub fn ci_merge_rebase_busy_reason(
-    work_db: &WorkDb,
-    work_item_id: &str,
-    pr_url: &str,
-    base_branch: &str,
-) -> Option<String> {
+/// merge conflict. Other active conflict work is unrelated to preparing a
+/// merge.
+pub fn ci_merge_rebase_busy_reason(work_db: &WorkDb, work_item_id: &str, pr_url: &str) -> Option<CiMergeRebaseBusy> {
     if work_db.has_live_conflict_revision_for_pr(pr_url).unwrap_or(false) {
-        return Some(format!(
-            "rebase onto {base_branch} failed: a conflict resolution is already active for this PR"
-        ));
+        return Some(CiMergeRebaseBusy::UnrelatedConflictResolution);
     }
     match work_db.active_conflict_resolution_for_work_item(work_item_id) {
-        Ok(Some(active)) if active.event_source == crate::work::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE => Some(format!(
-            "a rebase onto {base_branch} is already in progress for this PR"
-        )),
-        Ok(Some(_)) => Some(format!(
-            "rebase onto {base_branch} failed: a conflict resolution is already active for this PR"
-        )),
+        Ok(Some(active)) if active.event_source == crate::work::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE => {
+            Some(CiMergeRebaseBusy::MergeInProgress)
+        }
+        Ok(Some(_)) => Some(CiMergeRebaseBusy::UnrelatedConflictResolution),
         _ => None,
     }
 }
@@ -303,17 +317,13 @@ pub async fn rebase_for_ci_failure_merge(
     probe: &PrLifecycleProbe,
     blocked_reason: &str,
 ) -> CiMergeRebaseOutcome {
-    if let Some(reason) = ci_merge_rebase_busy_reason(
-        work_db,
-        &candidate.work_item_id,
-        &candidate.pr_url,
-        probe
-            .base_ref_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("main"),
-    ) {
-        return CiMergeRebaseOutcome::Busy(reason);
+    let base_branch = probe
+        .base_ref_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    if let Some(busy) = ci_merge_rebase_busy_reason(work_db, &candidate.work_item_id, &candidate.pr_url) {
+        return CiMergeRebaseOutcome::Busy(busy.log_reason(base_branch));
     }
     let mut attempt = match insert_ci_merge_rebase_attempt(work_db, candidate, probe) {
         Ok(attempt) => attempt,

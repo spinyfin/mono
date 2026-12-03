@@ -10,6 +10,49 @@ use super::*;
 
 mod waiting;
 
+/// Keep diagnostic context in the engine log, never in a Merge banner.
+pub(super) fn merge_error(
+    work_item_id: &str,
+    pr_url: Option<&str>,
+    message: &str,
+    diagnostic: impl std::fmt::Display,
+) -> String {
+    tracing::warn!(%work_item_id, pr_url, %diagnostic, "Merge request could not be completed");
+    message.to_owned()
+}
+
+#[cfg(test)]
+pub(crate) fn assert_plain_merge_message(message: &str) {
+    for token in [
+        "last_trunk_state=",
+        "merge_when_ready:",
+        "boss:",
+        "https://",
+        "intent_id",
+        "head_sha",
+    ] {
+        assert!(!message.contains(token), "{message}");
+    }
+}
+
+pub(super) fn merge_status(
+    sink: &Arc<SessionSink>,
+    request_id: &str,
+    work_item_id: String,
+    pr_url: String,
+    action: &str,
+) {
+    send_response(
+        sink,
+        request_id,
+        FrontendEvent::MergeWhenReadyAccepted {
+            work_item_id,
+            pr_url,
+            action: action.to_owned(),
+        },
+    );
+}
+
 pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -30,7 +73,18 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
     let work_item_id = match server_state.resolve_work_item_id(&work_item_id).await {
         Ok(id) => id,
         Err(err) => {
-            send_work_error(&sink, &request_id, &err);
+            send_response(
+                &sink,
+                &request_id,
+                FrontendEvent::WorkError {
+                    message: merge_error(
+                        &work_item_id,
+                        None,
+                        "This card could not be loaded; refresh the board and try again.",
+                        &err,
+                    ),
+                },
+            );
             return;
         }
     };
@@ -43,7 +97,12 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     &sink,
                     &request_id,
                     &work_item_id,
-                    format!("merge_when_ready: unknown work item: {err}"),
+                    merge_error(
+                        &work_item_id,
+                        None,
+                        "This card could not be loaded; refresh the board and try again.",
+                        &err,
+                    ),
                 );
                 return;
             }
@@ -60,7 +119,7 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     &sink,
                     &request_id,
                     &work_item_id,
-                    "merge_when_ready: only supported for tasks/chores".to_owned(),
+                    "Merge is only available for tasks and chores.".to_owned(),
                 );
                 return;
             }
@@ -87,7 +146,12 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                 &sink,
                 &request_id,
                 &work_item_id,
-                format!("merge_when_ready: task is not in review (status: {task_status})"),
+                merge_error(
+                    &work_item_id,
+                    pr_url.as_deref(),
+                    "This PR is not ready for review; wait until it returns to Review before merging.",
+                    &task_status,
+                ),
             );
             return;
         };
@@ -98,7 +162,7 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     &sink,
                     &request_id,
                     &work_item_id,
-                    "merge_when_ready: task has no PR URL".to_owned(),
+                    "This card has no PR to merge; wait for a PR to be created.".to_owned(),
                 );
                 return;
             }
@@ -120,7 +184,17 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
             }
             Ok(revisions) => revisions,
             Err(err) => {
-                refuse_merge_when_ready(&sink, &request_id, &work_item_id, err.to_string());
+                refuse_merge_when_ready(
+                    &sink,
+                    &request_id,
+                    &work_item_id,
+                    merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "This merge request could not be saved; try again.",
+                        &err,
+                    ),
+                );
                 return;
             }
         };
@@ -131,7 +205,12 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     &sink,
                     &request_id,
                     &work_item_id,
-                    format!("merge_when_ready: unknown product: {product_id}"),
+                    merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "The product for this PR could not be loaded; refresh the board and try again.",
+                        &product_id,
+                    ),
                 );
                 return;
             }
@@ -140,7 +219,12 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     &sink,
                     &request_id,
                     &work_item_id,
-                    format!("merge_when_ready: failed to load product: {err}"),
+                    merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "The product for this PR could not be loaded; try again.",
+                        &err,
+                    ),
                 );
                 return;
             }
@@ -149,7 +233,17 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
             match boss_engine_runtime::merge_mechanism::MergeMechanism::parse(product.merge_mechanism.as_deref()) {
                 Ok(mechanism) => mechanism,
                 Err(err) => {
-                    refuse_merge_when_ready(&sink, &request_id, &work_item_id, format!("merge_when_ready: {err}"));
+                    refuse_merge_when_ready(
+                        &sink,
+                        &request_id,
+                        &work_item_id,
+                        merge_error(
+                            &work_item_id,
+                            Some(&pr_url),
+                            "This PR could not be prepared for merging; check the product’s merge settings.",
+                            &err,
+                        ),
+                    );
                     return;
                 }
             };
@@ -316,12 +410,27 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                     &product_id,
                     &work_item_id,
                     &pr_url,
-                    &err.to_string(),
+                    &merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "This merge request could not be saved; try again.",
+                        &err,
+                    ),
                     "ci_merge_rebase_arm_failed",
                 )
                 .await;
             } else {
-                refuse_merge_when_ready(&sink, &request_id, &work_item_id, err.to_string());
+                refuse_merge_when_ready(
+                    &sink,
+                    &request_id,
+                    &work_item_id,
+                    merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "This merge request could not be saved; try again.",
+                        &err,
+                    ),
+                );
             }
             return;
         }
@@ -361,9 +470,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 }
                 event_bus.publish(Event::PrReconcileRequested { pr_url: pr_url.clone() });
                 let _ = work_db.forget_confirmed_merge_revisions(&confirmation);
-                let stale_msg =
-                    "merge_when_ready: rebased onto base, but GitHub still reports the pre-rebase head; try again"
-                        .to_owned();
+                let stale_msg = "GitHub has not picked up the updated PR yet; try merging again shortly.".to_owned();
                 if reply_already_sent {
                     surface_ci_rebase_card_detail(
                         &work_db,
@@ -412,15 +519,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                         ?err,
                         "merge_when_ready: GitHub accepted merge request but durable intent write failed",
                     );
-                    let message = if after_rebase.is_some() {
-                        format!(
-                            "merge_when_ready accepted the GitHub request after rebase but could not record its merge intent: {err}"
-                        )
-                    } else {
-                        format!(
-                            "merge_when_ready accepted the GitHub request but could not record its merge intent: {err}"
-                        )
-                    };
+                    let message = "GitHub accepted the merge request, but Boss could not save it; check the PR on GitHub before trying again.".to_owned();
                     if reply_already_sent {
                         surface_ci_rebase_card_detail(
                             &work_db,
@@ -539,6 +638,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             if let Some(merge_when_ready::MergeFailure::PushRestriction { github_output }) =
                 err.downcast_ref::<merge_when_ready::MergeFailure>()
             {
+                tracing::warn!(%work_item_id, %product_name, %product_slug, %github_output, "Repository rules refused merge");
                 let _ = work_db.create_attention_item(boss_work_db::CreateAttentionItemInput {
                     work_item_id: Some(work_item_id.clone()),
                     kind: boss_engine_runtime::merge_mechanism::PUSH_RESTRICTION_ATTENTION_KIND.to_owned(),
@@ -553,17 +653,21 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                     resolved_at: None,
                 });
             }
-            if conflict_released && let Err(err) = work_db.note_merge_refusal(&work_item_id, &message) {
+            if conflict_released
+                && let Err(err) = work_db.note_merge_refusal(
+                    &work_item_id,
+                    "Boss is resolving conflicts and will merge this PR afterwards.",
+                )
+            {
                 tracing::warn!(work_item_id = %work_item_id, ?err, "merge_when_ready: could not keep the refusal");
             }
             if kick_reconciler_on_error {
                 event_bus.publish(Event::PrReconcileRequested { pr_url: pr_url.clone() });
             }
-            let error_message = if after_rebase.is_some() {
-                rebase_arm_error(after_rebase.as_ref(), &format!("arming merge failed: {message}"))
-            } else {
-                message
-            };
+            let error_message = err
+                .downcast_ref::<merge_when_ready::MergeFailure>()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "This PR could not be merged; check it on GitHub and try again.".to_owned());
             if reply_already_sent {
                 if !conflict_released {
                     surface_ci_rebase_card_detail(
@@ -582,7 +686,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                     FrontendEvent::MergeWhenReadyAccepted {
                         work_item_id: work_item_id.clone(),
                         pr_url: pr_url.clone(),
-                        action: merge_when_ready::MergeAction::Requested.as_str().to_owned(),
+                        action: merge_when_ready::MergeAction::ResolvingConflicts.as_str().to_owned(),
                     }
                 } else {
                     FrontendEvent::WorkError { message: error_message }
@@ -723,7 +827,13 @@ pub(super) async fn handle_trunk_queue_merge(
                 outcome = "refused",
                 "merge_when_ready: PR URL is not a canonical GitHub PR URL",
             );
-            reply_or_surface_error(format!("merge_when_ready: {err}")).await;
+            reply_or_surface_error(merge_error(
+                &work_item_id,
+                Some(&pr_url),
+                "This card has an invalid PR link; correct it before merging.",
+                &err,
+            ))
+            .await;
             return;
         }
     };
@@ -747,8 +857,11 @@ pub(super) async fn handle_trunk_queue_merge(
                         outcome = "refused",
                         "merge_when_ready: failed to load active trunk merge intent after duplicate insert",
                     );
-                    reply_or_surface_error(format!(
-                        "merge_when_ready: failed to load active trunk merge intent: {err}"
+                    reply_or_surface_error(merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "The merge request for this PR could not be loaded; try again.",
+                        &err,
                     ))
                     .await;
                     return;
@@ -844,12 +957,14 @@ pub(super) async fn handle_trunk_queue_merge(
                     // Duplicate click: an intent is already active for this
                     // work item. Never re-submit — repeatedly POSTing the same
                     // PR to Trunk is the hazard the guard exists to prevent.
-                    // The reply must still be honest: "already in the queue"
-                    // only when the intent is still live there; a
-                    // terminal/non-advancing state (e.g. `failed`) is a
-                    // refusal, not a success toast. Design: "a second merge
-                    // click on an already-active intent is a no-op that
-                    // re-reports current queue state".
+                    // Live-in-queue reports already enqueued; `merged` reports
+                    // already merged; standing-request states (`failed`,
+                    // `pending_failure`, superseded-by-conflict, awaiting
+                    // resubmit) re-report merge_request_recorded; withdraw
+                    // is a refusal because the poller is cancelling the
+                    // queue entry. Design: "a second merge click on an
+                    // already-active intent is a no-op that re-reports
+                    // current queue state".
                     reply_duplicate_trunk_merge_click(&sink, &request_id, work_item_id, pr_url, active);
                     return;
                 }
@@ -868,9 +983,7 @@ pub(super) async fn handle_trunk_queue_merge(
                     let msg = if after_rebase.is_some() {
                         rebase_arm_error(after_rebase.as_ref(), "trunk merge intent insert was ignored")
                     } else {
-                        "merge_when_ready: trunk merge intent insert was ignored but no active intent \
-                         was found; retry the merge"
-                            .to_owned()
+                        "The merge request for this PR could not be saved; try again.".to_owned()
                     };
                     reply_or_surface_error(msg).await;
                     return;
@@ -885,7 +998,13 @@ pub(super) async fn handle_trunk_queue_merge(
                 outcome = "refused",
                 "merge_when_ready: failed to record trunk merge intent",
             );
-            reply_or_surface_error(format!("merge_when_ready: failed to record trunk merge intent: {err}")).await;
+            reply_or_surface_error(merge_error(
+                &work_item_id,
+                Some(&pr_url),
+                "The merge request for this PR could not be saved; try again.",
+                &err,
+            ))
+            .await;
             return;
         }
     };
@@ -1027,14 +1146,12 @@ pub(super) async fn handle_trunk_queue_merge(
                 if kick_pr_reconciler {
                     event_bus.publish(Event::PrReconcileRequested { pr_url: pr_url.clone() });
                 }
-                let error_message = if after_rebase.is_some() {
-                    rebase_arm_error(
-                        after_rebase.as_ref(),
-                        &format!("trunk queue submission failed for {pr_url}: {err}"),
-                    )
+                let user_message = if matches!(err, boss_trunk_client::TrunkError::Auth(_)) {
+                    "This PR could not be queued; reconnect Trunk and try again."
                 } else {
-                    format!("merge_when_ready: trunk queue submission failed for {pr_url}: {err}")
+                    "This PR could not be added to the merge queue; try again shortly."
                 };
+                let error_message = merge_error(&work_item_id, Some(&pr_url), user_message, &err);
                 if reply_already_sent {
                     surface_ci_rebase_card_detail(
                         &work_db,
@@ -1083,10 +1200,8 @@ fn record_after_rebase(work_db: &WorkDb, work_item_id: &str, pr_url: &str, after
 }
 
 fn rebase_arm_error(after_rebase: Option<&AfterRebaseRecord>, detail: &str) -> String {
-    match after_rebase {
-        Some(after) => format!("merge_when_ready: rebased onto {}, but {detail}", after.base_branch),
-        None => format!("merge_when_ready: {detail}"),
-    }
+    tracing::warn!(rebased = after_rebase.is_some(), %detail, "Could not request merge after rebase");
+    "This PR was not queued for merging; try again shortly.".to_owned()
 }
 
 /// Reply to a Merge click when an active trunk merge intent already exists
@@ -1114,10 +1229,9 @@ fn reply_duplicate_trunk_merge_click(
             sink,
             request_id,
             FrontendEvent::WorkError {
-                message: format!(
-                    "merge_when_ready: a trunk merge intent is already active for {} (this work item's current PR is {pr_url}); resolve the stale intent before retrying",
-                    active.pr_url
-                ),
+                message:
+                    "Another PR still has a merge request on this card; cancel that request before merging this PR."
+                        .to_owned(),
             },
         );
         return;
@@ -1151,17 +1265,46 @@ fn reply_duplicate_trunk_merge_click(
         outcome = "stuck",
         "merge_when_ready: duplicate click; intent is not in the Trunk queue, not reporting success and not re-submitting",
     );
-    send_response(
-        sink,
-        request_id,
-        FrontendEvent::WorkError {
-            message: format!(
-                "merge_when_ready: {pr_url} is not in the Trunk merge queue (last_trunk_state={state}). \
-                 This click did not submit it. An active merge intent still exists in that state, so \
-                 Boss will not claim a submission it did not make."
-            ),
-        },
-    );
+    if state == "merged" {
+        merge_status(
+            sink,
+            request_id,
+            work_item_id,
+            pr_url,
+            merge_when_ready::MergeAction::AlreadyMerged.as_str(),
+        );
+    } else if state == boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_WITHDRAW {
+        send_response(
+            sink,
+            request_id,
+            FrontendEvent::WorkError {
+                message: "This PR is still leaving the merge queue; try again shortly.".to_owned(),
+            },
+        );
+    } else if matches!(
+        state,
+        "failed"
+            | "pending_failure"
+            | boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT
+            | boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_AWAITING_RESUBMIT
+    ) {
+        // A standing request is status, not a fresh queue submission.
+        merge_status(
+            sink,
+            request_id,
+            work_item_id,
+            pr_url,
+            merge_when_ready::MergeAction::RequestRecorded.as_str(),
+        );
+    } else {
+        send_response(
+            sink,
+            request_id,
+            FrontendEvent::WorkError {
+                message: "This PR is no longer in the merge queue; check it on GitHub before trying again.".to_owned(),
+            },
+        );
+    }
 }
 
 /// Pre-branch Merge-click refusal: log a production-visible record, then
@@ -1390,1601 +1533,4 @@ pub(super) async fn handle_release_review_terminal(ctx: Dispatch, req: FrontendR
 }
 
 #[cfg(test)]
-mod trunk_queue_tests {
-    mod auto_merge_disabled;
-
-    use std::time::Duration;
-
-    use boss_trunk_client::{CallConfig, StaticTokenProvider, TrunkClient};
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    use super::*;
-    use boss_engine_runtime::test_support::{create_test_chore_manual, create_test_product_with_repo};
-    use boss_work_db::WorkItemPatch;
-
-    fn test_server_state(trunk_client: TrunkClient) -> (Arc<ServerState>, tempfile::TempDir) {
-        test_server_state_with_direct_executor(trunk_client, None)
-    }
-
-    /// Like [`test_server_state`], but also lets the caller inject a fake
-    /// [`boss_engine_runtime::merge_when_ready::DirectMergeExecutor`] — used by the
-    /// Direct-branch routing tests so they never shell out to a real `gh`
-    /// process.
-    fn test_server_state_with_direct_executor(
-        trunk_client: TrunkClient,
-        direct_merge_executor: Option<Arc<dyn boss_engine_runtime::merge_when_ready::DirectMergeExecutor>>,
-    ) -> (Arc<ServerState>, tempfile::TempDir) {
-        let temp = tempfile::tempdir().unwrap();
-        let cfg = Arc::new(RuntimeConfig::from_parts(
-            boss_engine_runtime::config::WorkConfig::builder()
-                .cwd(temp.path().to_path_buf())
-                .db_path(temp.path().join("state.db"))
-                .build(),
-            None,
-        ));
-        let state = ServerState::new_arc_with_app_pid_and_merge_probe(
-            cfg,
-            None,
-            None,
-            ServerStateOverrides {
-                trunk_client: Some(trunk_client),
-                direct_merge_executor,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        (state, temp)
-    }
-
-    fn dispatch_ctx(server_state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
-        Dispatch::builder()
-            .server_state(server_state.clone())
-            .work_db(server_state.work_db.clone())
-            .sink(sink.clone())
-            .session_id("s1")
-            .request_id("req-1")
-            .recv_instant(std::time::Instant::now())
-            .decode_ms(0.0)
-            .build()
-    }
-
-    fn make_session_sink() -> Arc<SessionSink> {
-        let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
-        Arc::new(SessionSink::new(
-            shutdown_tx,
-            crate::app::frontend_metrics::test_registry(),
-        ))
-    }
-
-    fn trunk_client_for(base_url: String) -> TrunkClient {
-        TrunkClient::new(
-            Arc::new(StaticTokenProvider::new("test-token")),
-            CallConfig::new(Duration::from_secs(5)).with_base_url(base_url),
-        )
-    }
-
-    /// Seed a `trunk_queue`-mechanism product and an `in_review` chore with
-    /// `pr_url` bound to it — the state `handle_merge_when_ready` requires
-    /// before it will route through the Trunk submission branch. Returns
-    /// `(product_id, work_item_id)`.
-    fn seed_trunk_queue_chore(db: &WorkDb, name: &str, pr_url: &str) -> (String, String) {
-        let product = create_test_product_with_repo(db, name, Some("git@github.com:brianduff/flunge.git"));
-        db.set_product_merge_mechanism(&product.id, Some("trunk_queue"))
-            .unwrap();
-        let chore = create_test_chore_manual(db, product.id.clone(), name);
-        db.update_work_item(
-            &chore.id,
-            WorkItemPatch {
-                status: Some("in_review".into()),
-                pr_url: Some(pr_url.into()),
-                ..WorkItemPatch::default()
-            },
-        )
-        .unwrap();
-        (product.id, chore.id)
-    }
-
-    /// Insert an active trunk merge intent for `work_item_id` and optionally
-    /// stamp `last_trunk_state`. Used to drive the duplicate-click branches
-    /// without going through a first `submitPullRequest`.
-    fn seed_active_trunk_intent(db: &WorkDb, work_item_id: &str, pr_url: &str, last_trunk_state: Option<&str>) {
-        let coords = boss_engine_merge_poller::trunk_merge::parse_trunk_pr_coordinates(pr_url).unwrap();
-        let intent = db
-            .insert_trunk_merge_intent(
-                boss_work_db::TrunkMergeIntentInsertInput::builder()
-                    .work_item_id(work_item_id)
-                    .pr_url(pr_url)
-                    .pr_number(coords.number as i64)
-                    .repo(format!("{}/{}", coords.owner, coords.repo))
-                    .target_branch("main")
-                    .build(),
-            )
-            .unwrap()
-            .expect("first insert for this work item is not a duplicate");
-        if let Some(state) = last_trunk_state {
-            db.record_trunk_merge_intent_state(&intent.id, state).unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn trunk_queue_merge_submits_and_marks_task_queued() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let (state, _temp) = test_server_state(trunk_client_for(server.uri()));
-        let (product_id, work_item_id) = seed_trunk_queue_chore(
-            &state.work_db,
-            "trunk-chore",
-            "https://github.com/brianduff/flunge/pull/978",
-        );
-        let sink = make_session_sink();
-
-        // Register + subscribe this session on the work item's product
-        // topic so we can assert the optimistic `merge_queue_state="queued"`
-        // write actually reaches the (push-only) app as a
-        // `work_item_changed`/`WorkInvalidated` event, not just a DB row —
-        // see the doc comment on the `publisher.publish_work_item_changed`
-        // call in `handle_trunk_queue_merge`.
-        state.topic_broker.register_session("s1", sink.clone()).await;
-        state
-            .topic_broker
-            .subscribe("s1", &[boss_protocol::work_product_topic(&product_id)])
-            .await;
-
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: work_item_id.clone(),
-            },
-        )
-        .await;
-
-        // Durable acceptance reaches the caller before board invalidation.
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        match envelope.payload {
-            FrontendEvent::MergeWhenReadyAccepted { action, pr_url, .. } => {
-                assert_eq!(action, "trunk_enqueued");
-                assert_eq!(pr_url, "https://github.com/brianduff/flunge/pull/978");
-            }
-            other => panic!("expected MergeWhenReadyAccepted, got {other:?}"),
-        }
-
-        let invalidation = sink.next().await.expect("a work-item-changed push should be enqueued");
-        match invalidation.payload {
-            FrontendEvent::TopicEvent {
-                event: boss_protocol::TopicEventPayload::WorkInvalidated { reason, item_ids, .. },
-                ..
-            } => {
-                assert_eq!(reason, "trunk_merge_submitted");
-                assert_eq!(item_ids, vec![work_item_id.clone()]);
-            }
-            other => panic!("expected a WorkInvalidated topic push naming the work item, got {other:?}"),
-        }
-
-        let intent = state
-            .work_db
-            .get_active_trunk_merge_intent(&work_item_id)
-            .unwrap()
-            .expect("an active trunk merge intent should exist");
-        assert_eq!(intent.repo, "brianduff/flunge");
-        assert_eq!(intent.pr_number, 978);
-        assert_eq!(intent.submit_count, 1);
-        assert_eq!(intent.status, "active");
-
-        let item = state.work_db.get_work_item(&work_item_id).unwrap();
-        let WorkItem::Chore(task) = item else {
-            panic!("expected a chore");
-        };
-        assert_eq!(task.merge_queue_state.as_deref(), Some("queued"));
-        assert!(
-            task.merge_intent.as_ref().is_some_and(|intent| intent.is_active()),
-            "the person's merge request must be remembered beyond this submission"
-        );
-        assert!(
-            task.merge_queue_detail.as_deref().unwrap_or("").contains("trunk"),
-            "expected merge_queue_detail to carry source=trunk, got: {:?}",
-            task.merge_queue_detail
-        );
-
-        server.verify().await;
-    }
-
-    #[tokio::test]
-    async fn trunk_queue_merge_duplicate_click_is_a_no_op() {
-        let server = MockServer::start().await;
-        // `.expect(1)`: a second merge click must NOT re-submit — verified by
-        // `server.verify()` failing if `submitPullRequest` is called twice.
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let (state, _temp) = test_server_state(trunk_client_for(server.uri()));
-        let (_product_id, work_item_id) = seed_trunk_queue_chore(
-            &state.work_db,
-            "trunk-chore-dup",
-            "https://github.com/brianduff/flunge/pull/979",
-        );
-        let sink = make_session_sink();
-
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: work_item_id.clone(),
-            },
-        )
-        .await;
-        let first = sink.next().await.expect("first response");
-        assert!(matches!(first.payload, FrontendEvent::MergeWhenReadyAccepted { .. }));
-
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: work_item_id.clone(),
-            },
-        )
-        .await;
-        let second = sink.next().await.expect("second response");
-        match second.payload {
-            FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
-                assert_eq!(action, "trunk_already_enqueued")
-            }
-            other => panic!("expected a no-op MergeWhenReadyAccepted, got {other:?}"),
-        }
-
-        // Still exactly one intent row, unincremented — the duplicate click
-        // did not insert a second row or re-submit.
-        let intent = state
-            .work_db
-            .get_active_trunk_merge_intent(&work_item_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(intent.submit_count, 1);
-
-        server.verify().await;
-    }
-
-    #[tokio::test]
-    async fn trunk_queue_merge_duplicate_click_while_testing_reports_already_enqueued() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let (state, _temp) = test_server_state(trunk_client_for(server.uri()));
-        let pr_url = "https://github.com/brianduff/flunge/pull/984";
-        let (_product_id, work_item_id) = seed_trunk_queue_chore(&state.work_db, "trunk-chore-live", pr_url);
-        seed_active_trunk_intent(&state.work_db, &work_item_id, pr_url, Some("testing"));
-        let sink = make_session_sink();
-
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: work_item_id.clone(),
-            },
-        )
-        .await;
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        match envelope.payload {
-            FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
-                assert_eq!(action, "trunk_already_enqueued")
-            }
-            other => panic!("expected already-enqueued MergeWhenReadyAccepted, got {other:?}"),
-        }
-
-        let intent = state
-            .work_db
-            .get_active_trunk_merge_intent(&work_item_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(intent.submit_count, 1);
-        assert_eq!(intent.last_trunk_state.as_deref(), Some("testing"));
-        server.verify().await;
-    }
-
-    /// Regression: an active intent stuck at `last_trunk_state = "failed"`
-    /// used to reply `MergeWhenReadyAccepted { action: trunk_enqueued }`
-    /// without calling `submitPullRequest`. That is the toast that claimed
-    /// a Trunk submission that was never made.
-    #[tokio::test]
-    async fn trunk_queue_merge_click_on_failed_intent_does_not_report_success() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let (state, _temp) = test_server_state(trunk_client_for(server.uri()));
-        let pr_url = "https://github.com/brianduff/flunge/pull/985";
-        let (_product_id, work_item_id) = seed_trunk_queue_chore(&state.work_db, "trunk-chore-failed", pr_url);
-        seed_active_trunk_intent(&state.work_db, &work_item_id, pr_url, Some("failed"));
-        let sink = make_session_sink();
-
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: work_item_id.clone(),
-            },
-        )
-        .await;
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        match envelope.payload {
-            FrontendEvent::WorkError { message } => {
-                assert!(
-                    message.contains("last_trunk_state=failed"),
-                    "stuck-intent error must name the stored state, got: {message}"
-                );
-                assert!(
-                    message.contains("did not submit"),
-                    "stuck-intent error must say this click did not submit, got: {message}"
-                );
-            }
-            other => panic!("expected WorkError for a failed intent, got {other:?}"),
-        }
-
-        let intent = state
-            .work_db
-            .get_active_trunk_merge_intent(&work_item_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(intent.submit_count, 1);
-        assert_eq!(intent.last_trunk_state.as_deref(), Some("failed"));
-        server.verify().await;
-    }
-
-    /// An unrecognized Trunk wire state is non-terminal (same classifier
-    /// as the queue poller), so a duplicate click reports already-enqueued
-    /// rather than claiming the PR is out of the queue.
-    #[tokio::test]
-    async fn trunk_queue_merge_click_on_unknown_trunk_state_reports_already_enqueued() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let (state, _temp) = test_server_state(trunk_client_for(server.uri()));
-        let pr_url = "https://github.com/brianduff/flunge/pull/986";
-        let (_product_id, work_item_id) = seed_trunk_queue_chore(&state.work_db, "trunk-chore-unknown-state", pr_url);
-        seed_active_trunk_intent(&state.work_db, &work_item_id, pr_url, Some("some_future_trunk_state"));
-        let sink = make_session_sink();
-
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: work_item_id.clone(),
-            },
-        )
-        .await;
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        match envelope.payload {
-            FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
-                assert_eq!(action, "trunk_already_enqueued")
-            }
-            other => panic!("expected already-enqueued MergeWhenReadyAccepted, got {other:?}"),
-        }
-        server.verify().await;
-    }
-
-    /// A surviving intent stamped `boss:submit_failed` after a rollback
-    /// delete failed must not be reported as already in the queue.
-    #[tokio::test]
-    async fn trunk_queue_merge_click_on_submit_failed_intent_does_not_report_success() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let (state, _temp) = test_server_state(trunk_client_for(server.uri()));
-        let pr_url = "https://github.com/brianduff/flunge/pull/987";
-        let (_product_id, work_item_id) = seed_trunk_queue_chore(&state.work_db, "trunk-chore-submit-failed", pr_url);
-        seed_active_trunk_intent(
-            &state.work_db,
-            &work_item_id,
-            pr_url,
-            Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUBMIT_FAILED),
-        );
-        let sink = make_session_sink();
-
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: work_item_id.clone(),
-            },
-        )
-        .await;
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        match envelope.payload {
-            FrontendEvent::WorkError { message } => {
-                assert!(
-                    message.contains("last_trunk_state=boss:submit_failed"),
-                    "submit-failed error must name the stored state, got: {message}"
-                );
-                assert!(
-                    message.contains("did not submit"),
-                    "submit-failed error must say this click did not submit, got: {message}"
-                );
-            }
-            other => panic!("expected WorkError for a submit-failed intent, got {other:?}"),
-        }
-        server.verify().await;
-    }
-
-    #[tokio::test]
-    async fn trunk_queue_merge_auth_failure_is_loud_with_no_fallback() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(401).set_body_string("bad token"))
-            .mount(&server)
-            .await;
-
-        let (state, _temp) = test_server_state(trunk_client_for(server.uri()));
-        let (_product_id, work_item_id) = seed_trunk_queue_chore(
-            &state.work_db,
-            "trunk-chore-auth",
-            "https://github.com/brianduff/flunge/pull/980",
-        );
-        let sink = make_session_sink();
-
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: work_item_id.clone(),
-            },
-        )
-        .await;
-
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        match envelope.payload {
-            FrontendEvent::WorkError { message } => {
-                // Matches `TrunkError::Auth`'s `Display` text rather than
-                // the handler's `"trunk queue submission failed for ..."`
-                // wrapper, which every `TrunkError` variant shares — this
-                // pins the 401 -> `TrunkError::Auth` mapping specifically.
-                assert!(
-                    message.contains("trunk authentication failed"),
-                    "expected the 401 to map to TrunkError::Auth, got: {message}"
-                );
-            }
-            other => panic!("expected WorkError, got {other:?}"),
-        }
-
-        // No intent row survives a failed submission — the loud-failure path
-        // never falls back to `gh pr merge` and leaves no dangling state.
-        assert!(
-            state
-                .work_db
-                .get_active_trunk_merge_intent(&work_item_id)
-                .unwrap()
-                .is_none()
-        );
-        let item = state.work_db.get_work_item(&work_item_id).unwrap();
-        let WorkItem::Chore(task) = item else {
-            panic!("expected a chore");
-        };
-        assert_eq!(task.merge_queue_state, None);
-    }
-
-    /// A `TrunkTokenProvider` that always reports "no token configured" —
-    /// exercises the missing-token path (distinct from a rejected-token
-    /// 401 response from the server) through the same loud-no-fallback
-    /// contract as [`trunk_queue_merge_auth_failure_is_loud_with_no_fallback`].
-    #[derive(Clone)]
-    struct NoTokenProvider;
-
-    impl boss_trunk_client::TrunkTokenProvider for NoTokenProvider {
-        fn token(&self) -> Result<boss_trunk_client::SecretString, boss_trunk_client::TrunkError> {
-            Err(boss_trunk_client::TrunkError::Auth("no token configured".to_owned()))
-        }
-    }
-
-    #[tokio::test]
-    async fn trunk_queue_merge_missing_token_is_loud_with_no_fallback() {
-        let server = MockServer::start().await;
-        // The client must fail before ever issuing the HTTP call.
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let trunk_client = TrunkClient::new(
-            Arc::new(NoTokenProvider),
-            CallConfig::new(Duration::from_secs(5)).with_base_url(server.uri()),
-        );
-        let (state, _temp) = test_server_state(trunk_client);
-        let (_product_id, work_item_id) = seed_trunk_queue_chore(
-            &state.work_db,
-            "trunk-chore-no-token",
-            "https://github.com/brianduff/flunge/pull/981",
-        );
-        let sink = make_session_sink();
-
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: work_item_id.clone(),
-            },
-        )
-        .await;
-
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        match envelope.payload {
-            FrontendEvent::WorkError { message } => {
-                assert!(
-                    message.contains("trunk authentication failed"),
-                    "expected a missing-token auth error, got: {message}"
-                );
-            }
-            other => panic!("expected WorkError, got {other:?}"),
-        }
-
-        assert!(
-            state
-                .work_db
-                .get_active_trunk_merge_intent(&work_item_id)
-                .unwrap()
-                .is_none()
-        );
-        server.verify().await;
-    }
-
-    /// [`boss_engine_runtime::merge_when_ready::DirectMergeExecutor`] fake for the
-    /// Direct-branch routing tests below — records the PR URLs it was
-    /// invoked with instead of shelling out to a real `gh` process, so
-    /// these tests can pin the routing decision without any risk of
-    /// issuing a live, mutating `gh pr merge` call. Returns a stable head SHA
-    /// so Direct-path tests can exercise durable intent recording without
-    /// a live `gh pr view` probe.
-    struct FakeDirectMergeExecutor {
-        calls: std::sync::Mutex<Vec<String>>,
-        head_sha: String,
-        /// When set, GitHub refuses the merge request with this message.
-        refusal: Option<String>,
-    }
-
-    impl FakeDirectMergeExecutor {
-        fn returning(head_sha: &str) -> Self {
-            Self {
-                calls: std::sync::Mutex::new(Vec::new()),
-                head_sha: head_sha.to_owned(),
-                refusal: None,
-            }
-        }
-
-        fn refusing(message: &str) -> Self {
-            Self {
-                refusal: Some(message.to_owned()),
-                ..Self::returning("unused-head")
-            }
-        }
-    }
-
-    impl Default for FakeDirectMergeExecutor {
-        fn default() -> Self {
-            Self::returning("test-head")
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl boss_engine_runtime::merge_when_ready::DirectMergeExecutor for FakeDirectMergeExecutor {
-        async fn execute(
-            &self,
-            pr_url: &str,
-        ) -> anyhow::Result<boss_engine_runtime::merge_when_ready::DirectMergeSuccess> {
-            self.calls.lock().unwrap().push(pr_url.to_owned());
-            if let Some(message) = &self.refusal {
-                anyhow::bail!("{message}");
-            }
-            Ok(boss_engine_runtime::merge_when_ready::DirectMergeSuccess {
-                head_sha: self.head_sha.clone(),
-            })
-        }
-
-        async fn disarm(&self, _pr_url: &str) -> anyhow::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// A product with `merge_mechanism` `NULL` still routes through the
-    /// `gh pr merge` (Direct) path: no trunk merge intent is created and
-    /// the Trunk server is never contacted, even though the new
-    /// product/mechanism preflight runs ahead of the Direct branch. The
-    /// Direct executor is a fake (see [`FakeDirectMergeExecutor`]) so this
-    /// never shells out to a real `gh` process.
-    #[tokio::test]
-    async fn merge_mechanism_null_still_routes_direct() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let direct_executor = Arc::new(FakeDirectMergeExecutor::default());
-        let (state, _temp) =
-            test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(direct_executor.clone()));
-        let product = create_test_product_with_repo(
-            &state.work_db,
-            "direct-null-product",
-            Some("git@github.com:brianduff/flunge.git"),
-        );
-        let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "direct-null-chore");
-        state
-            .work_db
-            .update_work_item(
-                &chore.id,
-                WorkItemPatch {
-                    status: Some("in_review".into()),
-                    pr_url: Some("https://github.com/brianduff/flunge/pull/990".into()),
-                    ..WorkItemPatch::default()
-                },
-            )
-            .unwrap();
-        let sink = make_session_sink();
-
-        // Subscribe before dispatching: the bus has no replay, so the
-        // Direct-merge success path's `PrReconcileRequested` publish is
-        // only observable if a receiver exists first.
-        let mut pr_reconcile_requests = state.event_bus.subscribe(boss_event_bus::TopicFilter::kind(
-            boss_event_bus::EventKind::PrReconcileRequested,
-        ));
-
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: chore.id.clone(),
-            },
-        )
-        .await;
-
-        // Wait for the spawned Direct-branch task to complete before
-        // asserting on the fake — `handle_merge_when_ready` fires it via
-        // `tokio::spawn` and replies once it resolves.
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        assert!(matches!(envelope.payload, FrontendEvent::MergeWhenReadyAccepted { .. }));
-        assert_eq!(
-            direct_executor.calls.lock().unwrap().as_slice(),
-            ["https://github.com/brianduff/flunge/pull/990"],
-            "a NULL-mechanism product must route through the Direct executor"
-        );
-
-        match pr_reconcile_requests.recv().await {
-            Some(boss_event_bus::Event::PrReconcileRequested { pr_url }) => {
-                assert_eq!(pr_url, "https://github.com/brianduff/flunge/pull/990");
-            }
-            other => panic!("expected a PrReconcileRequested event for the merged PR, got {other:?}"),
-        }
-
-        assert!(
-            state
-                .work_db
-                .get_active_trunk_merge_intent(&chore.id)
-                .unwrap()
-                .is_none(),
-            "a NULL-mechanism product must never create a trunk merge intent"
-        );
-        server.verify().await;
-    }
-
-    /// A stale, failed review guide on the merge-eligible root must never
-    /// affect eligibility or the Direct-merge path — design invariant #6 in
-    /// `automatic-pr-review-guides.md` ("Guide status is an independent
-    /// axis from CI, approval, task status, and merge readiness"). Mirrors
-    /// [`merge_mechanism_null_still_routes_direct`] with the worst-case
-    /// guide state (no published content, and a superseded comparison)
-    /// layered on top of the same root.
-    #[tokio::test]
-    async fn stale_failed_review_guide_never_gates_the_direct_merge_path() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let direct_executor = Arc::new(FakeDirectMergeExecutor::default());
-        let (state, _temp) =
-            test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(direct_executor.clone()));
-        let product = create_test_product_with_repo(
-            &state.work_db,
-            "guide-stale-product",
-            Some("git@github.com:brianduff/flunge.git"),
-        );
-        let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "guide-stale-chore");
-        state
-            .work_db
-            .update_work_item(
-                &chore.id,
-                WorkItemPatch {
-                    status: Some("in_review".into()),
-                    pr_url: Some("https://github.com/brianduff/flunge/pull/991".into()),
-                    ..WorkItemPatch::default()
-                },
-            )
-            .unwrap();
-
-        // A failed generation attempt against a since-superseded comparison
-        // — no readable content, and the source is stale.
-        let (series_id, comparison_id) =
-            boss_engine_runtime::test_support::seed_review_guide_series(&state.work_db, &chore.id);
-        let attempt = state
-            .work_db
-            .create_pr_review_guide_attempt(&series_id, &comparison_id, "review-guide-v1")
-            .unwrap();
-        state.work_db.fail_pr_review_guide_attempt(&attempt.id, "boom").unwrap();
-        state
-            .work_db
-            .persist_pr_review_guide_source_capture(
-                &chore.id,
-                2,
-                boss_work_db::PrSourceCaptureTrigger::Poller,
-                &boss_engine_runtime::test_support::review_guide_source_packet("base2", "head2"),
-            )
-            .unwrap();
-        let summary = state
-            .work_db
-            .get_pr_review_guide_summary_for_root(&chore.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(summary.lifecycle, "failed");
-        assert!(summary.readable_version_id.is_none(), "no version was ever published");
-
-        let sink = make_session_sink();
-        let mut pr_reconcile_requests = state.event_bus.subscribe(boss_event_bus::TopicFilter::kind(
-            boss_event_bus::EventKind::PrReconcileRequested,
-        ));
-
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                work_item_id: chore.id.clone(),
-                confirmed_revisions: vec![],
-            },
-        )
-        .await;
-
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        assert!(
-            matches!(envelope.payload, FrontendEvent::MergeWhenReadyAccepted { .. }),
-            "a failed/stale review guide must not refuse the merge; got {:?}",
-            envelope.payload
-        );
-        assert_eq!(
-            direct_executor.calls.lock().unwrap().as_slice(),
-            ["https://github.com/brianduff/flunge/pull/991"],
-            "merge eligibility must be unaffected by review-guide state"
-        );
-        match pr_reconcile_requests.recv().await {
-            Some(boss_event_bus::Event::PrReconcileRequested { pr_url }) => {
-                assert_eq!(pr_url, "https://github.com/brianduff/flunge/pull/991");
-            }
-            other => panic!("expected a PrReconcileRequested event for the merged PR, got {other:?}"),
-        }
-        server.verify().await;
-    }
-
-    /// A product with `merge_mechanism` explicitly `"direct"` also routes
-    /// through the Direct path — mirrors the NULL case above, pinning that
-    /// the explicit value behaves identically. Also uses the fake Direct
-    /// executor, never a real `gh` process.
-    #[tokio::test]
-    async fn merge_mechanism_explicit_direct_still_routes_direct() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let direct_executor = Arc::new(FakeDirectMergeExecutor::default());
-        let (state, _temp) =
-            test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(direct_executor.clone()));
-        let product = create_test_product_with_repo(
-            &state.work_db,
-            "direct-explicit-product",
-            Some("git@github.com:brianduff/flunge.git"),
-        );
-        state
-            .work_db
-            .set_product_merge_mechanism(&product.id, Some("direct"))
-            .unwrap();
-        let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "direct-explicit-chore");
-        state
-            .work_db
-            .update_work_item(
-                &chore.id,
-                WorkItemPatch {
-                    status: Some("in_review".into()),
-                    pr_url: Some("https://github.com/brianduff/flunge/pull/991".into()),
-                    ..WorkItemPatch::default()
-                },
-            )
-            .unwrap();
-        let sink = make_session_sink();
-
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: chore.id.clone(),
-            },
-        )
-        .await;
-
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        assert!(matches!(envelope.payload, FrontendEvent::MergeWhenReadyAccepted { .. }));
-        assert_eq!(
-            direct_executor.calls.lock().unwrap().as_slice(),
-            ["https://github.com/brianduff/flunge/pull/991"],
-            "an explicit direct-mechanism product must route through the Direct executor"
-        );
-
-        assert!(
-            state
-                .work_db
-                .get_active_trunk_merge_intent(&chore.id)
-                .unwrap()
-                .is_none(),
-            "an explicit direct-mechanism product must never create a trunk merge intent"
-        );
-        server.verify().await;
-    }
-
-    /// A successful GitHub-native merge request must transition the task into
-    /// Merging immediately and record its exact head, instead of waiting for
-    /// a replica-lagged post-command probe to discover queue membership.
-    #[tokio::test]
-    async fn direct_merge_request_marks_task_queued_and_broadcasts() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-993"));
-        let (state, _temp) =
-            test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(direct_executor.clone()));
-        let product = create_test_product_with_repo(
-            &state.work_db,
-            "direct-enqueued-product",
-            Some("git@github.com:brianduff/flunge.git"),
-        );
-        let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "direct-enqueued-chore");
-        state
-            .work_db
-            .update_work_item(
-                &chore.id,
-                WorkItemPatch {
-                    status: Some("in_review".into()),
-                    pr_url: Some("https://github.com/brianduff/flunge/pull/993".into()),
-                    ..WorkItemPatch::default()
-                },
-            )
-            .unwrap();
-        let sink = make_session_sink();
-
-        // Same registration as `trunk_queue_merge_submits_and_marks_task_queued`
-        // so we can assert the optimistic write reaches the (push-only) app
-        // as a `WorkInvalidated` event, not just a DB row.
-        state.topic_broker.register_session("s1", sink.clone()).await;
-        state
-            .topic_broker
-            .subscribe("s1", &[boss_protocol::work_product_topic(&product.id)])
-            .await;
-
-        let broker = state.topic_broker.clone();
-        let decision_guard = broker.decision_snapshot.lock().await;
-        let started = std::time::Instant::now();
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: chore.id.clone(),
-            },
-        )
-        .await;
-
-        let envelope = tokio::time::timeout(Duration::from_secs(2), sink.next())
-            .await
-            .expect("acknowledgement must not wait on the decision-feed lock")
-            .expect("a response should be enqueued");
-        match envelope.payload {
-            FrontendEvent::MergeWhenReadyAccepted { action, .. } => assert_eq!(action, "merge_requested"),
-            other => panic!("expected MergeWhenReadyAccepted, got {other:?}"),
-        }
-
-        println!(
-            "merge acknowledgement while publication lock remains held: {:?}",
-            started.elapsed()
-        );
-        drop(decision_guard);
-
-        let invalidation = sink.next().await.expect("a work-item-changed push should be enqueued");
-        match invalidation.payload {
-            FrontendEvent::TopicEvent {
-                event: boss_protocol::TopicEventPayload::WorkInvalidated { reason, item_ids, .. },
-                ..
-            } => {
-                assert_eq!(reason, "gh_merge_queue_submitted");
-                assert_eq!(item_ids, vec![chore.id.clone()]);
-            }
-            other => panic!("expected a WorkInvalidated topic push naming the work item, got {other:?}"),
-        }
-
-        let item = state.work_db.get_work_item(&chore.id).unwrap();
-        let WorkItem::Chore(task) = item else {
-            panic!("expected a chore");
-        };
-        assert_eq!(task.merge_queue_state.as_deref(), Some("queued"));
-        assert!(
-            state
-                .work_db
-                .get_active_github_merge_intent(&chore.id, "https://github.com/brianduff/flunge/pull/993")
-                .unwrap()
-                .is_some(),
-            "the successful request must persist before its reconcile kick"
-        );
-        let standing = task
-            .merge_intent
-            .as_ref()
-            .expect("the person's merge request must be remembered beyond this submission");
-        assert!(standing.is_active());
-        assert_eq!(
-            standing.approved_head_sha.as_deref(),
-            Some("head-993"),
-            "the request is for the head GitHub accepted"
-        );
-        assert_eq!(
-            task.status,
-            TaskStatus::InReview,
-            "a merge-queue submission must move the card into Merging without marking it done/merged"
-        );
-
-        server.verify().await;
-    }
-
-    /// A merge request is what a deferred merge conflict waits for. GitHub can
-    /// refuse the request because the PR conflicts, so the refusal must still
-    /// release the conflict for resolution (and say so) instead of leaving the
-    /// PR unmergeable and unresolved. A PR with nothing deferred gets the
-    /// plain error.
-    #[tokio::test]
-    async fn refused_merge_request_releases_a_deferred_conflict() {
-        let server = MockServer::start().await;
-        let refusal = "Resolve the PR conflicts before merging again.";
-        let direct_executor = Arc::new(FakeDirectMergeExecutor::refusing(refusal));
-        let (state, _temp) =
-            test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(direct_executor.clone()));
-        let product = create_test_product_with_repo(
-            &state.work_db,
-            "deferred-conflict-product",
-            Some("git@github.com:brianduff/flunge.git"),
-        );
-        let in_review = |name: &str, pr: &str| {
-            let chore = create_test_chore_manual(&state.work_db, product.id.clone(), name);
-            state
-                .work_db
-                .update_work_item(
-                    &chore.id,
-                    WorkItemPatch {
-                        status: Some("in_review".into()),
-                        pr_url: Some(pr.into()),
-                        ..WorkItemPatch::default()
-                    },
-                )
-                .unwrap();
-            chore.id
-        };
-        let deferred_pr = "https://github.com/brianduff/flunge/pull/995";
-        let deferred = in_review("deferred-conflict-chore", deferred_pr);
-        let plain = in_review("plain-chore", "https://github.com/brianduff/flunge/pull/996");
-        state
-            .work_db
-            .record_conflict_deferral(
-                boss_work_db::ConflictResolutionInsertInput::builder()
-                    .product_id(product.id.clone())
-                    .work_item_id(deferred.clone())
-                    .pr_url(deferred_pr)
-                    .pr_number(995)
-                    .head_branch("feature")
-                    .base_branch("main")
-                    .base_sha_at_trigger("base-1")
-                    .head_sha_before("head-1")
-                    .build(),
-            )
-            .unwrap();
-
-        let merge_error = |work_item_id: String| {
-            let (state, sink) = (state.clone(), make_session_sink());
-            async move {
-                handle_merge_when_ready(
-                    dispatch_ctx(&state, &sink),
-                    FrontendRequest::MergeWhenReady {
-                        confirmed_revisions: vec![],
-                        work_item_id,
-                    },
-                )
-                .await;
-                let envelope = tokio::time::timeout(Duration::from_secs(2), sink.next())
-                    .await
-                    .expect("the refusal must be reported")
-                    .expect("a response should be enqueued");
-                match envelope.payload {
-                    FrontendEvent::WorkError { message } => message,
-                    FrontendEvent::MergeWhenReadyAccepted { action, .. } => action,
-                    other => panic!("expected a merge response, got {other:?}"),
-                }
-            }
-        };
-
-        // The bus has no replay: subscribe before the request.
-        let mut pr_reconcile_requests = state.event_bus.subscribe(boss_event_bus::TopicFilter::kind(
-            boss_event_bus::EventKind::PrReconcileRequested,
-        ));
-        let message = merge_error(deferred.clone()).await;
-        assert_eq!(message, "merge_requested");
-        match pr_reconcile_requests.recv().await {
-            Some(boss_event_bus::Event::PrReconcileRequested { pr_url }) => assert_eq!(pr_url, deferred_pr),
-            other => panic!("the merge poller must be woken for the released PR, got {other:?}"),
-        }
-        assert!(
-            state.work_db.open_conflict_deferral(&deferred).unwrap().is_none(),
-            "the merge request releases the deferred conflict"
-        );
-        let rows = state
-            .work_db
-            .list_conflict_resolutions(None, &[], Some(&deferred), None)
-            .unwrap();
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0].status, boss_work_db::CONFLICT_STATUS_DEFERRAL_ENDED);
-        assert_eq!(rows[0].deferral_end_reason.as_deref(), Some("merge_requested"));
-        // The engine retains the merge request while the conflict watcher
-        // starts resolution on its next pass.
-        let WorkItem::Chore(task) = state.work_db.get_work_item(&deferred).unwrap() else {
-            panic!("expected a chore");
-        };
-        assert_eq!(task.status, TaskStatus::InReview);
-        assert_eq!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
-        assert!(
-            task.merge_intent.as_ref().is_some_and(|intent| intent.is_active()),
-            "a request GitHub refused over the conflict still stands"
-        );
-        assert!(
-            task.merge_queue_detail
-                .unwrap()
-                .contains("Resolving conflicts with main")
-        );
-
-        let message = merge_error(plain).await;
-        assert_eq!(message, refusal);
-    }
-
-    /// The other way a person asks for a deferred conflict: retrying its
-    /// ledger row (`boss engine conflicts retry`). That releases the conflict
-    /// and wakes the merge poller. It must not claim a resolution started,
-    /// because none has: the poller starts it, through the ordinary path.
-    #[tokio::test]
-    async fn retrying_a_deferred_conflict_releases_it_and_wakes_the_poller() {
-        let server = MockServer::start().await;
-        let (state, _temp) = test_server_state(trunk_client_for(server.uri()));
-        let product = create_test_product_with_repo(
-            &state.work_db,
-            "retry-deferred-product",
-            Some("git@github.com:brianduff/flunge.git"),
-        );
-        let pr = "https://github.com/brianduff/flunge/pull/997";
-        let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "retry-deferred-chore");
-        state
-            .work_db
-            .update_work_item(
-                &chore.id,
-                WorkItemPatch {
-                    status: Some("in_review".into()),
-                    pr_url: Some(pr.into()),
-                    ..WorkItemPatch::default()
-                },
-            )
-            .unwrap();
-        let boss_work_db::ConflictDeferralRecord::Recorded(deferral) = state
-            .work_db
-            .record_conflict_deferral(
-                boss_work_db::ConflictResolutionInsertInput::builder()
-                    .product_id(product.id.clone())
-                    .work_item_id(chore.id.clone())
-                    .pr_url(pr)
-                    .pr_number(997)
-                    .head_branch("feature")
-                    .base_branch("main")
-                    .head_sha_before("head-1")
-                    .build(),
-            )
-            .unwrap()
-        else {
-            panic!("expected a new deferral record");
-        };
-
-        let sink = make_session_sink();
-        state.topic_broker.register_session("s1", sink.clone()).await;
-        state
-            .topic_broker
-            .subscribe("s1", &[boss_protocol::work_product_topic(&product.id)])
-            .await;
-        let mut pr_reconcile_requests = state.event_bus.subscribe(boss_event_bus::TopicFilter::kind(
-            boss_event_bus::EventKind::PrReconcileRequested,
-        ));
-        super::super::conflict_resolution::handle_retry_conflict_resolution(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::RetryConflictResolution {
-                attempt_id: deferral.id.clone(),
-            },
-        )
-        .await;
-
-        match pr_reconcile_requests.recv().await {
-            Some(boss_event_bus::Event::PrReconcileRequested { pr_url }) => assert_eq!(pr_url, pr),
-            other => panic!("the merge poller must be woken for the released PR, got {other:?}"),
-        }
-        let mut released = None;
-        while let Ok(Some(envelope)) = tokio::time::timeout(Duration::from_secs(2), sink.next()).await {
-            match envelope.payload {
-                FrontendEvent::ConflictResolutionRetried { attempt } => {
-                    released = Some(attempt);
-                    break;
-                }
-                FrontendEvent::ConflictResolutionStarted { .. } => {
-                    panic!("no resolution has started yet; the release must not announce one")
-                }
-                _ => {}
-            }
-        }
-        let released = released.expect("the retry is acknowledged");
-        assert_eq!(released.id, deferral.id);
-        assert_eq!(released.status, boss_work_db::CONFLICT_STATUS_DEFERRAL_ENDED);
-        assert_eq!(released.deferral_end_reason.as_deref(), Some("human_request"));
-        assert!(state.work_db.open_conflict_deferral(&chore.id).unwrap().is_none());
-        let WorkItem::Chore(task) = state.work_db.get_work_item(&chore.id).unwrap() else {
-            panic!("expected a chore");
-        };
-        assert_eq!(task.status, TaskStatus::InReview, "the parent stays in review");
-
-        // The request is spent: retrying the ended record is refused.
-        let sink = make_session_sink();
-        super::super::conflict_resolution::handle_retry_conflict_resolution(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::RetryConflictResolution {
-                attempt_id: deferral.id.clone(),
-            },
-        )
-        .await;
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        assert!(matches!(envelope.payload, FrontendEvent::WorkError { .. }));
-    }
-
-    /// The handler must not gate durable state on a post-command probe that
-    /// races GitHub's queue replication. Every successful request gets the
-    /// same generic, accurate confirmation; a terminal poll clears it.
-    #[tokio::test]
-    async fn direct_merge_request_does_not_gate_queue_state_on_action_probe() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-994"));
-        let (state, _temp) =
-            test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(direct_executor.clone()));
-        let product = create_test_product_with_repo(
-            &state.work_db,
-            "direct-merged-product",
-            Some("git@github.com:brianduff/flunge.git"),
-        );
-        let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "direct-merged-chore");
-        state
-            .work_db
-            .update_work_item(
-                &chore.id,
-                WorkItemPatch {
-                    status: Some("in_review".into()),
-                    pr_url: Some("https://github.com/brianduff/flunge/pull/994".into()),
-                    ..WorkItemPatch::default()
-                },
-            )
-            .unwrap();
-        let sink = make_session_sink();
-
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: chore.id.clone(),
-            },
-        )
-        .await;
-
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        match envelope.payload {
-            FrontendEvent::MergeWhenReadyAccepted { action, .. } => assert_eq!(action, "merge_requested"),
-            other => panic!("expected MergeWhenReadyAccepted, got {other:?}"),
-        }
-
-        let item = state.work_db.get_work_item(&chore.id).unwrap();
-        let WorkItem::Chore(task) = item else {
-            panic!("expected a chore");
-        };
-        assert_eq!(
-            task.merge_queue_state.as_deref(),
-            Some("queued"),
-            "the success response must preserve Merging until the poller observes terminal or dequeue evidence"
-        );
-
-        server.verify().await;
-    }
-
-    /// An unknown `product_id` on the task fails the new product preflight
-    /// loudly rather than silently falling through to either merge path.
-    #[tokio::test]
-    async fn unknown_product_is_a_loud_work_error() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let (state, _temp) = test_server_state(trunk_client_for(server.uri()));
-        // Create a product, bind a chore to it, then delete the product row
-        // out from under the chore — `create_chore` validates the product
-        // exists at insert time, so this is the simplest way to leave a
-        // chore pointing at a `product_id` `get_product` no longer resolves.
-        let product = create_test_product_with_repo(
-            &state.work_db,
-            "vanishing-product",
-            Some("git@github.com:brianduff/flunge.git"),
-        );
-        let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "orphaned-chore");
-        state
-            .work_db
-            .update_work_item(
-                &chore.id,
-                WorkItemPatch {
-                    status: Some("in_review".into()),
-                    pr_url: Some("https://github.com/brianduff/flunge/pull/992".into()),
-                    ..WorkItemPatch::default()
-                },
-            )
-            .unwrap();
-        {
-            let conn = state.work_db.connect().unwrap();
-            // The chore still references this product, so the delete must
-            // run with the FK check off — deliberately reproducing an
-            // orphaned `product_id` rather than a state schema constraints
-            // would allow.
-            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
-            conn.execute("DELETE FROM products WHERE id = ?1", [&product.id])
-                .unwrap();
-        }
-
-        let sink = make_session_sink();
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: chore.id.clone(),
-            },
-        )
-        .await;
-
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        match envelope.payload {
-            FrontendEvent::WorkError { message } => {
-                assert!(
-                    message.contains("unknown product"),
-                    "expected an unknown-product error, got: {message}"
-                );
-            }
-            other => panic!("expected WorkError, got {other:?}"),
-        }
-        server.verify().await;
-    }
-
-    /// A corrupt `merge_mechanism` value (anything other than `NULL`,
-    /// `"direct"`, `"trunk_queue"`) fails loudly rather than silently
-    /// defaulting to either merge path.
-    #[tokio::test]
-    async fn corrupt_merge_mechanism_is_a_loud_work_error() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/submitPullRequest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let (state, _temp) = test_server_state(trunk_client_for(server.uri()));
-        let product = create_test_product_with_repo(
-            &state.work_db,
-            "corrupt-mechanism-product",
-            Some("git@github.com:brianduff/flunge.git"),
-        );
-        // `set_product_merge_mechanism` validates before writing, so a
-        // corrupt value can only arise as data corruption — write it
-        // directly, bypassing that validation, to simulate that.
-        state
-            .work_db
-            .connect()
-            .unwrap()
-            .execute(
-                "UPDATE products SET merge_mechanism = 'bogus' WHERE id = ?1",
-                [&product.id],
-            )
-            .unwrap();
-        let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "corrupt-mechanism-chore");
-        state
-            .work_db
-            .update_work_item(
-                &chore.id,
-                WorkItemPatch {
-                    status: Some("in_review".into()),
-                    pr_url: Some("https://github.com/brianduff/flunge/pull/993".into()),
-                    ..WorkItemPatch::default()
-                },
-            )
-            .unwrap();
-
-        let sink = make_session_sink();
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                confirmed_revisions: vec![],
-                work_item_id: chore.id.clone(),
-            },
-        )
-        .await;
-
-        let envelope = sink.next().await.expect("a response should be enqueued");
-        match envelope.payload {
-            FrontendEvent::WorkError { message } => {
-                assert!(
-                    message.contains("bogus"),
-                    "expected the unknown-mechanism error to name the offending value, got: {message}"
-                );
-            }
-            other => panic!("expected WorkError, got {other:?}"),
-        }
-        assert!(
-            state
-                .work_db
-                .get_active_trunk_merge_intent(&chore.id)
-                .unwrap()
-                .is_none(),
-            "a corrupt mechanism must never create a trunk merge intent"
-        );
-        server.verify().await;
-    }
-    #[tokio::test]
-    async fn merge_confirmation_gate_rechecks_status_and_accepts_explicit_consent() {
-        let server = MockServer::start().await;
-        let (state, _temp) = test_server_state(trunk_client_for(server.uri()));
-        let pr_url = "https://github.com/brianduff/flunge/pull/978";
-        let (product, root) = seed_trunk_queue_chore(&state.work_db, "merge gate", pr_url);
-        seed_active_trunk_intent(&state.work_db, &root, pr_url, Some("testing"));
-        let revision = create_test_chore_manual(&state.work_db, product, "open revision");
-        state
-            .work_db
-            .connect()
-            .unwrap()
-            .execute(
-                "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, status = 'blocked' WHERE id = ?1",
-                rusqlite::params![revision.id, root],
-            )
-            .unwrap();
-        let sink = make_session_sink();
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                work_item_id: root.clone(),
-                confirmed_revisions: vec![],
-            },
-        )
-        .await;
-        let FrontendEvent::MergeConfirmationRequired { revisions, .. } = sink.next().await.unwrap().payload else {
-            panic!("must prompt before the merge path");
-        };
-        assert_eq!(revisions.len(), 1);
-        assert_eq!(revisions[0].id, revision.id);
-        assert_eq!(revisions[0].status, "blocked");
-        state
-            .work_db
-            .connect()
-            .unwrap()
-            .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&revision.id])
-            .unwrap();
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                work_item_id: root.clone(),
-                confirmed_revisions: revisions,
-            },
-        )
-        .await;
-        let FrontendEvent::MergeConfirmationRequired { revisions, .. } = sink.next().await.unwrap().payload else {
-            panic!("changed revision status must require fresh consent");
-        };
-        assert_eq!(revisions[0].status, "active");
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                work_item_id: root.clone(),
-                confirmed_revisions: revisions,
-            },
-        )
-        .await;
-        assert!(matches!(
-            sink.next().await.unwrap().payload,
-            FrontendEvent::MergeWhenReadyAccepted { .. }
-        ));
-        state
-            .work_db
-            .connect()
-            .unwrap()
-            .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&revision.id])
-            .unwrap();
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                work_item_id: root.clone(),
-                confirmed_revisions: vec![],
-            },
-        )
-        .await;
-        assert!(matches!(
-            sink.next().await.unwrap().payload,
-            FrontendEvent::MergeWhenReadyAccepted { .. }
-        ));
-        state
-            .work_db
-            .connect()
-            .unwrap()
-            .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision.id])
-            .unwrap();
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                work_item_id: root,
-                confirmed_revisions: vec![],
-            },
-        )
-        .await;
-        assert!(
-            matches!(
-                sink.next().await.unwrap().payload,
-                FrontendEvent::MergeWhenReadyAccepted { .. }
-            ),
-            "in_review revisions have already published and must not prompt"
-        );
-    }
-
-    /// The Direct-merge executor injected on [`ServerState`] is the same
-    /// object the poller's sweep host uses to continue a merge after
-    /// conflict resolution. The one-line `with_merge_executor` wiring in
-    /// `app.rs` is the production path this pins.
-    #[tokio::test]
-    async fn server_state_direct_merge_executor_sees_poller_continuation() {
-        let server = MockServer::start().await;
-        let pr_url = "https://github.com/brianduff/flunge/pull/998";
-        let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("resolved-head"));
-        let (state, _temp) =
-            test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(direct_executor.clone()));
-        let product = create_test_product_with_repo(
-            &state.work_db,
-            "poller-continuation-product",
-            Some("git@github.com:brianduff/flunge.git"),
-        );
-        let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "poller-continuation-chore");
-        state
-            .work_db
-            .update_work_item(
-                &chore.id,
-                WorkItemPatch {
-                    status: Some("in_review".into()),
-                    pr_url: Some(pr_url.into()),
-                    ..WorkItemPatch::default()
-                },
-            )
-            .unwrap();
-        state
-            .work_db
-            .start_merge_conflict_resolution(&chore.id, pr_url, "main")
-            .unwrap();
-        state
-            .work_db
-            .mark_chore_blocked_merge_conflict(&chore.id, pr_url)
-            .unwrap();
-        let attempt = state
-            .work_db
-            .insert_conflict_resolution(
-                boss_work_db::ConflictResolutionInsertInput::builder()
-                    .product_id(product.id.clone())
-                    .work_item_id(chore.id.clone())
-                    .pr_url(pr_url)
-                    .pr_number(998)
-                    .head_branch("feature")
-                    .base_branch("main")
-                    .base_sha_at_trigger("base")
-                    .head_sha_before("old-head")
-                    .build(),
-            )
-            .unwrap()
-            .unwrap();
-        state
-            .work_db
-            .clear_chore_blocked_merge_conflict(&chore.id, pr_url)
-            .unwrap();
-        state
-            .work_db
-            .mark_conflict_resolution_succeeded_at_rung(&attempt.id, Some("resolved-head"), 1)
-            .unwrap();
-
-        let probe = boss_engine_merge_poller::tests::StubProbe::new();
-        probe.set(
-            pr_url,
-            boss_engine_merge_poller::PrLifecycleState::Open(boss_engine_merge_poller::OpenPrStatus::clean()),
-        );
-        boss_engine_merge_poller::run_one_pass(
-            &state.work_db,
-            probe.as_ref(),
-            state.publisher.as_ref(),
-            None,
-            None,
-            Some(state.sweep_host.as_ref() as &dyn boss_engine_merge_poller::SweepHost),
-        )
-        .await;
-
-        assert_eq!(
-            direct_executor.calls.lock().unwrap().as_slice(),
-            &[pr_url.to_owned()],
-            "the injected ServerState executor must be the one the poller continuation calls"
-        );
-        server.verify().await;
-    }
-}
+mod trunk_queue_tests;

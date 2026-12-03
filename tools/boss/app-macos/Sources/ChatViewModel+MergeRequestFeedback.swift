@@ -28,7 +28,7 @@ extension ChatViewModel {
         mergingWhenReadyIDs.remove(taskID)
         mergeRequestStartedAt.removeValue(forKey: taskID)
         mergeRevisionConfirmationOrigins.removeValue(forKey: taskID)
-        mergeErrorNoticesByTaskID[taskID] = "Merge request timed out. Its outcome is unknown; check the PR before retrying."
+        mergeErrorNoticesByTaskID[taskID] = "This PR’s merge request timed out; check the PR on GitHub before trying again."
         mergeRequestLog.error("merge request timed out: task=\(taskID, privacy: .public)")
     }
 
