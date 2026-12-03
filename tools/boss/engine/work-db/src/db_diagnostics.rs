@@ -344,6 +344,11 @@ impl Observation {
         self.reads.finish(conn)
     }
 
+    #[cfg(test)]
+    pub(super) fn reset_reads(&self, conn: &rusqlite::Connection) {
+        self.reads.reset(conn);
+    }
+
     fn set_writing(&self, id: usize, writing: bool) {
         if self.writing.replace(writing) == writing {
             return;

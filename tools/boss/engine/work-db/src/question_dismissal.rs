@@ -84,9 +84,18 @@ impl WorkDb {
              autostart = 0, last_status_actor = ?3, updated_at = ?4 WHERE id = ?1",
             params![task.id, note, actor, now],
         )?;
+        let mut pending = PendingEvents::new();
+        let _ = crate::question_dedup::dismiss_linked_items_in_tx(
+            &mut pending,
+            &tx,
+            &question.question.id,
+            note,
+            actor,
+            provenance,
+            &now,
+        )?;
         let mut updated = query_task(&tx, &task.id).require("task", &task.id)?;
         project_for_work_item_updated(&tx, &mut updated, "dismiss_operator_question");
-        let mut pending = PendingEvents::new();
         stage_task_board_change(&mut pending, &tx, &task.id)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(OperatorAnswerOutcome::unchanged(task_to_item(updated)))

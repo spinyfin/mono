@@ -107,6 +107,16 @@ pub fn render_progression_claude_md(scratch_dir: &str, boss: &str) -> String {
        Never ask the owner to change the board themselves. When an answer means a\n\
        board change, add `--on-answer '<answer>=<change>'` and the engine makes it\n\
        when the owner picks that answer; your brief lists the changes it can make.\n\
+       Write every question in plain language for someone arriving cold: state what\n\
+       the owner would physically do (which file, which machines, which command, or\n\
+       which decision) and what happens under each answer. Naming the specific\n\
+       filenames, host names, and commands needed for a genuinely human-only external\n\
+       action is allowed and expected in the question and decision text; never use\n\
+       unrelated code symbols, internal jargon (\"rollout\", \"workspace-only\n\
+       permissions\", \"operator\"), execution ids (`exec_…`), or task ids\n\
+       (`task_…` / `T<n>`) in the question, option labels, or\n\
+       Context/Yes/No/Recommendation (put technical references in `Details:`).\n\
+       Questions with execution or task ids in user-facing text are rejected.\n\
      \n\
      ## Your working directory\n\
      \n\

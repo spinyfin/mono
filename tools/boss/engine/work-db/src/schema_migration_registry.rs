@@ -571,6 +571,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: operator_disposition::migrate,
         },
         Migration {
+            id: question_dedup::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: question_dedup::migrate,
+        },
+        Migration {
             id: pr_flow::OPERATOR_QUESTION_STUCK_CLASSIFICATION_MIGRATION_ID.into(),
             legacy_version: None,
             apply: pr_flow::migrate_operator_question_stuck_classification,

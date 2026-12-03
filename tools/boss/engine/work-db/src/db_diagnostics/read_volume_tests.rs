@@ -30,6 +30,19 @@ fn reads_of(db: &WorkDb, work: impl FnOnce(&rusqlite::Connection)) -> HoldReads 
     observation.finish_reads(&conn)
 }
 
+fn reads_of_warmed_schema(db: &WorkDb, work: impl FnOnce(&rusqlite::Connection)) -> HoldReads {
+    let reader = db.reader().unwrap();
+    let conn = reader.connect().unwrap();
+    let id = unsafe { conn.handle() } as usize;
+    let _: i64 = conn
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+        .unwrap();
+    let observation = crate::db_diagnostics::ACTIVE.with_borrow(|active| active.get(&id).cloned().unwrap());
+    observation.reset_reads(&conn);
+    work(&conn);
+    observation.finish_reads(&conn)
+}
+
 #[test]
 fn a_table_walk_is_charged_to_its_statement_and_a_seek_is_not() {
     let (_dir, db) = seeded(4000);
@@ -49,13 +62,12 @@ fn a_table_walk_is_charged_to_its_statement_and_a_seek_is_not() {
     assert!(top.sql.starts_with("SELECT count(*) FROM read_probe"), "{}", top.sql);
     assert!(top.pages >= 1500 && top.pages <= scan.pages, "{top:?}");
 
-    let seek = reads_of(&db, |conn| {
+    let seek = reads_of_warmed_schema(&db, |conn| {
         let tag: String = conn
             .query_row("SELECT tag FROM read_probe WHERE id = 2000", [], |r| r.get(0))
             .unwrap();
         assert_eq!(tag, "tag2000");
     });
-    // A new connection also reads the schema before its first statement.
     assert!(
         seek.pages * 10 < scan.pages,
         "a primary-key seek reads a fraction of the walk: {seek:?} vs {scan:?}"

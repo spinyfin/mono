@@ -140,16 +140,25 @@ fn park_item_on_question(conn: &Connection, execution: &WorkExecution) -> Result
              WHERE execution_id = ?1 AND status = 'open'",
             [&execution.id],
         )?;
+        conn.execute(
+            "UPDATE operator_question_links SET status = 'withdrawn', withdrawn_reason = 'work_resumed'
+             WHERE execution_id = ?1 AND status = 'open'",
+            [&execution.id],
+        )?;
         return Ok(true);
     }
-    let question: Option<String> = conn
+    let question: Option<String> = match conn
         .query_row(
             "SELECT json_extract(question_json, '$.text') FROM operator_questions
              WHERE execution_id = ?1 AND status = 'open' ORDER BY created_at DESC, id DESC LIMIT 1",
             [&execution.id],
             |row| row.get(0),
         )
-        .optional()?;
+        .optional()?
+    {
+        Some(text) => Some(text),
+        None => crate::question_dedup::open_linked_question_text_for_execution(conn, &execution.id)?,
+    };
     let Some(question) = question else {
         // Superseded or withdrawn: there is nothing for the item to wait on.
         return Ok(true);
@@ -205,7 +214,9 @@ fn auto_apply_declared_over_limit_split(
     }
     // Retain a failed split as an answerable question instead of treating the
     // missing question row as a withdrawn declaration.
-    if crate::pr_flow::insert_question_with_liveness(tx, execution_id, &proposal_id, question, None)?.is_some() {
+    if let crate::pr_flow::QuestionInsertOutcome::Opened(_) =
+        crate::pr_flow::insert_question_with_liveness(tx, execution_id, &proposal_id, question, None, false)?
+    {
         return Ok(DeclaredSplitOutcome::Question);
     }
     crate::attentions::worker_questions::create_in_tx(tx, &task, execution_id, question)?;

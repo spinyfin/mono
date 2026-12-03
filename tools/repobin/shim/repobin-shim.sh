@@ -696,11 +696,20 @@ prune_shim_cache() {
         $last_used{$e} = $st[9] // 0;
       }
       @entries = sort { $last_used{$b} <=> $last_used{$a} || $a cmp $b } @entries;
-      my $kept = 0;
+      # The active key always survives, but it occupies one of the `max`
+      # slots. Counting it as an extra keep (`$e eq $keep || $kept < $max`)
+      # leaves max+1 directories when several entries share a last-used
+      # second and the active key sorts after the first `max` names.
+      my $keep_present = grep { $_ eq $keep } @entries;
+      my $other_budget = ($keep_present && $max > 0) ? $max - 1 : $max;
+      my $others_kept = 0;
       my @victims;
       for my $e (@entries) {
-        if ($e eq $keep || $kept < $max) {
-          $kept++;
+        if ($e eq $keep) {
+          next;
+        }
+        if ($others_kept < $other_budget) {
+          $others_kept++;
           next;
         }
         if ($grace > 0 && ($now - $last_used{$e}) < $grace) {
