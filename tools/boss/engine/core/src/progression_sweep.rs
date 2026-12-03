@@ -81,6 +81,7 @@
 //! pass, so turning it off stops minting within one interval without a restart.
 //! The limits the view reads are calibrated at startup and daily, whatever the flag says,
 //! so the report and `diagnose` apply this engine's numbers either way.
+use boss_engine_utils::epoch_time::due_phrase;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -118,19 +119,6 @@ pub async fn wait_for_backoff_health_refresh(
 
 /// `EngineHealthIssue::kind` of the backoff notice in the engine health report.
 pub const LAUNCH_BACKOFF_ISSUE_KIND: &str = "progression_launch_backoff";
-
-/// "in about 3 hours", "in about 5 minutes", or "now" for a moment that has
-/// arrived. Banner text never carries a raw timestamp.
-fn due_phrase(epoch_s: i64, now_epoch_secs: i64) -> String {
-    let secs = epoch_s.saturating_sub(now_epoch_secs);
-    let plural = |n: i64, unit: &str| format!("in about {n} {unit}{}", if n == 1 { "" } else { "s" });
-    match secs {
-        ..=0 => "now".to_owned(),
-        1..=59 => "in under a minute".to_owned(),
-        60..=5399 => plural((secs + 30) / 60, "minute"),
-        _ => plural((secs + 1800) / 3600, "hour"),
-    }
-}
 
 /// Render the backoff as the engine-health issue the app banner and `bossctl`
 /// show. The engine owns the wording; the app renders it verbatim.

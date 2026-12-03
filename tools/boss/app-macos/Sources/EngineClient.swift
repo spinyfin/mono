@@ -1425,17 +1425,10 @@ final class EngineClient: @unchecked Sendable {
             let raw = payload["split"] as? [String: Any] ?? [:]
             // Require the complete atomic value, including zero shares.
             // A missing share must not look like a valid zero allocation.
-            guard let grok = raw["grok"] as? Int,
-                  let claude = raw["claude"] as? Int,
-                  let codex = raw["codex"] as? Int,
-                  let agy = raw["agy"] as? Int else {
-                emit(.driverTrafficSplitResult(split: .engineDefault))
-                return true
-            }
-            let decoded = DriverTrafficSplit(
-                grok: grok, claude: claude, codex: codex, agy: agy
-            )
-            emit(.driverTrafficSplitResult(split: decoded.isValid ? decoded : .engineDefault))
+            // Flattened routing fields are additive and default empty.
+            let routing = DriverEffectiveRouting.decode(from: payload)
+            let split = DriverTrafficSplit.decode(raw) ?? .engineDefault
+            emit(.driverTrafficSplitResult(split: split, routing: routing))
         case "codex_sol_percentage":
             guard let percentage = (payload["percentage"] as? NSNumber)?.intValue,
                   (0...100).contains(percentage) else { return true }

@@ -501,6 +501,80 @@ fn format_spawn_failure_streak_lines_shows_count_and_full_latest_error() {
     );
 }
 
+#[test]
+fn format_quota_health_issue_lines_reports_none_when_healthy() {
+    assert_eq!(pause::format_quota_health_issue_lines(&[]), vec!["quota notices: none"]);
+}
+
+#[test]
+fn format_quota_health_issue_lines_shows_engine_title_and_body() {
+    let issue = boss_protocol::EngineHealthIssue {
+        kind: boss_protocol::DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND.to_owned(),
+        severity: "warning".to_owned(),
+        title: "Antigravity quota exhausted".to_owned(),
+        body: "429: quota exhausted\n\nQuota resets in about 15 minutes. Allocated work is using Claude (100%) until then.".to_owned(),
+    };
+    assert_eq!(
+        pause::format_quota_health_issue_lines(&[issue]),
+        vec![
+            "quota notices: 1 active",
+            "            Antigravity quota exhausted",
+            "              429: quota exhausted",
+            "              ",
+            "              Quota resets in about 15 minutes. Allocated work is using Claude (100%) until then.",
+        ]
+    );
+}
+
+#[test]
+fn state_keeps_quota_notices_alongside_spawn_alerts_in_text_and_json() {
+    let streak = boss_protocol::SpawnFailureStreak::builder()
+        .driver("codex")
+        .worker_kind("review-guide")
+        .consecutive_failures(3)
+        .first_failure_epoch_s(10)
+        .latest_failure_epoch_s(20)
+        .latest_error("hook-trust gate refused the spawn")
+        .latest_execution_id("exec_guide_3")
+        .build();
+    let issue = boss_protocol::EngineHealthIssue {
+        kind: boss_protocol::DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND.to_owned(),
+        severity: "warning".to_owned(),
+        title: "Antigravity quota exhausted".to_owned(),
+        body: "429: quota exhausted\n\nQuota resets in about 15 minutes. Allocated work is using Claude (100%) until then."
+            .to_owned(),
+    };
+    let automation = pause::AutomationPauseState {
+        paused: false,
+        paused_since_epoch_s: None,
+        reason: None,
+    };
+    let json = pause::unified_state_json(
+        serde_json::json!({}),
+        serde_json::json!({}),
+        &automation,
+        std::slice::from_ref(&streak),
+        std::slice::from_ref(&issue),
+    );
+    assert_eq!(json["spawn_failure_streaks"][0]["driver"], "codex");
+    assert_eq!(json["quota_issues"][0]["title"], "Antigravity quota exhausted");
+    let body = json["quota_issues"][0]["body"].as_str().unwrap();
+    assert!(body.contains("429: quota exhausted"), "{body}");
+    assert!(body.contains("Quota resets in about 15 minutes"), "{body}");
+
+    let text: Vec<String> = pause::format_spawn_failure_streak_lines(&[streak])
+        .into_iter()
+        .chain(pause::format_quota_health_issue_lines(&[issue]))
+        .collect();
+    assert!(text.iter().any(|line| line == "spawn alerts: 1 active"), "{text:?}");
+    assert!(text.iter().any(|line| line == "quota notices: 1 active"), "{text:?}");
+    assert!(
+        text.iter()
+            .any(|line| line.contains("Quota resets in about 15 minutes")),
+        "{text:?}"
+    );
+}
+
 // ── metrics github: rate arithmetic ──────────────────────────────────────
 //
 // The rate is the whole reason this subcommand exists — GitHub's budget is

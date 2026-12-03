@@ -151,6 +151,11 @@ pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> bos
             .map(|alert| boss_engine_runtime::pre_start_streak::health_issue_for(alert, streak_now)),
     );
 
+    // One notice per exhausted driver. Dispatch already reroutes around
+    // them; this is the visible reason, reset/re-probe time, and
+    // remaining routing — or a waiting message when none remain.
+    issues.extend(server_state.quota_health_issues());
+
     // Progression waiting out the cooldown after a failed agent launch. Without
     // this entry that wait looks exactly like progression having stopped.
     if let Some(backoff) = server_state.progression_launch_backoff.borrow().as_ref() {

@@ -576,3 +576,71 @@ async fn engine_health_report_flags_unresolved_cube_without_blaming_api_key() {
         report.issues
     );
 }
+
+fn quota_signal(message: &str, reset: i64) -> boss_engine_driver::ProviderLimitSignal {
+    boss_engine_driver::ProviderLimitSignal {
+        kind: boss_engine_driver::ProviderLimitKind::QuotaExhausted,
+        provider_message: message.into(),
+        reset_epoch_s: Some(reset),
+        retry_after_secs: None,
+    }
+}
+
+#[tokio::test]
+async fn engine_health_report_one_quota_notice_per_exhausted_driver() {
+    let (state, _dir) = test_server_state();
+    *state.tmux_preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready {
+        program: std::path::PathBuf::from("/usr/local/bin/tmux"),
+        version: boss_tmux::MINIMUM_VERSION,
+    };
+    *state.cube_resolution_error.write().unwrap() = None;
+    state
+        .work_db
+        .set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 50, 0, 50))
+        .unwrap();
+    let reset = boss_engine_utils::epoch_time::now_epoch_secs() + 3600;
+    let now = reset - 3600;
+    state
+        .work_db
+        .record_driver_exhaustion("agy", "exec_1", &quota_signal("429: quota exhausted", reset), now)
+        .unwrap();
+    state
+        .work_db
+        .record_driver_exhaustion("agy", "exec_2", &quota_signal("429: quota exhausted", reset), now)
+        .unwrap();
+
+    let report = build_engine_health_report(&state);
+    let quota: Vec<_> = report
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == boss_protocol::DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND)
+        .collect();
+    assert_eq!(quota.len(), 1, "{:?}", report.issues);
+    assert_eq!(quota[0].severity, "warning");
+    assert!(quota[0].title.contains("Antigravity"), "{}", quota[0].title);
+    assert!(quota[0].body.contains("429: quota exhausted"), "{}", quota[0].body);
+    assert!(
+        quota[0].body.contains("Allocated work is using Claude Code (100%)"),
+        "{}",
+        quota[0].body
+    );
+
+    state
+        .work_db
+        .record_driver_exhaustion("claude", "exec_3", &quota_signal("claude quota gone", reset + 100), now)
+        .unwrap();
+    let report = build_engine_health_report(&state);
+    let quota: Vec<_> = report
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == boss_protocol::DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND)
+        .collect();
+    assert_eq!(quota.len(), 2, "{:?}", report.issues);
+    assert!(quota.iter().all(|issue| issue.severity == "error"));
+    assert!(
+        quota
+            .iter()
+            .any(|issue| issue.body.contains("No allocated driver remains available")),
+        "{quota:?}"
+    );
+}

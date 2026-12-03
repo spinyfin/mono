@@ -712,3 +712,150 @@ async fn launch_deferral_clears_workspace_bindings_and_publishes_ready() {
         other => panic!("expected ExecutionStatusChanged, got {other:?}"),
     }
 }
+
+#[test]
+fn availability_ignores_expired_entries_and_keeps_the_configured_split() {
+    let (_dir, db) = open_db();
+    let configured = boss_protocol::DriverTrafficSplit::new(0, 50, 0, 50);
+    db.set_driver_traffic_split(configured).unwrap();
+    let observed = now();
+    {
+        let conn = db.connect().unwrap();
+        record_exhaustion(&conn, "agy", "first", &quota(Some(observed + 3600)), observed).unwrap();
+        record_exhaustion(&conn, "agy", "again", &quota(Some(observed + 1800)), observed).unwrap();
+        record_exhaustion(&conn, "claude", "expired", &quota(Some(observed + 3600)), observed).unwrap();
+        conn.execute(
+            "UPDATE metadata SET value=json_set(value, '$.claude.until_epoch_s', ?1) WHERE key='driver_exhaustion'",
+            [observed - 10],
+        )
+        .unwrap();
+    }
+    let listed = db.list_driver_exhaustion().unwrap();
+    assert!(listed.contains_key("agy"));
+    assert!(listed.contains_key("claude"), "diagnostics still list expired rows");
+    let availability = db.driver_availability().unwrap();
+    assert_eq!(availability.configured, configured);
+    assert_eq!(availability.configured, db.get_driver_traffic_split().unwrap());
+    assert_eq!(availability.blocked.len(), 1);
+    assert_eq!(availability.blocked[0].driver, "agy");
+    assert!(!availability.blocked[0].probing);
+    assert_eq!(
+        availability.effective,
+        Some(boss_protocol::DriverTrafficSplit::new(0, 100, 0, 0))
+    );
+    assert!(!availability.all_unavailable);
+    assert!(
+        availability
+            .exclusions
+            .iter()
+            .any(|line| line.starts_with("agy excluded: quota exhausted until ")),
+        "{:?}",
+        availability.exclusions
+    );
+}
+
+#[test]
+fn availability_treats_a_live_probe_hold_as_blocked() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 0, 0, 100))
+        .unwrap();
+    let product = create_test_product(&db);
+    {
+        let conn = db.connect().unwrap();
+        record_exhaustion(&conn, "agy", "failed", &quota(None), now()).unwrap();
+        conn.execute(
+            "UPDATE metadata SET value=json_set(value, '$.agy.until_epoch_s', ?1) WHERE key='driver_exhaustion'",
+            [now() - 1],
+        )
+        .unwrap();
+    }
+    let task = create_test_chore(&db, &product.id, "probe hold");
+    let probe = create_ready_chore_execution(&db, &task.id);
+    assert_eq!(
+        db.claim_execution_for_dispatch(&probe.id).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+    let availability = db.driver_availability().unwrap();
+    assert_eq!(availability.blocked.len(), 1);
+    assert_eq!(availability.blocked[0].driver, "agy");
+    assert!(availability.blocked[0].probing);
+    assert!(availability.all_unavailable);
+    assert_eq!(availability.effective, None);
+    assert_eq!(
+        availability.configured,
+        boss_protocol::DriverTrafficSplit::new(0, 0, 0, 100)
+    );
+}
+
+#[test]
+fn availability_names_the_all_drivers_unavailable_case() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25))
+        .unwrap();
+    let reset = now() + 3600;
+    {
+        let conn = db.connect().unwrap();
+        for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+            record_exhaustion(&conn, driver, "failed", &quota(Some(reset)), now()).unwrap();
+        }
+    }
+    let availability = db.driver_availability().unwrap();
+    assert!(availability.all_unavailable);
+    assert_eq!(availability.effective, None);
+    assert_eq!(availability.blocked.len(), 4);
+    assert_eq!(
+        availability.configured,
+        boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25)
+    );
+}
+
+fn stored_exhaustion(db: &WorkDb) -> String {
+    db.connect()
+        .unwrap()
+        .query_row("SELECT value FROM metadata WHERE key='driver_exhaustion'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn availability_read_never_rewrites_the_stored_exhaustion_row() {
+    let (_dir, db) = open_db();
+    {
+        let conn = db.connect().unwrap();
+        record_exhaustion(&conn, "agy", "failed", &quota(None), now()).unwrap();
+        // An expired row whose probe owner no longer exists: dispatch would
+        // clear the owner and persist; a display read must only project it.
+        conn.execute(
+            "UPDATE metadata SET value=json_set(value, '$.agy.until_epoch_s', ?1, '$.agy.probe_execution_id', 'gone') \
+             WHERE key='driver_exhaustion'",
+            [now() - 1],
+        )
+        .unwrap();
+    }
+    let before = stored_exhaustion(&db);
+    let availability = db.driver_availability().unwrap();
+    assert!(availability.blocked.is_empty());
+    assert_eq!(stored_exhaustion(&db), before);
+}
+
+#[test]
+fn availability_records_whether_the_provider_reported_a_reset() {
+    let (_dir, db) = open_db();
+    {
+        let conn = db.connect().unwrap();
+        record_exhaustion(&conn, "agy", "failed", &quota(None), now()).unwrap();
+        record_exhaustion(&conn, "codex", "failed", &quota(Some(now() + 3600)), now()).unwrap();
+    }
+    let availability = db.driver_availability().unwrap();
+    let flag = |driver: &str| {
+        availability
+            .blocked
+            .iter()
+            .find(|b| b.driver == driver)
+            .unwrap()
+            .reset_reported
+    };
+    assert!(!flag("agy"));
+    assert!(flag("codex"));
+}

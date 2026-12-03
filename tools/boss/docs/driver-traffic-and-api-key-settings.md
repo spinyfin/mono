@@ -43,6 +43,34 @@ allocation is refused because every eligible driver is at 0%.
   Fresh installations start Antigravity at 0%. If every eligible driver is
   at 0%, allocation fails visibly rather than selecting a driver at zero.
 
+## Quota exhaustion and effective routing
+
+When a driver reports quota exhaustion, the engine withholds it from
+allocated work until the provider reset (or a short re-probe hold). The
+configured split in Settings and `bossctl dispatch traffic-split` is
+unchanged. Allocation renormalises those same four shares over the
+drivers that remain available, using the same cumulative-flooring rule
+already used when a work-kind cannot run on every driver. That
+renormalised split is the **effective** routing shown beside the
+configured steppers, and as a nested `effective` object on
+`bossctl dispatch traffic-split --json`. Older clients that only read
+`split` keep working.
+
+One engine-level health issue is raised per exhausted driver. It carries
+the provider message, when the quota resets or a re-probe is held, and
+which drivers still take allocated work. When every funded driver is
+exhausted, the issue is an error and new allocated work waits. These
+notices appear in the existing health banner, the Settings Health Issues
+list, and `bossctl state` (`quota_issues` in `--json`). They are not
+per-task attention cards or modal alerts. A reset or probe transition is
+pushed to connected sessions, so the display updates without reopening
+Settings.
+
+Expired diagnostic rows still listed for forensics are not treated as
+blocked. Work-kind capabilities and explicit pins can still restrict
+routing further than this global effective split; a pin still reaches a
+driver at 0%.
+
 ## Codex Sol model
 
 The **Sol for eligible Codex work** control beside Driver Traffic is an

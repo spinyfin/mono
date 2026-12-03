@@ -108,4 +108,38 @@ struct DriverTrafficSplit: Equatable, Sendable {
         }
         return next
     }
+
+    /// Decode the nested four-share object. Missing or invalid shares
+    /// return `nil` so a partial payload cannot look like a real 0%.
+    static func decode(_ raw: [String: Any]) -> DriverTrafficSplit? {
+        guard let grok = raw["grok"] as? Int,
+              let claude = raw["claude"] as? Int,
+              let codex = raw["codex"] as? Int,
+              let agy = raw["agy"] as? Int else {
+            return nil
+        }
+        let decoded = DriverTrafficSplit(grok: grok, claude: claude, codex: codex, agy: agy)
+        return decoded.isValid ? decoded : nil
+    }
+}
+
+/// Additive routing snapshot on `driver_traffic_split_result`. Older
+/// payloads omit these fields; `empty` is that decode.
+struct DriverEffectiveRouting: Equatable, Sendable {
+    var effective: DriverTrafficSplit?
+    var exclusions: [String]
+    var allUnavailable: Bool
+
+    static let empty = DriverEffectiveRouting(effective: nil, exclusions: [], allUnavailable: false)
+
+    static func decode(from payload: [String: Any]) -> DriverEffectiveRouting {
+        let effective = (payload["effective"] as? [String: Any]).flatMap(DriverTrafficSplit.decode)
+        let exclusions = payload["exclusions"] as? [String] ?? []
+        let allUnavailable = (payload["all_unavailable"] as? NSNumber)?.boolValue ?? false
+        return DriverEffectiveRouting(
+            effective: effective,
+            exclusions: exclusions,
+            allUnavailable: allUnavailable
+        )
+    }
 }

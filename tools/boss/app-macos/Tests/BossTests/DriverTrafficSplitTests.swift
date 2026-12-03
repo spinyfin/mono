@@ -23,15 +23,94 @@ final class DriverTrafficSplitTests: XCTestCase {
             outputFilename: "driver-split-agy-zero.png"
         )
         XCTAssertNotEqual(firstPng, zeroPng, "Second snapshot must reflect the updated 0% Antigravity split")
+
+        let exhausted = DriverTrafficSplit(grok: 0, claude: 50, codex: 0, agy: 50)
+        let configuredOnlyPng = try renderAndAssertStructure(
+            split: exhausted,
+            outputFilename: "driver-split-configured-only.png"
+        )
+        let effectivePng = try renderAndAssertStructure(
+            split: exhausted,
+            routing: DriverEffectiveRouting(
+                effective: DriverTrafficSplit(grok: 0, claude: 100, codex: 0, agy: 0),
+                exclusions: ["agy excluded: quota exhausted until 2026-01-01T00:00:00Z"],
+                allUnavailable: false
+            ),
+            outputFilename: "driver-split-effective-routing.png"
+        )
+        XCTAssertNotEqual(
+            configuredOnlyPng, effectivePng,
+            "Effective shares must be visible beside the same configured steppers"
+        )
+
+        let unavailablePng = try renderAndAssertStructure(
+            split: exhausted,
+            routing: DriverEffectiveRouting(effective: nil, exclusions: [], allUnavailable: true),
+            outputFilename: "driver-split-all-unavailable.png"
+        )
+        XCTAssertNotEqual(configuredOnlyPng, unavailablePng, "All-unavailable state must render its notice")
+        XCTAssertNotEqual(effectivePng, unavailablePng, "All-unavailable differs from partial exhaustion")
+    }
+
+    @MainActor
+    func testEventAppliesEffectiveRoutingWithoutChangingConfiguredShares() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-driver-split-event-\(UUID().uuidString).sock")
+        let configured = DriverTrafficSplit(grok: 0, claude: 50, codex: 0, agy: 50)
+        model.applyEventForTest(.driverTrafficSplitResult(
+            split: configured,
+            routing: DriverEffectiveRouting(
+                effective: DriverTrafficSplit(grok: 0, claude: 100, codex: 0, agy: 0),
+                exclusions: ["agy excluded: quota exhausted until 2026-01-01T00:00:00Z"],
+                allUnavailable: false
+            )
+        ))
+        XCTAssertEqual(model.driverTrafficSplit, configured)
+        XCTAssertEqual(model.driverEffectiveRouting.effective, DriverTrafficSplit(grok: 0, claude: 100, codex: 0, agy: 0))
+        XCTAssertFalse(model.driverEffectiveRouting.allUnavailable)
+
+        model.applyEventForTest(.driverTrafficSplitResult(
+            split: configured,
+            routing: DriverEffectiveRouting(effective: nil, exclusions: [], allUnavailable: true)
+        ))
+        XCTAssertEqual(model.driverTrafficSplit, configured)
+        XCTAssertNil(model.driverEffectiveRouting.effective)
+        XCTAssertTrue(model.driverEffectiveRouting.allUnavailable)
+    }
+
+    func testEffectiveRoutingDecodeAcceptsLegacyAndNewPayloads() {
+        XCTAssertEqual(
+            DriverEffectiveRouting.decode(from: [
+                "type": "driver_traffic_split_result",
+                "split": ["grok": 10, "claude": 20, "codex": 30, "agy": 40],
+            ]),
+            .empty
+        )
+        let routing = DriverEffectiveRouting.decode(from: [
+            "type": "driver_traffic_split_result",
+            "split": ["grok": 0, "claude": 50, "codex": 0, "agy": 50],
+            "effective": ["grok": 0, "claude": 100, "codex": 0, "agy": 0],
+            "exclusions": ["agy excluded: quota exhausted until 2026-01-01T00:00:00Z"],
+            "all_unavailable": NSNumber(value: false),
+        ])
+        XCTAssertEqual(routing.effective, DriverTrafficSplit(grok: 0, claude: 100, codex: 0, agy: 0))
+        XCTAssertEqual(routing.exclusions, ["agy excluded: quota exhausted until 2026-01-01T00:00:00Z"])
+        XCTAssertFalse(routing.allUnavailable)
+        let blocked = DriverEffectiveRouting.decode(from: [
+            "all_unavailable": NSNumber(value: true),
+        ])
+        XCTAssertTrue(blocked.allUnavailable)
+        XCTAssertNil(blocked.effective)
     }
 
     @MainActor
     private func renderAndAssertStructure(
         split: DriverTrafficSplit,
+        routing: DriverEffectiveRouting = .empty,
         outputFilename: String
     ) throws -> Data {
         let model = ChatViewModel(socketPath: "/tmp/boss-driver-split-\(UUID().uuidString).sock")
         model.driverTrafficSplit = split
+        model.driverEffectiveRouting = routing
         let view = AnyView(
             DriverTrafficSplitRow().environmentObject(model)
                 .padding(16).frame(width: 540)

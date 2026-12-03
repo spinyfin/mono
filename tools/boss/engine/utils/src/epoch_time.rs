@@ -40,3 +40,16 @@ pub fn now_epoch_nanos() -> u128 {
         .map(|d| d.as_nanos())
         .unwrap_or(0)
 }
+
+/// "in about 3 hours", "in about 5 minutes", or "now" for a moment that has
+/// arrived. User-facing text never carries a raw timestamp.
+pub fn due_phrase(epoch_s: i64, now_epoch_secs: i64) -> String {
+    let secs = epoch_s.saturating_sub(now_epoch_secs);
+    let plural = |n: i64, unit: &str| format!("in about {n} {unit}{}", if n == 1 { "" } else { "s" });
+    match secs {
+        ..=0 => "now".to_owned(),
+        1..=59 => "in under a minute".to_owned(),
+        60..=5399 => plural((secs + 30) / 60, "minute"),
+        _ => plural((secs + 1800) / 3600, "hour"),
+    }
+}

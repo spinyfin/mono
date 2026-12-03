@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use boss_engine::dispatch_events::DispatchEvent;
 use boss_engine::dispatch_reader;
-use boss_protocol::{DispatchPauseScope, FrontendEvent, FrontendRequest, SpawnFailureStreak};
+use boss_protocol::{
+    DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DispatchPauseScope, EngineHealthIssue, EngineHealthReport, FrontendEvent,
+    FrontendRequest, SpawnFailureStreak,
+};
 
 use super::{PauseArg, PauseSystem, connect, resolve_state_root};
 
@@ -537,22 +540,45 @@ pub(super) fn format_state_summary(paused: bool, paused_since_epoch_s: Option<u6
     }
 }
 
-/// Active pre-start spawn-failure streak alerts, read from the engine
-/// health report — the same report the app's banner renders, so the CLI and
-/// the app can never disagree about whether an alert is up.
-async fn get_spawn_failure_streaks_raw(socket_path: &Option<String>) -> Result<Vec<SpawnFailureStreak>> {
+/// Engine health snapshot used by `bossctl state` — spawn alerts and quota
+/// notices come from the same report the app's banner renders.
+async fn get_engine_health_raw(socket_path: &Option<String>) -> Result<EngineHealthReport> {
     let mut client = connect(socket_path).await?;
     let response = client
         .send_request(&FrontendRequest::GetEngineHealth)
         .await
         .context("sending GetEngineHealth")?;
     match response {
-        FrontendEvent::EngineHealthResult { report } => Ok(report.spawn_failure_streaks),
+        FrontendEvent::EngineHealthResult { report } => Ok(report),
         FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
             bail!("engine rejected GetEngineHealth: {message}")
         }
         other => bail!("engine returned unexpected response: {other:?}"),
     }
+}
+
+fn quota_health_issues(report: &EngineHealthReport) -> Vec<EngineHealthIssue> {
+    report
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND)
+        .cloned()
+        .collect()
+}
+
+/// Text lines for quota-exhaustion notices on `bossctl state`. One summary
+/// line, then each engine-written title and body verbatim so CLI and Settings
+/// cannot disagree.
+pub(super) fn format_quota_health_issue_lines(issues: &[EngineHealthIssue]) -> Vec<String> {
+    if issues.is_empty() {
+        return vec!["quota notices: none".to_string()];
+    }
+    let mut lines = vec![format!("quota notices: {} active", issues.len())];
+    for issue in issues {
+        lines.push(format!("            {}", issue.title));
+        lines.extend(issue.body.lines().map(|line| format!("              {line}")));
+    }
+    lines
 }
 
 /// Text lines for the spawn-alert section of `bossctl state`. One summary
@@ -584,28 +610,49 @@ pub(super) fn format_spawn_failure_streak_lines(streaks: &[SpawnFailureStreak]) 
     lines
 }
 
+/// The `bossctl state --json` document: pause state plus both alert families,
+/// so a quota notice never hides a spawn alert or the reverse.
+pub(super) fn unified_state_json(
+    dispatch: serde_json::Value,
+    focus: serde_json::Value,
+    automation: &AutomationPauseState,
+    spawn_failure_streaks: &[SpawnFailureStreak],
+    quota_issues: &[EngineHealthIssue],
+) -> serde_json::Value {
+    serde_json::json!({
+        "dispatch": dispatch,
+        "focus": focus,
+        "automation": {
+            "paused": automation.paused,
+            "paused_since_epoch_s": automation.paused_since_epoch_s,
+            "reason": automation.reason,
+        },
+        "spawn_failure_streaks": spawn_failure_streaks,
+        "quota_issues": quota_issues,
+    })
+}
+
 /// Show pause status for every system in the registry in one view, plus
 /// any active pre-start spawn-failure streak alert. Backs both `bossctl
 /// state` and `bossctl pause state`.
 pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> Result<()> {
     let dispatch = get_dispatch_state_raw(socket_path).await?;
     let automation = get_automation_state_raw(socket_path).await?;
-    let spawn_failure_streaks = get_spawn_failure_streaks_raw(socket_path).await?;
+    let health = get_engine_health_raw(socket_path).await?;
+    let spawn_failure_streaks = health.spawn_failure_streaks.clone();
+    let quota_issues = quota_health_issues(&health);
     let focus = focus_report(socket_path).await;
 
     if json {
         println!(
             "{}",
-            serde_json::json!({
-                "dispatch": dispatch.to_json(),
-                "focus": focus_report_json(&focus),
-                "automation": {
-                    "paused": automation.paused,
-                    "paused_since_epoch_s": automation.paused_since_epoch_s,
-                    "reason": automation.reason,
-                },
-                "spawn_failure_streaks": spawn_failure_streaks,
-            })
+            unified_state_json(
+                dispatch.to_json(),
+                focus_report_json(&focus),
+                &automation,
+                &spawn_failure_streaks,
+                &quota_issues,
+            )
         );
     } else {
         println!(
@@ -640,6 +687,9 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
             println!("            reason: {reason}");
         }
         for line in format_spawn_failure_streak_lines(&spawn_failure_streaks) {
+            println!("{line}");
+        }
+        for line in format_quota_health_issue_lines(&quota_issues) {
             println!("{line}");
         }
     }

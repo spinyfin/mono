@@ -54,9 +54,9 @@ use boss_protocol::{
     DispatchAdmissionEntryPoint, EngineToAppError, EngineToAppRequest, EngineToAppResponse, FocusWorkerPaneInput,
     FrontendEvent, FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope, GitHubAuthStateDto,
     HostedPaneState, HostedPaneStatus, InvalidationClass, ListHostedPanesInput, OpenDocumentInput, OrgAuthState,
-    RequestExecutionInput, RevealWorkItemInput, TOPIC_ENGINE_HEALTH, TOPIC_GITHUB_AUTH, TOPIC_WORK_PRODUCTS,
-    TOPIC_WORKER_LIVE_STATES, TopicEventPayload, comment_topic, editorial_actions_topic, probe_topic,
-    work_product_topic,
+    RequestExecutionInput, RevealWorkItemInput, TOPIC_DRIVER_TRAFFIC_SPLIT, TOPIC_ENGINE_HEALTH, TOPIC_GITHUB_AUTH,
+    TOPIC_WORK_PRODUCTS, TOPIC_WORKER_LIVE_STATES, TopicEventPayload, comment_topic, editorial_actions_topic,
+    probe_topic, work_product_topic,
 };
 use boss_work_db::{
     ANSWER_AGENT_RUN_STATUS_FAILED, ActionedAttentionGroup, DuplicateTaskError, ExecutionKind, ExecutionStatus,
@@ -94,6 +94,7 @@ mod dependencies;
 mod design_docs;
 mod dispatch_focus;
 mod doing_sections;
+mod driver_availability;
 mod effort;
 mod engine_meta;
 mod events_accept;
@@ -1288,6 +1289,10 @@ struct ServerState {
     /// wheel's background task.
     #[builder(default)]
     timer_wheel: std::sync::OnceLock<Arc<TimerWheel>>,
+    /// Last published quota-routing fingerprint, so health and traffic-split
+    /// snapshots are pushed only when the displayed view changes.
+    #[builder(default)]
+    driver_availability: driver_availability::PublishedAvailability,
 }
 
 /// Where a non-production engine places its coordinator session.

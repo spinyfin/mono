@@ -16,13 +16,54 @@ pub enum DriverExhaustionSource {
     QuotaRead,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct DriverExhaustion {
     pub provider_message: String,
     pub until_epoch_s: i64,
     pub source: DriverExhaustionSource,
     pub window_label: Option<String>,
     pub probe_execution_id: Option<String>,
+    /// The provider reported when the quota resets, so `until_epoch_s` is a
+    /// real reset time rather than a fallback re-probe time. Rows written
+    /// before this field existed read as unreported.
+    #[serde(default)]
+    pub reset_reported: bool,
+}
+
+/// One driver currently withheld from allocated work, matching
+/// [`available_drivers`] with no probe owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveDriverBlock {
+    pub driver: String,
+    pub provider_message: String,
+    pub until_epoch_s: i64,
+    pub probing: bool,
+    /// `until_epoch_s` is the provider's reported reset, not a fallback
+    /// re-probe time.
+    pub reset_reported: bool,
+}
+
+/// Configured split plus the routing that allocation actually uses after
+/// active exhaustion and probe holds. Expired diagnostic rows from
+/// [`WorkDb::list_driver_exhaustion`] are not treated as blocked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverAvailability {
+    pub configured: boss_protocol::DriverTrafficSplit,
+    pub effective: Option<boss_protocol::DriverTrafficSplit>,
+    pub all_unavailable: bool,
+    pub exclusions: Vec<String>,
+    pub blocked: Vec<ActiveDriverBlock>,
+}
+
+impl DriverAvailability {
+    pub fn routing(&self) -> boss_protocol::DriverEffectiveRouting {
+        boss_protocol::DriverEffectiveRouting {
+            effective: self.effective,
+            exclusions: self.exclusions.clone(),
+            all_unavailable: self.all_unavailable,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,15 +113,14 @@ pub(crate) fn record_exhaustion(
     let until = entries.get(driver).map_or(until, |old| old.until_epoch_s.max(until));
     entries.insert(
         driver.to_owned(),
-        DriverExhaustion {
-            provider_message: signal.provider_message.clone(),
-            until_epoch_s: until,
-            source: DriverExhaustionSource::FailedRun {
+        DriverExhaustion::builder()
+            .provider_message(signal.provider_message.clone())
+            .until_epoch_s(until)
+            .source(DriverExhaustionSource::FailedRun {
                 execution_id: execution_id.to_owned(),
-            },
-            window_label: None,
-            probe_execution_id: None,
-        },
+            })
+            .reset_reported(signal.reset_epoch_s.is_some())
+            .build(),
     );
     store(conn, &entries)
 }
@@ -108,7 +148,10 @@ fn probe_owner_state(conn: &Connection, execution_id: &str) -> Result<ProbeOwner
     })
 }
 
-fn load_and_reconcile_exhaustion(conn: &Connection) -> Result<BTreeMap<String, DriverExhaustion>> {
+/// Pure projection of the stored exhaustion map after applying probe-owner
+/// reconciliation; the flag says whether the projection differs from storage.
+/// It never writes, so presentation reads cannot race transactional writers.
+fn reconcile_view(conn: &Connection) -> Result<(BTreeMap<String, DriverExhaustion>, bool)> {
     let mut entries = load_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let mut changed = false;
@@ -138,6 +181,13 @@ fn load_and_reconcile_exhaustion(conn: &Connection) -> Result<BTreeMap<String, D
     for driver in clear {
         entries.remove(&driver);
     }
+    Ok((entries, changed))
+}
+
+/// Dispatch-path reconcile: persists the projection. Callers must hold a
+/// write transaction.
+fn load_and_reconcile_exhaustion(conn: &Connection) -> Result<BTreeMap<String, DriverExhaustion>> {
+    let (entries, changed) = reconcile_view(conn)?;
     if changed {
         store(conn, &entries)?;
     }
@@ -174,14 +224,16 @@ pub(crate) fn available_drivers<'a>(
     }
     Ok(available)
 }
-pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<()> {
+/// Returns whether the stored availability changed (a probe was reserved or
+/// extended), so callers can notify availability subscribers after commit.
+pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
     let mut entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let Some(entry) = entries.get_mut(driver) else {
-        return Ok(());
+        return Ok(false);
     };
     if entry.until_epoch_s > now {
-        return Ok(());
+        return Ok(false);
     }
     match entry.probe_execution_id.as_deref() {
         Some(owner) if owner == execution_id => match probe_owner_state(conn, execution_id)? {
@@ -210,7 +262,7 @@ pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str)
         }
     }
     store(conn, &entries)?;
-    Ok(())
+    Ok(true)
 }
 pub(crate) fn clear_own_probe(conn: &Connection, driver: &str, execution_id: &str) -> Result<()> {
     let mut entries = load_exhaustion(conn)?;
@@ -284,6 +336,53 @@ pub(crate) fn link_provider_resume(
     Ok(())
 }
 
+/// Presentation read model: the same availability gate dispatch uses, plus
+/// the configured split renormalised over still-routable drivers.
+pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailability> {
+    let configured = super::driver_allocation::load_driver_traffic_split_conn(conn)?;
+    let (entries, _) = reconcile_view(conn)?;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let mut blocked = Vec::new();
+    let mut exclusions = configured.zero_share_exclusions();
+    for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+        let Some(entry) = entries.get(driver) else {
+            continue;
+        };
+        if entry.until_epoch_s <= now {
+            continue;
+        }
+        let probing = entry.probe_execution_id.is_some();
+        blocked.push(ActiveDriverBlock {
+            driver: driver.to_owned(),
+            provider_message: entry.provider_message.clone(),
+            until_epoch_s: entry.until_epoch_s,
+            probing,
+            reset_reported: entry.reset_reported,
+        });
+        let until = boss_engine_utils::iso8601::format_epoch_iso8601(entry.until_epoch_s);
+        exclusions.push(if probing {
+            format!("{driver} excluded: quota probe until {until}")
+        } else {
+            format!("{driver} excluded: quota exhausted until {until}")
+        });
+    }
+    let available: Vec<&str> = boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+        .into_iter()
+        .filter(|driver| blocked.iter().all(|block| block.driver != *driver))
+        .collect();
+    let (effective, all_unavailable) = match configured.renormalised_over(&available) {
+        Ok(split) => (Some(split), false),
+        Err(_) => (None, true),
+    };
+    Ok(DriverAvailability {
+        configured,
+        effective,
+        all_unavailable,
+        exclusions,
+        blocked,
+    })
+}
+
 pub(crate) fn park_allocation(conn: &Connection, id: &str, wait: &DriverAllocationWait) -> Result<()> {
     conn.execute(
         "UPDATE work_executions SET status=CASE WHEN status='claimed' THEN 'ready' ELSE status END,
@@ -304,14 +403,35 @@ impl WorkDb {
         let conn = self.connect()?;
         load_exhaustion(&conn)
     }
+
+    /// Active exhaustion, probe holds, and effective routing. Expired
+    /// diagnostic rows are not blocked.
+    pub fn driver_availability(&self) -> Result<DriverAvailability> {
+        let conn = self.connect()?;
+        driver_availability(&conn)
+    }
     /// Final resolved driver gate, including synthetic work without a task row.
     pub fn check_provider_before_launch(&self, execution_id: &str, driver: &str) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match available_drivers(&tx, &[driver], Some(execution_id)) {
             Ok(_) => {
-                reserve_probe(&tx, execution_id, driver)?;
+                let reserved = reserve_probe(&tx, execution_id, driver)?;
+                let execution = if reserved {
+                    query_execution(&tx, execution_id)?
+                } else {
+                    None
+                };
                 tx.commit()?;
+                // A probe hold changes what subscribers should display, and
+                // nothing else announces it before the worker starts.
+                if let Some(execution) = execution {
+                    let mut pending = PendingEvents::new();
+                    stage_execution_status_changed(&mut pending, &execution);
+                    for event in pending.into_events() {
+                        self.event_bus().publish(event);
+                    }
+                }
                 Ok(())
             }
             Err(err) => {

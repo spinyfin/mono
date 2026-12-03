@@ -431,8 +431,9 @@ extension ChatViewModel {
         case .engineHealthResult(let apiKeyPresent, let issues):
             engineAnthropicApiKeyPresent = apiKeyPresent
             engineHealthIssues = issues
-        case .driverTrafficSplitResult(let split):
+        case .driverTrafficSplitResult(let split, let routing):
             driverTrafficSplit = split
+            driverEffectiveRouting = routing
         case .codexSolPercentage(let percentage):
             codexSolPercentage = percentage
         case .driverQuotaUsageResult(let snapshot):

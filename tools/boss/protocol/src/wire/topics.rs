@@ -16,7 +16,9 @@ pub const TOPIC_GITHUB_AUTH: &str = "github.auth";
 /// out on this topic so subscribed frontends update without polling.
 pub const TOPIC_ENGINE_HEALTH: &str = "engine.health";
 
-/// Configured driver traffic split published after a successful `SetDriverTrafficSplit`.
+/// Configured driver traffic split plus effective routing, pushed whenever the
+/// split or quota availability changes (a successful `SetDriverTrafficSplit`,
+/// recorded exhaustion, a probe hold, or a reset).
 pub const TOPIC_DRIVER_TRAFFIC_SPLIT: &str = "driver.traffic_split";
 
 /// Global topic carrying coordinator-chat conversation pushes
