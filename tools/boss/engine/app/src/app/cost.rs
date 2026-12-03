@@ -951,17 +951,21 @@ mod tests {
                 .outcomes
                 .notes
                 .iter()
-                .any(|note| note.contains("`batched_search` is retired")),
+                .any(|note| note.contains("`batched_search` was dropped on 2026-12-01")),
             "{:?}",
             report.outcomes.notes
+        );
+        assert!(
+            report.experiments.iter().all(|entry| entry.key != "worker_autocompact"),
+            "worker_autocompact is retired and must not remain listed"
         );
         let listed = report
             .experiments
             .iter()
-            .find(|entry| entry.key == "worker_autocompact")
-            .expect("worker_autocompact is listed");
+            .find(|entry| entry.key == "claude_lean_environment")
+            .expect("claude_lean_environment is listed");
         assert_eq!(listed.state, "off", "experiments ship inert");
-        state.feature_flags.set("worker_autocompact", true).unwrap();
+        state.feature_flags.set("claude_lean_environment", true).unwrap();
         let (_, payload) = ask_experiment(&state, Some("batched_search"), "req-experiment-2").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
@@ -970,13 +974,13 @@ mod tests {
             report
                 .experiments
                 .iter()
-                .find(|entry| entry.key == "worker_autocompact")
+                .find(|entry| entry.key == "claude_lean_environment")
                 .map(|entry| entry.state.as_str()),
             Some("split")
         );
         // Switching a live experiment on changes the listing, not what the families recorded.
         assert_eq!(report.outcomes.arms[0].outcomes.families, 2);
-        state.feature_flags.set("worker_autocompact", false).unwrap();
+        state.feature_flags.set("claude_lean_environment", false).unwrap();
         let (_, payload) = ask_experiment(&state, Some("batched_search"), "req-experiment-3").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
@@ -985,7 +989,7 @@ mod tests {
             report
                 .experiments
                 .iter()
-                .find(|entry| entry.key == "worker_autocompact")
+                .find(|entry| entry.key == "claude_lean_environment")
                 .map(|entry| entry.state.as_str()),
             Some("off")
         );

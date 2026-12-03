@@ -1607,10 +1607,7 @@ mod tests {
             store.experiment_state(WORKER_AUTOCOMPACT_EXPERIMENT),
             ExperimentState::Off
         );
-        assert_eq!(
-            store.experiment_state(BATCHED_SEARCH_EXPERIMENT),
-            ExperimentState::Off
-        );
+        assert_eq!(store.experiment_state(BATCHED_SEARCH_EXPERIMENT), ExperimentState::Off);
         for bucket in [0, 50, 99] {
             assert!(store.resolve_experiment_arms(|_| bucket).is_empty());
         }
@@ -1625,11 +1622,15 @@ mod tests {
             ExperimentState::Split
         );
         assert_eq!(
-            store.resolve_experiment_arms(|_| 10).get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            store
+                .resolve_experiment_arms(|_| 10)
+                .get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
             Some(ExperimentArm::Treatment)
         );
         assert_eq!(
-            store.resolve_experiment_arms(|_| 90).get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            store
+                .resolve_experiment_arms(|_| 90)
+                .get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
             Some(ExperimentArm::Control)
         );
 
@@ -1726,10 +1727,7 @@ mod tests {
             .into_iter()
             .collect();
         store.stop_experiments_not_running(&mut recorded);
-        assert_eq!(
-            recorded.get(BATCHED_SEARCH_EXPERIMENT),
-            Some(ExperimentArm::Treatment)
-        );
+        assert_eq!(recorded.get(BATCHED_SEARCH_EXPERIMENT), Some(ExperimentArm::Treatment));
         assert!(!store.is_experiment_treated(BATCHED_SEARCH_EXPERIMENT, 0));
     }
 
