@@ -852,7 +852,7 @@ impl WorkDb {
                     [execution_id],
                     |row| row.get(0),
                 )?;
-                insert_question_with_liveness(&tx, execution_id, &proposal_id, question, None, false)?;
+                insert_question_with_liveness(&tx, execution_id, &proposal_id, question, None, None)?;
             }
             let fallback_question = if let Some(question) = question {
                 let has_open_question = tx.query_row(
@@ -2448,7 +2448,14 @@ pub fn insert_question(
     proposal_id: &str,
     question: &OperatorQuestion,
 ) -> Result<()> {
-    let _ = insert_question_with_liveness(conn, execution_id, proposal_id, question, None, true)?;
+    let _ = insert_question_with_liveness(
+        conn,
+        execution_id,
+        proposal_id,
+        question,
+        None,
+        Some(&crate::question_dedup::proposal_payload(conn, proposal_id)?),
+    )?;
     Ok(())
 }
 
@@ -2486,7 +2493,7 @@ pub(super) enum QuestionInsertOutcome {
 ///
 /// Returns [`QuestionInsertOutcome::Opened`] with the inserted question id when
 /// a new open row was created, [`QuestionInsertOutcome::Linked`] with the
-/// canonical question id when `allow_dedup` is true and a matching open
+/// canonical question id when `dedup_payload` is supplied and a matching open
 /// question already exists on the same PR or parent chain, or
 /// [`QuestionInsertOutcome::NotParkable`] when the task could not park on it.
 pub(super) fn insert_question_with_liveness(
@@ -2495,7 +2502,7 @@ pub(super) fn insert_question_with_liveness(
     proposal_id: &str,
     question: &OperatorQuestion,
     worker: Option<&super::stuck_report::QuestionWorkerObservation>,
-    allow_dedup: bool,
+    dedup_payload: Option<&serde_json::Value>,
 ) -> Result<QuestionInsertOutcome> {
     question
         .answer_type
@@ -2514,8 +2521,8 @@ pub(super) fn insert_question_with_liveness(
     // over-limit auto-split so a helper execution cannot wipe a domain hold.
     let parkable = question_parkable(&task, execution.kind);
     if parkable
-        && allow_dedup
-        && let Some(canonical_id) = crate::question_dedup::find_matching_open_question(conn, &task, question)?
+        && let Some(payload) = dedup_payload
+        && let Some(canonical_id) = crate::question_dedup::find_matching_open_question(conn, &task, question, payload)?
     {
         crate::question_dedup::link_to_existing_question(
             conn,

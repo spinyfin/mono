@@ -64,6 +64,11 @@ pub fn gather_progression_brief(db: &WorkDb, work_item_id: &str) -> Result<Progr
     for id in &chain_ids {
         questions.extend(db.list_operator_questions(id).context("load operator questions")?);
     }
+    for question in db.list_related_open_questions(work_item_id)? {
+        if !questions.iter().any(|q| q.question.id == question.question.id) {
+            questions.push(question);
+        }
+    }
     let declared_blocker = declared_blocker_from(db, &item, &failure_basis, &executions, &attentions, &questions)?;
     let network = db
         .progression_network_record(work_item_id)

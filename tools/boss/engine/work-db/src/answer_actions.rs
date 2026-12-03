@@ -524,14 +524,6 @@ fn name_of(task: &Task) -> String {
     format!("`{}` ({})", task.id, task.name)
 }
 
-/// Make the change bound to `answer`, if the question binds one to it, as
-/// the owner. Returns the other items the change touched and the executions it
-/// stopped, for the board and the worker teardown; empty when the answer
-/// carries no change. An `Err` carrying an [`OperatorQuestionError`] means the change
-/// could not be made; the caller's transaction is then dropped, so the answer
-/// is not recorded either.
-///
-/// Must run after the answer has restored the item's own state, in the same
 /// Per-item inputs for [`apply_bound_in_tx`].
 pub(crate) struct BoundAnswerInput<'a> {
     pub task: &'a Task,
@@ -541,6 +533,13 @@ pub(crate) struct BoundAnswerInput<'a> {
     pub actor: &'a str,
 }
 
+/// Make the change bound to `answer`, if the question binds one to it, as
+/// the owner. Returns the other items the change touched and the executions it
+/// stopped, for the board and the worker teardown; empty when the answer
+/// carries no change. An `Err` carrying an [`OperatorQuestionError`] means the change
+/// could not be made; the caller's transaction is then dropped, so the answer
+/// is not recorded either.
+///
 /// Apply any board change bound to `input.answer` on `input.proposal_id` inside
 /// the answer transaction, so a change that starts the item itself sees it
 /// restored. The caller's board publication reconciles the product and wakes

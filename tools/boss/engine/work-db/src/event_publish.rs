@@ -80,9 +80,12 @@ impl PendingEvents {
 /// didn't happen.
 pub fn commit_and_publish(
     tx: rusqlite::Transaction<'_>,
-    pending: PendingEvents,
+    mut pending: PendingEvents,
     bus: &EventBus,
 ) -> rusqlite::Result<()> {
+    pending
+        .0
+        .extend(crate::question_dedup::drain_promotion_board_events(&tx)?);
     tx.commit()?;
     tracing::debug!(target: "work_write_timing", boundary = "commit");
     for event in pending.0 {
@@ -102,6 +105,11 @@ mod tests {
         let conn = Connection::open_in_memory().expect("open in-memory db");
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", [])
             .expect("create table");
+        conn.execute_batch(
+            "CREATE TABLE tasks (id TEXT, product_id TEXT);
+            CREATE TABLE question_promotion_notifications (work_item_id TEXT PRIMARY KEY);",
+        )
+        .unwrap();
         conn
     }
 
@@ -168,7 +176,7 @@ mod tests {
         // violation, checked at COMMIT rather than at the offending INSERT)
         // and assert `commit_and_publish` propagates the error without
         // publishing the staged event.
-        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        let mut conn = open_conn();
         conn.execute("PRAGMA foreign_keys = ON", [])
             .expect("enable foreign keys");
         conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)", [])

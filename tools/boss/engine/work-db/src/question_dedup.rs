@@ -175,6 +175,48 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Promotions happen in SQLite, including withdrawals caused by task triggers.
+/// Queue their invalidations transactionally and drain them at the publication
+/// boundary, even when the caller has no other board events to publish.
+pub(super) fn migrate_promotion_notifications(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS question_promotion_notifications (work_item_id TEXT PRIMARY KEY);
+         CREATE TRIGGER IF NOT EXISTS question_promotion_insert AFTER INSERT ON operator_questions
+         WHEN NEW.id LIKE 'oq_prom_%'
+         BEGIN
+             INSERT OR IGNORE INTO question_promotion_notifications VALUES (NEW.work_item_id);
+         END;
+         CREATE TRIGGER IF NOT EXISTS question_link_repoint AFTER UPDATE OF canonical_question_id ON operator_question_links
+         WHEN NEW.canonical_question_id IS NOT OLD.canonical_question_id AND NEW.status = 'open'
+         BEGIN
+             INSERT OR IGNORE INTO question_promotion_notifications VALUES (NEW.work_item_id);
+         END;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn drain_promotion_board_events(conn: &Connection) -> rusqlite::Result<Vec<boss_event_bus::Event>> {
+    // Read the small queue first: a join can choose to scan the whole tasks
+    // table with stale statistics, even when there are no notifications.
+    let ids = {
+        let mut stmt = conn.prepare("SELECT work_item_id FROM question_promotion_notifications")?;
+        stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut events = Vec::new();
+    let mut stmt = conn.prepare("SELECT product_id FROM tasks WHERE id = ?1")?;
+    for task_id in ids {
+        if let Some(product_id) = stmt.query_row([&task_id], |row| row.get(0)).optional()? {
+            events.push(boss_event_bus::Event::WorkItemChanged { task_id, product_id });
+        }
+    }
+    conn.execute("DELETE FROM question_promotion_notifications", [])?;
+    Ok(events)
+}
+
 /// Withdraw any open question link for `work_item_id`.
 pub(super) fn withdraw_links(conn: &Connection, work_item_id: &str, reason: &str) -> Result<()> {
     conn.execute(
@@ -363,8 +405,8 @@ fn same_blocking_cause(existing: &OperatorQuestion, incoming: &OperatorQuestion)
                 ..
             },
         ) => {
-            if !id_a.is_empty() && id_a == id_b {
-                return true;
+            if !id_a.trim().is_empty() && !id_b.trim().is_empty() {
+                return id_a.trim() == id_b.trim();
             }
             if let (Some(a), Some(b)) = (pr_a.as_deref(), pr_b.as_deref())
                 && boss_github::pr_url::same_pr(a, b)
@@ -389,14 +431,15 @@ fn same_blocking_cause(existing: &OperatorQuestion, incoming: &OperatorQuestion)
                 ..
             },
         ) => {
-            if fcb_a.is_some() != fcb_b.is_some() {
+            // Split authorizations belong to the individual change and are never shared.
+            if fcb_a.is_some() || fcb_b.is_some() {
                 return false;
             }
             if let (Some(a), Some(b)) = (eid_a.as_deref(), eid_b.as_deref())
                 && !a.trim().is_empty()
-                && a.trim() == b.trim()
+                && !b.trim().is_empty()
             {
-                return true;
+                return a.trim() == b.trim();
             }
             if let (Some(a), Some(b)) = (epr_a.as_deref(), epr_b.as_deref())
                 && boss_github::pr_url::same_pr(a, b)
@@ -441,7 +484,10 @@ pub(super) fn find_matching_open_question(
     conn: &Connection,
     asking_task: &Task,
     question: &OperatorQuestion,
+    payload: &serde_json::Value,
 ) -> Result<Option<String>> {
+    let same_as = payload.get("same_as").and_then(serde_json::Value::as_str);
+    let incoming_has_actions = has_bound_actions(payload)?;
     if matches!(question.answer_type, OperatorAnswerType::PerItemChoice { .. })
         || crate::finding_confirmation::is_confirmation_decision(question)
         || crate::review_scope_gate::is_scope_gate_item(asking_task)
@@ -451,7 +497,7 @@ pub(super) fn find_matching_open_question(
     let asking_root_id = crate::chain_helpers::chain_root(conn, &asking_task.id)?;
     let asking_pr_url = effective_pr_url(conn, asking_task, &asking_root_id)?;
     let mut stmt = conn.prepare(
-        "SELECT oq.id, oq.work_item_id, oq.question_json
+        "SELECT oq.id, oq.work_item_id, oq.question_json, oq.proposal_id
          FROM operator_questions oq
          JOIN tasks t ON t.id = oq.work_item_id
          WHERE oq.status = 'open'
@@ -465,11 +511,19 @@ pub(super) fn find_matching_open_question(
            AND t.product_id = ?2
          ORDER BY oq.created_at ASC, oq.id ASC",
     )?;
-    let candidates: Vec<(String, String, String)> =
+    let candidates: Vec<(String, String, String, String)> =
         collect_rows(stmt.query_map(params![asking_task.id, asking_task.product_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?)?;
-    for (oq_id, candidate_item_id, question_json) in candidates {
+    for (oq_id, candidate_item_id, question_json, candidate_proposal) in candidates {
+        if same_as.is_some_and(|id| id != oq_id) {
+            continue;
+        }
+        // A board action is authorized on its own card. Even equal actions can
+        // have different execution scopes, so only action-free questions share.
+        if incoming_has_actions || has_bound_actions(&proposal_payload(conn, &candidate_proposal)?)? {
+            continue;
+        }
         let Ok(candidate_q) = serde_json::from_str::<OperatorQuestion>(&question_json) else {
             continue;
         };
@@ -501,11 +555,75 @@ pub(super) fn find_matching_open_question(
         if !same_parent && !same_pr {
             continue;
         }
-        if same_blocking_cause(&candidate_q, question) {
+        let mut incoming = question.clone();
+        if same_as.is_some() {
+            // Explicit reuse establishes the cause; answer semantics must still match.
+            incoming.text.clone_from(&candidate_q.text);
+        }
+        if same_blocking_cause(&candidate_q, &incoming) {
             return Ok(Some(oq_id));
         }
     }
+    anyhow::ensure!(
+        same_as.is_none(),
+        "the named question is not an open, compatible, action-free question on the same PR or parent chain"
+    );
     Ok(None)
+}
+
+pub(super) fn proposal_payload(conn: &Connection, id: &str) -> Result<serde_json::Value> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM worker_proposals WHERE id = ?1 AND kind = 'run_done'",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match json {
+        Some(json) => serde_json::from_str(&json)?,
+        None => serde_json::Value::Null,
+    })
+}
+
+fn has_bound_actions(payload: &serde_json::Value) -> Result<bool> {
+    Ok(!boss_protocol::run_done_answer_actions(&payload.to_string())
+        .map_err(anyhow::Error::msg)?
+        .is_empty())
+}
+
+impl WorkDb {
+    /// Open owner questions in the same product and PR or parent chain, for
+    /// askers to deliberately reuse with `--same-as` instead of rewording them.
+    pub fn list_related_open_questions(&self, item: &str) -> Result<Vec<OperatorQuestionRecord>> {
+        let conn = self.connect()?;
+        let task = query_task(&conn, item)?.context("asking item missing")?;
+        let root = crate::chain_helpers::chain_root(&conn, item)?;
+        let pr = effective_pr_url(&conn, &task, &root)?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT t.id FROM tasks t JOIN operator_questions q ON q.work_item_id = t.id
+             WHERE t.product_id = ?1 AND t.deleted_at IS NULL AND q.status = 'open'",
+        )?;
+        let ids: Vec<String> = collect_rows(stmt.query_map([&task.product_id], |row| row.get(0))?)?;
+        let mut questions_stmt = conn.prepare(&format!(
+            "{} WHERE work_item_id = ?1 AND status = 'open' ORDER BY created_at, id",
+            crate::mappers::OPERATOR_QUESTION_RECORD_SELECT,
+        ))?;
+        let mut questions = Vec::new();
+        for id in ids {
+            let candidate = query_task(&conn, &id)?.context("question owner missing")?;
+            let candidate_root = crate::chain_helpers::chain_root(&conn, &id)?;
+            let candidate_pr = effective_pr_url(&conn, &candidate, &candidate_root)?;
+            if root == candidate_root
+                || matches!((pr.as_deref(), candidate_pr.as_deref()),
+                (Some(a), Some(b)) if boss_github::pr_url::same_pr(a, b))
+            {
+                questions.extend(collect_rows(
+                    questions_stmt.query_map([&id], crate::mappers::map_question)?,
+                )?);
+            }
+        }
+        Ok(questions)
+    }
 }
 
 /// Record a dedup link from `work_item_id` (and `execution_id`/`proposal_id`)
@@ -966,1119 +1084,5 @@ pub(super) fn dismiss_linked_items_in_tx(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use boss_protocol::{
-        CreateChoreInput, CreateExecutionInput, CreateProductInput, ExecutionKind, OperatorAnswer, OperatorAnswerType,
-        OperatorChoiceOption, OperatorQuestion, OperatorQuestionStatus,
-    };
-
-    fn yes_no_question(text: &str) -> OperatorQuestion {
-        OperatorQuestion {
-            text: text.to_owned(),
-            answer_type: OperatorAnswerType::YesNo,
-            explanation: "Context:\nFour Linux build hosts need the sandbox script.\nYes:\nWork resumes.\nNo:\nWork \
-                          stops."
-                .to_owned(),
-        }
-    }
-
-    fn open_test_db() -> (tempfile::TempDir, WorkDb) {
-        let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("work.db")).unwrap();
-        (dir, db)
-    }
-
-    fn create_parent_chore(db: &WorkDb, product_id: &str, name: &str, pr_url: &str) -> Task {
-        let task = db
-            .create_chore(
-                CreateChoreInput::builder()
-                    .product_id(product_id)
-                    .name(name)
-                    .description("Parent chore")
-                    .build(),
-            )
-            .unwrap();
-        db.connect()
-            .unwrap()
-            .execute("UPDATE tasks SET pr_url = ?2 WHERE id = ?1", params![task.id, pr_url])
-            .unwrap();
-        task_row(db, &task.id)
-    }
-
-    fn seed_revision_with_exec(db: &WorkDb, product_id: &str, parent_id: &str, name: &str) -> (String, String) {
-        let rev = db
-            .create_chore(
-                CreateChoreInput::builder()
-                    .product_id(product_id)
-                    .name(name)
-                    .description("Repair CI on the experiment PR")
-                    .build(),
-            )
-            .unwrap();
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE tasks SET kind = 'revision', parent_task_id = ?2 WHERE id = ?1",
-                params![rev.id, parent_id],
-            )
-            .unwrap();
-        let exec = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(rev.id.clone())
-                    .kind(ExecutionKind::RevisionImplementation)
-                    .build(),
-            )
-            .unwrap();
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE work_executions SET status = 'running' WHERE id = ?1",
-                params![exec.id],
-            )
-            .unwrap();
-        (rev.id, exec.id)
-    }
-
-    fn task_row(db: &WorkDb, id: &str) -> Task {
-        query_task(&db.connect().unwrap(), id).unwrap().unwrap()
-    }
-
-    fn open_question_count(db: &WorkDb) -> i64 {
-        db.connect()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM operator_questions WHERE status = 'open'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
-    }
-
-    fn open_link_count(db: &WorkDb) -> i64 {
-        db.connect()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM operator_question_links WHERE status = 'open'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
-    }
-
-    #[test]
-    fn dedup_links_second_revision_on_same_parent_and_answering_one_resolves_both() {
-        let (_dir, db) = open_test_db();
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("mono")
-                    .repo_remote_url("https://github.com/spinyfin/mono")
-                    .build(),
-            )
-            .unwrap();
-        let parent = create_parent_chore(
-            &db,
-            &product.id,
-            "Experiment PR",
-            "https://github.com/spinyfin/mono/pull/4034",
-        );
-        let (rev1, exec1) = seed_revision_with_exec(&db, &product.id, &parent.id, "CI repair 1");
-        let (rev2, exec2) = seed_revision_with_exec(&db, &product.id, &parent.id, "CI repair 2");
-
-        let q1 = yes_no_question("Copy sandbox.sh onto the four Linux build hosts?");
-        let q2 = yes_no_question("Copy sandbox.sh to four Linux build hosts?");
-
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &exec1, "prop_1", &q1).unwrap();
-        db.record_worker_awaiting_operator_answer(&exec1, "blocked", &q1)
-            .unwrap();
-        assert_eq!(open_question_count(&db), 1);
-        assert_eq!(open_link_count(&db), 0);
-
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &exec2, "prop_2", &q2).unwrap();
-        db.record_worker_awaiting_operator_answer(&exec2, "blocked", &q2)
-            .unwrap();
-        assert_eq!(
-            open_question_count(&db),
-            1,
-            "second revision must not open a second question"
-        );
-        assert_eq!(
-            open_link_count(&db),
-            1,
-            "second revision must link to the existing question"
-        );
-
-        let rev1_row = task_row(&db, &rev1);
-        let rev2_row = task_row(&db, &rev2);
-        assert!(rev1_row.operator_question.is_some());
-        assert!(rev2_row.operator_question.is_none());
-        assert_eq!(rev1_row.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
-        assert_eq!(rev2_row.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
-        assert!(
-            rev2_row
-                .blocked_detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("CI repair 1")),
-            "linked item blocked_detail should point to the canonical item holding the question: {:?}",
-            rev2_row.blocked_detail
-        );
-
-        let outcome = db
-            .answer_operator_question(&rev1, OperatorAnswer::YesNo { value: true })
-            .unwrap();
-        assert!(outcome.touched_work_item_ids.contains(&rev2));
-        assert_eq!(open_question_count(&db), 0);
-        assert_eq!(open_link_count(&db), 0);
-
-        let rev1_after = task_row(&db, &rev1);
-        let rev2_after = task_row(&db, &rev2);
-        assert_ne!(rev1_after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
-        assert_ne!(rev2_after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
-        assert!(rev1_after.description.contains("Repo owner approval"));
-        assert!(rev2_after.description.contains("Repo owner approval"));
-    }
-
-    #[test]
-    fn answering_via_linked_item_id_resolves_both() {
-        let (_dir, db) = open_test_db();
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("mono")
-                    .repo_remote_url("https://github.com/spinyfin/mono")
-                    .build(),
-            )
-            .unwrap();
-        let parent = create_parent_chore(
-            &db,
-            &product.id,
-            "Experiment PR",
-            "https://github.com/spinyfin/mono/pull/4034",
-        );
-        let (rev1, exec1) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 1");
-        let (rev2, exec2) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 2");
-
-        let q = yes_no_question("Copy sandbox.sh onto the four Linux build hosts?");
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &exec1, "prop_1", &q).unwrap();
-        db.record_worker_awaiting_operator_answer(&exec1, "blocked", &q)
-            .unwrap();
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &exec2, "prop_2", &q).unwrap();
-        db.record_worker_awaiting_operator_answer(&exec2, "blocked", &q)
-            .unwrap();
-
-        let outcome = db
-            .answer_operator_question(&rev2, OperatorAnswer::YesNo { value: true })
-            .unwrap();
-        assert!(outcome.touched_work_item_ids.contains(&rev2));
-        assert_eq!(
-            db.list_operator_questions(&rev1).unwrap()[0].status,
-            OperatorQuestionStatus::Answered
-        );
-        assert_ne!(
-            task_row(&db, &rev2).blocked_reason.as_deref(),
-            Some("awaiting_operator_answer")
-        );
-    }
-
-    #[test]
-    fn dedup_does_not_merge_different_causes_or_different_prs() {
-        let (_dir, db) = open_test_db();
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("mono")
-                    .repo_remote_url("https://github.com/spinyfin/mono")
-                    .build(),
-            )
-            .unwrap();
-        let parent1 = create_parent_chore(
-            &db,
-            &product.id,
-            "PR 4034",
-            "https://github.com/spinyfin/mono/pull/4034",
-        );
-        let parent2 = create_parent_chore(
-            &db,
-            &product.id,
-            "PR 4035",
-            "https://github.com/spinyfin/mono/pull/4035",
-        );
-        let (_rev1, exec1) = seed_revision_with_exec(&db, &product.id, &parent1.id, "Rev 1");
-        let (_rev2, exec2) = seed_revision_with_exec(&db, &product.id, &parent1.id, "Rev 2");
-        let (_rev3, exec3) = seed_revision_with_exec(&db, &product.id, &parent2.id, "Rev 3");
-
-        let q1 = yes_no_question("Copy sandbox.sh onto the four Linux build hosts?");
-        let q_diff = yes_no_question("Drop the legacy CI configuration file?");
-
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &exec1, "prop_1", &q1).unwrap();
-        db.record_worker_awaiting_operator_answer(&exec1, "blocked", &q1)
-            .unwrap();
-
-        // Different blocking cause on the same parent -> separate question.
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &exec2, "prop_2", &q_diff).unwrap();
-        db.record_worker_awaiting_operator_answer(&exec2, "blocked", &q_diff)
-            .unwrap();
-
-        // Same blocking cause on a different PR/parent -> separate question.
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &exec3, "prop_3", &q1).unwrap();
-        db.record_worker_awaiting_operator_answer(&exec3, "blocked", &q1)
-            .unwrap();
-
-        assert_eq!(open_question_count(&db), 3);
-        assert_eq!(open_link_count(&db), 0);
-    }
-
-    #[test]
-    fn dismissing_canonical_question_dismisses_linked_item() {
-        let (_dir, db) = open_test_db();
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("mono")
-                    .repo_remote_url("https://github.com/spinyfin/mono")
-                    .build(),
-            )
-            .unwrap();
-        let parent = create_parent_chore(
-            &db,
-            &product.id,
-            "Experiment PR",
-            "https://github.com/spinyfin/mono/pull/4034",
-        );
-        let (rev1, exec1) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 1");
-        let (rev2, exec2) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 2");
-
-        let q = OperatorQuestion {
-            text: "Copy sandbox.sh onto the four Linux build hosts or park?".into(),
-            answer_type: OperatorAnswerType::multiple_choice(vec![
-                OperatorChoiceOption::resume("Copy and resume"),
-                OperatorChoiceOption::park("Park it"),
-            ]),
-            explanation: "Context:\nChoose one.".into(),
-        };
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &exec1, "prop_1", &q).unwrap();
-        db.record_worker_awaiting_operator_answer(&exec1, "blocked", &q)
-            .unwrap();
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &exec2, "prop_2", &q).unwrap();
-        db.record_worker_awaiting_operator_answer(&exec2, "blocked", &q)
-            .unwrap();
-
-        db.dismiss_operator_question_from(&rev1, None, Some("Handled separately"), "human", None)
-            .unwrap();
-        assert_eq!(open_question_count(&db), 0);
-        assert_eq!(open_link_count(&db), 0);
-        assert_eq!(
-            task_row(&db, &rev1).blocked_reason.as_deref(),
-            Some("question_dismissed")
-        );
-        assert_eq!(
-            task_row(&db, &rev2).blocked_reason.as_deref(),
-            Some("question_dismissed")
-        );
-    }
-
-    #[test]
-    fn dedup_rejects_different_filenames_hosts_and_dispositions() {
-        let (_dir, db) = open_test_db();
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("mono")
-                    .repo_remote_url("https://github.com/spinyfin/mono")
-                    .build(),
-            )
-            .unwrap();
-        let parent = create_parent_chore(
-            &db,
-            &product.id,
-            "Experiment PR",
-            "https://github.com/spinyfin/mono/pull/4034",
-        );
-
-        // Different filenames on identical phrasing must not merge.
-        let (_r1, e1) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 1");
-        let (_r2, e2) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 2");
-        let q_sandbox = yes_no_question("Copy sandbox.sh onto the four Linux build hosts?");
-        let q_cleanup = yes_no_question("Copy cleanup.sh onto the four Linux build hosts?");
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &e1, "prop_1", &q_sandbox).unwrap();
-        db.record_worker_awaiting_operator_answer(&e1, "blocked", &q_sandbox)
-            .unwrap();
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &e2, "prop_2", &q_cleanup).unwrap();
-        db.record_worker_awaiting_operator_answer(&e2, "blocked", &q_cleanup)
-            .unwrap();
-        assert_eq!(open_question_count(&db), 2);
-        assert_eq!(open_link_count(&db), 0);
-
-        // Different host names must not merge.
-        let (_r3, e3) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 3");
-        let (_r4, e4) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 4");
-        let q_hosts_a = yes_no_question("Copy sandbox.sh onto build-host-1 and build-host-2?");
-        let q_hosts_b = yes_no_question("Copy sandbox.sh onto build-host-3 and build-host-4?");
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &e3, "prop_3", &q_hosts_a).unwrap();
-        db.record_worker_awaiting_operator_answer(&e3, "blocked", &q_hosts_a)
-            .unwrap();
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &e4, "prop_4", &q_hosts_b).unwrap();
-        db.record_worker_awaiting_operator_answer(&e4, "blocked", &q_hosts_b)
-            .unwrap();
-        assert_eq!(open_question_count(&db), 4);
-        assert_eq!(open_link_count(&db), 0);
-
-        // Identical MultipleChoice labels with different dispositions must not merge.
-        let (_r5, e5) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 5");
-        let (_r6, e6) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 6");
-        let mc_park = OperatorQuestion {
-            text: "How should we handle the failing build host check?".into(),
-            answer_type: OperatorAnswerType::multiple_choice(vec![
-                OperatorChoiceOption::resume("Retry now"),
-                OperatorChoiceOption::park("Hold off"),
-            ]),
-            explanation: "Context:\nChoose.".into(),
-        };
-        let mc_archive = OperatorQuestion {
-            text: "How should we handle the failing build host check?".into(),
-            answer_type: OperatorAnswerType::multiple_choice(vec![
-                OperatorChoiceOption::resume("Retry now"),
-                OperatorChoiceOption::archive("Hold off"),
-            ]),
-            explanation: "Context:\nChoose.".into(),
-        };
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &e5, "prop_5", &mc_park).unwrap();
-        db.record_worker_awaiting_operator_answer(&e5, "blocked", &mc_park)
-            .unwrap();
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &e6, "prop_6", &mc_archive).unwrap();
-        db.record_worker_awaiting_operator_answer(&e6, "blocked", &mc_archive)
-            .unwrap();
-        assert_eq!(open_question_count(&db), 6);
-        assert_eq!(open_link_count(&db), 0);
-    }
-
-    #[test]
-    fn swapped_source_and_destination_are_not_the_same_cause() {
-        assert!(!same_question_text_cause(
-            "Copy sandbox.sh from build-1 to build-2?",
-            "Copy sandbox.sh from build-2 to build-1?",
-        ));
-        assert!(!same_question_text_cause("Merge A into B?", "Merge B into A?"));
-        assert!(same_question_text_cause(
-            "Copy sandbox.sh onto the four Linux build hosts?",
-            "Copy sandbox.sh to four Linux build hosts?",
-        ));
-    }
-
-    #[test]
-    fn dedup_does_not_merge_swapped_source_and_destination() {
-        let (_dir, db) = open_test_db();
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("mono")
-                    .repo_remote_url("https://github.com/spinyfin/mono")
-                    .build(),
-            )
-            .unwrap();
-        let parent = create_parent_chore(
-            &db,
-            &product.id,
-            "Experiment PR",
-            "https://github.com/spinyfin/mono/pull/4034",
-        );
-        let (_rev1, exec1) = seed_revision_with_exec(&db, &product.id, &parent.id, "Copy A to B");
-        let (_rev2, exec2) = seed_revision_with_exec(&db, &product.id, &parent.id, "Copy B to A");
-
-        let q_forward = yes_no_question("Copy sandbox.sh from build-1 to build-2?");
-        let q_reverse = yes_no_question("Copy sandbox.sh from build-2 to build-1?");
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &exec1, "prop_1", &q_forward).unwrap();
-        db.record_worker_awaiting_operator_answer(&exec1, "blocked", &q_forward)
-            .unwrap();
-        crate::pr_flow::insert_question(&db.connect().unwrap(), &exec2, "prop_2", &q_reverse).unwrap();
-        db.record_worker_awaiting_operator_answer(&exec2, "blocked", &q_reverse)
-            .unwrap();
-
-        assert_eq!(
-            open_question_count(&db),
-            2,
-            "reversed copy direction must open a second question"
-        );
-        assert_eq!(open_link_count(&db), 0);
-    }
-
-    fn submit_run_done_proposal(
-        db: &WorkDb,
-        work_item_id: &str,
-        execution_id: &str,
-        outcome: boss_protocol::RunDoneOutcome,
-        question: Option<OperatorQuestion>,
-        key: &str,
-    ) {
-        let payload = serde_json::to_string(&boss_protocol::RunDoneProposalPayload {
-            outcome,
-            summary: "Blocked on host setup.".into(),
-            question,
-            queue_ci_evidence: None,
-            superseded_by: None,
-        })
-        .unwrap();
-        let res = db
-            .submit_worker_proposal(SubmitWorkerProposalInput {
-                execution_id,
-                work_item_id,
-                kind: boss_protocol::ProposalKind::RunDone,
-                payload_json: &payload,
-                idempotency_key: key,
-            })
-            .unwrap()
-            .unwrap_or_else(|e| panic!("proposal rejected: {e:?}"));
-        assert_eq!(
-            res.proposal.state,
-            boss_protocol::ProposalState::Applied,
-            "{:?}",
-            res.proposal.decision_reason
-        );
-    }
-
-    #[test]
-    fn proposal_apply_path_dedups_and_canonical_archive_promotes_and_repoints() {
-        let (_dir, db) = open_test_db();
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("mono")
-                    .repo_remote_url("https://github.com/spinyfin/mono")
-                    .build(),
-            )
-            .unwrap();
-        let parent = create_parent_chore(
-            &db,
-            &product.id,
-            "Experiment PR",
-            "https://github.com/spinyfin/mono/pull/4034",
-        );
-        let (rev1, exec1) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 1");
-        let (rev2, exec2) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 2");
-        let (rev3, exec3) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 3");
-        let q = yes_no_question("Copy sandbox.sh onto the four Linux build hosts?");
-
-        submit_run_done_proposal(
-            &db,
-            &rev1,
-            &exec1,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            "d1",
-        );
-        db.record_worker_awaiting_operator_answer(&exec1, "blocked", &q)
-            .unwrap();
-        submit_run_done_proposal(
-            &db,
-            &rev2,
-            &exec2,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            "d2",
-        );
-        db.record_worker_awaiting_operator_answer(&exec2, "blocked", &q)
-            .unwrap();
-        submit_run_done_proposal(
-            &db,
-            &rev3,
-            &exec3,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            "d3",
-        );
-        db.record_worker_awaiting_operator_answer(&exec3, "blocked", &q)
-            .unwrap();
-
-        assert_eq!(open_question_count(&db), 1);
-        assert_eq!(open_link_count(&db), 2);
-
-        // Archive canonical item -> rev2 is promoted, rev3 is re-pointed to rev2.
-        db.update_task(
-            &rev1,
-            WorkItemPatch::builder()
-                .status("archived")
-                .archived_reason("no longer needed")
-                .build(),
-            "human",
-        )
-        .unwrap();
-
-        assert_eq!(open_question_count(&db), 1);
-        assert_eq!(open_link_count(&db), 1);
-        let rev2_row = task_row(&db, &rev2);
-        let rev3_row = task_row(&db, &rev3);
-        assert!(
-            rev2_row.operator_question.is_some(),
-            "rev2 must be promoted to own an open question"
-        );
-        assert_eq!(rev2_row.blocked_detail.as_deref(), Some(q.text.as_str()));
-        assert!(rev3_row.operator_question.is_none());
-        assert!(
-            rev3_row.blocked_detail.as_deref().is_some_and(|d| d.contains("Rev 2")),
-            "rev3 blocked_detail must re-point to promoted rev2: {:?}",
-            rev3_row.blocked_detail
-        );
-
-        // Answering rev2 resolves both rev2 and rev3.
-        let outcome = db
-            .answer_operator_question(&rev2, OperatorAnswer::YesNo { value: true })
-            .unwrap();
-        assert!(outcome.touched_work_item_ids.contains(&rev3));
-        assert_eq!(open_question_count(&db), 0);
-        assert_eq!(open_link_count(&db), 0);
-        assert_ne!(
-            task_row(&db, &rev2).blocked_reason.as_deref(),
-            Some("awaiting_operator_answer")
-        );
-        assert_ne!(
-            task_row(&db, &rev3).blocked_reason.as_deref(),
-            Some("awaiting_operator_answer")
-        );
-    }
-
-    #[test]
-    fn canonical_status_edit_and_run_done_redeclare_and_withdraw_promote_linked_item() {
-        let (_dir, db) = open_test_db();
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("mono")
-                    .repo_remote_url("https://github.com/spinyfin/mono")
-                    .build(),
-            )
-            .unwrap();
-        let q = yes_no_question("Copy sandbox.sh onto the four Linux build hosts?");
-
-        // 1. Canonical status-edited back to todo.
-        let p1 = create_parent_chore(&db, &product.id, "PR 1", "https://github.com/spinyfin/mono/pull/4101");
-        let (r1a, e1a) = seed_revision_with_exec(&db, &product.id, &p1.id, "R1a");
-        let (r1b, e1b) = seed_revision_with_exec(&db, &product.id, &p1.id, "R1b");
-        submit_run_done_proposal(
-            &db,
-            &r1a,
-            &e1a,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            "k1a",
-        );
-        db.record_worker_awaiting_operator_answer(&e1a, "blocked", &q).unwrap();
-        submit_run_done_proposal(
-            &db,
-            &r1b,
-            &e1b,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            "k1b",
-        );
-        db.record_worker_awaiting_operator_answer(&e1b, "blocked", &q).unwrap();
-        db.update_task(&r1a, WorkItemPatch::builder().status("todo").build(), "human")
-            .unwrap();
-        assert!(task_row(&db, &r1b).operator_question.is_some());
-        db.answer_operator_question(&r1b, OperatorAnswer::YesNo { value: true })
-            .unwrap();
-        assert_ne!(
-            task_row(&db, &r1b).blocked_reason.as_deref(),
-            Some("awaiting_operator_answer")
-        );
-
-        // 2. Canonical run_done re-declared (superseding canonical question).
-        let p2 = create_parent_chore(&db, &product.id, "PR 2", "https://github.com/spinyfin/mono/pull/4102");
-        let (r2a, e2a) = seed_revision_with_exec(&db, &product.id, &p2.id, "R2a");
-        let (r2b, e2b) = seed_revision_with_exec(&db, &product.id, &p2.id, "R2b");
-        submit_run_done_proposal(
-            &db,
-            &r2a,
-            &e2a,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            "k2a",
-        );
-        submit_run_done_proposal(
-            &db,
-            &r2b,
-            &e2b,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            "k2b",
-        );
-        db.record_worker_awaiting_operator_answer(&e2b, "blocked", &q).unwrap();
-        // Re-declare canonical execution as delivered without a question.
-        submit_run_done_proposal(&db, &r2a, &e2a, boss_protocol::RunDoneOutcome::Delivered, None, "k2a-2");
-        assert!(task_row(&db, &r2b).operator_question.is_some());
-        db.answer_operator_question(&r2b, OperatorAnswer::YesNo { value: true })
-            .unwrap();
-        assert_ne!(
-            task_row(&db, &r2b).blocked_reason.as_deref(),
-            Some("awaiting_operator_answer")
-        );
-
-        // 3. Canonical withdrawn through pr_flow::withdraw_questions.
-        let p3 = create_parent_chore(&db, &product.id, "PR 3", "https://github.com/spinyfin/mono/pull/4103");
-        let (r3a, e3a) = seed_revision_with_exec(&db, &product.id, &p3.id, "R3a");
-        let (r3b, e3b) = seed_revision_with_exec(&db, &product.id, &p3.id, "R3b");
-        submit_run_done_proposal(
-            &db,
-            &r3a,
-            &e3a,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            "k3a",
-        );
-        db.record_worker_awaiting_operator_answer(&e3a, "blocked", &q).unwrap();
-        submit_run_done_proposal(
-            &db,
-            &r3b,
-            &e3b,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            "k3b",
-        );
-        db.record_worker_awaiting_operator_answer(&e3b, "blocked", &q).unwrap();
-        crate::pr_flow::withdraw_questions(&db.connect().unwrap(), &r3a, "restarted_without_answer").unwrap();
-        assert!(task_row(&db, &r3b).operator_question.is_some());
-        db.answer_operator_question(&r3b, OperatorAnswer::YesNo { value: true })
-            .unwrap();
-        assert_ne!(
-            task_row(&db, &r3b).blocked_reason.as_deref(),
-            Some("awaiting_operator_answer")
-        );
-    }
-
-    #[test]
-    fn linked_run_done_redeclare_withdraws_link_without_affecting_canonical() {
-        let (_dir, db) = open_test_db();
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("mono")
-                    .repo_remote_url("https://github.com/spinyfin/mono")
-                    .build(),
-            )
-            .unwrap();
-        let parent = create_parent_chore(&db, &product.id, "PR", "https://github.com/spinyfin/mono/pull/4104");
-        let (rev1, exec1) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 1");
-        let (rev2, exec2) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 2");
-        let q = yes_no_question("Copy sandbox.sh onto the four Linux build hosts?");
-
-        submit_run_done_proposal(
-            &db,
-            &rev1,
-            &exec1,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            "l1",
-        );
-        db.record_worker_awaiting_operator_answer(&exec1, "blocked", &q)
-            .unwrap();
-        submit_run_done_proposal(
-            &db,
-            &rev2,
-            &exec2,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            "l2",
-        );
-        assert_eq!(open_question_count(&db), 1);
-        assert_eq!(open_link_count(&db), 1);
-
-        submit_run_done_proposal(
-            &db,
-            &rev2,
-            &exec2,
-            boss_protocol::RunDoneOutcome::Delivered,
-            None,
-            "l2-redeclare",
-        );
-        assert_eq!(open_question_count(&db), 1);
-        assert_eq!(open_link_count(&db), 0);
-    }
-
-    #[test]
-    fn answering_multiple_choice_park_parks_canonical_and_linked_items() {
-        let (_dir, db) = open_test_db();
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("mono")
-                    .repo_remote_url("https://github.com/spinyfin/mono")
-                    .build(),
-            )
-            .unwrap();
-        let parent = create_parent_chore(&db, &product.id, "PR", "https://github.com/spinyfin/mono/pull/4105");
-        let (rev1, exec1) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 1");
-        let (rev2, exec2) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 2");
-        let q = OperatorQuestion {
-            text: "Copy sandbox.sh onto the four Linux build hosts or park?".into(),
-            answer_type: OperatorAnswerType::multiple_choice(vec![
-                OperatorChoiceOption::resume("Copy and resume"),
-                OperatorChoiceOption::park("Park it"),
-            ]),
-            explanation: "Context:\nChoose one.".into(),
-        };
-        submit_run_done_proposal(
-            &db,
-            &rev1,
-            &exec1,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            "p1",
-        );
-        db.record_worker_awaiting_operator_answer(&exec1, "blocked", &q)
-            .unwrap();
-        submit_run_done_proposal(
-            &db,
-            &rev2,
-            &exec2,
-            boss_protocol::RunDoneOutcome::Blocked,
-            Some(q.clone()),
-            "p2",
-        );
-        db.record_worker_awaiting_operator_answer(&exec2, "blocked", &q)
-            .unwrap();
-
-        let outcome = db
-            .answer_operator_question(
-                &rev1,
-                OperatorAnswer::MultipleChoice {
-                    value: "Park it".into(),
-                },
-            )
-            .unwrap();
-        assert!(outcome.touched_work_item_ids.contains(&rev2));
-        assert_eq!(open_question_count(&db), 0);
-        assert_eq!(open_link_count(&db), 0);
-        assert!(task_row(&db, &parent.id).parked_at.is_some());
-        assert_ne!(
-            task_row(&db, &rev1).blocked_reason.as_deref(),
-            Some("awaiting_operator_answer")
-        );
-        assert_ne!(
-            task_row(&db, &rev2).blocked_reason.as_deref(),
-            Some("awaiting_operator_answer")
-        );
-    }
-
-    #[test]
-    fn finding_confirmation_questions_on_two_revisions_of_same_pr_stay_separate() {
-        let (_dir, db) = open_test_db();
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("mono")
-                    .repo_remote_url("https://github.com/spinyfin/mono")
-                    .build(),
-            )
-            .unwrap();
-        let parent = create_parent_chore(&db, &product.id, "PR", "https://github.com/spinyfin/mono/pull/4106");
-        let (rev1, exec1) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 1");
-        let (rev2, exec2) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 2");
-
-        // Seed an owed high-severity rejection on each revision.
-        for (rev, fid) in [(&rev1, "F1"), (&rev2, "F2")] {
-            db.connect()
-                .unwrap()
-                .execute(
-                    "INSERT INTO pr_review_finding_dispositions
-                     (id, proposal_id, work_item_id, finding_id, severity, disposition, evidence,
-                      triggered_confirmation, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, 'high', 'rejected_premise', 'checked `foo.rs:1`', 1, '1', '1')",
-                    params![format!("disp_{fid}"), format!("prop_{fid}"), rev, fid],
-                )
-                .unwrap();
-        }
-
-        // Raise engine finding-confirmation decision for both revisions.
-        {
-            let conn = db.connect().unwrap();
-            let q1 = crate::finding_confirmation::raise_engine_decision_in_tx(
-                &conn,
-                &exec1,
-                "engine:finding_confirmation:1",
-                None,
-            )
-            .unwrap();
-            assert!(q1.is_some());
-            let q2 = crate::finding_confirmation::raise_engine_decision_in_tx(
-                &conn,
-                &exec2,
-                "engine:finding_confirmation:2",
-                None,
-            )
-            .unwrap();
-            assert!(q2.is_some());
-        }
-
-        assert_eq!(open_question_count(&db), 2, "finding confirmations must not dedup");
-        assert_eq!(open_link_count(&db), 0);
-        assert!(task_row(&db, &rev1).operator_question.is_some());
-        assert!(task_row(&db, &rev2).operator_question.is_some());
-
-        let linked_count: i64 = db
-            .connect()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM pr_review_finding_dispositions WHERE confirmation_question_id IS NOT NULL",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(linked_count, 2);
-    }
-
-    #[test]
-    fn linked_progression_questions_apply_distinct_item_local_bound_actions() {
-        let (_dir, db) = open_test_db();
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("mono")
-                    .repo_remote_url("https://github.com/spinyfin/mono")
-                    .build(),
-            )
-            .unwrap();
-        let parent = create_parent_chore(&db, &product.id, "PR", "https://github.com/spinyfin/mono/pull/4107");
-        let (rev1, w1) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 1");
-        let (rev2, w2) = seed_revision_with_exec(&db, &product.id, &parent.id, "Rev 2");
-        for w in [&w1, &w2] {
-            db.connect()
-                .unwrap()
-                .execute("UPDATE work_executions SET status = 'failed' WHERE id = ?1", params![w])
-                .unwrap();
-        }
-
-        // Create two progression runs (one on rev1, one on rev2) with distinct item-local bound actions.
-        let prog1 = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(rev1.clone())
-                    .kind(ExecutionKind::Progression)
-                    .build(),
-            )
-            .unwrap();
-        let prog2 = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(rev2.clone())
-                    .kind(ExecutionKind::Progression)
-                    .build(),
-            )
-            .unwrap();
-        for prog_id in [&prog1.id, &prog2.id] {
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE work_executions SET status = 'running' WHERE id = ?1",
-                    params![prog_id],
-                )
-                .unwrap();
-            db.capture_progression_neighbourhood(prog_id).unwrap();
-        }
-
-        let q = yes_no_question("Copy sandbox.sh onto the four Linux build hosts?");
-        for (prog_id, rev, key) in [(&prog1.id, &rev1, "ba1"), (&prog2.id, &rev2, "ba2")] {
-            let action = boss_protocol::OwnerAction::parse(&format!("set-priority {rev} high")).unwrap();
-            let payload = serde_json::json!({
-                "outcome": "blocked",
-                "summary": "Needs host script and priority bump.",
-                "criterion": "1",
-                "question": q,
-                "answer_actions": [{"answer": "yes", "action": action}]
-            })
-            .to_string();
-            let res = db
-                .submit_worker_proposal(SubmitWorkerProposalInput {
-                    execution_id: prog_id,
-                    work_item_id: rev,
-                    kind: boss_protocol::ProposalKind::RunDone,
-                    payload_json: &payload,
-                    idempotency_key: key,
-                })
-                .unwrap()
-                .unwrap_or_else(|e| panic!("progression proposal rejected: {e:?}"));
-            assert_eq!(
-                res.proposal.state,
-                boss_protocol::ProposalState::Applied,
-                "{:?}",
-                res.proposal.decision_reason
-            );
-            db.finish_progression_declared(prog_id).unwrap();
-        }
-
-        assert_eq!(open_question_count(&db), 1);
-        assert_eq!(open_link_count(&db), 1);
-        assert_eq!(task_row(&db, &rev1).priority, "medium");
-        assert_eq!(task_row(&db, &rev2).priority, "medium");
-
-        let outcome = db
-            .answer_operator_question(&rev1, OperatorAnswer::YesNo { value: true })
-            .unwrap();
-        assert!(outcome.touched_work_item_ids.contains(&rev2));
-        assert_eq!(
-            task_row(&db, &rev1).priority,
-            "high",
-            "canonical bound action must apply"
-        );
-        assert_eq!(task_row(&db, &rev2).priority, "high", "linked bound action must apply");
-    }
-
-    #[test]
-    fn mixed_progression_and_worker_participants_keep_own_restart_paths_in_both_orders() {
-        let (_dir, db) = open_test_db();
-        let product = db
-            .create_product(
-                CreateProductInput::builder()
-                    .name("mono")
-                    .repo_remote_url("https://github.com/spinyfin/mono")
-                    .build(),
-            )
-            .unwrap();
-        let q = yes_no_question("Copy sandbox.sh onto the four Linux build hosts?");
-
-        for progression_first in [true, false] {
-            let (parent_name, pr) = if progression_first {
-                ("PR prog-first", "https://github.com/spinyfin/mono/pull/4108")
-            } else {
-                ("PR worker-first", "https://github.com/spinyfin/mono/pull/4109")
-            };
-            let parent = create_parent_chore(&db, &product.id, parent_name, pr);
-            let suffix = if progression_first {
-                "prog-first"
-            } else {
-                "worker-first"
-            };
-            let (prog_rev, prog_prior_exec) =
-                seed_revision_with_exec(&db, &product.id, &parent.id, &format!("Prog Rev {suffix}"));
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE work_executions SET status = 'failed' WHERE id = ?1",
-                    params![prog_prior_exec],
-                )
-                .unwrap();
-            let (worker_rev, worker_exec) =
-                seed_revision_with_exec(&db, &product.id, &parent.id, &format!("Worker Rev {suffix}"));
-
-            // Give the worker execution a distinct preferred workspace.
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE work_executions SET preferred_workspace_id = 'ws-worker-own' WHERE id = ?1",
-                    params![worker_exec],
-                )
-                .unwrap();
-
-            // Put prog_rev in a blocked state before progression parks it on a question.
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE tasks SET status = 'blocked', blocked_reason = 'worker_failed', autostart = 0 WHERE id = ?1",
-                    params![prog_rev],
-                )
-                .unwrap();
-            let prog_exec = db
-                .create_execution(
-                    CreateExecutionInput::builder()
-                        .work_item_id(prog_rev.clone())
-                        .kind(ExecutionKind::Progression)
-                        .build(),
-                )
-                .unwrap();
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE work_executions SET status = 'running' WHERE id = ?1",
-                    params![prog_exec.id],
-                )
-                .unwrap();
-            db.capture_progression_neighbourhood(&prog_exec.id).unwrap();
-
-            let ask_prog = || {
-                let payload = serde_json::json!({
-                    "outcome": "blocked",
-                    "summary": "Needs host script.",
-                    "criterion": "3",
-                    "question": q,
-                })
-                .to_string();
-                let res = db
-                    .submit_worker_proposal(SubmitWorkerProposalInput {
-                        execution_id: &prog_exec.id,
-                        work_item_id: &prog_rev,
-                        kind: boss_protocol::ProposalKind::RunDone,
-                        payload_json: &payload,
-                        idempotency_key: "mix-prog",
-                    })
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(res.proposal.state, boss_protocol::ProposalState::Applied);
-                db.finish_progression_declared(&prog_exec.id).unwrap();
-            };
-            let ask_worker = || {
-                submit_run_done_proposal(
-                    &db,
-                    &worker_rev,
-                    &worker_exec,
-                    boss_protocol::RunDoneOutcome::Blocked,
-                    Some(q.clone()),
-                    "mix-worker",
-                );
-                db.record_worker_awaiting_operator_answer(&worker_exec, "blocked", &q)
-                    .unwrap();
-            };
-
-            let canonical_item = if progression_first {
-                ask_prog();
-                ask_worker();
-                &prog_rev
-            } else {
-                ask_worker();
-                ask_prog();
-                &worker_rev
-            };
-
-            db.answer_operator_question(canonical_item, OperatorAnswer::YesNo { value: true })
-                .unwrap();
-
-            // Worker item must take the worker restart path: status = todo, autostart = true,
-            // with a newly minted/queued execution inheriting its own preferred_workspace_id.
-            let worker_after = task_row(&db, &worker_rev);
-            assert_eq!(
-                worker_after.status,
-                TaskStatus::Todo,
-                "worker item must restart to todo (progression_first={progression_first})"
-            );
-            assert!(worker_after.autostart, "worker item must re-enable autostart");
-            let new_exec_ws: Option<String> = db
-                .connect()
-                .unwrap()
-                .query_row(
-                    "SELECT preferred_workspace_id FROM work_executions
-                     WHERE work_item_id = ?1 AND id <> ?2
-                     ORDER BY created_at DESC, id DESC LIMIT 1",
-                    params![worker_rev, worker_exec],
-                    |row| row.get(0),
-                )
-                .optional()
-                .unwrap()
-                .flatten();
-            assert_eq!(
-                new_exec_ws.as_deref(),
-                Some("ws-worker-own"),
-                "worker continuation must inherit its own workspace preference (progression_first={progression_first})"
-            );
-
-            // Progression item must take the progression restore path (restored to its prior
-            // blocked/worker_failed state with autostart = false, NOT worker todo/autostart = true).
-            let prog_after = task_row(&db, &prog_rev);
-            assert_eq!(
-                prog_after.status,
-                TaskStatus::Blocked,
-                "progression item must restore its prior stuck status (progression_first={progression_first})"
-            );
-            assert_eq!(prog_after.blocked_reason.as_deref(), Some("worker_failed"));
-            assert!(!prog_after.autostart, "progression item must keep autostart=false");
-        }
-    }
-}
+#[path = "question_dedup_tests.rs"]
+mod tests;

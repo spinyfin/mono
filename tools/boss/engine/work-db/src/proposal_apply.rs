@@ -1234,6 +1234,19 @@ fn apply_run_done(
         None
     };
 
+    let dedup_payload: serde_json::Value = serde_json::from_str(payload_json)?;
+    if dedup_payload.get("same_as").is_some() {
+        let task = query_task(tx, &execution.work_item_id)?.context("asking item missing")?;
+        let Some(question) = stored_question.as_ref() else {
+            return Ok(ApplyDecision::Rejected("same_as requires a question".into()));
+        };
+        match super::question_dedup::find_matching_open_question(tx, &task, question, &dedup_payload) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(ApplyDecision::Rejected("this question cannot be shared".into())),
+            Err(err) => return Ok(ApplyDecision::Rejected(err.to_string())),
+        }
+    }
+
     let affected = tx.execute(
         "UPDATE work_executions SET run_done_declared_at = ?2, run_done_outcome = ?3 WHERE id = ?1",
         params![execution_id, now_string(), payload.outcome.as_str()],
@@ -1266,7 +1279,8 @@ fn apply_run_done(
     supersede_prior_run_done_declarations(tx, execution_id, proposal_id)?;
     super::queue_ci_evidence::record_delivery(tx, execution_id, &payload)?;
     if let Some(question) = &stored_question {
-        // Over-limit splits are applied after the execution becomes terminal.
+        // Over-limit splits are applied after the execution becomes terminal; storing an
+        // open question here would offer a file-count bypass, which is not a real choice.
         if question.answer_type.over_limit_split().is_none() {
             let allow_dedup = !super::finding_confirmation::is_confirmation_decision(question);
             match super::pr_flow::insert_question_with_liveness(
@@ -1275,7 +1289,7 @@ fn apply_run_done(
                 proposal_id,
                 question,
                 question_worker,
-                allow_dedup,
+                allow_dedup.then_some(&dedup_payload),
             )? {
                 super::pr_flow::QuestionInsertOutcome::Opened(question_id) => {
                     super::finding_confirmation::link_question(tx, execution_id, &question_id, question)?;
@@ -1300,7 +1314,7 @@ fn apply_run_done(
         // Shared parkability: a task already blocked awaiting this answer
         // can still park; any other status, a deleted task, or a changed
         // blocked reason withdraws the row as `task_not_parkable`.
-        let _ = super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, &question, None, false)?;
+        let _ = super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, &question, None, None)?;
         super::conflict_mismatch::link_question(tx, execution_id, proposal_id, &attempt_id)?;
     }
 

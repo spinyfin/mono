@@ -586,6 +586,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: question_dedup::migrate,
         },
         Migration {
+            id: "20261203_0516_operator_question_promotion_notifications".into(),
+            legacy_version: None,
+            apply: question_dedup::migrate_promotion_notifications,
+        },
+        Migration {
             id: pr_flow::OPERATOR_QUESTION_STUCK_CLASSIFICATION_MIGRATION_ID.into(),
             legacy_version: None,
             apply: pr_flow::migrate_operator_question_stuck_classification,
