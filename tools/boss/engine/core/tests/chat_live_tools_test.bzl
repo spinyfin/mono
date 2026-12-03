@@ -47,10 +47,16 @@ def _layouts_impl(ctx):
     asserts.true(env, 'exec "$root/node"' in npm.files["launch-adapter"])
     asserts.true(env, ' "$@"' in npm.files["launch-adapter"])
 
+    asserts.true(env, "glob([\"adapter/**\"])" in npm.files["BUILD.bazel"])
+    asserts.false(env, "glob(" in standalone.files["BUILD.bazel"])
+    asserts.true(env, "[\"adapter/claude-agent-acp\"]" in standalone.files["BUILD.bazel"])
+
     missing = _repository(None)
     asserts.true(env, "Install claude-agent-acp" in missing.files["launch-adapter"])
     asserts.true(env, "exit 127" in missing.files["launch-adapter"])
     asserts.equals(env, {}, missing.links)
+    asserts.true(env, "srcs = [\"launch-adapter\", \"node\"])" in missing.files["BUILD.bazel"])
+    asserts.false(env, "glob(" in missing.files["BUILD.bazel"])
     return unittest.end(env)
 
 chat_live_tools_test = unittest.make(_layouts_impl)
