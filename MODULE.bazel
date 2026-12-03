@@ -466,6 +466,12 @@ crate.annotation(
     repositories = ["mono_crates_rs"],
     rustc_env = {"DEBUG_OUTPUT_DIR": "wasmtime-bindgen-debug-output"},
 )
+crate.annotation(
+    crate = "wit-parser",
+    patch_args = ["-p1"],
+    patches = ["//third_party/patches:wit-parser-0.244.0-sorted-sources.patch"],
+    repositories = ["mono_crates_rs"],
+)
 crate.from_cargo(
     name = "mono_crates_rs",
     cargo_lock = "//:Cargo.lock",

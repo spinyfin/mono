@@ -1,0 +1,17 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -368,8 +368,12 @@
+         let path = path.as_ref();
+         let mut map = SourceMap::default();
+         let cx = || format!("failed to read directory {path:?}");
+-        for entry in path.read_dir().with_context(&cx)? {
+-            let entry = entry.with_context(&cx)?;
++        // Filesystem enumeration order must not affect generated bindings or
++        // crate hashes when metadata and codegen run in separate sandboxes.
++        let mut entries = path.read_dir().with_context(&cx)?
++            .collect::<std::io::Result<Vec<_>>>().with_context(&cx)?;
++        entries.sort_by_key(|entry| entry.file_name());
++        for entry in entries {
+             let path = entry.path();
+             let ty = entry.file_type().with_context(&cx)?;
+             if ty.is_dir() {
