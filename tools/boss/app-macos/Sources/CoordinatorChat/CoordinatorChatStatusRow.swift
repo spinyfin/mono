@@ -20,6 +20,7 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
     /// Messages the engine accepted that the conversation has not shown yet.
     let queuedCount: Int
     let usage: CoordinatorChatUsage?
+    let effectiveContextWindow: UInt64?
 
     init(
         connectionState: CoordinatorChatConnectionState,
@@ -30,7 +31,16 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
     ) {
         self.runningAgentCount = runningAgentCount
         self.queuedCount = queuedCount
-        self.usage = connectionState.usage.flatMap { $0.size > 0 ? $0 : nil }
+        self.usage = connectionState.usage
+        // claude-agent-acp v0.110.0 seeds size with DEFAULT_CONTEXT_WINDOW,
+        // then overwrites it with result.modelUsage.contextWindow. Neither
+        // identifies the effective session limit, and the adapter exposes no
+        // provenance on the wire. Do not turn that model capacity into a meter.
+        // Keep the raw usage intact for cost and transcript consumers.
+        let isClaudeAdapter = connectionState.agentName == "@agentclientprotocol/claude-agent-acp"
+            || connectionState.agentName == "claude-agent-acp"
+        self.effectiveContextWindow = isClaudeAdapter ? nil
+            : connectionState.usage.flatMap { $0.size > 0 ? $0.size : nil }
         if !isConnected {
             activity = .disconnected
             return
@@ -79,14 +89,17 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
     /// "Context 45% · 91k of 200k", or nil when the agent has not reported usage.
     var contextLabel: String? {
         guard let usage else { return nil }
-        let percent = min(999, Int((Double(usage.used) / Double(usage.size) * 100).rounded()))
-        return "Context \(percent)% · \(Self.compactTokens(usage.used)) of \(Self.compactTokens(usage.size))"
+        guard let window = effectiveContextWindow else {
+            return "Context \(Self.compactTokens(usage.used)) used · effective limit not reported"
+        }
+        let percent = min(999, Int((Double(usage.used) / Double(window) * 100).rounded()))
+        return "Context \(percent)% · \(Self.compactTokens(usage.used)) of \(Self.compactTokens(window))"
     }
 
     /// Fraction of the context window used, clamped for a progress display.
     var contextFraction: Double? {
-        guard let usage else { return nil }
-        return min(1, Double(usage.used) / Double(usage.size))
+        guard let usage, let window = effectiveContextWindow else { return nil }
+        return min(1, Double(usage.used) / Double(window))
     }
 
     static func compactTokens(_ count: UInt64) -> String {
