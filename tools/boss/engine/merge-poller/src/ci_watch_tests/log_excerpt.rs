@@ -155,23 +155,57 @@ impl boss_execution_contracts::ExecutionPublisher for TreatedPublisher {
     }
 }
 
+enum EnrichmentMode {
+    LogFetchError,
+    HostError,
+    HangInHost,
+    SlowLog,
+}
+
 struct FailingEnrichment {
-    hang: bool,
+    mode: EnrichmentMode,
+    full_reads: Option<&'static std::sync::atomic::AtomicUsize>,
+    tail_reads: Option<&'static std::sync::atomic::AtomicUsize>,
 }
 
 #[async_trait::async_trait]
 impl CiLogReader for FailingEnrichment {
     async fn read_log_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
-        if self.hang {
-            std::future::pending::<()>().await;
+        if let Some(counter) = self.tail_reads {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        Ok("FAIL: //foo:bar\nassertion failed".into())
+        match self.mode {
+            EnrichmentMode::LogFetchError => anyhow::bail!("log fetch failed"),
+            EnrichmentMode::SlowLog => {
+                tokio::time::sleep(std::time::Duration::from_secs(46)).await;
+                Ok("FAIL: //foo:bar\nassertion failed".into())
+            }
+            EnrichmentMode::HostError | EnrichmentMode::HangInHost => Ok("FAIL: //foo:bar\nassertion failed".into()),
+        }
     }
-    async fn read_log_full(&self, id: &str) -> anyhow::Result<String> {
-        self.read_log_tail(id, 100).await
+    async fn read_log_full(&self, _: &str) -> anyhow::Result<String> {
+        if let Some(counter) = self.full_reads {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        match self.mode {
+            EnrichmentMode::LogFetchError => anyhow::bail!("log fetch failed"),
+            EnrichmentMode::SlowLog => {
+                tokio::time::sleep(std::time::Duration::from_secs(46)).await;
+                Ok("FAIL: //foo:bar\nassertion failed".into())
+            }
+            EnrichmentMode::HostError | EnrichmentMode::HangInHost => Ok("FAIL: //foo:bar\nassertion failed".into()),
+        }
     }
     async fn read_host(&self, _: &str) -> anyhow::Result<(Option<String>, Option<String>)> {
-        anyhow::bail!("host lookup failed")
+        match self.mode {
+            EnrichmentMode::HangInHost => {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            EnrichmentMode::LogFetchError | EnrichmentMode::HostError | EnrichmentMode::SlowLog => {
+                anyhow::bail!("host lookup failed")
+            }
+        }
     }
     async fn retrigger(&self, _: &str) -> anyhow::Result<String> {
         unreachable!()
@@ -181,20 +215,42 @@ impl CiLogReader for FailingEnrichment {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn enrichment_failures_persist_fallback_and_still_mint_revision() {
-    fn host_failure(_: crate::CiProvider, _: &str) -> Box<dyn CiLogReader> {
-        Box::new(FailingEnrichment { hang: false })
+    fn fetch_failure(_: crate::CiProvider, _: &str) -> Box<dyn CiLogReader> {
+        Box::new(FailingEnrichment {
+            mode: EnrichmentMode::LogFetchError,
+            full_reads: None,
+            tail_reads: None,
+        })
     }
-    fn hanging(_: crate::CiProvider, _: &str) -> Box<dyn CiLogReader> {
-        Box::new(FailingEnrichment { hang: true })
+    fn hanging_after_log(_: crate::CiProvider, _: &str) -> Box<dyn CiLogReader> {
+        Box::new(FailingEnrichment {
+            mode: EnrichmentMode::HangInHost,
+            full_reads: None,
+            tail_reads: None,
+        })
+    }
+    fn slow_first_log(_: crate::CiProvider, _: &str) -> Box<dyn CiLogReader> {
+        Box::new(FailingEnrichment {
+            mode: EnrichmentMode::SlowLog,
+            full_reads: None,
+            tail_reads: None,
+        })
     }
     for (factory, reason) in [
         (
-            host_failure as crate::ci_log_reader::CiLogReaderFactory,
-            "host_fetch_failed",
+            fetch_failure as crate::ci_log_reader::CiLogReaderFactory,
+            "partial_fetch_failed",
         ),
-        (hanging as crate::ci_log_reader::CiLogReaderFactory, "gather_timeout"),
+        (
+            slow_first_log as crate::ci_log_reader::CiLogReaderFactory,
+            "gather_timeout",
+        ),
+        (
+            hanging_after_log as crate::ci_log_reader::CiLogReaderFactory,
+            "gather_timeout",
+        ),
     ] {
         ci_log_reader_hooks::set_factory(Some(factory));
         let dir = tempdir().unwrap();
@@ -218,8 +274,11 @@ async fn enrichment_failures_persist_fallback_and_still_mint_revision() {
             crate::ci_log_reader::FailureDetail::from_json(attempt.failure_detail.as_deref().unwrap()).unwrap();
         assert!(!detail.ok);
         assert_eq!(detail.reason.as_deref(), Some(reason));
-        if reason == "host_fetch_failed" {
-            assert!(attempt.log_excerpt.as_deref().unwrap().contains("assertion failed"));
+        if reason == "gather_timeout" {
+            assert!(
+                attempt.log_excerpt.as_deref().unwrap().contains("assertion failed"),
+                "timeout after log fetch must still preserve the control excerpt"
+            );
         }
         assert!(
             db.set_ci_remediation_failure_detail(&attempt.id, r#"{"ok":true}"#)
@@ -232,6 +291,64 @@ async fn enrichment_failures_persist_fallback_and_still_mint_revision() {
         );
         ci_log_reader_hooks::reset();
     }
+}
+
+#[tokio::test]
+async fn treated_path_fetches_failing_log_once_and_degrades_missing_host_metadata() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static FULL_READS: AtomicUsize = AtomicUsize::new(0);
+    static TAIL_READS: AtomicUsize = AtomicUsize::new(0);
+    FULL_READS.store(0, Ordering::SeqCst);
+    TAIL_READS.store(0, Ordering::SeqCst);
+
+    fn counting_host_failure(_: crate::CiProvider, _: &str) -> Box<dyn CiLogReader> {
+        Box::new(FailingEnrichment {
+            mode: EnrichmentMode::HostError,
+            full_reads: Some(&FULL_READS),
+            tail_reads: Some(&TAIL_READS),
+        })
+    }
+
+    ci_log_reader_hooks::set_factory(Some(counting_host_failure));
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/9006";
+    let (product, chore) = make_in_review(&db, "single-fetch-host-degrade", pr);
+    assert!(
+        on_ci_failure_detected(
+            &db,
+            &TreatedPublisher,
+            &fix_checker(),
+            &candidate(&product, &chore, pr),
+            &probe(pr, "single-fetch-head"),
+            &one_failure()
+        )
+        .await
+    );
+    let attempt = db.active_ci_remediation_for_work_item(&chore).unwrap().unwrap();
+    assert_eq!(
+        FULL_READS.load(Ordering::SeqCst),
+        1,
+        "treated path must fetch the failing log once"
+    );
+    assert_eq!(
+        TAIL_READS.load(Ordering::SeqCst),
+        0,
+        "treated path must derive control excerpt from the single full fetch"
+    );
+    assert!(
+        attempt
+            .log_excerpt
+            .as_deref()
+            .is_some_and(|t| t.contains("assertion failed")),
+        "control excerpt must be stored from first_full_log: {:?}",
+        attempt.log_excerpt
+    );
+    let detail = crate::ci_log_reader::FailureDetail::from_json(attempt.failure_detail.as_deref().unwrap()).unwrap();
+    assert!(detail.ok, "host metadata error must degrade per job: {detail:?}");
+    assert_eq!(detail.jobs[0].agent, None);
+    assert_eq!(detail.jobs[0].os, None);
+    ci_log_reader_hooks::reset();
 }
 
 #[tokio::test]

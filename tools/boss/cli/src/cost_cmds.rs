@@ -1649,7 +1649,7 @@ fn family_outcome_line(
         _ => format!("{} families", metrics.families),
     };
     format!(
-        "{label}: {family_counts}, {} merged ({}); first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens} (median {}, trimmed mean {}); output tokens/merged family {output_tokens}; cache-read tokens/merged family {cache_read_tokens}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}",
+        "{label}: {family_counts}, {} merged ({}); first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens} (median {}, trimmed mean {}); output tokens/merged family {output_tokens}; cache-read tokens/merged family {cache_read_tokens}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}; CI-fix attempts {}; CI-fix unobserved {}; band-aid measured {}; band-aid unavailable {}; CI-fix retriggers {}; CI-fix rebases {}; CI-fix no-push {}; CI-fix fallbacks {}",
         metrics.merged_families,
         format_optional_share(metrics.merge_rate),
         metrics.first_attempt_ci_passes,
@@ -1666,7 +1666,7 @@ fn family_outcome_line(
         format_optional_average(metrics.post_merge_followups_per_merged_pr),
         format_optional_tokens_f64(metrics.median_tokens_per_merged_family),
         format_optional_tokens_f64(metrics.trimmed_mean_tokens_per_merged_family),
-        format_optional_average(metrics.tokens_per_ci_fix_run),
+        format_optional_tokens_f64(metrics.tokens_per_ci_fix_run),
         format_optional_duration_secs(metrics.median_ci_fix_wall_secs),
         format_optional_share(metrics.next_ci_green_rate),
         format_optional_share(metrics.ci_fix_bandaid_rate),

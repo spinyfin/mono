@@ -1035,23 +1035,40 @@ async fn maybe_spawn_ci_revision(
     // an unfinished snapshot. Control families keep their existing fetch path.
     let root = work_db.review_cycle_root_id(&candidate.work_item_id);
     let detailed = publisher.experiment_treated("ci_fix_detailed_brief", &root);
+    let mut stored_log_excerpt = false;
     if detailed {
         let detail = if attempt.failure_kind.as_deref().unwrap_or("pr_branch_ci") == "pr_branch_ci"
             && attempt.attempt_kind == "fix"
         {
-            match tokio::time::timeout(std::time::Duration::from_secs(45), async {
-                fetch_and_store_log_excerpt(work_db, attempt, failures, resolve_ci_log_reader_factory()).await;
+            let first_log = std::sync::Mutex::new(None);
+            let detail = match tokio::time::timeout(
+                std::time::Duration::from_secs(45),
                 crate::ci_log_reader::failure_detail::collect_snapshot(
                     &attempt.failed_checks,
                     resolve_ci_log_reader_factory(),
-                )
-                .await
-            })
+                    &first_log,
+                ),
+            )
             .await
             {
-                Ok(detail) => detail,
+                Ok(json) => json,
                 Err(_) => crate::ci_log_reader::FailureDetail::fallback("gather_timeout").to_json(),
+            };
+            if let Some(full_log) = first_log.into_inner().ok().flatten() {
+                let excerpt = crate::ci_log_reader::control_excerpt(&full_log);
+                if !excerpt.is_empty() {
+                    if let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, &excerpt) {
+                        tracing::debug!(
+                            attempt_id = %attempt.id,
+                            ?err,
+                            "ci_watch: failed to store pre-spawn log excerpt from detailed gather",
+                        );
+                    } else {
+                        stored_log_excerpt = true;
+                    }
+                }
             }
+            detail
         } else {
             crate::ci_log_reader::FailureDetail::fallback("unsupported_brief_path").to_json()
         };
@@ -1126,7 +1143,9 @@ async fn maybe_spawn_ci_revision(
     // dispatches the revision, so the revision directive can show a
     // concrete excerpt to the worker. Best-effort — a failure here is
     // logged at debug and does not prevent the revision from running.
-    if !detailed {
+    // Treated `pr_branch_ci` fixes already derive and store this tail from
+    // their single detailed gather above.
+    if !stored_log_excerpt {
         fetch_and_store_log_excerpt(work_db, attempt, failures, resolve_ci_log_reader_factory()).await;
     }
 

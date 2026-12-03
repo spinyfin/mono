@@ -1171,4 +1171,27 @@ mod tests {
             BandaidDetection::NotDetected
         );
     }
+
+    #[test]
+    fn is_bandaid_change_detects_timeout_and_ignore_only_diffs() {
+        assert_eq!(
+            classify_bandaid_change(
+                &["tools/boss/CHECKS.yaml"],
+                "--- a/CHECKS.yaml\n+++ b/CHECKS.yaml\n@@\n+max_lines: 4000\n"
+            ),
+            BandaidDetection::Detected
+        );
+        assert_eq!(
+            classify_bandaid_change(&["src/lib.rs"], "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@\n+#[ignore]\n"),
+            BandaidDetection::Detected
+        );
+        assert_eq!(
+            classify_bandaid_change(
+                &["src/lib.rs"],
+                "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@\n+fn fix_the_gate() { assert_eq!(rss(), budget()); }\n"
+            ),
+            BandaidDetection::NotDetected
+        );
+        assert_eq!(classify_bandaid_change(&[], ""), BandaidDetection::Unavailable);
+    }
 }
