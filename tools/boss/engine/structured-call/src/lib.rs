@@ -5,12 +5,8 @@
 //! *typed* structured value by defining a single tool whose `input_schema` is
 //! the target shape, forcing that tool with `tool_choice`, and deserialising
 //! the tool's `input` straight into a Rust type — never parsing free-form
-//! prose. The engine planner used to do this inline; the dedup decision
-//! (`tools/boss/docs/designs/notification-dedup-scoring.md` R7) needs it too,
-//! as does semantic repair review. Rather than copy the request-shaping /
-//! extraction / error-mapping, this crate is the one implementation. See
-//! design R7: "build it as a small reusable `structured_call` helper … so the
-//! auto-populate Planner can share it."
+//! prose. The crate provides request shaping, response extraction, and typed
+//! error mapping for callers that supply their own schema and prompts.
 //!
 //! The crate sits below engine `core` and feature crates: it may import
 //! [`boss_claude_client`], and those crates may import this one. Nothing here
@@ -58,11 +54,8 @@ pub struct StructuredCall {
     pub input_schema: Value,
 }
 
-/// Distinguishable outcomes for one structured call. Mirrors
-/// [`crate::planner::PlannerOutcome`] / [`crate::live_status::SummarizerOutcome`]
-/// so callers can tell "no API key" from "model 429" from "succeeded but the
-/// output was off-contract", and record/telemeter the right thing — a bare
-/// `anyhow::Result<T>` would erase that distinction.
+/// Distinguishable outcomes for one structured call, separating unavailable
+/// credentials, transient API/transport failures, and invalid response contracts.
 #[derive(Debug, Clone)]
 pub enum StructuredCallOutcome<T> {
     /// The forced tool call deserialised cleanly into `T`.
@@ -73,9 +66,9 @@ pub enum StructuredCallOutcome<T> {
     /// `snippet` is the first ~200 chars of the body.
     ApiError { status: u16, snippet: String },
     /// The HTTP client failed before/while getting a response (timeout, TLS,
-    /// DNS, connection reset), or a 2xx body could not be decoded.
+    /// DNS, connection reset).
     Transport(String),
-    /// A response arrived but the model did not call the tool, or the tool
+    /// A response could not be decoded, the model did not call the tool, or the tool
     /// `input` did not deserialise into `T`. A validation failure, not a
     /// transport error.
     InvalidOutput(String),
@@ -146,8 +139,8 @@ pub fn build_request(spec: &StructuredCall) -> MessagesRequest {
 ///
 /// `api_key` is passed in (not read from config) so this stays a pure transform
 /// — a `None` key short-circuits to [`StructuredCallOutcome::NoApiKey`] without
-/// a network call, mirroring [`crate::planner::Planner::plan`]. The shared
-/// [`crate::claude_client`] pipeline owns retry/backoff per `config`.
+/// a network call. The shared [`boss_claude_client`] pipeline owns retry/backoff
+/// per `config`.
 pub async fn structured_call<T: DeserializeOwned>(
     api_key: Option<&str>,
     spec: &StructuredCall,
@@ -178,15 +171,15 @@ fn output_from_response<T: DeserializeOwned>(response: &MessagesResponse, tool_n
     }
 }
 
-/// Map a shared [`ClaudeError`] into the matching outcome. Transport and decode
-/// failures both mean "no usable bytes", so they bucket together.
-fn outcome_from_error<T>(err: ClaudeError) -> StructuredCallOutcome<T> {
+/// Map a shared [`ClaudeError`] while preserving its retry classification.
+pub fn outcome_from_error<T>(err: ClaudeError) -> StructuredCallOutcome<T> {
     match err {
         ClaudeError::Api { status, body } => StructuredCallOutcome::ApiError {
             status,
             snippet: clip(&body, 200),
         },
-        ClaudeError::Transport(msg) | ClaudeError::Decode(msg) => StructuredCallOutcome::Transport(msg),
+        ClaudeError::Transport(msg) => StructuredCallOutcome::Transport(msg),
+        ClaudeError::Decode(msg) => StructuredCallOutcome::InvalidOutput(msg),
     }
 }
 

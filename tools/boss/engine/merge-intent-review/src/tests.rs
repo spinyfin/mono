@@ -256,3 +256,225 @@ fn a_content_preserving_rename_retains_both_paths_even_without_patch_text() {
     assert_eq!(parsed.files[0].previous_path.as_deref(), Some("old/feature.rs"));
     assert_eq!(parsed.files[0].status, "renamed");
 }
+
+fn metadata() -> boss_github::pr_files::PrComparisonMetadata {
+    boss_github::pr_files::PrComparisonMetadata::builder()
+        .number(8)
+        .title("Repair review")
+        .base_repository("acme/widget")
+        .head_repository("fork/widget")
+        .head_ref_name("feature")
+        .base_sha("pinned-main")
+        .head_sha("repaired")
+        .changed_files(1)
+        .build()
+}
+
+#[tokio::test]
+async fn malformed_matching_patches_need_review_without_a_model_call() {
+    let mut values = vec![
+        diff("base", "@@ -1,2 +1,2 @@\n-old\n+new"),
+        diff("base", "-old\n+new"),
+        diff("base", "@@ -x +1 @@\n-old\n+new"),
+        diff("base", "@@ -1 +1 @@\n-old\n+new\n extra"),
+        diff("base", "@@ -1 +1 @@\n-old\n+new\n@@ -8 +8 @@"),
+    ];
+    for origin in [serde_json::Value::Null, json!(""), json!(" ")] {
+        let mut rename = diff("base", "");
+        rename["files"][0]["status"] = json!("renamed");
+        rename["files"][0]["patch"] = serde_json::Value::Null;
+        rename["files"][0]["previous_filename"] = origin;
+        values.push(rename);
+    }
+    let model = reviewer("equivalent", "must not be called", &["src/feature.rs"]);
+    for value in values {
+        let decision = match source::assemble(&metadata(), "approved", "repaired", &value, &value) {
+            Ok(comparison) => assess_comparison(&comparison, &model).await,
+            Err(err) => from_source_error(err),
+        };
+        assert!(matches!(decision, Ok(Decision::NeedsReview(_))), "{value}");
+    }
+    assert!(model.prompts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn normalization_keeps_two_hunk_boundaries_and_headings() {
+    let patch = "@@ -1 +1 @@ fn first\n-old\n+new\n@@ -10 +20 @@\n-before\n+after";
+    let parsed = source::parse_diff(&diff("base", patch), "head").unwrap();
+    assert_eq!(parsed.files[0].patch, "@@ fn first\n-old\n+new\n@@\n-before\n+after");
+    let moved = patch.replace("-1 +1", "-3 +4").replace("-10 +20", "-30 +40");
+    assert_eq!(
+        parsed.files,
+        source::parse_diff(&diff("base", &moved), "head").unwrap().files
+    );
+}
+
+#[test]
+fn complete_insert_delete_and_no_newline_hunks_are_supported() {
+    for patch in [
+        "@@ -0,0 +1,2 @@\n+one\n+two",
+        "@@ -1,2 +0,0 @@\n-one\n-two",
+        "@@ -1,2 +1,2 @@\n context\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file",
+    ] {
+        source::parse_diff(&diff("base", patch), "head").unwrap();
+    }
+}
+
+#[test]
+fn source_assembly_pins_each_head_and_retains_distinct_merge_bases() {
+    let metadata = metadata();
+    assert_eq!(
+        source::comparison_endpoints(&metadata, "approved", "repaired").unwrap(),
+        ("acme/widget", "pinned-main", ["approved", "repaired"])
+    );
+    let before = json!({"merge_base_commit": {"sha": "old-base"}, "files": []});
+    let after = diff("new-base", "@@ -1 +1 @@\n-old\n+new");
+    let result = source::assemble(&metadata, "approved", "repaired", &before, &after).unwrap();
+    assert_eq!(result.before.merge_base, "old-base");
+    assert_eq!(result.after.merge_base, "new-base");
+    assert_eq!(result.before.head, "approved");
+    assert_eq!(result.after.head, "repaired");
+    assert!(matches!(
+        source::assemble(&metadata, "approved", "different-head", &before, &after),
+        Err(SourceError::Incomplete(_))
+    ));
+    let mut metadata = metadata;
+    metadata.changed_files = 2;
+    assert!(matches!(
+        source::assemble(&metadata, "approved", "repaired", &before, &after),
+        Err(SourceError::Incomplete(_))
+    ));
+}
+
+#[test]
+fn source_failures_preserve_retryability_through_review_mapping() {
+    for (detail, transient) in [
+        ("failed to parse gh JSON: expected value", false),
+        ("PR metadata is missing required /head/sha", false),
+        ("requires a canonical GitHub PR URL, got timeout", false),
+        ("failed to parse gh JSON: HTTP 503 timeout", false),
+        ("gh: Not Found (HTTP 404)", false),
+        ("gh: Forbidden (HTTP 403)", false),
+        ("gh: API rate limit exceeded (HTTP 403)", true),
+        ("gh: Too Many Requests (HTTP 429)", true),
+        ("gh: Service Unavailable (HTTP 503)", true),
+        ("error connecting: operation timed out", true),
+    ] {
+        let result = from_source_error(source::classify_fetch_error(detail));
+        if transient {
+            assert!(matches!(result, Err(TransientFailure(_))), "{detail}");
+        } else {
+            assert!(matches!(result, Ok(Decision::NeedsReview(_))), "{detail}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_errors_preserve_retryability_through_review_mapping() {
+    let comparison = RangeDiff {
+        before: source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+approved"), "approved").unwrap(),
+        after: source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+repaired"), "repaired").unwrap(),
+    };
+    for (error, transient) in [
+        (
+            boss_claude_client::ClaudeError::Decode("invalid response JSON".into()),
+            false,
+        ),
+        (boss_claude_client::ClaudeError::Transport("timeout".into()), true),
+    ] {
+        let model = Reviewer {
+            outcome: boss_engine_structured_call::outcome_from_error(error),
+            prompts: Mutex::new(vec![]),
+        };
+        let result = assess_comparison(&comparison, &model).await;
+        if transient {
+            assert!(matches!(result, Err(TransientFailure(_))));
+        } else {
+            assert!(matches!(result, Ok(Decision::NeedsReview(_))));
+        }
+        assert_eq!(model.prompts.lock().unwrap().len(), 1);
+    }
+}
+
+struct Fetcher {
+    metadata: Result<boss_github::pr_files::PrComparisonMetadata, SourceError>,
+    comparison: Result<serde_json::Value, SourceError>,
+    requests: Mutex<Vec<(String, String, String)>>,
+}
+
+#[async_trait]
+impl source::SourceFetcher for Fetcher {
+    async fn metadata(&self, _: &str) -> Result<boss_github::pr_files::PrComparisonMetadata, SourceError> {
+        self.metadata.clone()
+    }
+
+    async fn compare(&self, repository: &str, base: &str, head: &str) -> Result<serde_json::Value, SourceError> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((repository.into(), base.into(), head.into()));
+        self.comparison.clone().map(|mut value| {
+            value["merge_base_commit"]["sha"] = json!(format!("merge-base-of-{head}"));
+            value
+        })
+    }
+}
+
+#[tokio::test]
+async fn loader_fetches_each_head_against_the_pinned_base() {
+    let fetcher = Fetcher {
+        metadata: Ok(metadata()),
+        comparison: Ok(diff("base", "@@ -1 +1 @@\n-old\n+new")),
+        requests: Mutex::new(vec![]),
+    };
+    let result = source::load_using(&fetcher, "url", "approved", "repaired")
+        .await
+        .unwrap();
+    assert_eq!(result.before.merge_base, "merge-base-of-approved");
+    assert_eq!(result.after.merge_base, "merge-base-of-repaired");
+    assert_eq!(
+        *fetcher.requests.lock().unwrap(),
+        vec![
+            ("acme/widget".into(), "pinned-main".into(), "approved".into()),
+            ("acme/widget".into(), "pinned-main".into(), "repaired".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn loader_routes_metadata_and_compare_failures_without_model_calls() {
+    let malformed = boss_github::pr_files::parse_pr_comparison_metadata(&json!({"number": 8})).unwrap_err();
+    for (error, transient) in [
+        (source::classify_fetch_error(&format!("{malformed:#}")), false),
+        (
+            source::classify_fetch_error("failed to parse gh JSON: expected value"),
+            false,
+        ),
+        (source::classify_fetch_error("gh: Not Found (HTTP 404)"), false),
+        (source::classify_fetch_error("operation timed out"), true),
+    ] {
+        for fail_metadata in [true, false] {
+            let fetcher = Fetcher {
+                metadata: if fail_metadata {
+                    Err(error.clone())
+                } else {
+                    Ok(metadata())
+                },
+                comparison: Err(error.clone()),
+                requests: Mutex::new(vec![]),
+            };
+            let model = reviewer("equivalent", "must not be called", &["src/feature.rs"]);
+            let result = match source::load_using(&fetcher, "url", "approved", "repaired").await {
+                Ok(comparison) => assess_comparison(&comparison, &model).await,
+                Err(err) => from_source_error(err),
+            };
+            if transient {
+                assert!(matches!(result, Err(TransientFailure(_))));
+            } else {
+                assert!(matches!(result, Ok(Decision::NeedsReview(_))));
+            }
+            assert!(model.prompts.lock().unwrap().is_empty());
+            assert_eq!(fetcher.requests.lock().unwrap().len(), usize::from(!fail_metadata));
+        }
+    }
+}

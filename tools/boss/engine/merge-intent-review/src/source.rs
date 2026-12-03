@@ -1,7 +1,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
-/// Why a comparison could not be built. Fetch failures are transient; incomplete
+/// Why a comparison could not be built. Retryable fetch failures are transient; incomplete
 /// GitHub evidence is deterministic and must never look like an unchanged patch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SourceError {
@@ -19,7 +19,7 @@ impl std::fmt::Display for SourceError {
 
 impl SourceError {
     fn fetch(err: impl std::fmt::Display) -> Self {
-        Self::Fetch(err.to_string())
+        classify_fetch_error(&err.to_string())
     }
 
     fn incomplete(err: impl std::fmt::Display) -> Self {
@@ -49,29 +49,126 @@ pub struct RangeDiff {
     pub after: PrDiff,
 }
 
-pub(super) async fn load(pr_url: &str, approved: &str, repaired: &str) -> Result<RangeDiff, SourceError> {
-    let metadata = boss_github::pr_files::fetch_pr_comparison_metadata(pr_url)
-        .await
-        .map_err(SourceError::fetch)?;
-    if metadata.head_sha != repaired {
-        return Err(SourceError::fetch("PR changed while collecting its repair review"));
+#[async_trait::async_trait]
+pub(super) trait SourceFetcher: Sync {
+    async fn metadata(&self, pr_url: &str) -> Result<boss_github::pr_files::PrComparisonMetadata, SourceError>;
+    async fn compare(&self, repository: &str, base: &str, head: &str) -> Result<Value, SourceError>;
+}
+
+struct GithubFetcher;
+
+#[async_trait::async_trait]
+impl SourceFetcher for GithubFetcher {
+    async fn metadata(&self, pr_url: &str) -> Result<boss_github::pr_files::PrComparisonMetadata, SourceError> {
+        boss_github::pr_files::fetch_pr_comparison_metadata(pr_url)
+            .await
+            .map_err(|err| SourceError::fetch(format!("{err:#}")))
     }
-    // Comparing the same pinned base tip with each immutable head asks GitHub
-    // for each head's own merge base, including across force-pushed rebases.
-    let before = load_diff(&metadata.base_repository, &metadata.base_sha, approved).await?;
-    let after = load_diff(&metadata.base_repository, &metadata.base_sha, repaired).await?;
+
+    async fn compare(&self, repository: &str, base: &str, head: &str) -> Result<Value, SourceError> {
+        load_diff(repository, base, head).await
+    }
+}
+
+pub(super) async fn load(pr_url: &str, approved: &str, repaired: &str) -> Result<RangeDiff, SourceError> {
+    load_using(&GithubFetcher, pr_url, approved, repaired).await
+}
+
+pub(super) async fn load_using(
+    fetcher: &dyn SourceFetcher,
+    pr_url: &str,
+    approved: &str,
+    repaired: &str,
+) -> Result<RangeDiff, SourceError> {
+    let metadata = fetcher.metadata(pr_url).await?;
+    let (repository, base, heads) = comparison_endpoints(&metadata, approved, repaired)?;
+    // Both comparisons use the pinned base tip; GitHub computes each head's
+    // own merge base, including across force-pushed rebases.
+    let before = fetcher.compare(repository, base, heads[0]).await?;
+    let after = fetcher.compare(repository, base, heads[1]).await?;
+    assemble(&metadata, approved, repaired, &before, &after)
+}
+
+pub(super) fn comparison_endpoints<'a>(
+    metadata: &'a boss_github::pr_files::PrComparisonMetadata,
+    approved: &'a str,
+    repaired: &'a str,
+) -> Result<(&'a str, &'a str, [&'a str; 2]), SourceError> {
+    if metadata.head_sha != repaired {
+        return Err(SourceError::Incomplete(
+            "PR changed while collecting its repair review".into(),
+        ));
+    }
+    Ok((&metadata.base_repository, &metadata.base_sha, [approved, repaired]))
+}
+
+pub(super) fn assemble(
+    metadata: &boss_github::pr_files::PrComparisonMetadata,
+    approved: &str,
+    repaired: &str,
+    before: &Value,
+    after: &Value,
+) -> Result<RangeDiff, SourceError> {
+    comparison_endpoints(metadata, approved, repaired)?;
+    let before = parse_diff(before, approved)?;
+    let after = parse_diff(after, repaired)?;
     if after.files.len() as u64 != metadata.changed_files {
         return Err(SourceError::incomplete("incomplete repaired PR inventory"));
     }
     Ok(RangeDiff { before, after })
 }
 
-async fn load_diff(repository: &str, base: &str, head: &str) -> Result<PrDiff, SourceError> {
+async fn load_diff(repository: &str, base: &str, head: &str) -> Result<Value, SourceError> {
     let json = boss_github::compare::gh_compare_jq(repository, base, head, ".")
         .await
-        .map_err(SourceError::fetch)?;
-    let value = serde_json::from_str(&json).map_err(SourceError::incomplete)?;
-    parse_diff(&value, head)
+        .map_err(|err| SourceError::fetch(format!("{err:#}")))?;
+    serde_json::from_str(&json).map_err(SourceError::incomplete)
+}
+
+/// The shared helpers return untyped errors. Recognize explicit retry signals
+/// at this boundary; unknown or malformed responses require human review.
+pub(super) fn classify_fetch_error(detail: &str) -> SourceError {
+    let lower = detail.to_ascii_lowercase();
+    if [
+        "failed to parse",
+        "metadata is missing",
+        "requires a canonical github pr url",
+    ]
+    .iter()
+    .any(|signal| lower.contains(signal))
+    {
+        return SourceError::Incomplete(detail.into());
+    }
+    let status = boss_github::gh_runner::parse_http_status_from_stderr(detail);
+    let retryable = match status {
+        Some(code) => {
+            code == 429
+                || (500..=599).contains(&code)
+                || (code == 403 && (lower.contains("rate limit") || lower.contains("secondary rate")))
+        }
+        None => [
+            "timed out",
+            "timeout",
+            "connection reset",
+            "connection refused",
+            "temporary failure",
+            "no such host",
+            "tls handshake",
+            "network is unreachable",
+            "error connecting",
+            "could not resolve host",
+            "could not connect to host",
+            "unexpected eof",
+            "rate limit",
+        ]
+        .iter()
+        .any(|signal| lower.contains(signal)),
+    };
+    if retryable {
+        SourceError::Fetch(detail.into())
+    } else {
+        SourceError::Incomplete(detail.into())
+    }
 }
 
 pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceError> {
@@ -93,9 +190,17 @@ pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceErro
         .map_err(SourceError::incomplete)?;
     let mut patches = Vec::new();
     for file in inventory {
+        if file.status == "renamed"
+            && file
+                .previous_filename
+                .as_deref()
+                .is_none_or(|path| path.trim().is_empty())
+        {
+            return Err(SourceError::incomplete("rename has no previous filename"));
+        }
         let patch = match file.patch {
-            Some(patch) => patch,
             None if file.status == "renamed" && file.additions == 0 && file.deletions == 0 => String::new(),
+            Some(patch) => crate::patch::normalize(&patch, file.additions, file.deletions)?,
             None => {
                 return Err(SourceError::incomplete(format!(
                     "no complete text patch for {}",
@@ -103,27 +208,6 @@ pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceErro
                 )));
             }
         };
-        let additions = patch.lines().filter(|line| line.starts_with('+')).count() as u64;
-        let deletions = patch.lines().filter(|line| line.starts_with('-')).count() as u64;
-        if additions != file.additions || deletions != file.deletions {
-            return Err(SourceError::incomplete(format!(
-                "truncated patch for {}",
-                file.filename
-            )));
-        }
-        // Line-number movement alone is not a change to the PR. Keep context
-        // and hunk headings so similar edits in different functions still differ.
-        let patch = patch
-            .lines()
-            .map(|line| {
-                if let Some(hunk) = line.strip_prefix("@@ ") {
-                    hunk.split_once(" @@").map_or(line, |(_, context)| context)
-                } else {
-                    line
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
         patches.push(FilePatch {
             path: file.filename,
             previous_path: file.previous_filename,

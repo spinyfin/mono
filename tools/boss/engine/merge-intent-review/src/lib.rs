@@ -15,6 +15,7 @@ use boss_engine_utility_model::{UtilityModel, UtilityTask};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod patch;
 mod source;
 use source::{RangeDiff, SourceError};
 
