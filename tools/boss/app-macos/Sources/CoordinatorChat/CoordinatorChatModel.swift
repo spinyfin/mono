@@ -418,14 +418,16 @@ enum CoordinatorChatMarkdownSplitter {
 
             if let fenceChar = openFenceChar {
                 currentLines.append(line)
-                if isClosingFence(line, char: fenceChar, minLength: openFenceLength) {
+                if CoordinatorChatMarkdownFence.isClosing(
+                    line, char: fenceChar, minLength: openFenceLength
+                ) {
                     openFenceChar = nil
                     openFenceLength = 0
                 }
                 continue
             }
 
-            if let fence = openingFence(line) {
+            if let fence = CoordinatorChatMarkdownFence.opening(line) {
                 currentLines.append(line)
                 openFenceChar = fence.char
                 openFenceLength = fence.length
@@ -450,47 +452,6 @@ enum CoordinatorChatMarkdownSplitter {
 
         let tail = currentLines.joined(separator: "\n")
         return (blocks, tail)
-    }
-
-    private static func stripBlockPrefix(_ line: Substring) -> Substring {
-        var idx = line.startIndex
-        while idx < line.endIndex {
-            let ch = line[idx]
-            if ch == " " || ch == "\t" || ch == ">" {
-                idx = line.index(after: idx)
-            } else {
-                break
-            }
-        }
-        return line[idx...]
-    }
-
-    private static func openingFence(_ line: Substring) -> (char: Character, length: Int)? {
-        let content = stripBlockPrefix(line)
-        guard let ch = content.first, ch == "`" || ch == "~" else { return nil }
-        var idx = content.startIndex
-        var count = 0
-        while idx < content.endIndex, content[idx] == ch {
-            count += 1
-            idx = content.index(after: idx)
-        }
-        guard count >= 3 else { return nil }
-        if ch == "`", content[idx...].contains("`") {
-            return nil
-        }
-        return (ch, count)
-    }
-
-    private static func isClosingFence(_ line: Substring, char: Character, minLength: Int) -> Bool {
-        let content = stripBlockPrefix(line)
-        var idx = content.startIndex
-        var count = 0
-        while idx < content.endIndex, content[idx] == char {
-            count += 1
-            idx = content.index(after: idx)
-        }
-        guard count >= minLength else { return false }
-        return content[idx...].allSatisfy { $0 == " " || $0 == "\t" }
     }
 }
 

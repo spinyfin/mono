@@ -146,4 +146,32 @@ final class CoordinatorChatLinksTests: XCTestCase {
         XCTAssertNil(CoordinatorChatLinks.workItemID(from: try XCTUnwrap(URL(string: "boss-work-item://other/T42"))))
         XCTAssertNil(CoordinatorChatLinks.workItemID(from: try XCTUnwrap(URL(string: "boss-work-item://reveal/T0"))))
     }
+
+    func testSharedFenceHelperAgreesOnOpeningAndClosingMarkers() {
+        let backtick = CoordinatorChatMarkdownFence.opening("```swift")
+        XCTAssertEqual(backtick?.char, "`")
+        XCTAssertEqual(backtick?.length, 3)
+        XCTAssertTrue(CoordinatorChatMarkdownFence.isClosing("```", char: "`", minLength: 3))
+        XCTAssertTrue(CoordinatorChatMarkdownFence.isClosing("````", char: "`", minLength: 3))
+        XCTAssertFalse(CoordinatorChatMarkdownFence.isClosing("``", char: "`", minLength: 3))
+
+        let tilde = CoordinatorChatMarkdownFence.opening("~~~~text")
+        XCTAssertEqual(tilde?.char, "~")
+        XCTAssertEqual(tilde?.length, 4)
+        XCTAssertTrue(CoordinatorChatMarkdownFence.isClosing("~~~~", char: "~", minLength: 4))
+        XCTAssertFalse(CoordinatorChatMarkdownFence.isClosing("~~~", char: "~", minLength: 4))
+
+        let quoted = CoordinatorChatMarkdownFence.opening(">   ```")
+        XCTAssertEqual(quoted?.char, "`")
+        XCTAssertEqual(quoted?.length, 3)
+        XCTAssertTrue(CoordinatorChatMarkdownFence.isClosing("    ```", char: "`", minLength: 3))
+
+        XCTAssertNil(CoordinatorChatMarkdownFence.opening("``swift"))
+        XCTAssertNil(CoordinatorChatMarkdownFence.opening("```info `nested`"))
+        XCTAssertNotNil(CoordinatorChatMarkdownFence.opening("~~~info `ok`"))
+        XCTAssertEqual(
+            String(CoordinatorChatMarkdownFence.stripBlockPrefix("> \t```")),
+            "```"
+        )
+    }
 }

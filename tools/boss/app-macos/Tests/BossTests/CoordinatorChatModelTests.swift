@@ -367,6 +367,38 @@ final class CoordinatorChatModelTests: XCTestCase {
         let openSplit = CoordinatorChatMarkdownSplitter.split(openFence)
         XCTAssertEqual(openSplit.settledBlocks.map(\.markdown), ["Before."])
         XCTAssertEqual(openSplit.activeTail, "```rust\nfn main() {\n\n    println!(\"hi\");")
+
+        // Tilde fences and quoted backtick fences use the same shared helper
+        // as the linkifier, so a blank line inside either stays in the block.
+        let tildeQuoted = """
+        Lead.
+
+        ~~~text
+        inside
+
+        still inside
+        ~~~
+
+        > ```
+        > quoted
+
+        > still quoted
+        > ```
+
+        Tail
+        """
+        let tildeSplit = CoordinatorChatMarkdownSplitter.split(tildeQuoted)
+        XCTAssertEqual(tildeSplit.settledBlocks.count, 3)
+        XCTAssertEqual(tildeSplit.settledBlocks[0].markdown, "Lead.")
+        XCTAssertEqual(
+            tildeSplit.settledBlocks[1].markdown,
+            "~~~text\ninside\n\nstill inside\n~~~"
+        )
+        XCTAssertEqual(
+            tildeSplit.settledBlocks[2].markdown,
+            "> ```\n> quoted\n\n> still quoted\n> ```"
+        )
+        XCTAssertEqual(tildeSplit.activeTail, "Tail")
     }
 
     @MainActor
