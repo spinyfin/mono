@@ -283,7 +283,10 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
         Ok(records) => records,
         Err(err) => return send_work_error(&sink, &request_id, &err),
     };
-    let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_in_window(
+    let applicable_drivers = experiment
+        .as_deref()
+        .and_then(|key| boss_feature_flags::experiment_applicable_drivers(key).drivers());
+    let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_for_drivers(
         experiment.as_deref(),
         experiment
             .as_deref()
@@ -292,14 +295,15 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
                     .iter()
                     .find(|spec| spec.key == key)
             })
-            .map(|spec| spec.primary_stage),
+            .map(|spec| spec.focus.primary_stage),
         &records,
+        applicable_drivers,
         since_epoch_s,
         until_epoch_s,
     );
     let listing = server_state.feature_flags.list_experiments();
     if let Some(key) = experiment.as_deref()
-        && !listing.iter().any(|entry| entry.key == key)
+        && !listing.iter().any(|entry| entry.spec.key == key)
     {
         // An experiment that was adopted or dropped leaves its recorded arms
         // behind, so the key still reads; a typo reads as an empty experiment.
@@ -1118,12 +1122,20 @@ mod tests {
     #[test]
     fn the_listing_entry_carries_what_a_waiting_or_held_experiment_needs() {
         use boss_engine_runtime::cost_report::outcomes::experiment_list_entry;
-        use boss_feature_flags::{ExperimentLane, ExperimentListState, ExperimentListing};
+        use boss_feature_flags::{
+            ApplicableDrivers, ExperimentFocus, ExperimentLane, ExperimentListState, ExperimentListing, ExperimentSpec,
+        };
         let listing = |state| ExperimentListing {
-            key: "delta",
-            lane: Some(ExperimentLane::PreMergeReview),
-            requires: &["review_batch_fanout"],
-            splits: true,
+            spec: ExperimentSpec {
+                key: "delta",
+                lane: Some(ExperimentLane::PreMergeReview),
+                requires: &["review_batch_fanout"],
+                splits: true,
+                focus: ExperimentFocus {
+                    primary_stage: "pre_merge_review",
+                    applicable_drivers: ApplicableDrivers::Only(&["claude"]),
+                },
+            },
             state,
         };
         let waiting = experiment_list_entry(listing(ExperimentListState::WaitingOn(vec!["review_batch_fanout"])));
@@ -1131,9 +1143,57 @@ mod tests {
         assert_eq!(waiting.waiting_on, ["review_batch_fanout"]);
         assert_eq!(waiting.requires, ["review_batch_fanout"]);
         assert_eq!(waiting.lane.as_deref(), Some("pre_merge_review"));
+        assert_eq!(waiting.applicable_drivers, ["claude"]);
         let held = experiment_list_entry(listing(ExperimentListState::Held { holder: "alpha" }));
         assert_eq!((held.state.as_str(), held.held_by.as_deref()), ("held", Some("alpha")));
         assert!(held.waiting_on.is_empty());
         assert_eq!(experiment_list_entry(listing(ExperimentListState::All)).state, "all");
+    }
+
+    #[tokio::test]
+    async fn experiment_outcomes_applies_declared_driver_scope_to_historical_records() {
+        let (state, _dir) = test_server_state();
+        let product = boss_work_db::test_support::create_product(&state.work_db);
+        // Seed one Claude-first family and one historical Grok-first family that both
+        // recorded `treatment` for `claude_lean_environment`.
+        let claude_root = seed_family(
+            &state,
+            &product,
+            "claude",
+            r#"{"claude_lean_environment":"treatment"}"#,
+            false,
+        );
+        let grok_root = seed_family(
+            &state,
+            &product,
+            "grok",
+            r#"{"claude_lean_environment":"control"}"#,
+            false,
+        );
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE pr_family_outcomes SET first_driver = 'grok' WHERE work_item_id = ?1",
+                [grok_root.as_str()],
+            )
+            .unwrap();
+        assert_ne!(claude_root, grok_root);
+
+        let (_, payload) = ask_experiment(&state, Some("claude_lean_environment"), "req-driver-scope").await;
+        let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
+            panic!("expected ExperimentOutcomesReport, got {payload:?}");
+        };
+        let entry = report
+            .experiments
+            .iter()
+            .find(|e| e.key == "claude_lean_environment")
+            .unwrap();
+        assert_eq!(entry.applicable_drivers, ["claude"]);
+        assert_eq!(report.outcomes.applicable_drivers, ["claude"]);
+        assert_eq!(report.outcomes.arms[0].outcomes.families, 1);
+        assert_eq!(report.outcomes.arms[1].outcomes.families, 0);
+        assert_eq!(report.outcomes.not_applicable_families, 1);
     }
 }

@@ -16,6 +16,7 @@ struct ExperimentListEntry: Codable, Equatable, Hashable, Sendable, Identifiable
     var requires: [String] = []
     var waitingOn: [String] = []
     var heldBy: String?
+    var applicableDrivers: [String] = []
 
     var id: String { key }
 
@@ -26,7 +27,8 @@ struct ExperimentListEntry: Codable, Equatable, Hashable, Sendable, Identifiable
         splits: Bool = true,
         requires: [String] = [],
         waitingOn: [String] = [],
-        heldBy: String? = nil
+        heldBy: String? = nil,
+        applicableDrivers: [String] = []
     ) {
         self.key = key
         self.state = state
@@ -35,6 +37,7 @@ struct ExperimentListEntry: Codable, Equatable, Hashable, Sendable, Identifiable
         self.requires = requires
         self.waitingOn = waitingOn
         self.heldBy = heldBy
+        self.applicableDrivers = applicableDrivers
     }
 
     init(from decoder: Decoder) throws {
@@ -46,6 +49,7 @@ struct ExperimentListEntry: Codable, Equatable, Hashable, Sendable, Identifiable
         requires = try c.decodeIfPresent([String].self, forKey: .requires) ?? []
         waitingOn = try c.decodeIfPresent([String].self, forKey: .waitingOn) ?? []
         heldBy = try c.decodeIfPresent(String.self, forKey: .heldBy)
+        applicableDrivers = try c.decodeIfPresent([String].self, forKey: .applicableDrivers) ?? []
     }
 }
 
@@ -317,12 +321,14 @@ struct ArmOutcomes: Codable, Equatable, Hashable, Sendable, Identifiable {
 struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
     var primaryStage: String?
     var experiment: String?
+    var applicableDrivers: [String] = []
     var sinceEpochS: Int64?
     var untilEpochS: Int64?
     var arms: [ArmOutcomes] = []
     var mixedFamilies: UInt64 = 0
     var stoppedFamilies: UInt64 = 0
     var notEnrolledFamilies: UInt64 = 0
+    var notApplicableFamilies: UInt64 = 0
     var notRecordedFamilies: UInt64 = 0
     var comparable: Bool = false
     var minComparableFamilies: UInt64 = 0
@@ -334,12 +340,14 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
     init(
         primaryStage: String? = nil,
         experiment: String? = nil,
+        applicableDrivers: [String] = [],
         sinceEpochS: Int64? = nil,
         untilEpochS: Int64? = nil,
         arms: [ArmOutcomes] = [],
         mixedFamilies: UInt64 = 0,
         stoppedFamilies: UInt64 = 0,
         notEnrolledFamilies: UInt64 = 0,
+        notApplicableFamilies: UInt64 = 0,
         notRecordedFamilies: UInt64 = 0,
         comparable: Bool = false,
         minComparableFamilies: UInt64 = 0,
@@ -350,12 +358,14 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
     ) {
         self.primaryStage = primaryStage
         self.experiment = experiment
+        self.applicableDrivers = applicableDrivers
         self.sinceEpochS = sinceEpochS
         self.untilEpochS = untilEpochS
         self.arms = arms
         self.mixedFamilies = mixedFamilies
         self.stoppedFamilies = stoppedFamilies
         self.notEnrolledFamilies = notEnrolledFamilies
+        self.notApplicableFamilies = notApplicableFamilies
         self.notRecordedFamilies = notRecordedFamilies
         self.comparable = comparable
         self.minComparableFamilies = minComparableFamilies
@@ -369,12 +379,14 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         primaryStage = try c.decodeIfPresent(String.self, forKey: .primaryStage)
         experiment = try c.decodeIfPresent(String.self, forKey: .experiment)
+        applicableDrivers = try c.decodeIfPresent([String].self, forKey: .applicableDrivers) ?? []
         sinceEpochS = try c.decodeIfPresent(Int64.self, forKey: .sinceEpochS)
         untilEpochS = try c.decodeIfPresent(Int64.self, forKey: .untilEpochS)
         arms = try c.decodeIfPresent([ArmOutcomes].self, forKey: .arms) ?? []
         mixedFamilies = try c.decodeIfPresent(UInt64.self, forKey: .mixedFamilies) ?? 0
         stoppedFamilies = try c.decodeIfPresent(UInt64.self, forKey: .stoppedFamilies) ?? 0
         notEnrolledFamilies = try c.decodeIfPresent(UInt64.self, forKey: .notEnrolledFamilies) ?? 0
+        notApplicableFamilies = try c.decodeIfPresent(UInt64.self, forKey: .notApplicableFamilies) ?? 0
         notRecordedFamilies = try c.decodeIfPresent(UInt64.self, forKey: .notRecordedFamilies) ?? 0
         comparable = try c.decodeIfPresent(Bool.self, forKey: .comparable) ?? false
         minComparableFamilies = try c.decodeIfPresent(UInt64.self, forKey: .minComparableFamilies) ?? 0

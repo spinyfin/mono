@@ -97,6 +97,7 @@ struct TokenUsageExperimentsView: View {
                             .foregroundStyle(.secondary)
                         excludedChip("stopped", count: excluded.stopped)
                         excludedChip("not enrolled", count: excluded.notEnrolled)
+                        excludedChip("not applicable", count: excluded.notApplicable)
                         excludedChip("not recorded", count: excluded.notRecorded)
                         excludedChip("mixed", count: excluded.mixed)
                     }
@@ -258,12 +259,17 @@ struct TokenUsageExperimentsView: View {
                             Text("\(snapshot.treatmentColumnTitle): \(breakdown.treatmentFamilies) · \(snapshot.controlColumnTitle): \(breakdown.controlFamilies)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                            if let reason = breakdown.notComparableReason, !breakdown.showDeltaColumn {
+                                Text("· \(reason)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         comparisonTable(
                             rows: breakdown.rows,
                             treatmentTitle: snapshot.treatmentColumnTitle,
                             controlTitle: snapshot.controlColumnTitle,
-                            showDelta: snapshot.showDeltaColumn,
+                            showDelta: breakdown.showDeltaColumn,
                             experimentKey: nil
                         )
                     }

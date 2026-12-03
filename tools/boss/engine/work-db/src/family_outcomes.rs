@@ -299,15 +299,16 @@ fn read_family_outcomes_for_ledger(
     let metric_roots: Vec<&str> = if let Some(experiment) = experiment {
         let all_roots: Vec<&str> = families.iter().map(|family| family.root.as_str()).collect();
         launch_arms = read_launch_arms(conn, &all_roots, experiment)?;
-        // Families that never recorded the experiment still come back so the
-        // builder counts `not_enrolled` and `not_recorded`, but they never
-        // enter an arm so they cost the metric/run queries nothing.
+        // Families that never recorded an enrolled arm still come back so the
+        // builder counts `not_enrolled`, `not_applicable` and `not_recorded`,
+        // but they never enter an arm so they cost the metric/run queries nothing.
         families
             .iter()
             .filter(|family| {
-                launch_arms
-                    .get(&family.root)
-                    .is_some_and(|arms| arms.iter().any(|arm| matches!(arm, RecordedLaunchArm::Arm(_))))
+                launch_arms.get(&family.root).is_some_and(|arms| {
+                    arms.iter()
+                        .any(|arm| matches!(arm, RecordedLaunchArm::Arm(value) if value != "not_applicable"))
+                })
             })
             .map(|family| family.root.as_str())
             .collect()

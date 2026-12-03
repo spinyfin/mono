@@ -172,7 +172,7 @@ The load-bearing property is that what was in force for a run can be recovered f
 
 ### 2. Setting, reading and stopping an experiment
 
-An experiment is one entry in a new registry in `boss-feature-flags` (`key`, optional `lane`, flags it `requires`, and whether it splits) plus flags in the existing registry, category `experiments`:
+An experiment is one entry in a new registry in `boss-feature-flags` (`key`, optional `lane`, flags it `requires`, whether it splits, and `applicable_drivers`: all drivers or an explicit driver set) plus flags in the existing registry, category `experiments`:
 
 | Flag                | Default | Effect                                                                                                |
 | ------------------- | ------- | ----------------------------------------------------------------------------------------------------- |
@@ -196,6 +196,9 @@ The feature-flags README's safety contract is "Default ON unless the flag is kno
 - **Purity of the function.** As with `ConflictDeferralArm::assign`, the flags crate takes the flag values and a bucket and returns an arm. The work database computes the bucket. The flags crate gains no dependency.
 - **Stable.** The same family gets the same arm for as long as the flags stay put, at every launch and at every policy decision.
 - **Requirements.** An experiment whose required flag is off (for example `delta_rereview` without `review_batch_fanout`) resolves to off and records nothing.
+- **Driver-scoped applicability.** Every registered experiment declares its applicable drivers (either all drivers or an explicit set such as `["claude"]` for `claude_lean_environment`, `worker_autocompact`, and `investigation_routing`, or `["claude", "codex"]` for `blocking_waits`). A driver-specific experiment must only enrol and be compared on families whose first launched execution runs on an applicable driver:
+  - When a family's first launch runs on a driver outside the experiment's set, it does not draw a treatment or control arm; the launch records `not_applicable` for that key (never `control`), and later executions in that family inherit the same applicability from the family's first launched driver so multi-driver families stay consistent.
+  - Because the family's first launched driver determines enrolment, arms stay balanced within each applicable driver and families on unaffected drivers cannot add driver-mix noise to either arm.
 
 ### 4. Lanes: what may not run together
 
@@ -216,12 +219,12 @@ Experiments with no lane (a launch flag, a tool guard, a model choice for one ro
 
 ### 5. Recording: one more column in the launch record
 
-- **Column.** `work_executions.experiment_arms`, text: a JSON object from experiment key to `control`, `treatment` or `stopped`, keys sorted. `{}` means recorded and nothing was running. NULL means not recorded (before the migration).
+- **Column.** `work_executions.experiment_arms`, text: a JSON object from experiment key to `control`, `treatment`, `stopped` or `not_applicable`, keys sorted. `{}` means recorded and nothing was running. NULL means not recorded (before the migration).
 - **Writer.** One function that takes a struct (driver, model, effort, arm set) and writes them in one transaction. The existing four-argument function stays as a wrapper so its 39 call sites do not change.
-- **When.** At the same moment as the launch tuple, once per execution, from the arm set the runner resolved before it composed the prompt.
-- **What is recorded.** The family's arm for every experiment running at that launch, whether or not this run's own launch differs. A Grok run in a family treated by a Claude-only experiment records `treatment`. Each experiment's operator-doc row names the filters that isolate the runs it changes.
+- **When.** At the same moment as the launch tuple, once per execution, from the arm set the runner resolved once the launch driver was known and before it composed the prompt.
+- **What is recorded.** For every running experiment, the family's arm (`treatment` or `control`) when the family's first launched driver is in the experiment's applicable drivers, or `not_applicable` when the family's first launched driver is outside that set. Later executions of an applicable family (such as a Codex review guide for a Claude-first family) still record the family's arm so the family is not marked mixed, while driver-specific launch knobs only fire on the drivers they target.
 - **Sticky.** A later run of the same execution reuses the stored set, so the record stays true across a retry. An experiment that started after the first launch is not picked up by a later run.
-- **A stop rewrites the record.** With `<key>` off, a later run of an execution that recorded the key launches untreated, and the writer changes that key's value to `stopped`, whichever arm it held. Control is rewritten as well as treatment so that both arms lose such executions alike. This is the only update the writer makes after the first launch.
+- **A stop rewrites the record.** With `<key>` off, a later run of an execution that recorded `treatment` or `control` for the key launches untreated, and the writer changes that key's value to `stopped`, whichever enrolled arm it held. Control is rewritten as well as treatment so that both arms lose such executions alike; `not_applicable` stays `not_applicable` because the family was never enrolled. This is the only update the writer makes after the first launch.
 - **Knobs do not know about experiments.** The runner turns the arm set into plain options (a composer parameter, a launch-options value handed to the driver through a defaulted trait method). Drivers and the composer never see an experiment key, so adopting a treatment later is a change of a default.
 - **Policy decisions.** Code that decides something for a family (skip a re-review, admit a post-merge review) calls the same resolver with the same family id. Where the caller cannot reach the flag store (the merge poller, the work database) the arm is passed in, as the conflict-deferral arm is today.
 
@@ -229,7 +232,7 @@ Experiments with no lane (a launch flag, a tool guard, a model choice for one ro
 
 **Usage rows (entry "Usage dimensions for experiment arm and pipeline stage").**
 
-- A new dimension `experiment_arm`, and a new optional request field `experiment` naming which experiment it refers to. With the field set, each run has one value: `treatment`, `control`, `stopped`, `not_enrolled` or `not_recorded`. Without it, the value is the whole recorded set as one string, which shows every combination when two experiments overlap.
+- A new dimension `experiment_arm`, and a new optional request field `experiment` naming which experiment it refers to. With the field set, each run has one value: `treatment`, `control`, `stopped`, `not_applicable`, `not_enrolled` or `not_recorded`. Without it, the value is the whole recorded set as one string, which shows every combination when two experiments overlap.
 - The reply lists the experiments observed in the window with run counts and family counts per arm, so a picker is built from data and a new experiment needs no app change.
 - A new dimension `pipeline_stage`, classified by the engine from the execution kind, the review-batch member role and the task's provenance: filed work, review-finding revision, CI-fix revision, conflict revision, progression-minted work, post-merge follow-up, pre-merge review, review supervisor, post-merge review, review guide, and the remaining kinds by name. This is the investigation's stage table as a dimension.
 - Each run appears under exactly one value of each dimension, so group sums still add up to the window total and the app still adds nothing itself.
@@ -237,7 +240,7 @@ Experiments with no lane (a launch flag, a tool guard, a model choice for one ro
 
 **Per-run shape (entries "Per-run context shape…" and "Per-run tool-call classes…").** First-call context, peak context, compactions, rounds per run, tokens per round, and calls per run by class, per run and as engine-computed figures on every group. These are the mechanism checks: they show that a treatment did what it claims before anyone argues about the total.
 
-**Family outcomes (entry "PR-family outcomes report per experiment arm").** `boss cost experiment <key>` generalises `boss cost sol`. A family enrols at its first launched execution that records the key. A family in which another execution records a different arm or none, or any execution records `stopped`, is mixed: it is left out of the comparison and counted. Per arm: families, merged families, tokens per merged family, first-attempt CI pass rate, revisions per merged PR, review batches per PR, review findings per PR and post-merge follow-ups per merged PR. This is where the guardrails are read.
+**Family outcomes (entry "PR-family outcomes report per experiment arm").** `boss cost experiment <key>` generalises `boss cost sol`. A family enrols at its first launched execution that records the key. A driver-scoped experiment compares like with like: headline arms, the 15-family-per-arm comparability gate and treatment-minus-control deltas include only families whose first launched execution ran on an applicable driver. Families first launched on another driver — including historical families that drew an arm before driver-scoped enrolment existed — are filtered out at read time and counted in their own `not_applicable` bucket rather than as control or mixed. A family in which another execution records a different arm or none is mixed, and any execution recording `stopped` makes the family stopped; mixed, stopped, not-enrolled, not-applicable and not-recorded families are all left out of the arms and counted. Per-driver breakdown rows and per-driver treatment-minus-control deltas (gated on the same 15-family-per-arm threshold per driver) are emitted for all-driver experiments as well as multi-driver scoped experiments, so driver mix cannot masquerade as an effect. Per arm: families, merged families, tokens per merged family, first-attempt CI pass rate, revisions per merged PR, review batches per PR, review findings per PR and post-merge follow-ups per merged PR. This is where the guardrails are read.
 
 **Review yield (entry "Review yield report and Deep-criterion breakdown").** Findings by severity and category per review round and role, what passed the revision gate, and whether the resulting revision or follow-up changed code and merged. This is the guardrail for every review experiment and the "pull yield first" step the investigation asks for before R1 and R2.
 
