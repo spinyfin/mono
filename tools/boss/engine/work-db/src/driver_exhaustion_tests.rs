@@ -5,7 +5,7 @@ use crate::test_support::{
 };
 use boss_engine_driver::{ProviderLimitKind, ProviderLimitSignal};
 
-fn quota(reset: Option<i64>) -> ProviderLimitSignal {
+pub(super) fn quota(reset: Option<i64>) -> ProviderLimitSignal {
     ProviderLimitSignal {
         kind: ProviderLimitKind::QuotaExhausted,
         provider_message: "429: quota exhausted".into(),
@@ -13,11 +13,14 @@ fn quota(reset: Option<i64>) -> ProviderLimitSignal {
         retry_after_secs: None,
     }
 }
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     boss_engine_utils::epoch_time::now_epoch_secs()
 }
 
-fn quota_snapshot(observed: i64, windows: &[(f64, Option<i64>, bool)]) -> boss_protocol::DriverQuotaSnapshot {
+pub(super) fn quota_snapshot(
+    observed: i64,
+    windows: &[(f64, Option<i64>, bool)],
+) -> boss_protocol::DriverQuotaSnapshot {
     let windows = windows
         .iter()
         .enumerate()
@@ -206,7 +209,11 @@ fn quota_reads_preserve_failed_request_diagnostics_and_longer_holds() {
     assert!(!db.record_quota_snapshot(&healthy, observed + 2).unwrap());
     let row = &db.list_driver_exhaustion().unwrap()["agy"];
     assert_eq!(row.until_epoch_s, observed + 7200);
-    assert_eq!(row.provider_message, "429: quota exhausted");
+    assert_eq!(row.window_label.as_deref(), Some("Gemini Models: window 0"));
+    assert_eq!(
+        row.provider_message,
+        "Gemini Models: window 0 quota exhausted (100% used)"
+    );
     assert!(matches!(row.source, DriverExhaustionSource::FailedRun { .. }));
 }
 

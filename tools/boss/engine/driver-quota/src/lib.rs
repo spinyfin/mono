@@ -344,10 +344,11 @@ pub mod parse {
         }
 
         #[test]
-        fn claude_session_line_is_never_mistaken_for_the_weekly_one() {
+        fn claude_session_only_report_is_a_five_hour_window_not_weekly() {
             let report = "Current session: 4% used · resets Aug 19 at 3:40am (America/Chicago)\n";
             let outcome = parse_claude_usage_report(report, fixed_now_epoch_s());
             assert_eq!(reading(&outcome).window, DriverQuotaWindow::from_minutes(300));
+            assert_ne!(reading(&outcome).window, DriverQuotaWindow::Weekly);
             assert_eq!(reading(&outcome).windows.len(), 1);
         }
 

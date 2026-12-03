@@ -83,6 +83,9 @@ struct DriverQuotaReading: Equatable, Sendable {
     }
 
     func bindingWindow(now: Date, observedAtEpochS: Int) -> DriverQuotaLimit? {
+        // Keep the unknown-reset display fallback aligned with
+        // DRIVER_REPROBE_SECS in engine/work-db/src/driver_exhaustion.rs.
+        // This selects the highlighted reading; failed-request holds live in engine routing.
         let retry = observedAtEpochS + 15 * 60
         return displayWindows.filter {
             $0.appliesToDispatch && $0.exhausted(now: now)

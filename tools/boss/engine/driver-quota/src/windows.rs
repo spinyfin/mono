@@ -43,7 +43,10 @@ pub(crate) fn claude(report: &str, now: i64) -> DriverQuotaOutcome {
                 .id(label)
                 .label(label)
                 .maybe_model_group(group.map(str::to_owned))
-                .applies_to_dispatch(true)
+                // Only the default Sonnet/Opus table gates driver-wide routing.
+                .applies_to_dispatch(
+                    group.is_none_or(|g| matches!(g.to_ascii_lowercase().as_str(), "all models" | "sonnet" | "opus")),
+                )
                 .used_percent(used)
                 .window(window)
                 .maybe_resets_at_epoch_s(reset)
@@ -96,8 +99,14 @@ fn codex_windows(
     map_id: Option<&str>,
     windows: &mut Vec<DriverQuotaLimit>,
 ) -> Result<(), &'static str> {
-    let group = limits.get("limitId").and_then(|v| v.as_str()).or(map_id);
-    let group_label = limits.get("limitName").and_then(|v| v.as_str()).or(group);
+    // Legacy plan snapshots omit the id; the named plan copy is `codex`.
+    let group = limits
+        .get("limitId")
+        .and_then(|v| v.as_str())
+        .or(map_id)
+        .unwrap_or("codex");
+    let applies = group == "codex";
+    let group_label = limits.get("limitName").and_then(|v| v.as_str()).or(Some(group));
     for slot in ["primary", "secondary"] {
         let Some(value) = limits.get(slot).filter(|v| !v.is_null()) else {
             continue;
@@ -118,19 +127,19 @@ fn codex_windows(
             Some(v) => Some(v.as_i64().ok_or("Codex quota window had an invalid reset")?),
             None => None,
         };
-        let id = format!("{}:{slot}", group.unwrap_or("plan"));
+        let id = format!("{group}:{slot}");
         let limit = DriverQuotaLimit::builder()
             .id(id.clone())
             .label(slot)
             .maybe_model_group(group_label.map(str::to_owned))
-            .applies_to_dispatch(true)
+            .applies_to_dispatch(applies)
             .used_percent(used)
             .window(DriverQuotaWindow::from_minutes(minutes))
             .maybe_resets_at_epoch_s(reset)
             .source(SOURCE_CODEX)
             .build();
         if let Some(existing) = windows.iter().find(|w| w.id == id) {
-            if existing != &limit {
+            if !same_quota(existing, &limit) {
                 return Err("Codex reported conflicting copies of a quota window");
             }
         } else {
@@ -147,19 +156,19 @@ fn codex_windows(
             .get("resetsAt")
             .and_then(|v| v.as_i64())
             .ok_or("Codex individual limit had no reset")?;
-        let id = format!("{}:individual", group.unwrap_or("plan"));
+        let id = format!("{group}:individual");
         let window = DriverQuotaLimit::builder()
             .id(id.clone())
             .label("Individual spending limit")
             .maybe_model_group(group_label.map(str::to_owned))
-            .applies_to_dispatch(true)
+            .applies_to_dispatch(applies)
             .used_percent(100.0 - remaining)
             .window(DriverQuotaWindow::Other { minutes: 0 })
             .resets_at_epoch_s(reset)
             .source(SOURCE_CODEX)
             .build();
         if let Some(existing) = windows.iter().find(|w| w.id == id) {
-            if existing != &window {
+            if !same_quota(existing, &window) {
                 return Err("Codex reported conflicting copies of an individual limit");
             }
         } else {
@@ -169,6 +178,66 @@ fn codex_windows(
     Ok(())
 }
 
+fn same_quota(a: &DriverQuotaLimit, b: &DriverQuotaLimit) -> bool {
+    a.used_percent == b.used_percent && a.window == b.window && a.resets_at_epoch_s == b.resets_at_epoch_s
+}
+
 fn malformed(reason: &str) -> DriverQuotaOutcome {
     unavailable(DriverQuotaFailureKind::Unparseable, reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opt_in_claude_windows_do_not_gate_default_models() {
+        let DriverQuotaOutcome::Reading(reading) = claude(
+            "Current session: 0% used\nCurrent week (all models): 0% used\nCurrent week (Sonnet): 5% used\nCurrent week (Fable): 100% used",
+            100,
+        ) else {
+            panic!("expected reading")
+        };
+        assert_eq!(
+            reading
+                .windows
+                .iter()
+                .map(|w| w.applies_to_dispatch)
+                .collect::<Vec<_>>(),
+            vec![true, true, true, false]
+        );
+        assert!(
+            !reading
+                .windows
+                .iter()
+                .any(|w| w.applies_to_dispatch && w.exhausted_at(100))
+        );
+    }
+
+    #[test]
+    fn codex_plan_copies_ignore_metadata_and_other_limits_are_display_only() {
+        for with_id in [false, true] {
+            let mut plan = serde_json::json!({"limitName":"Codex plan", "primary":{"usedPercent":5,"windowDurationMins":300,"resetsAt":1000}});
+            if with_id {
+                plan["limitId"] = "codex".into();
+            }
+            let outcome = codex(&serde_json::json!({
+                "rateLimits":plan,
+                "rateLimitsByLimitId":{
+                    "codex":{"primary":{"usedPercent":5,"windowDurationMins":300,"resetsAt":1000}},
+                    "other":{"primary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":9000}}
+                }
+            }));
+            let DriverQuotaOutcome::Reading(reading) = outcome else {
+                panic!("expected reading: {outcome:?}")
+            };
+            assert_eq!(reading.windows.len(), 2);
+            assert!(
+                !reading
+                    .windows
+                    .iter()
+                    .any(|w| w.applies_to_dispatch && w.exhausted_at(100))
+            );
+        }
+    }
 }
