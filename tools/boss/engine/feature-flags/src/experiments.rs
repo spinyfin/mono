@@ -1850,6 +1850,12 @@ mod tests {
     #[test]
     fn review_guide_single_call_honours_split_and_stop_independently() {
         let (_tmp, store) = store();
+        assert_eq!(
+            store.experiment_state(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT),
+            ExperimentState::Off
+        );
+        assert!(!store.is_enabled(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT));
+        assert!(store.is_enabled(REVIEW_GUIDE_SINGLE_CALL_AB_SPLIT_FLAG));
         store.set(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT, true).unwrap();
         assert_eq!(
             store.experiment_state(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT),
