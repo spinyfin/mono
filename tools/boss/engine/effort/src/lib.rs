@@ -338,6 +338,12 @@ pub struct SpawnConfig {
     /// produced this config does not run experiments, which leaves the launch
     /// record's arms "not recorded".
     pub experiment_arms: Option<String>,
+    /// Sorted keys of registered experiments whose run-level predicate this
+    /// launch matched (evaluated against un-overridden launch inputs,
+    /// independent of arm, so both treatment and control runs are tagged).
+    /// `Some(vec![])` records that predicates were evaluated and none matched;
+    /// `None` leaves `work_runs.experiment_matches` NULL.
+    pub matched_experiments: Option<Vec<String>>,
 }
 
 impl SpawnConfig {
@@ -778,6 +784,7 @@ pub fn resolve_spawn_config_in(
         driver_source,
         prompt_addendum: effort_level.and_then(|l| (menu.prompt_addendum_for_level)(l)),
         experiment_arms: None,
+        matched_experiments: None,
     })
 }
 
@@ -1547,6 +1554,7 @@ mod tests {
                     driver_source: DriverResolutionSource::EngineDefault,
                     prompt_addendum: None,
                     experiment_arms: None,
+                    matched_experiments: None,
                 };
                 let inv = cfg.claude_invocation(non_opus_auto_mode, None);
                 assert!(
@@ -1575,6 +1583,7 @@ mod tests {
                 driver_source: DriverResolutionSource::EngineDefault,
                 prompt_addendum: None,
                 experiment_arms: None,
+                matched_experiments: None,
             };
             let inv = cfg.claude_invocation(false, None);
             assert!(
@@ -1602,6 +1611,7 @@ mod tests {
                 driver_source: DriverResolutionSource::EngineDefault,
                 prompt_addendum: None,
                 experiment_arms: None,
+                matched_experiments: None,
             };
             let inv = cfg.claude_invocation(true, None);
             assert!(
@@ -1663,6 +1673,7 @@ mod tests {
                     driver_source: DriverResolutionSource::EngineDefault,
                     prompt_addendum: None,
                     experiment_arms: None,
+                    matched_experiments: None,
                 };
                 let inv = cfg.claude_invocation(non_opus_auto_mode, None);
                 assert!(

@@ -384,6 +384,13 @@ pub struct ExperimentListEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub applicable_drivers: Vec<String>,
+    /// Pipeline stage this experiment targets (`ExperimentFocus::primary_stage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_stage: Option<String>,
+    /// Human-readable run-level predicate label when the experiment targets a
+    /// subset of runs within [`Self::primary_stage`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_predicate_label: Option<String>,
 }
 
 impl ExperimentListEntry {
@@ -396,6 +403,50 @@ impl ExperimentListEntry {
             other => other.to_owned(),
         }
     }
+}
+
+/// Per-run figures for an experiment's affected pipeline stage (narrowed by any
+/// declared run-level predicate) across one arm or driver cohort.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct AffectedStageRunStats {
+    /// The affected pipeline stage (`ExperimentOutcomes::primary_stage`).
+    pub stage: String,
+    /// Human-readable run-level predicate label when the experiment narrows
+    /// the stage to a subset of runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate_label: Option<String>,
+    /// Total runs matching the affected stage/predicate across qualifying
+    /// families in this cohort (open and merged).
+    pub runs: u64,
+    /// Of [`Self::runs`], those with at least one recorded token category.
+    pub runs_measured: u64,
+    /// Of [`Self::runs`], those with no recorded token data (excluded from
+    /// mean and median, never priced as zero).
+    pub runs_unmeasured: u64,
+    /// Mean total tokens per measured affected run; `None` when
+    /// `runs_measured == 0`.
+    #[serde(default)]
+    pub mean_tokens_per_run: Option<f64>,
+    /// Median total tokens per measured affected run; `None` when
+    /// `runs_measured == 0`.
+    #[serde(default)]
+    pub median_tokens_per_run: Option<f64>,
+    /// Affected runs per qualifying family (`runs / qualifying_families`);
+    /// `None` when `qualifying_families == 0`.
+    #[serde(default)]
+    pub runs_per_qualifying_family: Option<f64>,
+}
+
+/// Treatment-minus-control deltas for [`AffectedStageRunStats`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+pub struct AffectedStageRunDeltas {
+    #[serde(default)]
+    pub mean_tokens_per_run: Option<f64>,
+    #[serde(default)]
+    pub median_tokens_per_run: Option<f64>,
+    #[serde(default)]
+    pub runs_per_qualifying_family: Option<f64>,
 }
 
 /// Tokens one pipeline stage spent over the merged families of a set, up to
@@ -422,8 +473,26 @@ pub struct StageTokens {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct FamilyOutcomeMetrics {
-    /// PR families in the set (an open PR counts).
+    /// PR families in the set (an open PR counts). When
+    /// [`ExperimentOutcomes::reached_stage`] is `true`, this is the count of
+    /// qualifying families; [`Self::enrolled_families`] records the total
+    /// enrolled count before the restriction.
     pub families: u64,
+    /// Total enrolled families in this arm/driver cohort before any
+    /// reached-stage restriction. Present for experiment comparisons with a
+    /// registered primary stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolled_families: Option<u64>,
+    /// Families in this arm/driver cohort that have at least one run in the
+    /// experiment's affected stage (or matching its declared run-level
+    /// predicate). Present for experiment comparisons with a registered primary
+    /// stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualifying_families: Option<u64>,
+    /// Per-run figures for the experiment's affected stage/predicate across
+    /// qualifying families in this cohort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_stage_runs: Option<AffectedStageRunStats>,
     /// Families whose PR has merged.
     pub merged_families: u64,
     /// Share of families whose PR has merged (`merged_families / families`);
@@ -580,6 +649,10 @@ pub struct ExperimentOutcomeDeltas {
     #[serde(default)]
     #[builder(default)]
     pub stage_tokens: Vec<StageTokensDelta>,
+    /// Treatment-minus-control per-run deltas for the experiment's affected
+    /// stage/predicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_stage_runs: Option<AffectedStageRunDeltas>,
 }
 
 /// Treatment-minus-control tokens per merged family for one pipeline stage.
@@ -643,6 +716,16 @@ pub struct ExperimentOutcomes {
     /// key. Its tokens delta leads [`ExperimentOutcomeDeltas::stage_tokens`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_stage: Option<String>,
+    /// Human-readable label of the experiment's declared run-level predicate,
+    /// when it narrows [`Self::primary_stage`] to a subset of runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_predicate_label: Option<String>,
+    /// `true` when every metric, per-driver row, and the comparability gate
+    /// were restricted to families that reached [`Self::primary_stage`] (or
+    /// matched its declared run-level predicate).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub reached_stage: bool,
     /// Driver slugs this experiment applies to; empty when all drivers apply
     /// or no experiment is selected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -742,13 +825,14 @@ mod experiment_outcomes_wire_tests {
                     experiment: None,
                     since_epoch_s: None,
                     until_epoch_s: None,
+                    reached_stage: false,
                 }
             ),
             "unexpected request: {req:?}"
         );
 
         let windowed: FrontendRequest = serde_json::from_str(
-            r#"{"type":"get_experiment_outcomes","experiment":"batched_search","since_epoch_s":100,"until_epoch_s":200}"#,
+            r#"{"type":"get_experiment_outcomes","experiment":"batched_search","since_epoch_s":100,"until_epoch_s":200,"reached_stage":true}"#,
         )
         .unwrap();
         match windowed {
@@ -756,10 +840,12 @@ mod experiment_outcomes_wire_tests {
                 experiment,
                 since_epoch_s,
                 until_epoch_s,
+                reached_stage,
             } => {
                 assert_eq!(experiment.as_deref(), Some("batched_search"));
                 assert_eq!(since_epoch_s, Some(100));
                 assert_eq!(until_epoch_s, Some(200));
+                assert!(reached_stage);
             }
             other => panic!("unexpected request: {other:?}"),
         }

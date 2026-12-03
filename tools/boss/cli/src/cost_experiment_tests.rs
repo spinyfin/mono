@@ -1,0 +1,384 @@
+use super::*;
+
+fn measurement(runs_total: u32, runs_measured: u32, total_tokens: i64) -> CostMeasurement {
+    CostMeasurement::builder()
+        .agent_active_ms(0)
+        .estimated_usd_partial(false)
+        .runs_measured(runs_measured)
+        .runs_total(runs_total)
+        .runs_unmeasured(runs_total - runs_measured)
+        .runs_zero(0)
+        .total_tokens(total_tokens)
+        .maybe_input_tokens((runs_measured > 0).then_some(total_tokens))
+        .build()
+}
+
+fn outcome_metrics(families: u64, merged: u64, tokens: Option<f64>) -> boss_protocol::FamilyOutcomeMetrics {
+    boss_protocol::FamilyOutcomeMetrics::builder()
+        .families(families)
+        .merged_families(merged)
+        .maybe_merge_rate((families > 0).then(|| merged as f64 / families as f64))
+        .ci_observed_families(families)
+        .first_attempt_ci_passes(families / 2)
+        .ci_fix_loops(families)
+        .revisions_before_merge(0)
+        .revisions(families * 2)
+        .review_batches(0)
+        .review_findings(0)
+        .post_merge_followups(0)
+        .merged_cost(measurement(0, 0, 0))
+        .maybe_first_attempt_ci_pass_rate((families > 0).then_some(0.5))
+        .maybe_ci_fix_loops_per_family((families > 0).then_some(1.0))
+        .maybe_median_ci_fix_loops_per_family((families > 0).then_some(1.0))
+        .maybe_median_time_to_merge_secs((merged > 0).then_some(900.0))
+        .maybe_median_time_to_ready_secs((families > 0).then_some(600.0))
+        .maybe_revisions_per_family((families > 0).then_some(2.0))
+        .maybe_revisions_per_merged_pr((merged > 0).then_some(1.5))
+        .maybe_tokens_per_merged_family(tokens)
+        .maybe_median_tokens_per_merged_family(tokens.map(|tokens| tokens / 2.0))
+        .maybe_trimmed_mean_tokens_per_merged_family(tokens.map(|tokens| tokens * 0.75))
+        .stage_tokens(
+            tokens
+                .map(|tokens| {
+                    vec![boss_protocol::StageTokens {
+                        stage: "filed_work".to_owned(),
+                        total_tokens: tokens as u64,
+                        mean_tokens_per_merged_family: Some(tokens),
+                        median_tokens_per_merged_family: Some(tokens / 2.0),
+                    }]
+                })
+                .unwrap_or_default(),
+        )
+        .merged_families_tokens_unmeasured(if tokens.is_none() { merged } else { 0 })
+        .maybe_output_tokens_per_merged_family(tokens.map(|t| (t * 0.05).round()))
+        .merged_families_output_tokens_unmeasured(if tokens.is_none() { merged } else { 0 })
+        .maybe_cache_read_tokens_per_merged_family(tokens.map(|t| (t * 0.80).round()))
+        .merged_families_cache_read_tokens_unmeasured(if tokens.is_none() { merged } else { 0 })
+        .build()
+}
+
+fn experiment_report(experiment: Option<&str>, master: bool) -> boss_protocol::ExperimentOutcomesReport {
+    let entry = |key: &str, state: &str| {
+        boss_protocol::ExperimentListEntry::builder()
+            .key(key)
+            .state(state)
+            .splits(true)
+    };
+    boss_protocol::ExperimentOutcomesReport {
+        master_switch_on: master,
+        experiments: vec![
+            entry("batched_search", "split").lane("worker_prompt").build(),
+            entry("delta_rereview", "waiting")
+                .lane("pre_merge_review")
+                .requires(vec!["review_batch_fanout".into()])
+                .waiting_on(vec!["review_batch_fanout".into()])
+                .build(),
+            entry("slim_worker_brief", "held")
+                .lane("worker_prompt")
+                .held_by("batched_search")
+                .build(),
+            entry("min_review_changed_lines", "off").build(),
+        ],
+        outcomes: boss_protocol::ExperimentOutcomes::builder()
+            .maybe_experiment(experiment.map(str::to_owned))
+            .arms(vec![boss_protocol::ArmOutcomes {
+                arm: if experiment.is_some() { "treatment" } else { "all" }.to_owned(),
+                outcomes: outcome_metrics(10, 4, Some(1_234_567.0)),
+                by_driver: vec![
+                    boss_protocol::DriverOutcomes {
+                        driver: "claude".to_owned(),
+                        outcomes: outcome_metrics(6, 2, Some(100.0)),
+                    },
+                    boss_protocol::DriverOutcomes {
+                        driver: "codex".to_owned(),
+                        outcomes: outcome_metrics(4, 2, None),
+                    },
+                ],
+            }])
+            .mixed_families(3)
+            .stopped_families(1)
+            .not_enrolled_families(5)
+            .not_applicable_families(4)
+            .not_recorded_families(2)
+            .comparable(false)
+            .min_comparable_families(15)
+            .maybe_not_comparable_reason(
+                experiment.map(|_| "treatment has 10 families and control has 0 families; need 15 per arm".to_owned()),
+            )
+            .notes(vec!["A note.".to_owned()])
+            .build(),
+    }
+}
+
+#[test]
+fn the_experiment_listing_names_each_state_and_what_it_waits_on() {
+    let lines = experiment_outcome_lines(
+        &experiment_report(Some("batched_search"), true),
+        &resolve_display_tz(true),
+    )
+    .join("\n");
+    assert!(lines.contains("`token_experiments` is on"), "{lines}");
+    assert!(
+        lines.contains("batched_search") && lines.contains("split  (lane worker_prompt, splits)"),
+        "{lines}"
+    );
+    assert!(lines.contains("waiting on review_batch_fanout"), "{lines}");
+    assert!(lines.contains("held by batched_search"), "{lines}");
+    assert!(
+        lines.contains("min_review_changed_lines  off  (no lane, splits)"),
+        "{lines}"
+    );
+}
+
+#[test]
+fn a_switched_off_master_is_said_before_anything_else_is() {
+    let lines = experiment_outcome_lines(&experiment_report(None, false), &resolve_display_tz(true));
+    assert!(lines[0].contains("is off: every experiment is off"), "{}", lines[0]);
+}
+
+#[test]
+fn an_experiment_prints_each_arm_by_driver_and_what_was_left_out() {
+    let lines = experiment_outcome_lines(
+        &experiment_report(Some("batched_search"), true),
+        &resolve_display_tz(true),
+    );
+    let text = lines.join("\n");
+    assert!(text.contains("Outcomes of batched_search:"), "{text}");
+    assert!(
+        text.contains("treatment: 10 families, 4 merged (40.0%); first CI passes 5/10 (50.0%); CI-fix loops/family 1.00 (median 1.00); median time to merge 15m; median time to ready 10m; revisions/family 2.00; revisions/merged PR 1.50"),
+        "{text}"
+    );
+    assert!(text.contains("tokens/merged family 1,234,567"), "{text}");
+    assert!(text.contains("(median 617,284, trimmed mean 925,925)"), "{text}");
+    assert!(text.contains("output tokens/merged family 61,728"), "{text}");
+    assert!(text.contains("cache-read tokens/merged family 987,654"), "{text}");
+    assert!(
+        text.contains("tokens/merged family by stage: filed_work 1,234,567 (median 617,284)"),
+        "{text}"
+    );
+    assert!(text.contains("first launch on claude: 6 families"), "{text}");
+    assert!(
+        text.contains("Not comparable: treatment has 10 families and control has 0 families; need 15 per arm."),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Left out: 3 mixed families, 1 stopped family, 5 not enrolled, 4 not applicable, 2 not recorded."
+        ),
+        "{text}"
+    );
+    // A family count with nothing to divide by is unknown, never 0.00.
+    assert!(text.contains("review batches/PR unknown"), "{text}");
+    // Merged families with no measured cost say so beside the figure.
+    assert!(
+        text.contains("tokens/merged family unknown (2 merged unmeasured)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("output tokens/merged family unknown (2 merged unmeasured)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("cache-read tokens/merged family unknown (2 merged unmeasured)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
+    let mut report = experiment_report(Some("batched_search"), true);
+    report.outcomes.since_epoch_s = Some(1_790_035_200);
+    report.outcomes.until_epoch_s = Some(1_790_121_600);
+    report.outcomes.comparable = true;
+    report.outcomes.not_comparable_reason = None;
+    report.outcomes.primary_stage = Some("filed_work".to_owned());
+    report.outcomes.deltas = Some(
+        boss_protocol::ExperimentOutcomeDeltas::builder()
+            .merge_rate(0.125)
+            .first_attempt_ci_pass_rate(-0.05)
+            .ci_fix_loops_per_family(-0.5)
+            .median_ci_fix_loops_per_family(-1.0)
+            .median_time_to_merge_secs(-400.0)
+            .median_time_to_ready_secs(-300.0)
+            .revisions_per_family(-0.25)
+            .revisions_per_merged_pr(-0.5)
+            .review_batches_per_pr(0.0)
+            .review_findings_per_pr(-1.25)
+            .post_merge_followups_per_merged_pr(-0.1)
+            .tokens_per_merged_family(-250_000.0)
+            .median_tokens_per_merged_family(-300_000.0)
+            .trimmed_mean_tokens_per_merged_family(-280_000.0)
+            .output_tokens_per_merged_family(-15_000.0)
+            .cache_read_tokens_per_merged_family(-210_000.0)
+            .stage_tokens(vec![
+                boss_protocol::StageTokensDelta {
+                    stage: "filed_work".to_owned(),
+                    mean_tokens_per_merged_family: Some(-200_000.0),
+                    median_tokens_per_merged_family: Some(-250_000.0),
+                },
+                boss_protocol::StageTokensDelta {
+                    stage: "pre_merge_review".to_owned(),
+                    mean_tokens_per_merged_family: Some(-50_000.0),
+                    median_tokens_per_merged_family: None,
+                },
+            ])
+            .build(),
+    );
+    report.outcomes.by_driver = vec![
+        boss_protocol::DriverComparison {
+            driver: "claude".to_owned(),
+            comparable: true,
+            not_comparable_reason: None,
+            deltas: Some(
+                boss_protocol::ExperimentOutcomeDeltas::builder()
+                    .merge_rate(0.10)
+                    .tokens_per_merged_family(-100_000.0)
+                    .build(),
+            ),
+        },
+        boss_protocol::DriverComparison {
+            driver: "codex".to_owned(),
+            comparable: false,
+            not_comparable_reason: Some("control has 2 families; need 15".to_owned()),
+            deltas: None,
+        },
+    ];
+    report.outcomes.applicable_drivers = vec!["claude".to_owned(), "codex".to_owned()];
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(text.contains("Applicable drivers: claude, codex"), "{text}");
+    assert!(text.contains("Window:"), "{text}");
+    assert!(
+        text.contains(
+            "Delta (treatment - control): merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; median time to ready -5m; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10; tokens/merged family -250,000 (median -300,000, trimmed mean -280,000); output tokens/merged family -15,000; cache-read tokens/merged family -210,000"
+        ),
+        "{text}"
+    );
+    // The experiment's own stage leads, ahead of the whole-family deltas.
+    let primary = text
+        .find("Primary stage filed_work (treatment - control): tokens/merged family -200,000 (median -250,000)")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(primary < text.find("Delta (treatment - control)").unwrap(), "{text}");
+    assert!(
+        text.contains(
+            "Delta by stage, tokens/merged family: filed_work -200,000 (median -250,000); pre_merge_review -50,000 (median unknown)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("first launch on claude: Delta (treatment - control): merge rate +10.0pp"),
+        "{text}"
+    );
+    assert!(
+        text.contains("first launch on codex: Not comparable: control has 2 families; need 15."),
+        "{text}"
+    );
+}
+
+#[test]
+fn reached_stage_prints_cohort_qualifying_counts_and_affected_stage_run_stats() {
+    let mut report = experiment_report(Some("ci_fix_standard_tier"), true);
+    report.outcomes.primary_stage = Some("ci_fix_revision".to_owned());
+    report.outcomes.run_predicate_label = Some("CI-fix revision with no failing check attached".to_owned());
+    report.outcomes.reached_stage = true;
+    report.outcomes.comparable = true;
+    report.outcomes.not_comparable_reason = None;
+    report.outcomes.arms[0].outcomes.families = 18;
+    report.outcomes.arms[0].outcomes.enrolled_families = Some(42);
+    report.outcomes.arms[0].outcomes.qualifying_families = Some(18);
+    report.outcomes.arms[0].outcomes.affected_stage_runs = Some(
+        boss_protocol::AffectedStageRunStats::builder()
+            .stage("ci_fix_revision")
+            .predicate_label("CI-fix revision with no failing check attached")
+            .runs(27)
+            .runs_measured(25)
+            .runs_unmeasured(2)
+            .mean_tokens_per_run(400_000.0)
+            .median_tokens_per_run(350_000.0)
+            .runs_per_qualifying_family(1.5)
+            .build(),
+    );
+    report.outcomes.deltas = Some(
+        boss_protocol::ExperimentOutcomeDeltas::builder()
+            .affected_stage_runs(
+                boss_protocol::AffectedStageRunDeltas::builder()
+                    .mean_tokens_per_run(-150_000.0)
+                    .median_tokens_per_run(-120_000.0)
+                    .runs_per_qualifying_family(-0.25)
+                    .build(),
+            )
+            .build(),
+    );
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        text.contains(
+            "Cohort: families matching CI-fix revision with no failing check attached (stage ci_fix_revision)"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("treatment: 18 of 42 enrolled families"), "{text}");
+    assert!(
+        text.contains("affected stage ci_fix_revision (CI-fix revision with no failing check attached) runs: 27 (25/27 measured); mean tokens/run 400,000; median tokens/run 350,000; runs/qualifying family 1.50"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Affected stage ci_fix_revision per run (treatment - control): mean tokens/run -150,000; median tokens/run -120,000; runs/qualifying family -0.25"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_all_families_figure_has_no_exclusion_or_comparability_line() {
+    let text = experiment_outcome_lines(&experiment_report(None, true), &resolve_display_tz(true)).join("\n");
+    assert!(text.contains("Outcomes of every PR family:"), "{text}");
+    assert!(text.contains("  all: 10 families"), "{text}");
+    assert!(!text.contains("Left out"), "{text}");
+    assert!(!text.contains("Not comparable"), "{text}");
+    assert!(!text.contains("Delta"), "{text}");
+}
+
+#[test]
+fn resolve_optional_window_handles_all_time_one_sided_and_rejects_reversed() {
+    assert_eq!(resolve_optional_window(None, None).unwrap(), (None, None));
+    let (since, until) = resolve_optional_window(Some("2026-07-01T00:00:00Z"), None).unwrap();
+    assert!(since.is_some());
+    assert_eq!(until, None);
+    let (since, until) = resolve_optional_window(None, Some("2026-07-02T00:00:00Z")).unwrap();
+    assert_eq!(since, None);
+    assert!(until.is_some());
+    let err = resolve_optional_window(Some("2026-07-02T00:00:00Z"), Some("2026-07-01T00:00:00Z")).unwrap_err();
+    assert!(err.to_string().contains("--until must be after --since"), "{err:?}");
+}
+
+#[test]
+fn cost_experiment_args_parse_optional_key_window_and_reached_stage_flags() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Exp {
+        #[command(flatten)]
+        args: CostExperimentArgs,
+    }
+    let bare = Exp::try_parse_from(["experiment"]).unwrap().args;
+    assert_eq!(bare.key, None);
+    assert_eq!(bare.since, None);
+    assert_eq!(bare.until, None);
+    assert!(!bare.utc);
+    assert!(!bare.reached_stage);
+
+    let full = Exp::try_parse_from([
+        "experiment",
+        "ci_fix_standard_tier",
+        "--since",
+        "7d",
+        "--until",
+        "1d",
+        "--utc",
+        "--reached-stage",
+    ])
+    .unwrap()
+    .args;
+    assert_eq!(full.key.as_deref(), Some("ci_fix_standard_tier"));
+    assert_eq!(full.since.as_deref(), Some("7d"));
+    assert_eq!(full.until.as_deref(), Some("1d"));
+    assert!(full.utc);
+    assert!(full.reached_stage);
+}

@@ -89,19 +89,30 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var stateLabel: String
     var stateTone: ExperimentStateTone
     var masterSwitchOff: Bool
+    var primaryStage: String? = nil
+    var runPredicateLabel: String? = nil
+    var reachedStage: Bool = false
     var treatmentFamilies: UInt64?
+    var treatmentEnrolledFamilies: UInt64? = nil
+    var treatmentQualifyingFamilies: UInt64? = nil
     var controlFamilies: UInt64?
+    var controlEnrolledFamilies: UInt64? = nil
+    var controlQualifyingFamilies: UInt64? = nil
     var excluded: ExperimentExcludedCounts?
     var excludedNotApplicableReason: String? = nil
     var usageSubtitle: String
     var usageRows: [ExperimentComparisonRow]
     var usageWarnings: [String]
+    var affectedStageRunSubtitle: String? = nil
+    var affectedStageRunRows: [ExperimentComparisonRow] = []
     var outcomeSubtitle: String
     var outcomeRows: [ExperimentComparisonRow]
     var comparable: Bool
     var showDeltaColumn: Bool
     var notComparableReason: String?
     var supportsDriverSplit: Bool
+    var availableDrivers: [String] = []
+    var selectedDriverFilter: String? = nil
     var driverBreakdowns: [ExperimentDriverComparison]
     var supportsOverTimeTrend: Bool
     var notes: [String]
@@ -364,7 +375,8 @@ enum ExperimentComparisonBuilder {
         key: String,
         usageReport: TokenUsageRowsReport?,
         outcomesReport: ExperimentOutcomesReport?,
-        estimateUsd: Bool
+        estimateUsd: Bool,
+        driverFilter: String? = nil
     ) -> ExperimentComparisonSnapshot {
         let entry = outcomesReport?.experiments.first(where: { $0.key == key })
         let masterSwitchOn = outcomesReport?.masterSwitchOn ?? true
@@ -377,8 +389,59 @@ enum ExperimentComparisonBuilder {
         let matchedOutcomes = outcomes?.experiment == key ? outcomes : nil
         let treatmentOutcomeArm = matchedOutcomes?.arms.first(where: { $0.arm == "treatment" })
         let controlOutcomeArm = matchedOutcomes?.arms.first(where: { $0.arm == "control" })
-        let treatmentMetrics = treatmentOutcomeArm?.outcomes
-        let controlMetrics = controlOutcomeArm?.outcomes
+        let applicableDrivers = matchedOutcomes?.applicableDrivers ?? entry?.applicableDrivers ?? []
+        let primaryStage = matchedOutcomes?.primaryStage ?? entry?.primaryStage
+        let runPredicateLabel = matchedOutcomes?.runPredicateLabel ?? entry?.runPredicateLabel
+        let reachedStage = matchedOutcomes?.reachedStage ?? false
+
+        let availableDrivers = Array(
+            Set(applicableDrivers)
+                .union((treatmentOutcomeArm?.byDriver ?? []).map(\.driver))
+                .union((controlOutcomeArm?.byDriver ?? []).map(\.driver))
+        ).sorted()
+        let activeDriver = driverFilter.flatMap { availableDrivers.contains($0) ? $0 : nil }
+
+        let treatmentMetrics: FamilyOutcomeMetrics?
+        let controlMetrics: FamilyOutcomeMetrics?
+        let comparable: Bool
+        let deltas: ExperimentOutcomeDeltas?
+        let notComparableReason: String?
+        if let activeDriver {
+            let emptyCohort = FamilyOutcomeMetrics(
+                families: 0,
+                enrolledFamilies: primaryStage != nil ? 0 : nil,
+                qualifyingFamilies: primaryStage != nil ? 0 : nil,
+                affectedStageRuns: primaryStage.map {
+                    AffectedStageRunStats(stage: $0, predicateLabel: runPredicateLabel)
+                }
+            )
+            treatmentMetrics = treatmentOutcomeArm.map { arm in
+                arm.byDriver.first(where: { $0.driver == activeDriver })?.outcomes ?? emptyCohort
+            }
+            controlMetrics = controlOutcomeArm.map { arm in
+                arm.byDriver.first(where: { $0.driver == activeDriver })?.outcomes ?? emptyCohort
+            }
+            let driverComparison = matchedOutcomes?.byDriver.first(where: { $0.driver == activeDriver })
+            comparable = driverComparison?.comparable ?? false
+            deltas = comparable ? driverComparison?.deltas : nil
+            if matchedOutcomes != nil, !comparable {
+                notComparableReason = driverComparison?.notComparableReason
+                    ?? "Sample size threshold not reached."
+            } else {
+                notComparableReason = nil
+            }
+        } else {
+            treatmentMetrics = treatmentOutcomeArm?.outcomes
+            controlMetrics = controlOutcomeArm?.outcomes
+            comparable = matchedOutcomes?.comparable ?? false
+            deltas = comparable ? matchedOutcomes?.deltas : nil
+            if matchedOutcomes != nil, !comparable {
+                notComparableReason = matchedOutcomes?.notComparableReason
+                    ?? "Sample size threshold not reached."
+            } else {
+                notComparableReason = nil
+            }
+        }
 
         let usage = buildUsageRows(
             key: key,
@@ -386,20 +449,25 @@ enum ExperimentComparisonBuilder {
             estimateUsd: estimateUsd
         )
 
-        let comparable = matchedOutcomes?.comparable ?? false
-        let deltas = comparable ? matchedOutcomes?.deltas : nil
+        let affectedStageRuns = buildAffectedStageRunSection(
+            treatment: treatmentMetrics?.affectedStageRuns,
+            control: controlMetrics?.affectedStageRuns,
+            deltas: deltas?.affectedStageRuns,
+            hasDeltas: deltas != nil
+        )
+
         let outcomeRows = buildOutcomeRows(
             treatment: treatmentMetrics,
             control: controlMetrics,
             deltas: deltas,
-            primaryStage: matchedOutcomes?.primaryStage
+            primaryStage: primaryStage
         )
 
         let driverBreakdowns = buildDriverBreakdowns(
             treatment: treatmentOutcomeArm?.byDriver ?? [],
             control: controlOutcomeArm?.byDriver ?? [],
             comparisons: matchedOutcomes?.byDriver ?? [],
-            primaryStage: matchedOutcomes?.primaryStage
+            primaryStage: primaryStage
         )
 
         let excluded: ExperimentExcludedCounts? = matchedOutcomes.map {
@@ -412,19 +480,23 @@ enum ExperimentComparisonBuilder {
             )
         }
 
-        let applicableDrivers = matchedOutcomes?.applicableDrivers ?? entry?.applicableDrivers ?? []
-        let outcomeSubtitle = if applicableDrivers.isEmpty {
+        var scopeNotes: [String] = []
+        if reachedStage, let primaryStage {
+            if let runPredicateLabel {
+                scopeNotes.append("cohort: \(runPredicateLabel) (stage \(primaryStage))")
+            } else {
+                scopeNotes.append("cohort: families that reached \(primaryStage)")
+            }
+        }
+        if let activeDriver {
+            scopeNotes.append("first driver: \(TokenUsageFormatter.experimentDriverLabel(activeDriver))")
+        } else if !applicableDrivers.isEmpty {
+            scopeNotes.append("applicable drivers: \(applicableDrivers.joined(separator: ", "))")
+        }
+        let outcomeSubtitle = if scopeNotes.isEmpty {
             "Per-family outcomes from first launch to merge over the selected time range."
         } else {
-            "Per-family outcomes from first launch to merge over the selected time range (applicable drivers: \(applicableDrivers.joined(separator: ", ")))."
-        }
-
-        let notComparableReason: String?
-        if matchedOutcomes != nil, !comparable {
-            notComparableReason = matchedOutcomes?.notComparableReason
-                ?? "Sample size threshold not reached."
-        } else {
-            notComparableReason = nil
+            "Per-family outcomes from first launch to merge over the selected time range (\(scopeNotes.joined(separator: " · ")))."
         }
 
         return ExperimentComparisonSnapshot(
@@ -435,19 +507,32 @@ enum ExperimentComparisonBuilder {
             stateLabel: stateLabel,
             stateTone: stateTone,
             masterSwitchOff: outcomesReport != nil && !masterSwitchOn,
+            primaryStage: primaryStage,
+            runPredicateLabel: runPredicateLabel,
+            reachedStage: reachedStage,
             treatmentFamilies: treatmentMetrics?.families,
+            treatmentEnrolledFamilies: treatmentMetrics?.enrolledFamilies,
+            treatmentQualifyingFamilies: treatmentMetrics?.qualifyingFamilies,
             controlFamilies: controlMetrics?.families,
+            controlEnrolledFamilies: controlMetrics?.enrolledFamilies,
+            controlQualifyingFamilies: controlMetrics?.qualifyingFamilies,
             excluded: excluded,
             excludedNotApplicableReason: nil,
-            usageSubtitle: "Window-scoped usage grouped by experiment arm. Click a Treatment or Control cell to inspect those runs in Breakdown.",
+            usageSubtitle: activeDriver.map {
+                "Window-scoped usage grouped by experiment arm for \(TokenUsageFormatter.experimentDriverLabel($0)). Click a Treatment or Control cell to inspect those runs in Breakdown."
+            } ?? "Window-scoped usage grouped by experiment arm. Click a Treatment or Control cell to inspect those runs in Breakdown.",
             usageRows: usage.rows,
             usageWarnings: usage.warnings,
+            affectedStageRunSubtitle: affectedStageRuns.subtitle,
+            affectedStageRunRows: affectedStageRuns.rows,
             outcomeSubtitle: outcomeSubtitle,
             outcomeRows: outcomeRows,
             comparable: comparable,
             showDeltaColumn: deltas != nil,
             notComparableReason: notComparableReason,
-            supportsDriverSplit: true,
+            supportsDriverSplit: activeDriver == nil,
+            availableDrivers: availableDrivers,
+            selectedDriverFilter: activeDriver,
             driverBreakdowns: driverBreakdowns,
             supportsOverTimeTrend: true,
             notes: matchedOutcomes?.notes ?? []
@@ -899,6 +984,84 @@ enum ExperimentComparisonBuilder {
             partial: group.measurement.estimatedUsdPartial,
             unpriceableCause: nodes.first?.unpriceableCause
         ) ?? .unknown("unpriceable")
+    }
+
+    // MARK: - Affected stage per-run section
+
+    private static func buildAffectedStageRunSection(
+        treatment: AffectedStageRunStats?,
+        control: AffectedStageRunStats?,
+        deltas: AffectedStageRunDeltas?,
+        hasDeltas: Bool
+    ) -> (subtitle: String?, rows: [ExperimentComparisonRow]) {
+        guard let stage = treatment?.stage ?? control?.stage else {
+            return (nil, [])
+        }
+        let predicate = treatment?.predicateLabel ?? control?.predicateLabel
+        let subtitle = if let predicate {
+            "Per-run figures for \(stage) — \(predicate) (open and merged qualifying families)."
+        } else {
+            "Per-run figures for stage \(stage) across qualifying families (open and merged)."
+        }
+        func runCountFigure(_ stats: AffectedStageRunStats?) -> TokenUsageFormatter.Figure {
+            guard let stats else { return .unknown("no data") }
+            let annotation = stats.runsUnmeasured > 0 ? "(\(stats.runsMeasured)/\(stats.runs) measured)" : nil
+            return .known(TokenUsageFormatter.grouped(Int64(stats.runs)), annotation: annotation)
+        }
+        func tokensPerRunFigure(_ value: Double?, stats: AffectedStageRunStats?) -> TokenUsageFormatter.Figure {
+            if let stats, stats.runs == 0 {
+                return .unknown("no runs")
+            }
+            return TokenUsageFormatter.tokensPerFamily(
+                value,
+                unmeasuredMerged: stats?.runsUnmeasured ?? 0,
+                unknownReason: "no measured runs"
+            )
+        }
+        let rows: [ExperimentComparisonRow] = [
+            ExperimentComparisonRow(
+                id: "stage-runs-count",
+                metric: "Affected runs (\(stage))",
+                detail: predicate,
+                treatment: runCountFigure(treatment),
+                control: runCountFigure(control),
+                delta: hasDeltas ? .unknown("—") : nil
+            ),
+            ExperimentComparisonRow(
+                id: "stage-runs-mean-tokens",
+                metric: "Mean tokens per affected run",
+                detail: "Over measured runs in \(stage)",
+                treatment: tokensPerRunFigure(treatment?.meanTokensPerRun, stats: treatment),
+                control: tokensPerRunFigure(control?.meanTokensPerRun, stats: control),
+                delta: hasDeltas ? TokenUsageFormatter.signedTokenDelta(deltas?.meanTokensPerRun) : nil,
+                betterWhen: .lower
+            ),
+            ExperimentComparisonRow(
+                id: "stage-runs-median-tokens",
+                metric: "Median tokens per affected run",
+                detail: "Over measured runs in \(stage)",
+                treatment: tokensPerRunFigure(treatment?.medianTokensPerRun, stats: treatment),
+                control: tokensPerRunFigure(control?.medianTokensPerRun, stats: control),
+                delta: hasDeltas ? TokenUsageFormatter.signedTokenDelta(deltas?.medianTokensPerRun) : nil,
+                betterWhen: .lower
+            ),
+            ExperimentComparisonRow(
+                id: "stage-runs-per-qualifying-family",
+                metric: "Affected runs per qualifying family",
+                detail: "Mean matching runs per qualifying family",
+                treatment: TokenUsageFormatter.averageRatio(
+                    treatment?.runsPerQualifyingFamily,
+                    unknownReason: "no qualifying families"
+                ),
+                control: TokenUsageFormatter.averageRatio(
+                    control?.runsPerQualifyingFamily,
+                    unknownReason: "no qualifying families"
+                ),
+                delta: hasDeltas ? TokenUsageFormatter.signedAverageDelta(deltas?.runsPerQualifyingFamily) : nil,
+                betterWhen: .lower
+            ),
+        ]
+        return (subtitle, rows)
     }
 
     // MARK: - Outcome section

@@ -198,8 +198,8 @@ impl ExecutionCoordinator {
                         .unwrap_or(run),
                     None => run,
                 };
-                if let Some(spawn) = outcome.spawn_config.as_ref()
-                    && let Err(err) = self
+                if let Some(spawn) = outcome.spawn_config.as_ref() {
+                    if let Err(err) = self
                         .work_db
                         .record_execution_launch(&crate::work::ExecutionLaunchRecord {
                             execution_id: &execution.id,
@@ -208,8 +208,14 @@ impl ExecutionCoordinator {
                             effort_level: spawn.effort_level,
                             experiment_arms: spawn.experiment_arms.as_deref(),
                         })
-                {
-                    tracing::error!(?err, execution_id = %execution.id, "failed to persist progression launch configuration");
+                    {
+                        tracing::error!(?err, execution_id = %execution.id, "failed to persist progression launch configuration");
+                    }
+                    if let Some(matched) = spawn.matched_experiments.as_deref()
+                        && let Err(err) = self.work_db.record_run_experiment_matches(&run.id, matched)
+                    {
+                        tracing::error!(?err, execution_id = %execution.id, run_id = %run.id, "failed to persist progression run experiment predicate matches");
+                    }
                 }
                 let release_workspace = outcome.wait_state.release_workspace();
                 if release_workspace {

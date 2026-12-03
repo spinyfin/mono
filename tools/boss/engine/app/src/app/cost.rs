@@ -257,6 +257,7 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
         experiment,
         since_epoch_s,
         until_epoch_s,
+        reached_stage,
     } = req
     else {
         unreachable!()
@@ -279,27 +280,40 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             format!("until_epoch_s ({until}) must be greater than since_epoch_s ({since})"),
         );
     }
+    let spec = experiment.as_deref().and_then(boss_feature_flags::experiment_spec);
+    if reached_stage {
+        match (experiment.as_deref(), spec) {
+            (None, _) => {
+                return send_work_error(&sink, &request_id, "--reached-stage requires an experiment key");
+            }
+            (Some(key), None) => {
+                return send_work_error(
+                    &sink,
+                    &request_id,
+                    format!("`{key}` has no registered primary stage, so --reached-stage cannot restrict it"),
+                );
+            }
+            (Some(_), Some(_)) => {}
+        }
+    }
     let records = match work_db.family_outcome_records(experiment.as_deref(), since_epoch_s, until_epoch_s) {
         Ok(records) => records,
         Err(err) => return send_work_error(&sink, &request_id, &err),
     };
-    let applicable_drivers = experiment
-        .as_deref()
-        .and_then(|key| boss_feature_flags::experiment_applicable_drivers(key).drivers());
-    let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_for_drivers(
-        experiment.as_deref(),
-        experiment
-            .as_deref()
-            .and_then(|key| {
-                boss_feature_flags::EXPERIMENT_REGISTRY
-                    .iter()
-                    .find(|spec| spec.key == key)
-            })
-            .map(|spec| spec.focus.primary_stage),
+    let applicable_drivers = spec.and_then(|s| s.focus.applicable_drivers.drivers());
+    let run_predicate = spec.and_then(|s| s.focus.run_predicate);
+    let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_with_options(
         &records,
-        applicable_drivers,
-        since_epoch_s,
-        until_epoch_s,
+        &boss_engine_runtime::cost_report::outcomes::ExperimentOutcomesOptions {
+            experiment: experiment.as_deref(),
+            primary_stage: spec.map(|s| s.focus.primary_stage),
+            run_predicate_label: run_predicate.map(|p| p.label()),
+            has_run_predicate: run_predicate.is_some(),
+            reached_stage,
+            applicable_drivers,
+            since_epoch_s,
+            until_epoch_s,
+        },
     );
     let listing = server_state.feature_flags.list_experiments();
     if let Some(key) = experiment.as_deref()
@@ -814,6 +828,17 @@ mod tests {
         until_epoch_s: Option<i64>,
         request_id: &str,
     ) -> (Option<String>, FrontendEvent) {
+        ask_experiment_opts(state, experiment, since_epoch_s, until_epoch_s, false, request_id).await
+    }
+
+    async fn ask_experiment_opts(
+        state: &Arc<ServerState>,
+        experiment: Option<&str>,
+        since_epoch_s: Option<i64>,
+        until_epoch_s: Option<i64>,
+        reached_stage: bool,
+        request_id: &str,
+    ) -> (Option<String>, FrontendEvent) {
         let sink = make_session_sink();
         let dispatch = Dispatch::builder()
             .server_state(state.clone())
@@ -828,6 +853,7 @@ mod tests {
             experiment: experiment.map(str::to_owned),
             since_epoch_s,
             until_epoch_s,
+            reached_stage,
         };
         handle_get_experiment_outcomes(dispatch, request).await;
         sink.close();
@@ -1138,6 +1164,7 @@ mod tests {
                 focus: ExperimentFocus {
                     primary_stage: "pre_merge_review",
                     applicable_drivers: ApplicableDrivers::Only(&["claude"]),
+                    run_predicate: None,
                 },
             },
             state,
@@ -1254,5 +1281,29 @@ mod tests {
         assert_eq!(report.outcomes.arms[0].outcomes.families, 1);
         assert_eq!(report.outcomes.arms[1].outcomes.families, 0);
         assert_eq!(report.outcomes.not_applicable_families, 1);
+    }
+
+    #[tokio::test]
+    async fn experiment_outcomes_rejects_reached_stage_without_key_or_registered_stage() {
+        let (state, _dir) = test_server_state();
+        let (_, no_key) = ask_experiment_opts(&state, None, None, None, true, "req-rs-none").await;
+        assert!(matches!(no_key, FrontendEvent::WorkError { message } if message.contains("experiment key")));
+
+        let (_, retired) =
+            ask_experiment_opts(&state, Some("batched_search"), None, None, true, "req-rs-retired").await;
+        assert!(
+            matches!(retired, FrontendEvent::WorkError { message } if message.contains("no registered primary stage"))
+        );
+
+        let (_, ok) = ask_experiment_opts(&state, Some("ci_fix_standard_tier"), None, None, true, "req-rs-ok").await;
+        let FrontendEvent::ExperimentOutcomesReport { report } = ok else {
+            panic!("expected ExperimentOutcomesReport, got {ok:?}");
+        };
+        assert!(report.outcomes.reached_stage);
+        assert_eq!(report.outcomes.primary_stage.as_deref(), Some("ci_fix_revision"));
+        assert_eq!(
+            report.outcomes.run_predicate_label.as_deref(),
+            Some("CI-fix revision with no failing check attached")
+        );
     }
 }

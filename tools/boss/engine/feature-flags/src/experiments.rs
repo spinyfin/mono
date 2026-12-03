@@ -250,6 +250,29 @@ pub struct ExperimentSpec {
     pub focus: ExperimentFocus,
 }
 
+/// Run-level predicate narrowing which runs within an experiment's
+/// [`ExperimentFocus::primary_stage`] the treatment actually changes.
+///
+/// Evaluated at launch against the un-overridden launch inputs (independent of
+/// the family's arm) and recorded on each `work_runs` row so both treatment
+/// and control runs matching the predicate can be identified at readout time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExperimentRunPredicate {
+    /// A CI-fix revision created without a failing check attached (minted with
+    /// `ReasoningMode::Investigation`, such as a merge-queue rebounce or a
+    /// Trunk eviction with no failure evidence).
+    CiFixNoFailingCheck,
+}
+
+impl ExperimentRunPredicate {
+    /// Human-readable description of the predicate for CLI and app readouts.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CiFixNoFailingCheck => "CI-fix revision with no failing check attached",
+        }
+    }
+}
+
 /// Where an experiment's treatment takes effect, grouped so the registry
 /// entry stays small and a const-constructible literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +286,9 @@ pub struct ExperimentFocus {
     pub primary_stage: &'static str,
     /// Which drivers this experiment's treatment actually affects.
     pub applicable_drivers: ApplicableDrivers,
+    /// Optional run-level predicate narrowing the affected runs within
+    /// `primary_stage`. `None` means every run in `primary_stage` is affected.
+    pub run_predicate: Option<ExperimentRunPredicate>,
 }
 
 /// Name of the flag that switches `key` between half of families and all.
@@ -270,15 +296,22 @@ pub fn ab_split_flag_name(key: &str) -> String {
     format!("{key}_ab_split")
 }
 
+/// Registry entry for `key`, if it is currently registered.
+pub fn experiment_spec(key: &str) -> Option<ExperimentSpec> {
+    EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).copied()
+}
+
 /// Applicable drivers declared for a key in the complete experiment registry.
 pub fn experiment_applicable_drivers(key: &str) -> ApplicableDrivers {
     if key == RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT {
         return ApplicableDrivers::Only(&["claude"]);
     }
-    EXPERIMENT_REGISTRY
-        .iter()
-        .find(|spec| spec.key == key)
-        .map_or(ApplicableDrivers::All, |spec| spec.focus.applicable_drivers)
+    experiment_spec(key).map_or(ApplicableDrivers::All, |spec| spec.focus.applicable_drivers)
+}
+
+/// Run-level predicate declared for a key in the complete experiment registry.
+pub fn experiment_run_predicate(key: &str) -> Option<ExperimentRunPredicate> {
+    experiment_spec(key).and_then(|spec| spec.focus.run_predicate)
 }
 
 macro_rules! central_experiments {
@@ -305,6 +338,7 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "review_guide",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     }),
     (40, ExperimentSpec {
@@ -315,6 +349,7 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "pre_merge_review",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     }),
     (50, ExperimentSpec {
@@ -325,6 +360,7 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::Only(&["claude"]),
+            run_predicate: None,
         },
     }),
     (60, ExperimentSpec {
@@ -335,6 +371,7 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "review_supervisor",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     }),
     (65, ExperimentSpec {
@@ -347,6 +384,7 @@ central_experiments! {
             // Review providers are independent of the family's author driver.
             // Enrol every family; only eligible Codex members change model.
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     }),
     (70, ExperimentSpec {
@@ -357,6 +395,7 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "ci_fix_revision",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: Some(ExperimentRunPredicate::CiFixNoFailingCheck),
         },
     }),
     (80, ExperimentSpec {
@@ -367,6 +406,7 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::Only(&["claude"]),
+            run_predicate: None,
         },
     }),
     (90, ExperimentSpec {
@@ -377,6 +417,7 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "post_merge_review",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     }),
     (100, ExperimentSpec {
@@ -387,6 +428,7 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "review_finding_revision",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     }),
     (110, ExperimentSpec {
@@ -397,6 +439,7 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "pre_merge_review",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     }),
     (120, ExperimentSpec {
@@ -407,6 +450,7 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::Only(&["claude", "codex"]),
+            run_predicate: None,
         },
     }),
     (130, ExperimentSpec {
@@ -417,6 +461,7 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     }),
     (140, ExperimentSpec {
@@ -427,6 +472,7 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     }),
 }
@@ -975,6 +1021,7 @@ mod tests {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     };
     const BETA: ExperimentSpec = ExperimentSpec {
@@ -985,6 +1032,7 @@ mod tests {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     };
     const GAMMA: ExperimentSpec = ExperimentSpec {
@@ -995,6 +1043,7 @@ mod tests {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     };
     const DELTA: ExperimentSpec = ExperimentSpec {
@@ -1005,6 +1054,7 @@ mod tests {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     };
     const SPECS: &[ExperimentSpec] = &[ALPHA, BETA, GAMMA, DELTA];
@@ -1025,6 +1075,7 @@ mod tests {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     };
 
@@ -1054,6 +1105,7 @@ mod tests {
             focus: ExperimentFocus {
                 primary_stage: "filed_work",
                 applicable_drivers: ApplicableDrivers::All,
+                run_predicate: None,
             },
         };
         let specs = [split_coord];
@@ -1185,6 +1237,7 @@ mod tests {
             focus: ExperimentFocus {
                 primary_stage: "filed_work",
                 applicable_drivers: ApplicableDrivers::All,
+                run_predicate: None,
             },
         };
         const LATER: ExperimentSpec = ExperimentSpec {
@@ -1195,6 +1248,7 @@ mod tests {
             focus: ExperimentFocus {
                 primary_stage: "filed_work",
                 applicable_drivers: ApplicableDrivers::All,
+                run_predicate: None,
             },
         };
         let specs = [NEEDS_FLAG, LATER];
@@ -1596,6 +1650,7 @@ mod tests {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     };
     const COORD_BETA: ExperimentSpec = ExperimentSpec {
@@ -1606,6 +1661,7 @@ mod tests {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     };
     const COORD_SPLIT: ExperimentSpec = ExperimentSpec {
@@ -1616,6 +1672,7 @@ mod tests {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     };
     const COORD_SPECS: &[ExperimentSpec] = &[COORD_ALPHA, COORD_BETA, ALPHA, DELTA];
@@ -2334,5 +2391,19 @@ mod tests {
         assert_eq!(store.experiment_state(CI_AS_BUILD_EXPERIMENT), ExperimentState::All);
         store.set(CI_AS_BUILD_EXPERIMENT, false).unwrap();
         assert_eq!(store.experiment_state(CI_AS_BUILD_EXPERIMENT), ExperimentState::Off);
+    }
+
+    #[test]
+    fn ci_fix_standard_tier_declares_no_failing_check_run_predicate() {
+        assert_eq!(
+            experiment_run_predicate(CI_FIX_STANDARD_TIER_EXPERIMENT),
+            Some(ExperimentRunPredicate::CiFixNoFailingCheck)
+        );
+        assert_eq!(
+            ExperimentRunPredicate::CiFixNoFailingCheck.label(),
+            "CI-fix revision with no failing check attached"
+        );
+        assert_eq!(experiment_run_predicate(DELTA_REREVIEW_EXPERIMENT), None);
+        assert_eq!(experiment_run_predicate("unregistered_key"), None);
     }
 }

@@ -115,6 +115,8 @@ struct TokenUsageWindow: View {
     @State private var selectedExperiment: String?
     @State private var selectedComparisonTarget: ExperimentComparisonTarget?
     @State private var requestedExperimentUsageKey: String?
+    @State private var reachedStageOnly = false
+    @State private var selectedExperimentDriver: String? = nil
     @State private var preserveFiltersOnNextExperimentChange = false
     @State private var rollUpRevisions: Bool
     @AppStorage(TokenUsageEstimatePreference.key, store: BossDefaults.store) private var storedEstimateUsd = false
@@ -289,7 +291,19 @@ struct TokenUsageWindow: View {
             guard hasAppeared else { return }
             debounceRefresh()
         }
-        .onChange(of: selectedComparisonTarget) { _, _ in
+        .onChange(of: selectedComparisonTarget) { _, newTarget in
+            selectedExperimentDriver = nil
+            if newTarget == .sol || primaryStageForTarget(newTarget) == nil {
+                reachedStageOnly = false
+            }
+            guard hasAppeared, tab == .experiments else { return }
+            requestExperimentComparison()
+        }
+        .onChange(of: reachedStageOnly) { _, _ in
+            guard hasAppeared, tab == .experiments else { return }
+            requestExperimentComparison()
+        }
+        .onChange(of: selectedExperimentDriver) { _, _ in
             guard hasAppeared, tab == .experiments else { return }
             requestExperimentComparison()
         }
@@ -497,6 +511,12 @@ struct TokenUsageWindow: View {
             } else if tab == .experiments {
                 HStack(spacing: 8) {
                     experimentsTabPicker
+                    if let stage = activeExperimentPrimaryStage {
+                        experimentsCohortPicker(stage: stage)
+                    }
+                    if !availableExperimentDrivers.isEmpty {
+                        experimentsDriverPicker
+                    }
                     Spacer()
                     if experimentComparisonLoading {
                         ProgressView()
@@ -609,6 +629,68 @@ struct TokenUsageWindow: View {
         }
         .frame(maxWidth: 320)
         .help("Select an experiment (or Sol vs Astra) to compare Treatment vs Control")
+    }
+
+    private func primaryStageForTarget(_ target: ExperimentComparisonTarget?) -> String? {
+        guard let key = target?.experimentKey else { return nil }
+        if let outcomes = chatModel.experimentOutcomes.report?.outcomes, outcomes.experiment == key,
+           let stage = outcomes.primaryStage
+        {
+            return stage
+        }
+        return chatModel.experimentOutcomes.report?.experiments.first(where: { $0.key == key })?.primaryStage
+    }
+
+    private var activeExperimentPrimaryStage: String? {
+        primaryStageForTarget(effectiveComparisonTarget)
+    }
+
+    private var activeExperimentPredicateLabel: String? {
+        guard let key = effectiveComparisonTarget?.experimentKey else { return nil }
+        if let outcomes = chatModel.experimentOutcomes.report?.outcomes, outcomes.experiment == key,
+           let label = outcomes.runPredicateLabel
+        {
+            return label
+        }
+        return chatModel.experimentOutcomes.report?.experiments.first(where: { $0.key == key })?.runPredicateLabel
+    }
+
+    private var effectiveReachedStage: Bool {
+        reachedStageOnly && activeExperimentPrimaryStage != nil
+    }
+
+    private var availableExperimentDrivers: [String] {
+        guard let key = effectiveComparisonTarget?.experimentKey else { return [] }
+        let entry = chatModel.experimentOutcomes.report?.experiments.first(where: { $0.key == key })
+        let outcomes = chatModel.experimentOutcomes.report?.outcomes
+        let matched = outcomes?.experiment == key ? outcomes : nil
+        let treatmentDrivers = matched?.arms.first(where: { $0.arm == "treatment" })?.byDriver.map(\.driver) ?? []
+        let controlDrivers = matched?.arms.first(where: { $0.arm == "control" })?.byDriver.map(\.driver) ?? []
+        let applicable = matched?.applicableDrivers ?? entry?.applicableDrivers ?? []
+        return Array(Set(applicable).union(treatmentDrivers).union(controlDrivers)).sorted()
+    }
+
+    private func experimentsCohortPicker(stage: String) -> some View {
+        let helpText = activeExperimentPredicateLabel.map {
+            "Restrict comparison to families matching: \($0) (stage \(stage))"
+        } ?? "Switch between all enrolled families and families that reached stage \(stage)"
+        return Picker("Cohort", selection: $reachedStageOnly) {
+            Text("All enrolled families").tag(false)
+            Text("Families that reached \(stage)").tag(true)
+        }
+        .frame(maxWidth: 280)
+        .help(helpText)
+    }
+
+    private var experimentsDriverPicker: some View {
+        Picker("Driver", selection: $selectedExperimentDriver) {
+            Text("All drivers").tag(Optional<String>.none)
+            ForEach(availableExperimentDrivers, id: \.self) { driver in
+                Text(TokenUsageFormatter.experimentDriverLabel(driver)).tag(Optional(driver))
+            }
+        }
+        .frame(maxWidth: 180)
+        .help("Filter Treatment vs Control comparison by first launched driver")
     }
 
     @ViewBuilder
@@ -1074,7 +1156,7 @@ struct TokenUsageWindow: View {
     }
 
     private var experimentsFingerprint: String {
-        "\(range.rawValue)-\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)-\(estimateUsd)-\(effectiveComparisonTarget?.id ?? "")"
+        "\(range.rawValue)-\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)-\(estimateUsd)-\(effectiveComparisonTarget?.id ?? "")-\(effectiveReachedStage)-\(selectedExperimentDriver ?? "")"
     }
 
     private var experimentComparisonLoading: Bool {
@@ -1106,7 +1188,8 @@ struct TokenUsageWindow: View {
                 key: key,
                 usageReport: matchingUsage,
                 outcomesReport: outcomesReport,
-                estimateUsd: estimateUsd
+                estimateUsd: estimateUsd,
+                driverFilter: selectedExperimentDriver
             )
         }
     }
@@ -1257,10 +1340,13 @@ struct TokenUsageWindow: View {
             }
         case .experiment(let key):
             requestedExperimentUsageKey = key
+            let driverFilters: [UsageFilter] = selectedExperimentDriver.map {
+                [UsageFilter(dimension: .driver, values: [$0])]
+            } ?? []
             chatModel.requestExperimentUsage(TokenUsageQuery(
                 sinceEpochS: rows.sinceEpochS,
                 untilEpochS: rows.untilEpochS,
-                filters: [],
+                filters: driverFilters,
                 groupBy: [.experimentArm],
                 rollUpRevisions: true,
                 estimateUsd: estimateUsd,
@@ -1269,7 +1355,8 @@ struct TokenUsageWindow: View {
             chatModel.requestExperimentOutcomes(ExperimentOutcomesQuery(
                 experiment: key,
                 sinceEpochS: sinceOpt,
-                untilEpochS: untilOpt
+                untilEpochS: untilOpt,
+                reachedStage: effectiveReachedStage
             ))
         case nil:
             chatModel.requestExperimentOutcomes(ExperimentOutcomesQuery(

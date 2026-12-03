@@ -285,6 +285,9 @@ extension EngineClient {
         if let untilEpochS = query.untilEpochS {
             payload["until_epoch_s"] = untilEpochS
         }
+        if query.reachedStage {
+            payload["reached_stage"] = true
+        }
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 

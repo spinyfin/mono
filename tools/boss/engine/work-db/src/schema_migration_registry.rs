@@ -780,6 +780,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: run_rows::migrate_run_context_shape,
         },
         Migration {
+            id: execution_launch_config::RUN_EXPERIMENT_MATCHES_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: execution_launch_config::migrate_run_experiment_matches,
+        },
+        Migration {
             id: run_rows::RUN_TOOL_CLASSES_MIGRATION_ID.into(),
             legacy_version: None,
             apply: run_rows::migrate_run_tool_classes,
