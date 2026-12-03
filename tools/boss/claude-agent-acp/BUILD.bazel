@@ -1,9 +1,15 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load(":compile.bzl", "compile_binary")
 
 package(default_visibility = ["//visibility:private"])
 
 exports_files(
-    ["archive.BUILD"],
+    [
+        "source.BUILD",
+        "native-launch.patch",
+        "native-launch.ts",
+        "contract.ts",
+    ],
     visibility = ["//:__pkg__"],
 )
 
@@ -15,23 +21,65 @@ filegroup(
 )
 
 config_setting(
-    name = "arm64",
-    constraint_values = ["@platforms//cpu:aarch64"],
+    name = "darwin_aarch64",
+    constraint_values = [
+        "@platforms//os:osx",
+        "@platforms//cpu:aarch64",
+    ],
 )
 
 config_setting(
-    name = "x64",
-    constraint_values = ["@platforms//cpu:x86_64"],
+    name = "darwin_x64",
+    constraint_values = [
+        "@platforms//os:osx",
+        "@platforms//cpu:x86_64",
+    ],
 )
 
-# Materialize one executable with a stable runfiles path. Do not include the
-# archive's sibling Claude CLI: Boss uses the user's installed Claude.
+config_setting(
+    name = "linux_aarch64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "linux_x64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+# Resolved in the execution configuration when used as a genrule tool.
+alias(
+    name = "bun",
+    actual = select({
+        ":darwin_aarch64": "@acp_bun_darwin_aarch64//:bun",
+        ":darwin_x64": "@acp_bun_darwin_x64//:bun",
+        ":linux_aarch64": "@acp_bun_linux_aarch64//:bun",
+        ":linux_x64": "@acp_bun_linux_x64//:bun",
+    }),
+)
+
+compile_binary(
+    name = "compiled_adapter",
+    entry = "@claude_agent_acp_source//:src/binary-entry.ts",
+    mac_only = True,
+)
+
+compile_binary(
+    name = "compiled_contract",
+    testonly = True,
+    entry = "@claude_agent_acp_source//:src/boss-contract.ts",
+)
+
+# No network/package-manager steps in build actions. Bun compiles with its
+# own pinned runtime; no sibling Claude CLI or host Node install is packaged.
 genrule(
     name = "adapter",
-    srcs = select({
-        ":arm64": ["@claude_agent_acp_darwin_arm64//:adapter"],
-        ":x64": ["@claude_agent_acp_darwin_x64//:adapter"],
-    }),
+    srcs = [":compiled_adapter"],
     outs = ["claude-agent-acp"],
     cmd = "cp $(SRCS) $@ && chmod 755 $@",
     target_compatible_with = ["@platforms//os:osx"],
@@ -42,8 +90,24 @@ genrule(
     ],
 )
 
+genrule(
+    name = "contract_binary",
+    testonly = True,
+    srcs = [":compiled_contract"],
+    outs = ["contract"],
+    cmd = "cp $(SRCS) $@ && chmod 755 $@",
+)
+
+sh_test(
+    name = "contract_test",
+    size = "small",
+    srcs = ["contract_test.sh"],
+    args = ["$(location :contract_binary)"],
+    data = [":contract_binary"],
+)
+
 # Adapter for the opt-in live coordinator chat tests. It is the pinned
-# standalone executable wherever one is published; elsewhere it is a stand-in
+# standalone executable on macOS; elsewhere it is a stand-in
 # that fails the test run with the reason. Resolving it here, as an ordinary
 # build output, keeps the choice out of the loading phase: nothing about
 # `bazel query` or analysis depends on what the host has installed.
@@ -95,4 +159,17 @@ genrule(
           "/usr/bin/codesign --verify --strict $@",
     tags = ["requires-darwin"],
     target_compatible_with = ["@platforms//os:osx"],
+)
+
+# Bun transpiles without type checking; check the patched production sources too.
+genrule(
+    name = "typecheck",
+    srcs = [
+        "@claude_agent_acp_source//:sources",
+        "@claude_agent_acp_source//:node_modules/typescript/bin/tsc",
+        "@claude_agent_acp_source//:tsconfig.boss.json",
+    ],
+    outs = ["typecheck.ok"],
+    cmd = "$(location :bun) $(location @claude_agent_acp_source//:node_modules/typescript/bin/tsc) --project $(location @claude_agent_acp_source//:tsconfig.boss.json) --noEmit && touch $@",
+    tools = [":bun"],
 )
