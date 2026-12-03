@@ -1131,7 +1131,6 @@ mod launch_options_tests {
         ));
         assert!(!runs_ci_remediation_brief(&ExecutionKind::ChoreImplementation, None));
     }
-
 }
 
 /// `ExecutionRunner` that writes per-lease configuration, starts a detached

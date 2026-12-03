@@ -316,7 +316,6 @@ pub fn is_retired_experiment(key: &str) -> bool {
     retired_experiment(key).is_some()
 }
 
-
 /// What the flags say an experiment is doing right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExperimentState {
