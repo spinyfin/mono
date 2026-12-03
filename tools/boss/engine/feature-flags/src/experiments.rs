@@ -560,6 +560,7 @@ pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
         key: RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         on: "2026-12-03",
         outcome: RetiredExperimentOutcome::Restarted,
+        successor: Some(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
     },
 ];
 
@@ -2481,7 +2482,7 @@ mod tests {
     fn ci_as_build_ships_off_and_queues_behind_every_other_worker_prompt_experiment() {
         let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
         assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(CI_AS_BUILD_EXPERIMENT));
-        assert!(position(TERSE_WORKER_OUTPUT_EXPERIMENT) < position(CI_AS_BUILD_EXPERIMENT));
+        assert!(position(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT) < position(CI_AS_BUILD_EXPERIMENT));
         let spec = EXPERIMENTS
             .iter()
             .find(|spec| spec.key == CI_AS_BUILD_EXPERIMENT)
@@ -2502,7 +2503,7 @@ mod tests {
 
         // Each earlier worker-prompt experiment holds the lane against it, and a
         // held experiment resolves to no arm at all.
-        for holder in [TERSE_WORKER_OUTPUT_EXPERIMENT, BLOCKING_WAITS_EXPERIMENT] {
+        for holder in [TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, BLOCKING_WAITS_EXPERIMENT] {
             store.set(holder, true).unwrap();
             assert_eq!(
                 store.experiment_state(CI_AS_BUILD_EXPERIMENT),
@@ -2511,7 +2512,7 @@ mod tests {
             assert_eq!(store.resolve_experiment_arms(|_| 10).get(CI_AS_BUILD_EXPERIMENT), None);
         }
         store.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
-        store.set(TERSE_WORKER_OUTPUT_EXPERIMENT, false).unwrap();
+        store.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, false).unwrap();
 
         // The split flag defaults on; turning it off treats every family.
         assert_eq!(

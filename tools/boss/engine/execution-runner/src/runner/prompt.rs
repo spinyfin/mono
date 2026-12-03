@@ -37,8 +37,11 @@ use ci_monitoring::ci_monitoring_directive;
 use conflict_ground_truth::{compose_conflict_ground_truth_fragment, conflict_origin};
 use design::{compose_design_directive, compose_design_postmortem_directive};
 pub(super) use revision_rebase::revision_conflict_notice;
-pub(super) use tool_use::TERSE_WORKER_OUTPUT_DIRECTIVE;
-use tool_use::{with_long_command_directive, with_terse_worker_output_directive, worker_wait_protocol_directive};
+pub(super) use tool_use::{
+    TERSE_WORKER_OUTPUT_DIRECTIVE, driver_has_worker_instruction_channel, with_terse_worker_output_rule,
+    worker_output_channel,
+};
+use tool_use::{with_long_command_directive, worker_wait_protocol_directive};
 
 #[derive(bon::Builder)]
 pub(super) struct ExecutionPromptParams<'a> {
@@ -228,50 +231,6 @@ pub(super) fn structured_output_env_vars(
 
 pub(super) fn compose_execution_prompt(params: ExecutionPromptParams<'_>) -> String {
     with_bazel_caching_rule(compose_execution_prompt_body(params))
-}
-
-/// Whether `driver` has a developer/system instruction channel that carries
-/// the terse worker output directive outside the prompt body: Claude's
-/// `--append-system-prompt`, Codex's `developer_instructions` and Grok's
-/// `--rules`. Agy has only a rules-root `AGENTS.md`, which this directive does
-/// not use, so it keeps the prompt-top placement.
-pub(super) fn driver_has_worker_instruction_channel(driver: &str) -> bool {
-    matches!(driver, "claude" | "codex" | "grok")
-}
-
-/// Which channel carries the terse worker output rule for this launch, as
-/// recorded on the run: `None` when the launch carries no rule (control,
-/// stopped, unrecorded, or a non-Standard worker).
-pub(super) fn worker_output_channel(treated: bool, driver: &str, kind: &ExecutionKind) -> Option<&'static str> {
-    if !treated || worker_kind_for_execution(kind) != WorkerKind::Standard {
-        return None;
-    }
-    Some(if driver_has_worker_instruction_channel(driver) {
-        crate::effort::WORKER_OUTPUT_CHANNEL_INSTRUCTIONS
-    } else {
-        crate::effort::WORKER_OUTPUT_CHANNEL_PROMPT
-    })
-}
-
-/// The terse worker output rule for a treated Standard worker on a driver with
-/// no instruction channel: the same text, at the top of the prompt. A driver
-/// that has an instruction channel gets the rule through its launch line
-/// instead (see `worker_launch_options`), so its prompt comes back unchanged,
-/// as does every control launch and every non-Standard worker.
-pub(super) fn with_terse_worker_output_rule(
-    prompt: String,
-    treated: bool,
-    driver: &str,
-    kind: &ExecutionKind,
-) -> String {
-    if treated
-        && !driver_has_worker_instruction_channel(driver)
-        && worker_kind_for_execution(kind) == WorkerKind::Standard
-    {
-        with_terse_worker_output_directive(prompt)
-    } else {
-        prompt
-    }
 }
 
 /// The long-command rule for a treated Claude Standard worker. Claude is the

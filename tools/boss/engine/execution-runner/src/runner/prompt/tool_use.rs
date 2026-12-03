@@ -55,3 +55,51 @@ pub(in crate::runner) const TERSE_WORKER_OUTPUT_DIRECTIVE: &str = "**Do not narr
 pub(super) fn with_terse_worker_output_directive(prompt: String) -> String {
     super::insert_under_opening_line(prompt, &format!("\n{TERSE_WORKER_OUTPUT_DIRECTIVE}\n"))
 }
+
+/// Whether `driver` has a developer/system instruction channel that carries
+/// the terse worker output directive outside the prompt body: Claude's
+/// `--append-system-prompt`, Codex's `developer_instructions` and Grok's
+/// `--rules`. Agy has only a rules-root `AGENTS.md`, which this directive does
+/// not use, so it keeps the prompt-top placement.
+pub(in crate::runner) fn driver_has_worker_instruction_channel(driver: &str) -> bool {
+    matches!(driver, "claude" | "codex" | "grok")
+}
+
+/// Which channel carries the terse worker output rule for this launch, as
+/// recorded on the run: `None` when the launch carries no rule (control,
+/// stopped, unrecorded, or a non-Standard worker).
+pub(in crate::runner) fn worker_output_channel(
+    treated: bool,
+    driver: &str,
+    kind: &boss_protocol::ExecutionKind,
+) -> Option<&'static str> {
+    if !treated || super::worker_kind_for_execution(kind) != super::WorkerKind::Standard {
+        return None;
+    }
+    Some(if driver_has_worker_instruction_channel(driver) {
+        crate::effort::WORKER_OUTPUT_CHANNEL_INSTRUCTIONS
+    } else {
+        crate::effort::WORKER_OUTPUT_CHANNEL_PROMPT
+    })
+}
+
+/// The terse worker output rule for a treated Standard worker on a driver with
+/// no instruction channel: the same text, at the top of the prompt. A driver
+/// that has an instruction channel gets the rule through its launch line
+/// instead (see `worker_launch_options`), so its prompt comes back unchanged,
+/// as does every control launch and every non-Standard worker.
+pub(in crate::runner) fn with_terse_worker_output_rule(
+    prompt: String,
+    treated: bool,
+    driver: &str,
+    kind: &boss_protocol::ExecutionKind,
+) -> String {
+    if treated
+        && !driver_has_worker_instruction_channel(driver)
+        && super::worker_kind_for_execution(kind) == super::WorkerKind::Standard
+    {
+        with_terse_worker_output_directive(prompt)
+    } else {
+        prompt
+    }
+}

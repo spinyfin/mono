@@ -1330,7 +1330,7 @@ async fn ci_as_build_reaches_the_prompt_only_when_treated_in_an_eligible_repo() 
 async fn ci_as_build_ships_off_and_is_held_behind_the_other_worker_prompt_experiments() {
     use crate::feature_flags::{
         BLOCKING_WAITS_EXPERIMENT, CI_AS_BUILD_AB_SPLIT_FLAG, CI_AS_BUILD_EXPERIMENT, FeatureFlagsStore,
-        TERSE_WORKER_OUTPUT_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
+        TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
     };
     use crate::runner::experiment_arms::resolve_launch_experiment_arms;
     use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
@@ -1347,7 +1347,7 @@ async fn ci_as_build_ships_off_and_is_held_behind_the_other_worker_prompt_experi
     flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
     assert!(resolve_launch_experiment_arms(&flags, &db, &execution, "claude").is_empty());
 
-    for holder in [BLOCKING_WAITS_EXPERIMENT, TERSE_WORKER_OUTPUT_EXPERIMENT] {
+    for holder in [BLOCKING_WAITS_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT] {
         flags.set(holder, true).unwrap();
         flags.set(CI_AS_BUILD_EXPERIMENT, true).unwrap();
         let held = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
