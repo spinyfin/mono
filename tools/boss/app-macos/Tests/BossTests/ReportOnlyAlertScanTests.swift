@@ -34,7 +34,7 @@ final class ReportOnlyAlertScanTests: XCTestCase {
     /// must still be presented as dialogs.
     func testConfirmationDialogsStillPresent() throws {
         let decisions = try scanResult().decisionAlerts
-        for expected in ["ContentView.swift", "MergeRevisionConfirmationAlert.swift", "QuitConfirmation.swift"] {
+        for expected in ["ContentView.swift", "MergeRevisionConfirmationAlert.swift"] {
             XCTAssertTrue(
                 decisions.contains { $0.hasPrefix(expected + ":") },
                 "expected a kept decision dialog in \(expected); scan listed: \(decisions)"

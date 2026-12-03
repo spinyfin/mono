@@ -575,38 +575,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Builds the quit confirmation for the current worker count
-    /// without presenting it. `applicationShouldTerminate`
-    /// presents the result; tests inspect the same `NSAlert`.
-    func makeQuitConfirmationAlert() -> NSAlert? {
-        QuitConfirmation.alert(agentCount: liveWorkerStates?.activeAgentCount ?? 0)
-    }
-
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         UpdateLifecycle.recordStartup("should-terminate", stage: "quit")
-        var reply = "terminate-now"
-        defer { UpdateLifecycle.recordStartup("reply", stage: "quit", detail: ["reply": reply]) }
-        // Capture runs always exit cleanly — no agent-running prompt.
-        if BossCaptureArgs.shared.isCaptureMode {
-            return .terminateNow
-        }
-        guard let alert = makeQuitConfirmationAlert() else { return .terminateNow }
-
-        UpdateLifecycle.recordStartup("agent-confirmation-wait", stage: "quit")
-        let response = alert.runModal()
-        UpdateLifecycle.recordStartup("agent-confirmation-returned", stage: "quit")
-        if response == .alertFirstButtonReturn {
-            // Cancel — stay running.
-            reply = "terminate-cancel"
-            return .terminateCancel
-        }
-        // Quit Anyway
+        UpdateLifecycle.recordStartup("reply", stage: "quit", detail: ["reply": "terminate-now"])
         return .terminateNow
     }
 
     /// Swap-on-quit (design doc §4): once termination is confirmed, settle any pending
-    /// update. The agents-running gate is upstream in `applicationShouldTerminate(_:)`
-    /// — reaching here means the user accepted the quit.
+    /// update. Workers and the detached engine continue independently of the app.
     ///
     /// Two cases: if a user-initiated "Install & Relaunch" already applied the swap and
     /// parked a relaunch plan, arm the detached helper *now* — deferring the arm to this
@@ -630,15 +606,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appNapActivity.release()
     }
 
-    /// When the last window is closed and workers are still alive, keep
-    /// the app running instead of quitting. The window-close path
-    /// (red traffic light / Cmd-W) does not consistently route through
-    /// `applicationShouldTerminate(_:)` under SwiftUI's `WindowGroup`
-    /// lifecycle, so returning `true` here let macOS exit silently —
-    /// killing every running Claude pane underneath. Returning `false`
-    /// while workers are active leaves the process alive (workers keep
-    /// running); the user can re-open the window from the Dock or
-    /// explicitly Cmd-Q to hit the confirmation modal.
+    /// Keep the app available from the Dock when its last window closes while
+    /// workers are active. Explicit quit always terminates the app immediately.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         (liveWorkerStates?.activeAgentCount ?? 0) == 0
     }
