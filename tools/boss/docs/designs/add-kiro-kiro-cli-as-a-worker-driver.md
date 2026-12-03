@@ -1,44 +1,63 @@
 # Kiro workers: persistent sessions with enforced permissions and measured accounting
 
-- Date: 2026-12-02 (local); trials completed 2026-12-03 UTC.
-- Status: **not qualified; dependent implementation stopped**; no implementation or allocation change.
+- Date: 2026-12-02 (local); trials completed 2026-12-03 UTC; verdict amended 2026-12-03.
+- Status: **conditionally qualified** for a local Mac, on the terms in the [qualification amendment](#qualification-amendment--2026-12-03). This document changes no implementation or allocation.
 - Baseline: repository parent `22da8f18`; local `kiro-cli 3.8.1`.
 - Related design: [Antigravity driver](antigravity-driver-fourth-driver-google-gemini-cli.md).
 
-The central bet is that Kiro's persistent V3 terminal session can meet Boss's lifecycle and authorization contracts without replacing Boss's pane architecture. Credit reporting is observed, but token and cache accounting parity is not yet established; this design does not equate those properties.
+The central bet is that Kiro's persistent V3 terminal session can meet Boss's lifecycle and authorization contracts without replacing Boss's pane architecture. Measurement supports that bet on stated terms: tool approvals go through Kiro's native ask mode and are answered by Boss policy, and usage is accounted in Kiro credits as a unit of its own. Kiro reports no provider token or cache counts, and this design derives none.
 
 ## Verdict
 
-Use a `kiro` driver following Antigravity's isolated per-run environment, guarded initial prompt, hook adapters and durable transcript pattern. Qualify the actual terminal and usage surfaces before implementing that driver. Ship at **0% traffic**, retain existing allocations, and refuse production eligibility until the qualification and end-to-end acceptance requirements below pass. Approval of this design does not certify that Kiro already meets the project's accounting goal.
+Kiro is **conditionally qualified** as a worker driver. Build a `kiro` driver following Antigravity's isolated per-run environment, guarded initial prompt, hook adapters and durable transcript pattern, on these conditions:
+
+1. **Permissions.** Kiro's native `ask` mode with a PermissionRequest hook is the enforcement path, because a missing or timed-out approval leaves the prompt unanswered and nothing runs. PreToolUse alone is not an enforcement path, because a timeout of its outer hook lets the tool run.
+2. **Cost accounting.** Kiro credits are the authoritative usage unit for Kiro runs. They are recorded as their own unit, never converted into estimated tokens and never mixed into token totals.
+3. **Terminal control.** The measured cancel, queue and exit behavior of the terminal is written into the driver's control contract.
+4. **Hosts.** Local Mac only. Installing or signing in Kiro on remote worker hosts is out of scope.
+
+The driver ships at **0% traffic** with existing allocations retained. Production eligibility still requires the end-to-end acceptance below and enablement by the repo owner. These terms were approved by the repo owner on 2026-12-03 and replace the earlier not-qualified verdict.
 
 ## Qualification amendment — 2026-12-03
 
-The [qualification report](../investigations/kiro-driver-qualification.md) and [hook, terminal and accounting follow-up](../investigations/kiro-hook-and-accounting-followup.md) supersede the discovery-only evidence below. CLI 3.8.1 / KAS 0.66.145 is an evidence baseline, **not** a production-qualified version. Failure of an outer PreToolUse hook permits an otherwise trusted read; explicit denial and supervised child failures do block. Native ask plus PermissionRequest is a candidate requiring configuration integrity and bounded handling of unanswered approval prompts. Exact provider input/output/cache counters remain unavailable; input-padding credit slopes cannot satisfy token-experiment parity.
+The [qualification report](../investigations/kiro-driver-qualification.md) and [hook, terminal and accounting follow-up](../investigations/kiro-hook-and-accounting-followup.md) supersede the discovery-only evidence below. On CLI 3.8.1 / KAS 0.66.145 they measured:
 
-All seven dependent implementation scopes remain stopped with automatic dispatch disabled, as recorded at qualification. Merging the investigation does not resume them or enable traffic. Their [revised entry conditions](../investigations/kiro-driver-qualification.md#revised-implementation-entry-conditions) now govern the decomposition below:
+- A trusted tool guarded only by PreToolUse runs when the hook exits 1, prints malformed output, names a missing executable or times out. An explicit denial (exit 2) blocks. A supervisor inside the hook can turn its child's failures into denials, but not a timeout of the hook itself.
+- Under a native `ask` rule with no tool trust, a missing or timed-out PermissionRequest hook leaves the approval prompt unanswered and the read does not run. In the terminal the read ran only after an explicit Allow once.
+- An allow decision from a PreToolUse hook skips PermissionRequest entirely.
+- Escape cancels the active turn without a Stop hook, and a queued prompt then runs as a new turn. Stop stdin carries no turn identity.
+- Usage is reported in credits. No provider input, output or cache counters appear in the stream or in the native records.
 
-- Launcher and host admission require isolated authentication, qualified terminal controls, and failure-safe mediation of every supported capability on named hosts.
-- Progress and transcripts require terminal-created records, generation-safe normal/cancelled boundaries, explicit resume, and replay/containment evidence.
-- Credit persistence requires main/auxiliary provenance and deduplication; usage experiments remain ineligible without exact provider token/cache categories.
-- Model registration keeps the production-qualified version set empty and all existing allocations unchanged; genuine Boss acceptance follows successful qualification and implementation.
+The first verdict on this evidence was not qualified: the approval path was proven only for reads, and exact token accounting was unavailable. The repo owner decided on 2026-12-03 that both gaps are recoverable. The verdict is now **conditionally qualified** on four terms:
 
-Positive qualification and a reviewed design amendment are required before dependent implementation resumes. Production traffic additionally requires completed end-to-end acceptance and enablement by the repo owner. No alternate transport or relaxed accounting requirement is selected by this amendment.
+| Term             | Decision                                                                                                                                                                                                                                                                                                                                 | Specified in                                                                     |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Permissions      | Native `ask` plus PermissionRequest is the enforcement path. An unanswered prompt is detected and fails the turn loudly; nothing is ever auto-allowed. The driver owns its Kiro configuration, verifies it at launch and refuses to start on a mismatch. Each mediated capability is qualified on its own before the driver exposes it.  | [Permissions and relay](#permissions-and-relay)                                  |
+| Cost accounting  | Credits are the authoritative unit for Kiro runs, stored and shown as credits. Token-based comparisons exclude Kiro. Cost views show Kiro credits separately, in the CLI and in the macOS app's Token Usage window. The measured credits-per-context slope stays a documented, approximate, input-only reference, unused for accounting. | [Telemetry and cost](#telemetry-and-cost)                                        |
+| Terminal control | Cancellation without Stop, queued input that survives cancellation, a Stop that names no turn, and an exit that needs confirmation are each written into the control contract.                                                                                                                                                           | [Session lifecycle and controls](#session-lifecycle-and-controls)                |
+| Hosts            | Local Mac only. A remote host is not eligible for Kiro and fails admission explicitly.                                                                                                                                                                                                                                                   | [Install, authentication and versioning](#install-authentication-and-versioning) |
+
+Two earlier positions change. Exact provider token and cache parity is no longer an entry condition for Kiro: the goal is correct credit accounting, with Kiro left out of token comparisons rather than blocked by them. Native ask plus PermissionRequest is no longer a candidate awaiting a decision: it is the chosen path, and what remains is specified work that carries its own evidence.
+
+CLI 3.8.1 / KAS 0.66.145 is the only version this verdict covers. It becomes an admitted version when the launch entry records its configuration-integrity and per-capability evidence. Any other version fails admission until the same measurements are repeated on it.
+
+Qualification no longer blocks the seven dependent implementation entries. Each may start when the entry condition written into it in the [task breakdown](#proposed-implementation-task-breakdown) holds; the report's [revised entry conditions](../investigations/kiro-driver-qualification.md#revised-implementation-entry-conditions) mirror them. Merging this document adds no driver, registers no model and moves no traffic. Production traffic still requires completed end-to-end acceptance and enablement by the repo owner. No alternate transport is selected.
 
 ## Goals
 
-- Dispatch Kiro workers in leased cube workspaces on local Mac and remote worker hosts, with the existing execution ownership, recovery and teardown lifecycle.
-- Apply the same Boss policy decisions to Kiro tool calls, with no unattended approval dialogue and no approval widening from CLI defaults.
+- Dispatch Kiro workers in leased cube workspaces on a local Mac, with the existing execution ownership, recovery and teardown lifecycle.
+- Apply the same Boss policy decisions to Kiro tool calls. Every approval is answered by that policy, an approval prompt nobody answers fails the turn instead of waiting, and nothing widens approval beyond CLI defaults.
 - Support initial briefs, follow-ups, probes, interruption, explicit-session resume, live activity and `bossctl agents transcript`.
-- Attribute observed usage and costs to the correct execution and compare experiment treatment and control within Kiro, preserving missing-data semantics.
+- Attribute observed usage to the correct execution in Kiro credits, shown separately from token usage and preserving missing-data semantics. Token-based comparisons, including token experiments, leave Kiro out.
 - Expose Kiro models and supported reasoning choices without changing the owner's driver traffic policy.
 
 ## Non-goals
 
-Changing existing driver behavior or traffic shares; replacing cube with Kiro cloud sandboxes; adding Crew orchestration; implementing direct AWS inference; enabling arbitrary MCP servers, Powers, workflows or delegated agents. No new cross-driver experiment comparison or automatic credential acquisition. These are exclusions, not deferred implementation tasks.
+Changing existing driver behavior or traffic shares; replacing cube with Kiro cloud sandboxes; adding Crew orchestration; implementing direct AWS inference; enabling arbitrary MCP servers, Powers, workflows or delegated agents. No new cross-driver experiment comparison or automatic credential acquisition. No installation, sign-in or admission of Kiro on remote worker hosts. No conversion of credits into tokens, and no token-experiment enrolment for Kiro. These are exclusions, not deferred implementation tasks.
 
 ## Evidence and method
 
-The initial trial validates CLI discovery, a headless turn and explicit resume. It is not a comparison of terminal versus ACP architectures and is not an end-to-end Boss acceptance test. The separate qualification task below validates the proposed terminal approach; a failure requires a visible design amendment before dependent implementation, not an automatic switch to another transport.
+The initial trial validates CLI discovery, a headless turn and explicit resume. It is not a comparison of terminal versus ACP architectures and is not an end-to-end Boss acceptance test. The separate qualification task has since run against the proposed terminal approach; its results, and the decision taken on them, are in the [qualification amendment](#qualification-amendment--2026-12-03). The rest of this section records the discovery pass as it stood.
 
 ### Repository wiring inspected
 
@@ -74,7 +93,9 @@ Commands ran against the installed executable, in this leased workspace, without
 
 The stream contained context percentages and context-component token estimates, but no provider input/output/cache-read accounting fields. A context estimate is not a billed-token count. The resumed turn's raw stream was inspected for its metadata and final result. The first run also reported that the local sandbox was disabled. No claim of OS isolation follows from `--trust-tools=`.
 
-No terminal keystroke, permission-denial, expired-login, remote-host or concurrent-session trial was run. This worker session prohibits interactive stdin-driven sessions, and this deliverable excludes prototype code. Those limitations are material: the headless result cannot prove persistent-pane prompt delivery, Stop hooks, interrupt behavior or terminal transcript parity. No private Kiro database was read or reverse-engineered.
+No terminal keystroke, permission-denial, expired-login, remote-host or concurrent-session trial was run in this discovery pass. It ran in an unattended worker session whose rules disallow interactive stdin-driven sessions. That rule was read as excluding any terminal controller, and the deliverable also excluded prototype code, so the pass stayed headless. Those limitations are material: the headless results in this section cannot show persistent-pane prompt delivery, Stop hooks, interrupt behavior or terminal transcripts.
+
+That was a reading of the rule, not a limit of the environment. The follow-up later ran the terminal and permission trials with a scripted controller, and the report [explains why the first attempt did not](../investigations/kiro-driver-qualification.md#why-the-first-attempt-ran-no-terminal-trials). Expired-login and concurrent-session trials are still unrun and belong to the launch entry; remote hosts are out of scope. No private Kiro database was read or reverse-engineered.
 
 ### Current upstream sources
 
@@ -93,115 +114,209 @@ Read on the date above; command observations take precedence where the installed
 1. **One headless process per turn.** The trial proves this can answer and resume a session and gives a useful machine-readable stream. It is rejected for the worker transport because Boss explicitly rejects this lifetime; enabling it would require rebuilding exit classification and recovery across the runner. The historical Codex one-shot design was reversed for this reason. Headless invocations remain appropriate for qualification, not worker lifecycle equivalence.
 2. **Persistent ACP client hosted by Boss.** This is a credible alternative with structured prompts, cancellation and permission requests. It is not rejected as inherently unsafe: existing Grok code already consumes ACP-shaped usage. However, consuming records is not owning a persistent bidirectional client. Kiro ACP would require a new client/controller, pane presentation and controls, permission routing, reconnect handling and production ingress wiring. The proposed terminal route reuses those existing Boss facilities. If terminal qualification fails, compare ACP's measured coverage and implementation cost in an amended design; do not quietly introduce a controller behind the driver.
 3. **Native trust-all with no Boss interception.** Rejected because it grants tool execution without the command/path/publication guards. Existing drivers sometimes use permissive native settings, but retain separate mandatory Boss interception. The relevant invariant is that every side-effecting call gets the policy decision, not the spelling of the CLI permission flag.
+4. **Trusted tools guarded by PreToolUse alone.** This was the first proposal for mandatory guards, and measurement rejects it. An explicit denial blocks. But when the hook exits 1, prints malformed output, names a missing executable or runs past its outer timeout, Kiro runs the trusted tool. A guard that lets the call through when the guard itself breaks is not an enforcement path. Native ask with PermissionRequest fails the other way: while the approval is unanswered, nothing runs.
 
 ## Chosen approach
 
 ### Qualification and admission
 
-Target explicit V3 on an exactly qualified CLI version; 3.8.1 is the discovery baseline, not yet a production-qualified release. Qualification must capture genuine CLI records and terminal behavior on Mac and the intended remote OS. Establish native transcript locations/schema, auth isolation, hook precedence and failure behavior, interrupt and resume semantics, and usage provenance. It must run before the launcher implementation, so its gate has authority over that implementation.
+Target explicit V3 on CLI 3.8.1 / KAS 0.66.145 on a local Mac. That version is the measured baseline. It becomes the single admitted version once the launch entry has recorded the evidence listed below, and every other version fails admission until it is remeasured.
 
-Until qualification succeeds, no production `kiro` capability declaration is justified. Later PRs may exercise an unregistered driver in fixtures and an isolated real engine, but cannot route normal work to it. A failed mandatory property updates this document and downstream task scopes together. In particular, if no reliable input/output/cache-read source exists, full token-experiment parity remains blocked; reporting credits does not satisfy that requirement.
+The conditional verdict rests on what is already measured: native ask blocks an unapproved read in the terminal; a PermissionRequest hook can answer the approval; a missing or timed-out approval hook leaves the prompt unanswered with no tool run; the terminal's prompt, Stop, cancel, queue, exit and resume behavior; the native transcript layout; and credit reporting.
+
+The rest is specified here and carried by the implementation entries as their own evidence: mediation of each capability beyond file reads, the configuration-integrity check, bounded handling of an unanswered prompt, and authentication isolation, expiry and concurrent runs.
+
+A capability that has not been qualified stays denied in the driver's profile. That narrows what a Kiro worker can do; it does not fail the verdict. Three properties are mandatory. If configuration integrity cannot be verified, if an unanswered prompt cannot be detected and failed without allowing the call, or if file writes or shell commands cannot be mediated through the approval path, the conditional verdict fails, and this document and the dependent scopes are amended together before more implementation.
+
+Until the registration entry, no production `kiro` capability declaration exists. Earlier PRs may exercise an unregistered driver in fixtures and an isolated real engine, but cannot route normal work to it.
 
 ### Install, authentication and versioning
 
-Hosts install Kiro using the upstream Mac or Linux distribution, outside execution startup. Boss resolves an absolute executable, records its version and identity in runtime state, and checks an exact qualified-version allowlist. Do not run `kiro-cli update` or download a latest binary in dispatch. Qualify upgrade behavior and disable automatic updates using a verified supported setting before admission; a binary that changes fails the next launch check.
+The owner installs Kiro on the local Mac from the upstream distribution, outside execution startup. Boss resolves an absolute executable, records its version and identity in runtime state, and checks it against the admitted version. Do not run `kiro-cli update` or download a latest binary in dispatch. Disable automatic updates using a verified supported setting before admission; a binary that changes fails the next launch check.
 
-Use the shared scoped-home/environment provisioning patterns, with private per-run configuration, session state and transcript storage. Do not share mutable session databases between runs. Qualification must establish the supported credential location and refresh behavior before selecting the minimum credential material to provision; never copy a whole personal HOME or log credentials. The local social login trial proves account access, not portable per-run auth isolation.
+Remote worker hosts are out of scope. This design does not install Kiro on a remote host, sign one in or qualify one, and a Kiro run is never placed on one. Admission for a remote host fails with an explicit not-supported reason instead of a missing-binary error, so the exclusion reads as a decision. Supporting a remote host later is new work with its own design and measurements.
 
-For a local host, the owner signs in using `kiro-cli login`. A remote worker host uses its own supported device login; external identity-provider device flow has documented restrictions. API keys are documented for headless automation and are not assumed to authenticate the persistent TUI. Do not distribute the Mac's login store to remote hosts.
+Use the shared scoped-home/environment provisioning patterns, with private per-run configuration, session state and transcript storage. Do not share mutable session state between runs. The trials show that a fresh HOME loses the login and that relocating `KIRO_HOME` alone does not isolate authentication, so the measured working arrangement is the owner's signed-in HOME with a private `KIRO_HOME`. The launch entry must establish the credential location and refresh behavior, including expiry and two runs at once, before choosing the minimum credential material a run can see. Never copy a whole personal HOME or log credentials.
 
-Preflight distinguishes binary missing, unsupported version, login missing/expired, quota exhausted and network failure. `whoami` is a cheap identity hint; perform an authenticated admission check and classify launch failures as well. An auth failure produces the existing host/driver actionable failure with the host name and login remedy, never a browser launched inside an unattended pane or an endless retry. Keep working sessions' credentials and reauthentication policy separate from workspace retention.
+The owner signs in using `kiro-cli login`. API keys are documented for headless automation and are not assumed to authenticate the persistent TUI.
+
+Preflight distinguishes binary missing, unsupported version, login missing/expired, quota exhausted and network failure. `whoami` is a cheap identity hint; perform an authenticated admission check and classify launch failures as well. An auth failure produces the existing host/driver actionable failure with the login remedy, never a browser launched inside an unattended pane or an endless retry. Keep working sessions' credentials and reauthentication policy separate from workspace retention.
 
 ### Session lifecycle and controls
 
-The pane launches `kiro-cli chat --v3` with the qualified model and effort, from the cube workspace, through `initial_prompt.rs`/`initial_prompt.py`. The launcher holds the private brief until the CLI is ready **and** the installed authorization chain is attested. Use a private run profile; configuration from the checkout must not remove guards or enable unmediated tools. Do not pass the work brief as initial argv before readiness/trust is established.
+The pane launches `kiro-cli chat --v3` from the cube workspace through `initial_prompt.rs`/`initial_prompt.py`, with the driver's private agent profile, the qualified model and an empty tool-trust list. The launcher holds the private brief until the CLI is ready **and** the [configuration-integrity check](#configuration-integrity) has passed. Do not pass the work brief as initial argv.
 
-Bind the first authenticated parent session to the Boss run and lease. Store that mapping in driver runtime state. Correlate all progress, permission and transcript records to it; child sessions cannot end the parent's turn. Use hook callbacks through `boss-event`, with native transcript observation where necessary, rather than declaring unconnected stdout ingress. The discovery stream's ACP envelope is evidence about headless output only; terminal capture must establish its own schema.
+Bind the first authenticated parent session to the Boss run and lease. Store that mapping in driver runtime state. Correlate all progress, permission and transcript records to it; child sessions cannot end the parent's turn. Use hook callbacks through `boss-event` together with the native session records; do not declare unconnected stdout ingress.
 
-| Operation       | Required behavior                                                                                                                                                                                                                                   |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Initial prompt  | One delivery, confirmed by parent prompt/turn evidence; failed readiness never exposes the brief.                                                                                                                                                   |
-| Follow-up/probe | Existing pane prompt transport at a confirmed turn boundary. Queue mid-turn input unless qualification proves safe delivery; interrupting probes first complete the interrupt plan.                                                                 |
-| Turn end        | Parent Stop plus qualified correlation, or equivalent native terminal record. Deduplicate hooks/transcript replay by session and turn. Never infer completion from output silence or a process exit.                                                |
-| Interrupt       | Measure the actual keystroke and bounded retry/settle policy. Supply both `interrupt()` and `interrupt_plan()` consistently. If Stop is absent on cancel, use a measured recovery observer as Grok/Antigravity do. No guessed Ctrl-C/Escape timing. |
-| Resume          | Persist explicit session ID and isolated state, then use `--resume-id`; never choose the newest session by cwd. Re-establish guards, model/effort and observation before the next prompt.                                                           |
-| Teardown        | Stop prompt delivery, drain final records, terminate the owned pane/process through existing teardown, retain forensic transcripts, and clean only the run-owned mutable state. Resume failure must not silently create an empty conversation.      |
+The terminal trials fixed the following behavior on the baseline version, and the control contract is written against it:
 
-Lifecycle equality means execution ownership, correct turn boundaries and control outcomes, not identical hook names. Run IDs and generation/turn correlation must survive engine restart so delayed Stop or replay cannot settle a newer turn.
+- Enter while a turn is running steers that turn by default. Ctrl-S toggles between Steer and Queue; it does not submit.
+- Escape cancels the running turn. The native record ends the turn with `stopReason="cancelled"`, and no Stop hook fires.
+- A prompt queued before the cancel is not dropped. It runs as a new turn after the cancelled one.
+- Stop hook stdin carries the session, the event name and the working directory. It carries no turn identity.
+- Ctrl-C at an idle composer only arms an exit confirmation. A second Ctrl-C exits 0.
+- An untrusted workspace stops at a trust screen at startup. The trials passed `--trust-workspace`, which trusts the workspace for that launch.
+- The terminal displayed high effort despite `--effort low` until `/effort low` was sent.
+- `--resume-id` reopens the same session with a fresh turn. A missing session fails instead of starting a new conversation.
+
+| Operation       | Required behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Initial prompt  | One delivery, after the integrity check has passed and the observed model and effort match the request. Confirmed by a parent `turn_start`; failed readiness never exposes the brief.                                                                                                                                                                                                                                                                                                                                                                                   |
+| Follow-up/probe | Delivered only at a confirmed turn boundary. Boss holds input that arrives mid-turn in its own queue and never types it into Kiro's composer during a turn, where Enter would steer the running turn and a queued prompt would outlive a cancel. An interrupting probe first completes the interrupt plan.                                                                                                                                                                                                                                                              |
+| Turn end        | The native `turn_end` record for the bound parent session is the authority; a Stop hook corroborates it. Because Stop names no turn, a Stop is attributed through the native turn record and Boss's generation counter, never by arrival order. Deduplicate hook and transcript replay by session and turn. Never infer completion from output silence or a process exit.                                                                                                                                                                                               |
+| Interrupt       | Send Escape, the measured cancel key. Expect no Stop: the cancelled boundary is the native `turn_end` with `stopReason="cancelled"`. The interrupt completes only when two things are settled. The active generation has a recorded boundary, and no pending input remains: input Boss was holding is delivered or discarded as the interrupt plan says, and a turn started from input already queued inside Kiro is cancelled as well. Retries are bounded, and a cancel that does not settle fails loudly. `interrupt()` and `interrupt_plan()` follow the same rule. |
+| Resume          | Persist the explicit session ID and isolated state, then use `--resume-id`; never choose the newest session by cwd. A missing session is a failure, not a fresh conversation. Rerun the integrity check and re-establish the observed model and effort before the next prompt.                                                                                                                                                                                                                                                                                          |
+| Teardown        | Stop prompt delivery, drain final records, and terminate the owned pane and process through existing teardown. A single Ctrl-C at idle only arms the exit confirmation, so teardown does not rely on it. Retain forensic transcripts and clean only the run-owned mutable state.                                                                                                                                                                                                                                                                                        |
+
+Lifecycle equality means execution ownership, correct turn boundaries and control outcomes, not identical hook names. Run IDs and generation/turn correlation must survive engine restart so a delayed Stop or a replayed record cannot settle a newer turn.
 
 ### Permissions and relay
 
 Reuse `PermissionInput`, `PermissionArtifacts`, `host-execution/src/worker/permissions.rs`, shared path/publication guards and the guarded PTY admission relay. Translate Kiro calls to that policy boundary in `kiro/hooks.rs`; do not duplicate the policy in Kiro-specific string allowlists.
 
-The invariant is that every potentially mutating operation is authorized against its effective operands before it executes, including file tools, shell, nested execution and MCP. Unknown tool IDs or uninspectable execution paths are denied. Disable unsupported delegation/tool surfaces in the private profile; qualification must prove they cannot escape the parent guard. Keep reviewer and other restricted kinds deny-by-default with the same allowed operations as today; standard workers receive ordinary Boss policy, not an unrestricted CLI grant.
+The invariant is that every potentially mutating operation is authorized against its effective operands before it executes, including file tools, shell, nested execution and MCP. Unknown tool IDs or uninspectable execution paths are denied. Keep reviewer and other restricted kinds deny-by-default with the same allowed operations as today; standard workers receive ordinary Boss policy, not an unrestricted CLI grant.
 
-Use PreToolUse for mandatory guards and PermissionRequest to answer remaining native approvals from the same decision. Never return an `ask` result in an unattended worker. Kiro documents that PermissionRequest errors or invalid output can fall through to a prompt, and protected/admin prompts cannot be answered by that hook. Therefore the adapter returns an explicit deny on evaluation errors; independently, the launcher/pane monitor treats any unresolved approval as a run failure and stops it. A hook timeout or disappearance must not be handled by enabling trust-all.
+#### Enforcement path
 
-Upstream describes input rewriting, but v1 only needs a measured deny path: unsupported rewrites become deny-with-corrected-command guidance, following Codex's precedent. Establish that native allow rules cannot bypass mandatory PreToolUse and that workspace hooks cannot override a denial. Attest and recheck policy after initialization; fail closed before the first work prompt when hook discovery, trust or settings differ. Approval failure must be bounded and visible, not misreported as a human-waiting worker.
+The driver's private agent profile gives every capability it exposes a native `ask` rule and every other capability a native `deny` rule. The session launches with an empty tool-trust list (`--trust-tools=`) and never with a trust-all option. No tool is trusted, so no tool runs without an approval.
+
+A PermissionRequest hook installed by the driver answers each approval. It forwards the tool, its input and the effective operands to the shared Boss policy through `boss-event`, and prints an explicit allow only when that policy authorizes the call. Every other outcome is an explicit deny with a message for the model: a policy denial, an evaluation error, an unknown tool, or an operand the adapter cannot inspect. The adapter never deliberately hands a decision back to a prompt.
+
+This path fails closed. In the trials a missing approval executable and an approval hook that ran past its deadline both left the prompt unanswered, and no tool result appeared until the call was explicitly allowed.
+
+PreToolUse is not the enforcement path. A trusted tool behind a PreToolUse guard runs when that hook exits 1, prints malformed output, is missing or times out. The driver may still render a PreToolUse hook that only denies, as an earlier refusal with a clearer message, but nothing depends on it running. It must never print an allow decision: a PreToolUse allow skips PermissionRequest, so the [integrity check](#configuration-integrity) treats any hook able to allow early as a mismatch.
+
+Kiro documents that PermissionRequest runs only when policy evaluation ends in a prompt, and that it cannot answer protected-path, organization or administration prompts or approve changed input. Those prompts reach the pane unanswered and are handled as below.
+
+#### Unanswered approval prompts
+
+An approval prompt that reaches the pane means the approval path broke. The adapter is missing, crashed, timed out or printed output Kiro rejected, or Kiro raised a prompt the hook is not allowed to answer. Nothing runs while the prompt is open, and nobody is there to answer it. The driver handles it in four steps:
+
+1. **Detect.** The native session record marks the open prompt as a `pending_interaction` of type `tool_approval`, with its tool call and turn. The driver treats it as unanswered when no resolution follows within a fixed deadline, set longer than the rendered hook timeout so a slow but working adapter is not misread. An adapter that reports its own failure through `boss-event` shortens the wait. The approval text in the pane corroborates the record but is not the trigger.
+2. **Fail loudly.** The turn fails with a typed permission-relay failure that names the tool and capability and says the approval was never answered. It is a driver failure on the run. It is never reported as a worker waiting for input, and never as a call the policy denied.
+3. **Never allow.** The driver sends no approving keystroke, selects no allow option, writes no allow rule and does not retry with tool trust or a wider profile. Nothing is auto-allowed, on this path or on any recovery from it.
+4. **Stop.** By default the run ends through existing teardown with the prompt still unanswered, so the tool cannot have run. Keeping the session alive by selecting Deny once is permitted only after its own terminal trial shows the selection cannot land on an allow option and the session continues cleanly.
+
+The deadline is a driver constant recorded with the evidence, not a per-run setting.
+
+#### Configuration integrity
+
+The approval path is only as sound as the configuration Kiro actually loads. Kiro merges permissions and hooks from several scopes, and one extra hook that allows early defeats the whole path. So the driver owns the configuration, verifies it, and refuses to start when it differs.
+
+- **Own.** Each run gets a private `KIRO_HOME` rendered by the driver: the agent profile and its tool list, the native permission rules, the hook definitions with their timeout on the hook object, and MCP and Powers turned off. Nothing in it is edited by hand or inherited from an earlier run.
+- **Verify.** At launch and at every resume, before the brief is released, the driver checks three things. First, the rendered files read back with the digests it wrote. Second, every scope Kiro merges contains only what the driver rendered: it inventories the user and workspace hook directories, the user and workspace permission files, agent profiles, MCP configuration and administration-managed settings, and any hook, rule, agent or server it did not render is a mismatch. Third, the live session is using that configuration: the driver's own SessionStart hook has fired for the bound session, and the observed agent, model and effort match the request.
+- **Refuse.** On any mismatch the launch stops before the brief is delivered, with a failure naming the file or scope that differed. There is no degraded mode and no fallback to trusted tools.
+- **Hold.** Boss policy denies writes to the Kiro configuration roots, so a worker cannot edit its own guard. Digests are rechecked at every turn boundary and drift fails the run. This stays until a trial measures whether Kiro reloads configuration mid-session.
+
+The session is launched with `--trust-workspace`, the measured configuration, so workspace-scoped Kiro configuration would load. A checkout that carries its own Kiro hooks, agents, MCP servers or permission rules therefore fails the check and is refused in v1. That is the fail-closed choice; supporting such a repository needs its own design.
+
+The list of scopes comes from Kiro's published documentation. The launch entry must confirm it against the installed version and record what it found, because an unlisted scope is how this check could be wrong.
+
+#### Capabilities to qualify
+
+The trials qualified one capability through one tool: file reads through `read_file`. Every other capability the driver exposes needs the same evidence first and stays denied until it has it. The names below are Kiro's documented permission vocabulary and must be confirmed against the installed version.
+
+| Capability                | v1 position            | Notes                                                                                                                                            |
+| ------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `fs_read`                 | Required               | Measured for `read_file` only. Other read tools, such as directory listing and search, need the same trial before they are exposed.              |
+| `fs_write`                | Required               | A worker that cannot edit files is not useful. The operands must identify every path written, including creates, renames and deletes.            |
+| `shell`                   | Required               | Carries builds, tests and version control. The hook input must carry the full command line so the existing command and publication guards apply. |
+| `web_fetch`, `web_search` | Denied until qualified | Not needed for v1.                                                                                                                               |
+| `mcp`                     | Denied                 | MCP servers are off in the profile; enabling one is a non-goal.                                                                                  |
+| `subagent`                | Denied                 | A delegated agent must be shown to stay under the parent's rules and hooks before it is exposed.                                                 |
+| `skill`, `power`          | Denied                 | Powers are off; enabling them is a non-goal.                                                                                                     |
+| `context`, `diagnostics`  | Denied until qualified | No side effects are expected, but none is measured.                                                                                              |
+| `sandbox_network`         | Not used               | Applies only when Kiro's command sandbox is on, which v1 does not enable.                                                                        |
+
+Qualifying a capability is a terminal trial on the baseline version that shows five things:
+
+1. The `ask` rule is honored with no tool trust: the call does not run before an approval.
+2. PermissionRequest fires for it, and the tool name and operands are sufficient for Boss policy to decide on what will actually execute.
+3. An allow lets the call run, and a deny blocks it and returns the message to the model.
+4. A missing approval executable and an approval hook past its deadline both leave the prompt unanswered with no tool result.
+5. No tool with the same effect is reachable under another capability or outside the rules.
+
+If `fs_write` or `shell` cannot meet these, the conditional verdict fails as described under [Qualification and admission](#qualification-and-admission).
+
+Upstream describes input rewriting, but v1 needs only the measured deny path: an unsupported rewrite becomes a deny with corrected-command guidance, following Codex's precedent.
 
 ### Models, reasoning and selection
 
 Keep a driver-qualified model catalogue: a Claude model reached through Kiro is still driver `kiro`, with Kiro billing and lifecycle. The observed catalogue includes Claude 5.5/5/4.x variants, GPT-5.6 Sol/Terra/Luna, Grok 4.7, Amazon Ergo, Kimi K3, DeepSeek, MiniMax, GLM and Qwen, plus `auto`. This is a dated discovery result, not permission to enable every model.
 
-Proposed v1 menu: qualified Claude Sonnet 5.5 for ordinary work and Opus 5.5 for high-reasoning/review roles, subject to availability and entitlement. Map Boss effort `trivial/small/medium/large/max` to `low/medium/high/xhigh/max` for those models. The trial's model metadata advertised all five levels. Resolve existing reasoning modes through the driver's model menu and supported effort set; never invent a separate reasoning flag. Reject a user-requested unsupported combination rather than silently lowering it. Verify the resolved model and effort after resume, where initial flags may not override saved configuration.
+Proposed v1 menu: qualified Claude Sonnet 5.5 for ordinary work and Opus 5.5 for high-reasoning/review roles, subject to availability and entitlement. Map Boss effort `trivial/small/medium/large/max` to `low/medium/high/xhigh/max` for those models. The trial's model metadata advertised all five levels. Resolve existing reasoning modes through the driver's model menu and supported effort set; never invent a separate reasoning flag. Reject a user-requested unsupported combination rather than silently lowering it. A launch flag does not establish the effective effort: the terminal displayed high despite `--effort low` until `/effort low` was sent. The driver sets effort in the session and observes the displayed model and effort before releasing the brief, and again after resume.
 
-Do not select Kiro `auto` for experiments: an unobserved intra-session model switch would confound attribution. Boss auto-model selection may choose among qualified Kiro models only after the owner allocates Kiro traffic. Register the driver's allocation entry with zero weight, preserve saved shares, and test both fresh and existing settings. Installation, qualification, explicit model availability and traffic allocation are distinct decisions; no migration changes other drivers' weights.
+Do not offer Kiro `auto`: an unobserved model switch inside a session would leave the run's credits unattributable to a model. Boss auto-model selection may choose among qualified Kiro models only after the owner allocates Kiro traffic. Register the driver's allocation entry with zero weight, preserve saved shares, and test both fresh and existing settings. Installation, qualification, explicit model availability and traffic allocation are distinct decisions; no migration changes other drivers' weights.
 
 ### Telemetry and cost
 
-Extend the current incremental capture path, using qualified native transcript records, not model statements or terminal screenshots. Preserve raw provenance, version, session and turn identifiers. The trial emitted the same turn's credits through `turn_completion`, `metadata` and cumulative `session_usage`; these are overlapping representations, not three charges. Fold by session/turn and replay identity, and treat cumulative totals as replacements, including after resume.
+Kiro credits are the authoritative usage unit for Kiro runs. They are recorded as credits, never converted into estimated tokens, and never added into token totals.
 
-Provider input, output, cache-read and cache-write categories remain independently optional. Do not substitute context percentages, tokenization estimates or zero for missing usage. The qualification task must find and document a supported exact token/cache source and its inclusion rules. If it cannot, mark usage unavailable and keep Kiro out of token experiments and production acceptance until the goal is explicitly revised or upstream supplies that evidence.
+**Capture.** Extend the current incremental capture path, using native transcript records, not model statements or terminal screenshots. Preserve raw provenance, version, session and turn identifiers. Kiro reports one turn's credits through `turn_completion`, `metadata.meteringUsage`, cumulative `session_usage` and the native `usage_summary`. These are overlapping representations, not separate charges. Fold by session and turn identity and treat cumulative totals as replacements, including after resume. Never match records by comparing credit amounts, because the same amount appears with different floating-point representations. Kiro splits credits into main, auxiliary and delegated portions; keep them apart with their source, since the stream's cumulative total matched the main portion, not main plus auxiliary.
 
-Record measured credits separately from USD. Never apply Anthropic/OpenAI API pricing to Kiro credits just because the model names match. Extend storage with a nullable provider-credit amount and provenance; use a unique UTC migration ID with `legacy_version: None`, leaving existing rows unknown. An optional USD estimate requires a recorded effective credit rate and valuation basis; subscription allowance, overage and actual invoice spend are different quantities. With no verified rate, show credits and unknown USD.
+**Storage.** Extend storage with a nullable provider-credit amount, its unit and its provenance, using a unique UTC migration ID with `legacy_version: None` and leaving existing rows unknown. A Kiro run's input, output and cache token classes are stored as unknown, not zero. Context percentages and tokenization estimates are not usage and are written to no token column.
 
-The report path must carry `driver=kiro`, resolved model, run/turn identity, experiment arms, usage completeness and credit units through persistence and presentation. Treatment/control comparisons filter to Kiro and compatible model/effort/version cohorts, retain existing family-arm assignment, and disclose excluded incomplete runs. A credit-based comparison must be labeled credits, never token savings. Do not enroll remote executions contrary to existing experiment policy.
+**No conversion.** No code path turns credits into tokens. The follow-up measured about 8 to 10.2 credits per million added context units from input padding alone. That figure stays in the [follow-up](../investigations/kiro-hook-and-accounting-followup.md#credit-to-token-investigation) as an approximate, input-only reference for a reader sizing a run by eye. Capture, storage, reports and experiments do not use it.
+
+**Token-based views.** Token totals, ratios, rankings and charts leave Kiro runs out, and state how many runs were left out instead of showing them as zero. Kiro is not an applicable driver for any [token experiment](../token-experiments.md): a family first launched on Kiro records `not_applicable` through the driver-scoped enrolment added in mono#4125, and is counted on the existing left-out line.
+
+**Cost views.** Credits are shown as credits, with their own column or line and their own totals, in the `boss cost` reports and in the macOS app's Token Usage window. In that window the Breakdown tab (tree, grouped views and the run inspector) and the Top runs tab show credits. The Over time and Experiments tabs are token-based; the window states how many Kiro runs they leave out. A Kiro credit total is never summed with another driver's tokens or dollars.
+
+**Dollars.** v1 derives no dollar figure from credits. Never apply Anthropic or OpenAI API pricing to Kiro credits because the model names match; subscription allowance, overage and invoice spend are different quantities. Estimated-dollar views list Kiro runs as unpriced with a named cause, as other subscription drivers are listed today. A dollar estimate is a later decision that needs a recorded credit rate and valuation basis.
+
+The report path carries `driver=kiro`, the resolved model, run and turn identity, usage completeness and the credit unit through persistence and presentation.
 
 ### Transcripts, status and hung-worker detection
 
-Implement `TranscriptSessionNormalizer` and a contained per-run transcript path using `transcript_store.rs`. Preserve user/assistant messages, tool arguments/results, errors and usage; redact credentials. Session files exist (explicit resume was observed), but their terminal format and location remain a qualification output, not an assumed stable SQLite schema. No runtime dependency on scraping private databases.
+Implement `TranscriptSessionNormalizer` and a contained per-run transcript path using `transcript_store.rs`. Preserve user/assistant messages, tool arguments/results, approvals, errors and usage; redact credentials. The terminal trials found session records at `$KIRO_HOME/sessions/<workspace-key>/<session-id>/` (`session.json` and `messages.jsonl`), with an index under `$KIRO_HOME/session-index/` and a launch log under `$KIRO_HOME/logs/`. That layout is the measured baseline for the admitted version, not a stable upstream contract; a version change means measuring it again. No runtime dependency on scraping private databases.
 
 The same normalized parent-session events feed live activity and semantic progress checkpoints. Tool start/end events update tool state; parent turn end alone closes the turn. Preserve open background work and handle reconnect replay/rotation/partial lines without duplicate activity or cost. Native heartbeat output must not reset the semantic-progress clock. Existing hung-worker policy sees current evidence and can probe/reap; do not add a Kiro-specific silence timer.
 
-`bossctl agents transcript`, retained transcripts after teardown and remote transcript retrieval must all resolve the same execution. Do not declare AwaitingInputSignal or CommandOutcomeObservation merely because Kiro offers hooks; require a measured signal with those semantics. Approval prompts indicate a launch/policy defect, not normal waiting for a person.
+`bossctl agents transcript` and retained transcripts after teardown must resolve the same execution. There is no remote transcript retrieval, because no Kiro run is placed on a remote host. Do not declare AwaitingInputSignal or CommandOutcomeObservation merely because Kiro offers hooks; require a measured signal with those semantics. A `pending_interaction` record is a permission-relay failure in progress, handled under [unanswered approval prompts](#unanswered-approval-prompts). It is never surfaced as a worker waiting for a person.
 
 ### Licensing and rollout
 
 Kiro's license identifies the CLI as AWS Content under the AWS Customer Agreement (or the applicable written agreement) and AWS Intellectual Property License. Upstream documents headless CI and automation, so there is evidence of supported automated use; that is not a conclusion that every subscription, shared credential arrangement or model is permitted. The host owner must use an entitled account under the applicable organization policy. Do not redistribute the executable or pool personal credentials as part of this driver. Confirm the account's automation/model terms and content-collection setting during host qualification.
 
-The feature ships inert: zero Kiro traffic and no changes to existing shares. Only the repo owner enables allocation after acceptance. Both local and remote supported hosts must pass admission; a remote host that lacks the required binary/login/capabilities fails explicitly. The final acceptance run uses a real isolated Boss engine, actual cube workspace, actual Kiro and normal event/transcript/cost consumers. Synthetic fixtures alone cannot establish the integration.
+The feature ships inert: zero Kiro traffic and no changes to existing shares. Only the repo owner enables allocation after acceptance. Only a local Mac can pass admission; a remote host is not eligible, whatever the allocation says. The final acceptance run uses a real isolated Boss engine, actual cube workspace, actual Kiro and normal event/transcript/cost consumers. Synthetic fixtures alone cannot establish the integration.
 
 ## Risks / open questions
 
-- **Accounting is the largest unresolved feasibility issue.** Credits were observed; exact provider tokens/cache reads were not. The project cannot claim full parity while this remains unresolved. Qualification may conclude that upstream work or a revised goal is necessary.
-- **Persistent terminal evidence is incomplete.** Headless resume is not proof of TUI hooks, transcript access, mid-turn input or cancellation. The first task is a hard predecessor, not a late acceptance gate excusing speculative implementation.
-- **Configuration and authentication isolation need measurement.** A global signed-in account and a private run HOME may interact with macOS credential storage or Linux refresh locks. Do not assume the Antigravity credential strategy transfers unchanged.
-- **Hook failure can prompt.** Qualification must cover missing/malformed/timed-out hooks, native policy precedence, protected paths and hostile workspace configuration. No traffic is allowed on a partial permission mapping.
+- **Most capability mediation is still unmeasured.** Only file reads through one tool were tried. If writes or shell commands cannot be mediated through the approval path, the conditional verdict fails and the design is amended. Other capabilities simply stay denied.
+- **An unanswered prompt ends the run.** A broken or slow approval adapter costs a run instead of risking a wrong approval. That is the intended trade and the failure names its cause, but an unreliable adapter would show up as lost runs. The deadline and the adapter's reliability need measurement under concurrent runs.
+- **Configuration integrity depends on knowing every merged scope.** The scope list comes from upstream documentation, and an unlisted scope would make the check incomplete. If user-scope configuration in the owner's HOME is still merged when `KIRO_HOME` is private, an owner with personal Kiro hooks cannot run the driver until that scope can be excluded.
+- **Configuration and authentication isolation need measurement.** A fresh HOME loses the login, and relocating `KIRO_HOME` alone does not isolate it. Expiry, refresh and two runs sharing one login are unmeasured. Do not assume the Antigravity credential strategy transfers unchanged.
+- **Credits are not comparable across drivers.** Kiro runs drop out of token comparisons and token experiments, so those cannot be used to judge Kiro against another driver. Credits show how much Kiro a run used, not whether Kiro was cheaper.
 - **Version drift is visible.** The `/usage` mismatch and V2-only ACP flags show why documentation and local help need versioned fixtures. Unknown upgrades fail admission until requalified.
-- **No separate human policy decision is requested by this draft.** The recommendation is to retain the stated parity requirement and resolve feasibility before implementation. If the study disproves it, amend this design for review rather than quietly relaxing the requirement or inventing missing usage.
+- **Remote hosts are excluded.** Work placed on remote hosts gets no Kiro capacity from this design.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 8 entries (8 in-scope, 0 deferred) — qualification gates a guarded launcher, then lifecycle and transcript integration, with separate credit storage and reporting seams followed by model registration and genuine end-to-end acceptance.
+Breakdown size: 8 entries (8 in-scope, 0 deferred) — the completed qualification feeds a guarded ask-mode launcher, then terminal lifecycle and transcript integration, with credit storage and credit reporting (CLI plus the macOS Token Usage window) as separate seams, followed by model registration and genuine end-to-end acceptance on a local Mac.
 
-All estimates include tests and build plumbing, stay below 25 files/1,500 lines per PR, and leave margin under the repository's enforced 30-file limit. Lifecycle and credit storage can run in parallel after the launcher because they touch distinct files. Transcript integration follows lifecycle because both touch the driver entry point; reporting follows transcript and credit storage. Later shared-file edits must forward-port earlier changes without replacing them wholesale. No implementation starts until the design is approved.
+All estimates include tests and build plumbing, stay within 25 files/1,500 lines per PR, and leave margin under the repository's enforced 30-file limit. The first entry is complete: it produced the investigation reports and the conditional verdict above. Each of the seven dependent entries opens with its entry condition, and starts when that condition holds and its dependencies have merged. None of them enables traffic.
+
+Lifecycle and credit storage can run in parallel after the launcher because they touch distinct files. Transcript integration follows lifecycle because both touch the driver entry point; reporting follows transcript and credit storage. Later shared-file edits must forward-port earlier changes without replacing them wholesale.
+
+Two entries sit at the per-entry limit. If the launch entry grows, land the launcher (private home, profile, preflight and integrity check) before the approval adapter and its capability evidence. If the usage entry grows, land engine capture and the CLI before the macOS window. Either split is made along that boundary using the [split protocol](../change-file-count-protocol.md), not by exceeding the limit.
 
 ### Qualify Kiro terminal, permissions and usage contracts
 
-Validate the selected persistent-terminal approach on the actual Mac and remote host CLI, before implementation. Capture versioned evidence for auth isolation, hook precedence/failure, prompt/Stop/interrupt/resume, terminal transcripts and exact token/cache provenance. If a mandatory property fails, publish a design amendment and stop dependent tasks; this task does not implement an alternative transport.
+Validate the selected persistent-terminal approach against the actual CLI on a local Mac, before implementation. Capture versioned evidence for hook precedence and failure, prompt/Stop/interrupt/resume, terminal transcripts and usage provenance. This entry is complete. Its outcome is the conditional verdict in the [qualification amendment](#qualification-amendment--2026-12-03): native ask with PermissionRequest as the enforcement path, credits as the usage unit, and remote hosts out of scope. It implemented no driver and no alternate transport. The size below is the investigation as first published; the amendment to this document rides on the same pull request (mono#4162).
 
 Major deliverables:
 
 1. Reproducible trial matrix with commands, versions, redacted records and observed versus unsupported properties.
-2. Qualified launch/configuration and accounting contracts, or an explicit feasibility verdict updating the design and downstream scopes.
+2. Launch, control and accounting contracts with a feasibility verdict, amended into this design and the dependent scopes.
 
 Likely changed files:
 
 - `tools/boss/docs/investigations/kiro-driver-qualification.md` (new)
-- `tools/boss/docs/investigations/kiro-driver-artifacts/*` (~6 new evidence files)
+- `tools/boss/docs/investigations/kiro-hook-and-accounting-followup.md` (new)
+- `tools/boss/docs/investigations/kiro-driver-artifacts/*` (~8 new evidence files)
 - `tools/boss/docs/designs/add-kiro-kiro-cli-as-a-worker-driver.md`
 
-Estimated size: ~8 files / ~900 changed lines
+Estimated size: ~11 files / ~1400 changed lines
 
 Effort hint: large
 
@@ -211,26 +326,28 @@ Scope: in-scope
 
 ### Implement guarded Kiro launch and host admission
 
-Add the driver entry point with private environment provisioning, version/auth checks, qualified native settings, mandatory tool interception and shared initial-prompt relay. Keep it unregistered for production until later capabilities pass; exercise the real entry point through driver fixtures and isolated launch tests, so this is an exercised vertical launch capability rather than an unused abstraction.
+Entry condition: the conditional verdict above is recorded, and the baseline CLI is installed and signed in on a local Mac. Add the driver entry point with a private per-run Kiro home, the ask-mode agent profile, the PermissionRequest adapter over the shared Boss policy, and the configuration-integrity check that gates the brief. Admission is local only: a remote host fails with an explicit not-supported reason. Qualify `fs_read`, `fs_write` and `shell` through the approval path in the terminal and commit the evidence. A capability without that evidence stays denied, and if writes or shell cannot be mediated, stop and amend this design. Keep the driver unregistered for production; exercise the real entry point through driver fixtures and isolated launch tests, so this is an exercised vertical launch capability and not an unused abstraction.
 
 Major deliverables:
 
-1. Isolated local/remote environment, pinned-version preflight, actionable auth errors and retained runtime identity.
-2. Permission adapter and prompt admission that deny unsupported calls and fail on missing guards or unresolved approvals.
-3. Bazel tests covering allowed/denied operands, restricted worker kinds, malicious config and startup failure before brief delivery.
+1. Private per-run Kiro home and ask-mode profile, pinned-version and login preflight with actionable errors, and the remote-host not-supported failure.
+2. PermissionRequest adapter over shared Boss policy, with committed terminal qualification evidence for file reads, file writes and shell covering allow, deny, a missing hook and a timed-out hook.
+3. Launch and resume integrity check that withholds the brief on mismatch, with Bazel tests for foreign hooks, digest drift, an early-allow hook, restricted worker kinds and startup failure before brief delivery.
 
 Likely changed files:
 
 - `tools/boss/engine/driver/src/kiro.rs` (new)
-- `tools/boss/engine/driver/src/kiro/{environment,home,permissions,hooks,pane_command,classify_error,tests}.rs` (~7 new files)
+- `tools/boss/engine/driver/src/kiro/{environment,home,profile,permissions,hooks,integrity,pane_command,classify_error,tests}.rs` (~9 new files)
 - `tools/boss/engine/driver/src/lib.rs`
 - `tools/boss/engine/driver/src/initial_prompt.rs`
 - `tools/boss/engine/driver/src/initial_prompt.py`
 - `tools/boss/engine/driver/BUILD.bazel`
 - `tools/boss/engine/host-execution/src/worker/permissions.rs`
 - `tools/boss/engine/host-execution/src/worker/tests/permissions_tests.rs`
+- `tools/boss/docs/investigations/kiro-driver-artifacts/{terminal_probe.py,terminal-evidence.jsonl,evidence_test.py,README.md}` (~4 files)
+- `tools/boss/docs/investigations/kiro-hook-and-accounting-followup.md`
 
-Estimated size: ~14 files / ~1400 changed lines
+Estimated size: ~21 files / ~1500 changed lines
 
 Effort hint: large
 
@@ -240,24 +357,25 @@ Scope: in-scope
 
 ### Integrate Kiro turn progress and control verbs
 
-Implement qualified parent-session hook normalization, prompt/probe delivery, interrupt recovery and teardown through the existing driver contracts. Carry turn correlation through normal engine consumers without introducing another liveness reducer or changing other drivers.
+Entry condition: the guarded launch entry has merged, so a session can be started with the approval path and integrity check in place. Derive turn state from the native session records, with hook callbacks as corroboration, through the existing driver contracts. Implement the measured terminal behavior: a cancelled turn that ends without Stop, a Stop that names no turn, input delivered only at a confirmed boundary, an interrupt that completes only when the active generation and pending input are both settled, and teardown that does not rely on a single Ctrl-C. This entry also owns the unanswered-approval failure, because it reads the same native records: detect the open prompt, fail the turn with a typed permission-relay failure, stop the run and never select allow. Introduce no other liveness reducer and change no other driver.
 
 Major deliverables:
 
-1. Parent-correlated progress and exactly-once turn boundaries, including replay and late events.
-2. Measured probe, interrupt, explicit resume and teardown behavior with failure classification.
-3. Fixture and isolated-engine tests for cancellation, restart, child events and pending work.
+1. Parent-correlated progress and exactly-once turn boundaries, covering cancellation without Stop, attribution of a Stop that names no turn, replay, and late events across engine restart.
+2. Boundary-only prompt and probe delivery, interrupt completion that settles the active generation and pending input, explicit-ID resume with the integrity check rerun, and owned-process teardown with failure classification.
+3. Unanswered-approval detection with a bounded deadline, a typed turn failure and a run stop that never selects allow, with fixture and isolated-engine tests built from committed terminal evidence.
 
 Likely changed files:
 
 - `tools/boss/engine/driver/src/kiro.rs`
-- `tools/boss/engine/driver/src/kiro/{progress,turn_boundary,turn_end_recovery,progress_tests,control_tests}.rs` (~5 new files)
+- `tools/boss/engine/driver/src/kiro/{progress,turn_boundary,turn_end_recovery,pending_input,approval_watch,progress_tests,control_tests}.rs` (~7 new files)
 - `tools/boss/engine/driver/src/kiro/hooks.rs`
 - `tools/boss/engine/driver/src/kiro/home.rs`
-- `tools/boss/engine/driver/src/kiro/testdata/*.jsonl` (~3 new files)
+- `tools/boss/engine/driver/src/kiro/classify_error.rs`
+- `tools/boss/engine/driver/src/kiro/testdata/*.jsonl` (~4 new files)
 - `tools/boss/engine/driver/BUILD.bazel`
 
-Estimated size: ~12 files / ~1200 changed lines
+Estimated size: ~16 files / ~1400 changed lines
 
 Effort hint: large
 
@@ -267,12 +385,12 @@ Scope: in-scope
 
 ### Integrate durable Kiro transcripts
 
-Normalize the qualified native terminal transcript into existing transcript consumers, retaining execution identity and usage records across resume and teardown. Exercise `bossctl agents transcript` and remote transcript transport through their existing interfaces; no new RPC verb is needed.
+Entry condition: turn progress has merged, so transcripts attach to correctly bounded turns. Normalize the measured native session records (`session.json` and `messages.jsonl` under the run's private Kiro home) into existing transcript consumers, retaining execution identity and credit records across resume and teardown. Keep approval and pending-interaction records as evidence of what was asked and how it was answered. Exercise `bossctl agents transcript` through its existing interface; no new RPC verb is needed, and there is no remote retrieval.
 
 Major deliverables:
 
-1. Contained durable transcript resolution and normalization for text, tools, errors and accounting evidence.
-2. Replay, truncation, redaction, retention and remote retrieval coverage using real captured records.
+1. Contained durable transcript resolution and normalization for text, tools, approvals, errors and credit records.
+2. Replay, truncation, redaction and retention coverage using real captured terminal records.
 
 Likely changed files:
 
@@ -282,9 +400,8 @@ Likely changed files:
 - `tools/boss/engine/driver/src/kiro/testdata/transcript.jsonl` (new)
 - `tools/boss/engine/driver/BUILD.bazel`
 - `tools/boss/engine/core/src/conformance/native_transcript.rs`
-- `tools/boss/engine/core/src/remote_transcript.rs`
 
-Estimated size: ~8 files / ~750 changed lines
+Estimated size: ~7 files / ~700 changed lines
 
 Effort hint: medium
 
@@ -294,12 +411,12 @@ Scope: in-scope
 
 ### Persist provider credits with explicit provenance
 
-Extend run-cost storage to retain nullable native credits and their source separately from token categories and USD. This is the storage capability used by the next task; migration and persistence round-trip tests exercise it independently. Preserve existing records and define idempotent replacement semantics.
+Entry condition: the credit decision above is recorded; no measurement is outstanding for storage. Extend run-cost storage with a nullable provider-credit amount and its unit, keeping the main, auxiliary and delegated portions apart with their source. Credits are stored beside the token classes and dollars, never inside them: a Kiro run writes no token column, and nothing in this entry converts one unit into another. Replacement is idempotent and keyed on session and turn identity, not on comparing amounts. This is the storage capability used by the usage entry; migration and persistence round-trip tests exercise it independently, and existing records are preserved.
 
 Major deliverables:
 
-1. Credit/provenance storage values, independent UTC migration and bootstrap/upgrade support.
-2. Persistence round-trip and replay tests proving unknown values remain unknown and existing drivers' data is unchanged.
+1. Credit unit, portion and provenance storage values, with an independent UTC migration and bootstrap/upgrade support.
+2. Round-trip and replay tests proving unknown stays unknown, token classes stay unset for a credit-only run, replacement is idempotent, and existing drivers' data is unchanged.
 
 Likely changed files:
 
@@ -325,34 +442,36 @@ Scope: in-scope
 
 ### Capture and report Kiro usage and experiment completeness
 
-Feed the qualified transcript accounting into incremental cost capture and expose credits, token availability and valuation provenance through existing reports. Include the thin protocol/CLI/app consumers in this PR so a stored credit cannot be displayed as dollars or zero tokens. Reuse existing experiment dimensions and exclusions.
+Entry condition: durable transcripts and credit persistence have merged. Fold the native credit records into incremental cost capture, and show credits as credits wherever cost is shown: the `boss cost` reports and the macOS app's Token Usage window, in its Breakdown tab (tree, grouped views and run inspector) and its Top runs tab. Token totals, ratios, rankings and charts leave Kiro runs out and state how many were left out; the window says the same for its token-based Over time and Experiments tabs. Nothing converts credits to tokens or dollars, and estimated-dollar views list Kiro as unpriced with a named cause. The protocol, CLI and app consumers land in this PR so a stored credit can never be displayed as dollars or as zero tokens.
 
 Major deliverables:
 
-1. Deduplicated turn/cumulative usage capture, optional token/cache fields and correct credit versus USD units.
-2. Report consumers showing missing data and Kiro-only experiment cohorts; no fabricated token savings.
-3. Captured-fixture tests for resume/replay, partial categories, mixed models and experiment filtering.
+1. Deduplicated credit capture with provenance, cumulative replacement and unknown token classes.
+2. Protocol, CLI and Token Usage window presentation of credits as a separate unit, with credit-only totals and the unpriced cause.
+3. Exclusion of Kiro from token totals, ratios, rankings, charts and experiment comparisons with visible counts, and captured-fixture tests for resume/replay, mixed-driver windows and experiment filtering.
 
 Likely changed files:
 
 - `tools/boss/engine/core/src/run_cost.rs`
 - `tools/boss/engine/core/src/run_cost/{native,native_tests}.rs` (~2 files)
-- `tools/boss/engine/core/src/cost_report.rs`
-- `tools/boss/engine/core/src/cost_pricing.rs`
-- `tools/boss/engine/usage-report/src/{record,rows,fold,tests,series_experiment_tests}.rs` (~5 files)
-- `tools/boss/protocol/src/types/usage_report.rs`
-- `tools/boss/cli/src/cost_cmds.rs`
-- `tools/boss/app-macos/Sources/TokenUsageCostModels.swift`
-- `tools/boss/app-macos/Sources/TokenUsageCostFormatter.swift`
-- `tools/boss/app-macos/Sources/TokenUsageExperimentModels.swift`
-- `tools/boss/app-macos/Sources/TokenUsageExperimentComparison.swift`
-- `tools/boss/app-macos/Tests/BossTests/TokenUsageCostFormatterTests.swift`
-- `tools/boss/cli/tests/kiro_cost.rs` (new)
 - `tools/boss/engine/core/src/run_cost/testdata/kiro.jsonl` (new)
+- `tools/boss/engine/core/src/cost_report.rs`
+- `tools/boss/engine/usage-report/src/{record,rows,fold,classify,series,tests}.rs` (~6 files)
+- `tools/boss/protocol/src/types/usage_report.rs`
+- `tools/boss/protocol/src/types/cost_report.rs`
+- `tools/boss/cli/src/cost_cmds.rs`
+- `tools/boss/cli/tests/kiro_cost.rs` (new)
+- `tools/boss/app-macos/Sources/TokenUsageModels.swift`
+- `tools/boss/app-macos/Sources/TokenUsageCostModels.swift`
+- `tools/boss/app-macos/Sources/TokenUsageFormatter.swift`
+- `tools/boss/app-macos/Sources/TokenUsageTree.swift`
+- `tools/boss/app-macos/Sources/TokenUsageWindow.swift`
+- `tools/boss/app-macos/Sources/TokenUsageTopRunsView.swift`
+- `tools/boss/app-macos/Tests/BossTests/TokenUsageFormatterTests.swift`
+- `tools/boss/app-macos/Tests/BossTests/TokenUsageTreeBuilderTests.swift`
 - `tools/boss/docs/run-token-usage.md`
-- `tools/boss/docs/token-experiments.md`
 
-Estimated size: ~21 files / ~1400 changed lines
+Estimated size: ~24 files / ~1500 changed lines
 
 Effort hint: large
 
@@ -362,13 +481,13 @@ Scope: in-scope
 
 ### Register qualified Kiro models with zero allocation
 
-Register the complete driver's measured capabilities and model/effort resolution, adding Kiro to existing driver selection surfaces with zero allocation. Preserve all existing shares on fresh configuration, upgrades and explicit settings edits; unsupported host/model combinations fail admission.
+Entry condition: usage reporting has merged, so a registered driver's runs are accounted in credits from the first run. Register the driver's measured capabilities and model/effort resolution, adding Kiro to existing driver selection surfaces with zero allocation. Eligibility is local Mac only: a remote host is never eligible, whatever the allocation says, and an unsupported model or effort fails admission instead of being lowered. Effort is set in the session and confirmed from the terminal before the brief. Declare no awaiting-input capability. Declare Kiro not applicable to every token experiment, so its launches record `not_applicable`. Preserve all existing shares on fresh configuration, upgrades and explicit settings edits.
 
 Major deliverables:
 
-1. Driver registration and qualified model/reasoning menu with explicit selection validation.
-2. Zero-default allocation and selection/reporting labels without changing any existing weights.
-3. Operator setup/auth/version documentation and selection tests proving zero-share exclusion.
+1. Driver registration with capability declarations, the qualified model and reasoning menu, and in-session effort confirmation.
+2. Zero-default allocation, local-only eligibility and token-experiment inapplicability across selection surfaces, without changing any existing weight.
+3. Owner setup documentation for install, sign-in, the pinned version and credits, with tests proving zero-share and remote-host exclusion.
 
 Likely changed files:
 
@@ -376,6 +495,7 @@ Likely changed files:
 - `tools/boss/engine/driver/src/kiro.rs`
 - `tools/boss/engine/driver/src/kiro/{model_menu,model_menu_tests}.rs` (~2 new files)
 - `tools/boss/engine/driver/BUILD.bazel`
+- `tools/boss/engine/feature-flags/src/experiments.rs`
 - `tools/boss/protocol/src/types/driver_split.rs`
 - `tools/boss/engine/work-db/src/driver_allocation.rs`
 - `tools/boss/engine/work-db/src/driver_allocation/tests.rs`
@@ -386,8 +506,9 @@ Likely changed files:
 - `tools/boss/app-macos/Tests/BossTests/DriverTrafficSplitTests.swift`
 - `tools/boss/app-macos/Sources/Settings/DriverQuotaSection.swift`
 - `tools/boss/docs/driver-traffic-and-api-key-settings.md`
+- `tools/boss/docs/token-experiments.md`
 
-Estimated size: ~15 files / ~1000 changed lines
+Estimated size: ~17 files / ~1050 changed lines
 
 Effort hint: medium
 
@@ -397,12 +518,12 @@ Scope: in-scope
 
 ### Verify Kiro through the genuine Boss execution path
 
-Run the completed integration in an isolated Boss engine with actual Kiro on Mac and a remote worker host. Exercise dispatch, guarded prompts, actual allowed/denied tools, probes, interrupts, resume after engine restart, transcript retrieval, costs and teardown. This gate blocks owner enablement, not implementation already governed by the earlier qualification gate.
+Entry condition: registration has merged with zero allocation. Run the completed integration in an isolated Boss engine with actual Kiro on a local Mac. Exercise dispatch, the integrity-gated brief, an allowed and a denied call for every exposed capability, a missing and a timed-out approval adapter, probes, Escape cancellation with input pending, resume after engine restart, transcript retrieval, credit capture and its presentation in the CLI and the Token Usage window (through an isolated capture instance), and teardown. For remote hosts, confirm only that admission refuses them. This gate blocks owner enablement; it does not gate the implementation entries before it.
 
 Major deliverables:
 
-1. Real end-to-end evidence and regression fixtures covering every goal, including auth expiry and permission relay failure without unattended prompts.
-2. Acceptance ledger reconciling observed tokens/credits with reports and demonstrating unchanged zero allocation; any missing mandatory property remains a failed acceptance item.
+1. Real end-to-end evidence and regression fixtures covering every goal, including auth expiry, a refused launch on configuration mismatch, and a permission-relay failure that ends the run with no tool run.
+2. Acceptance ledger reconciling observed credits with stored and reported credits in the CLI and the Token Usage window, and recording each capability's qualification status, Kiro's absence from token comparisons and the unchanged zero allocation; any missing mandatory property remains a failed acceptance item.
 
 Likely changed files:
 
