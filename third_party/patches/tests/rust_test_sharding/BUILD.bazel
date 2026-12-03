@@ -1,0 +1,29 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# Regression check for the rust_test sharding wrapper installed by
+# //third_party/patches:rules_rs-rules_rust-test-wrapper.patch. If a rules_rs or
+# rules_rust bump drops the patch, every sharded Rust test silently runs its
+# whole suite in every shard; these two targets fail instead.
+
+# 13 trivial tests, sharded by Bazel itself. Runs under the real
+# TEST_TOTAL_SHARDS / TEST_SHARD_INDEX protocol; the wrapper refuses to pass a
+# shard that received no tests, so a broken split shows up here too.
+rust_test(
+    name = "cases_test",
+    srcs = ["cases.rs"],
+    crate_root = "cases.rs",
+    edition = "2024",
+    experimental_enable_sharding = True,
+    shard_count = 4,
+)
+
+# Drives the same binary through the wrapper with every shard index and checks
+# the shards are non-empty, pairwise disjoint and cover every test exactly once.
+sh_test(
+    name = "shard_partition_test",
+    size = "small",
+    srcs = ["shard_partition_test.sh"],
+    args = ["$(rootpath :cases_test)"],
+    data = [":cases_test"],
+)

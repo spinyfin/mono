@@ -65,10 +65,12 @@ rust_test(
     data = [":boss-spoke"],
     edition = "2024",
     env = {"SPOKE_BIN": "$(rootpath :boss-spoke)"},
+    experimental_enable_sharding = True,
     proc_macro_deps = all_crate_deps(
         proc_macro = True,
         proc_macro_dev = True,
     ),
+    shard_count = 4,
     deps = [
         "//tools/boss/engine/host-enrollment",
         "//tools/boss/engine/network-verification",

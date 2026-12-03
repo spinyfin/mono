@@ -139,6 +139,7 @@ rust_test(
         "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
         "HOME": "/tmp",
     },
+    experimental_enable_sharding = True,
     proc_macro_deps = ["//tools/boss/engine/work-db-boundary:work_db_boundary"] + all_crate_deps(
         proc_macro = True,
         proc_macro_dev = True,
@@ -147,6 +148,7 @@ rust_test(
         "BOSS_WORK_BOARD_BANNERS_SWIFT": "$(execpath //tools/boss/app-macos:work_board_banners_swift)",
         "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
     },
+    shard_count = 8,
     deps = [
         "//lib/rust/git_utils",
         "//tools/boss/comment_anchor",
