@@ -1,5 +1,6 @@
-//! Real isolated-engine acceptance test, requiring an installed
-//! `claude-agent-acp` >= 0.110.0, Node and authenticated Claude access.
+//! Real isolated-engine acceptance test, requiring authenticated Claude
+//! access. The ACP adapter is the pinned standalone `claude-agent-acp` from
+//! `//tools/boss/claude-agent-acp`, so nothing has to be installed on the host.
 //! Run: `bazel test --remote_download_outputs=minimal
 //! --test_env=CLAUDE_CODE_OAUTH_TOKEN --test_output=streamed
 //! //tools/boss/engine/core:coordinator_chat_live_test`.
@@ -27,11 +28,7 @@ struct Engine(std::process::Child);
 
 impl Engine {
     fn start(root: &Path, tmux: &Path) -> Self {
-        let adapter = [runfile("BOSS_CHAT_TEST_NODE"), runfile("BOSS_CHAT_TEST_ADAPTER")]
-            .iter()
-            .map(|path| boss_tmux::quote_for_shell(path.to_str().unwrap()))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let adapter = boss_tmux::quote_for_shell(runfile("BOSS_CHAT_TEST_ADAPTER").to_str().unwrap());
         let path = std::env::join_paths(
             [tmux.parent().unwrap().to_path_buf()]
                 .into_iter()
