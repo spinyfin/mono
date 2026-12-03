@@ -568,6 +568,9 @@ fn first_line(message: &str) -> String {
 #[path = "merge_intent_continuation.rs"]
 mod continuation;
 
+#[path = "merge_intent_continuation.rs"]
+mod continuation;
+
 #[cfg(test)]
 mod tests {
     use super::*;
