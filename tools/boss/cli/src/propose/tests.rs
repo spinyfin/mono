@@ -1229,7 +1229,12 @@ fn payload_for_review_ingress_pins_wire_shapes() {
 
 #[test]
 fn payload_for_finding_disposition_pins_wire_shapes() {
-    for disposition in ["rejected_premise", "not_reproducible", "already_handled", "scope_disposition"] {
+    for disposition in [
+        "rejected_premise",
+        "not_reproducible",
+        "already_handled",
+        "scope_disposition",
+    ] {
         let (kind, payload, _) = payload_for(command_for(&[
             "finding-disposition",
             "--finding",
