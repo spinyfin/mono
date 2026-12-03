@@ -154,10 +154,7 @@ fn usage_run(
         .build()
 }
 
-fn usage_execution(
-    runs: Vec<boss_protocol::RunUsageRow>,
-    driver: Option<&str>,
-) -> boss_protocol::ExecutionUsageNode {
+fn usage_execution(runs: Vec<boss_protocol::RunUsageRow>, driver: Option<&str>) -> boss_protocol::ExecutionUsageNode {
     boss_protocol::ExecutionUsageNode::builder()
         .execution_id("exec_1")
         .work_item_id("task_1")
@@ -172,11 +169,7 @@ fn usage_execution(
         .build()
 }
 
-fn usage_task(
-    id: &str,
-    short_id: i64,
-    revisions: Vec<boss_protocol::TaskUsageNode>,
-) -> boss_protocol::TaskUsageNode {
+fn usage_task(id: &str, short_id: i64, revisions: Vec<boss_protocol::TaskUsageNode>) -> boss_protocol::TaskUsageNode {
     let chain = !revisions.is_empty();
     boss_protocol::TaskUsageNode::builder()
         .task_id(id)
