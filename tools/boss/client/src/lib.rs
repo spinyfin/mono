@@ -1036,7 +1036,7 @@ fn start_engine_process(discovery: &Discovery) -> Result<Child> {
         .spawn()
         .with_context(|| {
             format!(
-                "failed to start engine using `{}` (resolved via {}).\nResolution chain (highest priority first):\n{}\nSet BOSS_ENGINE_BIN to an explicit engine binary path, or run `bazel build {ENGINE_BINARY_TARGET}` so the bazel-bin lookup succeeds.",
+                "failed to start engine using `{}` (resolved via {}).\nResolution chain (highest priority first):\n{}\nSet BOSS_ENGINE_BIN to an explicit engine binary path, or run `bazel build --remote_download_outputs=toplevel {ENGINE_BINARY_TARGET}` so the bazel-bin lookup succeeds.",
                 format_engine_command(&discovery.engine.program, &discovery.engine.args),
                 discovery.engine.source,
                 format_resolution_chain(&discovery.engine.attempted),
@@ -1119,7 +1119,7 @@ pub fn resolve_engine_command_with(socket_path: &str, input: &EngineResolverInpu
             });
         }
         attempted.push(format!(
-            "bazel-bin lookup miss at {} (run `bazel build {ENGINE_BINARY_TARGET}`)",
+            "bazel-bin lookup miss at {} (run `bazel build --remote_download_outputs=toplevel {ENGINE_BINARY_TARGET}`)",
             candidate.display()
         ));
     } else {

@@ -196,6 +196,7 @@ tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh
 #
 # This is plain `bazel build`, not bazel_verify_only: the zip is signed on
 # this agent and uploaded below, so it has to be downloaded to the agent.
+# The workspace default is --remote_download_outputs=minimal.
 BUILD_FLAGS=(
   --config=release
   -c opt
@@ -203,6 +204,7 @@ BUILD_FLAGS=(
   --define=BOSS_SHAKE_INSTALLATION_ID="$BOSS_SHAKE_INSTALLATION_ID"
   --define=BOSS_SHAKE_PRIVATE_KEY_PEM="$BOSS_SHAKE_PRIVATE_KEY_PEM"
   --remote_local_fallback
+  --remote_download_outputs=toplevel
 )
 
 log "[boss-release] building //tools/boss/app-macos:Boss (opt)"

@@ -528,6 +528,7 @@ rm -f "$bazel_log"
 run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$rc_cache" CI_BAZEL_STARTUP_FLAGS="--bazelrc=$explicit_rc" bin/checkleft run
 [[ $rc -eq 0 ]] || fail "explicit bazelrc rebuild failed ($rc): $(cat "$tmp/stderr")"
 [[ -f "$bazel_log" ]] || fail "editing explicit --bazelrc file in place did not invalidate shim cache"
+grep -q -- '--remote_download_outputs=toplevel' "$bazel_log" || fail "explicit startup flags build lacked toplevel: $(cat "$bazel_log")"
 # Toggling REPOBIN_NO_DEDICATED_OUTPUT_BASE (which switches opt vs fastbuild) must not hit opt slot.
 rm -f "$bazel_log"
 run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$rc_cache" bin/checkleft run
@@ -536,6 +537,7 @@ rm -f "$bazel_log"
 run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$rc_cache" REPOBIN_NO_DEDICATED_OUTPUT_BASE=1 bin/checkleft run
 [[ $rc -eq 0 ]] || fail "no-dedicated-ob run failed ($rc): $(cat "$tmp/stderr")"
 [[ -f "$bazel_log" ]] || fail "REPOBIN_NO_DEDICATED_OUTPUT_BASE=1 falsely hit the opt cache slot"
+grep -q -- '--remote_download_outputs=toplevel' "$bazel_log" || fail "no-dedicated-output-base build lacked toplevel: $(cat "$bazel_log")"
 pass "explicit --bazelrc edits and dedicated-output-base toggle invalidate shim cache"
 
 # 20. Mid-build source mutation skips publishing to shim-repobin/.

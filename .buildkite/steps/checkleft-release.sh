@@ -57,7 +57,7 @@ phase_linux() {
   tag="${RELEASE_TAG}"
   version="${tag#checkleft-v}"
   stamp_build_version "${version}"
-  bazel build -c opt "${NATIVE_TARGET}"
+  bazel build --remote_download_outputs=toplevel -c opt "${NATIVE_TARGET}"
   path="$(binary_path "${NATIVE_TARGET}")"
   bin/release upload --config "${CONFIG}" --tag "${tag}" \
     --asset "checkleft-x86_64-unknown-linux-gnu=${path}"
@@ -70,7 +70,7 @@ phase_musl() {
   tag="${RELEASE_TAG}"
   version="${tag#checkleft-v}"
   stamp_build_version "${version}"
-  bazel build -c opt "${MUSL_TARGET}"
+  bazel build --remote_download_outputs=toplevel -c opt "${MUSL_TARGET}"
   path="$(binary_path "${MUSL_TARGET}")"
   raw="$("${path}" --version 2>&1)" \
     || die "musl version check could not execute the binary"
@@ -88,7 +88,7 @@ phase_darwin() {
   tag="${RELEASE_TAG}"
   version="${tag#checkleft-v}"
   stamp_build_version "${version}"
-  bazel build -c opt "${NATIVE_TARGET}"
+  bazel build --remote_download_outputs=toplevel -c opt "${NATIVE_TARGET}"
   arm_path="$(binary_path "${NATIVE_TARGET}")"
   x86_path="target/x86_64-apple-darwin/release/checkleft"
   if rustup target add x86_64-apple-darwin \

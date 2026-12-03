@@ -66,7 +66,7 @@ phase_build() {
   key="$(signing_key)"
   [[ -n "${key}" ]] || die "BOSS_SPOKE_RELEASE_SIGNING_KEY is not set; refusing to build an unsigned release"
 
-  bazel build -c opt "${SPOKE_TARGET}" "${INSTALLER_TARGET}"
+  bazel build --remote_download_outputs=toplevel -c opt "${SPOKE_TARGET}" "${INSTALLER_TARGET}"
   spoke="$(binary_path "${SPOKE_TARGET}")"
   installer="$(binary_path "${INSTALLER_TARGET}")"
 

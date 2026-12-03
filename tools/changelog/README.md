@@ -16,7 +16,7 @@ relevant even when the tag was cut across dozens of unrelated changes.
 ## Build
 
 ```sh
-bazel build //tools/changelog
+bazel build --remote_download_outputs=toplevel //tools/changelog
 ```
 
 The resulting binary is `bazel-bin/tools/changelog/changelog`. You can

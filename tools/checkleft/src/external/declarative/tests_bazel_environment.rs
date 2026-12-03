@@ -85,6 +85,17 @@ fn ci_flags_follow_the_subcommand_and_precede_other_flags() {
             .unwrap();
         assert_eq!(&args[sub + 1..sub + 3], ci.as_slice());
         assert_eq!(args[sub + 3], "--color=no");
+        if build {
+            assert!(
+                args.iter().any(|a| a == "--remote_download_outputs=toplevel"),
+                "tool-lookup build must materialize the binary; got {args:?}"
+            );
+        } else {
+            assert!(
+                args.iter().all(|a| !a.contains("remote_download_outputs")),
+                "cquery does not read binaries from disk; got {args:?}"
+            );
+        }
     }
 
     let aspect = BazelAspectInvocation {

@@ -128,12 +128,14 @@ echo "--- [ci-env] bazel step flags: ${CI_BAZEL_STEP_FLAGS}"
 # CI_BAZEL_VERIFY_ONLY_FLAGS (set by ci_remote_execution_decide) is for a build
 # or test command that is run only for its result: nothing afterwards reads its
 # outputs from bazel-bin. When the step executes remotely it is
-# --remote_download_minimal, so the agent does not pull gigabytes of binaries
-# it will never open (test.log and test.xml still arrive, so the artifact
-# upload is unaffected). It is empty otherwise. It is deliberately not part of
-# CI_BAZEL_FLAGS: repobin, checkleft and the release steps build a target and
-# then run or upload the file, which needs the default of downloading
-# top-level outputs. Step scripts reach it through bazel_verify_only, below.
+# --remote_download_minimal, matching the workspace .bazelrc default, so the
+# agent does not pull gigabytes of binaries it will never open (test.log and
+# test.xml still arrive, so the artifact upload is unaffected). It is empty
+# otherwise; the root .bazelrc still applies --remote_download_outputs=minimal.
+# It is deliberately not part of CI_BAZEL_FLAGS: repobin, checkleft and the
+# release steps build a target and then run or upload the file, and those
+# invocations pass --remote_download_outputs=toplevel on the command line.
+# Step scripts reach the verify-only flags through bazel_verify_only, below.
 
 # The bazel startup options (the server idle time and the per-OS startup rc
 # file) come from bazel-startup-flags.sh, tested by //.buildkite/steps/tests,
@@ -495,6 +497,6 @@ binary_path() {
 # flag set), which override
 # repobin's hardcoded --compilation_mode=opt.
 echo "+++ installing repobin tools into bin/"
-bazel build //tools/repobin:repobin
+bazel build --remote_download_outputs=toplevel //tools/repobin:repobin
 ./bazel-bin/tools/repobin/repobin install --bin-dir bin/ --no-defaults
 

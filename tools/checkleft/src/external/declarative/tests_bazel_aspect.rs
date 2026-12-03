@@ -57,8 +57,16 @@ fn clippy_manifest_parses_as_bazel_aspect() {
             "--@rules_rust//rust/settings:capture_clippy_output=true",
             "--@rules_rust//rust/settings:clippy_error_format=json",
             "--@rules_rust//rust/settings:clippy_flags={{severity_deny_flag}}",
+            r#"--remote_download_regex=.*\.clippy\.out$"#,
         ],
         "Clippy must inherit compilation mode and pipelining from ordinary builds"
+    );
+    assert!(
+        spec.build_flags
+            .iter()
+            .any(|f| f == r#"--remote_download_regex=.*\.clippy\.out$"#),
+        "clippy must download *.clippy.out under the workspace minimal default; got {:?}",
+        spec.build_flags
     );
     // A clippy-clean build exits 0 and we read (possibly empty) artifacts.
     assert_eq!(invocation.exit.classify(Some(0)), ExitOutcome::Findings);
