@@ -4,6 +4,8 @@ A token experiment is a change meant to cut Boss's token spend, shipped behind f
 
 Every experiment ships **inert**: its flag is off, and a build that contains it behaves exactly as before until you switch it on.
 
+**Decision approach (2026-12-03).** Cost decisions may use run-level tokens in the experiment's own stage, with family-level quality metrics monitored after adoption. Consistent large stage-specific savings with low quality risk can support adoption without waiting for quality sample thresholds.
+
 ## What is on and what is not yet
 
 The mechanism, experiments, usage-row dimensions and outcomes report are in the engine and CLI:
@@ -106,7 +108,11 @@ Run at most four experiments at once. The fall-back read for a surprising result
 
 Declared a failure on 2026-12-01: the injected rule ("Batch independent tool calls…") barely changed worker behaviour. Codex never batched, and Claude's parallel-call rate was unchanged. The treatment text, flags, and lane claim are gone. `boss cost experiment batched_search` still reports the arms executions recorded while it ran, and says it is retired. Postmortem: [Why it likely failed](token-experiments-outcomes.md#why-it-likely-failed).
 
-### `blocking_waits`
+<a id="blocking_waits"></a>
+
+### `blocking_waits` (paused 2026-12-03)
+
+Paused (flag off) on 2026-12-03 (about 14:00 CST) by the repo owner; no outcome was called. Claude traffic was too sparse while Claude was ramped down in the driver split, and no report computes the stop-early metric, median execution duration. Its `worker_prompt` lane is reassigned to the new `terse_worker_output` version using developer/system-instruction delivery once that version ships.
 
 | Property              | Value                                                                                                                                                                                                                                                                                                                                                                                                        |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -123,7 +129,7 @@ Declared a failure on 2026-12-01: the injected rule ("Batch independent tool cal
 | Guardrail             | Stale-worker reaps, expired waits and execution duration, by arm.                                                                                                                                                                                                                                                                                                                                            |
 | Stop early when       | Any treated run stalls on a wait that never wakes, or median execution duration is up by a quarter.                                                                                                                                                                                                                                                                                                          |
 
-To run it: switch `blocking_waits` on (a half-and-half split starts), switch `blocking_waits_ab_split` off to treat every family, switch `blocking_waits` off to stop. To read it: `boss cost rows --experiment blocking_waits --group-by experiment_arm --filter driver=claude` (and `driver=codex`). The guardrail is read with `boss cost experiment blocking_waits`. It ships inert: nothing changes until the flag is switched on, and switching it off returns the next launch to today's brief, rules and launch line (a worker already running keeps the ones it started with). Codex carries no production traffic today, so the Codex half is exercised only by tests until Codex workers are routed.
+To run it: switch `blocking_waits` on (a half-and-half split starts), switch `blocking_waits_ab_split` off to treat every family, switch `blocking_waits` off to stop. To read it: `boss cost rows --experiment blocking_waits --group-by experiment_arm --filter driver=claude` (and `driver=codex`). `boss cost experiment blocking_waits` does not currently compute median execution duration, so it cannot evaluate that stop-early condition. It ships inert: nothing changes until the flag is switched on, and switching it off returns the next launch to today's brief, rules and launch line (a worker already running keeps the ones it started with). Codex carries no production traffic today, so the Codex half is exercised only by tests until Codex workers are routed.
 
 <a id="terse_worker_output"></a>
 
@@ -257,7 +263,11 @@ To run it: switch `claude_lean_environment_v2` on (a half-and-half split starts)
 
 **One-time `/context` check (gap 10):** `/context` is a built-in slash command. On Claude Code 2.1.332, `--disable-slash-commands` rejects it (`Unknown command: /context`), so it cannot be run in a fully treated session. To itemise the remaining starting tokens (system prompt, tool definitions, project `CLAUDE.md` and worker rules) that transcript usage counters do not break down, start a session with every treated flag except `--disable-slash-commands`, run `/context` there, and record the skills contribution separately by comparing with a fully treated launch.
 
-### `review_guide_when_ready`
+<a id="review_guide_when_ready"></a>
+
+### `review_guide_when_ready` (adopted 2026-12-03)
+
+Adopted on 2026-12-03 (about 14:00 CST) by the repo owner; the flag is on and `review_guide_when_ready_ab_split` is off, treating every family. Review-guide stage tokens per merged family fell about 43% on the mean and 29% on the median. Whole-family deltas were confounded by cohort timing and were not used. Quality is monitored after adoption. Decision and figures: [the outcomes register](token-experiments-outcomes.md#review_guide_when_ready).
 
 | Property              | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -369,7 +379,11 @@ The three routing experiments are independent: each has its own flag and split, 
 
 `supervisor_standard_tier` is adopted and already `all`; do not flip it back to a split. To run `ci_fix_standard_tier` or `investigation_routing`, switch its key on (a half-and-half split starts), switch `<key>_ab_split` off to treat every family, and switch the key off to stop. To read them: `boss cost rows --experiment <key> --group-by experiment_arm,model` with `--filter pipeline_stage=review_supervisor`, `--filter pipeline_stage=ci_fix_revision`, or `--filter task_kind=investigation,design`.
 
-### `post_merge_review_slim`
+<a id="post_merge_review_slim"></a>
+
+### `post_merge_review_slim` (adopted 2026-12-03)
+
+Adopted on 2026-12-03 (about 14:00 CST) by the repo owner; the flag is on and `post_merge_review_slim_ab_split` is off, treating every family. Tokens per post-merge review fell about 32% on the mean and 33% on the median. The 40-reviews-per-arm guardrail becomes post-adoption monitoring rather than an adoption gate. Decision and figures: [the outcomes register](token-experiments-outcomes.md#post_merge_review_slim).
 
 | Property        | Value                                                                                                                                                                                                                                                                    |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -383,7 +397,7 @@ The three routing experiments are independent: each has its own flag and split, 
 | Guardrail       | Critical and high findings per post-merge review, and the share of follow-ups that merge.                                                                                                                                                                                |
 | Stop early when | Treated reviews find fewer than half the critical and high findings of control, after at least 40 reviews per arm; any hard failure stops immediately.                                                                                                                   |
 
-**Ships inert.** The operator enables `post_merge_review_slim` in Debug → Feature Flags after the reporting prerequisites above land. `post_merge_review_slim_ab_split` defaults on for a half-and-half split; turn it off to treat every family. Turn the experiment off to restore ordinary admission and subsequent launches. Pre-merge diff embedding keeps lockfiles. A zero cap, oversized filtered diff or failed fetch keeps the reviewer-fetch fallback; no diff is truncated.
+**Adopted, on for all.** Keep `post_merge_review_slim` on and `post_merge_review_slim_ab_split` off. Turn the experiment off to restore ordinary admission and subsequent launches. Pre-merge diff embedding keeps lockfiles. A zero cap, oversized filtered diff or failed fetch keeps the reviewer-fetch fallback; no diff is truncated.
 
 ### `revision_gate_bar`
 

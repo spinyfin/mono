@@ -6,11 +6,13 @@ A living register of every token-reduction experiment: what it is, where it stan
 - **How they are built, assigned and read:** [the experiments design](designs/token-consumption-reduction-experiments.md), section 9 for the list and section 10 for the enable order.
 - **How to start, split, stop and read one:** [the experiments reference](token-experiments.md), which has a full table per experiment.
 
-**As of:** 2026-12-02 21:30 CT. Status is from the live flags at the `supervisor_standard_tier` decision; that experiment's figures are from `boss cost experiment supervisor_standard_tier` at that time. Other experiments' figures remain the 2026-12-01 20:25 CT all-time readout unless a section says otherwise.
+**As of:** 2026-12-03 about 14:00 CST for the repo owner's decisions on `review_guide_when_ready`, `post_merge_review_slim` and `blocking_waits`, including their recorded flag states. Other sections retain their dated readouts; figures without a newer date remain the 2026-12-01 20:25 CT all-time readout.
+
+**Decision approach (2026-12-03).** Cost decisions may use run-level tokens in the experiment's own stage, with family-level quality metrics monitored after adoption. Consistent large stage-specific savings with low quality risk can support adoption without waiting for quality sample thresholds.
 
 ## How to read the figures
 
-Every figure below comes from `boss cost experiment <key>`. Its definitions are in `boss cost experiment --help`, in the footnotes the command prints under each readout, and in [Reading outcomes](token-experiments.md#reading-outcomes-boss-cost-experiment). The short version:
+Unless a section specifies stage- or run-level evidence at a decision, figures below come from `boss cost experiment <key>`. Its definitions are in `boss cost experiment --help`, in the footnotes the command prints under each readout, and in [Reading outcomes](token-experiments.md#reading-outcomes-boss-cost-experiment). The short version:
 
 - **The unit is the PR family** (a task with all its revisions, reviews and guides). A family is in the arm its first launch that recorded the key drew. Mixed, stopped, not-enrolled and not-recorded families are left out of both arms.
 - **Deltas are treatment minus control,** printed only once both arms have at least 15 families. Below that the command says "Not comparable" and this register says so too.
@@ -30,7 +32,9 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 | `claude_lean_environment_v2` | `off`                           | None                                                                                      | Same treatment, Claude-only enrollment; ships inert.                                                                        |
 | `ci_fix_standard_tier`       | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
 | `investigation_routing`      | `off`                           | None                                                                                      | Never enabled; no family has recorded an arm.                                                                               |
-| `post_merge_review_slim`     | `off`                           | None                                                                                      | Never enabled; its guardrail report has not landed.                                                                         |
+| `post_merge_review_slim`     | `all`                           | Adopted, on for all, 2026-12-03                                                           | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                          |
+| `review_guide_when_ready`    | `all`                           | Adopted, on for all, 2026-12-03                                                           | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                  |
+| `blocking_waits`             | `off` (paused)                  | Paused, no outcome called, 2026-12-03                                                     | Sparse Claude traffic; median execution duration is not reported.                                                           |
 | `revision_gate_bar`          | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
 | `min_review_changed_lines`   | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
 | `terse_worker_output`        | `off` (paused)                  | Paused, 2026-12-02                                                                        | Split ran about an hour; too few families. Off. A later developer/system-instructions version needs a new key.              |
@@ -210,13 +214,33 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Outcome so far:** none.
 - **Decision:** none.
 
-### `post_merge_review_slim`
+<a id="review_guide_when_ready"></a>
+
+### `review_guide_when_ready` (adopted 2026-12-03)
+
+- **Lane:** none.
+- **What it is:** one review guide when the PR is ready or first opened, at `small` effort. From R6; see [`token-experiments.md`](token-experiments.md#review_guide_when_ready). Implemented in mono#3951.
+- **Status:** `all`; the experiment flag is on and `review_guide_when_ready_ab_split` is off.
+- **Outcome at the decision** (2026-12-03 about 14:00 CST; treatment versus control): review-guide stage tokens per merged family about −43% mean (304K versus 534K) and −29% median (260K versus 369K); guide runs per task 1.15 versus 1.54; per-guide median tokens 331K versus 655K.
+- **Confounders:** arm counts were 30 treatment versus 10 control, from a chance cluster of families created in the first hours; assignment was verified correct. Whole-family deltas were confounded by cohort timing and were not used for the decision.
+- **Decision:** **Adopted, on for all**, 2026-12-03 (about 14:00 CST), by the repo owner. Consistent large savings in the experiment's own stage and low quality risk supported adoption; family-level quality is monitored after adoption rather than gating it.
+
+<a id="post_merge_review_slim"></a>
+
+### `post_merge_review_slim` (adopted 2026-12-03)
 
 - **Lane:** `post_merge_review`. Requires `review_batch_fanout`.
 - **What it is:** post-merge reviewers run at `medium` effort instead of `large`, get the merged diff embedded (lockfiles excluded), and families minted by a post-merge review are not themselves post-merge reviewed. From R1 steps 1–2; see design section 9 and [`token-experiments.md`](token-experiments.md#post_merge_review_slim).
-- **Status:** `off`. Merged inert in mono#3961 on 2026-12-01 (morning CT). No family has recorded either arm. Waiting on its reporting prerequisite: the reference says it is enabled "after the reporting prerequisites above land", and its guardrail (critical and high findings per post-merge review, from `boss cost review-yield`) needs the review yield report, which is still open in mono#3963.
-- **Outcome so far:** none.
-- **Decision:** none.
+- **Status:** `all`; the experiment flag is on and `post_merge_review_slim_ab_split` is off.
+- **Outcome at the decision** (2026-12-03 about 14:00 CST): tokens per post-merge review about −32% mean and −33% median, from 6 treatment versus 10 control reviews (Opus at `medium` versus `large` effort). Post-merge follow-ups per merged PR were 0.00 versus 0.09.
+- **Decision:** **Adopted, on for all**, 2026-12-03 (about 14:00 CST), by the repo owner. Consistent large savings in the experiment's own stage and low quality risk supported adoption. The 40-reviews-per-arm guardrail is converted to post-adoption monitoring, with family-level quality monitored rather than gating adoption.
+
+### `blocking_waits` (paused 2026-12-03)
+
+- **Lane:** `worker_prompt`; reassigned to the new `terse_worker_output` version using developer/system-instruction delivery once that version ships.
+- **What it is:** longer blocking waits on Codex and background waits on Claude; see [`token-experiments.md`](token-experiments.md#blocking_waits).
+- **Status:** `off` (paused).
+- **Decision:** **Paused, no outcome called**, 2026-12-03 (about 14:00 CST), by the repo owner. The experiment was starved of Claude traffic while Claude was ramped down in the driver split. Its stop-early metric, median execution duration, is not computed by any report today.
 
 ### `revision_gate_bar`
 
@@ -258,13 +282,12 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 ### Open pull requests
 
-| Experiment                | Source       | What it is                                                                       | Pull request |
-| ------------------------- | ------------ | -------------------------------------------------------------------------------- | ------------ |
-| `slim_worker_brief`       | R3 steps 2–3 | Each worker rule stated once; kind-specific text only for the kinds that use it. | mono#3949    |
-| `ranged_reads`            | R7 step 1    | The tool guard refuses whole-file reads of files over 350 lines.                 | mono#4018    |
-| `ci_watch_guard`          | R4 step 2    | The tool guard refuses CI watch commands for Claude workers.                     | mono#4018    |
-| `review_guide_when_ready` | R6           | One review guide when the PR is ready or first opened, at `small` effort.        | mono#3951    |
+| Experiment          | Source       | What it is                                                                       | Pull request |
+| ------------------- | ------------ | -------------------------------------------------------------------------------- | ------------ |
+| `slim_worker_brief` | R3 steps 2–3 | Each worker rule stated once; kind-specific text only for the kinds that use it. | mono#3949    |
+| `ranged_reads`      | R7 step 1    | The tool guard refuses whole-file reads of files over 350 lines.                 | mono#4018    |
+| `ci_watch_guard`    | R4 step 2    | The tool guard refuses CI watch commands for Claude workers.                     | mono#4018    |
 
 ### Designed, not started
 
-Listed in design section 9 with no pull request found as of this writing: `post_merge_size_eligibility` and `post_merge_followup_bar` (R1 steps 3–4), `blocking_waits` (R4), and the coordinator pair `coordinator_autocompact` and `coordinator_size_rotation` (R8).
+Listed in design section 9 with no pull request found as of this writing: `post_merge_size_eligibility` and `post_merge_followup_bar` (R1 steps 3–4), and the coordinator pair `coordinator_autocompact` and `coordinator_size_rotation` (R8).
