@@ -4,9 +4,6 @@
 //! request/response envelope and the data shapes those carry — lives in this
 //! crate so that engine and clients link against the same types.
 
-/// Rebuild probe used to time Clippy in CI on a widely depended crate.
-pub const CLIPPY_GATE_TIMING_PROBE: u8 = 1;
-
 mod board_population;
 mod boothby;
 pub mod dedup;
