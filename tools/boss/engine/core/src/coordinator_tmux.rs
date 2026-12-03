@@ -362,7 +362,6 @@ pub async fn restart_if_dead_with_chat(
                         &record,
                         spawn.working_directory,
                         Some(&chat_service),
-                        spawn.chat.and_then(|ctx| ctx.nudge_delivery_timeout),
                     )
                     .await;
                     return Ok(CoordinatorSupervisorOutcome::AdoptedChat { record, chat_service });
@@ -835,7 +834,6 @@ async fn reconcile_existing(
         &record,
         spawn.working_directory,
         chat_service.as_ref(),
-        spawn.chat.and_then(|ctx| ctx.nudge_delivery_timeout),
     )
     .await;
     Ok(CoordinatorLifecycleOutcome { record, chat_service })
@@ -1027,17 +1025,18 @@ fn seed_prompt_nudge_baseline(work_db: &WorkDb, working_directory: &Path) {
 }
 
 /// Nudge an *adopted* coordinator session to re-read its instructions when the
-/// rendered prompt changed. Best-effort and non-fatal; a failure leaves the
-/// stored hash unchanged so the next restart retries. Terminal `send_keys` only
-/// proves pty acceptance (`"sent"`); chat delivery goes through `ChatDelivery`
-/// with wire-confirmed delivery proof (`"delivered"`).
+/// rendered prompt changed. Best-effort and non-fatal; failure before acceptance
+/// leaves the stored hash unchanged so the next restart retries. Terminal `send_keys` only
+/// proves pty acceptance (`"sent"`); chat acceptance proves a durable intent
+/// (`"queued"`), with wire confirmation audited separately. The hash advances
+/// at acceptance, so a later chat send failure does not trigger another nudge
+/// on attach. Restart recovery replays still-pending durable intents instead.
 async fn maybe_nudge_prompt_change_with_chat(
     work_db: &WorkDb,
     tmux: &Tmux,
     record: &CoordinatorTmuxRecord,
     working_directory: &Path,
     service: Option<&ChatService>,
-    nudge_timeout: Option<Duration>,
 ) {
     let current_hash = match hash_rendered_prompt(working_directory) {
         Ok(hash) => hash,
@@ -1081,9 +1080,9 @@ async fn maybe_nudge_prompt_change_with_chat(
     );
     let (sent, outcome_ok, outcome_unpersisted) = match record.backend {
         CoordinatorBackend::Chat => (
-            chat_delivery::deliver_prompt_change_nudge(service, tmux, record, &message, nudge_timeout).await,
-            "delivered",
-            "delivered_unpersisted",
+            chat_delivery::deliver_prompt_change_nudge(service, record, &message).await,
+            "queued",
+            "queued_unpersisted",
         ),
         CoordinatorBackend::Terminal => {
             let markers = crate::driver::DriverRegistry::default()
@@ -1102,7 +1101,7 @@ async fn maybe_nudge_prompt_change_with_chat(
         Ok(()) => {
             if let Err(error) = work_db.set_metadata(PROMPT_NUDGE_HASH_KEY, &current_hash) {
                 let error = format!("{error:#}");
-                tracing::error!(%error, "coordinator prompt nudge: sent but failed to persist new hash");
+                tracing::error!(%error, "coordinator prompt nudge: accepted but failed to persist new hash");
                 audit::record_event(
                     "coordinator_prompt_nudge",
                     &json!({"outcome": outcome_unpersisted, "session_name": record.session_name, "error": error}),
@@ -1116,7 +1115,7 @@ async fn maybe_nudge_prompt_change_with_chat(
             tracing::info!(
                 session_name = %record.session_name,
                 outcome = outcome_ok,
-                "coordinator prompt nudge delivered: instructions changed since session start"
+                "coordinator prompt nudge accepted: instructions changed since session start"
             );
         }
         Err(error) => {

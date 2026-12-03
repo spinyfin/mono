@@ -160,7 +160,6 @@ impl ServerState {
             ctx.service_tuning = overrides.service_tuning;
             ctx.setup_timeout = overrides.setup_timeout;
             ctx.service_live_timeout = overrides.service_live_timeout;
-            ctx.nudge_delivery_timeout = overrides.nudge_delivery_timeout;
         }
         ctx
     }
