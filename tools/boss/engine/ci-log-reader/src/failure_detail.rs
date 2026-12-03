@@ -201,10 +201,10 @@ fn parse_agent_os(log: &str) -> (Option<String>, Option<String>) {
         {
             agent = Some(trim_token(&value));
         }
-        if os.is_none() {
-            if let Some(value) = capture_after(&lower, line.trim(), &["runner os:", "operating system:", "os:"]) {
-                os = Some(trim_token(&value).to_ascii_lowercase());
-            }
+        if os.is_none()
+            && let Some(value) = capture_after(&lower, line.trim(), &["runner os:", "operating system:", "os:"])
+        {
+            os = Some(trim_token(&value).to_ascii_lowercase());
         }
         if agent.is_some() && os.is_some() {
             break;
