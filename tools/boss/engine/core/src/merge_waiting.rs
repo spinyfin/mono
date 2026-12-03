@@ -11,7 +11,7 @@ use boss_protocol::{MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-/// Pause after this many consecutive unclassified refusals on a waiting intent.
+/// Pause after this many consecutive temporary or unclassified refusals on a waiting intent.
 const UNCLASSIFIED_REFUSAL_LIMIT: u32 = 3;
 /// Sweeps to wait for GitHub's merge state to settle after checks pass before
 /// asking GitHub directly, so its typed refusal can pause the request.
@@ -190,17 +190,13 @@ async fn resume(
                         | MergeFailure::ReviewRequired
                         | MergeFailure::ChangesRequested
                         | MergeFailure::FailedChecks
-                        | MergeFailure::ProbeUnavailable
-                        | MergeFailure::ProbeAccessDenied
-                        | MergeFailure::IncompletePr
-                        | MergeFailure::MissingHead
-                        | MergeFailure::RequiredChecksUnreadable
-                        | MergeFailure::RequiredChecksUnconfirmed
                 )
             ) =>
         {
             pause(format!("Merge paused: {err}"))
         }
+        // Probe and required-check failures can be transient, so preserve approval
+        // through the same bounded retry window as merge-command transport errors.
         Err(err) => {
             let refusals = with_streaks(&intent.id, |s| {
                 s.refusals += 1;
