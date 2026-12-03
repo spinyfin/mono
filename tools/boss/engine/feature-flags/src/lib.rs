@@ -699,6 +699,10 @@ pub const CONFLICT_RESOLUTION_DEFERRAL_FLAG: &str = "conflict_resolution_deferra
 /// the PR-number-parity experiment. See the registry entry.
 pub const CONFLICT_RESOLUTION_DEFERRAL_AB_SPLIT_FLAG: &str = "conflict_resolution_deferral_ab_split";
 
+/// Kill switch for the provider-quota background sampler. See the registry
+/// entry. App-driven probes persist regardless of this flag.
+pub const DRIVER_QUOTA_BACKGROUND_SAMPLE_FLAG: &str = "driver_quota_background_sample";
+
 /// Which arm of the just-in-time conflict-resolution rollout a PR is in.
 ///
 /// The arm is a pure function of the two deferral flags and the PR number,

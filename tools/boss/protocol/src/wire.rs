@@ -757,9 +757,8 @@ pub enum FrontendRequest {
     /// provider reports the maintainer has consumed of the current
     /// subscription window. Served from the engine's cache; a probe cycle
     /// runs only when the cache is older than the service's TTL, or when
-    /// `refresh` is set and the anti-hammer floor has elapsed. Never
-    /// triggered by engine startup. Replies with
-    /// [`FrontendEvent::DriverQuotaUsageResult`].
+    /// `refresh` is set and the anti-hammer floor has elapsed. Replies with
+    /// [`FrontendEvent::DriverQuotaUsageResult`]; `since_epoch_s`/`until_epoch_s` add history.
     ///
     /// `refresh` marks an explicit refresh from the Preferences pane; it
     /// bypasses the TTL but not the floor, and a refusal comes back as
@@ -770,6 +769,10 @@ pub enum FrontendRequest {
     GetDriverQuotaUsage {
         #[serde(default)]
         refresh: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_epoch_s: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_epoch_s: Option<i64>,
     },
 
     /// Query the current driver traffic split (the four-way `grok` /

@@ -36,7 +36,10 @@ const DEFAULT_HEAVY_HOLD_PAGES: u64 = 16_384;
 /// of an isolated engine during an investigation.
 pub const HEAVY_HOLD_PAGES_ENV: &str = "BOSS_WORK_DB_HEAVY_READ_PAGES";
 /// Statement executions that read fewer pages are not tracked by text.
-const STATEMENT_NOTE_PAGES: u64 = 64;
+/// A cold connection's first indexed seek also reads sqlite_schema; that
+/// bootstrap can sit at a few dozen pages once the work DB has many tables,
+/// so the floor stays above schema-sized seeks and below a real table walk.
+const STATEMENT_NOTE_PAGES: u64 = 128;
 /// Holds that read fewer pages stay out of the per-minute caller rollup.
 const ROLLUP_NOTE_PAGES: u64 = 256;
 /// Distinct statement texts tracked per hold; the rest are summed as one.
