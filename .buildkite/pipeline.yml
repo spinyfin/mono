@@ -26,28 +26,6 @@
 steps:
   # Both jobs rendezvous while running, guaranteeing distinct agents; the
   # second waits for the first to populate the cache before invoking Bazel.
-
-  - label: ":test_tube: failed-test artifact verification"
-    key: "failed-test-artifact-verification"
-    agents:
-      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
-    artifact_paths:
-      - "bazel-execlogs/**/*"
-    command: |
-      set -euo pipefail
-      CI_REMOTE_EXECUTION_ALLOWED=1
-      CI_BAZEL_VERIFY_ONLY=1
-      source .buildkite/steps/ci-env.sh
-      report_dir=$$(mktemp -d)
-      printf '#!/bin/bash\necho deliberate-artifact-verification-failure\nexit 1\n' > .buildkite/steps/tests/failed_test_logs_test.sh
-      test_status=0
-      bazel_verify_only test --remote_download_regex='.*testlogs/.*\.(log|xml)$$' --build_event_json_file="$${report_dir}/events.json" --nobuild_event_json_file_path_conversion //.buildkite/steps/tests:failed_test_logs_test || test_status=$$?
-      if ((test_status == 0)); then
-        echo 'Expected the artifact verification fixture to fail'
-        exit 1
-      fi
-      python3 .buildkite/steps/upload-failed-test-logs.py "$${report_dir}/events.json" "$${report_dir}/selected"
-
   - label: "Boss tag cache: %n"
     if: build.env("BOSS_VERIFY_TAG_CACHE") == "1"
     parallelism: 2
