@@ -3,6 +3,7 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/checkleft/musl:transition.bzl", "musl_binary")
 load("//tools/checkleft/wasm:defs.bzl", "precompiled_cwasm_dir")
 load(":opt_transition.bzl", "opt_binary")
+load(":opt_transition_test.bzl", "checkleft_opt_config_test")
 
 exports_files(["Cargo.toml"])
 
@@ -146,6 +147,17 @@ opt_binary(
     name = "checkleft_opt",
     binary = ":checkleft",
     tags = ["manual"],
+)
+
+# Pins the target-level transition: under a fastbuild + pipelined top-level
+# config (CI checkleft steps), :checkleft_opt must still compile :checkleft
+# in opt with pipelining off. Tagged `manual` on checkleft_opt does not hide
+# this test from `bazel test //tools/checkleft/...`.
+checkleft_opt_config_test(
+    name = "checkleft_opt_config_test",
+    opt_pipelined = ":checkleft",
+    opt_unpipelined = ":checkleft",
+    target_under_test = ":checkleft_opt",
 )
 
 # Test-only twin of `:checkleft`, linked against `:checkleft_lib_test_support`

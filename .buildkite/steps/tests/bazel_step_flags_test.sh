@@ -121,8 +121,12 @@ assert_before_source() {
 
 assert_absent() {
   local script="$1" pattern="$2" what="$3"
-  if grep -qE "$pattern" "${steps}/${script}"; then
+  local rc=0
+  grep -qE -e "$pattern" -- "${steps}/${script}" || rc=$?
+  if (( rc == 0 )); then
     fail "${what}: ${script} must not contain '${pattern}'"
+  elif (( rc >= 2 )); then
+    fail "${what}: grep error (exit ${rc}) checking ${script} for '${pattern}'"
   fi
 }
 
@@ -144,6 +148,10 @@ for script in checks.sh integrity-checkleft.sh; do
     "checkleft step ${script} must not mutate CI_BAZEL_FLAGS after ci-env.sh (would switch configuration between bootstrap, provisioning, and lint)"
   assert_absent "$script" 'REPOBIN_BAZEL_BUILD_FLAGS=' \
     "checkleft step ${script} must not mutate REPOBIN_BAZEL_BUILD_FLAGS after ci-env.sh (would switch configuration between bootstrap, provisioning, and lint)"
+  assert_absent "$script" 'CHECKLEFT_TIMING_BASE_REF' \
+    "checkleft step ${script} must not accept a measurement-only --base-ref override in the PR/integrity gate"
+  assert_absent "$script" '--base-ref' \
+    "checkleft step ${script} must not pass --base-ref; change detection stays automatic"
 done
 
 # Check the resolved mode; the ci-env.sh wiring assertions above verify which
