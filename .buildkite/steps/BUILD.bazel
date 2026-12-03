@@ -8,6 +8,7 @@ exports_files(
         "bazel-server-lock.sh",
         "bazel-startup-flags.sh",
         "bazel-step-flags.sh",
+        "bep_test_events.py",
         "boss-head-release-tag.sh",
         "boss-release.sh",
         "boss-signing-env.sh",

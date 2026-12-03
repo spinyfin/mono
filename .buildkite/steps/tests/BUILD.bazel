@@ -20,6 +20,7 @@ sh_test(
         "flaky_report_test.py",
         "//:.ci.bazelrc",
         "//.buildkite/steps:bazel-build-test.sh",
+        "//.buildkite/steps:bep_test_events.py",
         "//.buildkite/steps:clippy-manual-targets.sh",
         "//.buildkite/steps:report-flaky-tests.py",
     ],
@@ -268,6 +269,7 @@ sh_test(
     srcs = ["failed_test_logs_test.sh"],
     data = [
         "failed_test_logs_test.py",
+        "//.buildkite/steps:bep_test_events.py",
         "//.buildkite/steps:upload-failed-test-logs.py",
     ],
 )
