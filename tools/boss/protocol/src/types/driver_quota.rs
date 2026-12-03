@@ -420,6 +420,7 @@ mod tests {
                     resets_at_epoch_s: None,
                     resets_at_text: None,
                     source: "probe".to_owned(),
+                    windows: vec![],
                 }),
             }],
             intervals: vec![

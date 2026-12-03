@@ -362,6 +362,7 @@ mod tests {
             driver: driver.to_owned(),
             observed_at_epoch_s: at,
             outcome: DriverQuotaOutcome::Reading(DriverQuotaReading {
+                windows: Vec::new(),
                 used_percent: percent,
                 window: DriverQuotaWindow::Weekly,
                 resets_at_epoch_s: None,
