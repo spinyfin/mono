@@ -45,7 +45,7 @@ pub const MIN_ADAPTER_VERSION: (u64, u64, u64) = (0, 110, 0);
 /// background subagents and async tasks do not hold turns open indefinitely.
 pub const REQUIRED_AIR_CAPABILITIES: &[&str] = &["backgroundSubagents", "asyncTasks"];
 
-/// Default adapter binary searched on `PATH` when
+/// Bundled adapter binary selected when
 /// [`COORDINATOR_ACP_ADAPTER_CMD_ENV`] is unset.
 pub const DEFAULT_ADAPTER_PROGRAM: &str = "claude-agent-acp";
 
@@ -87,7 +87,7 @@ pub trait ChatPreflightProbe: Send + Sync {
 
 /// Production preflight probe: resolves `boss-agent-host` via `worker-bin`
 /// (never PATH), resolves the configured adapter command (or
-/// `claude-agent-acp` on `PATH`), and resolves + probes `claude`.
+/// the bundled `claude-agent-acp`), and resolves + probes installed `claude`.
 pub struct RealChatPreflightProbe;
 
 #[async_trait::async_trait]
@@ -175,7 +175,7 @@ pub trait ChatReplacementObserver: Send + Sync {
 #[derive(Clone, bon::Builder)]
 pub struct ChatLaunchContext {
     /// Explicit adapter command line (`program` + `args`) from config, or
-    /// `None` to look up `claude-agent-acp` on `PATH`.
+    /// `None` to resolve the bundled `claude-agent-acp`.
     pub adapter_cmd: Option<Vec<String>>,
     /// Optional explicit host Unix socket path (tests). When `None`, derived
     /// beside `tmux.sock` in a private `0700` directory.
@@ -470,7 +470,10 @@ async fn run_real_preflight(adapter_cmd: Option<&[String]>) -> Result<ChatPrefli
     })?;
     ensure_executable(&agent_host_bin, "boss-agent-host")?;
 
-    let (adapter_program, adapter_args) = resolve_adapter_command(adapter_cmd)?;
+    let (adapter_program, adapter_args) = resolve_adapter_command(
+        adapter_cmd,
+        boss_engine_worker_bin::resolve_claude_agent_acp_from_process,
+    )?;
     ensure_executable(&adapter_program, "ACP adapter")?;
 
     let claude_bin = resolve_claude_executable()?;
@@ -486,7 +489,10 @@ async fn run_real_preflight(adapter_cmd: Option<&[String]>) -> Result<ChatPrefli
     })
 }
 
-fn resolve_adapter_command(adapter_cmd: Option<&[String]>) -> Result<(PathBuf, Vec<String>)> {
+fn resolve_adapter_command(
+    adapter_cmd: Option<&[String]>,
+    resolve_bundled: impl FnOnce() -> Option<PathBuf>,
+) -> Result<(PathBuf, Vec<String>)> {
     match adapter_cmd {
         Some(argv) => {
             let Some((program, args)) = argv.split_first() else {
@@ -501,12 +507,13 @@ fn resolve_adapter_command(adapter_cmd: Option<&[String]>) -> Result<(PathBuf, V
             Ok((resolved, args.to_vec()))
         }
         None => {
-            let resolved = resolve_executable_path(DEFAULT_ADAPTER_PROGRAM).ok_or_else(|| {
+            let resolved = resolve_bundled().ok_or_else(|| {
                 anyhow!(
-                    "chat backend preflight failed: ACP adapter `{DEFAULT_ADAPTER_PROGRAM}` was not found on PATH; \
-                     install `@agentclientprotocol/claude-agent-acp` (>= 0.110.0) or set {COORDINATOR_ACP_ADAPTER_CMD_ENV}"
+                    "chat backend preflight failed: bundled ACP adapter `{DEFAULT_ADAPTER_PROGRAM}` was not found; \
+                     reinstall Boss or set {COORDINATOR_ACP_ADAPTER_CMD_ENV} to an adapter command (>= 0.110.0)"
                 )
             })?;
+            ensure_executable(&resolved, "bundled ACP adapter")?;
             Ok((resolved, Vec::new()))
         }
     }
@@ -1468,3 +1475,7 @@ pub(super) async fn evaluate_live_chat_session(
 #[cfg(test)]
 #[path = "chat_backend_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "chat_adapter_tests.rs"]
+mod adapter_tests;

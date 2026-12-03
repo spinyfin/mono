@@ -492,7 +492,9 @@ The risk is that the coordinator, a long-lived and heavily used session, moves t
 
 ### Adapter provisioning
 
-The adapter is a Node package or a standalone executable. The plan of record treats it like `claude` and `tmux`: installed on the machine, located by an engine setting, checked by a preflight, with a clear inline state when it is missing. That is cheapest and enough for the flag period. For other people installing Boss, a missing adapter would mean a coordinator that does not start until they switch to the terminal one. Bundling a pinned copy is a deferred entry; if it is chosen it lands before the default flips. The spike reports the archive size so the choice can be made with numbers.
+Boss bundles the standalone `claude-agent-acp` 0.110.0 executable for the target Mac architecture, fetched by version and SHA-256 in Bazel. This provisioning choice was approved by the repo owner on 2026-12-02, before parity acceptance and before the chat backend becomes the default. Neither `node_modules` nor the archive's sibling Claude CLI is packaged. The installed `claude` remains the backend via `CLAUDE_CODE_EXECUTABLE`: S13 found no startup failure with the two-patch skew (2.1.332 versus 2.1.330), so workers and the coordinator keep using one updated CLI. That observation is not a guarantee for all future version skew.
+
+`BOSS_COORDINATOR_ACP_ADAPTER_CMD` takes precedence over the bundled executable. Without an override, preflight resolves the adapter from the Boss bundle; it does not substitute an arbitrary adapter on `PATH`. A missing or non-executable adapter produces the existing inline preflight failure; a startup or handshake failure retains the existing inline failed state. Reinstalling Boss restores the pinned copy, or the setting can name another adapter. Claude and tmux still need to be installed, and native chat stays opt-in until parity acceptance.
 
 ### Messages from other Claude sessions
 
@@ -1010,7 +1012,7 @@ Estimated size: ~7 files / ~700 changed lines
 
 Effort hint: `medium`
 
-Dependencies: Handoff and engine prompts on the chat backend; Chat panel: image attachments
+Dependencies: Handoff and engine prompts on the chat backend; Chat panel: image attachments; Bundle a pinned adapter with Boss
 
 Scope: in-scope
 
@@ -1034,7 +1036,7 @@ Effort hint: `trivial`
 
 Dependencies: Parity acceptance run and operator documentation
 
-Scope: deferred (future / not a v1 blocker) — waits for the repo owner's soak on the chat backend after the parity run, which a worker cannot supply; if bundling the adapter is chosen, that lands first.
+Scope: deferred (future / not a v1 blocker) — waits for the repo owner's soak on the chat backend after the parity run, which a worker cannot supply; the bundled adapter lands first.
 
 ### Retire the terminal coordinator backend
 
@@ -1100,6 +1102,4 @@ Estimated size: ~8 files / ~350 changed lines
 
 Effort hint: `medium`
 
-Dependencies: Parity acceptance run and operator documentation
-
-Scope: deferred (future / not a v1 blocker) — the plan of record requires the adapter installed on the machine; bundling waits for the provisioning answer and the spike's size measurement.
+Dependencies: Coordinator ACP spike (complete). Provisioning approved by the repo owner on 2026-12-02; bundling precedes parity acceptance and the default switch.

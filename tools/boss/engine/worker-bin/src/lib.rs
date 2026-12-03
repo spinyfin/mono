@@ -70,6 +70,9 @@ const CUBE_LAUNCHER_NAME: &str = "cube";
 /// Basename of the coordinator's durable agent host.
 const BOSS_AGENT_HOST_BASENAME: &str = "boss-agent-host";
 
+/// Basename of the bundled Claude ACP adapter the native coordinator chat spawns.
+const CLAUDE_AGENT_ACP_BASENAME: &str = "claude-agent-acp";
+
 /// Basename of the repobin multiplexer. A candidate that resolves to
 /// this is a build-from-source shim, not a built binary — see
 /// [`is_build_from_source_shim`].
@@ -89,6 +92,9 @@ const BOSS_EVENT_RUNFILES_REL: &str = "tools/boss/event-shim/boss-event";
 
 /// Workspace-relative path of the `boss-agent-host` binary under runfiles / bazel-bin.
 const BOSS_AGENT_HOST_RUNFILES_REL: &str = "tools/boss/agent-host/boss-agent-host";
+
+/// Workspace-relative path of the bundled `claude-agent-acp` adapter under runfiles / bazel-bin.
+const CLAUDE_AGENT_ACP_RUNFILES_REL: &str = "tools/boss/claude-agent-acp/claude-agent-acp";
 
 /// Directory name, relative to the worker settings dir, that holds the
 /// generated launcher(s). Each workspace gets its own subdirectory under
@@ -385,6 +391,43 @@ pub fn resolve_boss_agent_host_for_engine(engine_path: &Path) -> Option<PathBuf>
         env_override.as_deref(),
         boss_bin_dir.as_deref(),
     )
+}
+
+/// Resolve the bundled `claude-agent-acp` adapter that belongs to the running
+/// engine. Same candidate order and shim rejection as
+/// [`resolve_boss_agent_host`]: no `PATH` search, no stable-bin-dir candidate,
+/// and no env override (the coordinator's adapter-command setting is the
+/// override and is handled by the caller).
+pub fn resolve_claude_agent_acp(
+    engine_path: &Path,
+    workspace_dir: Option<&Path>,
+    boss_bin_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_engine_binary(
+        CLAUDE_AGENT_ACP_BASENAME,
+        CLAUDE_AGENT_ACP_RUNFILES_REL,
+        ResolvePaths {
+            engine_path,
+            workspace_dir,
+            env_override: None,
+            boss_bin_dir,
+            stable_bin_dir: None,
+        },
+        true,
+    )
+}
+
+/// [`resolve_claude_agent_acp`] fed from the running engine's own process.
+pub fn resolve_claude_agent_acp_from_process() -> Option<PathBuf> {
+    resolve_claude_agent_acp_for_engine(&std::env::current_exe().unwrap_or_default())
+}
+
+/// Resolve the adapter using the engine path and the shared process environment
+/// (`BUILD_WORKSPACE_DIRECTORY`, `BOSS_BIN_DIR`).
+pub fn resolve_claude_agent_acp_for_engine(engine_path: &Path) -> Option<PathBuf> {
+    let workspace_dir = std::env::var_os(BUILD_WORKSPACE_DIRECTORY_ENV).map(PathBuf::from);
+    let boss_bin_dir = std::env::var_os(BOSS_BIN_DIR_ENV).map(PathBuf::from);
+    resolve_claude_agent_acp(engine_path, workspace_dir.as_deref(), boss_bin_dir.as_deref())
 }
 
 /// Resolve the absolute path of the `boss-event` shim that belongs to
@@ -1033,6 +1076,40 @@ mod tests {
             resolve_boss_agent_host(&tmp.path().join("engine"), None, None, Some(shimmed.as_path())),
             None
         );
+    }
+
+    // ── resolve_claude_agent_acp ────────────────────────────────────────────
+
+    #[test]
+    fn claude_agent_acp_resolves_bundle_runfiles_bazel_bin_then_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = tmp.path().join("bin/engine");
+        touch_exe(&engine);
+        let workspace = tmp.path().join("workspace");
+        let built = workspace.join("bazel-bin/tools/boss/claude-agent-acp/claude-agent-acp");
+        let sibling = tmp.path().join("bin/claude-agent-acp");
+        touch_exe(&built);
+        touch_exe(&sibling);
+        assert_eq!(
+            resolve_claude_agent_acp(&engine, Some(workspace.as_path()), None),
+            Some(built.clone())
+        );
+
+        let bundle = tmp.path().join("bundle");
+        touch_exe(&bundle.join("claude-agent-acp"));
+        assert_eq!(
+            resolve_claude_agent_acp(&engine, Some(workspace.as_path()), Some(bundle.as_path())),
+            Some(bundle.join("claude-agent-acp"))
+        );
+
+        std::fs::remove_file(&built).unwrap();
+        assert_eq!(resolve_claude_agent_acp(&engine, None, None), Some(sibling));
+    }
+
+    #[test]
+    fn claude_agent_acp_is_none_rather_than_a_path_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(resolve_claude_agent_acp(&tmp.path().join("engine"), None, None), None);
     }
 
     // ── is_build_from_source_shim ───────────────────────────────────────────

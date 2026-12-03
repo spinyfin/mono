@@ -732,16 +732,22 @@ sign_app() {
 
   log "signing ${#PLAN[@]} nested Mach-O file(s), then the bundle, as team ${TEAM} (certificate SHA-1 ${IDENTITY_HASH})"
   local entry identifier rel
+  local entitlement_args=()
   for entry in ${PLAN[@]+"${PLAN[@]}"}; do
     identifier="${entry%%$'\t'*}"
     rel="${entry#*$'\t'}"
+    entitlement_args=()
+    if [[ "${rel}" == "Contents/Resources/bin/claude-agent-acp" ]]; then
+      entitlement_args=(--entitlements "${SCRIPT_DIR}/entitlements/adapter.entitlements")
+    fi
     codesign --force --options runtime --timestamp \
       --identifier "${identifier}" \
+      ${entitlement_args[@]+"${entitlement_args[@]}"} \
       ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} -s "${IDENTITY_HASH}" "${app}/${rel}" ||
       die "codesign failed for ${rel}; the bundle was not sealed."
   done
   # Last: sealing the bundle signs the main executable and records the
-  # signatures made above. Entitlements go on the app only.
+  # signatures made above. The app has its own (empty) entitlement list.
   codesign --force --options runtime --timestamp \
     --entitlements "${APP_ENTITLEMENTS}" \
     ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} -s "${IDENTITY_HASH}" "${app}" ||

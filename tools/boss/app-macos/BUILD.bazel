@@ -525,9 +525,11 @@ macos_application(
     # repobin) are always run from this bundle by absolute path: the engine resolves them through
     # //tools/boss/engine/worker-bin and workers get them via per-workspace
     # launchers, never via a PATH search that a ~/bin repobin shim can win.
-    # Third-party tools (jj, gh, claude, etc.) still resolve from PATH.
+    # The pinned ACP adapter is also bundled; jj, gh and claude resolve from PATH.
     additional_contents = {
         ENGINE_BINARY_TARGET: "Resources/bin",
+        "//tools/boss/claude-agent-acp:adapter": "Resources/bin",
+        "//tools/boss/claude-agent-acp:license": "Resources/licenses/claude-agent-acp",
         "//tools/boss/cli:boss": "Resources/bin",
         "//tools/boss/bossctl:bossctl": "Resources/bin",
         "//tools/boss/event-shim:boss-event": "Resources/bin",

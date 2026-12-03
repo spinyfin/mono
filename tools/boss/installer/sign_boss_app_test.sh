@@ -876,6 +876,18 @@ expect_out "designated => identifier \"${BUNDLE_ID}.engine\" and anchor apple ge
 expect_out "signed and verified: ${app}"
 refute_log "notarytool"
 
+begin "sign: only the Bun adapter gets JIT entitlements"
+make_app "${case_dir}"
+app="${case_dir}/Boss.app"
+cp "${app}/Contents/Resources/bin/boss" "${app}/Contents/Resources/bin/claude-agent-acp"
+run_signer sign "${app}"
+expect_rc 0
+expect_log "--identifier ${BUNDLE_ID}.claude-agent-acp --entitlements ${installer}/entitlements/adapter.entitlements -s ${GOOD_HASH} ${app}/Contents/Resources/bin/claude-agent-acp"
+if [[ "$(log_count "--entitlements")" -ne 2 ]]; then
+  fail "only the adapter and app may receive entitlements"
+fi
+expect_log "--identifier ${BUNDLE_ID}.engine -s ${GOOD_HASH} ${app}/Contents/Resources/bin/engine"
+
 begin "sign: a team id that codesign has to quote is accepted"
 digit_team="1ABCDE2345"
 digit_name="Developer ID Application: Example Org (${digit_team})"

@@ -27,6 +27,7 @@ filegroup(
     srcs = [
         "//tools/boss/agent-host:boss-agent-host",
         "//tools/boss/bossctl",
+        "//tools/boss/claude-agent-acp:adapter",
         "//tools/boss/cli:boss",
         "//tools/boss/engine/core:engine",
         "//tools/boss/event-shim:boss-event",
@@ -100,6 +101,7 @@ sh_test(
     size = "medium",
     srcs = ["sign_boss_app_test.sh"],
     data = [
+        "entitlements/adapter.entitlements",
         "entitlements/app.entitlements",
         "sign-boss-app.sh",
         "testdata/fake_apple_tools.sh",
@@ -343,6 +345,7 @@ sh_binary(
         ":installer_scripts",
         # The shared signer and the entitlements it applies to the app.
         "entitlements/app.entitlements",
+        "entitlements/adapter.entitlements",
         "sign-boss-app.sh",
         # Distribution XML for productbuild (per-user domain configuration).
         "distribution.xml",
@@ -351,4 +354,9 @@ sh_binary(
         ":engine_binary_name_txt",
     ],
     visibility = ["//visibility:public"],
+)
+
+exports_files(
+    ["entitlements/adapter.entitlements"],
+    visibility = ["//tools/boss/claude-agent-acp:__pkg__"],
 )

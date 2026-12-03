@@ -17,9 +17,16 @@ Required tools (Boss will not start without these):
 
   jj     Jujutsu VCS — used by workers for all repository operations
   gh     GitHub CLI — used by workers for PR / issue operations
-  claude Claude Code CLI — the worker backend
+  claude Claude Code CLI — the worker and coordinator backend
   tmux   tmux 3.2 or newer — durable worker and coordinator sessions
          Install: brew install tmux
+
+Bundled coordinator adapter:
+
+  claude-agent-acp 0.110.0 is included; no Node or adapter install is needed.
+  It runs the installed claude CLI and uses its login.
+  BOSS_COORDINATOR_ACP_ADAPTER_CMD can override the bundled adapter.
+  Native chat is off by default; enable the coordinator_native_chat feature flag to try it.
 
 Optional tools:
 

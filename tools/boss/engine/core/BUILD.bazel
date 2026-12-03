@@ -59,7 +59,10 @@ rust_binary(
         "//tools/boss/event-shim:boss-event",
         "//tools/cube",
         "//tools/repobin",
-    ],
+    ] + select({
+        "@platforms//os:osx": ["//tools/boss/claude-agent-acp:adapter"],
+        "//conditions:default": [],
+    }),
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     # Version and provenance come from leaf crates, not from this crate's
@@ -654,7 +657,7 @@ rust_test(
 # `@agentclientprotocol/claude-agent-acp` + `claude` on a private tmux server).
 # Excluded from wildcard `bazel test //...` (`manual`) and worker pre-push
 # gates (`requires-credentials`) because it needs a live Claude login and an
-# installed ACP adapter (`BOSS_COORDINATOR_ACP_ADAPTER_CMD` or PATH).
+# Node ACP adapter, which the test supplies via `BOSS_COORDINATOR_ACP_ADAPTER_CMD`.
 network_enabled_rust_test(
     name = "coordinator_chat_live_test",
     size = "medium",
