@@ -672,6 +672,7 @@ mod tests {
 
     fn drop_audit_ledger(conn: &rusqlite::Connection) {
         crate::progression_candidates::drop_views(conn).unwrap();
+        crate::merge_intent_audit::drop_for_upgrade_test(conn);
         for property in [
             "status",
             "blocked_reason",

@@ -507,7 +507,7 @@ impl WorkDb {
                     execution_ever_ran, item_ever_ran
              FROM task_status_audit a
              WHERE work_item_id = ?1
-               AND (property IN (?2, ?3, ?4)
+               AND (property = 'merge_intent' OR property IN (?2, ?3, ?4)
                     OR (property = 'status' AND operation_id IS NOT NULL AND operation_id IN (
                         SELECT operation_id FROM task_status_audit
                         WHERE work_item_id = ?1 AND property IN (?2, ?3, ?4))))

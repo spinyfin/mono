@@ -392,6 +392,7 @@ fn upgrading_existing_tasks_backfills_once_and_preserves_known_dispatch_age() {
             .unwrap();
         }
         crate::progression_candidates::drop_views(&conn).unwrap();
+        crate::merge_intent_audit::drop_for_upgrade_test(&conn);
         conn.execute_batch(
             "DROP TRIGGER task_status_audit_abandon_execution;
              DROP TABLE task_status_audit; DROP TABLE task_status_audit_context;
