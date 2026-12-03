@@ -6,7 +6,7 @@ A living register of every token-reduction experiment: what it is, where it stan
 - **How they are built, assigned and read:** [the experiments design](designs/token-consumption-reduction-experiments.md), section 9 for the list and section 10 for the enable order.
 - **How to start, split, stop and read one:** [the experiments reference](token-experiments.md), which has a full table per experiment.
 
-**As of:** 2026-12-01 20:55 CT. Status is from `boss cost experiment` (boss 1.0.1184) at that time; outcome figures are from `boss cost experiment <key>` at 20:25 CT, all-time window.
+**As of:** 2026-12-02 21:30 CT. Status is from the live flags at the `supervisor_standard_tier` decision; that experiment's figures are from `boss cost experiment supervisor_standard_tier` at that time. Other experiments' figures remain the 2026-12-01 20:25 CT all-time readout unless a section says otherwise.
 
 ## How to read the figures
 
@@ -20,19 +20,19 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 
 ## Summary
 
-| Experiment                 | Status (2026-12-01)             | Decision                                                                                  | One-line outcome                                                                                                            |
+| Experiment                 | Status (2026-12-02)             | Decision                                                                                  | One-line outcome                                                                                                            |
 | -------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `worker_autocompact`       | Retired (permanent)             | Adopted and made permanent, 2026-12-01                                                    | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                  |
 | `batched_search`           | retired                         | Failed, 2026-12-01; dropped from the registry                                             | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.         |
 | `delta_rereview`           | `split` (re-enabled 2026-12-01) | Failure call withdrawn after postmortem; re-running until the token-measurement fix lands | +41% tokens per merged family on the mean, but review-stage tokens fell as designed; the excess is outliers outside review. |
-| `supervisor_standard_tier` | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; 12 and 13 families, too few for a delta.                                                        |
+| `supervisor_standard_tier` | `all`                           | Adopted, on for all, 2026-12-02                                                           | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.          |
 | `claude_lean_environment`  | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
 | `ci_fix_standard_tier`     | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
 | `investigation_routing`    | `off`                           | None                                                                                      | Never enabled; no family has recorded an arm.                                                                               |
 | `post_merge_review_slim`   | `off`                           | None                                                                                      | Never enabled; its guardrail report has not landed.                                                                         |
 | `revision_gate_bar`        | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
 | `min_review_changed_lines` | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
-| `terse_worker_output`      | Not in the running build        | None                                                                                      | Registered; ships inert in the `worker_prompt` lane, held behind `batched_search` and `blocking_waits`.                     |
+| `terse_worker_output`      | `off` (paused)                  | Paused, 2026-12-02                                                                        | Split ran about an hour; too few families. Off. A later developer/system-instructions version needs a new key.              |
 | Others                     | Open PR or proposed             | None                                                                                      | See [Not yet registered](#not-yet-registered).                                                                              |
 
 ## Registered experiments
@@ -150,13 +150,32 @@ Comparable (both arms over 15 families), but the treatment arm is well short of 
 
 The guardrail source the experiments reference names, `boss cost review-yield`, does not exist in the CLI yet (it is open in mono#3963).
 
-### `supervisor_standard_tier`
+<a id="supervisor_standard_tier"></a>
+
+### `supervisor_standard_tier` (adopted 2026-12-02)
 
 - **Lane:** none (its runs are disjoint from the other routing experiments').
 - **What it is:** the consolidating supervisor of a pre-merge review batch launches on the Balanced tier (Sonnet on Claude) whatever the batch profile, instead of Opus for a Deep batch. Leaf reviewers are unchanged. Aimed at moving about 83M tokens a week off Opus's usage limit rather than cutting tokens. From R9; see design section 9 and [`token-experiments.md`](token-experiments.md#supervisor_standard_tier).
-- **Status:** `split`, turned on 2026-12-01 (about 11:25 CT) by the repo owner.
-- **Outcome so far** (2026-12-01 20:25 CT): treatment 12 families / 6 merged, control 13 / 9. Too small for a delta (the command reports "Not comparable", 15 per arm needed). Its effect is read per supervisor run (`boss cost rows`, stage `review_supervisor`, by model), not from whole-family tokens.
-- **Decision:** none yet. Running.
+- **Status:** `all`. Every family is treated. The split path, flags and registry entry remain; removing them is a separate change.
+- **Outcome at the decision** (2026-12-02 about 21:30 CT, from `boss cost experiment supervisor_standard_tier`):
+
+| Measure                         | Treatment | Control | Delta             |
+| ------------------------------- | --------- | ------- | ----------------- |
+| Families                        | 66        | 70      |                   |
+| Merged                          | 80.3%     | 78.6%   | +1.7 pp           |
+| First CI pass                   | 80.3%     | 80.6%   | −0.3 pp           |
+| CI-fix loops/family             | 0.35      | 0.31    | +0.03             |
+| Revisions/merged PR             | 1.42      | 1.60    | −0.18             |
+| Review findings/PR              | 5.41      | 4.61    | +0.79             |
+| Post-merge follow-ups/merged PR | 0.13      | 0.27    | −0.14             |
+| Median time to merge            | 5h 19m    | 5h 2m   | +17m              |
+| Tokens/merged family            | 39.7M     | 43.5M   | −3.8M (about −9%) |
+
+15 merged treatment families and 17 merged control families had no token measurement, so the token figure is indicative only. 29 mixed and 70 not-enrolled families were excluded.
+
+Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) against 22/25 (88.0%) for control, and first CI passed 84.0% against 91.7%. That is a gap of about three families, inside noise. Codex's merge rate should be watched after adoption. Agy-first treatment had a longer median time to merge (17h 20m against 4h 51m). Grok-first treatment was better on every outcome measure.
+
+- **Decision:** **Adopted, on for all**, 2026-12-02 (about 21:30 CT), by the repo owner. Cheaper, with no measurable quality regression; findings per PR rose slightly without raising revisions or follow-ups. The flag reads `all`. Removing the split code is a separate change.
 
 ### `claude_lean_environment`
 
@@ -206,13 +225,15 @@ The guardrail source the experiments reference names, `boss cost review-yield`, 
 - **Outcome so far:** none.
 - **Decision:** none.
 
-### `terse_worker_output`
+<a id="terse_worker_output"></a>
+
+### `terse_worker_output` (paused 2026-12-02)
 
 - **Lane:** `worker_prompt` (registered after `batched_search` and `blocking_waits`, so it is held while either earlier experiment in the lane is on).
 - **What it is:** treated Standard workers on every driver are told not to narrate, announce next steps, or recap between tool calls, while keeping PR descriptions, commit messages, requested documents, required structured markers, and answers to questions. See [`token-experiments.md`](token-experiments.md#terse_worker_output).
-- **Status:** registered, ships inert (`off`). Not yet in a released build. Turn it on only with `batched_search` and `blocking_waits` off, or the lane hold records nothing for it.
-- **Outcome so far:** none. Judge it on output tokens and cache-read tokens per merged family per arm in `boss cost experiment terse_worker_output` and the Token Usage window's Experiments tab.
-- **Decision:** none.
+- **Status:** `off` (paused). The split was turned on about 20:00 CT on 2026-12-02 and turned off about 21:10 CT the same day by the repo owner. It stays off. A later version that delivers the directive through each driver's developer/system instructions is a new key; do not re-enable this one.
+- **Outcome so far:** none. Too few families enrolled during the hour it ran for any outcome. Read this paused experiment on output tokens and cache-read tokens per merged family per arm in `boss cost experiment terse_worker_output` and the Token Usage window's Experiments tab.
+- **Decision:** **Paused**, 2026-12-02 (about 21:10 CT), by the repo owner. The directive is inserted into the worker prompt body. In a controlled offline Codex test (codex-cli 0.169.0, gpt-6-astra, 3 runs per arm), the directive only roughly halved narration when placed in the prompt (47 → 24 words between tool calls). Delivered as developer instructions, it eliminated narration (0 words in 3 of 3 runs).
 
 ## Not yet registered
 
