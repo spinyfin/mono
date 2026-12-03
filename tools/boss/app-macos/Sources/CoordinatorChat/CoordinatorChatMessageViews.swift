@@ -10,6 +10,7 @@ import Textual
 /// coordinator reply streams.
 struct CoordinatorChatItemRow: View, @MainActor Equatable {
     let item: CoordinatorChatItem
+    var generation: String? = nil
     let isPeerAttributedTurn: Bool
     /// This app's in-flight or failed answer to the item's permission request.
     var permissionAnswer: CoordinatorChatPermissionAnswerState?
@@ -21,6 +22,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         guard lhs.item == rhs.item
+            && lhs.generation == rhs.generation
             && lhs.isPeerAttributedTurn == rhs.isPeerAttributedTurn
             && lhs.permissionAnswer == rhs.permissionAnswer
         else { return false }
@@ -35,6 +37,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
         case let .message(message):
             CoordinatorChatMessageCard(
                 message: message,
+                generation: generation,
                 isPeerAttributedTurn: isPeerAttributedTurn
             )
         case let .turnBoundary(boundary):
@@ -94,6 +97,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
 
 private struct CoordinatorChatMessageCard: View {
     let message: CoordinatorChatMessageItem
+    var generation: String? = nil
     let isPeerAttributedTurn: Bool
 
     var body: some View {
@@ -101,7 +105,10 @@ private struct CoordinatorChatMessageCard: View {
         case .operator:
             VStack(alignment: .leading, spacing: 6) {
                 roleHeader(label: "You", icon: "person.fill", tint: .accentColor)
-                CoordinatorChatMarkdownBlockView(markdown: message.text)
+                if !message.text.isEmpty {
+                    CoordinatorChatMarkdownBlockView(markdown: message.text)
+                }
+                CoordinatorChatSentImageStrip(urls: storedImageURLs)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -173,6 +180,13 @@ private struct CoordinatorChatMessageCard: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.secondary.opacity(0.06))
             )
+        }
+    }
+
+    private var storedImageURLs: [URL] {
+        guard let generation else { return [] }
+        return message.images.compactMap {
+            CoordinatorChatImagePaths.fileURL(generation: generation, relativePath: $0.path)
         }
     }
 

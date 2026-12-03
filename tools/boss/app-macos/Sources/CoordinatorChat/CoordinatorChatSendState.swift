@@ -30,6 +30,7 @@ struct CoordinatorChatOutgoingMessage: Identifiable, Equatable, Sendable {
     var status: CoordinatorChatSendStatus
     /// Conversation generation this send targeted, when known.
     var generation: String? = nil
+    var attachments: [CoordinatorChatDraftAttachment] = []
 
     var id: String { clientMessageId }
 }
@@ -69,16 +70,25 @@ struct CoordinatorChatSendLedger: Equatable, Sendable {
     /// Adds a message as `pending`, or returns it to `pending` when the same
     /// client message id is resent (the engine treats the id as an
     /// idempotency key, so a resend never duplicates the prompt).
-    mutating func beginSend(clientMessageId: String, text: String, generation: String? = nil) {
+    mutating func beginSend(
+        clientMessageId: String,
+        text: String,
+        attachments: [CoordinatorChatDraftAttachment] = [],
+        generation: String? = nil
+    ) {
         if let index = messages.firstIndex(where: { $0.clientMessageId == clientMessageId }) {
             messages[index].status = .pending
             messages[index].generation = generation
+            if !attachments.isEmpty {
+                messages[index].attachments = attachments
+            }
         } else {
             messages.append(CoordinatorChatOutgoingMessage(
                 clientMessageId: clientMessageId,
                 text: text,
                 status: .pending,
-                generation: generation
+                generation: generation,
+                attachments: attachments
             ))
         }
     }
@@ -154,15 +164,14 @@ struct CoordinatorChatSendLedger: Equatable, Sendable {
     /// names the message by client id; a draft without one is matched by its
     /// exact text against the oldest queued message.
     @discardableResult
-    mutating func removeReturned(_ draft: CoordinatorChatReturnedDraft) -> Bool {
-        if let id = draft.clientMessageId, remove(clientMessageId: id) != nil {
-            return true
+    mutating func removeReturned(_ draft: CoordinatorChatReturnedDraft) -> CoordinatorChatOutgoingMessage? {
+        if let id = draft.clientMessageId, let removed = remove(clientMessageId: id) {
+            return removed
         }
         if let match = messages.first(where: { $0.status == .queued && $0.text == draft.text }) {
-            remove(clientMessageId: match.clientMessageId)
-            return true
+            return remove(clientMessageId: match.clientMessageId)
         }
-        return false
+        return nil
     }
 
     /// Removes every message the conversation now shows as an operator

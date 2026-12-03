@@ -72,6 +72,7 @@ struct CoordinatorChatPanel: View {
                         ForEach(model.items) { item in
                             CoordinatorChatItemRow(
                                 item: item,
+                                generation: model.generation,
                                 isPeerAttributedTurn: model.peerTurnMessageIDs.contains(item.id),
                                 permissionAnswer: permissionAnswer(for: item),
                                 canAnswerPermission: canAnswerPermission(for: item),

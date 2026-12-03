@@ -1,0 +1,438 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Wire types
+
+/// A file the app names in a send. The engine validates and stores it.
+struct CoordinatorChatSendAttachment: Equatable, Sendable {
+    let path: String
+}
+
+/// An image stored beneath a coordinator generation directory.
+struct CoordinatorChatMessageImage: Equatable, Sendable {
+    let path: String
+    let mimeType: String
+    let filename: String?
+    let byteLen: UInt64
+    let pixelWidth: Int?
+    let pixelHeight: Int?
+}
+
+/// Typed errors for inline composer feedback. No local paths are exposed.
+enum CoordinatorChatAttachmentRejectionReason: Equatable, Sendable {
+    case tooManyAttachments(maxAttachments: Int)
+    case totalTooLarge(maxBytes: UInt64)
+    case fileAccess
+    case notRegularFile
+    case unsupportedFormat
+    case tooLarge(maxBytes: UInt64)
+    case invalidDimensions(maxDimension: Int)
+
+    var chipMessage: String {
+        switch self {
+        case let .tooManyAttachments(maxAttachments):
+            return "Too many images (max \(maxAttachments))."
+        case let .totalTooLarge(maxBytes):
+            return "These images together are too large (max \(Self.formatBytes(maxBytes)))."
+        case .fileAccess:
+            return "Couldn't read this image."
+        case .notRegularFile:
+            return "This isn't a regular file."
+        case .unsupportedFormat:
+            return "This image format isn't supported."
+        case let .tooLarge(maxBytes):
+            return "This image is too large (max \(Self.formatBytes(maxBytes)))."
+        case let .invalidDimensions(maxDimension):
+            return "This image is too large (max \(maxDimension) px)."
+        }
+    }
+
+    private static func formatBytes(_ bytes: UInt64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useKB, .useMB]
+        formatter.countStyle = .file
+        formatter.includesUnit = true
+        return formatter.string(fromByteCount: Int64(clamping: bytes))
+    }
+}
+
+/// One invalid attachment, identified by its index in the submitted list.
+struct CoordinatorChatAttachmentRejection: Equatable, Sendable {
+    let attachmentIndex: Int
+    let reason: CoordinatorChatAttachmentRejectionReason
+}
+
+/// One image staged in the composer, or restored from a returned draft.
+struct CoordinatorChatDraftAttachment: Identifiable, Equatable, Sendable {
+    let id: String
+    let fileURL: URL
+    let filename: String
+    /// True when this app wrote the file into its staging directory.
+    var isStaged: Bool
+    var rejection: CoordinatorChatAttachmentRejectionReason?
+
+    var sendAttachment: CoordinatorChatSendAttachment {
+        CoordinatorChatSendAttachment(path: fileURL.path)
+    }
+}
+
+// MARK: - Generation image paths
+
+/// Resolves stored coordinator-chat images under the generation directory.
+///
+/// Production: `<state_root>/coordinator-chat/<generation>/<relative path>`.
+/// Isolated engines: `<socket-stem>.coordinator-chat/<generation>/…`, matching
+/// the engine's `chat_generation_store_root` beside the tmux socket.
+enum CoordinatorChatImagePaths {
+    static let storeDirectoryName = "coordinator-chat"
+    static let maxAttachments = 8
+
+    static func storeRoot(
+        isolatedSocketPath: String? = ProcessInfo.processInfo.environment["BOSS_SOCKET_PATH"],
+        isIsolated: Bool = BossEnginePaths.isIsolatedInstance
+    ) -> URL {
+        if isIsolated, let sock = isolatedSocketPath, !sock.isEmpty {
+            let url = URL(fileURLWithPath: sock)
+            let stem = url.deletingPathExtension().lastPathComponent
+            return url.deletingLastPathComponent()
+                .appendingPathComponent("\(stem).\(storeDirectoryName)", isDirectory: true)
+        }
+        // Compute the production root here. `DispatchEventsPaths.stateRoot()`
+        // also branches on isolation, so calling it would hide the production
+        // path whenever this process itself is an isolated engine.
+        return productionStateRoot().appendingPathComponent(storeDirectoryName, isDirectory: true)
+    }
+
+    private static func productionStateRoot() -> URL {
+        let appSupport = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first ?? URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Application Support")
+        return appSupport.appendingPathComponent("Boss", isDirectory: true)
+    }
+
+    /// Absolute URL for a stored image. Rejects path traversal and anything
+    /// that is not `images/<filename>` under the generation directory.
+    static func fileURL(
+        generation: String,
+        relativePath: String,
+        storeRoot: URL = storeRoot()
+    ) -> URL? {
+        guard isSafeGeneration(generation) else { return nil }
+        let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 2,
+              parts[0] == "images",
+              parts.allSatisfy(isSafePathComponent)
+        else { return nil }
+        return storeRoot
+            .appendingPathComponent(generation, isDirectory: true)
+            .appendingPathComponent(parts[0], isDirectory: true)
+            .appendingPathComponent(parts[1])
+    }
+
+    static func draftAttachment(
+        from image: CoordinatorChatMessageImage,
+        generation: String?,
+        storeRoot: URL = storeRoot()
+    ) -> CoordinatorChatDraftAttachment? {
+        guard let generation,
+              let url = fileURL(generation: generation, relativePath: image.path, storeRoot: storeRoot)
+        else { return nil }
+        return CoordinatorChatDraftAttachment(
+            id: UUID().uuidString,
+            fileURL: url,
+            filename: image.filename.flatMap { $0.isEmpty ? nil : $0 } ?? url.lastPathComponent,
+            isStaged: false
+        )
+    }
+
+    private static func isSafeGeneration(_ generation: String) -> Bool {
+        !generation.isEmpty && isSafePathComponent(generation)
+    }
+
+    private static func isSafePathComponent(_ component: String) -> Bool {
+        !component.isEmpty && component != "." && component != ".." && !component.contains("/")
+    }
+}
+
+// MARK: - Staging
+
+/// Writes pasted or dropped images to private files the send operation names.
+enum CoordinatorChatImageStaging {
+    static let directoryName = "boss-coordinator-chat-staging"
+
+    static func ingest(from pasteboard: NSPasteboard, remaining: Int) -> [CoordinatorChatDraftAttachment] {
+        guard remaining > 0 else { return [] }
+        var attachments: [CoordinatorChatDraftAttachment] = []
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] {
+            for url in urls where attachments.count < remaining {
+                if let attachment = stageCopy(of: url) {
+                    attachments.append(attachment)
+                }
+            }
+        }
+        if attachments.isEmpty, let image = NSImage(pasteboard: pasteboard) {
+            if let attachment = stagePNG(image, filename: defaultPastedFilename(on: pasteboard)) {
+                attachments.append(attachment)
+            }
+        }
+        return attachments
+    }
+
+    static func containsImage(_ pasteboard: NSPasteboard) -> Bool {
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
+           urls.contains(where: isImageFile)
+        {
+            return true
+        }
+        return NSImage(pasteboard: pasteboard) != nil
+    }
+
+    @MainActor
+    static func ingest(providers: [NSItemProvider], remaining: Int) async -> [CoordinatorChatDraftAttachment] {
+        guard remaining > 0 else { return [] }
+        var attachments: [CoordinatorChatDraftAttachment] = []
+        for provider in providers {
+            if attachments.count >= remaining { break }
+            if let url = await loadFileURL(from: provider), let attachment = stageCopy(of: url) {
+                attachments.append(attachment)
+                continue
+            }
+            if let image = await loadImage(from: provider),
+               let attachment = stagePNG(image, filename: "pasted.png")
+            {
+                attachments.append(attachment)
+            }
+        }
+        return attachments
+    }
+
+    static func removeIfStaged(_ attachments: [CoordinatorChatDraftAttachment]) {
+        for attachment in attachments where attachment.isStaged {
+            try? FileManager.default.removeItem(at: attachment.fileURL)
+        }
+    }
+
+    static func stageCopy(of source: URL) -> CoordinatorChatDraftAttachment? {
+        let url = source.standardizedFileURL
+        guard isImageFile(url) else { return nil }
+        let filename = url.lastPathComponent
+        let dest = stagingDirectory().appendingPathComponent(uniqueName(preservingExtensionOf: filename))
+        do {
+            try FileManager.default.copyItem(at: url, to: dest)
+        } catch {
+            return nil
+        }
+        return CoordinatorChatDraftAttachment(
+            id: UUID().uuidString,
+            fileURL: dest,
+            filename: filename,
+            isStaged: true
+        )
+    }
+
+    static func stagePNG(_ image: NSImage, filename: String) -> CoordinatorChatDraftAttachment? {
+        guard let data = pngData(from: image) else { return nil }
+        let dest = stagingDirectory().appendingPathComponent(uniqueName(preservingExtensionOf: filename))
+        do {
+            try data.write(to: dest, options: .atomic)
+        } catch {
+            return nil
+        }
+        return CoordinatorChatDraftAttachment(
+            id: UUID().uuidString,
+            fileURL: dest,
+            filename: filename,
+            isStaged: true
+        )
+    }
+
+    static func pngData(from image: NSImage) -> Data? {
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff)
+        else { return nil }
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    static func isImageFile(_ url: URL) -> Bool {
+        let ext = url.pathExtension
+        guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else {
+            return NSImage(contentsOf: url) != nil
+        }
+        return type.conforms(to: .image)
+    }
+
+    private static func defaultPastedFilename(on pasteboard: NSPasteboard) -> String {
+        if pasteboard.data(forType: .png) != nil { return "pasted.png" }
+        return "pasted.png"
+    }
+
+    private static func uniqueName(preservingExtensionOf filename: String) -> String {
+        let ext = (filename as NSString).pathExtension
+        let suffix = ext.isEmpty ? "png" : ext
+        return "\(UUID().uuidString).\(suffix)"
+    }
+
+    /// Tests write under `TEST_TMPDIR` (the sandbox's writable root). The
+    /// running app uses the process temporary directory.
+    static func writableRoot() -> URL {
+        if let testTmp = ProcessInfo.processInfo.environment["TEST_TMPDIR"], !testTmp.isEmpty {
+            return URL(fileURLWithPath: testTmp, isDirectory: true)
+        }
+        return FileManager.default.temporaryDirectory
+    }
+
+    private static func stagingDirectory() -> URL {
+        let dir = writableRoot().appendingPathComponent(directoryName, isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        return dir
+    }
+
+    @MainActor
+    private static func loadFileURL(from provider: NSItemProvider) async -> URL? {
+        guard provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else { return nil }
+        let path: String? = await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let url = item as? URL {
+                    continuation.resume(returning: url.path)
+                } else if let data = item as? Data,
+                          let url = URL(dataRepresentation: data, relativeTo: nil)
+                {
+                    continuation.resume(returning: url.path)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+        return path.map { URL(fileURLWithPath: $0) }
+    }
+
+    @MainActor
+    private static func loadImage(from provider: NSItemProvider) async -> NSImage? {
+        guard provider.canLoadObject(ofClass: NSImage.self) else { return nil }
+        let png: Data? = await withCheckedContinuation { continuation in
+            _ = provider.loadObject(ofClass: NSImage.self) { object, _ in
+                continuation.resume(returning: (object as? NSImage).flatMap(pngData(from:)))
+            }
+        }
+        return png.flatMap(NSImage.init(data:))
+    }
+}
+
+// MARK: - Views
+
+/// Horizontal strip of composer chips, including inline rejection text.
+struct CoordinatorChatAttachmentChipStrip: View {
+    let attachments: [CoordinatorChatDraftAttachment]
+    var onRemove: (String) -> Void
+
+    var body: some View {
+        if !attachments.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(attachments) { attachment in
+                        CoordinatorChatAttachmentChip(attachment: attachment) {
+                            onRemove(attachment.id)
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+            .accessibilityIdentifier("coordinator-chat-attachment-chips")
+        }
+    }
+}
+
+private struct CoordinatorChatAttachmentChip: View {
+    let attachment: CoordinatorChatDraftAttachment
+    let onRemove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                CoordinatorChatImageThumbnail(url: attachment.fileURL, slot: 36)
+                Text(attachment.filename)
+                    .font(.caption)
+                    .lineLimit(1)
+                    .frame(maxWidth: 120, alignment: .leading)
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Remove image")
+                .accessibilityLabel("Remove \(attachment.filename)")
+            }
+            if let rejection = attachment.rejection {
+                Text(rejection.chipMessage)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 180, alignment: .leading)
+                    .accessibilityIdentifier("coordinator-chat-attachment-rejection")
+            }
+        }
+        .padding(6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(
+                    attachment.rejection == nil ? Color.secondary.opacity(0.25) : Color.red.opacity(0.7),
+                    lineWidth: 1
+                )
+        )
+        .accessibilityIdentifier("coordinator-chat-attachment-chip-\(attachment.id)")
+    }
+}
+
+/// Thumbnails for a sent operator message, from stored generation files or
+/// still-staged send files.
+struct CoordinatorChatSentImageStrip: View {
+    let urls: [URL]
+
+    var body: some View {
+        if !urls.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(urls.enumerated()), id: \.offset) { _, url in
+                        CoordinatorChatImageThumbnail(url: url, slot: 48)
+                    }
+                }
+            }
+            .accessibilityIdentifier("coordinator-chat-sent-images")
+        }
+    }
+}
+
+struct CoordinatorChatImageThumbnail: View {
+    let url: URL
+    var maxPixelSize: Int = 80
+    var slot: CGFloat = 48
+
+    var body: some View {
+        Group {
+            if let image = AttachmentImageCache.thumbnail(at: url, maxPixelSize: maxPixelSize) {
+                Color.clear.overlay(
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                )
+                .clipped()
+            } else {
+                Image(systemName: "photo")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: slot, height: slot)
+        .background(Color.secondary.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+}

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Composer
 
@@ -15,12 +16,18 @@ struct CoordinatorChatComposer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Divider()
+            CoordinatorChatAttachmentChipStrip(attachments: model.draftAttachments) { id in
+                model.removeDraftAttachment(id: id)
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, model.draftAttachments.isEmpty ? 0 : 8)
             HStack(alignment: .bottom, spacing: 8) {
                 ZStack(alignment: .topLeading) {
                     CoordinatorChatComposerTextView(
                         text: $model.draft,
                         onSend: { model.submitDraft() },
-                        onStop: { model.requestStop() }
+                        onStop: { model.requestStop() },
+                        onImages: { model.addDraftAttachments(from: $0) }
                     )
                     if model.draft.isEmpty {
                         Text(Self.placeholder)
@@ -56,6 +63,14 @@ struct CoordinatorChatComposer: View {
             }
             .padding(10)
         }
+        .onDrop(of: [.image, .fileURL], isTargeted: nil) { providers in
+            let remaining = CoordinatorChatImagePaths.maxAttachments - model.draftAttachments.count
+            Task { @MainActor in
+                let added = await CoordinatorChatImageStaging.ingest(providers: providers, remaining: remaining)
+                model.addDraftAttachments(added)
+            }
+            return remaining > 0
+        }
     }
 
     private var sendHelp: String {
@@ -82,6 +97,8 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
     let onSend: () -> Void
     /// Handles Escape; returns whether it was consumed as a stop.
     let onStop: () -> Bool
+    /// Paste or drop of images; the text view still pastes any accompanying text.
+    var onImages: (NSPasteboard) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -95,10 +112,14 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
 
-        let textView = NSTextView()
+        let textView = CoordinatorChatComposerNSTextView()
+        textView.imagePasteHandler = { [coordinator = context.coordinator] pasteboard in
+            coordinator.parent.onImages(pasteboard)
+        }
         textView.delegate = context.coordinator
         textView.isRichText = false
         textView.importsGraphics = false
+        textView.registerForDraggedTypes([.fileURL, .png, .tiff])
         textView.allowsUndo = true
         textView.drawsBackground = false
         textView.font = .systemFont(ofSize: 13)
@@ -125,7 +146,8 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
-        guard let textView = scrollView.documentView as? NSTextView else { return }
+        guard let textView = scrollView.documentView as? CoordinatorChatComposerNSTextView else { return }
+        textView.imagePasteHandler = { context.coordinator.parent.onImages($0) }
         // Only write when the model changed the draft (a restored or returned
         // draft); typing already updated the binding.
         if textView.string != text, !context.coordinator.isEditing {
@@ -190,6 +212,36 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
     }
 }
 
+/// Intercepts image paste and file drop so the composer can stage files
+/// without inserting graphics into the text view.
+@MainActor
+final class CoordinatorChatComposerNSTextView: NSTextView {
+    var imagePasteHandler: ((NSPasteboard) -> Void)?
+
+    override func paste(_ sender: Any?) {
+        let pasteboard = NSPasteboard.general
+        if CoordinatorChatImageStaging.containsImage(pasteboard) {
+            imagePasteHandler?(pasteboard)
+            // Mixed paste of image plus typed text still inserts the text.
+            // Image-only paste (a screenshot, a Finder file) must not also
+            // insert a path or a graphic into the composer.
+            if pasteboard.string(forType: .string) == nil {
+                return
+            }
+        }
+        super.paste(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        let pasteboard = sender.draggingPasteboard
+        if CoordinatorChatImageStaging.containsImage(pasteboard) {
+            imagePasteHandler?(pasteboard)
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
+}
+
 // MARK: - Inline Send State
 
 /// One message the app has sent that the conversation does not show yet:
@@ -211,11 +263,14 @@ struct CoordinatorChatOutgoingRow: View {
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
             }
-            Text(message.text)
-                .font(.callout)
-                .foregroundStyle(message.status.isFailed ? .secondary : .primary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if !message.text.isEmpty {
+                Text(message.text)
+                    .font(.callout)
+                    .foregroundStyle(message.status.isFailed ? .secondary : .primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            CoordinatorChatSentImageStrip(urls: message.attachments.map(\.fileURL))
 
             statusFooter
         }

@@ -6,7 +6,7 @@ final class CoordinatorChatSendStateTests: XCTestCase {
     /// What the model asked the engine to do.
     @MainActor
     private final class Wire {
-        var sends: [(text: String, clientMessageId: String, requestId: String)] = []
+        var sends: [(text: String, clientMessageId: String, attachments: [CoordinatorChatSendAttachment], requestId: String)] = []
         var cancels: [String] = []
         var fetches: [UInt64] = []
         var failSends = false
@@ -22,11 +22,11 @@ final class CoordinatorChatSendStateTests: XCTestCase {
             wire.fetches.append(afterSeq)
             return "fetch-\(wire.fetches.count)"
         }
-        model.sendMessage = { text, id in
+        model.sendMessage = { text, id, attachments in
             if wire.failSends { return nil }
             counter += 1
             let requestId = "send-\(counter)"
-            wire.sends.append((text, id, requestId))
+            wire.sends.append((text, id, attachments, requestId))
             return requestId
         }
         model.cancelTurn = {
@@ -171,7 +171,7 @@ final class CoordinatorChatSendStateTests: XCTestCase {
     func testSendRefusedWithoutLiveBackendKeepsTheDraft() {
         let model = CoordinatorChatModel()
         var sendCount = 0
-        model.sendMessage = { _, _ in
+        model.sendMessage = { _, _, _ in
             sendCount += 1
             return "r"
         }
