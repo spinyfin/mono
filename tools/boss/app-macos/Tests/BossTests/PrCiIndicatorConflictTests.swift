@@ -57,7 +57,7 @@ final class PrCiIndicatorConflictTests: XCTestCase {
     }
 
     @MainActor
-    func testEngineDeferralPayloadReachesFooterAndDefaultsToError() throws {
+    func testEngineDeferralPayloadReachesStatusIconAndDefaultsToError() throws {
         let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         var payload: [String: Any] = [
             "id": "conflict-card", "product_id": "product", "kind": "chore",
@@ -70,9 +70,9 @@ final class PrCiIndicatorConflictTests: XCTestCase {
             payload["conflict_resolution_deferred"] = deferred
             let task = try XCTUnwrap(client.parseTask(payload))
             let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
-            let footer = WorkBoardCardFooterSlice(snapshot: snapshot)
-            XCTAssertEqual(footer.conflictResolutionDeferred, deferred ?? false)
-            XCTAssertEqual(footer.prMergeableState, "conflicting")
+            let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
+            XCTAssertEqual(merge.tone, deferred == true ? .pending : .attention)
+            XCTAssertEqual(merge.symbol, deferred == true ? "arrow.triangle.branch" : "exclamationmark.triangle.fill")
         }
     }
 

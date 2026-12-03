@@ -50,17 +50,14 @@ final class MergeBlockingBadgeTests: XCTestCase {
         context.runtime = Self.mergeHandoffRuntime(reason: "review_complete")
         context.liveStatus = "Waiting — review complete; waiting for checks and merge handling"
         let snapshot = WorkCardSnapshot.build(task: task, context: context)
-        XCTAssertEqual(snapshot.liveStatus, "Merge queue rejected due to a merge conflict")
+        XCTAssertNil(snapshot.liveStatus)
         XCTAssertEqual(snapshot.mergeBlockingState, task.mergeBlockingState)
 
         // Clearing merge_blocking_state restores the normal wait line and hides the badge.
         let cleared = try makeReviewTask(mergeBlockingPayload: nil)
         let clearedSnapshot = WorkCardSnapshot.build(task: cleared, context: context)
         XCTAssertNil(clearedSnapshot.mergeBlockingState)
-        XCTAssertEqual(
-            clearedSnapshot.liveStatus,
-            "Waiting — review complete; waiting for checks and merge handling"
-        )
+        XCTAssertNil(clearedSnapshot.liveStatus)
     }
 
     func testBadgeViewPropertiesAndHostingForEachKind() {
@@ -91,7 +88,7 @@ final class MergeBlockingBadgeTests: XCTestCase {
         }
     }
 
-    func testBadgeStripRendersWhenMergeBlockingStateIsPresent() throws {
+    func testStatusRowRendersWhenMergeBlockingStateIsPresent() throws {
         let task = try makeReviewTask(mergeBlockingPayload: [
             "kind": "queue_rejected_ci",
             "badge_label": "Queue rejected: CI",
@@ -99,12 +96,14 @@ final class MergeBlockingBadgeTests: XCTestCase {
             "tooltip": "The merge queue evicted this pull request because required checks failed.",
         ])
         let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
-        let slice = WorkBoardCardBadgeStripSlice(snapshot: snapshot)
-        XCTAssertEqual(slice.mergeBlockingState?.badgeLabel, "Queue rejected: CI")
-
-        let strip = WorkBoardCardBadgeStrip(slice: slice)
-        let host = NSHostingView(rootView: strip)
+        let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
+        XCTAssertEqual(merge.tone, .neutral)
+        XCTAssertTrue(snapshot.statuses.first { $0.id == .ci }?.summary.contains("failed") == true)
+        XCTAssertEqual(merge.detail, task.mergeBlockingState?.tooltip)
+        let row = WorkBoardCardStatusRow(statuses: snapshot.statuses)
+        let host = NSHostingView(rootView: row)
         XCTAssertGreaterThan(host.fittingSize.width, 0)
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
     }
 
     func testLiveWorkerStatusOutranksMergeBlockingLine() throws {
@@ -131,10 +130,7 @@ final class MergeBlockingBadgeTests: XCTestCase {
         context.runtime = Self.mergeHandoffRuntime(reason: "conflict_deferred")
         context.liveStatus = "Waiting — review complete; waiting for checks and merge handling"
         let snapshot = WorkCardSnapshot.build(task: task, context: context)
-        XCTAssertEqual(
-            snapshot.liveStatus,
-            "Pull request has merge conflicts; resolution waits for a merge request"
-        )
+        XCTAssertNil(snapshot.liveStatus)
     }
 
     func testMergeHandoffWaitCodesYieldToMergeBlockingLine() throws {
@@ -149,11 +145,7 @@ final class MergeBlockingBadgeTests: XCTestCase {
             context.runtime = Self.mergeHandoffRuntime(reason: reason)
             context.liveStatus = "Checks and merge handling own the next step"
             let snapshot = WorkCardSnapshot.build(task: task, context: context)
-            XCTAssertEqual(
-                snapshot.liveStatus,
-                "Pull request has merge conflicts",
-                "reason=\(reason) must yield to the blocking line even without a Waiting prefix"
-            )
+            XCTAssertNil(snapshot.liveStatus)
         }
     }
 
@@ -196,9 +188,9 @@ final class MergeBlockingBadgeTests: XCTestCase {
         XCTAssertTrue(snapshot.isResolvingConflicts)
         XCTAssertFalse(snapshot.showsResolvingConflictsBadge)
         XCTAssertEqual(snapshot.mergeBlockingState?.kind, MergeBlockingKind.resolvingConflict)
-        let slice = WorkBoardCardBadgeStripSlice(snapshot: snapshot)
-        XCTAssertFalse(slice.showsResolvingConflictsBadge)
-        XCTAssertEqual(slice.mergeBlockingState?.kind, MergeBlockingKind.resolvingConflict)
+        let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
+        XCTAssertEqual(merge.tone, .progress)
+        XCTAssertEqual(merge.summary, "Merge: resolving conflicts")
     }
 
     func testDeferredConflictSnapshotShowsBadgeAndWaitingLine() throws {
@@ -213,12 +205,9 @@ final class MergeBlockingBadgeTests: XCTestCase {
         parsed.conflictResolutionDeferred = true
         let snapshot = WorkCardSnapshot.build(task: parsed, context: WorkCardSnapshotContext(column: .review))
         XCTAssertEqual(snapshot.mergeBlockingState?.kind, MergeBlockingKind.conflict)
-        XCTAssertEqual(
-            snapshot.liveStatus,
-            "Pull request has merge conflicts; resolution waits for a merge request"
-        )
-        let footer = WorkBoardCardFooterSlice(snapshot: snapshot)
-        XCTAssertTrue(footer.showsEngineConflictChip)
-        XCTAssertFalse(footer.showsDeferredConflict)
+        XCTAssertNil(snapshot.liveStatus)
+        let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
+        XCTAssertEqual(merge.tone, .pending)
+        XCTAssertEqual(merge.symbol, "arrow.triangle.branch")
     }
 }

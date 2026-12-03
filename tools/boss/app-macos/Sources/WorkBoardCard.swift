@@ -453,6 +453,7 @@ struct ReviewWorkerLink: View {
 /// on selection, blocked, deferred, and board-style fields that cross
 /// every sub-region.
 struct WorkBoardCardView: View, @MainActor Equatable {
+    var actionsInFooter = false
     let snapshot: WorkCardSnapshot
     /// Shows the run in the Agents view; outside `==` like other handlers.
     var onFocusAgent: (() -> Void)? = nil
@@ -516,9 +517,27 @@ struct WorkBoardCardView: View, @MainActor Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.snapshot == rhs.snapshot
+            && lhs.actionsInFooter == rhs.actionsInFooter
             && lhs.isRequestingMerge == rhs.isRequestingMerge
             && lhs.isRevisionHighlighted == rhs.isRevisionHighlighted
             && lhs.aiReviewFindingsTooltipNote == rhs.aiReviewFindingsTooltipNote
+    }
+
+    private var actionRow: some View {
+        WorkBoardCardActionRow(
+                slice: WorkBoardCardBadgeStripSlice(snapshot: snapshot),
+                onOpenDesignDoc: onOpenDesignDoc,
+                onOpenAttachments: onOpenAttachments,
+                onOpenTerminal: onOpenTerminal,
+                onMergeWhenReady: onMergeWhenReady,
+                isRequestingMerge: isRequestingMerge,
+                compact: actionsInFooter,
+                onOpenReviewGuide: onOpenReviewGuide,
+                onRetryReviewGuide: onRetryReviewGuide,
+                onAcceptDeferredScope: onAcceptDeferredScope,
+                onCreateTaskFromDeferredScope: onCreateTaskFromDeferredScope
+            )
+            .equatable()
     }
 
     var body: some View {
@@ -531,12 +550,12 @@ struct WorkBoardCardView: View, @MainActor Equatable {
         // ViewBuilder, and so an empty footer never inserts a trailing
         // VStack spacing gap after the badge strip.
         let footerSlice = WorkBoardCardFooterSlice(snapshot: snap)
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             if let revision = WorkBoardCardRevisionHeaderSlice(snapshot: snap) {
                 WorkBoardCardRevisionHeader(slice: revision)
                     .equatable()
             }
-            WorkBoardCardTitleRow(slice: WorkBoardCardTitleRowSlice(snapshot: snap), onFocusAgent: onFocusAgent)
+            WorkBoardCardTitleRow(slice: WorkBoardCardTitleRowSlice(snapshot: snap))
                 .equatable()
             if let liveStatus = WorkBoardCardLiveStatusRowSlice(snapshot: snap) {
                 WorkBoardCardLiveStatusRow(slice: liveStatus, onRevealBlocker: onRevealQueueBlocker)
@@ -558,26 +577,20 @@ struct WorkBoardCardView: View, @MainActor Equatable {
             }
             WorkBoardCardBadgeStrip(
                 slice: WorkBoardCardBadgeStripSlice(snapshot: snap),
-                onOpenDesignDoc: onOpenDesignDoc,
-                onOpenAttachments: onOpenAttachments,
-                onDepBadgeHover: onDepBadgeHover,
-                onOpenTerminal: onOpenTerminal,
-                onMergeWhenReady: onMergeWhenReady,
-                isRequestingMerge: isRequestingMerge,
-                onOpenReviewGuide: onOpenReviewGuide,
-                onRetryReviewGuide: onRetryReviewGuide,
-                onRevealAIReviewFindings: onRevealAIReviewFindings,
-                aiReviewFindingsTooltipNote: aiReviewFindingsTooltipNote,
-                onAcceptDeferredScope: onAcceptDeferredScope,
-                onCreateTaskFromDeferredScope: onCreateTaskFromDeferredScope
+                onDepBadgeHover: onDepBadgeHover
             )
             .equatable()
+            WorkBoardCardStatusRow(
+                statuses: snap.statuses,
+                onFocusAgent: onFocusAgent,
+                onRevealFindings: onRevealAIReviewFindings,
+                onRevealRevision: onRevisionBadgeTap,
+                onRevisionHover: onRevisionBadgeHover
+            )
+            .equatable()
+            if !actionsInFooter { actionRow }
             if !footerSlice.isEmpty {
-                WorkBoardCardFooter(
-                    slice: footerSlice,
-                    onRevisionBadgeHover: onRevisionBadgeHover,
-                    onRevisionBadgeTap: onRevisionBadgeTap
-                )
+                WorkBoardCardFooter(slice: footerSlice, actions: actionsInFooter ? AnyView(actionRow) : nil)
                 .equatable()
             }
         }

@@ -33,7 +33,7 @@ final class WorkCardSnapshotTests: XCTestCase {
                 task: Self.makeTask(status: "active"),
                 context: WorkCardSnapshotContext(column: .doing, liveState: live)
             )
-            let slice = WorkBoardCardTitleRowSlice(snapshot: snapshot)
+            let slice = snapshot
             let expected = (name == nil || name == "") ? "Worker \(live.runId)" : name
             XCTAssertEqual(slice.assignedWorkerName, expected)
             XCTAssertEqual(slice.assignedSlotId, live.slotId)
@@ -720,7 +720,7 @@ final class WorkCardSnapshotTests: XCTestCase {
             Case(
                 name: "aiReviewBadge",
                 context: review,
-                base: { Self.makeTask(id: "task_1", status: "in_review") },
+                base: { Self.makeTask(id: "task_1", status: "in_review", prURL: "https://github.com/example/repo/pull/42") },
                 mutate: {
                     var t = $0
                     t.aiReviewBadge = AIReviewBadgePresentation(
@@ -733,7 +733,7 @@ final class WorkCardSnapshotTests: XCTestCase {
                 name: "aiReviewState",
                 context: review,
                 base: {
-                    var t = Self.makeTask(id: "task_1")
+                    var t = Self.makeTask(id: "task_1", prURL: "https://github.com/example/repo/pull/42")
                     t.aiReviewState = nil
                     return t
                 },
@@ -745,7 +745,7 @@ final class WorkCardSnapshotTests: XCTestCase {
                 name: "aiReviewFindingsRevisionId",
                 context: review,
                 base: {
-                    var t = Self.makeTask(id: "task_1")
+                    var t = Self.makeTask(id: "task_1", prURL: "https://github.com/example/repo/pull/42")
                     t.aiReviewState = "reviewed_with_findings"
                     t.aiReviewFindingsRevisionId = nil
                     return t
@@ -1584,14 +1584,15 @@ final class WorkCardSnapshotTests: XCTestCase {
         task.mergeQueueDetail = #"{"status_label":"Resolving conflicts with main…"}"#
         let merging = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .done))
         XCTAssertTrue(task.isInMergingSection)
-        XCTAssertEqual(merging.liveStatus, "Resolving conflicts with main…")
-        XCTAssertTrue(merging.hasLiveStatus)
+        XCTAssertNil(merging.liveStatus)
+        XCTAssertEqual(merging.statuses.first { $0.id == .merge }?.tone, .progress)
+        XCTAssertTrue(merging.statuses.first { $0.id == .merge }?.detail.contains("Resolving conflicts with main…") == true)
         task.mergeQueueState = nil
         task.mergeQueueDetail = #"{"status_label":"Merge paused: Conflict resolution needs a revision"}"#
         let stopped = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
         XCTAssertFalse(task.isInMergingSection)
-        XCTAssertEqual(stopped.liveStatus, "Merge paused: Conflict resolution needs a revision")
-        XCTAssertTrue(stopped.hasLiveStatus)
+        XCTAssertNil(stopped.liveStatus)
+        XCTAssertTrue(stopped.statuses.first { $0.id == .merge }?.detail.contains("Merge paused: Conflict resolution needs a revision") == true)
     }
 
     func testDisarmFailureOutranksLiveStatusAndEndedIntent() {
@@ -1607,7 +1608,9 @@ final class WorkCardSnapshotTests: XCTestCase {
                     task: task,
                     context: WorkCardSnapshotContext(column: .review, liveStatus: liveStatus)
                 )
-                XCTAssertEqual(snapshot.liveStatus, warning)
+                XCTAssertEqual(snapshot.liveStatus, liveStatus)
+                XCTAssertEqual(snapshot.statuses.first { $0.id == .merge }?.tone, .attention)
+                XCTAssertTrue(snapshot.statuses.first { $0.id == .merge }?.detail.contains(warning) == true)
             }
         }
     }
@@ -2038,7 +2041,7 @@ final class WorkCardSnapshotTests: XCTestCase {
     /// Badge-strip view equality ignores action-handler identity, matching
     /// the card-level closure rule so `.equatable()` is not forced by
     /// rebuilt closures from the column container.
-    func testBadgeStripEquatableIgnoresClosures() {
+    func testActionRowEquatableIgnoresClosures() {
         let snap = WorkCardSnapshot.build(
             task: Self.makeTask(name: "Ship"),
             context: WorkCardSnapshotContext(
@@ -2048,12 +2051,12 @@ final class WorkCardSnapshotTests: XCTestCase {
             )
         )
         let slice = WorkBoardCardBadgeStripSlice(snapshot: snap)
-        let a = WorkBoardCardBadgeStrip(
+        let a = WorkBoardCardActionRow(
             slice: slice,
             onOpenTerminal: { /* a */ },
             onMergeWhenReady: { /* a */ }
         )
-        let b = WorkBoardCardBadgeStrip(
+        let b = WorkBoardCardActionRow(
             slice: slice,
             onOpenTerminal: { /* b */ },
             onMergeWhenReady: { /* b */ }
@@ -2082,21 +2085,20 @@ final class WorkCardSnapshotTests: XCTestCase {
 
     /// Footer view equality ignores hover-handler identity (same rule as
     /// the badge strip and card shell).
-    func testFooterEquatableIgnoresClosures() {
+    func testStatusRowEquatableIgnoresClosures() {
         var task = Self.makeTask(name: "Ship")
         task.shortID = 7
         let snap = WorkCardSnapshot.build(
             task: task,
             context: WorkCardSnapshotContext(column: .review)
         )
-        let slice = WorkBoardCardFooterSlice(snapshot: snap)
-        let a = WorkBoardCardFooter(
-            slice: slice,
-            onRevisionBadgeHover: { _ in /* a */ }
+        let a = WorkBoardCardStatusRow(
+            statuses: snap.statuses,
+            onRevisionHover: { _ in /* a */ }
         )
-        let b = WorkBoardCardFooter(
-            slice: slice,
-            onRevisionBadgeHover: { _ in /* b */ }
+        let b = WorkBoardCardStatusRow(
+            statuses: snap.statuses,
+            onRevisionHover: { _ in /* b */ }
         )
         XCTAssertEqual(a, b)
     }

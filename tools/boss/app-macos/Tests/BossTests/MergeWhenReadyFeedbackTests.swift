@@ -44,8 +44,8 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         )
         let slice = WorkBoardCardBadgeStripSlice(snapshot: snapshot)
         XCTAssertNotEqual(
-            WorkBoardCardBadgeStrip(slice: slice),
-            WorkBoardCardBadgeStrip(slice: slice, isRequestingMerge: true)
+            WorkBoardCardActionRow(slice: slice),
+            WorkBoardCardActionRow(slice: slice, isRequestingMerge: true)
         )
     }
 

@@ -86,44 +86,21 @@ final class MergeIntentTests: XCTestCase {
         XCTAssertNil(WorkMergeIntent.parse("not an object"))
     }
 
-    func testAnEndedRequestExplainsItselfOnTheCardAheadOfAStaleMergeLabel() throws {
-        let task = try reviewTask(mergeIntent: intentPayload(status: "needs_review", ended: true))
-        XCTAssertEqual(cardLine(task), explanation)
-        XCTAssertEqual(
-            cardLine(task, workerStatus: "Next up"),
-            "Next up",
-            "a live queued revision's status is newer than the ended sentence"
-        )
-    }
-
-    func testAnEndedRequestReplacesAnEarlierMergePausedLabelButNotLiveMergeProgress() throws {
+    func testMergeHistoryAndProgressMoveToStatusPopover() throws {
         let paused = #"{"source":"conflict_resolution","status_label":"Merge paused: Conflict resolution needs a revision"}"#
-        let ended = intentPayload(status: "needs_review", ended: true)
-        XCTAssertEqual(cardLine(try reviewTask(mergeIntent: ended, mergeQueueDetail: paused)), explanation)
-        XCTAssertEqual(
-            cardLine(try reviewTask(mergeIntent: intentPayload(status: "active"), mergeQueueDetail: paused)),
-            "Merge paused: Conflict resolution needs a revision",
-            "while the request stands, the engine's merge label is the latest word"
-        )
-        let resolving = #"{"source":"conflict_resolution","status_label":"Resolving conflicts with main…"}"#
-        XCTAssertEqual(
-            cardLine(try reviewTask(mergeIntent: ended, mergeQueueState: "resolving_conflicts", mergeQueueDetail: resolving)),
-            "Resolving conflicts with main…",
-            "a card that is merging shows the merge's progress"
-        )
-    }
-
-    func testAStandingRequestIsOnlyAFallbackLineOutsideMerging() throws {
-        let inReview = try reviewTask(mergeIntent: intentPayload(status: "active"))
-        XCTAssertEqual(cardLine(inReview), "Merge requested")
-        XCTAssertEqual(
-            cardLine(inReview, workerStatus: "Fixing the failing check"),
-            "Fixing the failing check",
-            "a worker fixing the PR says more than the standing request does"
-        )
+        for state in ["active", "needs_review"] {
+            let task = try reviewTask(mergeIntent: intentPayload(status: state, ended: state != "active"),
+                                      mergeQueueDetail: paused)
+            let snapshot = WorkCardSnapshot.build(task: task, context: .init(column: .review))
+            XCTAssertNil(snapshot.liveStatus)
+            let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
+            XCTAssertTrue(merge.detail.contains("Merge paused: Conflict resolution needs a revision"))
+            XCTAssertTrue(merge.detail.contains(state == "active" ? "still standing" : explanation))
+            XCTAssertEqual(cardLine(task, workerStatus: "Next up"), "Next up")
+        }
         let merging = try reviewTask(mergeIntent: intentPayload(status: "active"), mergeQueueState: "queued")
-        XCTAssertNil(cardLine(merging), "the Merging section already says a merge is requested")
-        XCTAssertNil(cardLine(try reviewTask()), "no request, no line")
+        XCTAssertNil(cardLine(merging))
+        XCTAssertNil(cardLine(try reviewTask()))
     }
 
     func testThePopoverRowShowsTheEnginesSentenceAndBothHeads() throws {

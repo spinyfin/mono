@@ -710,7 +710,7 @@ struct PrReviewIndicator: View {
         }
     }
 
-    private var tooltipText: String {
+    nonisolated var tooltipText: String {
         let reviewers = reviewerNames(from: detail)
         switch state {
         case "required":
@@ -726,7 +726,7 @@ struct PrReviewIndicator: View {
         }
     }
 
-    private func reviewerNames(from json: String?) -> [String] {
+    nonisolated private func reviewerNames(from json: String?) -> [String] {
         guard let json,
               let data = json.data(using: .utf8),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [String]

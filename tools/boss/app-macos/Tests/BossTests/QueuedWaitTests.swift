@@ -496,7 +496,11 @@ final class QueuedWaitTests: XCTestCase {
                 for: item, column: .review, isSelected: false,
                 isFrontierHighlighted: false, boardStyle: .elevated, liveState: nil
             )
+            if ["awaiting_merge", "review_complete"].contains(reason) {
+                XCTAssertNil(card.liveStatus)
+            } else {
             XCTAssertEqual(card.liveStatus, "\(reason == "unclassified" ? "Unexpected state" : "Waiting") — engine phrase")
+            }
         }
     }
 

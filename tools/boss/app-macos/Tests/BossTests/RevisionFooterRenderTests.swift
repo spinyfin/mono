@@ -83,11 +83,13 @@ final class RevisionFooterRenderTests: XCTestCase {
         }
     }
 
-    func testReviewCardsRender() throws {
+    func testRevisionActivityKeepsCardHeightStable() throws {
         let plain = try render(Fixture(name: "without-revision", inRevision: false, review: false, rollups: false))
         let badge = try render(Fixture(name: "with-revision", inRevision: true, review: false, rollups: false))
-        XCTAssertGreaterThan(badge.height - plain.height, 20,
-                             "The revision badge must occupy its own row below the footer")
+        XCTAssertEqual(badge.height, plain.height, accuracy: 0.5,
+                       "Revision activity changes a fixed status icon, not card height")
+        XCTAssertNotEqual(badge.png, plain.png, "The active revision icon must visibly change")
+        XCTAssertEqual(badge.idFrames, plain.idFrames, "The footer must not move")
     }
 
     func testShortIDStaysBottomRight() throws {
