@@ -20,10 +20,14 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
     var onAnswerPermission: (String, String) -> Void = { _, _ in }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.item == rhs.item
+        guard lhs.item == rhs.item
             && lhs.isPeerAttributedTurn == rhs.isPeerAttributedTurn
             && lhs.permissionAnswer == rhs.permissionAnswer
-            && lhs.canAnswerPermission == rhs.canAnswerPermission
+        else { return false }
+        if case .permissionRequest = lhs.item.kind {
+            return lhs.canAnswerPermission == rhs.canAnswerPermission
+        }
+        return true
     }
 
     var body: some View {

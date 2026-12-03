@@ -7,7 +7,7 @@ import SwiftUI
 /// the view so each outcome can be tested without rendering.
 struct CoordinatorChatPermissionPresentation: Equatable, Sendable {
     enum Phase: Equatable, Sendable {
-        /// Waiting for the operator; options are offered.
+        /// No answer yet; the agent's options are offered.
         case awaitingAnswer
         /// An answer is on its way to the engine.
         case sending(optionId: String)

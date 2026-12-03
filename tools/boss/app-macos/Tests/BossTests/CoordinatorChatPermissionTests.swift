@@ -51,6 +51,36 @@ final class CoordinatorChatPermissionTests: XCTestCase {
         return (model, sent)
     }
 
+    @MainActor
+    private func makeReconnectModel(
+        _ request: CoordinatorChatPermissionRequestItem
+    ) -> (CoordinatorChatModel, SentAnswers) {
+        let (model, sent) = makeModel(request)
+        var fetchCount = 0
+        model.fetch = { _ in
+            fetchCount += 1
+            return "fetch-\(fetchCount)"
+        }
+        return (model, sent)
+    }
+
+    private func makeState(lastSeq: UInt64) -> CoordinatorChatConnectionState {
+        CoordinatorChatConnectionState(
+            authState: .authenticated,
+            cancelRequested: false,
+            lastSeq: lastSeq,
+            phase: .idle,
+            supportsAsyncTasks: true,
+            supportsBackgroundSubagents: true,
+            agentName: nil,
+            agentVersion: nil,
+            mode: nil,
+            model: nil,
+            sessionId: nil,
+            usage: nil
+        )
+    }
+
     private final class SentAnswers {
         var calls: [(String, String)] = []
     }
@@ -213,10 +243,9 @@ final class CoordinatorChatPermissionTests: XCTestCase {
         }
         XCTAssertEqual(optionId, "allow-once")
         XCTAssertFalse(reason.isEmpty)
-        // The error clears and the answer can be retried.
-        model.dismissPermissionAnswerError(requestId: "7")
-        XCTAssertNil(model.permissionAnswers["7"])
+        // A failed answer stays pending and can be retried without dismissing.
         XCTAssertTrue(model.answerPermission(requestId: "7", optionId: "allow-once"))
+        XCTAssertEqual(model.permissionAnswers["7"], .sending(optionId: "allow-once"))
     }
 
     @MainActor
@@ -263,6 +292,82 @@ final class CoordinatorChatPermissionTests: XCTestCase {
         let presentation = CoordinatorChatPermissionPresentation(makeRequest(), canAnswer: model.canAnswerPermission)
         XCTAssertTrue(presentation.isPending)
         XCTAssertFalse(presentation.optionsEnabled)
+    }
+
+    @MainActor
+    func testConnectionLossKeepsAnswersTheEngineAlreadyAcknowledged() {
+        let (model, _) = makeModel(makeRequest())
+        XCTAssertTrue(model.answerPermission(requestId: "7", optionId: "allow-once"))
+        model.apply(.permissionAnswered(requestId: "7"), requestId: "req-1")
+        model.connectionLost()
+        XCTAssertEqual(model.permissionAnswers["7"], .sending(optionId: "allow-once"))
+        XCTAssertFalse(model.canAnswerPermission)
+    }
+
+    @MainActor
+    func testPermissionAnswerIsBlockedUntilPostReconnectFetchCompletes() {
+        let (model, sent) = makeReconnectModel(makeRequest())
+        model.connectionLost()
+        model.appSessionRegistered()
+        XCTAssertFalse(model.canAnswerPermission)
+        XCTAssertFalse(model.answerPermission(requestId: "7", optionId: "allow-once"))
+        XCTAssertTrue(sent.calls.isEmpty)
+
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "fixture-gen-1",
+                items: [makeItem(makeRequest())],
+                lastSeq: 5,
+                state: makeState(lastSeq: 5),
+                inProgress: nil
+            )),
+            requestId: "fetch-1"
+        )
+        XCTAssertTrue(model.canAnswerPermission)
+        XCTAssertTrue(model.answerPermission(requestId: "7", optionId: "allow-once"))
+        XCTAssertEqual(sent.calls.map { "\($0.0)/\($0.1)" }, ["7/allow-once"])
+    }
+
+    @MainActor
+    func testPostReconnectGenerationChangeDiscardsStalePermissionRequest() {
+        let (model, sent) = makeReconnectModel(makeRequest())
+        model.connectionLost()
+        model.appSessionRegistered()
+        XCTAssertFalse(model.canAnswerPermission)
+
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "fixture-gen-2",
+                items: [],
+                lastSeq: 0,
+                state: makeState(lastSeq: 0),
+                inProgress: nil
+            )),
+            requestId: "fetch-1"
+        )
+        XCTAssertTrue(model.items.isEmpty, "old-generation pending request must be discarded")
+        XCTAssertFalse(model.canAnswerPermission, "follow-up full fetch must still block answers")
+        XCTAssertFalse(model.answerPermission(requestId: "7", optionId: "allow-once"))
+        XCTAssertTrue(sent.calls.isEmpty)
+
+        let newRequest = makeRequest(id: "8")
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "fixture-gen-2",
+                items: [makeItem(newRequest, seq: 1)],
+                lastSeq: 1,
+                state: makeState(lastSeq: 1),
+                inProgress: nil
+            )),
+            requestId: "fetch-2"
+        )
+        XCTAssertFalse(model.items.contains { item in
+            if case let .permissionRequest(request) = item.kind { return request.requestId == "7" }
+            return false
+        })
+        XCTAssertTrue(model.canAnswerPermission)
+        XCTAssertTrue(model.answerPermission(requestId: "8", optionId: "allow-once"))
+        XCTAssertEqual(sent.calls.map { "\($0.0)/\($0.1)" }, ["8/allow-once"])
     }
 
     @MainActor

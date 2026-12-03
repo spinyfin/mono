@@ -1456,7 +1456,7 @@ extension EngineClient {
     /// Choose `optionId` on the pending permission request `requestId`. Not
     /// queued across a disconnect: an answer to a request the engine no longer
     /// holds would be wrong to replay, and the card is still pending on
-    /// reconnect for the operator to answer again.
+    /// reconnect and can be answered again.
     @discardableResult
     func sendCoordinatorChatAnswerPermission(requestId: String, optionId: String) -> String? {
         sendLine([

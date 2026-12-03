@@ -74,7 +74,7 @@ struct CoordinatorChatPanel: View {
                                 item: item,
                                 isPeerAttributedTurn: model.peerTurnMessageIDs.contains(item.id),
                                 permissionAnswer: permissionAnswer(for: item),
-                                canAnswerPermission: model.canAnswerPermission,
+                                canAnswerPermission: canAnswerPermission(for: item),
                                 onAnswerPermission: { requestId, optionId in
                                     model.answerPermission(requestId: requestId, optionId: optionId)
                                 }
@@ -151,6 +151,14 @@ struct CoordinatorChatPanel: View {
     private func permissionAnswer(for item: CoordinatorChatItem) -> CoordinatorChatPermissionAnswerState? {
         guard case let .permissionRequest(request) = item.kind else { return nil }
         return model.permissionAnswers[request.requestId]
+    }
+
+    /// Connectivity is only meaningful for permission cards. Passing the live
+    /// flag to every row would make `.equatable()` miss for the whole transcript
+    /// whenever the connection flips.
+    private func canAnswerPermission(for item: CoordinatorChatItem) -> Bool {
+        guard case .permissionRequest = item.kind else { return false }
+        return model.canAnswerPermission
     }
 
     // MARK: - Failure State

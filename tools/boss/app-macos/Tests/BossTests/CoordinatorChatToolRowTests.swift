@@ -191,4 +191,15 @@ final class CoordinatorChatToolRowTests: XCTestCase {
         XCTAssertFalse(base == sending)
         XCTAssertFalse(base == available)
     }
+
+    @MainActor
+    func testNonPermissionRowEqualityIgnoresCanAnswerPermission() {
+        let item = CoordinatorChatItem(
+            id: "tool-1", seq: 1, updatedSeq: 1, tsMs: 1,
+            kind: .toolCall(makeTool())
+        )
+        let disabled = CoordinatorChatItemRow(item: item, isPeerAttributedTurn: false, canAnswerPermission: false)
+        let enabled = CoordinatorChatItemRow(item: item, isPeerAttributedTurn: false, canAnswerPermission: true)
+        XCTAssertTrue(disabled == enabled)
+    }
 }

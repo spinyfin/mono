@@ -579,6 +579,10 @@ final class CoordinatorChatModel: ObservableObject {
     /// Engine request id of each in-flight answer, mapped to the permission
     /// request it answers.
     private var pendingPermissionAnswerRequests: [String: String] = [:]
+    /// Permission request ids whose answers the engine has already accepted.
+    /// Kept across a disconnect so `.sending` is not rolled back while the
+    /// resolved item is still in flight.
+    private var acknowledgedPermissionAnswers: Set<String> = []
     private var pendingStopRecovery: PendingStopRecovery?
     private var awaitingPostReconnectFetch = false
     private var sendLedger = CoordinatorChatSendLedger()
@@ -651,6 +655,7 @@ final class CoordinatorChatModel: ObservableObject {
             failUndeliveredSends(reason: "The coordinator is using the terminal backend, so this message was not sent.")
             permissionAnswers = [:]
             pendingPermissionAnswerRequests = [:]
+            acknowledgedPermissionAnswers = []
             clearStopState()
             pendingStopRecovery = nil
             isLoadingBacklog = false
@@ -843,8 +848,10 @@ final class CoordinatorChatModel: ObservableObject {
 
     // MARK: - Permission Answers
 
-    /// True when an answer would reach the live chat backend.
-    var canAnswerPermission: Bool { canSend }
+    /// True when an answer would reach the live chat backend after reconnect
+    /// has reconciled the current generation. Stays false while a post-reconnect
+    /// fetch is outstanding so a stale card cannot approve a different request.
+    var canAnswerPermission: Bool { canSend && !awaitingPostReconnectFetch }
 
     /// Answers a pending permission request with one of the agent's options.
     /// The card shows the answer as sending until the resolution arrives as an
@@ -868,13 +875,6 @@ final class CoordinatorChatModel: ObservableObject {
         return true
     }
 
-    /// Clears a failed answer's message so the card shows its options again.
-    func dismissPermissionAnswerError(requestId: String) {
-        if case .failed = permissionAnswers[requestId] {
-            permissionAnswers[requestId] = nil
-        }
-    }
-
     private func isPermissionAnswerable(requestId: String, optionId: String) -> Bool {
         for item in items {
             guard case let .permissionRequest(request) = item.kind, request.requestId == requestId else {
@@ -889,7 +889,9 @@ final class CoordinatorChatModel: ObservableObject {
     /// item update, so the sending state is kept until then.
     private func notePermissionAnswerAccepted(engineRequestId: String?) {
         guard let engineRequestId else { return }
-        pendingPermissionAnswerRequests.removeValue(forKey: engineRequestId)
+        if let permissionId = pendingPermissionAnswerRequests.removeValue(forKey: engineRequestId) {
+            acknowledgedPermissionAnswers.insert(permissionId)
+        }
     }
 
     private func failPermissionAnswer(engineRequestId: String, reason: String) -> Bool {
@@ -909,23 +911,16 @@ final class CoordinatorChatModel: ObservableObject {
     private func forgetInFlightPermissionAnswers() {
         pendingPermissionAnswerRequests = [:]
         for (requestId, state) in permissionAnswers {
-            if case .sending = state { permissionAnswers[requestId] = nil }
-        }
-    }
-
-    private func isPermissionPending(_ requestId: String) -> Bool {
-        items.contains { item in
-            if case let .permissionRequest(request) = item.kind, request.requestId == requestId {
-                return request.resolution == .pending
+            if case .sending = state, !acknowledgedPermissionAnswers.contains(requestId) {
+                permissionAnswers[requestId] = nil
             }
-            return false
         }
     }
 
     /// Drops answer state for requests whose resolution the conversation now
     /// shows (or that vanished with a new generation).
     private func reconcilePermissionAnswers() {
-        guard !permissionAnswers.isEmpty else { return }
+        guard !permissionAnswers.isEmpty || !acknowledgedPermissionAnswers.isEmpty else { return }
         var pending = Set<String>()
         for item in items {
             if case let .permissionRequest(request) = item.kind, request.resolution == .pending {
@@ -935,6 +930,7 @@ final class CoordinatorChatModel: ObservableObject {
         for requestId in permissionAnswers.keys where !pending.contains(requestId) {
             permissionAnswers[requestId] = nil
         }
+        acknowledgedPermissionAnswers = acknowledgedPermissionAnswers.intersection(pending)
     }
 
     private func transmit(_ message: CoordinatorChatOutgoingMessage) {
@@ -1242,6 +1238,7 @@ final class CoordinatorChatModel: ObservableObject {
         self.items = Self.sortedDeduplicated(items)
         self.peerTurnMessageIDs = Self.computePeerTurnMessageIDs(self.items)
         self.permissionAnswers = [:]
+        self.acknowledgedPermissionAnswers = []
         self.connectionState = state
         self.lastSeq = max(state.lastSeq, items.map(\.updatedSeq).max() ?? 0)
         self.lastFetchedSeq = self.lastSeq
@@ -1282,6 +1279,7 @@ final class CoordinatorChatModel: ObservableObject {
     /// screenshot captures and unit tests. Call after `loadFixture`.
     func loadPermissionAnswerFixture(_ answers: [String: CoordinatorChatPermissionAnswerState]) {
         permissionAnswers = answers
+        acknowledgedPermissionAnswers = []
         isAppRegistered = true
     }
 
@@ -1321,6 +1319,7 @@ final class CoordinatorChatModel: ObservableObject {
         items = []
         permissionAnswers = [:]
         pendingPermissionAnswerRequests = [:]
+        acknowledgedPermissionAnswers = []
         peerTurnMessageIDs = []
         lastSeq = 0
         lastFetchedSeq = 0
@@ -1462,7 +1461,9 @@ final class CoordinatorChatModel: ObservableObject {
         let generationChanged = generation != nil && generation != snapshot.generation
         if generationChanged && requestedAfterSeq > 0 {
             // We requested an incremental fetch against an old generation; reset
-            // and fetch the full backlog for the new generation.
+            // and fetch the full backlog for the new generation. Leave
+            // `awaitingPostReconnectFetch` set until that full fetch lands so a
+            // stale permission card cannot be answered in the gap.
             resetForNewGeneration(snapshot.generation)
             requestFetch(afterSeq: 0)
             return
