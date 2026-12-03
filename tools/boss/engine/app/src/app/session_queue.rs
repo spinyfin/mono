@@ -167,7 +167,7 @@ impl SessionQueue {
         }
 
         if env.request_id.is_none() {
-            if let Some(idx) = topic_event_topic(&env.payload)
+            if let Some(idx) = coalescing_topic(&env.payload)
                 .and_then(|topic| self.pending_topics.get(&topic))
                 .copied()
             {
@@ -200,7 +200,7 @@ impl SessionQueue {
     fn push_bulk(&mut self, env: FrontendEventEnvelope) {
         let idx = self.items.len();
         if env.request_id.is_none() {
-            if let Some(topic) = topic_event_topic(&env.payload) {
+            if let Some(topic) = coalescing_topic(&env.payload) {
                 self.pending_topics.insert(topic, idx);
             }
             if let Some(kind) = snapshot_event_kind(&env.payload) {
@@ -409,6 +409,24 @@ fn coalesce_topic_event(pending: &mut FrontendEventEnvelope, mut next: FrontendE
         *item_ids = merged_ids;
     }
     *pending = next;
+}
+
+/// Chat carries ordered deltas, delivery echoes and turn boundaries. Replacing
+/// any of them with a later state silently loses text and delivery evidence;
+/// Idle is not a snapshot of the conversation. Keep every chat update in FIFO
+/// order. The service already batches contiguous text deltas, and bulk overflow
+/// still uses the queue's bounded eviction and explicit resync contract.
+fn coalescing_topic(payload: &FrontendEvent) -> Option<String> {
+    if matches!(
+        payload,
+        FrontendEvent::TopicEvent {
+            event: TopicEventPayload::CoordinatorChat { .. },
+            ..
+        }
+    ) {
+        return None;
+    }
+    topic_event_topic(payload)
 }
 
 pub(super) fn topic_event_topic(payload: &FrontendEvent) -> Option<String> {
