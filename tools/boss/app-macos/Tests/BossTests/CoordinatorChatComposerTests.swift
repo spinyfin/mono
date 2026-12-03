@@ -172,7 +172,8 @@ final class CoordinatorChatComposerTests: XCTestCase {
     private func makeState(
         phase: CoordinatorChatConnectionPhase,
         cancelRequested: Bool = false,
-        usage: CoordinatorChatUsage? = nil
+        usage: CoordinatorChatUsage? = nil,
+        agentName: String? = nil
     ) -> CoordinatorChatConnectionState {
         CoordinatorChatConnectionState(
             authState: .authenticated,
@@ -181,7 +182,7 @@ final class CoordinatorChatComposerTests: XCTestCase {
             phase: phase,
             supportsAsyncTasks: true,
             supportsBackgroundSubagents: true,
-            agentName: nil,
+            agentName: agentName,
             agentVersion: nil,
             mode: nil,
             model: nil,
@@ -196,10 +197,11 @@ final class CoordinatorChatComposerTests: XCTestCase {
         queued: Int = 0,
         stopPending: Bool = false,
         cancelRequested: Bool = false,
-        usage: CoordinatorChatUsage? = nil
+        usage: CoordinatorChatUsage? = nil,
+        agentName: String? = nil
     ) -> CoordinatorChatStatusSummary {
         CoordinatorChatStatusSummary(
-            connectionState: makeState(phase: phase, cancelRequested: cancelRequested, usage: usage),
+            connectionState: makeState(phase: phase, cancelRequested: cancelRequested, usage: usage, agentName: agentName),
             isConnected: connected,
             queuedCount: queued,
             isStopPending: stopPending
@@ -254,7 +256,33 @@ final class CoordinatorChatComposerTests: XCTestCase {
 
         // A window size of zero would divide by zero; treat it as unreported.
         let empty = CoordinatorChatUsage(size: 0, used: 0, costAmount: nil, costCurrency: nil, model: nil)
-        XCTAssertNil(summary(.idle, usage: empty).contextLabel)
+        XCTAssertEqual(summary(.idle, usage: empty).contextLabel,
+                       "Context 0 used · effective limit not reported")
+        XCTAssertNil(summary(.idle, usage: empty).contextFraction)
+    }
+
+    func testSmallerRuntimeWindowDrivesPercentage() {
+        let usage = CoordinatorChatUsage(
+            size: 400_000, used: 367_000, costAmount: nil, costCurrency: nil, model: nil
+        )
+        let reported = summary(.working, usage: usage, agentName: "runtime")
+        XCTAssertEqual(reported.contextLabel, "Context 92% · 367k of 400k")
+        XCTAssertEqual(reported.contextFraction ?? 0, 0.9175, accuracy: 0.0001)
+    }
+
+    func testClaudeAdapterModelCapacityIsNotAnEffectiveSessionWindow() {
+        for agent in ["@agentclientprotocol/claude-agent-acp", "claude-agent-acp"] {
+            for size: UInt64 in [1_000_000, 200_000] {
+                let usage = CoordinatorChatUsage(
+                    size: size, used: 183_000, costAmount: nil, costCurrency: nil, model: nil
+                )
+                let reported = summary(.working, usage: usage, agentName: agent)
+                XCTAssertEqual(reported.contextLabel,
+                               "Context 183k used · effective limit not reported")
+                XCTAssertNil(reported.contextFraction)
+                XCTAssertEqual(reported.usage, usage)
+            }
+        }
     }
 
     func testCompactTokenFormatting() {
