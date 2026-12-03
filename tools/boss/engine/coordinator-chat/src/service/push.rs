@@ -129,6 +129,7 @@ mod tests {
             updated_seq: 1,
             ts_ms: 0,
             kind: CoordinatorChatItemKind::Message(CoordinatorChatMessageItem {
+                images: Vec::new(),
                 role: CoordinatorChatMessageRole::Coordinator,
                 text: text.to_owned(),
                 client_message_id: None,

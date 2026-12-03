@@ -15,6 +15,7 @@ fn sample_item() -> CoordinatorChatItem {
         updated_seq: 1,
         ts_ms: 1_795_000_000_001,
         kind: CoordinatorChatItemKind::Message(CoordinatorChatMessageItem {
+            images: Vec::new(),
             role: CoordinatorChatMessageRole::Operator,
             text: "hello".into(),
             client_message_id: Some("c1".into()),
@@ -273,4 +274,64 @@ fn cancelled_carries_returned_drafts() {
     );
     let round_tripped: CoordinatorChatOutcome = serde_json::from_value(value).unwrap();
     assert_eq!(round_tripped, outcome);
+}
+
+#[test]
+fn image_messages_and_returned_drafts_remain_backwards_compatible() {
+    let old = serde_json::json!({"role": "operator", "text": "hello"});
+    let mut message: CoordinatorChatMessageItem = serde_json::from_value(old.clone()).unwrap();
+    assert!(message.images.is_empty());
+    assert_eq!(serde_json::to_value(&message).unwrap(), old);
+    let image = crate::CoordinatorChatMessageImage::builder()
+        .path("images/1-0.image")
+        .mime_type("image/png")
+        .byte_len(123)
+        .pixel_width(2880)
+        .pixel_height(1800)
+        .build();
+    message.images.push(image.clone());
+    let encoded = serde_json::to_value(&message).unwrap();
+    assert_eq!(
+        serde_json::from_value::<CoordinatorChatMessageItem>(encoded).unwrap(),
+        message
+    );
+    let draft: crate::CoordinatorChatReturnedDraft = serde_json::from_value(serde_json::json!({"text":""})).unwrap();
+    assert!(draft.images.is_empty());
+    let draft = crate::CoordinatorChatReturnedDraft {
+        images: vec![image],
+        ..draft
+    };
+    assert_eq!(
+        serde_json::from_value::<crate::CoordinatorChatReturnedDraft>(serde_json::to_value(&draft).unwrap()).unwrap(),
+        draft
+    );
+}
+
+#[test]
+fn attachment_rejections_have_typed_chip_indices() {
+    use crate::{CoordinatorChatAttachmentRejection, CoordinatorChatAttachmentRejectionReason as Reason};
+    for reason in [
+        Reason::TooManyAttachments { max_attachments: 8 },
+        Reason::TotalTooLarge { max_bytes: 15_000_000 },
+        Reason::FileAccess,
+        Reason::NotRegularFile,
+        Reason::UnsupportedFormat,
+        Reason::TooLarge { max_bytes: 100 },
+        Reason::InvalidDimensions { max_dimension: 100 },
+    ] {
+        let outcome = crate::CoordinatorChatOutcome::AttachmentsRejected {
+            client_message_id: "retry-me".into(),
+            rejections: vec![CoordinatorChatAttachmentRejection {
+                attachment_index: 2,
+                reason,
+            }],
+        };
+        let value = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(value["type"], "attachments_rejected");
+        assert_eq!(value["rejections"][0]["attachment_index"], 2);
+        assert_eq!(
+            serde_json::from_value::<crate::CoordinatorChatOutcome>(value).unwrap(),
+            outcome
+        );
+    }
 }

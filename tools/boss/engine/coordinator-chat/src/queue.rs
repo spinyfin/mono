@@ -55,7 +55,8 @@ impl PromptOrigin {
 
 /// Reference to an image file stored in the coordinator generation directory
 /// and attached to a queued/sent prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct PromptImageRef {
     /// Path relative to the coordinator generation directory (for example
     /// `images/img-001.png`).
@@ -68,6 +69,12 @@ pub struct PromptImageRef {
     /// File size in bytes when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub byte_len: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Validated image width in pixels.
+    pub pixel_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Validated image height in pixels.
+    pub pixel_height: Option<u32>,
 }
 
 /// Text and stored image references carried by a queued or in-flight prompt.

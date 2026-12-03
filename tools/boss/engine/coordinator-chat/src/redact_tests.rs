@@ -21,6 +21,7 @@ fn redacts_every_chat_item_kind_and_text_field() {
             updated_seq: 1,
             ts_ms: 1,
             kind: CoordinatorChatItemKind::Message(CoordinatorChatMessageItem {
+                images: Vec::new(),
                 role: CoordinatorChatMessageRole::Engine,
                 text: format!("Run `boss handoff write --authorization {TEST_SECRET} -`"),
                 client_message_id: Some("client-1".to_owned()),
@@ -332,6 +333,7 @@ fn opaque_identifier_fields_are_deliberately_not_redacted() {
         updated_seq: 1,
         ts_ms: 1,
         kind: CoordinatorChatItemKind::Message(CoordinatorChatMessageItem {
+            images: Vec::new(),
             role: CoordinatorChatMessageRole::Engine,
             text: format!("secret {TEST_SECRET}"),
             client_message_id: Some(format!("client-{TEST_SECRET}")),

@@ -288,6 +288,9 @@ pub enum ChatError {
     /// operation can be tried again.
     #[error("the agent host is not connected right now")]
     Disconnected,
+    /// Rejections indexed by zero-based position in the submitted attachment list.
+    #[error("one or more image attachments were rejected")]
+    AttachmentsRejected(Vec<boss_protocol::CoordinatorChatAttachmentRejection>),
     /// The intent log could not be written. The service has stopped.
     #[error("{0}")]
     Storage(String),
@@ -300,6 +303,8 @@ pub struct ReturnedDraft {
     pub client_message_id: Option<String>,
     /// The message text, with the generation's credential removed.
     pub text: String,
+    /// Stored images to restore alongside the returned text.
+    pub images: Vec<boss_protocol::CoordinatorChatMessageImage>,
 }
 
 /// What Stop did.
@@ -404,7 +409,20 @@ impl ChatService {
     /// restart, before this returns. Sending the same `client_message_id`
     /// again is answered without queueing a second copy.
     pub async fn send_operator_message(&self, text: String, client_message_id: String) -> Result<(), ChatError> {
+        self.send_operator_message_with_attachments(text, client_message_id, Vec::new())
+            .await
+    }
+
+    /// Accepts text and local images as one send. Image validation failures
+    /// reject the entire send without adding an intent-log entry.
+    pub async fn send_operator_message_with_attachments(
+        &self,
+        text: String,
+        client_message_id: String,
+        attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
+    ) -> Result<(), ChatError> {
         self.ask(|reply| Command::SendOperator {
+            attachments,
             text,
             client_message_id,
             reply,
@@ -507,22 +525,34 @@ impl ChatBackend for ChatService {
                 client_message_id,
                 attachments,
             } => {
-                if !attachments.is_empty() {
-                    return Err(ChatError::Rejected(
-                        "attachments are not supported by the chat backend yet".to_owned(),
-                    ));
+                match self
+                    .send_operator_message_with_attachments(text, client_message_id.clone(), attachments)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(ChatError::AttachmentsRejected(rejections)) => {
+                        return Ok(CoordinatorChatOutcome::AttachmentsRejected {
+                            client_message_id,
+                            rejections,
+                        });
+                    }
+                    Err(error) => return Err(error),
                 }
-                self.send_operator_message(text, client_message_id.clone()).await?;
                 Ok(CoordinatorChatOutcome::Sent { client_message_id })
             }
             CoordinatorChatOperation::Cancel => {
                 let outcome = self.cancel().await?;
-                Ok(CoordinatorChatOutcome::cancelled(
-                    outcome
+                Ok(CoordinatorChatOutcome::Cancelled {
+                    returned_to_composer: outcome
                         .returned_to_composer
                         .into_iter()
-                        .map(|draft| (draft.client_message_id, draft.text)),
-                ))
+                        .map(|draft| boss_protocol::CoordinatorChatReturnedDraft {
+                            client_message_id: draft.client_message_id,
+                            text: draft.text,
+                            images: draft.images,
+                        })
+                        .collect(),
+                })
             }
             CoordinatorChatOperation::AnswerPermission { request_id, option_id } => {
                 self.answer_permission(&request_id, &option_id).await?;

@@ -35,6 +35,8 @@ pub enum CoordinatorChatOperation {
     /// `after_seq` (items with `updated_seq > after_seq`, so a tool call
     /// started before that record and finished after it is included), plus the
     /// current connection state and any in-progress streaming snapshot.
+    /// Local send-failure notices are always included with stable ids because
+    /// they do not advance the host journal cursor.
     Fetch { after_seq: u64 },
 }
 
@@ -52,6 +54,9 @@ pub struct CoordinatorChatReturnedDraft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<String>,
     pub text: String,
+    /// Images stored with this message, in attachment order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::CoordinatorChatMessageImage>,
 }
 
 /// Snapshot returned by [`CoordinatorChatOperation::Fetch`].
@@ -78,6 +83,11 @@ pub enum CoordinatorChatOutcome {
     BackendNotRunning { reason: String },
     /// The send was accepted into the intent log under `client_message_id`.
     Sent { client_message_id: String },
+    /// No part of the send was queued; the indices identify rejected composer chips.
+    AttachmentsRejected {
+        client_message_id: String,
+        rejections: Vec<CoordinatorChatAttachmentRejection>,
+    },
     /// The in-flight turn was cancelled, or there was nothing to cancel.
     /// Operator messages that were still queued are in `returned_to_composer`
     /// so the app can put them back in the composer; the field is omitted
@@ -99,6 +109,7 @@ impl CoordinatorChatOutcome {
             returned_to_composer: drafts
                 .into_iter()
                 .map(|(client_message_id, text)| CoordinatorChatReturnedDraft {
+                    images: Vec::new(),
                     client_message_id,
                     text,
                 })
@@ -119,4 +130,35 @@ pub enum CoordinatorChatTopicUpdate {
     Item { item: CoordinatorChatItem },
     Delta { delta: CoordinatorChatMessageDelta },
     State { state: CoordinatorChatConnectionState },
+}
+
+/// One invalid attachment, identified by its index in the submitted list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorChatAttachmentRejection {
+    /// Zero-based position in the submitted attachment list.
+    pub attachment_index: usize,
+    pub reason: CoordinatorChatAttachmentRejectionReason,
+}
+
+/// Typed errors for inline composer feedback. No local paths are exposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CoordinatorChatAttachmentRejectionReason {
+    /// The submitted batch exceeds the attachment count limit.
+    TooManyAttachments {
+        max_attachments: usize,
+    },
+    /// The batch exceeds the raw or encoded message budget.
+    TotalTooLarge {
+        max_bytes: u64,
+    },
+    FileAccess,
+    NotRegularFile,
+    UnsupportedFormat,
+    TooLarge {
+        max_bytes: u64,
+    },
+    InvalidDimensions {
+        max_dimension: u32,
+    },
 }

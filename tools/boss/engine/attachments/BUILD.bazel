@@ -13,6 +13,7 @@ rust_library(
     visibility = [
         "//tools/boss/bossctl:__pkg__",
         "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/coordinator-chat:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/spoke-worker-api:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",

@@ -43,5 +43,6 @@ pub mod retention;
 pub mod store;
 
 pub use http::{EvidenceCatalog, WorkItemLabel};
+pub use image::{HEADER_SCAN_BYTES, ImageHeader, sniff};
 pub use retention::{AttachmentRetentionPolicy, ReclaimPlan, RetainedAttachment, plan_reclaim};
 pub use store::{AllowedRoots, AttachmentStore, IngestRejection, IngestedImage};

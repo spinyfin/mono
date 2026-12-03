@@ -2953,7 +2953,8 @@ pub enum FrontendRequest {
 
 mod coordinator_chat;
 pub use coordinator_chat::{
-    CoordinatorChatFetchOutcome, CoordinatorChatOperation, CoordinatorChatOutcome, CoordinatorChatSendAttachment,
+    CoordinatorChatAttachmentRejection, CoordinatorChatAttachmentRejectionReason, CoordinatorChatFetchOutcome,
+    CoordinatorChatOperation, CoordinatorChatOutcome, CoordinatorChatReturnedDraft, CoordinatorChatSendAttachment,
     CoordinatorChatTopicUpdate,
 };
 #[cfg(test)]

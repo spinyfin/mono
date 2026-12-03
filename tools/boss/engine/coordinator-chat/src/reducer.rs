@@ -256,6 +256,7 @@ impl ConversationReducer {
         if record.seq > self.queue_state.last_intent_seq {
             self.queue_state.last_intent_seq = record.seq;
         }
+        let mut delta = ReduceDelta::default();
         match &record.kind {
             IntentRecordKind::Queued {
                 intent_id,
@@ -284,11 +285,32 @@ impl ConversationReducer {
             IntentRecordKind::Requeued { intent_id } => {
                 self.queue_state.queue.apply_requeued_intent(*intent_id);
             }
-            IntentRecordKind::Withdrawn { intent_id, .. } => {
+            IntentRecordKind::Withdrawn { intent_id, reason } => {
                 self.queue_state.queue.apply_withdrawn_intent(*intent_id);
+                if *reason == crate::intent::WithdrawReason::ImageUnavailable {
+                    let id = format!("intent-image-error-{intent_id}");
+                    self.insert_item(CoordinatorChatItem {
+                        id: id.clone(),
+                        seq: self.last_wire_seq(),
+                        updated_seq: self.last_wire_seq(),
+                        ts_ms: record.ts_ms,
+                        kind: CoordinatorChatItemKind::Notice(CoordinatorChatNoticeItem {
+                            notice_kind: CoordinatorChatNoticeKind::Error,
+                            text: concat!(
+                                "Message could not be sent: a stored image is unavailable or invalid. ",
+                                "Please attach it again."
+                            )
+                            .to_owned(),
+                            pre_tokens: None,
+                            post_tokens: None,
+                            trigger: None,
+                        }),
+                    });
+                    delta.upserted_item_ids.push(id);
+                }
             }
         }
-        ReduceDelta::default()
+        delta
     }
 
     /// Re-queues any prompts marked `Sent` in the intent log that never
@@ -447,6 +469,7 @@ impl ConversationReducer {
                         updated_seq: record.seq,
                         ts_ms: record.ts_ms,
                         kind: CoordinatorChatItemKind::Message(CoordinatorChatMessageItem {
+                            images: crate::images::project(in_flight.prompt.images(), &self.redactor),
                             role: in_flight.prompt.origin.message_role(),
                             text: self.redactor.redact_str(in_flight.prompt.text()),
                             client_message_id: in_flight.prompt.client_message_id.clone(),
@@ -1014,6 +1037,7 @@ impl ConversationReducer {
             updated_seq: seq.max(active.meta.updated_seq),
             ts_ms: active.meta.ts_ms,
             kind: CoordinatorChatItemKind::Message(CoordinatorChatMessageItem {
+                images: Vec::new(),
                 role: CoordinatorChatMessageRole::Coordinator,
                 text,
                 client_message_id: None,

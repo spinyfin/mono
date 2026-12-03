@@ -44,6 +44,8 @@ pub enum WithdrawReason {
     StaleOnRestart,
     /// Explicitly withdrawn by the caller before dispatch.
     CallerWithdrawn,
+    /// Stored image data could not be read or validated at dispatch.
+    ImageUnavailable,
     #[serde(other)]
     Other,
 }
