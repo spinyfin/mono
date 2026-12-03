@@ -1378,6 +1378,12 @@ mod floor_tests {
             super::super::question_dedup::MIGRATION_ID,
             Box::new(|c| super::super::question_dedup::migrate(c).unwrap()),
         ));
+        steps.push((
+            super::super::recurring_read_indexes::WORK_RUNS_CREATED_AT_INDEX_MIGRATION_ID,
+            Box::new(|c| {
+                super::super::recurring_read_indexes::migrate_work_runs_created_at_index(c).unwrap();
+            }),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

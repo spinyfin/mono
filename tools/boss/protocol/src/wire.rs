@@ -11,6 +11,8 @@ pub use topics::*;
 mod envelope;
 pub use envelope::{FrontendEventEnvelope, FrontendRequestEnvelope, TaskListQuery, UnpopulatePreservedTask};
 
+mod serde_defaults;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FrontendRequest {
@@ -81,7 +83,7 @@ pub enum FrontendRequest {
     AddHost {
         id: String,
         ssh_target: String,
-        #[serde(default = "default_pool_size")]
+        #[serde(default = "serde_defaults::default_pool_size")]
         pool_size: i64,
         #[serde(default)]
         tags: Vec<String>,
@@ -937,6 +939,19 @@ pub enum FrontendRequest {
 
     GetRun {
         id: String,
+    },
+
+    /// Every `work_runs` row matching the requested window and/or
+    /// filters, newest first. Read-only; backs `boss runs list`. Replies
+    /// with [`FrontendEvent::RunHistory`].
+    GetRunHistory {
+        since_epoch_s: Option<i64>,
+        until_epoch_s: Option<i64>,
+        driver: Option<String>,
+        kind: Option<String>,
+        status: Option<String>,
+        work_item_id: Option<String>,
+        limit: Option<u32>,
     },
 
     /// Which product the Boss UI's product chooser is currently set to,
@@ -1982,7 +1997,7 @@ pub enum FrontendRequest {
         /// possibly a partial edit or an in-flight build — so a probe that
         /// genuinely can wait for a boundary should say so and let the
         /// worker finish.
-        #[serde(default = "default_probe_interrupt")]
+        #[serde(default = "serde_defaults::default_probe_interrupt")]
         interrupt: bool,
     },
 
@@ -2951,43 +2966,4 @@ pub enum FrontendRequest {
     WorkspacePoolSummary,
 }
 
-mod coordinator_chat;
-pub use coordinator_chat::{
-    CoordinatorChatAttachmentRejection, CoordinatorChatAttachmentRejectionReason, CoordinatorChatFetchOutcome,
-    CoordinatorChatOperation, CoordinatorChatOutcome, CoordinatorChatReturnedDraft, CoordinatorChatSendAttachment,
-    CoordinatorChatTopicUpdate,
-};
-#[cfg(test)]
-mod coordinator_chat_tests;
-
-mod coordinator_recreate;
-pub use coordinator_recreate::CoordinatorRecreateReason;
-
-mod events;
-pub use events::{FrontendEvent, FrontendEventWorkerVisitor};
-
-mod invalidation;
-pub use invalidation::{InvalidationClass, MAX_RUNTIME_PATCH_ITEMS, WorkRuntimePatchItem};
-
-// Snapshot / pool-summary DTOs: split out to keep this file under the size limit.
-mod snapshot_wire;
-pub use snapshot_wire::{
-    FeatureFlagSnapshot, OffsiteBackupSettings, OperatorDecisionNotification, SettingSnapshot, TrunkQueueCheckDto,
-    WorkerPoolClaimEntry, WorkerPoolEntry, WorkspacePoolEntry,
-};
-
-mod topic_event_payload;
-pub use topic_event_payload::{PaneCaptureState, TopicEventPayload};
-
-#[cfg(test)]
-mod coordinator_reset_tests;
-#[cfg(test)]
-mod editorial_controls_tests;
-#[cfg(test)]
-mod feature_flags_wire_tests;
-#[cfg(test)]
-mod frontend_event_wire_tests;
-#[cfg(test)]
-mod sorted_request_variants_test;
-#[cfg(test)]
-mod topic_and_envelope_tests;
+include!("wire/child_mods.rs");

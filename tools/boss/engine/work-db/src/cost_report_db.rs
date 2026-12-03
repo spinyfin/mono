@@ -100,8 +100,13 @@ pub(crate) const COST_RECORD_COLUMNS: &str = "
     wr.agent_active_ms,
     CAST(wr.started_at AS INTEGER),
     we.driver,
-    wr.usage_unavailable, wr.rounds, wr.peak_context_tokens, wr.first_call_context_tokens, wr.compactions,
-    we.model
+    wr.usage_unavailable,
+    wr.rounds,
+    wr.peak_context_tokens,
+    wr.first_call_context_tokens,
+    wr.compactions,
+    we.model,
+    CAST(wr.finished_at AS INTEGER)
 ";
 
 pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
@@ -135,6 +140,7 @@ pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> 
         compactions: row.get(25)?,
         execution_model: row.get(26)?,
         pipeline_stage: None,
+        finished_at_epoch_s: row.get(27)?,
     })
 }
 
@@ -152,12 +158,12 @@ pub(crate) fn map_staged_cost_run_record(row: &Row) -> rusqlite::Result<CostRunR
 /// Migration id for [`USAGE_WINDOW_INDEX_SQL`].
 pub(super) const USAGE_WINDOW_INDEX_MIGRATION_ID: &str = "20261123_1830_work_runs_created_at_epoch_idx";
 
-/// Lets the window predicate below seek `work_runs` by creation time. Nothing
-/// else indexes `work_runs.created_at`, so a window of a week would otherwise
-/// read the whole table. The index is on the expression the predicate uses
-/// (`created_at` is stored as epoch-second text) so SQLite can match them;
-/// `IF NOT EXISTS` makes the migration a no-op when another change has
-/// already added an equivalent index under this name.
+/// Historical single-column `work_runs(CAST(created_at AS INTEGER))` index
+/// migration kept intact for existing databases. Superseded by
+/// `20261130_1940_work_runs_created_at_idx`, which creates the composite
+/// `work_runs_created_at_idx ON work_runs(CAST(created_at AS INTEGER), id)`
+/// (avoiding a temp B-tree sort for ordered run-history reads) and drops
+/// `work_runs_created_at_epoch_idx`.
 pub(super) const USAGE_WINDOW_INDEX_SQL: &str =
     "CREATE INDEX IF NOT EXISTS work_runs_created_at_epoch_idx ON work_runs(CAST(created_at AS INTEGER))";
 
@@ -577,77 +583,113 @@ fn map_usage_task_record(row: &Row, roots: &HashMap<String, String>) -> rusqlite
     })
 }
 
-#[cfg(test)]
-#[test]
-fn cost_row_mapping_preserves_every_owned_field_and_null() {
-    let conn = Connection::open_in_memory().unwrap();
-    let record: boss_engine_storage_values::CostRunRecord = conn
-        .query_row(
-            "SELECT 'run-a', 'exec-a', 'task-a', 'Work name', 'task_implementation',
-                    'completed', 'orphaned', 100, 42, 'model-a', 'high', 'medium',
-                    0, 11, 12, 5, 7, 13, 14, 99, 'grok', NULL, 2, 80, 60, 1, 'launch-model'",
-            [],
-            map_cost_run_record,
-        )
-        .unwrap();
-    let builder: boss_engine_storage_values::CostRunRecordBuilder =
-        boss_engine_storage_values::CostRunRecord::builder();
-    let expected = builder
-        .run_id("run-a")
-        .execution_id("exec-a")
-        .work_item_id("task-a")
-        .work_item_name("Work name")
-        .execution_kind("task_implementation")
-        .execution_status("completed")
-        .run_status("orphaned")
-        .created_at_epoch_s(100)
-        .work_item_short_id(42)
-        .model("model-a")
-        .reasoning("high")
-        .effort_level("medium")
-        .input_tokens(0)
-        .output_tokens(11)
-        .cache_creation_tokens(12)
-        .cache_creation_5m_tokens(5)
-        .cache_creation_1h_tokens(7)
-        .cache_read_tokens(13)
-        .agent_active_ms(14)
-        .started_at_epoch_s(99)
-        .driver("grok")
-        .rounds(2)
-        .peak_context_tokens(80)
-        .first_call_context_tokens(60)
-        .compactions(1)
-        .execution_model("launch-model")
-        .build();
-    assert_eq!(record, expected);
+/// Filter and ordering options for [`WorkDb::run_records`].
+#[derive(Debug, Clone, Default, bon::Builder)]
+pub struct RunQueryFilter<'a> {
+    pub since_epoch_s: Option<i64>,
+    pub until_epoch_s: Option<i64>,
+    pub driver: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub work_item_id: Option<&'a str>,
+    pub limit: Option<u32>,
+    #[builder(default)]
+    pub newest_first: bool,
+}
 
-    let absent = conn
-        .query_row(
-            "SELECT 'run-a', 'exec-a', 'task-a', NULL, 'task_implementation',
-                    'completed', 'orphaned', 100, NULL, NULL, NULL, NULL,
-                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL",
-            [],
-            map_cost_run_record,
-        )
-        .unwrap();
-    assert_eq!(
-        absent,
-        CostRunRecord::builder()
-            .run_id("run-a")
-            .execution_id("exec-a")
-            .work_item_id("task-a")
-            .execution_kind("task_implementation")
-            .execution_status("completed")
-            .run_status("orphaned")
-            .created_at_epoch_s(100)
-            .build(),
-        "a run with no task keeps a NULL name"
+fn compose_run_records_sql(filter: &RunQueryFilter<'_>) -> (String, Vec<rusqlite::types::Value>) {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+
+    if let Some(since) = filter.since_epoch_s {
+        values.push(since.into());
+        clauses.push(format!("CAST(wr.created_at AS INTEGER) >= ?{}", values.len()));
+    }
+    if let Some(until) = filter.until_epoch_s {
+        values.push(until.into());
+        clauses.push(format!("CAST(wr.created_at AS INTEGER) < ?{}", values.len()));
+    }
+    if let Some(driver) = filter.driver {
+        values.push(driver.to_owned().into());
+        clauses.push(format!("we.driver = ?{}", values.len()));
+    }
+    if let Some(kind) = filter.kind {
+        values.push(kind.to_owned().into());
+        clauses.push(format!("we.kind = ?{}", values.len()));
+    }
+    if let Some(status) = filter.status {
+        values.push(status.to_owned().into());
+        clauses.push(format!("wr.status = ?{}", values.len()));
+    }
+    if let Some(work_item_id) = filter.work_item_id {
+        values.push(work_item_id.to_owned().into());
+        let p = values.len();
+        // Drive owner-scoped reads from `work_executions` (via its
+        // `work_item_id` and `owner_task_id` indexes) and seek `work_runs` by
+        // `execution_id`, rather than scanning `work_runs_created_at_idx`.
+        clauses.push(format!(
+            "wr.execution_id IN (
+                SELECT id FROM work_executions WHERE work_item_id = ?{p}
+                UNION
+                SELECT id FROM work_executions WHERE owner_task_id = ?{p}
+            )"
+        ));
+    }
+
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let unwindowed_owner_read =
+        filter.work_item_id.is_some() && filter.since_epoch_s.is_none() && filter.until_epoch_s.is_none();
+    let order_expr = if unwindowed_owner_read {
+        // Unary `+` keeps the planner from scanning `work_runs_created_at_idx`
+        // end-to-end just to avoid sorting a single owner's runs.
+        "+CAST(wr.created_at AS INTEGER)"
+    } else {
+        "CAST(wr.created_at AS INTEGER)"
+    };
+    let order_sql = if filter.newest_first {
+        format!("ORDER BY {order_expr} DESC, wr.id DESC")
+    } else {
+        format!("ORDER BY {order_expr} ASC, wr.id ASC")
+    };
+    let limit_sql = if let Some(limit) = filter.limit {
+        values.push(i64::from(limit).into());
+        format!("LIMIT ?{}", values.len())
+    } else {
+        String::new()
+    };
+
+    let source = cost_record_source();
+    let sql = format!(
+        "SELECT {COST_RECORD_COLUMNS}
+         FROM {source}
+         {where_sql}
+         {order_sql}
+         {limit_sql}"
     );
+    (sql, values)
 }
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Shared query over `work_runs` joined with `work_executions` and
+    /// (optionally) `tasks`, including runs whose execution is not bound to a
+    /// task (answer agent, automation triage). Backs `boss runs list`.
+    pub fn run_records(&self, filter: &RunQueryFilter<'_>) -> Result<Vec<CostRunRecord>> {
+        let conn = self.connect()?;
+        let (sql, values) = compose_run_records_sql(filter);
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), map_cost_run_record)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Every `work_runs` row whose spend belongs to the task `work_item_id`,
     /// oldest first: the runs of its own executions and of the review guides
     /// generated for its PR. Backs `boss cost task <id>`.
@@ -766,7 +808,7 @@ impl WorkDb {
     /// read in one snapshot:
     ///
     /// * every `work_runs` row created in `[since, until)` (seeking
-    ///   `work_runs_created_at_epoch_idx`),
+    ///   `work_runs_created_at_idx`),
     /// * every `work_executions` row with `finished_at` in `[since, until)`
     ///   (for `executions_completed` and `distinct_prs`),
     /// * out-of-window runs of those finished executions (attribution only:
@@ -1492,12 +1534,16 @@ fn fill_execution_peers(conn: &Connection, runs: &mut [UsageRunRecord]) -> Resul
 mod guide_tests;
 
 #[cfg(test)]
+#[path = "cost_report_run_history_tests.rs"]
+mod run_history_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
     use boss_protocol::CreateRunInput;
 
-    fn create_run(db: &WorkDb, execution_id: &str, status: &str) -> String {
+    pub(super) fn create_run(db: &WorkDb, execution_id: &str, status: &str) -> String {
         db.create_run(
             CreateRunInput::builder()
                 .agent_id("worker-1")
@@ -1509,7 +1555,7 @@ mod tests {
         .id
     }
 
-    fn set_tokens(db: &WorkDb, run_id: &str, input_tokens: i64, output_tokens: i64) {
+    pub(super) fn set_tokens(db: &WorkDb, run_id: &str, input_tokens: i64, output_tokens: i64) {
         db.connect()
             .unwrap()
             .execute(
@@ -2310,7 +2356,7 @@ mod tests {
             .unwrap()
             .join("\n");
         assert!(
-            plan.contains("work_runs_created_at_epoch_idx"),
+            plan.contains("work_runs_created_at_idx"),
             "the window read must use the expression index, plan was:\n{plan}"
         );
     }
@@ -2321,23 +2367,39 @@ mod tests {
         let path = db.path().to_path_buf();
         {
             let conn = db.connect().unwrap();
+            let migration_id = crate::recurring_read_indexes::WORK_RUNS_CREATED_AT_INDEX_MIGRATION_ID;
             conn.execute_batch(&format!(
-                "DROP INDEX work_runs_created_at_epoch_idx;
-                 DELETE FROM schema_migrations WHERE id = '{USAGE_WINDOW_INDEX_MIGRATION_ID}';"
+                "DROP INDEX work_runs_created_at_idx;
+                 {USAGE_WINDOW_INDEX_SQL};
+                 DELETE FROM schema_migrations WHERE id = '{migration_id}';"
             ))
             .unwrap();
         }
         drop(db);
         let upgraded = crate::WorkDb::open(path).unwrap();
         let conn = upgraded.connect().unwrap();
-        let present: bool = conn
+        let composite_present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'work_runs_created_at_idx')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let legacy_present: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'work_runs_created_at_epoch_idx')",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(present, "opening an older database must add the index");
+        assert!(
+            composite_present,
+            "opening an older database must add work_runs_created_at_idx"
+        );
+        assert!(
+            !legacy_present,
+            "upgrading must drop the superseded work_runs_created_at_epoch_idx"
+        );
         drop(dir);
     }
 
