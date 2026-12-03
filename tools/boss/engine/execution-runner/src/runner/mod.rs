@@ -2,6 +2,7 @@ pub(crate) mod answer_agent_prompt;
 pub(crate) mod experiment_arms;
 pub mod pane_spawn;
 pub(crate) mod progression_prompt;
+mod project_context;
 pub(crate) mod prompt;
 pub(crate) mod review_brief;
 pub(crate) mod review_guide_prompt;

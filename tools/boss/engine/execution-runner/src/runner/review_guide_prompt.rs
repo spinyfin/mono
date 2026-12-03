@@ -27,6 +27,7 @@ pub(super) fn compose_review_guide_prompt(
     work_db: &WorkDb,
     execution: &WorkExecution,
     workspace_path: &Path,
+    slim_project: bool,
 ) -> anyhow::Result<String> {
     let comparison_id = &execution.work_item_id;
     let capture = match work_db.get_pr_review_guide_comparison_by_id(comparison_id) {
@@ -85,7 +86,12 @@ pub(super) fn compose_review_guide_prompt(
     // orient anyone, so a missing one aborts the run with the reason instead
     // of letting the model write around the gap.
     let context = work_db
-        .review_guide_task_context(&capture.root_task_id, &packet.canonical_pr_url, &packet.head_sha)
+        .review_guide_task_context_for_launch(
+            &capture.root_task_id,
+            &packet.canonical_pr_url,
+            &packet.head_sha,
+            slim_project,
+        )
         .with_context(|| {
             format!(
                 "review-guide execution {} cannot be started: the orientation context for {} is unavailable",

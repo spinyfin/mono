@@ -461,3 +461,51 @@ fn every_experiments_primary_stage_is_a_known_pipeline_stage() {
         assert!(produced.contains(stage), "{stage} is listed but never produced");
     }
 }
+
+#[test]
+fn project_context_measurements_stay_separate_by_arm_stage_and_driver() {
+    let mut q = window();
+    q.experiment = Some("containing_project_slim".into());
+    q.group_by = vec![UsageDimension::ExperimentArm, UsageDimension::PipelineStage];
+    q.filters = vec![UsageFilter {
+        dimension: UsageDimension::Driver,
+        values: vec!["claude".into()],
+    }];
+    let mut runs = Vec::new();
+    for (id, arm, kind, driver, first, total) in [
+        ("treated", "treatment", "pr_review_guide", "claude", 100, 200),
+        ("control", "control", "pr_review_guide", "claude", 400, 500),
+        ("worker", "treatment", "task_implementation", "claude", 600, 700),
+        ("codex", "treatment", "pr_review_guide", "codex", 900, 1000),
+    ] {
+        let mut record = tokens(run(id, id, id, BASE_EPOCH_S), total, 0, 0, 0);
+        record.driver = RecordedDriver::LaunchTuple(driver.into());
+        record.execution_kind = kind.into();
+        record.first_call_context_tokens = Some(first);
+        record.experiment_arms = Some(format!(r#"{{"containing_project_slim":"{arm}"}}"#));
+        runs.push(record);
+    }
+    let report = build_usage_rows_report(&q, &records(runs, vec![]), None);
+    let mut seen = std::collections::BTreeMap::new();
+    for arm in &report.groups {
+        for stage in &arm.subgroups {
+            seen.insert(
+                (arm.key[0].value.as_str(), stage.key[1].value.as_str()),
+                (
+                    stage.calls.median_first_call_context,
+                    stage.measurement.total_tokens,
+                    stage.measurement.runs_total,
+                ),
+            );
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            (("control", "review_guide"), (Some(400.0), 500, 1)),
+            (("treatment", "review_guide"), (Some(100.0), 200, 1)),
+            (("treatment", "filed_work"), (Some(600.0), 700, 1))
+        ]
+        .into()
+    );
+}
