@@ -285,6 +285,10 @@ impl CubeClient for CommandCubeClient {
             .await
     }
 
+    async fn pr_head_sha(&self, repo_slug: &str, pr_number: u64) -> Option<String> {
+        crate::merge_parent_deletion::fetch_pr_head_sha(repo_slug, pr_number).await
+    }
+
     fn command_repr(&self, args: &[&str]) -> Option<(String, String)> {
         let Ok(agent) = self.cfg.agent() else { return None };
         let cmd = std::iter::once(agent.cube.command.as_str())

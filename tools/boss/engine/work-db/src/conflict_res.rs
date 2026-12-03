@@ -1768,6 +1768,11 @@ pub(crate) fn mark_conflict_resolution_succeeded_at_rung_in_tx(
     rung: i64,
 ) -> Result<Option<ConflictResolution>> {
     let now = now_string();
+    let pushed = match head_sha_after {
+        Some(_) => None,
+        None => crate::blocking::revision_pushed_head_for_attempt(conn, "conflict_resolutions", attempt_id)?,
+    };
+    let head_sha_after = head_sha_after.or(pushed.as_deref());
     let rows = conn.execute(
         "UPDATE conflict_resolutions
             SET status                    = 'succeeded',

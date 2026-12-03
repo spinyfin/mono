@@ -164,6 +164,7 @@ pub async fn reconcile_batch(
     if wanted.is_empty() {
         return (outcome, Vec::new());
     }
+    super::disarm_drain::trace_ended_merge_requests(work_db);
     if let Some(host) = host {
         super::disarm_drain::drain_pending_merge_disarms(work_db, probe, publisher, host).await;
     }
@@ -2223,11 +2224,10 @@ pub async fn update_pr_poll_state(
     // Every Merging-lane transition is INFO in both directions. The normal
     // sweep-changed trace is DEBUG and is not emitted in production, so it
     // cannot diagnose a `Some → None` bounce that is visible on the board.
-    let effective_merge_queue_state = if preserve_merge_queue_state {
-        outcome.prior_merge_queue_state.as_deref()
-    } else {
-        merge_queue_state
-    };
+    // The stored lane is compared, not the probe's: the write also preserves
+    // the lane of a merge request that is resolving a conflict, and reporting
+    // the probe's value there logged a change that never happened.
+    let effective_merge_queue_state = outcome.merge_queue_state.as_deref();
     if outcome.prior_merge_queue_state.as_deref() != effective_merge_queue_state {
         tracing::info!(
             work_item_id = %candidate.work_item_id,

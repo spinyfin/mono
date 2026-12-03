@@ -47,6 +47,34 @@ pub fn observe_output(result: &std::io::Result<std::process::Output>) {
     });
 }
 
+/// Whether `gh`'s output says a request got no answer from GitHub: the
+/// transport failed, GitHub answered with a server error, or it is
+/// rate-limiting. A caller that must not give up on a person's request can
+/// try such a request again; a refusal (a head that moved, a PR that is not
+/// mergeable) is GitHub's answer and is not matched.
+pub fn is_unanswered_failure(message: &str) -> bool {
+    if is_transport_error(message) {
+        return true;
+    }
+    let message = message.to_ascii_lowercase();
+    [
+        "timeout",
+        "timed out",
+        "connection",
+        "tls handshake",
+        "unexpected eof",
+        "http 5",
+        "internal server error",
+        "bad gateway",
+        "service unavailable",
+        "gateway time-out",
+        "rate limit",
+        "abuse detection",
+    ]
+    .iter()
+    .any(|pattern| message.contains(pattern))
+}
+
 fn is_transport_error(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     [

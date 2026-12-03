@@ -5,7 +5,8 @@
 //! entry) ends when CI fails in the queue or the PR conflicts with its base;
 //! the request does not. The engine records it as a [`MergeIntent`] on the
 //! work item so that, once an automatic fix has landed, it knows a merge was
-//! already asked for and against which PR head.
+//! already asked for and against which PR head, and can request the merge
+//! again or say on the card why it will not.
 //!
 //! See `tools/boss/docs/merge-intent.md` for the lifecycle.
 
@@ -54,6 +55,14 @@ pub const MERGE_INTENT_REASON_NO_DECISION: &str = "no_decision";
 pub const MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION: &str = "changed_outside_remediation";
 /// The attempt ended, the PR is as approved, and nothing is being fixed.
 pub const MERGE_INTENT_REASON_ATTEMPT_ENDED: &str = "attempt_ended";
+/// The engine has re-requested the merge as often as it will for one
+/// request, and it still has not completed.
+pub const MERGE_INTENT_REASON_REMERGE_LIMIT: &str = "remerge_limit";
+/// GitHub refused the merge the engine re-requested.
+pub const MERGE_INTENT_REASON_REMERGE_REFUSED: &str = "remerge_refused";
+/// GitHub could not be reached to re-request the merge, repeatedly. Unlike
+/// a refusal, nothing was said about the PR.
+pub const MERGE_INTENT_REASON_REMERGE_UNANSWERED: &str = "remerge_unanswered";
 
 /// The standing merge request on a work item, as shown on its card.
 ///

@@ -83,6 +83,34 @@ pub struct DirectMergeSuccess {
     pub head_sha: String,
 }
 
+/// The merge command got no answer from GitHub: `gh` did not run, or the
+/// request failed on the network, a server error or a rate limit. Nothing
+/// was said about the PR, so a caller that must not give up on a person's
+/// request can try again, unlike a refusal (a head that moved, a PR that is
+/// not mergeable), which is GitHub's answer.
+#[derive(Debug)]
+pub struct MergeNotAnswered(String);
+
+impl std::fmt::Display for MergeNotAnswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MergeNotAnswered {}
+
+impl MergeNotAnswered {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+/// Whether `gh`'s output says the request never got an answer from GitHub.
+/// The classification is shared with the poller's reachability check.
+fn is_transient_gh_failure(output: &str) -> bool {
+    boss_github::availability::is_unanswered_failure(output)
+}
+
 /// Perform "Merge When Ready" for `pr_url`.
 ///
 /// Shells out to `gh pr merge --auto --squash <pr_url>`, binding the request
@@ -105,7 +133,12 @@ pub async fn gh_merge_when_ready_matching_head(
     pr_url: &str,
     expected_head_sha: Option<&str>,
 ) -> Result<DirectMergeSuccess> {
-    orchestrate(&GithubMergeClient, pr_url, expected_head_sha).await
+    orchestrate(&GithubMergeClient, pr_url, expected_head_sha)
+        .await
+        .map_err(|err| match err.downcast_ref::<MergeFailure>() {
+            Some(MergeFailure::NotAnswered(message)) => anyhow::Error::new(MergeNotAnswered::new(message.clone())),
+            _ => err,
+        })
 }
 
 #[path = "merge_orchestration.rs"]
@@ -225,6 +258,7 @@ pub async fn disarm_stopped_merge(
                         }
                     }
                 } else {
+                    trace_auto_merge_turned_off(db, candidate, false);
                     Ok(db
                         .complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?
                         .then_some("merge_disarm_completed"))
@@ -234,12 +268,13 @@ pub async fn disarm_stopped_merge(
             // off (auto-merge was switched off elsewhere): ask GitHub rather
             // than guess from the error wording, which is not a stable contract.
             Err(err) if matches!(executor.auto_merge_enabled(&candidate.pr_url).await, Ok(false)) => {
-                tracing::info!(
+                tracing::debug!(
                     work_item_id = %candidate.work_item_id,
                     pr_url = %candidate.pr_url,
                     ?err,
-                    "auto-merge is already off on GitHub; disarm obligation met"
+                    "`gh pr merge --disable-auto` failed because nothing was armed"
                 );
+                trace_auto_merge_turned_off(db, candidate, true);
                 Ok(db
                     .complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?
                     .then_some("merge_disarm_completed"))
@@ -269,6 +304,31 @@ pub async fn disarm_stopped_merge(
             tracing::warn!(?err, work_item_id = %candidate.work_item_id, "could not stop GitHub auto-merge")
         }
     }
+}
+
+/// Log that GitHub auto-merge is off for a stopped merge attempt, with the
+/// reason the attempt stopped and whether the request behind it still stands.
+/// GitHub's own timeline records this only as "manually disabled" by the
+/// engine's account, so the engine log has to say what it was for.
+fn trace_auto_merge_turned_off(
+    db: &crate::work::WorkDb,
+    candidate: &crate::work::PendingMergeCheck,
+    already_off: bool,
+) {
+    let reason = db.merge_stopped_reason(&candidate.work_item_id).ok().flatten();
+    let request_standing = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .ok()
+        .flatten()
+        .is_some();
+    tracing::info!(
+        work_item_id = %candidate.work_item_id,
+        pr_url = %candidate.pr_url,
+        reason = reason.as_deref().unwrap_or("the merge attempt was stopped"),
+        already_off,
+        merge_request_standing = request_standing,
+        "merge_when_ready: GitHub auto-merge turned off for a stopped merge attempt",
+    );
 }
 
 /// Continue the user's standing request, never a merge inferred from readiness.
@@ -426,6 +486,17 @@ pub async fn gh_auto_merge_enabled(pr_url: &str) -> Result<bool> {
     }
 }
 
+/// Classify failed `gh pr merge` output. Unanswered transport, 5xx and
+/// rate-limit output is [`MergeFailure::NotAnswered`]; a refusal is GitHub's
+/// answer.
+fn merge_failure_from_gh_output(output: &str) -> MergeFailure {
+    if is_transient_gh_failure(output) {
+        MergeFailure::NotAnswered(format!("gh pr merge failed: {}", output.trim()))
+    } else {
+        MergeFailure::classify(output)
+    }
+}
+
 async fn run_merge_command(pr_url: &str, head_sha: &str, mode: MergeMode) -> Result<(), MergeFailure> {
     let mut args = vec!["pr", "merge", "--squash", "--match-head-commit", head_sha, pr_url];
     if mode == MergeMode::Auto {
@@ -436,7 +507,7 @@ async fn run_merge_command(pr_url: &str, head_sha: &str, mode: MergeMode) -> Res
         .await
         .map_err(|err| {
             tracing::warn!(?err, pr_url, "could not run GitHub merge command");
-            MergeFailure::Other
+            MergeFailure::NotAnswered(format!("failed to spawn `gh pr merge`: {err}"))
         })?;
     tracing::info!(
         pr_url,
@@ -453,7 +524,7 @@ async fn run_merge_command(pr_url: &str, head_sha: &str, mode: MergeMode) -> Res
         String::from_utf8_lossy(&output.stdout)
     );
     tracing::warn!(pr_url, %output, "GitHub refused merge command");
-    Err(MergeFailure::classify(&output))
+    Err(merge_failure_from_gh_output(&output))
 }
 
 #[derive(serde::Deserialize, bon::Builder)]

@@ -535,6 +535,13 @@ pub trait CubeClient: Send + Sync {
     ) -> Vec<String> {
         Vec::new()
     }
+    /// The PR's current head SHA, read after a mechanical rung pushed, so
+    /// the attempt can record the head it produced. Default: unknown (`None`,
+    /// no network call), so test doubles need no change; only
+    /// `CommandCubeClient` overrides it with the real gh-backed read.
+    async fn pr_head_sha(&self, _repo_slug: &str, _pr_number: u64) -> Option<String> {
+        None
+    }
     async fn release_workspace(&self, lease_id: &str) -> Result<()>;
     /// End-of-run release that resets the working copy so the workspace
     /// returns to the free pool. Defaults to [`Self::release_workspace`] so

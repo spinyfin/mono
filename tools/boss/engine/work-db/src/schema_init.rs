@@ -1044,6 +1044,10 @@ mod floor_tests {
                 Box::new(|c| merge_intent::migrate_dequeue_tracking(c).unwrap()),
             ),
             (
+                merge_intent::REARM_MIGRATION_ID,
+                Box::new(|c| merge_intent::migrate_rearm(c).unwrap()),
+            ),
+            (
                 merge_intent::MIGRATION_ID,
                 Box::new(|c| merge_intent::migrate(c).unwrap()),
             ),

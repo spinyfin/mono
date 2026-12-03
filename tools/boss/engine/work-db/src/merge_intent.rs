@@ -33,19 +33,31 @@
 //! the same merge-queue episode) ends the intent immediately rather than
 //! leave it standing for a fix that never starts.
 //!
+//! When the item is mergeable again the engine either requests the merge
+//! again under the same request ([`WorkDb::record_merge_intent_rearm`]) or
+//! ends the request with the reason; `boss_engine::merge_intent` decides.
+//!
 //! # What the card shows
 //!
 //! `card_merge_intents` exposes at most one row per work item, the one with
 //! `on_card = 1`, as the JSON `Task::merge_intent` deserialises. An intent
-//! that ended needing attention stays on the card until the card leaves
-//! review, is bound to another PR, a merge is requested again, a new
-//! revision is inserted, or the PR head moves past the head the ending
-//! compared.
+//! that ended needing attention stays on the card until the person acts on
+//! it: the card leaves review, is bound to another PR, or a merge is
+//! requested again. A later revision or a moved PR head does not take it
+//! off, because the request is still gone and the person still has to ask
+//! again.
+//!
+//! # Tracing
+//!
+//! Most endings are made by the triggers above, which cannot log. Every
+//! ended row therefore carries `traced_at`, and
+//! [`WorkDb::trace_ended_merge_intents`] logs each ending once, whoever made
+//! it.
 
 use super::*;
 use boss_protocol::{
-    CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, MERGE_INTENT_ACTIVE, MERGE_INTENT_CLOSED,
-    MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_MERGED, MERGE_INTENT_NEEDS_REVIEW,
+    CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX, MERGE_INTENT_ACTIVE,
+    MERGE_INTENT_CLOSED, MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_MERGED, MERGE_INTENT_NEEDS_REVIEW,
     MERGE_INTENT_REASON_BLOCKED, MERGE_INTENT_REASON_CHANGES_REQUESTED, MERGE_INTENT_REASON_MERGED,
     MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW, MERGE_INTENT_REASON_NEW_REQUEST, MERGE_INTENT_REASON_NO_DECISION,
     MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED, MERGE_INTENT_REASON_PR_REBOUND,
@@ -159,6 +171,37 @@ pub(super) fn migrate_dequeue_tracking(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) const REARM_MIGRATION_ID: &str = "20261201_0520_merge_intent_rearm";
+
+/// Keep an ended request's sentence on the card until the person acts on it,
+/// and make every ending traceable.
+///
+/// The shipped triggers took an ended sentence off the card when a later
+/// revision was inserted or the PR head moved. A request that ended while
+/// automatic fixes were still running therefore lost its explanation before
+/// the card returned to Ready, and the card gave no sign a merge had been
+/// asked for. `traced_at` lets the engine log an ending a trigger made.
+pub(super) fn migrate_rearm(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "merge_intents", "traced_at")? {
+        conn.execute_batch("ALTER TABLE merge_intents ADD COLUMN traced_at TEXT")?;
+    }
+    // Requests that ended before this migration are history, not news. The
+    // stamp is not a board input, so it is written without journaling a
+    // board change for every past request.
+    conn.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS board_changes_merge_intents_UPDATE;
+         UPDATE merge_intents SET traced_at = COALESCE(ended_at, created_at)
+          WHERE traced_at IS NULL AND status != '{MERGE_INTENT_ACTIVE}';
+         CREATE INDEX IF NOT EXISTS merge_intents_untraced_idx
+            ON merge_intents(work_item_id) WHERE traced_at IS NULL AND status != '{MERGE_INTENT_ACTIVE}';
+         DROP TRIGGER IF EXISTS merge_intents_end_on_revision;
+         DROP TRIGGER IF EXISTS merge_intents_clear_ended_on_head_move;
+         {}",
+        lasting_revision_trigger()
+    ))?;
+    install_journal_triggers(conn)
+}
+
 /// A card that leaves review, changes PR, is parked, is asked for changes or
 /// is blocked on something else no longer carries the request it was given.
 /// The second statement takes any intent off a card it no longer describes.
@@ -209,10 +252,8 @@ fn follow_task_trigger() -> String {
     )
 }
 
-/// A revision that is neither a CI fix nor a conflict resolution changes the
-/// PR for a reason the request never covered: review feedback, a comment, a
-/// person asking for more. Revisions always parent to the chain root, which
-/// is the row an intent is recorded against.
+/// Frozen body of shipped migration 20261120_0657; do not edit.
+/// Replaced by `migrate_rearm`.
 fn revision_trigger() -> String {
     format!(
         "CREATE TRIGGER IF NOT EXISTS merge_intents_end_on_revision
@@ -235,8 +276,37 @@ fn revision_trigger() -> String {
     )
 }
 
-/// Once the PR head has moved past the one the ending compared, the
-/// sentence names a pair that is no longer current.
+/// A revision that is neither a CI fix nor a conflict resolution changes the
+/// PR for a reason the request never covered: review feedback, a comment, a
+/// person asking for more. Revisions always parent to the chain root, which
+/// is the row an intent is recorded against.
+///
+/// The automatic review asking for changes is the commonest case and the one
+/// a person is least likely to have seen happen, so its sentence names it.
+/// An intent that had already ended keeps its sentence on the card.
+fn lasting_revision_trigger() -> String {
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS merge_intents_end_on_revision
+         AFTER INSERT ON tasks
+         WHEN NEW.kind = 'revision' AND NEW.parent_task_id IS NOT NULL
+          AND NEW.created_via NOT LIKE '{CREATED_VIA_CI_FIX_PREFIX}%'
+          AND NEW.created_via NOT LIKE '{CREATED_VIA_MERGE_CONFLICT_PREFIX}%'
+         BEGIN
+            UPDATE merge_intents SET
+                status = '{MERGE_INTENT_INVALIDATED}',
+                reason = '{MERGE_INTENT_REASON_NON_REMEDIATION_REVISION}',
+                detail = CASE WHEN NEW.created_via LIKE '{CREATED_VIA_PR_REVIEW_PREFIX}%'
+                    THEN 'Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again.'
+                    ELSE 'Merge request ended: a revision started that is not an automatic CI or conflict fix. Review the result, then merge again.' END,
+                ended_at = strftime('%s', 'now'),
+                fix_owed_since = NULL
+            WHERE work_item_id = NEW.parent_task_id AND status = '{MERGE_INTENT_ACTIVE}';
+         END;"
+    )
+}
+
+/// Frozen body of shipped migration 20261118_2035; do not edit.
+/// Dropped by `migrate_rearm`.
 fn clear_ended_on_head_move_trigger() -> String {
     format!(
         "CREATE TRIGGER IF NOT EXISTS merge_intents_clear_ended_on_head_move
@@ -457,6 +527,37 @@ pub enum MergeQueueDeparture {
     Ended,
 }
 
+/// What became of a merge the engine requested again for a standing request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeIntentRearm {
+    /// The request still stood. The submission is recorded, the card is in
+    /// Merging, and this is how many merges the engine has now requested
+    /// under the request.
+    Recorded { automatic_merges: i64 },
+    /// A person asked again while GitHub was being called. Their request
+    /// owns the merge GitHub now has.
+    Superseded,
+    /// The request ended while GitHub was being called, so nobody is asking
+    /// for the merge GitHub accepted. Nothing was recorded; the caller must
+    /// have it turned off.
+    Ended,
+}
+
+/// What the automatic review concluded about the PR head the merge poller
+/// last stored for an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeIntentReviewClearance {
+    /// The newest review of this exact head finished with no findings.
+    ReviewedClean,
+    /// The review gate skipped this head because the push that produced it
+    /// changed nothing to review: a pure rebase, or an empty or trivial diff.
+    NothingToReview,
+    /// Neither. The review found something, gave up, was skipped at the
+    /// review-cycle cap, does not apply to this item, or never ran for this
+    /// head. A missing judgement is not a clean one.
+    NotCleared,
+}
+
 /// SQL predicate: does `table`'s row belong to the merge-queue episode of the
 /// PR head named by the SQL expression `head`? The owed-fix check uses it
 /// to treat an existing same-head attempt as handling the obligation.
@@ -568,6 +669,36 @@ pub(crate) fn record_merge_intent_in_tx(
     let intent = query_intent(tx, "id = ?1", [&id])?.context("merge intent vanished after insert")?;
     crate::merge_blocking::clear_github_queue_departure(tx, work_item_id, pr_url)?;
     Ok(intent)
+}
+
+/// Log that a standing merge request was kept when `revision`, an automatic
+/// CI or conflict fix, was created for its item. The counterpart of the
+/// ending the revision trigger makes for any other revision, which
+/// [`WorkDb::trace_ended_merge_intents`] logs.
+pub(crate) fn trace_kept_through_fix_revision(conn: &Connection, revision: &Task) -> Result<()> {
+    let is_fix = revision.created_via.starts_with(CREATED_VIA_CI_FIX_PREFIX)
+        || revision.created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX);
+    let Some(parent) = revision.parent_task_id.as_deref().filter(|_| is_fix) else {
+        return Ok(());
+    };
+    let Some(intent) = query_intent(
+        conn,
+        &format!("work_item_id = ?1 AND status = '{MERGE_INTENT_ACTIVE}'"),
+        [parent],
+    )?
+    else {
+        return Ok(());
+    };
+    tracing::info!(
+        work_item_id = %intent.work_item_id,
+        pr_url = %intent.pr_url,
+        intent_id = %intent.id,
+        revision_task_id = %revision.id,
+        created_via = %revision.created_via,
+        reason = "automatic_fix_revision",
+        "merge intent: request kept; an automatic fix revision started for it",
+    );
+    Ok(())
 }
 
 #[work_db_boundary::instrument]
@@ -782,6 +913,216 @@ impl WorkDb {
         end_owed_ci_fix(&conn, work_item_id, pr_url, why)
     }
 
+    /// Record that GitHub accepted a merge of `head_sha` the engine requested
+    /// again for the request `intent_id`, and put the card in Merging. The
+    /// request stays active: it is the same request, on its next attempt.
+    ///
+    /// Atomic with the check that the request still stands, so a request
+    /// that ended while GitHub was being called is never given a submission
+    /// (see [`MergeIntentRearm`]). `approved_head_sha` keeps the head the
+    /// person approved; `decided_head_sha` records the head merged instead.
+    pub fn record_merge_intent_rearm(&self, intent_id: &str, head_sha: &str) -> Result<MergeIntentRearm> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(intent) = query_intent(&tx, "id = ?1", [intent_id])? else {
+            return Ok(MergeIntentRearm::Ended);
+        };
+        if !intent.is_active() {
+            let replaced = query_active(&tx, &intent.work_item_id, &intent.pr_url)?.is_some();
+            return Ok(if replaced {
+                MergeIntentRearm::Superseded
+            } else {
+                MergeIntentRearm::Ended
+            });
+        }
+        crate::github_merge_intents::record_github_merge_intent_in_tx(
+            &tx,
+            &GithubMergeIntentInsertInput::builder()
+                .work_item_id(&intent.work_item_id)
+                .pr_url(&intent.pr_url)
+                .head_sha(head_sha)
+                .build(),
+            &boss_engine_storage_values::merge_queue_section::queued_no_position_detail(),
+        )?;
+        tx.execute(
+            "UPDATE merge_intents SET automatic_merges = automatic_merges + 1, decided_head_sha = ?2 WHERE id = ?1",
+            params![intent_id, head_sha],
+        )?;
+        let automatic_merges = intent.automatic_merges + 1;
+        tx.commit()?;
+        Ok(MergeIntentRearm::Recorded { automatic_merges })
+    }
+
+    /// What the automatic review concluded about the PR head last stored for
+    /// `work_item_id`, read from the same verdict the card's review badge is
+    /// built from.
+    ///
+    /// `chain` is the heads the engine's own fixes took the PR through, from
+    /// the approved head to the current one ([`Self::merge_intent_head_chain`]).
+    /// A no-op skip of the current head counts as nothing to review only
+    /// when each head back along `chain` is itself a no-op skip until it
+    /// reaches the approved head or a head the review cleared. A skip that
+    /// follows a head nobody judged (a review skipped at the cycle cap, say)
+    /// does not launder that head's change.
+    pub fn merge_intent_review_clearance(
+        &self,
+        work_item_id: &str,
+        chain: Option<&[String]>,
+    ) -> Result<MergeIntentReviewClearance> {
+        let conn = self.connect()?;
+        let outcome = crate::review_badge::current_head_gate_outcome(&conn, work_item_id)?;
+        Ok(match outcome.as_deref() {
+            Some(crate::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN) => MergeIntentReviewClearance::ReviewedClean,
+            Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => {
+                let Some(chain) = chain else {
+                    return Ok(MergeIntentReviewClearance::NotCleared);
+                };
+                for (index, head) in chain.iter().enumerate().rev() {
+                    if index == 0 {
+                        // Back at the head the person approved.
+                        return Ok(MergeIntentReviewClearance::NothingToReview);
+                    }
+                    match crate::review_badge::gate_outcome_at_head(&conn, work_item_id, head)?.as_deref() {
+                        Some(crate::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN) if index + 1 < chain.len() => {
+                            return Ok(MergeIntentReviewClearance::NothingToReview);
+                        }
+                        Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => {}
+                        _ => return Ok(MergeIntentReviewClearance::NotCleared),
+                    }
+                }
+                MergeIntentReviewClearance::NotCleared
+            }
+            _ => MergeIntentReviewClearance::NotCleared,
+        })
+    }
+
+    /// The heads the PR went through between the one `intent` approved and
+    /// `current_head`, if the engine's own fixes account for every step:
+    /// `[approved, .., current]`. Each hop is a fix that recorded the head it
+    /// started from and the head it produced, taken from `ci_remediations`
+    /// and `conflict_resolutions`. Succeeded attempts count, as do abandoned
+    /// merge-queue attempts the reaper superseded (`merge_queue_trigger_superseded`)
+    /// and verified rebounce deliveries (`verified_requeue`): both recorded the
+    /// head the fix pushed. `None` when a step is missing or ambiguous (a fix
+    /// that failed or pushed nothing, a push the engine did not make, two
+    /// fixes from the same head to different heads), so a head that moved for
+    /// any other reason is never put down to a fix.
+    pub fn merge_intent_head_chain(
+        &self,
+        intent: &MergeIntent,
+        current_head: Option<&str>,
+    ) -> Result<Option<Vec<String>>> {
+        let (Some(approved), Some(current)) = (intent.approved_head_sha.as_deref(), current_head) else {
+            return Ok(None);
+        };
+        if approved == current {
+            return Ok(Some(vec![approved.to_owned()]));
+        }
+        let conn = self.connect()?;
+        let mut hops: Vec<(String, String)> = Vec::new();
+        let mut collect = |sql: &str, ci: bool| -> Result<()> {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(params![intent.work_item_id, intent.requested_at], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            for row in rows {
+                if let (Some(before), Some(after)) = row? {
+                    let before = if ci {
+                        crate::merge_queue_rebounce_pr_head(&before).to_owned()
+                    } else {
+                        before
+                    };
+                    if !before.is_empty() && !after.is_empty() && before != after {
+                        hops.push((before, after));
+                    }
+                }
+            }
+            Ok(())
+        };
+        collect(
+            "SELECT head_sha_at_trigger, head_sha_after FROM ci_remediations
+             WHERE work_item_id = ?1
+               AND (status = 'succeeded'
+                    OR (status = 'abandoned' AND failure_reason IN (
+                        'merge_queue_trigger_superseded', 'verified_requeue')))
+               AND CAST(created_at AS INTEGER) >= CAST(?2 AS INTEGER)",
+            true,
+        )?;
+        collect(
+            "SELECT head_sha_before, head_sha_after FROM conflict_resolutions
+             WHERE work_item_id = ?1 AND status = 'succeeded'
+               AND CAST(created_at AS INTEGER) >= CAST(?2 AS INTEGER)",
+            false,
+        )?;
+        let mut chain = vec![approved.to_owned()];
+        let mut at = approved.to_owned();
+        while at != current {
+            let mut next: Vec<&str> = hops
+                .iter()
+                .filter(|(before, _)| *before == at)
+                .map(|(_, after)| after.as_str())
+                .collect();
+            next.sort_unstable();
+            next.dedup();
+            let [after] = next[..] else {
+                return Ok(None);
+            };
+            if chain.iter().any(|seen| seen == after) {
+                return Ok(None);
+            }
+            chain.push(after.to_owned());
+            at = after.to_owned();
+        }
+        Ok(Some(chain))
+    }
+
+    /// Log every merge request that has ended since the last call, and
+    /// return how many there were. Each ending is logged once, with its
+    /// status, reason and sentence, whichever writer made it: a trigger on
+    /// `tasks`, the merge poller, a new request, or the settle step.
+    pub fn trace_ended_merge_intents(&self) -> Result<usize> {
+        let mut conn = self.connect()?;
+        let untraced = format!("traced_at IS NULL AND status != '{MERGE_INTENT_ACTIVE}'");
+        let pending: bool = conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM merge_intents WHERE {untraced})"),
+            [],
+            |row| row.get(0),
+        )?;
+        if !pending {
+            return Ok(0);
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ended: Vec<MergeIntent> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {INTENT_JSON} FROM merge_intents WHERE {untraced}
+                 ORDER BY CAST(ended_at AS INTEGER), id"
+            ))?;
+            let rows = stmt.query_map([], |row| parse(0, &row.get::<_, String>(0)?))?;
+            collect_rows(rows)?
+        };
+        tx.execute(
+            &format!("UPDATE merge_intents SET traced_at = ?1 WHERE {untraced}"),
+            [now_string()],
+        )?;
+        tx.commit()?;
+        for intent in &ended {
+            tracing::info!(
+                work_item_id = %intent.work_item_id,
+                pr_url = %intent.pr_url,
+                intent_id = %intent.id,
+                status = %intent.status,
+                reason = intent.reason.as_deref().unwrap_or("unknown"),
+                detail = intent.detail.as_deref().unwrap_or(""),
+                approved_head_sha = intent.approved_head_sha.as_deref().unwrap_or(""),
+                decided_head_sha = intent.decided_head_sha.as_deref().unwrap_or(""),
+                automatic_merges = intent.automatic_merges,
+                ended_at = intent.ended_at.as_deref().unwrap_or(""),
+                "merge intent: request ended",
+            );
+        }
+        Ok(ended.len())
+    }
+
     /// Fixes the engine has started for this item since `intent` was
     /// requested, and whether one is still owed. Deferred and predicted
     /// conflict rows are records of a conflict, not attempts to resolve one.
@@ -816,7 +1157,10 @@ impl WorkDb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boss_protocol::{MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION};
+    use boss_protocol::{
+        MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION, ProposalKind, ProposalState, QueueCiEvidence,
+        QueueCiRun, RunDoneOutcome, RunDoneProposalPayload,
+    };
 
     const PR: &str = "https://github.com/example/repo/pull/42";
 
@@ -1256,53 +1600,56 @@ mod tests {
     }
 
     #[test]
-    fn a_later_revision_or_head_move_takes_an_ended_request_off_the_card() {
-        let f = fixture();
-        let intent = f.request();
-        f.db.end_merge_intent(
-            &intent.id,
-            &MergeIntentEnd {
-                status: MERGE_INTENT_NEEDS_REVIEW,
-                reason: MERGE_INTENT_REASON_NO_DECISION,
-                detail: Some("Review before merging again: an automatic CI fix changed the PR.".into()),
-                decided_head_sha: Some("head-1".into()),
-            },
-        )
-        .unwrap();
-        assert_eq!(f.on_card().unwrap().id, intent.id);
+    fn an_ended_request_stays_on_the_card_through_later_revisions_and_head_moves() {
+        let ended = |f: &Fixture| {
+            let intent = f.request();
+            f.db.end_merge_intent(
+                &intent.id,
+                &MergeIntentEnd {
+                    status: MERGE_INTENT_NEEDS_REVIEW,
+                    reason: MERGE_INTENT_REASON_NO_DECISION,
+                    detail: Some("Review before merging again: an automatic CI fix changed the PR.".into()),
+                    decided_head_sha: Some("head-1".into()),
+                },
+            )
+            .unwrap();
+            intent
+        };
+        // Every kind of later revision, automatic fix or not: the request is
+        // still gone and the person still has to ask again.
+        for created_via in [
+            format!("{CREATED_VIA_CI_FIX_PREFIX}later"),
+            format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}later"),
+            "pr_review:exec_9".to_owned(),
+            "operator".to_owned(),
+        ] {
+            let f = fixture();
+            let intent = ended(&f);
+            f.revision(&created_via);
+            let shown = f.on_card().expect("the card still says why the request ended");
+            assert_eq!(shown.id, intent.id, "{created_via}");
+            assert_eq!(
+                shown.status, MERGE_INTENT_NEEDS_REVIEW,
+                "an ended request is not ended twice"
+            );
+            assert!(shown.detail.unwrap().contains("an automatic CI fix changed the PR"));
+        }
 
         let f = fixture();
-        let intent = f.request();
-        f.db.end_merge_intent(
-            &intent.id,
-            &MergeIntentEnd {
-                status: MERGE_INTENT_NEEDS_REVIEW,
-                reason: MERGE_INTENT_REASON_NO_DECISION,
-                detail: Some("The PR changed.".into()),
-                decided_head_sha: Some("head-1".into()),
-            },
-        )
-        .unwrap();
-        f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}later"));
-        assert!(f.on_card().is_none(), "a new revision means the old sentence is stale");
-
-        let f = fixture();
-        let intent = f.request();
-        f.db.end_merge_intent(
-            &intent.id,
-            &MergeIntentEnd {
-                status: MERGE_INTENT_NEEDS_REVIEW,
-                reason: MERGE_INTENT_REASON_NO_DECISION,
-                detail: Some("The PR changed.".into()),
-                decided_head_sha: Some("head-1".into()),
-            },
-        )
-        .unwrap();
+        let intent = ended(&f);
         f.db.connect()
             .unwrap()
             .execute("UPDATE tasks SET pr_head_sha = 'head-2' WHERE id = ?1", [&f.task])
             .unwrap();
-        assert!(f.on_card().is_none(), "the PR head moved past the one the ending named");
+        assert_eq!(
+            f.on_card().unwrap().id,
+            intent.id,
+            "nor does a moved PR head take it off"
+        );
+
+        // Asking again is what replaces it.
+        let again = f.request();
+        assert_eq!(f.on_card().unwrap().id, again.id);
     }
 
     #[test]
@@ -1421,6 +1768,13 @@ mod tests {
                 Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
             );
             assert_eq!(f.on_card().unwrap().id, intent.id, "the card says why");
+            let sentence = ended.detail.unwrap();
+            assert_eq!(
+                sentence.contains("the automatic review asked for changes"),
+                created_via.starts_with(CREATED_VIA_PR_REVIEW_PREFIX),
+                "{created_via}: {sentence}"
+            );
+            assert!(sentence.ends_with("Review the result, then merge again."), "{sentence}");
         }
     }
 
@@ -1619,5 +1973,490 @@ mod tests {
         )
         .unwrap();
         assert!(journaled(&f.db.connect().unwrap()) > after_request);
+    }
+
+    #[test]
+    fn upgrading_to_lasting_endings_keeps_sentences_and_marks_history_traced() {
+        let f = fixture();
+        let old = f.request();
+        f.db.end_merge_intent(
+            &old.id,
+            &MergeIntentEnd {
+                status: MERGE_INTENT_LAPSED,
+                reason: MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
+                detail: Some("Merge again when ready.".into()),
+                decided_head_sha: Some("head-1".into()),
+            },
+        )
+        .unwrap();
+        let standing = f.request();
+        let conn = f.db.connect().unwrap();
+        // Rebuild the schema as shipped before this migration, with one
+        // request that ended long ago and one still standing.
+        migrate(&conn).unwrap();
+        migrate_dequeue_tracking(&conn).unwrap();
+        conn.execute_batch(
+            "DROP INDEX merge_intents_untraced_idx;
+             ALTER TABLE merge_intents DROP COLUMN traced_at;",
+        )
+        .unwrap();
+        let journaled_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM board_changes", [], |row| row.get(0))
+            .unwrap();
+
+        migrate_rearm(&conn).unwrap();
+
+        let triggers: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('tasks', 'merge_intents') AND name LIKE '%merge_intents%' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            triggers,
+            [
+                "board_changes_merge_intents_DELETE",
+                "board_changes_merge_intents_INSERT",
+                "board_changes_merge_intents_UPDATE",
+                "merge_intents_end_on_revision",
+                "merge_intents_follow_task",
+            ],
+            "the head-move trigger is gone and the board journal is whole"
+        );
+        let journaled_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM board_changes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            journaled_after, journaled_before,
+            "marking history traced is not a board change"
+        );
+        let traced = |id: &str| -> Option<String> {
+            conn.query_row("SELECT traced_at FROM merge_intents WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        assert!(
+            traced(&old.id).is_some(),
+            "a request that ended before the upgrade is history"
+        );
+        assert!(
+            traced(&standing.id).is_none(),
+            "a standing request has nothing to trace yet"
+        );
+        drop(conn);
+        assert_eq!(
+            f.db.trace_ended_merge_intents().unwrap(),
+            0,
+            "history is not logged as news"
+        );
+
+        // The upgraded trigger ends the standing request and later fixes
+        // leave its sentence alone.
+        f.revision("pr_review:exec_1");
+        f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}later"));
+        let shown = f.on_card().unwrap();
+        assert_eq!(shown.id, standing.id);
+        assert_eq!(shown.status, MERGE_INTENT_INVALIDATED);
+        assert_eq!(f.db.trace_ended_merge_intents().unwrap(), 1);
+    }
+
+    #[test]
+    fn every_ending_is_logged_once_with_its_reason_whoever_made_it() {
+        let log = crate::test_support::TraceLog::default();
+        {
+            let _capturing = log.install();
+            // Ended by a trigger on `tasks`, which cannot log.
+            let by_trigger = fixture();
+            by_trigger.request();
+            by_trigger.revision("pr_review:exec_1");
+            assert_eq!(by_trigger.db.trace_ended_merge_intents().unwrap(), 1);
+            assert_eq!(by_trigger.db.trace_ended_merge_intents().unwrap(), 0, "logged once");
+
+            // Ended by the engine, and replaced by a new request.
+            let by_engine = fixture();
+            let first = by_engine.request();
+            by_engine
+                .db
+                .end_merge_intent(
+                    &first.id,
+                    &MergeIntentEnd {
+                        status: MERGE_INTENT_NEEDS_REVIEW,
+                        reason: MERGE_INTENT_REASON_NO_DECISION,
+                        detail: Some("Review before merging again: the PR changed.".into()),
+                        decided_head_sha: Some("head-2".into()),
+                    },
+                )
+                .unwrap();
+            by_engine.request();
+            by_engine.request();
+            assert_eq!(by_engine.db.trace_ended_merge_intents().unwrap(), 2);
+            assert_eq!(by_engine.db.trace_ended_merge_intents().unwrap(), 0);
+        }
+        assert_eq!(
+            log.count(&[
+                "merge intent: request ended",
+                MERGE_INTENT_INVALIDATED,
+                MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
+                "the automatic review asked for changes",
+            ]),
+            1
+        );
+        assert_eq!(
+            log.count(&["merge intent: request ended", MERGE_INTENT_REASON_NO_DECISION, "head-2",]),
+            1
+        );
+        assert_eq!(
+            log.count(&[
+                "merge intent: request ended",
+                MERGE_INTENT_SUPERSEDED,
+                MERGE_INTENT_REASON_NEW_REQUEST,
+            ]),
+            1
+        );
+        assert_eq!(log.count(&["merge intent: request ended"]), 3);
+    }
+
+    #[test]
+    fn an_automatic_fix_revision_is_logged_as_keeping_the_request() {
+        let log = crate::test_support::TraceLog::default();
+        {
+            let _capturing = log.install();
+            let f = fixture();
+            f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}no-request"));
+            f.request();
+            f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}attempt-1"));
+            f.revision(&format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}attempt-2"));
+            f.revision("pr_review:exec_1");
+            f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}after-it-ended"));
+        }
+        let kept = "merge intent: request kept; an automatic fix revision started for it";
+        assert_eq!(log.count(&[kept]), 2, "only while a request stands");
+        assert_eq!(log.count(&[kept, "ci-fix:attempt-1"]), 1);
+        assert_eq!(log.count(&[kept, "merge-conflict:attempt-2"]), 1);
+    }
+
+    #[test]
+    fn a_merge_requested_again_is_recorded_against_the_standing_request() {
+        let f = fixture();
+        let intent = f.request();
+        assert_eq!(
+            f.db.record_merge_intent_rearm(&intent.id, "head-2").unwrap(),
+            MergeIntentRearm::Recorded { automatic_merges: 1 }
+        );
+        let standing = f.stored(&intent.id);
+        assert!(standing.is_active(), "the same request, on its next attempt");
+        assert_eq!(
+            standing.approved_head_sha.as_deref(),
+            Some("head-1"),
+            "what the person approved"
+        );
+        assert_eq!(
+            standing.decided_head_sha.as_deref(),
+            Some("head-2"),
+            "what was merged instead"
+        );
+        assert_eq!(standing.automatic_merges, 1);
+        let submitted = f.db.get_active_github_merge_intent(&f.task, PR).unwrap().unwrap();
+        assert_eq!(submitted.head_sha, "head-2");
+        let queued: Option<String> =
+            f.db.connect()
+                .unwrap()
+                .query_row("SELECT merge_queue_state FROM tasks WHERE id = ?1", [&f.task], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+        assert_eq!(queued.as_deref(), Some("queued"), "the card is back in Merging");
+        assert_eq!(f.on_card().unwrap().automatic_merges, 1);
+    }
+
+    #[test]
+    fn a_merge_requested_again_is_not_recorded_for_a_request_that_no_longer_stands() {
+        // The person asked again meanwhile: their request owns the merge.
+        let f = fixture();
+        let first = f.request();
+        let second = f.request();
+        assert_eq!(
+            f.db.record_merge_intent_rearm(&first.id, "head-2").unwrap(),
+            MergeIntentRearm::Superseded
+        );
+        assert_eq!(f.stored(&second.id).automatic_merges, 0);
+        assert!(f.db.get_active_github_merge_intent(&f.task, PR).unwrap().is_none());
+
+        // The request ended meanwhile: nobody is asking for the merge.
+        let f = fixture();
+        let intent = f.request();
+        f.db.park_work_item_as_actor(&f.task, true, Some("later"), "human")
+            .unwrap();
+        assert_eq!(
+            f.db.record_merge_intent_rearm(&intent.id, "head-2").unwrap(),
+            MergeIntentRearm::Ended
+        );
+        assert!(f.db.get_active_github_merge_intent(&f.task, PR).unwrap().is_none());
+        assert_eq!(f.stored(&intent.id).automatic_merges, 0);
+        assert_eq!(
+            f.db.record_merge_intent_rearm("mi_unknown", "head-2").unwrap(),
+            MergeIntentRearm::Ended
+        );
+    }
+
+    impl Fixture {
+        /// A conflict resolution that started from `before`.
+        fn conflict_from(&self, before: &str) -> String {
+            self.db
+                .insert_conflict_resolution(
+                    ConflictResolutionInsertInput::builder()
+                        .product_id(&self.product)
+                        .work_item_id(&self.task)
+                        .pr_url(PR)
+                        .pr_number(42)
+                        .head_branch("feature")
+                        .base_branch("main")
+                        .base_sha_at_trigger(format!("base-{before}"))
+                        .head_sha_before(before)
+                        .build(),
+                )
+                .unwrap()
+                .unwrap()
+                .id
+        }
+
+        /// A PR-branch CI fix that started from `before`.
+        fn ci_fix_from(&self, before: &str) -> String {
+            self.db
+                .insert_ci_remediation(
+                    CiRemediationInsertInput::builder()
+                        .product_id(&self.product)
+                        .work_item_id(&self.task)
+                        .pr_url(PR)
+                        .pr_number(42)
+                        .head_branch("feature")
+                        .head_sha_at_trigger(before)
+                        .attempt_kind("fix")
+                        .consumes_budget(1)
+                        .failed_checks("[]")
+                        .failure_kind("pr_branch_ci")
+                        .build(),
+                )
+                .unwrap()
+                .unwrap()
+                .id
+        }
+    }
+
+    #[test]
+    fn the_head_chain_needs_every_step_from_the_approved_head_to_the_current_one() {
+        let f = fixture();
+        let intent = f.request();
+        let chain = |head: &str| f.db.merge_intent_head_chain(&intent, Some(head)).unwrap();
+        assert_eq!(chain("head-1"), Some(vec!["head-1".to_owned()]), "nothing moved");
+        assert_eq!(chain("head-2"), None, "a move with no fix to account for it");
+
+        // A conflict resolution that failed without pushing accounts for nothing.
+        let failed = f.conflict_from("head-1");
+        f.db.mark_conflict_resolution_failed(&failed, "worker_gave_up").unwrap();
+        assert_eq!(chain("head-9"), None, "an outside push after a failed attempt");
+
+        // Started but never finished: no head was produced either.
+        f.ci_fix_from("head-1");
+        assert_eq!(chain("head-9"), None);
+    }
+
+    #[test]
+    fn a_verified_requeue_hop_is_accounted_for() {
+        let f = fixture();
+        const FROM: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const TO: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const QUEUE: &str = "cccccccccccccccccccccccccccccccccccccccc";
+        let intent = f.db.record_merge_intent(&f.task, PR, Some(FROM)).unwrap();
+        f.db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET created_at = CAST(created_at AS INTEGER) - 2 WHERE id = ?1",
+                [&intent.id],
+            )
+            .unwrap();
+        let intent = f.stored(&intent.id);
+        let ci =
+            f.db.insert_ci_remediation(
+                CiRemediationInsertInput::builder()
+                    .product_id(&f.product)
+                    .work_item_id(&f.task)
+                    .pr_url(PR)
+                    .pr_number(42)
+                    .head_branch("feature")
+                    .head_sha_at_trigger(format!("mq:{FROM}"))
+                    .attempt_kind("fix")
+                    .consumes_budget(1)
+                    .failed_checks(r#"[{"name":"bazel-build-test","target_url":"https://buildkite.com/example/1"}]"#)
+                    .failure_kind("merge_queue_rebounce")
+                    .before_commit_sha(QUEUE)
+                    .build(),
+            )
+            .unwrap()
+            .unwrap();
+        let revision =
+            f.db.create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&f.task)
+                    .description("queue fix")
+                    .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}{}", ci.id))
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        f.db.set_ci_remediation_revision_task_id(&ci.id, &revision.id).unwrap();
+        let execution = crate::test_support::create_ready_chore_execution(&f.db, revision.id.clone());
+        let now = chrono::DateTime::from_timestamp(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64),
+            0,
+        )
+        .unwrap()
+        .to_rfc3339();
+        let payload = RunDoneProposalPayload {
+            outcome: RunDoneOutcome::Delivered,
+            summary: "Verified and requeued".into(),
+            question: None,
+            queue_ci_evidence: Some(
+                QueueCiEvidence::builder()
+                    .main_sha("dddddddddddddddddddddddddddddddddddddddd")
+                    .verified_head_sha(TO)
+                    .queue_sha(QUEUE)
+                    .queue_base_sha("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+                    .runs(vec![QueueCiRun {
+                        check_name: "bazel-build-test".into(),
+                        source_url: "https://buildkite.com/example/1".into(),
+                        command: "bazel test //tools/boss/engine/core:engine_lib_test".into(),
+                        exit_code: 0,
+                        output: "passed".into(),
+                        coverage: "whole job".into(),
+                    }])
+                    .queue_entry_id("MQE_receipt")
+                    .queue_entry_enqueued_at(now)
+                    .build(),
+            ),
+            superseded_by: None,
+        };
+        let applied =
+            f.db.submit_worker_proposal(crate::SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &revision.id,
+                kind: ProposalKind::RunDone,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: "verified-requeue",
+            })
+            .unwrap()
+            .unwrap()
+            .proposal;
+        assert_eq!(
+            applied.state,
+            ProposalState::Applied,
+            "{}",
+            applied.decision_reason.unwrap_or_default()
+        );
+        assert_eq!(
+            f.db.get_ci_remediation(&ci.id)
+                .unwrap()
+                .unwrap()
+                .failure_reason
+                .as_deref(),
+            Some("verified_requeue")
+        );
+        assert_eq!(
+            f.db.merge_intent_head_chain(&intent, Some(TO)).unwrap(),
+            Some(vec![FROM.to_owned(), TO.to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_push_beside_a_successful_fix_is_not_accounted_for() {
+        let f = fixture();
+        let intent = f.request();
+        let conflict = f.conflict_from("head-1");
+        f.db.mark_conflict_resolution_succeeded(&conflict, Some("head-2"))
+            .unwrap();
+        let ci = f.ci_fix_from("head-2");
+        f.db.mark_ci_remediation_succeeded(&ci, Some("head-3")).unwrap();
+        let chain = |head: &str| f.db.merge_intent_head_chain(&intent, Some(head)).unwrap();
+        assert_eq!(
+            chain("head-3"),
+            Some(vec!["head-1".to_owned(), "head-2".to_owned(), "head-3".to_owned()])
+        );
+        assert_eq!(chain("head-2").unwrap().len(), 2, "a shorter prefix is also a chain");
+        assert_eq!(chain("head-4"), None, "someone pushed after the last fix");
+        assert_eq!(f.db.merge_intent_head_chain(&intent, None).unwrap(), None);
+    }
+
+    #[test]
+    fn the_review_clears_a_head_only_with_a_clean_verdict_or_a_no_op_skip() {
+        use crate::{
+            REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+            REVIEW_GATE_OUTCOME_GAVE_UP, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+        };
+        let verdict = |f: &Fixture, head: &str, gate_outcome: &'static str| {
+            let execution =
+                f.db.create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&f.task)
+                        .kind(ExecutionKind::PrReview)
+                        .status(ExecutionStatus::Ready)
+                        .build(),
+                )
+                .unwrap();
+            let conn = f.db.connect().unwrap();
+            WorkDb::insert_review_verdict_in_tx(
+                &conn,
+                &execution.id,
+                &f.task,
+                &ReviewVerdictInput {
+                    head_sha: Some(head.to_owned()),
+                    findings_count: 0,
+                    revision_warranted: false,
+                    gate_outcome,
+                },
+            )
+            .unwrap();
+        };
+        let unchanged = ["head-1".to_owned()];
+        let clearance = |f: &Fixture| f.db.merge_intent_review_clearance(&f.task, Some(&unchanged)).unwrap();
+
+        let f = fixture();
+        assert_eq!(clearance(&f), MergeIntentReviewClearance::NotCleared, "never reviewed");
+        // A verdict for a head the PR has moved past says nothing about this one.
+        verdict(&f, "head-0", REVIEW_GATE_OUTCOME_COMPLETED_CLEAN);
+        assert_eq!(clearance(&f), MergeIntentReviewClearance::NotCleared);
+
+        for (gate_outcome, expected) in [
+            (
+                REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+                MergeIntentReviewClearance::ReviewedClean,
+            ),
+            (
+                REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+                MergeIntentReviewClearance::NothingToReview,
+            ),
+            (
+                REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+                MergeIntentReviewClearance::NotCleared,
+            ),
+            (
+                REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+                MergeIntentReviewClearance::NotCleared,
+            ),
+            (REVIEW_GATE_OUTCOME_GAVE_UP, MergeIntentReviewClearance::NotCleared),
+        ] {
+            let f = fixture();
+            verdict(&f, "head-1", gate_outcome);
+            assert_eq!(clearance(&f), expected, "{gate_outcome}");
+        }
+
+        // Findings at the head are not cleared by a later skip of that head.
+        let f = fixture();
+        verdict(&f, "head-1", REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS);
+        verdict(&f, "head-1", REVIEW_GATE_OUTCOME_SKIPPED_NOOP);
+        assert_eq!(clearance(&f), MergeIntentReviewClearance::NotCleared);
     }
 }

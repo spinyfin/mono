@@ -21,8 +21,15 @@ fn seeded(rows: usize) -> (tempfile::TempDir, WorkDb) {
 }
 
 fn reads_of(db: &WorkDb, work: impl FnOnce(&rusqlite::Connection)) -> HoldReads {
-    // A reader is a new connection with an empty cache, as a bulk RPC gets.
+    // Load the schema in a separate hold so its size cannot change whether
+    // an indexed query crosses the statement tracking floor. Table pages
+    // remain cold, so scans still measure uncached reads.
     let reader = db.reader().unwrap();
+    {
+        let conn = reader.connect().unwrap();
+        conn.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+    }
     let conn = reader.connect().unwrap();
     let id = unsafe { conn.handle() } as usize;
     work(&conn);

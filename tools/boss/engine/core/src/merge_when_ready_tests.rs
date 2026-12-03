@@ -3,6 +3,39 @@ use crate::work::{ConflictResolutionInsertInput, PendingMergeCheck, WorkDb, Work
 use boss_execution_contracts::NoopExecutionPublisher;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Real `gh` failure output, whatever the transport, is "no answer"; a
+/// refusal is GitHub's answer.
+#[test]
+fn gh_output_with_no_answer_is_told_apart_from_a_refusal() {
+    for unanswered in [
+        "error connecting to api.github.com",
+        "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host",
+        "error connecting to api.github.com: no such host",
+        "dial tcp: lookup api.github.com: temporary failure in name resolution",
+        "Post \"https://api.github.com/graphql\": net/http: TLS handshake timeout",
+        "HTTP 502: Bad Gateway (https://api.github.com/graphql)",
+        "HTTP 503: Service Unavailable",
+        "GraphQL: API rate limit already exceeded for user ID 1",
+    ] {
+        assert!(is_transient_gh_failure(unanswered), "{unanswered}");
+        assert!(
+            matches!(merge_failure_from_gh_output(unanswered), MergeFailure::NotAnswered(_)),
+            "{unanswered} must be NotAnswered"
+        );
+    }
+    for answered in [
+        "Pull request is not mergeable: the base branch policy prohibits the merge",
+        "GraphQL: Head branch was modified. Review and try the merge again.",
+        "Pull request #1 is closed",
+    ] {
+        assert!(!is_transient_gh_failure(answered), "{answered}");
+        assert!(
+            !matches!(merge_failure_from_gh_output(answered), MergeFailure::NotAnswered(_)),
+            "{answered} must not be NotAnswered"
+        );
+    }
+}
+
 struct ResumeExecutor {
     calls: AtomicUsize,
     disarms: AtomicUsize,

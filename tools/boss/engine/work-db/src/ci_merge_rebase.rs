@@ -160,11 +160,12 @@ impl WorkDb {
             return Ok(false);
         }
         crate::merge_conflict_merging::forget_confirmed_for_intents(&tx, work_item_id, "active")?;
-        tx.execute(
+        let disarm_queued = tx.execute(
             "UPDATE github_merge_intents SET status = ?3
               WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
             params![work_item_id, pr_url, crate::merge_conflict_merging::DISARM_PENDING],
-        )?;
+        )? > 0;
+        crate::merge_conflict_merging::trace_attempt_stopped(&tx, work_item_id, reason, disarm_queued)?;
         crate::trunk_merge_intents::mark_active_trunk_intent_withdraw_in_tx(&tx, work_item_id)?;
         let paused = format!("Merge paused: {reason}");
         let detail = serde_json::json!({
