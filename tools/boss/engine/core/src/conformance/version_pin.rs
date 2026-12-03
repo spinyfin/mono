@@ -921,7 +921,7 @@ fn claude_lean_spawn_satisfies_flag_contract() {
         CLAUDE_BASE_DISALLOWED_TOOLS, CLAUDE_LEAN_EXTRA_DISALLOWED_TOOLS, CLAUDE_LEAN_SETTING_SOURCES,
         claude_spawn_args,
     };
-    use crate::driver::{CLAUDE_WORKER_AUTO_COMPACT_WINDOW, ClaudeDriver, LaunchOptions, SpawnRequest};
+    use crate::driver::{ClaudeDriver, LaunchOptions, SpawnRequest};
     use std::path::Path;
 
     let settings = Path::new("/tmp/boss-worker-settings/contract.json");
@@ -934,7 +934,6 @@ fn claude_lean_spawn_satisfies_flag_contract() {
         run_id: None,
     };
     let options = LaunchOptions {
-        auto_compact_window: Some(CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
         lean_environment: true,
         ..LaunchOptions::default()
     };
@@ -943,6 +942,11 @@ fn claude_lean_spawn_satisfies_flag_contract() {
 
     assert!(args.iter().any(|a| a == "--disable-slash-commands"));
     assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "--autocompact" && w[1] == crate::driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
+        "lean launch must still auto-compact; got {args:?}"
+    );
     assert!(
         args.windows(2)
             .any(|w| w[0] == "--setting-sources" && w[1] == CLAUDE_LEAN_SETTING_SOURCES),
@@ -1019,7 +1023,7 @@ fn claude_flag_probe_classifier_fails_loudly_on_rejected_flags() {
 #[test]
 fn installed_claude_accepts_lean_launch_flags_when_present() {
     use crate::driver::claude::claude_spawn_args;
-    use crate::driver::{CLAUDE_WORKER_AUTO_COMPACT_WINDOW, LaunchOptions, SpawnRequest};
+    use crate::driver::{LaunchOptions, SpawnRequest};
     use std::process::Stdio;
 
     let require = require_claude_cli();
@@ -1104,7 +1108,6 @@ fn installed_claude_accepts_lean_launch_flags_when_present() {
                 run_id: None,
             },
             LaunchOptions {
-                auto_compact_window: Some(CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
                 lean_environment: true,
                 ..LaunchOptions::default()
             },

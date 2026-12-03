@@ -11,8 +11,9 @@ use boss_engine_structured_output::fallback::FallbackCandidate;
 use boss_protocol::{NormalizeError, WorkerEvent};
 
 use super::{
-    AgentDriver, CapabilitySet, DriverDescriptor, DriverRuntimeState, ModelMenu, PermissionArtifacts, PermissionInput,
-    PostHocInterceptionFn, ProgressFidelity, ProgressIngress, ProgressObservationConfig, SpawnPlan, SpawnRequest,
+    AgentDriver, CapabilitySet, DriverDescriptor, DriverRuntimeState, HookWiringDestination, ModelMenu,
+    PermissionArtifacts, PermissionInput, PostHocInterceptionFn, ProgressFidelity, ProgressIngress,
+    ProgressIngressKind, ProgressObservationConfig, ProgressObservationWiring, SpawnPlan, SpawnRequest,
     ToolUseInterceptionConfig, ToolUseInterceptionWiring, TurnEnd, WorkerErrorClass, WorkerProcessLifetime,
 };
 
@@ -428,12 +429,20 @@ pub fn stub_descriptor() -> DriverDescriptor {
 /// exercise a downstream crate's `AbsenceDisposition::Degrade` dispatch
 /// for [`super::Capability::ToolUseInterception`] without a second real
 /// driver implementation.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub struct StubDriver {
     pub descriptor: DriverDescriptor,
     pub caps: CapabilitySet,
     pub post_hoc_interception_fn: Option<PostHocInterceptionFn>,
+    #[builder(default = WorkerProcessLifetime::Persistent)]
     pub worker_process_lifetime: WorkerProcessLifetime,
+    #[builder(default = ProgressFidelity::Minimal)]
     pub progress_fidelity: ProgressFidelity,
+    #[builder(default)]
+    pub remote_spawn_host_independent: bool,
+    #[builder(default)]
+    pub hooks_in_worker_settings: bool,
 }
 
 impl StubDriver {
@@ -446,6 +455,8 @@ impl StubDriver {
             // Minimal: call-site cutover tests that seed live state from a
             // stub don't need a Claude-shaped cadence.
             progress_fidelity: ProgressFidelity::Minimal,
+            remote_spawn_host_independent: false,
+            hooks_in_worker_settings: false,
         }
     }
 
@@ -469,6 +480,21 @@ impl StubDriver {
     /// Rich-progress dispatch gate use `ProgressFidelity::Rich`.
     pub fn with_progress_fidelity(mut self, fidelity: ProgressFidelity) -> Self {
         self.progress_fidelity = fidelity;
+        self
+    }
+
+    /// Chainable: declare the stub's spawn plan as host-independent so remote
+    /// composition can accept it. Defaults to `false`, matching the trait.
+    pub fn with_remote_spawn_host_independent(mut self, independent: bool) -> Self {
+        self.remote_spawn_host_independent = independent;
+        self
+    }
+
+    /// Chainable: wire progress hooks into the worker settings file so the
+    /// remote observability gate treats the stub like Claude. Defaults to
+    /// `false` (byte-stream ingress).
+    pub fn with_hooks_in_worker_settings(mut self, hooks: bool) -> Self {
+        self.hooks_in_worker_settings = hooks;
         self
     }
 }
@@ -512,12 +538,26 @@ impl AgentDriver for StubDriver {
         self.progress_fidelity
     }
     fn progress_ingress_kind(&self) -> crate::ProgressIngressKind {
-        crate::ProgressIngressKind::StdoutJsonl
+        if self.hooks_in_worker_settings {
+            ProgressIngressKind::HookCallback
+        } else {
+            ProgressIngressKind::StdoutJsonl
+        }
     }
     fn progress_observation_wiring(&self, _: &ProgressObservationConfig) -> ProgressIngress {
-        // No hooks: a StdoutJsonl-shaped ingress. `write_workspace_files`
-        // / settings rendering tolerate an empty hooks map.
-        ProgressIngress::StdoutJsonl
+        if self.hooks_in_worker_settings {
+            ProgressIngress::HookCallback(ProgressObservationWiring {
+                hooks: serde_json::Map::new(),
+                destination: HookWiringDestination::WorkerSettingsFile,
+            })
+        } else {
+            // No hooks: a StdoutJsonl-shaped ingress. `write_workspace_files`
+            // / settings rendering tolerate an empty hooks map.
+            ProgressIngress::StdoutJsonl
+        }
+    }
+    fn remote_spawn_host_independent(&self) -> bool {
+        self.remote_spawn_host_independent
     }
     fn normalize_progress_event(&self, _: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
         unimplemented!()

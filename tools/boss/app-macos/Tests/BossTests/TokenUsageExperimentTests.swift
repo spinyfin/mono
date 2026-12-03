@@ -110,7 +110,7 @@ final class TokenUsageExperimentTests: XCTestCase {
                     "held_by": NSNull(),
                 ],
                 [
-                    "key": "worker_autocompact",
+                    "key": "claude_lean_environment",
                     "state": "off",
                     "lane": NSNull(),
                     "splits": true,
@@ -209,7 +209,7 @@ final class TokenUsageExperimentTests: XCTestCase {
 
         let report = try XCTUnwrap(ExperimentOutcomesReport.parse(json))
         XCTAssertTrue(report.masterSwitchOn)
-        XCTAssertEqual(report.experiments.map(\.key), ["batched_search", "worker_autocompact"])
+        XCTAssertEqual(report.experiments.map(\.key), ["batched_search", "claude_lean_environment"])
         XCTAssertEqual(report.experiments[0].state, "split")
         XCTAssertEqual(report.experiments[0].lane, "worker_prompt")
         XCTAssertEqual(report.outcomes.experiment, "batched_search")
@@ -750,19 +750,21 @@ final class TokenUsageExperimentTests: XCTestCase {
         let options = ExperimentComparisonBuilder.pickerOptions(
             registered: [
                 ExperimentListEntry(key: "batched_search", state: "split"),
-                ExperimentListEntry(key: "worker_autocompact", state: "off"),
+                ExperimentListEntry(key: "claude_lean_environment", state: "off"),
             ],
             observed: [
                 UsageObservedExperiment(experiment: "batched_search", arms: []),
+                UsageObservedExperiment(experiment: "worker_autocompact", arms: []),
                 UsageObservedExperiment(experiment: "retired_exp", arms: []),
             ]
         )
         XCTAssertEqual(
             options.map(\.target),
-            [.experiment("batched_search"), .experiment("worker_autocompact"), .experiment("retired_exp"), .sol]
+            [.experiment("batched_search"), .experiment("claude_lean_environment"), .experiment("retired_exp"), .experiment("worker_autocompact"), .sol]
         )
         XCTAssertEqual(options[2].label, "retired_exp (historical)")
-        XCTAssertEqual(options[3].label, "Sol vs Astra (Codex)")
+        XCTAssertEqual(options[3].label, "worker_autocompact (historical)")
+        XCTAssertEqual(options[4].label, "Sol vs Astra (Codex)")
     }
 
     func testNavigationTransitionsForDrillDownAndOverTimeTrend() {

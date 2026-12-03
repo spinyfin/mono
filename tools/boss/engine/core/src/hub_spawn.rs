@@ -26,7 +26,8 @@ use crate::driver::{DriverRegistry, EnvDirective};
 use crate::runner::compose_worker_spawn;
 use crate::work::{WorkDb, WorkExecution, WorkItem};
 use crate::worker_setup::{
-    WorkerSetupInput, render_remote_settings_json, worker_boss_invocation, worker_kind_for_execution,
+    WorkerSetupInput, render_remote_settings_json, with_compact_instructions_for_driver, worker_boss_invocation,
+    worker_kind_for_execution,
 };
 
 /// Shim binary name resolved on the remote PATH by both the SSH and spoke
@@ -65,6 +66,9 @@ pub struct ComposeRemoteSpawn<'a> {
     pub lease_id: &'a str,
     pub workspace_id: &'a str,
     pub opts: WorkerSpawnOpts,
+    /// Registry used to resolve the composed driver for remote eligibility
+    /// and agent-rules. `None` uses [`crate::driver::DriverRegistry::default`].
+    pub driver_registry: Option<&'a crate::driver::DriverRegistry>,
 }
 
 /// Why an execution kind cannot yet run on a spoke. The kinds listed here are
@@ -122,6 +126,7 @@ pub async fn compose_remote_spawn(request: ComposeRemoteSpawn<'_>) -> Result<Spa
         lease_id,
         workspace_id,
         mut opts,
+        driver_registry,
     } = request;
     if !events_socket_path.is_absolute() {
         bail!("spoke events socket must be absolute");
@@ -168,6 +173,7 @@ pub async fn compose_remote_spawn(request: ComposeRemoteSpawn<'_>) -> Result<Spa
             .opts(opts)
             .prompt_text(composed.prompt_text)
             .maybe_embedded_output_path(composed.embedded_output_path.as_deref())
+            .maybe_driver_registry(driver_registry)
             .build(),
     )?;
 
@@ -211,13 +217,16 @@ pub async fn compose_remote_spawn(request: ComposeRemoteSpawn<'_>) -> Result<Spa
         structured_output_kind,
         pr_url_output,
         permission_mode: settings_input.worker_kind.forced_permission_mode().map(str::to_owned),
-        agent_rules: Some(crate::worker_setup::render_claude_md_with_invocation(
-            &settings_input,
-            // Remote workspace: no REPOBIN.toml to read and no CHECKLEFT_BIN
-            // export, so the repo-neutral checkleft instruction applies.
-            &driver.agent_rules_preamble(false),
-            driver.descriptor().config_dir,
-            worker_boss_invocation(driver.descriptor().name, &settings_input.worker_kind),
+        agent_rules: Some(with_compact_instructions_for_driver(
+            crate::worker_setup::render_claude_md_with_invocation(
+                &settings_input,
+                // Remote workspace: no REPOBIN.toml to read and no CHECKLEFT_BIN
+                // export, so the repo-neutral checkleft instruction applies.
+                &driver.agent_rules_preamble(false),
+                driver.descriptor().config_dir,
+                worker_boss_invocation(driver.descriptor().name, &settings_input.worker_kind),
+            ),
+            driver.descriptor().name,
         )),
         ..Default::default()
     };
@@ -277,6 +286,9 @@ pub(crate) struct RemoteLaunchInput<'a> {
     pub opts: WorkerSpawnOpts,
     pub prompt_text: String,
     pub embedded_output_path: Option<&'a str>,
+    /// Registry used to resolve `driver_slug`. `None` uses
+    /// [`crate::driver::DriverRegistry::default`].
+    pub driver_registry: Option<&'a crate::driver::DriverRegistry>,
 }
 
 /// Shared prompt relocation, remote eligibility and driver settings policy.
@@ -294,6 +306,7 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         opts,
         prompt_text,
         embedded_output_path,
+        driver_registry,
     } = input;
     let mut prompt_text = prompt_text;
     if let Some(local_path) = embedded_output_path {
@@ -312,7 +325,15 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
     );
     prompt_text = prompt_text.replace(&pr_url_path, "$BOSS_PR_URL_OUTPUT");
 
-    let driver = DriverRegistry::default()
+    let registry_owned;
+    let registry = match driver_registry {
+        Some(registry) => registry,
+        None => {
+            registry_owned = DriverRegistry::default();
+            &registry_owned
+        }
+    };
+    let driver = registry
         .require(driver_slug)
         .map_err(|err| anyhow::anyhow!("remote spawn: {err}"))?;
     crate::host_adapter::reject_host_local_remote_spawn_plan(driver.as_ref(), driver_slug, host)?;
@@ -447,7 +468,12 @@ mod tests {
                 None => {
                     let spawn = result.unwrap();
                     assert_eq!(spawn.permission_mode.as_deref(), Some("dontAsk"));
-                    assert!(!spawn.agent_rules.as_deref().unwrap().is_empty());
+                    let rules = spawn.agent_rules.as_deref().unwrap();
+                    assert!(!rules.is_empty());
+                    assert!(
+                        rules.contains(crate::worker_setup::COMPACT_INSTRUCTIONS_HEADING),
+                        "{kind:?}"
+                    );
                     assert!(
                         spawn
                             .required_features
@@ -509,6 +535,7 @@ mod tests {
             cube_change_id: None,
             lease_id: "lease-1",
             workspace_id: "ws-1",
+            driver_registry: None,
             opts: opts(None),
         })
         .await
@@ -544,6 +571,7 @@ mod tests {
             cube_change_id: None,
             lease_id: "lease-1",
             workspace_id: "ws-1",
+            driver_registry: None,
             opts: opts(Some(true)),
         })
         .await
@@ -570,6 +598,7 @@ mod tests {
             cube_change_id: None,
             lease_id: "lease-1",
             workspace_id: "ws-1",
+            driver_registry: None,
             opts: opts(Some(false)),
         })
         .await
@@ -642,6 +671,7 @@ mod tests {
             cube_change_id: None,
             lease_id: "lease-1",
             workspace_id: "ws-1",
+            driver_registry: None,
             opts: opts(Some(true)),
         })
         .await
@@ -692,6 +722,52 @@ mod tests {
                 .all(|env| env.name != "ANTHROPIC_API_KEY" && env.name != "BOSS_EVENTS_SOCKET"),
             "credential or hub events env leaked: {:?}",
             spawn.env
+        );
+    }
+
+    #[tokio::test]
+    async fn compose_remote_spawn_omits_compact_instructions_for_non_claude_drivers() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (db, execution, mut item) = chore_fixture(workspace.path());
+        if let WorkItem::Chore(task) = &mut item {
+            task.driver = Some("codex".into());
+        }
+        // Codex is a supported driver, but its production spawn plan is
+        // host-local. A remote-eligible stub registered under the same slug
+        // lets compose_remote_spawn finish so the agent-rules call site can
+        // be asserted against a non-Claude driver_id.
+        let mut descriptor = crate::driver::test_support::stub_descriptor();
+        descriptor.name = "codex";
+        let stub = crate::driver::test_support::StubDriver::new(
+            descriptor,
+            crate::driver::CapabilitySet::new([crate::driver::Capability::Spawn]),
+        )
+        .with_remote_spawn_host_independent(true)
+        .with_hooks_in_worker_settings(true);
+        let registry = crate::driver::DriverRegistry::default().with_driver("codex", std::sync::Arc::new(stub));
+        let spawn = compose_remote_spawn(
+            ComposeRemoteSpawn::builder()
+                .db(&db)
+                .worker_id("worker-1")
+                .host_id("spoke-1")
+                .execution(&execution)
+                .item(&item)
+                .workspace_path(workspace.path())
+                .events_socket_path(Path::new("/spoke/run/events.sock"))
+                .lease_id("lease-1")
+                .workspace_id("ws-1")
+                .opts(opts(Some(true)))
+                .driver_registry(&registry)
+                .build(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spawn.driver_id, "codex");
+        let rules = spawn.agent_rules.as_deref().unwrap();
+        assert!(!rules.is_empty());
+        assert!(
+            !rules.contains(crate::worker_setup::COMPACT_INSTRUCTIONS_HEADING),
+            "non-Claude remote agent rules must omit compact instructions"
         );
     }
 

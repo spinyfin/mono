@@ -11,7 +11,9 @@
 //! - **Later run of an execution that recorded arms.** The stored set is reused,
 //!   so the record stays true across a retry, with one change: a key whose
 //!   experiment is no longer running becomes `stopped`, whichever arm it held,
-//!   and is not treated. A key that started after the first launch is not added.
+//!   and is not treated. A retired (adopted or dropped) experiment's key keeps
+//!   its recorded arm because that arm is history, not a stopped experiment.
+//!   A key that started after the first launch is not added.
 //! - **Later run of an execution that recorded no arms** (it launched before the
 //!   column existed). Nothing is treated and nothing is added: a run that cannot
 //!   be recorded must not be changed.
@@ -133,13 +135,14 @@ fn draw_arms(flags: &FeatureFlagsStore, work_db: &WorkDb, execution: &WorkExecut
 mod tests {
     use super::*;
     use crate::feature_flags::{
-        ExperimentArm, TOKEN_EXPERIMENTS_FLAG, WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT,
+        CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm,
+        TOKEN_EXPERIMENTS_FLAG,
     };
     use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
     use crate::work::ExecutionLaunchRecord;
     use tempfile::TempDir;
 
-    const KEY: &str = WORKER_AUTOCOMPACT_EXPERIMENT;
+    const KEY: &str = CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT;
 
     fn flags() -> (TempDir, FeatureFlagsStore) {
         let dir = TempDir::new().unwrap();
@@ -182,6 +185,21 @@ mod tests {
     }
 
     #[test]
+    fn a_later_run_keeps_a_retired_experiments_recorded_arm() {
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        let execution = execution(&db);
+        let recorded: ExperimentArmSet = [("worker_autocompact", ExperimentArm::Control)].into_iter().collect();
+        launch(&db, &execution, &recorded);
+        let arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+        assert_eq!(arms.get("worker_autocompact"), Some(ExperimentArm::Control));
+        assert_eq!(
+            stored(&db, &execution).get("worker_autocompact"),
+            Some(ExperimentArm::Control)
+        );
+    }
+
+    #[test]
     fn nothing_is_drawn_while_every_experiment_is_off() {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
@@ -207,7 +225,7 @@ mod tests {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
         flags.set(KEY, true).unwrap();
-        flags.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         for _ in 0..8 {
             let arms = resolve_launch_experiment_arms(&flags, &db, &execution(&db));
             assert_eq!(arms.get(KEY), Some(ExperimentArm::Treatment));
@@ -233,10 +251,10 @@ mod tests {
         launch(&db, &execution, &first);
 
         // Every family treated now, which would flip a control execution.
-        flags.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         assert_eq!(resolve_launch_experiment_arms(&flags, &db, &execution), first);
         // And with the split back on.
-        flags.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, true).unwrap();
+        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, true).unwrap();
         assert_eq!(resolve_launch_experiment_arms(&flags, &db, &execution), first);
     }
 
@@ -250,7 +268,7 @@ mod tests {
         launch(&db, &execution, &first);
 
         flags.set(KEY, true).unwrap();
-        flags.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         let later = resolve_launch_experiment_arms(&flags, &db, &execution);
         assert!(later.is_empty());
         assert!(!later.is_treated(KEY));
@@ -261,7 +279,7 @@ mod tests {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
         flags.set(KEY, true).unwrap();
-        flags.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         let execution = execution(&db);
         // Launched before arms existed: the four-argument writer records none.
         db.record_execution_launch_config(&execution.id, "claude", "opus", None)
@@ -354,7 +372,7 @@ mod tests {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
         flags.set(KEY, true).unwrap();
-        flags.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         let execution = execution(&db);
         launch(&db, &execution, &ExperimentArmSet::new());
         db.connect()

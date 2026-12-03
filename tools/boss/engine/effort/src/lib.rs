@@ -1473,7 +1473,7 @@ mod tests {
         let cfg = resolve_spawn_config(&SpawnResolutionInput::builder().build()).unwrap();
         assert_eq!(
             cfg.claude_invocation(false, None),
-            "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion --permission-mode auto\n",
+            "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion --permission-mode auto --autocompact 200k\n",
         );
     }
 
@@ -1510,7 +1510,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             cfg.claude_invocation(false, None),
-            "python3 -I .claude/initial-prompt.py claude --model sonnet --effort low --disallowedTools=AskUserQuestion --dangerously-skip-permissions\n",
+            "python3 -I .claude/initial-prompt.py claude --model sonnet --effort low --disallowedTools=AskUserQuestion --dangerously-skip-permissions --autocompact 200k\n",
         );
     }
 
@@ -1526,7 +1526,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             cfg.claude_invocation(false, None),
-            "python3 -I .claude/initial-prompt.py claude --model opus --effort high --disallowedTools=AskUserQuestion --permission-mode auto\n",
+            "python3 -I .claude/initial-prompt.py claude --model opus --effort high --disallowedTools=AskUserQuestion --permission-mode auto --autocompact 200k\n",
         );
     }
 

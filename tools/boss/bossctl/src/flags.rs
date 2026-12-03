@@ -544,18 +544,26 @@ mod tests {
     #[test]
     fn change_output_names_the_transition_and_the_experiment_state() {
         let flags = |enabled: bool, overridden: bool| -> Vec<FeatureFlagSnapshot> {
-            ["token_experiments", "worker_autocompact", "worker_autocompact_ab_split"]
-                .iter()
-                .map(|name| FeatureFlagSnapshot {
-                    name: (*name).to_owned(),
-                    description: String::new(),
-                    category: "experiments".to_owned(),
-                    default_enabled: *name != "worker_autocompact",
-                    enabled: if *name == "worker_autocompact" { enabled } else { true },
-                    capability_present: None,
-                    overridden: overridden && *name == "worker_autocompact",
-                })
-                .collect()
+            [
+                "token_experiments",
+                "claude_lean_environment",
+                "claude_lean_environment_ab_split",
+            ]
+            .iter()
+            .map(|name| FeatureFlagSnapshot {
+                name: (*name).to_owned(),
+                description: String::new(),
+                category: "experiments".to_owned(),
+                default_enabled: *name != "claude_lean_environment",
+                enabled: if *name == "claude_lean_environment" {
+                    enabled
+                } else {
+                    true
+                },
+                capability_present: None,
+                overridden: overridden && *name == "claude_lean_environment",
+            })
+            .collect()
         };
         let before = flags(false, false).remove(1);
         let after_flags = flags(true, true);
@@ -565,10 +573,13 @@ mod tests {
         };
         let text = render_change(&before, &after, false).unwrap();
         assert!(
-            text.contains("worker_autocompact: off -> on (default off, set)"),
+            text.contains("claude_lean_environment: off -> on (default off, set)"),
             "{text}"
         );
-        assert!(text.contains("experiment worker_autocompact is now: split"), "{text}");
+        assert!(
+            text.contains("experiment claude_lean_environment is now: split"),
+            "{text}"
+        );
         let value: serde_json::Value = serde_json::from_str(&render_change(&before, &after, true).unwrap()).unwrap();
         assert_eq!(value["previous"], false);
         assert_eq!(value["enabled"], true);

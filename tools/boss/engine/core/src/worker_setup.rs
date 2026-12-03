@@ -102,7 +102,7 @@ pub(crate) use crate::driver::ProgressObservationWiring;
 
 pub use boss_execution_runner::worker_setup::{
     COMPACT_INSTRUCTIONS_HEADING, WorkerKind, WorkerSetupInput, render_claude_md, render_claude_md_with_invocation,
-    with_compact_instructions, worker_boss_invocation, worker_kind_for_execution,
+    with_compact_instructions, with_compact_instructions_for_driver, worker_boss_invocation, worker_kind_for_execution,
 };
 
 /// Whether the worker settings should install the engine-data-dir
@@ -1307,7 +1307,7 @@ pub fn write_workspace_files(
 }
 
 /// [`write_workspace_files`] with the launch knobs the runner resolved
-/// from the arm set. Default options keep today's worker rules.
+/// from the arm set. Claude workers always receive compact instructions.
 pub fn write_workspace_files_with_options(
     input: &WorkerSetupInput,
     driver: &dyn crate::driver::AgentDriver,
@@ -1347,15 +1347,15 @@ pub fn write_workspace_files_with_options(
     let checkleft_pinned =
         boss_engine_worker_bin::environment::workspace_declares_repo_tool(&input.workspace_path, "checkleft");
     let preamble = driver.agent_rules_preamble_with_options(checkleft_pinned, options);
-    let mut rules = render_claude_md_with_invocation(
-        input,
-        &preamble,
-        descriptor.config_dir,
-        worker_boss_invocation(descriptor.name, &input.worker_kind),
+    let rules = with_compact_instructions_for_driver(
+        render_claude_md_with_invocation(
+            input,
+            &preamble,
+            descriptor.config_dir,
+            worker_boss_invocation(descriptor.name, &input.worker_kind),
+        ),
+        descriptor.name,
     );
-    if options.auto_compact_window.is_some() {
-        rules = with_compact_instructions(rules);
-    }
     std::fs::write(&agent_rules_path, rules)?;
     std::fs::write(&gitignore_path, driver.config_dir_gitignore())?;
 

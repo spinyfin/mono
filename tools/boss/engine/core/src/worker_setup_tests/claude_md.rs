@@ -651,7 +651,7 @@ fn compact_instructions_keep_the_named_parts_and_are_the_only_difference() {
     let treated = with_compact_instructions(untreated.clone());
     assert!(
         !untreated.contains(COMPACT_INSTRUCTIONS_HEADING),
-        "control worker rules must not carry compact instructions"
+        "the kind-specific renderer leaves compact instructions to the write path"
     );
     assert_eq!(
         with_compact_instructions(treated.clone()),
@@ -689,6 +689,13 @@ fn compact_instructions_keep_the_named_parts_and_are_the_only_difference() {
 }
 
 #[test]
+fn compact_instructions_are_added_for_claude_only() {
+    let rules = "# rules\n".to_owned();
+    assert!(with_compact_instructions_for_driver(rules.clone(), "claude").contains(COMPACT_INSTRUCTIONS_HEADING));
+    assert_eq!(with_compact_instructions_for_driver(rules.clone(), "codex"), rules);
+}
+
+#[test]
 fn compact_instructions_apply_to_every_worker_kind() {
     for kind in [
         WorkerKind::Standard,
@@ -704,11 +711,11 @@ fn compact_instructions_apply_to_every_worker_kind() {
         let treated = with_compact_instructions(untreated.clone());
         assert!(
             treated.contains(COMPACT_INSTRUCTIONS_HEADING),
-            "{kind:?} must carry compact instructions when treated"
+            "{kind:?} must carry compact instructions"
         );
         assert!(
             !untreated.contains(COMPACT_INSTRUCTIONS_HEADING),
-            "{kind:?} control rules must not"
+            "{kind:?} kind-specific renderer must leave compact instructions to the write path"
         );
     }
 }

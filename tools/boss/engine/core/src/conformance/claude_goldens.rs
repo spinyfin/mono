@@ -14,9 +14,7 @@
 
 use std::path::PathBuf;
 
-use crate::driver::{
-    AgentDriver, CLAUDE_WORKER_AUTO_COMPACT_WINDOW, ClaudeDriver, EnvDirective, LaunchOptions, SpawnRequest,
-};
+use crate::driver::{AgentDriver, ClaudeDriver, EnvDirective, LaunchOptions, SpawnRequest};
 use crate::worker_setup::{
     WorkerKind, WorkerSetupInput, render_claude_md, render_settings_json, render_settings_json_with_options,
 };
@@ -125,8 +123,8 @@ fn golden_spawn_line_opus_with_settings() {
     );
     assert_eq!(
         plan.command,
-        "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json'\n",
-        "Opus + settings spawn line must match the pre-refactor contract byte-for-byte",
+        "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json' --autocompact 200k\n",
+        "Opus + settings spawn line must pass --autocompact 200k by default",
     );
 }
 
@@ -142,7 +140,7 @@ fn golden_spawn_line_sonnet_skip_permissions() {
     });
     assert_eq!(
         plan.command,
-        "python3 -I .claude/initial-prompt.py claude --model sonnet --effort low --disallowedTools=AskUserQuestion --dangerously-skip-permissions\n",
+        "python3 -I .claude/initial-prompt.py claude --model sonnet --effort low --disallowedTools=AskUserQuestion --dangerously-skip-permissions --autocompact 200k\n",
     );
 }
 
@@ -158,7 +156,7 @@ fn golden_spawn_line_sonnet_corp_auto_mode() {
     });
     assert_eq!(
         plan.command,
-        "python3 -I .claude/initial-prompt.py claude --model sonnet --effort high --disallowedTools=AskUserQuestion --permission-mode auto\n",
+        "python3 -I .claude/initial-prompt.py claude --model sonnet --effort high --disallowedTools=AskUserQuestion --permission-mode auto --autocompact 200k\n",
     );
 }
 
@@ -174,7 +172,7 @@ fn golden_spawn_line_dont_ask_override() {
     });
     assert_eq!(
         plan.command,
-        "python3 -I .claude/initial-prompt.py claude --model sonnet --disallowedTools=AskUserQuestion --permission-mode dontAsk\n",
+        "python3 -I .claude/initial-prompt.py claude --model sonnet --disallowedTools=AskUserQuestion --permission-mode dontAsk --autocompact 200k\n",
     );
 }
 
@@ -194,31 +192,25 @@ fn golden_spawn_line_opus_with_settings_is_unchanged_under_default_launch_option
         ClaudeDriver
             .spawn_invocation_with_options(request, &LaunchOptions::default())
             .command,
-        "default launch options must keep the control spawn line byte-for-byte",
+        "default launch options must keep the spawn line byte-for-byte, including auto-compact",
     );
 }
 
 #[test]
-fn golden_spawn_line_opus_with_autocompact() {
+fn golden_spawn_line_opus_includes_autocompact_with_no_flag() {
     let settings = PathBuf::from("/tmp/boss-worker-settings/mono-agent-007.json");
-    let plan = ClaudeDriver.spawn_invocation_with_options(
-        SpawnRequest {
-            model: "opus",
-            effort: None,
-            settings_path: Some(settings.as_path()),
-            non_opus_auto_mode: false,
-            permission_mode_override: None,
-            run_id: None,
-        },
-        &LaunchOptions {
-            auto_compact_window: Some(CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
-            ..LaunchOptions::default()
-        },
-    );
+    let plan = ClaudeDriver.spawn_invocation(SpawnRequest {
+        model: "opus",
+        effort: None,
+        settings_path: Some(settings.as_path()),
+        non_opus_auto_mode: false,
+        permission_mode_override: None,
+        run_id: None,
+    });
     assert_eq!(
         plan.command,
         "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json' --autocompact 200k\n",
-        "treated Claude spawn line must pass --autocompact 200k",
+        "Claude spawn line must pass --autocompact 200k with no experiment flag",
     );
 }
 
@@ -246,8 +238,8 @@ fn golden_spawn_line_opus_with_lean_environment() {
     );
     assert_eq!(
         plan.command,
-        "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion,Artifact,Workflow,ScheduleWakeup,SendFeedback,ReportFindings --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json' --disable-slash-commands --strict-mcp-config --setting-sources project,local\n",
-        "treated lean Claude spawn line must pin the exact lean flags and preserve --settings",
+        "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion,Artifact,Workflow,ScheduleWakeup,SendFeedback,ReportFindings --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json' --disable-slash-commands --strict-mcp-config --setting-sources project,local --autocompact 200k\n",
+        "treated lean Claude spawn line must pin the exact lean flags, preserve --settings, and auto-compact",
     );
     assert!(!plan.command.contains("--bare"));
     assert!(!plan.command.contains("--safe-mode"));
@@ -266,7 +258,6 @@ fn golden_spawn_line_opus_with_lean_environment_and_autocompact() {
             run_id: None,
         },
         &LaunchOptions {
-            auto_compact_window: Some(CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
             lean_environment: true,
             ..LaunchOptions::default()
         },
@@ -274,7 +265,7 @@ fn golden_spawn_line_opus_with_lean_environment_and_autocompact() {
     assert_eq!(
         plan.command,
         "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion,Artifact,Workflow,ScheduleWakeup,SendFeedback,ReportFindings --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json' --disable-slash-commands --strict-mcp-config --setting-sources project,local --autocompact 200k\n",
-        "lean_environment and worker_autocompact must compose cleanly on the treated launch line",
+        "lean_environment must compose with permanent auto-compact on the treated launch line",
     );
 }
 
@@ -430,7 +421,7 @@ fn golden_claude_md_standard_worker() {
     );
     assert!(
         !rendered.contains(crate::worker_setup::COMPACT_INSTRUCTIONS_HEADING),
-        "control worker rules must not carry compact instructions",
+        "the kind-specific renderer leaves compact instructions to the write path",
     );
 }
 

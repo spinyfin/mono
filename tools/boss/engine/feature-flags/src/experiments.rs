@@ -48,22 +48,10 @@ pub const TREATMENT_BUCKET_LIMIT: u8 = 50;
 /// `boss cost experiment batched_search`.
 pub const BATCHED_SEARCH_EXPERIMENT: &str = "batched_search";
 
-/// Experiments that ran and were dropped. They are not in [`EXPERIMENTS`],
-/// hold no lane, and have no flags. Their recorded arms still read.
-pub const RETIRED_EXPERIMENTS: &[&str] = &[BATCHED_SEARCH_EXPERIMENT];
-
-/// Whether `key` names a dropped experiment whose recorded arms still read.
-pub fn is_retired_experiment(key: &str) -> bool {
-    RETIRED_EXPERIMENTS.contains(&key)
-}
-
-/// Key of the Claude auto-compact experiment: a 200k window and compact
-/// instructions in the worker rules. No lane; it may overlap any other
-/// experiment.
+/// Historical key of the Claude auto-compact experiment. Adopted on 2026-12-01
+/// as the unconditional default (200k window and compact instructions). The
+/// key is never reused; launch records still carry it for historical reads.
 pub const WORKER_AUTOCOMPACT_EXPERIMENT: &str = "worker_autocompact";
-
-/// Splits [`WORKER_AUTOCOMPACT_EXPERIMENT`] between half of families and all.
-pub const WORKER_AUTOCOMPACT_AB_SPLIT_FLAG: &str = "worker_autocompact_ab_split";
 
 /// Key of the delta re-review experiment: from the second pre-merge review
 /// round on, run one Light-tier reviewer with no supervisor and a delta brief.
@@ -224,13 +212,6 @@ pub fn ab_split_flag_name(key: &str) -> String {
 /// no run can receive two of them and independent assignment is enough.
 pub const EXPERIMENTS: &[ExperimentSpec] = &[
     ExperimentSpec {
-        key: WORKER_AUTOCOMPACT_EXPERIMENT,
-        lane: None,
-        requires: &[],
-        splits: true,
-        primary_stage: "filed_work",
-    },
-    ExperimentSpec {
         key: REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
         lane: None,
         requires: &[],
@@ -308,6 +289,52 @@ pub const EXPERIMENTS: &[ExperimentSpec] = &[
         primary_stage: "filed_work",
     },
 ];
+
+/// Why a retired experiment is no longer in [`EXPERIMENTS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetiredExperimentOutcome {
+    /// The treatment is now the unconditional default.
+    Adopted,
+    /// The treatment was dropped; today's behaviour is the former control.
+    Dropped,
+}
+
+/// An experiment that was adopted or dropped. Keys are never reused.
+/// [`crate::FeatureFlagsStore::list_experiments`] omits them; `boss cost
+/// experiment <key>` still reports recorded arms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetiredExperiment {
+    /// The key that was registered while the experiment ran.
+    pub key: &'static str,
+    /// UTC calendar day the experiment was adopted or dropped (`YYYY-MM-DD`).
+    pub on: &'static str,
+    /// Whether the treatment became the default or was removed.
+    pub outcome: RetiredExperimentOutcome,
+}
+
+/// Experiments that have been adopted or dropped, in retirement order.
+pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
+    RetiredExperiment {
+        key: BATCHED_SEARCH_EXPERIMENT,
+        on: "2026-12-01",
+        outcome: RetiredExperimentOutcome::Dropped,
+    },
+    RetiredExperiment {
+        key: WORKER_AUTOCOMPACT_EXPERIMENT,
+        on: "2026-12-01",
+        outcome: RetiredExperimentOutcome::Adopted,
+    },
+];
+
+/// The retired-experiment record for `key`, if it was adopted or dropped.
+pub fn retired_experiment(key: &str) -> Option<&'static RetiredExperiment> {
+    RETIRED_EXPERIMENTS.iter().find(|entry| entry.key == key)
+}
+
+/// Whether `key` names an adopted or dropped experiment whose recorded arms still read.
+pub fn is_retired_experiment(key: &str) -> bool {
+    retired_experiment(key).is_some()
+}
 
 /// What the flags say an experiment is doing right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -595,7 +622,11 @@ impl ExperimentArmSet {
     /// Control is rewritten as well as treatment so both arms lose such
     /// executions alike. A key that is already stopped stays stopped, even if
     /// the experiment has been turned back on since: a later start is not
-    /// picked up by an execution that has already launched.
+    /// picked up by an execution that has already launched. A retired
+    /// (adopted or dropped) experiment's key keeps its recorded arm because
+    /// that arm is history, not a stopped experiment:
+    /// [`FeatureFlagsStore::stop_experiments_not_running`] treats those keys
+    /// as still running.
     pub fn stop_where_not_running(&mut self, mut is_running: impl FnMut(&str) -> bool) {
         for (key, arm) in &mut self.0 {
             if *arm != ExperimentArm::Stopped && !is_running(key) {
@@ -733,9 +764,12 @@ impl FeatureFlagsStore {
     }
 
     /// Rewrite every key of `arms` whose experiment is not running now to
-    /// [`ExperimentArm::Stopped`]. See [`ExperimentArmSet::stop_where_not_running`].
+    /// [`ExperimentArm::Stopped`]. A retired (adopted or dropped) experiment's
+    /// key keeps its recorded arm because that arm is history, not a stopped
+    /// experiment. See [`ExperimentArmSet::stop_where_not_running`].
     pub fn stop_experiments_not_running(&self, arms: &mut ExperimentArmSet) {
-        arms.stop_where_not_running(|key| self.experiment_state(key).is_running());
+        // A retired key's recorded arm is history, not a stopped experiment.
+        arms.stop_where_not_running(|key| retired_experiment(key).is_some() || self.experiment_state(key).is_running());
     }
 }
 
@@ -1022,17 +1056,17 @@ mod tests {
     }
 
     #[test]
-    fn the_store_lists_worker_autocompact_as_off_then_split() {
+    fn the_store_lists_claude_lean_environment_as_off_then_split() {
         let (_tmp, store) = store();
         let listing = || {
             store
                 .list_experiments()
                 .into_iter()
-                .find(|listing| listing.key == WORKER_AUTOCOMPACT_EXPERIMENT)
-                .expect("worker_autocompact is registered")
+                .find(|listing| listing.key == CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT)
+                .expect("claude_lean_environment is registered")
         };
         assert_eq!(listing().state, ExperimentListState::Off);
-        store.set(WORKER_AUTOCOMPACT_EXPERIMENT, true).unwrap();
+        store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
         assert_eq!(listing().state, ExperimentListState::Split);
     }
 
@@ -1173,6 +1207,17 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_retired_key_keeps_its_arm() {
+        let mut set: ExperimentArmSet = [(WORKER_AUTOCOMPACT_EXPERIMENT, ExperimentArm::Control)]
+            .into_iter()
+            .collect();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = FeatureFlagsStore::new(tmp.path().join("feature-flags.toml"));
+        store.stop_experiments_not_running(&mut set);
+        assert_eq!(set.get(WORKER_AUTOCOMPACT_EXPERIMENT), Some(ExperimentArm::Control));
+    }
+
+    #[test]
     fn registry_experiments_have_their_flags_registered_with_the_documented_defaults() {
         let flag = |name: &str| {
             REGISTRY
@@ -1228,6 +1273,18 @@ mod tests {
         let before = keys.len();
         keys.dedup();
         assert_eq!(keys.len(), before);
+        let mut retired_keys: Vec<_> = RETIRED_EXPERIMENTS.iter().map(|entry| entry.key).collect();
+        retired_keys.sort();
+        let retired_before = retired_keys.len();
+        retired_keys.dedup();
+        assert_eq!(retired_keys.len(), retired_before);
+        for retired in RETIRED_EXPERIMENTS {
+            assert!(
+                EXPERIMENTS.iter().all(|spec| spec.key != retired.key),
+                "retired key {} must not remain registered",
+                retired.key
+            );
+        }
     }
 
     #[test]
@@ -1244,7 +1301,9 @@ mod tests {
             "batched_search must not remain registered"
         );
         assert!(is_retired_experiment(BATCHED_SEARCH_EXPERIMENT));
-        assert_eq!(RETIRED_EXPERIMENTS, [BATCHED_SEARCH_EXPERIMENT]);
+        let retired = retired_experiment(BATCHED_SEARCH_EXPERIMENT).expect("retired");
+        assert_eq!(retired.on, "2026-12-01");
+        assert_eq!(retired.outcome, RetiredExperimentOutcome::Dropped);
         assert_eq!(
             experiment_state(EXPERIMENTS, BATCHED_SEARCH_EXPERIMENT, &|_| true),
             ExperimentState::Off
@@ -1290,37 +1349,21 @@ mod tests {
     }
 
     #[test]
-    fn worker_autocompact_is_a_laneless_split() {
-        let spec = EXPERIMENTS
-            .iter()
-            .find(|spec| spec.key == WORKER_AUTOCOMPACT_EXPERIMENT)
-            .expect("worker_autocompact is registered");
-        assert_eq!(spec.lane, None);
-        assert!(spec.splits);
-        assert!(spec.requires.is_empty());
-        assert_eq!(ab_split_flag_name(spec.key), WORKER_AUTOCOMPACT_AB_SPLIT_FLAG);
-    }
-
-    #[test]
-    fn worker_autocompact_runs_alongside_claude_lean_environment() {
-        let on = [
-            TOKEN_EXPERIMENTS_FLAG,
-            WORKER_AUTOCOMPACT_EXPERIMENT,
-            CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-        ];
-        let flag = |name: &str| on.contains(&name);
-        assert_eq!(
-            experiment_state(EXPERIMENTS, WORKER_AUTOCOMPACT_EXPERIMENT, &flag),
-            ExperimentState::All
+    fn worker_autocompact_is_retired_as_adopted() {
+        assert!(
+            EXPERIMENTS.iter().all(|spec| spec.key != WORKER_AUTOCOMPACT_EXPERIMENT),
+            "worker_autocompact must not remain in the live registry"
         );
+        let retired = retired_experiment(WORKER_AUTOCOMPACT_EXPERIMENT).expect("retired");
+        assert_eq!(retired.on, "2026-12-01");
+        assert_eq!(retired.outcome, RetiredExperimentOutcome::Adopted);
         assert_eq!(
-            experiment_state(EXPERIMENTS, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, &flag),
-            ExperimentState::All
+            experiment_state(EXPERIMENTS, WORKER_AUTOCOMPACT_EXPERIMENT, &|_| true),
+            ExperimentState::Off
         );
-        let resolved = resolve_arms(EXPERIMENTS, &flag, &|_| 0);
-        assert!(resolved.is_treated(WORKER_AUTOCOMPACT_EXPERIMENT));
-        assert!(resolved.is_treated(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT));
-        assert!(!resolved.is_treated(BATCHED_SEARCH_EXPERIMENT));
+        let resolved = resolve_arms(EXPERIMENTS, &|_| true, &|_| 0);
+        assert!(!resolved.is_treated(WORKER_AUTOCOMPACT_EXPERIMENT));
+        assert_eq!(resolved.get(WORKER_AUTOCOMPACT_EXPERIMENT), None);
     }
 
     const COORD_ALPHA: ExperimentSpec = ExperimentSpec {
@@ -1438,16 +1481,18 @@ mod tests {
     fn claude_lean_environment_runs_alongside_other_experiments() {
         let on = [
             TOKEN_EXPERIMENTS_FLAG,
-            WORKER_AUTOCOMPACT_EXPERIMENT,
+            REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
             CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         ];
         let flag = |name: &str| on.contains(&name);
-        for key in [WORKER_AUTOCOMPACT_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT] {
+        for key in [REVIEW_GUIDE_WHEN_READY_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT] {
             assert_eq!(experiment_state(EXPERIMENTS, key, &flag), ExperimentState::All, "{key}");
         }
         let resolved = resolve_arms(EXPERIMENTS, &flag, &|_| 0);
-        assert!(resolved.is_treated(WORKER_AUTOCOMPACT_EXPERIMENT));
+        assert!(resolved.is_treated(REVIEW_GUIDE_WHEN_READY_EXPERIMENT));
         assert!(resolved.is_treated(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT));
+        assert!(!resolved.is_treated(BATCHED_SEARCH_EXPERIMENT));
+        assert!(!resolved.is_treated(WORKER_AUTOCOMPACT_EXPERIMENT));
     }
 
     #[test]
@@ -1555,46 +1600,55 @@ mod tests {
     fn the_store_ships_every_experiment_inert() {
         let (_tmp, store) = store();
         assert_eq!(
+            store.experiment_state(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            ExperimentState::Off
+        );
+        assert_eq!(
             store.experiment_state(WORKER_AUTOCOMPACT_EXPERIMENT),
             ExperimentState::Off
         );
+        assert_eq!(store.experiment_state(BATCHED_SEARCH_EXPERIMENT), ExperimentState::Off);
         for bucket in [0, 50, 99] {
             assert!(store.resolve_experiment_arms(|_| bucket).is_empty());
         }
     }
 
     #[test]
-    fn the_store_starts_splits_and_stops_worker_autocompact_from_its_flags() {
+    fn the_store_starts_splits_and_stops_claude_lean_environment_from_its_flags() {
         let (_tmp, store) = store();
-        store.set(WORKER_AUTOCOMPACT_EXPERIMENT, true).unwrap();
+        store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
         assert_eq!(
-            store.experiment_state(WORKER_AUTOCOMPACT_EXPERIMENT),
+            store.experiment_state(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
             ExperimentState::Split
         );
         assert_eq!(
-            store.resolve_experiment_arms(|_| 10).get(WORKER_AUTOCOMPACT_EXPERIMENT),
+            store
+                .resolve_experiment_arms(|_| 10)
+                .get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
             Some(ExperimentArm::Treatment)
         );
         assert_eq!(
-            store.resolve_experiment_arms(|_| 90).get(WORKER_AUTOCOMPACT_EXPERIMENT),
+            store
+                .resolve_experiment_arms(|_| 90)
+                .get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
             Some(ExperimentArm::Control)
         );
 
-        store.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
+        store.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         assert_eq!(
-            store.experiment_state(WORKER_AUTOCOMPACT_EXPERIMENT),
+            store.experiment_state(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
             ExperimentState::All
         );
         assert!(
             store
                 .resolve_experiment_arms(|_| 90)
-                .is_treated(WORKER_AUTOCOMPACT_EXPERIMENT)
+                .is_treated(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT)
         );
 
         store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
         assert!(store.resolve_experiment_arms(|_| 10).is_empty());
         store.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
-        store.set(WORKER_AUTOCOMPACT_EXPERIMENT, false).unwrap();
+        store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, false).unwrap();
         assert!(store.resolve_experiment_arms(|_| 10).is_empty());
     }
 
@@ -1605,8 +1659,8 @@ mod tests {
             store.resolve_coordinator_experiment_arms().is_empty(),
             "no coordinator-lane experiment is registered yet"
         );
-        store.set(WORKER_AUTOCOMPACT_EXPERIMENT, true).unwrap();
-        store.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
+        store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+        store.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         assert!(
             store.resolve_coordinator_experiment_arms().is_empty(),
             "laneless experiments do not appear on the coordinator arm set"
@@ -1646,10 +1700,10 @@ mod tests {
     #[test]
     fn the_store_stops_a_recorded_experiment_that_has_been_turned_off() {
         let (_tmp, store) = store();
-        store.set(WORKER_AUTOCOMPACT_EXPERIMENT, true).unwrap();
+        store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
         let mut recorded = store.resolve_experiment_arms(|_| 90);
         assert_eq!(
-            recorded.get(WORKER_AUTOCOMPACT_EXPERIMENT),
+            recorded.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
             Some(ExperimentArm::Control)
         );
 
@@ -1658,22 +1712,22 @@ mod tests {
         store.stop_experiments_not_running(&mut still_running);
         assert_eq!(still_running, recorded);
 
-        store.set(WORKER_AUTOCOMPACT_EXPERIMENT, false).unwrap();
+        store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, false).unwrap();
         store.stop_experiments_not_running(&mut recorded);
         assert_eq!(
-            recorded.get(WORKER_AUTOCOMPACT_EXPERIMENT),
+            recorded.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
             Some(ExperimentArm::Stopped)
         );
     }
 
     #[test]
-    fn a_retired_recorded_arm_is_stopped_because_it_is_no_longer_running() {
+    fn a_retired_recorded_arm_keeps_its_arm() {
         let (_tmp, store) = store();
         let mut recorded: ExperimentArmSet = [(BATCHED_SEARCH_EXPERIMENT, ExperimentArm::Treatment)]
             .into_iter()
             .collect();
         store.stop_experiments_not_running(&mut recorded);
-        assert_eq!(recorded.get(BATCHED_SEARCH_EXPERIMENT), Some(ExperimentArm::Stopped));
+        assert_eq!(recorded.get(BATCHED_SEARCH_EXPERIMENT), Some(ExperimentArm::Treatment));
         assert!(!store.is_experiment_treated(BATCHED_SEARCH_EXPERIMENT, 0));
     }
 

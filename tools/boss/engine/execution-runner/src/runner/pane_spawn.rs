@@ -392,9 +392,10 @@ mod apply_permission_extra_args_tests {
 mod pty_initial_input_tests;
 
 /// Launch knobs for this spawn: only a treated Claude worker gets the
-/// auto-compact window or the lean environment, and only a treated Codex
-/// Standard worker gets the longer background-terminal timeout. Other
-/// drivers, and control/stopped/unrecorded launches, stay on today's line.
+/// lean environment, and only a treated Codex Standard worker gets the
+/// longer background-terminal timeout. Auto-compaction is unconditional
+/// on Claude's spawn line. Other drivers, and control/stopped/unrecorded
+/// Claude launches, stay off the remaining launch experiments.
 fn worker_launch_options(
     driver: &str,
     standard_worker: bool,
@@ -402,13 +403,11 @@ fn worker_launch_options(
 ) -> crate::driver::LaunchOptions {
     let is_claude = driver == "claude";
     crate::driver::LaunchOptions {
+        lean_environment: is_claude && arms.is_treated(crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
         codex_background_terminal_timeout_ms: (driver == "codex"
             && standard_worker
             && arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT))
         .then_some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),
-        auto_compact_window: (is_claude && arms.is_treated(crate::feature_flags::WORKER_AUTOCOMPACT_EXPERIMENT))
-            .then_some(crate::driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
-        lean_environment: is_claude && arms.is_treated(crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
     }
 }
 
@@ -417,7 +416,6 @@ mod launch_options_tests {
     use super::worker_launch_options;
     use crate::feature_flags::{
         BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm, ExperimentArmSet,
-        WORKER_AUTOCOMPACT_EXPERIMENT,
     };
 
     fn arms_for(key: &str, arm: ExperimentArm) -> ExperimentArmSet {
@@ -427,41 +425,15 @@ mod launch_options_tests {
     }
 
     #[test]
-    fn only_a_treated_claude_worker_gets_the_window() {
-        let treated = worker_launch_options(
-            "claude",
-            true,
-            &arms_for(WORKER_AUTOCOMPACT_EXPERIMENT, ExperimentArm::Treatment),
-        );
-        assert_eq!(
-            treated.auto_compact_window,
-            Some(crate::driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW)
-        );
-        assert!(!treated.lean_environment);
-        for driver in ["grok", "codex", "agy"] {
-            assert_eq!(
-                worker_launch_options(
-                    driver,
-                    true,
-                    &arms_for(WORKER_AUTOCOMPACT_EXPERIMENT, ExperimentArm::Treatment)
-                )
-                .auto_compact_window,
-                None,
-                "{driver}"
-            );
-        }
-        for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
-            assert_eq!(
-                worker_launch_options("claude", true, &arms_for(WORKER_AUTOCOMPACT_EXPERIMENT, arm))
-                    .auto_compact_window,
-                None,
-                "{arm:?}"
-            );
-        }
-        assert_eq!(
-            worker_launch_options("claude", true, &ExperimentArmSet::new()).auto_compact_window,
-            None
-        );
+    fn launch_options_do_not_read_the_retired_autocompact_flag() {
+        let empty = worker_launch_options("claude", true, &ExperimentArmSet::new());
+        assert!(!empty.lean_environment);
+        let with_stale_key = worker_launch_options("claude", true, &{
+            let mut set = ExperimentArmSet::new();
+            set.insert("worker_autocompact", ExperimentArm::Control);
+            set
+        });
+        assert!(!with_stale_key.lean_environment);
     }
 
     #[test]
@@ -472,7 +444,6 @@ mod launch_options_tests {
             &arms_for(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm::Treatment),
         );
         assert!(treated.lean_environment);
-        assert_eq!(treated.auto_compact_window, None);
         for driver in ["grok", "codex", "agy"] {
             assert!(
                 !worker_launch_options(
@@ -528,19 +499,6 @@ mod launch_options_tests {
             worker_launch_options("codex", true, &ExperimentArmSet::new()),
             Default::default()
         );
-    }
-
-    #[test]
-    fn lean_environment_and_autocompact_compose_on_claude() {
-        let mut set = ExperimentArmSet::new();
-        set.insert(WORKER_AUTOCOMPACT_EXPERIMENT, ExperimentArm::Treatment);
-        set.insert(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm::Treatment);
-        let options = worker_launch_options("claude", true, &set);
-        assert_eq!(
-            options.auto_compact_window,
-            Some(crate::driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW)
-        );
-        assert!(options.lean_environment);
     }
 }
 

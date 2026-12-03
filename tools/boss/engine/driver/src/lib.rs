@@ -1938,8 +1938,8 @@ pub fn default_structured_output_wiring(request: &StructuredOutputRequest<'_>) -
     }
 }
 
-/// Window treated Claude workers pass as `--autocompact`. Later launch
-/// experiments add fields to [`LaunchOptions`]; this token is the first.
+/// Window Claude workers pass as `--autocompact`. Unconditional: every Claude
+/// launch uses this value. Compact instructions in the worker rules match it.
 pub const CLAUDE_WORKER_AUTO_COMPACT_WINDOW: &str = "200k";
 
 /// Background-terminal timeout, in milliseconds, treated Codex workers
@@ -1952,13 +1952,11 @@ pub const CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 900_000;
 /// Plain launch knobs the runner builds from a launch's experiment arms
 /// and hands to the driver. Drivers never see an experiment key: they
 /// apply these options, and the default (every field unset) is today's
-/// launch line. Later launch experiments append fields here, with
-/// [`Default`] leaving existing call sites on the control path.
+/// launch line aside from Claude's permanent `--autocompact` window.
+/// Later launch experiments append fields here, with [`Default`] leaving
+/// existing call sites on the control path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LaunchOptions {
-    /// Claude `--autocompact` window (for example `"200k"`). `None` keeps
-    /// today's launch line.
-    pub auto_compact_window: Option<&'static str>,
     /// Launch Claude without the personal environment: disable skills and
     /// slash commands, ignore inherited MCP servers, exclude the user-level
     /// `CLAUDE.md` and `~/.claude/settings.json` via `--setting-sources
@@ -2121,8 +2119,9 @@ pub trait AgentDriver: Send + Sync {
     /// [`Self::spawn_invocation`] with the launch knobs the runner resolved
     /// from the arm set. The default ignores `options` and returns today's
     /// launch line, so the many `SpawnRequest` struct-literal sites stay
-    /// on the control path. Claude applies [`LaunchOptions::auto_compact_window`]
-    /// and [`LaunchOptions::lean_environment`].
+    /// on the control path. Claude always passes `--autocompact` with
+    /// [`CLAUDE_WORKER_AUTO_COMPACT_WINDOW`] and applies
+    /// [`LaunchOptions::lean_environment`].
     fn spawn_invocation_with_options(&self, request: SpawnRequest<'_>, options: &LaunchOptions) -> SpawnPlan {
         let _ = options;
         self.spawn_invocation(request)

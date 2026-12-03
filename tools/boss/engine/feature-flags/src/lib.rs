@@ -61,11 +61,11 @@ pub use experiments::{
     INVESTIGATION_ROUTING_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG, MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
     MIN_REVIEW_CHANGED_LINES_TREATMENT, POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG, POST_MERGE_REVIEW_SLIM_EXPERIMENT,
     RETIRED_EXPERIMENTS, REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
-    REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT, SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG,
-    SUPERVISOR_STANDARD_TIER_EXPERIMENT, TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG, TERSE_WORKER_OUTPUT_EXPERIMENT,
-    TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT,
+    REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT, RetiredExperiment, RetiredExperimentOutcome,
+    SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG, SUPERVISOR_STANDARD_TIER_EXPERIMENT, TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG,
+    TERSE_WORKER_OUTPUT_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_EXPERIMENT,
     ab_split_flag_name, assign_arm, experiment_state, is_retired_experiment, is_valid_key, list_experiments,
-    resolve_arms, resolve_coordinator_arms,
+    resolve_arms, resolve_coordinator_arms, retired_experiment,
 };
 
 /// One feature flag entry in the registry. The registry is the
@@ -542,31 +542,6 @@ pub const REGISTRY: &[FeatureFlagSpec] = &[
              one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has \
              no effect while `terse_worker_output` is off. DEFAULT ON, so switching `terse_worker_output` on starts \
              the split; turn this off to treat every family.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: WORKER_AUTOCOMPACT_EXPERIMENT,
-        description: "Experiment `worker_autocompact` (token-consumption investigation R5 steps 1 and 2; no lane). \
-             Treated Claude workers launch with a 200k auto-compact window, and their worker rules tell a compact \
-             summary to keep the execution context, the task description, the open checklist and the \
-             done-declaration command verbatim. Control launches are unchanged. Which PR families are treated is \
-             decided by `worker_autocompact_ab_split`, and every launch records its family's arm in the \
-             execution's launch record so the arms can be compared in the Token Usage window. Has no effect while \
-             `token_experiments` is off. DEFAULT OFF: ships inert. Kill switch: set false and the next launch \
-             gets today's launch line and rules; a worker already running keeps the ones it started with.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: WORKER_AUTOCOMPACT_AB_SPLIT_FLAG,
-        description: "Run `worker_autocompact` as an A/B experiment on half of PR families, chosen by a stable hash \
-             of the PR family and the experiment key. A work item and all of its revisions, reviews and guides \
-             share one arm. On: half of families are treated and the rest are control. Off: every family is \
-             treated. Has no effect while `worker_autocompact` is off. DEFAULT ON, so switching \
-             `worker_autocompact` on starts the split; turn this off to treat every family.",
         category: EXPERIMENT_FLAG_CATEGORY,
         default_enabled: true,
         capability_id: None,

@@ -165,7 +165,7 @@ pub fn render_claude_md_with_invocation(
     rules
 }
 
-/// Heading of the compact-instructions block treated Claude workers receive.
+/// Heading of the compact-instructions block every Claude worker receives.
 ///
 /// Matches the `Compact Instructions` section heading documented by Claude Code
 /// for customizing compaction summaries in `CLAUDE.md`.
@@ -178,8 +178,8 @@ If this session is compacted, keep the execution context, the task description, 
 
 /// Append compact-summary instructions to already-rendered worker rules.
 ///
-/// Applied after the kind-specific body so every treated Claude worker
-/// kind (Standard, reviewer, triage, and the rest) carries the same
+/// Applied after the kind-specific body so every Claude worker kind
+/// (Standard, reviewer, triage, and the rest) carries the same
 /// instruction. Idempotent if the heading is already present.
 pub fn with_compact_instructions(rules: String) -> String {
     if rules.contains(COMPACT_INSTRUCTIONS_HEADING) {
@@ -195,6 +195,17 @@ pub fn with_compact_instructions(rules: String) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Append compact-summary instructions when the driver is Claude; other
+/// drivers' rules are returned unchanged. The single place that decides which
+/// drivers carry the block, shared by the local and remote write paths.
+pub fn with_compact_instructions_for_driver(rules: String, driver_name: &str) -> String {
+    if driver_name == "claude" {
+        with_compact_instructions(rules)
+    } else {
+        rules
+    }
 }
 
 /// Minimal read-only agent rules for a review-guide worker. The Standard
