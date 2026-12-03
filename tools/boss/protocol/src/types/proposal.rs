@@ -1185,7 +1185,7 @@ impl OperatorQuestion {
                     Self::reject_owner_facing_leak(&option.label)?;
                 }
             }
-            OperatorAnswerType::PerItemChoice { items, choices } => {
+            OperatorAnswerType::PerItemChoice { items, choices, .. } => {
                 for choice in choices {
                     Self::reject_owner_facing_leak(choice)?;
                 }

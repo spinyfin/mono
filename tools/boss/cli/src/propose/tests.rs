@@ -82,16 +82,14 @@ fn multiple_choice_flags_build_the_typed_question_and_enforce_the_choice_rules()
     // A multiple-choice explanation has no Yes/No sections.
     let mut with_yes_no = base;
     *with_yes_no.last_mut().unwrap() = explanation::tests::VALID;
-    let Commands::Propose(args) = Cli::try_parse_from(with_yes_no.iter().chain(&[
-        "--choices",
-        "a",
-        "b",
-        "--dispositions",
-        "resume",
-        "resume",
-    ]))
-    .unwrap()
-    .command
+    let Commands::Propose(args) =
+        Cli::try_parse_from(
+            with_yes_no
+                .iter()
+                .chain(&["--choices", "a", "b", "--dispositions", "resume", "resume"]),
+        )
+        .unwrap()
+        .command
     else {
         panic!("expected propose")
     };
@@ -410,11 +408,11 @@ fn link_prerequisite_flags_require_an_id_or_pr_and_build_the_typed_question() {
         payload["question"]["text"],
         "Wait for the existing work this request names? This task will wait for it."
     );
-    let with_name =
-        base.iter()
-            .copied()
-            .chain(flags)
-            .chain(["--prerequisite-name", "x", "--prerequisite-brief", "y"]);
+    let with_name = base
+        .iter()
+        .copied()
+        .chain(flags)
+        .chain(["--prerequisite-name", "x", "--prerequisite-brief", "y"]);
     let Commands::Propose(args) = Cli::try_parse_from(with_name).unwrap().command else {
         panic!("expected propose")
     };
@@ -1151,8 +1149,7 @@ fn payload_for_followup_task_pins_wire_shape() {
 
 #[test]
 fn payload_for_automation_outcome_produced_task_pins_wire_shape() {
-    let (kind, payload, _) =
-        payload_for(command_for(&["automation-outcome", "--produced-task", "task_abc"])).unwrap();
+    let (kind, payload, _) = payload_for(command_for(&["automation-outcome", "--produced-task", "task_abc"])).unwrap();
     assert_eq!(kind, ProposalKind::AutomationOutcome);
     assert_eq!(
         payload,
