@@ -33,8 +33,12 @@ pub(crate) fn claim_execution_in_tx(
         // row stays `ready` and still names the launch exclusions.
         match crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, execution_id) {
             Ok(Some(decision)) => {
-                if let Some(driver) = decision.driver {
-                    crate::driver_exhaustion::reserve_probe(conn, execution_id, &driver)?;
+                if let Some(driver) = decision.driver
+                    && crate::driver_exhaustion::reserve_probe(conn, execution_id, &driver)?
+                    && let Some(claimed) = query_execution(conn, execution_id)?
+                {
+                    // A probe hold changes the displayed availability.
+                    stage_execution_status_changed(pending, &claimed);
                 }
             }
             Ok(None) => {}

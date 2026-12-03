@@ -2487,7 +2487,7 @@ async fn serve_scoped(
     let _spawn_streak_health_handle = server_state.spawn_spawn_streak_health_broadcaster();
     // Quota exhaustion notices and effective routing: one health issue per
     // exhausted driver, plus traffic-split snapshots that distinguish the
-    // operator split from what allocation currently uses.
+    // configured split from what allocation currently uses.
     let _driver_availability_handle = server_state.spawn_driver_availability_broadcaster();
     if _dispatch_ready_subscriber_handle.is_some() {
         // Boot-time sanity check that the bus injected via `set_event_bus`

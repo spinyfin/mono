@@ -152,7 +152,7 @@ pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> bos
     );
 
     // One notice per exhausted driver. Dispatch already reroutes around
-    // them; this is the operator-visible reason, reset/re-probe time, and
+    // them; this is the visible reason, reset/re-probe time, and
     // remaining routing — or a waiting message when none remain.
     issues.extend(server_state.quota_health_issues());
 

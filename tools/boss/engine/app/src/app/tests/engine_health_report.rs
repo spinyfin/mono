@@ -620,7 +620,7 @@ async fn engine_health_report_one_quota_notice_per_exhausted_driver() {
     assert!(quota[0].title.contains("Antigravity"), "{}", quota[0].title);
     assert!(quota[0].body.contains("429: quota exhausted"), "{}", quota[0].body);
     assert!(
-        quota[0].body.contains("Allocated work is using Claude (100%)"),
+        quota[0].body.contains("Allocated work is using Claude Code (100%)"),
         "{}",
         quota[0].body
     );

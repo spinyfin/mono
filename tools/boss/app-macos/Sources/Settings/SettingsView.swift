@@ -311,7 +311,7 @@ struct DriverTrafficSplitRow: View {
         VStack(alignment: .leading, spacing: 10) {
             DriverTrafficSplitBar(split: chatModel.driverTrafficSplit)
             if chatModel.driverEffectiveRouting.allUnavailable {
-                Text("Effective routing: none — every funded driver is exhausted; new work waits for a quota reset.")
+                Text("Effective routing: none — every funded driver is exhausted; new work waits until a quota is available again.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

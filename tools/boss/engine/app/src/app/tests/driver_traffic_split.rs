@@ -1,4 +1,7 @@
 use super::*;
+use boss_engine_runtime::test_support::create_test_product_with_repo;
+use boss_protocol::{CreateChoreInput, CreateExecutionInput};
+use boss_work_db::DispatchClaimOutcome;
 
 async fn next_split(sink: &SessionSink, request_id: Option<&str>) -> boss_protocol::DriverTrafficSplit {
     let envelope = tokio::time::timeout(std::time::Duration::from_secs(10), sink.next())
@@ -209,4 +212,184 @@ async fn exhaustion_publishes_health_and_effective_split_to_subscribers() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+fn quota_issues(report: &boss_protocol::EngineHealthReport) -> Vec<boss_protocol::EngineHealthIssue> {
+    report
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == boss_protocol::DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND)
+        .cloned()
+        .collect()
+}
+
+/// Next health push whose quota issues satisfy `accept`; other pushes are skipped.
+async fn health_where(
+    sink: &SessionSink,
+    accept: impl Fn(&[boss_protocol::EngineHealthIssue]) -> bool,
+) -> Vec<boss_protocol::EngineHealthIssue> {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let envelope = sink.next().await.unwrap();
+            if let FrontendEvent::EngineHealthResult { report } = envelope.payload {
+                let issues = quota_issues(&report);
+                if accept(&issues) {
+                    return issues;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected health push never arrived")
+}
+
+/// Next traffic-split push whose routing satisfies `accept`.
+async fn split_where(
+    sink: &SessionSink,
+    accept: impl Fn(&boss_protocol::DriverEffectiveRouting) -> bool,
+) -> (boss_protocol::DriverTrafficSplit, boss_protocol::DriverEffectiveRouting) {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let envelope = sink.next().await.unwrap();
+            if let FrontendEvent::DriverTrafficSplitResult { split, routing } = envelope.payload
+                && accept(&routing)
+            {
+                return (split, routing);
+            }
+        }
+    })
+    .await
+    .expect("expected split push never arrived")
+}
+
+#[tokio::test]
+async fn broadcaster_pushes_exhaustion_expiry_probe_and_clear_to_subscribers() {
+    let (state, _dir) = test_server_state();
+    let configured = boss_protocol::DriverTrafficSplit::new(0, 0, 0, 100);
+    state.work_db.set_driver_traffic_split(configured).unwrap();
+    let health = make_session_sink();
+    let split = make_session_sink();
+    state.topic_broker.register_session("health", health.clone()).await;
+    state.topic_broker.register_session("split", split.clone()).await;
+    state
+        .topic_broker
+        .subscribe("health", &[boss_protocol::TOPIC_ENGINE_HEALTH.to_owned()])
+        .await;
+    state
+        .topic_broker
+        .subscribe("split", &[boss_protocol::TOPIC_DRIVER_TRAFFIC_SPLIT.to_owned()])
+        .await;
+    state
+        .timer_wheel
+        .get_or_init(|| Arc::new(boss_timer_wheel::TimerWheel::spawn(state.event_bus.clone())));
+    let _broadcaster = state.spawn_driver_availability_broadcaster();
+
+    // Baseline: nothing exhausted.
+    health_where(&health, |issues| issues.is_empty()).await;
+    split_where(&split, |routing| !routing.all_unavailable).await;
+
+    // Exhaustion with a provider-reported reset a couple of seconds out.
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    state
+        .work_db
+        .record_driver_exhaustion("agy", "exec_quota", &quota_signal(now + 2), now - 3600)
+        .unwrap();
+    state.event_bus.publish(boss_event_bus::Event::ExecutionStatusChanged {
+        execution_id: "exec_quota".into(),
+        task_id: "task".into(),
+        status: "failed".into(),
+    });
+    let issues = health_where(&health, |issues| issues.len() == 1).await;
+    assert!(issues[0].body.contains("429: quota exhausted"), "{}", issues[0].body);
+    assert!(issues[0].body.contains("Quota resets"), "{}", issues[0].body);
+    let (shown, routing) = split_where(&split, |routing| routing.all_unavailable).await;
+    assert_eq!(shown, configured);
+    assert_eq!(routing.effective, None);
+
+    // Automatic expiry: only the reset timer can announce this.
+    health_where(&health, |issues| issues.is_empty()).await;
+    let (shown, routing) = split_where(&split, |routing| !routing.all_unavailable).await;
+    assert_eq!(shown, configured);
+    assert_eq!(routing.effective, Some(configured));
+
+    // Probe reservation made while claiming dispatch work.
+    let product = create_test_product_with_repo(&state.work_db, "Probe", Some("git@example.com:probe/repo.git"));
+    let chore = state
+        .work_db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product.id.clone())
+                .name("probe owner")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let execution = state
+        .work_db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(
+        state.work_db.claim_execution_for_dispatch(&execution.id).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+    let issues = health_where(&health, |issues| issues.len() == 1).await;
+    assert!(issues[0].body.contains("re-probe"), "{}", issues[0].body);
+    let (shown, routing) = split_where(&split, |routing| routing.all_unavailable).await;
+    assert_eq!(shown, configured);
+    assert!(routing.exclusions.iter().any(|line| line.contains("quota probe")));
+
+    // The probe's worker started and the hold elapsed: the block clears.
+    {
+        let conn = state.work_db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status='running' WHERE id=?1",
+            [&execution.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE metadata SET value=json_set(value, '$.agy.until_epoch_s', ?1) WHERE key='driver_exhaustion'",
+            [boss_engine_utils::epoch_time::now_epoch_secs() - 1],
+        )
+        .unwrap();
+    }
+    state.event_bus.publish(boss_event_bus::Event::ExecutionStatusChanged {
+        execution_id: execution.id.clone(),
+        task_id: chore.id.clone(),
+        status: "running".into(),
+    });
+    health_where(&health, |issues| issues.is_empty()).await;
+    split_where(&split, |routing| !routing.all_unavailable).await;
+    assert_eq!(state.work_db.get_driver_traffic_split().unwrap(), configured);
+}
+
+#[test]
+fn quota_issue_without_a_reported_reset_says_it_will_be_checked_again() {
+    let now = 1_000;
+    let availability = boss_work_db::DriverAvailability {
+        configured: boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25),
+        effective: Some(boss_protocol::DriverTrafficSplit::new(34, 33, 33, 0)),
+        all_unavailable: false,
+        exclusions: Vec::new(),
+        blocked: vec![boss_work_db::ActiveDriverBlock {
+            driver: "agy".into(),
+            provider_message: "429".into(),
+            until_epoch_s: now + 900,
+            probing: false,
+            reset_reported: false,
+        }],
+    };
+    let issues = super::super::driver_availability::quota_health_issues(&availability, now);
+    assert_eq!(issues.len(), 1);
+    assert!(
+        issues[0].body.contains("checked again in about 15 minutes"),
+        "{}",
+        issues[0].body
+    );
+    assert!(!issues[0].body.contains("Quota resets"), "{}", issues[0].body);
 }

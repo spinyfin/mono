@@ -25,6 +25,10 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertNotEqual(firstPng, zeroPng, "Second snapshot must reflect the updated 0% Antigravity split")
 
         let exhausted = DriverTrafficSplit(grok: 0, claude: 50, codex: 0, agy: 50)
+        let configuredOnlyPng = try renderAndAssertStructure(
+            split: exhausted,
+            outputFilename: "driver-split-configured-only.png"
+        )
         let effectivePng = try renderAndAssertStructure(
             split: exhausted,
             routing: DriverEffectiveRouting(
@@ -34,7 +38,18 @@ final class DriverTrafficSplitTests: XCTestCase {
             ),
             outputFilename: "driver-split-effective-routing.png"
         )
-        XCTAssertNotEqual(zeroPng, effectivePng, "Effective shares must be visible beside the configured steppers")
+        XCTAssertNotEqual(
+            configuredOnlyPng, effectivePng,
+            "Effective shares must be visible beside the same configured steppers"
+        )
+
+        let unavailablePng = try renderAndAssertStructure(
+            split: exhausted,
+            routing: DriverEffectiveRouting(effective: nil, exclusions: [], allUnavailable: true),
+            outputFilename: "driver-split-all-unavailable.png"
+        )
+        XCTAssertNotEqual(configuredOnlyPng, unavailablePng, "All-unavailable state must render its notice")
+        XCTAssertNotEqual(effectivePng, unavailablePng, "All-unavailable differs from partial exhaustion")
     }
 
     @MainActor

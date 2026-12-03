@@ -1290,7 +1290,7 @@ struct ServerState {
     #[builder(default)]
     timer_wheel: std::sync::OnceLock<Arc<TimerWheel>>,
     /// Last published quota-routing fingerprint, so health and traffic-split
-    /// snapshots are pushed only when the operator-visible view changes.
+    /// snapshots are pushed only when the displayed view changes.
     #[builder(default)]
     driver_availability: driver_availability::PublishedAvailability,
 }

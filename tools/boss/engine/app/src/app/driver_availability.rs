@@ -54,12 +54,19 @@ pub(super) fn quota_health_issues(availability: &DriverAvailability, now_epoch_s
         .iter()
         .map(|block| {
             let when = if block.probing {
-                format!("A re-probe is held {}", due_phrase(block.until_epoch_s, now_epoch_s))
+                format!("A re-probe is held {}", boss_engine_utils::epoch_time::due_phrase(block.until_epoch_s, now_epoch_s))
+            } else if block.reset_reported {
+                format!("Quota resets {}", boss_engine_utils::epoch_time::due_phrase(block.until_epoch_s, now_epoch_s))
             } else {
-                format!("Quota resets {}", due_phrase(block.until_epoch_s, now_epoch_s))
+                // The provider gave no reset time; the deadline is only when
+                // another attempt is allowed.
+                format!(
+                    "The provider gave no reset time. Quota will be checked again {}",
+                    boss_engine_utils::epoch_time::due_phrase(block.until_epoch_s, now_epoch_s)
+                )
             };
             let routing = if availability.all_unavailable {
-                "No allocated driver remains available; new work waits until a quota resets.".to_owned()
+                "No allocated driver remains available; new work waits until a quota is available again.".to_owned()
             } else {
                 format!(
                     "Allocated work is using {} until then. Work-kind capabilities and explicit pins can still restrict routing further.",
@@ -80,14 +87,10 @@ pub(super) fn quota_health_issues(availability: &DriverAvailability, now_epoch_s
         .collect()
 }
 
-fn driver_display_name(driver: &str) -> &str {
-    match driver {
-        boss_protocol::DRIVER_SLUG_CODEX => "Codex",
-        boss_protocol::DRIVER_SLUG_CLAUDE => "Claude",
-        boss_protocol::DRIVER_SLUG_GROK => "Grok",
-        boss_protocol::DRIVER_SLUG_AGY => "Antigravity",
-        other => other,
-    }
+fn driver_display_name(driver: &str) -> String {
+    boss_engine_driver::DriverRegistry::shared()
+        .get(driver)
+        .map_or_else(|| driver.to_owned(), |d| d.descriptor().label.to_owned())
 }
 
 fn format_effective(split: Option<&DriverTrafficSplit>) -> String {
@@ -106,17 +109,6 @@ fn format_effective(split: Option<&DriverTrafficSplit>) -> String {
         [only] => only.clone(),
         [first, second] => format!("{first} and {second}"),
         [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
-    }
-}
-
-fn due_phrase(epoch_s: i64, now_epoch_s: i64) -> String {
-    let secs = epoch_s.saturating_sub(now_epoch_s);
-    let plural = |n: i64, unit: &str| format!("in about {n} {unit}{}", if n == 1 { "" } else { "s" });
-    match secs {
-        ..=0 => "now".to_owned(),
-        1..=59 => "in under a minute".to_owned(),
-        60..=5399 => plural((secs + 30) / 60, "minute"),
-        _ => plural((secs + 1800) / 3600, "hour"),
     }
 }
 
@@ -205,6 +197,11 @@ impl ServerState {
                 ]));
                 state.publish_driver_availability_if_changed().await;
                 drop(state);
+                // Outside the loop so unrelated timer events cannot keep
+                // postponing the fallback refresh.
+                let mut fallback = tokio::time::interval(Duration::from_secs(60));
+                fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                fallback.tick().await;
                 loop {
                     tokio::select! {
                         event = events.recv() => {
@@ -220,7 +217,7 @@ impl ServerState {
                                 continue;
                             }
                         }
-                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                        _ = fallback.tick() => {}
                     }
                     let Some(state) = weak_state.upgrade() else {
                         return;

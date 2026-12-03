@@ -610,6 +610,28 @@ pub(super) fn format_spawn_failure_streak_lines(streaks: &[SpawnFailureStreak]) 
     lines
 }
 
+/// The `bossctl state --json` document: pause state plus both alert families,
+/// so a quota notice never hides a spawn alert or the reverse.
+pub(super) fn unified_state_json(
+    dispatch: serde_json::Value,
+    focus: serde_json::Value,
+    automation: &AutomationPauseState,
+    spawn_failure_streaks: &[SpawnFailureStreak],
+    quota_issues: &[EngineHealthIssue],
+) -> serde_json::Value {
+    serde_json::json!({
+        "dispatch": dispatch,
+        "focus": focus,
+        "automation": {
+            "paused": automation.paused,
+            "paused_since_epoch_s": automation.paused_since_epoch_s,
+            "reason": automation.reason,
+        },
+        "spawn_failure_streaks": spawn_failure_streaks,
+        "quota_issues": quota_issues,
+    })
+}
+
 /// Show pause status for every system in the registry in one view, plus
 /// any active pre-start spawn-failure streak alert. Backs both `bossctl
 /// state` and `bossctl pause state`.
@@ -624,17 +646,13 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
     if json {
         println!(
             "{}",
-            serde_json::json!({
-                "dispatch": dispatch.to_json(),
-                "focus": focus_report_json(&focus),
-                "automation": {
-                    "paused": automation.paused,
-                    "paused_since_epoch_s": automation.paused_since_epoch_s,
-                    "reason": automation.reason,
-                },
-                "spawn_failure_streaks": spawn_failure_streaks,
-                "quota_issues": quota_issues,
-            })
+            unified_state_json(
+                dispatch.to_json(),
+                focus_report_json(&focus),
+                &automation,
+                &spawn_failure_streaks,
+                &quota_issues,
+            )
         );
     } else {
         println!(

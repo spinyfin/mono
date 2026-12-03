@@ -53,12 +53,8 @@ pub struct DriverEffectiveRouting {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclusions: Vec<String>,
     /// True when no funded driver remains allocatable.
-    #[serde(default, skip_serializing_if = "crate::types::driver_split::is_false")]
+    #[serde(default, skip_serializing_if = "crate::types::common::is_false")]
     pub all_unavailable: bool,
-}
-
-pub(crate) fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 /// Default proxy base URL compiled into the Grok CLI.

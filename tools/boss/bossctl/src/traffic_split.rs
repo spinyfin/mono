@@ -142,7 +142,7 @@ fn render(view: &TrafficSplitView, json: bool) -> Result<String> {
         }
         if view.routing.all_unavailable {
             lines.push(
-                "Effective routing: none — every funded driver is exhausted; new work waits for a quota reset."
+                "Effective routing: none — every funded driver is exhausted; new work waits until a quota is available again."
                     .to_owned(),
             );
         } else if let Some(effective) = view.routing.effective {
