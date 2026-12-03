@@ -516,8 +516,7 @@ macro_rules! remaining_requests {
                 scope: Option<DispatchPauseScope>,
             },
 
-            /// Set, disable, or reset the per-driver short-window concurrency-pacing
-            /// override. Replies with [`crate::FrontendEvent::DriverTrafficSplitResult`].
+            /// Override driver pacing. Replies with [`crate::FrontendEvent::DriverTrafficSplitResult`].
             SetDriverPacingOverride {
                 driver: String,
                 #[serde(default)]

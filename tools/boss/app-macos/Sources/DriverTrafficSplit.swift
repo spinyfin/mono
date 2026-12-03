@@ -160,7 +160,7 @@ struct DriverTrafficSplit: Equatable, Sendable {
     }
 }
 
-/// Operator override for a driver's short-window concurrency pacing cap.
+/// Manual override for a driver's short-window concurrency pacing cap.
 enum DriverPacingOverride: Equatable, Sendable {
     case auto
     case disabled
