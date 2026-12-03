@@ -1,0 +1,17 @@
+[package]
+name = "boss-engine-merge-intent-review"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+async-trait = { workspace = true }
+boss-claude-client = { path = "../../claude_client" }
+boss-engine-structured-call = { path = "../structured-call" }
+boss-engine-utility-model = { path = "../utility-model" }
+boss-github = { path = "../../github" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

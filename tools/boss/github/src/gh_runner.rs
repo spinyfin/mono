@@ -338,7 +338,7 @@ pub struct CommandGhRunner;
 /// The canonical status-detection primitive for the crate: `contents` and
 /// `trees` reuse it for their 404 branches rather than re-deriving the
 /// pattern with ad-hoc `contains("404")` / `contains("http 404")` checks.
-pub(crate) fn parse_http_status_from_stderr(stderr: &str) -> Option<u16> {
+pub fn parse_http_status_from_stderr(stderr: &str) -> Option<u16> {
     git_utils::gh_cli::parse_http_status(stderr)
 }
 
