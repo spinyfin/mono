@@ -112,13 +112,10 @@ rust_binary(
     ] + all_crate_deps(normal = True),
 )
 
-# engine_lib_test is ONE rust_test with native Bazel sharding
-# (shard_count = 7), enabled by the rules_rust#3774 backport patch in
-# //third_party/patches (see MODULE.bazel single_version_override). One
-# cfg(test) compile of the crate + 7 parallel shard executions, vs the
-# previous layout's 4 filter-partitioned rust_test targets = 4 full compiles.
-# See docs/investigations/rust-test-sharding-engine-lib-test.md for
-# the correctness gate and before/after measurements this adoption is based on.
+# engine_lib_test compiles once and runs in 12 native Bazel shards.
+# MODULE.bazel applies rules_rs-rules_rust-test-wrapper.patch through
+# rules_rust.patch(...); tools/test-sandbox:test_filter_guard_test verifies
+# exact partition coverage and shard-status acknowledgement.
 #
 # size = "small" / timeout = "moderate" (300 s):
 #   linux-amd64 CI runners run ~6-7x slower than macOS dev boxes, so the
@@ -170,7 +167,7 @@ rust_test(
         proc_macro = True,
         proc_macro_dev = True,
     ),
-    shard_count = 7,
+    shard_count = 12,
     deps = TEST_DEPS + [
         "//tools/boss/engine/coordinator-chat:mock_host",
         "//tools/boss/engine/pane-summary",
@@ -194,7 +191,7 @@ twin_test(
     binary = ":engine_lib_test",
     data = ["@jj_upgrade_test_tools//:jj"],
     env = {"BOSS_JJ_BIN": "$(rootpath @jj_upgrade_test_tools//:jj)"},
-    shard_count = 7,
+    shard_count = 12,
 )
 
 # Opt-in live CLI flag-acceptance and lean-environment check against the host

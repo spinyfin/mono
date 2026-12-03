@@ -111,7 +111,7 @@ rust_test(
         proc_macro = True,
         proc_macro_dev = True,
     ),
-    shard_count = 4,
+    shard_count = 8,
     visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = TEST_DEPS + [
         "//tools/boss/engine/coordinator-chat:mock_host",

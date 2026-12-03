@@ -417,7 +417,10 @@ fn probe_uses_a_private_events_socket() {
 #[test]
 fn probe_kills_a_hung_forwarder_at_its_deadline() {
     let fx = Fixture::new("run-hung-probe");
-    write_exec(&fx.forwarder(), "#!/bin/sh\nsleep 120\n");
+    // `exec` so the probe's kill lands on the sleeper itself. A plain `sleep`
+    // child outlives the killed shell and keeps the test's output pipes open
+    // for the full 120 s, which stalls the whole test shard.
+    write_exec(&fx.forwarder(), "#!/bin/sh\nexec sleep 120\n");
     fx.install(WorkerKind::Standard);
     let started = std::time::Instant::now();
     let error = probe_authorization_with_timeout(&fx.process_home, std::time::Duration::from_millis(500)).unwrap_err();
