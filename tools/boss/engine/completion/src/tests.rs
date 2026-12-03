@@ -2370,6 +2370,7 @@ async fn revision_completion_through_the_handler_admits_one_update_and_publishes
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    handler.review_guide_ready_from_probe(&root, pr_url, "revision-head");
     let updates: i64 = db
         .connect()
         .unwrap()

@@ -1,6 +1,6 @@
-//! Storage reads behind the `review_guide_when_ready` experiment: whether a
-//! PR family is ready for a person, and whether its selected comparison has
-//! been given a guide yet.
+//! Storage reads for ready-triggered review guides: whether a PR family is
+//! ready for a person, and whether its selected comparison has been given a
+//! guide yet.
 //!
 //! Both are cheap, indexed reads so the merge poller can ask them every pass
 //! for a PR it has just observed with green required checks.
@@ -17,9 +17,9 @@ impl WorkDb {
     /// review batch is live, no review execution is live, and no revision in
     /// its chain is a live writer (see [`crate::live_chain_writer_sql`]).
     ///
-    /// A quiet family with green required checks is what the experiment calls
-    /// "ready for a person". Any of the three can still produce a new push, so
-    /// a guide generated before they settle would be regenerated at once.
+    /// A quiet family with green required checks is "ready for a person". Any
+    /// of the three can still produce a new push, so a guide generated before
+    /// they settle would be regenerated at once.
     pub fn review_guide_family_is_quiet(&self, root_task_id: &str) -> Result<bool> {
         let conn = self.connect()?;
         let cycle_root = chain_helpers::chain_root(&conn, root_task_id)?;

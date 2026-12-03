@@ -344,7 +344,7 @@ async fn coalesced_arrival_after_equal_sequence_read_is_still_persisted() {
         "a coalesced arrival between the equal-sequence read and claim removal must still raise the watermark"
     );
 }
-use crate::feature_flags::{ExperimentArm, FeatureFlagsStore};
+use crate::feature_flags::FeatureFlagsStore;
 use crate::test_support::{create_active_chore, create_product, open_db, source_capture_packet};
 use crate::work::{FakePrStateChecker, PrOpenState, PublishReviewGuideOutcome, WorkDb};
 use boss_github::pr_files::PrComparisonMetadata;
@@ -473,13 +473,13 @@ fn enqueue_is_series_scoped_and_cancels_an_obsolete_attempt() {
         panic!("capture must persist")
     };
 
-    enqueue_review_guide_generation(&db, &default_flags(), &capture);
+    admit_review_guide_generation(&db, &capture);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     let first_id = live[0].id.clone();
     let first_exec = live[0].execution_id.clone().expect("enqueue must bind an execution");
 
-    enqueue_review_guide_generation(&db, &default_flags(), &capture);
+    admit_review_guide_generation(&db, &capture);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(
         live.len(),
@@ -495,7 +495,7 @@ fn enqueue_is_series_scoped_and_cancels_an_obsolete_attempt() {
     let PrSourceCapturePersistOutcome::Stored(capture2) = stored2 else {
         panic!("second capture must persist")
     };
-    enqueue_review_guide_generation(&db, &default_flags(), &capture2);
+    admit_review_guide_generation(&db, &capture2);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_ne!(live[0].id, first_id);
@@ -535,7 +535,7 @@ fn enqueue_without_repository_does_not_create_an_attempt() {
     else {
         panic!("capture must persist")
     };
-    enqueue_review_guide_generation(&db, &default_flags(), &capture);
+    admit_review_guide_generation(&db, &capture);
     let count: i64 = db
         .connect()
         .unwrap()
@@ -573,7 +573,7 @@ fn enqueue_resolves_product_repository_and_task_override() {
             panic!("capture must persist")
         };
 
-        enqueue_review_guide_generation(&db, &default_flags(), &capture);
+        admit_review_guide_generation(&db, &capture);
 
         let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
         assert_eq!(live.len(), 1, "must enqueue with task repository {task_repo:?}");
@@ -649,6 +649,9 @@ async fn auto_run(kind: &str, via_revision: bool) -> (bool, usize) {
         );
         return (false, 0);
     };
+    let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
+    assert!(live.is_empty(), "capture alone does not start a guide");
+    assert!(enqueue_review_guide_when_ready(&db, &root, url, "head"));
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     for attempt in &live {
         let execution = db
@@ -775,10 +778,16 @@ async fn revision_completion_coalesces_from_published_head_and_failure_keeps_pre
                 .unwrap();
             revision_execution = Some(execution.id.clone());
             // Completion has moved the revision to review: it is no longer a chain writer.
-            db.connect()
-                .unwrap()
-                .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision.id])
+            {
+                let conn = db.connect().unwrap();
+                conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision.id])
+                    .unwrap();
+                conn.execute(
+                    "UPDATE work_executions SET status = 'completed' WHERE work_item_id = ?1",
+                    [&revision.id],
+                )
                 .unwrap();
+            }
             let packet = source_capture_packet(url, "base", head);
             if pre_captured {
                 let sequence = db.allocate_pr_review_guide_source_observation_sequence().unwrap();
@@ -807,6 +816,7 @@ async fn revision_completion_coalesces_from_published_head_and_failure_keeps_pre
                 .await
                 .unwrap();
             }
+            assert!(enqueue_review_guide_when_ready(&db, &root, url, head));
             let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
             assert_eq!(live.len(), 1);
             let attempt = &live[0];
@@ -1146,6 +1156,7 @@ async fn completion_capture_at_a_confirmed_new_head_starts_exactly_one_attempt()
         .expect("confirmed live head must persist");
     assert_eq!(capture.packet.head_sha, "new-head");
     assert_eq!(capture.trigger, "completion");
+    assert!(enqueue_review_guide_when_ready(&db, &root, url, "new-head"));
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].comparison_id, capture.comparison_id);
@@ -1214,6 +1225,7 @@ async fn force_push_before_completion_defers_stale_rest_and_poller_starts_one_at
         .expect("poller must capture the confirmed new head");
     assert_eq!(capture.packet.head_sha, "new-head");
     assert_eq!(capture.trigger, "poller");
+    assert!(enqueue_review_guide_when_ready(&db, &root, url, "new-head"));
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].comparison_id, capture.comparison_id);
@@ -1257,6 +1269,8 @@ async fn unchanged_head_never_starts_a_second_attempt() {
     run_completion(db.clone(), &root, url, collector).await;
     let capture = db.get_latest_pr_review_guide_source_capture(&root).unwrap().unwrap();
     assert_eq!(capture.packet.head_sha, "head");
+    assert!(enqueue_review_guide_when_ready(&db, &root, url, "head"));
+    assert!(!enqueue_review_guide_when_ready(&db, &root, url, "head"));
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(attempt_count(&db, &capture.series_id), 1);
@@ -1278,7 +1292,7 @@ async fn head_change_while_generating_supersedes_the_old_attempt_and_stops_its_w
     let crate::work::PrSourceCapturePersistOutcome::Stored(capture) = stored else {
         panic!("capture must persist")
     };
-    enqueue_review_guide_generation(&db, &default_flags(), &capture);
+    admit_review_guide_generation(&db, &capture);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     let first_id = live[0].id.clone();
@@ -1318,7 +1332,7 @@ async fn head_change_while_generating_supersedes_the_old_attempt_and_stops_its_w
     let crate::work::PrSourceCapturePersistOutcome::Stored(capture2) = stored2 else {
         panic!("second capture must persist")
     };
-    enqueue_review_guide_generation(&db, &default_flags(), &capture2);
+    admit_review_guide_generation(&db, &capture2);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_ne!(live[0].id, first_id);
@@ -1410,7 +1424,7 @@ async fn revision_completion_metadata_error_records_durable_error() {
     completion_metadata_failure(true).await;
 }
 
-// ---- `review_guide_when_ready` -------------------------------------------
+// ---- Ready-triggered review guides ------------------------------------------
 
 const READY_PR_URL: &str = "https://github.com/acme/widget/pull/9";
 
@@ -1422,18 +1436,11 @@ struct ReadyFixture {
 }
 
 impl ReadyFixture {
-    /// Flags: the experiment on for every family (split off).
     fn new() -> Self {
         let (dir, db) = open_db();
         let product = create_product(&db);
         let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
         flags.load().unwrap();
-        flags
-            .set(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT, true)
-            .unwrap();
-        flags
-            .set(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, false)
-            .unwrap();
         Self {
             _dir: dir,
             db: Arc::new(db),
@@ -1465,7 +1472,7 @@ impl ReadyFixture {
     }
 
     fn ready(&self, root: &str, head: &str) -> bool {
-        enqueue_review_guide_when_ready(&self.db, &self.flags, root, READY_PR_URL, head)
+        enqueue_review_guide_when_ready(&self.db, root, READY_PR_URL, head)
     }
 
     fn attempts(&self, series: &str) -> i64 {
@@ -1485,64 +1492,8 @@ impl ReadyFixture {
     }
 }
 
-#[test]
-fn capture_does_not_start_a_guide_for_a_treated_family() {
-    let f = ReadyFixture::new();
-    let (root, capture) = f.root_with_capture("head");
-    assert_eq!(
-        review_guide_when_ready_arm(&f.db, &f.flags, &root),
-        Some(ExperimentArm::Treatment)
-    );
-    enqueue_review_guide_generation(&f.db, &f.flags, &capture);
-    assert_eq!(
-        f.attempts(&capture.series_id),
-        0,
-        "the capture alone no longer starts a guide"
-    );
-}
-
-#[test]
-fn capture_still_starts_a_guide_for_a_control_family_and_when_the_experiment_is_off() {
-    let f = ReadyFixture::new();
-    f.flags
-        .set(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, true)
-        .unwrap();
-    // Find one family drawn into each arm of the 50/50 split.
-    let mut control = None;
-    for n in 0..200 {
-        let root = create_active_chore(&f.db, &f.product, &format!("family {n}"));
-        if review_guide_when_ready_arm(&f.db, &f.flags, &root) == Some(ExperimentArm::Control) {
-            control = Some(root);
-            break;
-        }
-    }
-    let root = control.expect("some family draws control");
-    f.sql(
-        "UPDATE tasks SET repo_remote_url = 'https://github.com/acme/widget.git' WHERE id = ?1",
-        [&root],
-    );
-    let packet = crate::test_support::source_capture_packet(READY_PR_URL, "base", "head");
-    let PrSourceCapturePersistOutcome::Stored(capture) =
-        f.db.persist_pr_review_guide_source_capture(&root, 1, PrSourceCaptureTrigger::Creation, &packet)
-            .unwrap()
-    else {
-        panic!("capture must persist")
-    };
-    enqueue_review_guide_generation(&f.db, &f.flags, &capture);
-    assert_eq!(f.attempts(&capture.series_id), 1, "control keeps today's behaviour");
-
-    // With the experiment off, a family that would be treated gets today's behaviour too.
-    let g = ReadyFixture::new();
-    let (_, capture) = g.root_with_capture("head");
-    g.flags
-        .set(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT, false)
-        .unwrap();
-    enqueue_review_guide_generation(&g.db, &g.flags, &capture);
-    assert_eq!(g.attempts(&capture.series_id), 1);
-}
-
 #[tokio::test]
-async fn a_treated_family_captured_through_the_reconciler_waits_for_the_ready_trigger() {
+async fn capture_through_the_reconciler_waits_for_the_ready_trigger() {
     let f = ReadyFixture::new();
     let root = create_active_chore(&f.db, &f.product, "reconciled");
     f.sql(
@@ -1655,22 +1606,4 @@ fn the_ready_trigger_waits_for_a_live_revision_review_batch_or_review() {
 
     assert!(f.ready(&root, "head"), "quiet at last: the guide starts");
     assert_eq!(f.attempts(&capture.series_id), 1);
-}
-
-#[test]
-fn the_ready_trigger_leaves_control_families_alone() {
-    let f = ReadyFixture::new();
-    f.flags
-        .set(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, true)
-        .unwrap();
-    let mut seen_control = false;
-    for n in 0..200 {
-        let root = create_active_chore(&f.db, &f.product, &format!("family {n}"));
-        if review_guide_when_ready_arm(&f.db, &f.flags, &root) == Some(ExperimentArm::Control) {
-            assert!(!f.ready(&root, "head"));
-            seen_control = true;
-            break;
-        }
-    }
-    assert!(seen_control, "some family draws control");
 }

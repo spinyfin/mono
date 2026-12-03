@@ -847,9 +847,9 @@ pub trait CompletionRequests: Send + Sync {
     );
     /// The poller observed `pr_url` open at `head_sha` with green required
     /// checks, no conflict, and nothing in flight on it: the PR is ready for a
-    /// person. Gives the completion service the moment a treated
-    /// `review_guide_when_ready` family's guide is generated. The default does
-    /// nothing, so hosts that do not generate guides need not implement it.
+    /// person. Gives the completion service the moment the PR's guide is
+    /// generated. The default does nothing, so hosts that do not generate
+    /// guides need not implement it.
     fn review_guide_ready_from_probe(&self, _root_task_id: &str, _pr_url: &str, _head_sha: &str) {}
     fn speculative_conflict_prediction_enabled(&self) -> bool;
     fn stacked_pr_auto_structuring_enabled(&self) -> bool;

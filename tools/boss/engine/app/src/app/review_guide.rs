@@ -149,14 +149,14 @@ async fn generate_review_guide(
             .is_some_and(|url| !url.trim().is_empty()),
         "work item has no repository remote; cannot generate a review guide"
     );
-    // A person opening a guide that is not there is the open the experiment
-    // counts. The comparison selected by capture decides currentness.
+    // A person opening a guide counts as a review-guide open. The comparison
+    // selected by capture decides currentness.
     if on_open
         && db
             .get_pr_review_guide_summary_for_root(&root_id)?
             .is_some_and(|s| s.lifecycle == "failed")
     {
-        record_review_guide_open(&ctx.server_state, db, &root_id, db.review_guide_is_current(&root_id)?);
+        record_review_guide_open(&ctx.server_state, db.review_guide_is_current(&root_id)?);
         anyhow::bail!("review guide failed; use Retry to request another attempt");
     }
     let capture = ctx
@@ -166,7 +166,7 @@ async fn generate_review_guide(
         .await;
     if on_open {
         let current = capture.is_ok() && db.review_guide_is_current(&root_id)?;
-        record_review_guide_open(&ctx.server_state, db, &root_id, current);
+        record_review_guide_open(&ctx.server_state, current);
     }
     capture?;
     if on_open && db.review_guide_is_current(&root_id)? {
@@ -198,15 +198,9 @@ async fn generate_review_guide(
         && let boss_work_db::RetryReviewGuideOutcome::Created(attempt)
         | boss_work_db::RetryReviewGuideOutcome::AlreadyRequested(attempt) = &outcome
     {
-        ctx.server_state.completion_handler.record_review_guide_wait(
-            attempt,
-            opened_at,
-            boss_engine_completion::review_guide_capture::review_guide_when_ready_arm(
-                db,
-                &ctx.server_state.feature_flags,
-                &root_id,
-            ),
-        );
+        ctx.server_state
+            .completion_handler
+            .record_review_guide_wait(attempt, opened_at);
     }
     Ok((root_id, outcome))
 }
@@ -262,8 +256,6 @@ pub(super) async fn handle_get_review_guide_content(ctx: Dispatch, req: Frontend
             {
                 record_review_guide_open(
                     &server_state,
-                    &work_db,
-                    &root_task_id,
                     work_db.review_guide_is_current(&root_task_id).unwrap_or(false),
                 );
             }
@@ -286,39 +278,18 @@ pub(super) const REVIEW_GUIDE_OPENS_METRIC: &str = "review_guide.opens";
 pub(super) const REVIEW_GUIDE_OPENS_WITHOUT_GUIDE_METRIC: &str = "review_guide.opens_without_current_guide";
 
 /// Count one person-opened review guide, and one that found no current guide
-/// when `found_current_guide` is false. Each is also counted under the family's
-/// arm in `review_guide_when_ready` while that experiment runs, so the
-/// guardrail can be read per arm: `<name>.treatment` and `<name>.control`.
-fn record_review_guide_open(
-    server_state: &ServerState,
-    work_db: &boss_work_db::WorkDb,
-    root_task_id: &str,
-    found_current_guide: bool,
-) {
-    let arm = boss_engine_completion::review_guide_capture::review_guide_when_ready_arm(
-        work_db,
-        &server_state.feature_flags,
-        root_task_id,
-    );
-    count_review_guide_open(&server_state.metrics, arm, found_current_guide);
+/// when `found_current_guide` is false.
+fn record_review_guide_open(server_state: &ServerState, found_current_guide: bool) {
+    count_review_guide_open(&server_state.metrics, found_current_guide);
 }
 
-fn count_review_guide_open(
-    metrics: &boss_metrics::Registry,
-    arm: Option<boss_feature_flags::ExperimentArm>,
-    found_current_guide: bool,
-) {
-    let count = |name: &str, description: &str| {
-        metrics.counter_inc_by_dynamic(name, description, 1);
-        if let Some(arm) = arm {
-            metrics.counter_inc_by_dynamic(&format!("{name}.{}", arm.as_str()), description, 1);
-        }
-    };
-    count(REVIEW_GUIDE_OPENS_METRIC, "Review guides a person opened.");
+fn count_review_guide_open(metrics: &boss_metrics::Registry, found_current_guide: bool) {
+    metrics.counter_inc_by_dynamic(REVIEW_GUIDE_OPENS_METRIC, "Review guides a person opened.", 1);
     if !found_current_guide {
-        count(
+        metrics.counter_inc_by_dynamic(
             REVIEW_GUIDE_OPENS_WITHOUT_GUIDE_METRIC,
             "Review-guide opens that found no current guide for the PR's comparison.",
+            1,
         );
     }
 }

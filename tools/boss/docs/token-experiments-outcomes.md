@@ -33,8 +33,8 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `ci_fix_standard_tier`             | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
 | `ci_fix_detailed_brief`            | `off`                           | None                                                                                      | Ships inert; no family has recorded an arm.                                                                                 |
 | `investigation_routing`            | `off`                           | None                                                                                      | Never enabled; no family has recorded an arm.                                                                               |
-| `post_merge_review_slim`           | `all`                           | Adopted, on for all, 2026-12-03                                                           | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                          |
-| `review_guide_when_ready`          | `all`                           | Adopted, on for all, 2026-12-03                                                           | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                  |
+| `post_merge_review_slim`           | Retired (permanent)             | Adopted and made permanent, 2026-12-03                                                    | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                          |
+| `review_guide_when_ready`          | Retired (permanent)             | Adopted and made permanent, 2026-12-03                                                    | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                  |
 | `blocking_waits`                   | `off` (paused)                  | Paused, no outcome called, 2026-12-03                                                     | Sparse Claude traffic; median execution duration is not reported.                                                           |
 | `revision_gate_bar`                | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
 | `min_review_changed_lines`         | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
@@ -226,22 +226,22 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 <a id="review_guide_when_ready"></a>
 
-### `review_guide_when_ready` (adopted 2026-12-03)
+### `review_guide_when_ready` (retired: adopted 2026-12-03)
 
 - **Lane:** none.
 - **What it is:** one review guide when the PR is ready or first opened, at `small` effort. From R6; see [`token-experiments.md`](token-experiments.md#review_guide_when_ready). Implemented in mono#3951.
-- **Status:** `all`; the experiment flag is on and `review_guide_when_ready_ab_split` is off.
+- **Status:** retired. The control path, the flags and the registry entry are gone. `boss cost experiment review_guide_when_ready` still reads the arms recorded while it ran.
 - **Outcome at the decision** (2026-12-03 about 14:00 CST; treatment versus control): review-guide stage tokens per merged family about −43% mean (304K versus 534K) and −29% median (260K versus 369K); guide runs per task 1.15 versus 1.54; per-guide median tokens 331K versus 655K.
 - **Confounders:** arm counts were 30 treatment versus 10 control, from a chance cluster of families created in the first hours; assignment was verified correct. Whole-family deltas were confounded by cohort timing and were not used for the decision.
 - **Decision:** **Adopted, on for all**, 2026-12-03 (about 14:00 CST), by the repo owner. Consistent large savings in the experiment's own stage and low quality risk supported adoption; family-level quality is monitored after adoption rather than gating it.
 
 <a id="post_merge_review_slim"></a>
 
-### `post_merge_review_slim` (adopted 2026-12-03)
+### `post_merge_review_slim` (retired: adopted 2026-12-03)
 
-- **Lane:** `post_merge_review`. Requires `review_batch_fanout`.
+- **Lane:** `post_merge_review` (now free). Requires `review_batch_fanout`.
 - **What it is:** post-merge reviewers run at `medium` effort instead of `large`, get the merged diff embedded (lockfiles excluded), and families minted by a post-merge review are not themselves post-merge reviewed. From R1 steps 1–2; see design section 9 and [`token-experiments.md`](token-experiments.md#post_merge_review_slim).
-- **Status:** `all`; the experiment flag is on and `post_merge_review_slim_ab_split` is off.
+- **Status:** retired. The control path, the flags and the registry entry are gone. `boss cost experiment post_merge_review_slim` still reads the arms recorded while it ran.
 - **Outcome at the decision** (2026-12-03 about 14:00 CST): tokens per post-merge review about −32% mean and −33% median, from 6 treatment versus 10 control reviews (Opus at `medium` versus `large` effort). Post-merge follow-ups per merged PR were 0.00 versus 0.09.
 - **Decision:** **Adopted, on for all**, 2026-12-03 (about 14:00 CST), by the repo owner. Consistent large savings in the experiment's own stage and low quality risk supported adoption. The 40-reviews-per-arm guardrail is converted to post-adoption monitoring, with family-level quality monitored rather than gating adoption.
 

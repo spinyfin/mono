@@ -57,7 +57,6 @@ fn resolve(db: &WorkDb, member: &ReviewBatchMember, arms: &ExperimentArmSet) -> 
         member,
         None,
         false,
-        false,
         model_override(db, member, arms).unwrap(),
     )
     .unwrap()

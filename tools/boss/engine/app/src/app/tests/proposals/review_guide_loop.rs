@@ -174,6 +174,42 @@ async fn revision_delivery_automatically_regenerates_guide_and_preserves_feedbac
     // Capture can enqueue before the completion post-effects release the
     // revision hold. Drive the normal reconciliation pass that dispatches the
     // queued guide once that writer has finished.
+    // Simulate worker exit completing the revision execution and any admitted
+    // pre-merge review so the family is quiet and ready for its guide.
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'completed' WHERE work_item_id IN (?1, ?2)",
+            [&root, &task_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE pr_review_batches SET status = 'completed' WHERE cycle_root_id = ?1",
+            [&root],
+        )
+        .unwrap();
+    }
+    // Wait for the completion source capture to persist, then fire the
+    // ready-triggered guide enqueue (simulating the poller seeing green checks
+    // with no live writers).
+    loop {
+        if db
+            .get_latest_pr_review_guide_source_capture(&root)
+            .unwrap()
+            .is_some_and(|c| c.packet.head_sha == "revised-head")
+        {
+            break;
+        }
+        updates.next().await.expect("guide capture subscription closed");
+    }
+    assert!(
+        boss_engine_completion::review_guide_capture::enqueue_review_guide_when_ready(
+            db,
+            &root,
+            pr_url,
+            "revised-head",
+        )
+    );
     let attempts = loop {
         db.reconcile_pr_review_guide_attempts_with_live_runs(&Default::default(), &|_| false)
             .unwrap();
@@ -190,13 +226,21 @@ async fn revision_delivery_automatically_regenerates_guide_and_preserves_feedbac
         .topic_broker
         .subscribe(session, &[boss_protocol::execution_topic(guide_execution)])
         .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while db.get_execution(guide_execution).unwrap().status != ExecutionStatus::Running {
         db.reconcile_pr_review_guide_attempts_with_live_runs(&Default::default(), &|_| false)
             .unwrap();
-        if db.get_execution(guide_execution).unwrap().status == ExecutionStatus::Running {
+        let _ = state.execution_coordinator.drain_ready_queue_for_test().await;
+        let exec = db.get_execution(guide_execution).unwrap();
+        if exec.status == ExecutionStatus::Running {
             break;
         }
-        updates.next().await.expect("guide dispatch subscription closed");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for guide_execution {guide_execution} to start; status={:?}",
+            exec.status,
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(100), updates.next()).await;
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(attempts.len(), 1);
