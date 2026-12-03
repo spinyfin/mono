@@ -119,6 +119,7 @@ pub mod execution_retention_sweep;
 pub mod external_tracker;
 pub use boss_feature_flags as feature_flags;
 pub mod execution_bookmark_recovery;
+pub mod gatekeeper_timeout_sweep;
 pub mod github_api_usage;
 pub mod host_adapter;
 pub mod host_capability_probe;

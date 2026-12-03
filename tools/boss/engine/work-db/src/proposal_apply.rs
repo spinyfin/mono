@@ -185,6 +185,7 @@ pub(crate) struct ApplyTransactionContext<'a> {
     pub prepared_guide: Option<&'a Result<super::review_guide_submission::PreparedGuide>>,
     pub question_worker: Option<&'a super::stuck_report::QuestionWorkerObservation>,
     pub pr_created_proposals_seam_enabled: bool,
+    pub background_coordinator_enabled: bool,
 }
 
 /// Auto-apply `kind` inside `tx` — the same transaction
@@ -208,10 +209,22 @@ pub(super) fn apply_in_transaction(
 ) -> Result<ApplyDecision> {
     match kind {
         ProposalKind::Attention => apply_attention(tx, execution_id, payload_json).map(ApplyDecision::Applied),
-        ProposalKind::EffortEscalation => {
-            apply_effort_escalation(tx, execution_id, payload_json).map(ApplyDecision::Applied)
-        }
-        ProposalKind::Blocked => apply_blocked(tx, execution_id, payload_json).map(ApplyDecision::Applied),
+        ProposalKind::EffortEscalation => apply_effort_escalation(
+            tx,
+            execution_id,
+            payload_json,
+            proposal_id,
+            ctx.background_coordinator_enabled,
+        )
+        .map(ApplyDecision::Applied),
+        ProposalKind::Blocked => apply_blocked(
+            tx,
+            execution_id,
+            payload_json,
+            proposal_id,
+            ctx.background_coordinator_enabled,
+        )
+        .map(ApplyDecision::Applied),
         ProposalKind::DeferredScope => apply_deferred_scope(tx, execution_id, payload_json).map(ApplyDecision::Applied),
         ProposalKind::AutomationOutcome => apply_automation_outcome(tx, execution_id, payload_json, proposal_id),
         ProposalKind::PrCreated => {
@@ -226,7 +239,14 @@ pub(super) fn apply_in_transaction(
         ProposalKind::FindingDisposition => {
             super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)
         }
-        ProposalKind::RunDone => apply_run_done(tx, execution_id, payload_json, proposal_id, ctx.question_worker),
+        ProposalKind::RunDone => apply_run_done(
+            tx,
+            execution_id,
+            payload_json,
+            proposal_id,
+            ctx.question_worker,
+            ctx.background_coordinator_enabled,
+        ),
         ProposalKind::Wait => apply_wait(payload_json).map(ApplyDecision::Applied),
         ProposalKind::ReviewVerdict => apply_review_verdict(tx, execution_id, payload_json, proposal_id),
         ProposalKind::FollowupTask => anyhow::bail!(
@@ -697,7 +717,13 @@ fn apply_attention(tx: &Transaction<'_>, execution_id: &str, payload_json: &str)
 /// `boss_engine::completion::WorkerCompletionHandler::unresolved_worker_signal_reason`
 /// re-derives the pause reactively from `work_attention_items`, so there is
 /// no separate pause flag to set here.
-fn apply_effort_escalation(tx: &Transaction<'_>, execution_id: &str, payload_json: &str) -> Result<ApplyOutcome> {
+fn apply_effort_escalation(
+    tx: &Transaction<'_>,
+    execution_id: &str,
+    payload_json: &str,
+    proposal_id: &str,
+    background_coordinator_enabled: bool,
+) -> Result<ApplyOutcome> {
     let payload: EffortEscalationProposalPayload =
         serde_json::from_str(payload_json).context("effort_escalation proposal payload_json did not deserialize")?;
     let body = format!(
@@ -710,19 +736,35 @@ fn apply_effort_escalation(tx: &Transaction<'_>, execution_id: &str, payload_jso
         level = payload.requested_level,
         reason = payload.reason,
     );
-    create_attention_item_row(
+    let outcome = create_attention_item_row(
         tx,
         execution_id,
         WORKER_ESCALATION_ATTENTION_KIND,
         "Worker requested an effort escalation",
         body,
-    )
+    )?;
+    if background_coordinator_enabled {
+        let _ = crate::gatekeeper::ingress_live_signal_in_tx(
+            tx,
+            execution_id,
+            Some(proposal_id),
+            boss_protocol::GatekeeperTriggerKind::EffortEscalation,
+            payload_json,
+        )?;
+    }
+    Ok(outcome)
 }
 
 /// `blocked` proposals auto-apply the same as the legacy `[blocked]` marker
 /// path: a `worker_blocked`-kind attention item, pausing the auto-nudge loop
 /// the same reactive way `effort_escalation` does.
-fn apply_blocked(tx: &Transaction<'_>, execution_id: &str, payload_json: &str) -> Result<ApplyOutcome> {
+fn apply_blocked(
+    tx: &Transaction<'_>,
+    execution_id: &str,
+    payload_json: &str,
+    proposal_id: &str,
+    background_coordinator_enabled: bool,
+) -> Result<ApplyOutcome> {
     let payload: BlockedProposalPayload =
         serde_json::from_str(payload_json).context("blocked proposal payload_json did not deserialize")?;
     let body = format!(
@@ -734,13 +776,23 @@ fn apply_blocked(tx: &Transaction<'_>, execution_id: &str, payload_json: &str) -
          nudging.",
         reason = payload.reason,
     );
-    create_attention_item_row(
+    let outcome = create_attention_item_row(
         tx,
         execution_id,
         WORKER_BLOCKED_ATTENTION_KIND,
         "Worker reported a blocker",
         body,
-    )
+    )?;
+    if background_coordinator_enabled {
+        let _ = crate::gatekeeper::ingress_live_signal_in_tx(
+            tx,
+            execution_id,
+            Some(proposal_id),
+            boss_protocol::GatekeeperTriggerKind::LiveBlocked,
+            payload_json,
+        )?;
+    }
+    Ok(outcome)
 }
 
 /// Persist the wait proposal as applied. The time-bounded hold itself lives
@@ -1185,6 +1237,7 @@ fn apply_run_done(
     payload_json: &str,
     proposal_id: &str,
     question_worker: Option<&super::stuck_report::QuestionWorkerObservation>,
+    background_coordinator_enabled: bool,
 ) -> Result<ApplyDecision> {
     let payload: RunDoneProposalPayload =
         serde_json::from_str(payload_json).context("run_done proposal payload_json did not deserialize")?;
@@ -1267,9 +1320,10 @@ fn apply_run_done(
     if !preserve_mismatch_question {
         tx.execute(
             "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'declaration_superseded'
-             WHERE execution_id = ?1 AND status = 'open'",
+             WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')",
             [execution_id],
         )?;
+        crate::gatekeeper::supersede_active_events_for_execution_in_tx(tx, execution_id, &now_string())?;
         tx.execute(
             "UPDATE operator_question_links SET status = 'withdrawn', withdrawn_reason = 'declaration_superseded'
              WHERE execution_id = ?1 AND status = 'open'",
@@ -1282,26 +1336,40 @@ fn apply_run_done(
         // Over-limit splits are applied after the execution becomes terminal; storing an
         // open question here would offer a file-count bypass, which is not a real choice.
         if question.answer_type.over_limit_split().is_none() {
-            let allow_dedup = !super::finding_confirmation::is_confirmation_decision(question);
-            match super::pr_flow::insert_question_with_liveness(
-                tx,
-                execution_id,
-                proposal_id,
-                question,
-                question_worker,
-                allow_dedup.then_some(&dedup_payload),
-            )? {
-                super::pr_flow::QuestionInsertOutcome::Opened(question_id) => {
-                    super::finding_confirmation::link_question(tx, execution_id, &question_id, question)?;
+            let is_confirmation = super::finding_confirmation::is_confirmation_decision(question);
+            // Non-worker engine gates (finding confirmation, over-limit split, conflict
+            // mismatch) bypass the background coordinator unchanged.
+            if background_coordinator_enabled && !is_confirmation {
+                let _ = crate::gatekeeper::ingress_operator_question_in_tx(
+                    tx,
+                    execution_id,
+                    proposal_id,
+                    question,
+                    payload_json,
+                    question_worker,
+                )?;
+            } else {
+                let allow_dedup = !is_confirmation;
+                match super::pr_flow::insert_question_with_liveness(
+                    tx,
+                    execution_id,
+                    proposal_id,
+                    question,
+                    question_worker,
+                    allow_dedup.then_some(&dedup_payload),
+                )? {
+                    super::pr_flow::QuestionInsertOutcome::Opened(question_id) => {
+                        super::finding_confirmation::link_question(tx, execution_id, &question_id, question)?;
+                    }
+                    super::pr_flow::QuestionInsertOutcome::Linked(canonical_id) => {
+                        tracing::debug!(
+                            execution_id,
+                            canonical_question_id = %canonical_id,
+                            "deduplicated operator question onto existing canonical question",
+                        );
+                    }
+                    super::pr_flow::QuestionInsertOutcome::NotParkable => {}
                 }
-                super::pr_flow::QuestionInsertOutcome::Linked(canonical_id) => {
-                    tracing::debug!(
-                        execution_id,
-                        canonical_question_id = %canonical_id,
-                        "deduplicated operator question onto existing canonical question",
-                    );
-                }
-                super::pr_flow::QuestionInsertOutcome::NotParkable => {}
             }
         }
     } else if payload.outcome == boss_protocol::RunDoneOutcome::Blocked
@@ -1987,6 +2055,7 @@ mod tests {
                 prepared_guide: None,
                 question_worker: None,
                 pr_created_proposals_seam_enabled: false,
+                background_coordinator_enabled: false,
             },
         )
         .expect_err("no applier exists for FollowupTask; this must be an error, not a panic");

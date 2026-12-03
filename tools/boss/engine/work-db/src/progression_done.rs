@@ -83,15 +83,17 @@ pub(crate) fn refuse_progression_done(
                         .to_owned(),
                 ));
             }
-            // One open question per item, and never a second on top of someone else's.
+            // One open or pending-gatekeeper question per item, and never a second on top of someone else's.
             let other: Option<String> = conn
                 .query_row(
                     "SELECT execution_id FROM operator_questions
-                     WHERE work_item_id = ?1 AND status = 'open' AND execution_id <> ?2 LIMIT 1",
+                     WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper')
+                       AND COALESCE(execution_id, '') <> ?2 LIMIT 1",
                     params![execution.work_item_id, execution.id],
                     |row| row.get(0),
                 )
-                .optional()?;
+                .optional()?
+                .flatten();
             if other.is_some() {
                 return Ok(Some(
                     "this item already has an open question to the owner; progression never asks a second one on \
@@ -137,9 +139,10 @@ fn park_item_on_question(conn: &Connection, execution: &WorkExecution) -> Result
     if crate::progression_verbs::live_or_pending_execution(conn, &execution.work_item_id)?.is_some() {
         conn.execute(
             "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'work_resumed'
-             WHERE execution_id = ?1 AND status = 'open'",
+             WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')",
             [&execution.id],
         )?;
+        crate::gatekeeper::supersede_active_events_for_execution_in_tx(conn, &execution.id, &now_string())?;
         conn.execute(
             "UPDATE operator_question_links SET status = 'withdrawn', withdrawn_reason = 'work_resumed'
              WHERE execution_id = ?1 AND status = 'open'",
@@ -147,23 +150,36 @@ fn park_item_on_question(conn: &Connection, execution: &WorkExecution) -> Result
         )?;
         return Ok(true);
     }
-    let question: Option<String> = match conn
+    let question_row: Option<(String, String)> = match conn
         .query_row(
-            "SELECT json_extract(question_json, '$.text') FROM operator_questions
-             WHERE execution_id = ?1 AND status = 'open' ORDER BY created_at DESC, id DESC LIMIT 1",
+            "SELECT json_extract(question_json, '$.text'), status FROM operator_questions
+             WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')
+             ORDER BY created_at DESC, id DESC LIMIT 1",
             [&execution.id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
     {
-        Some(text) => Some(text),
-        None => crate::question_dedup::open_linked_question_text_for_execution(conn, &execution.id)?,
+        Some(pair) => Some(pair),
+        None => crate::question_dedup::open_linked_question_text_for_execution(conn, &execution.id)?
+            .map(|text| (text, "open".to_owned())),
     };
-    let Some(question) = question else {
+    let Some((question, status)) = question_row else {
         // Superseded or withdrawn: there is nothing for the item to wait on.
         return Ok(true);
     };
-    park_awaiting_answer(conn, &execution.work_item_id, &question, "progression_question")?;
+    let blocked_reason = if status == "pending_gatekeeper" {
+        boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER
+    } else {
+        "awaiting_operator_answer"
+    };
+    park_awaiting_reason(
+        conn,
+        &execution.work_item_id,
+        &question,
+        blocked_reason,
+        "progression_question",
+    )?;
     Ok(false)
 }
 
@@ -231,12 +247,22 @@ fn auto_apply_declared_over_limit_split(
 /// (`progression_ladder`), so both park an item the same way. `basis` is the
 /// ledger basis recorded on the write.
 pub(crate) fn park_awaiting_answer(conn: &Connection, item_id: &str, question: &str, basis: &str) -> Result<()> {
+    park_awaiting_reason(conn, item_id, question, "awaiting_operator_answer", basis)
+}
+
+fn park_awaiting_reason(
+    conn: &Connection,
+    item_id: &str,
+    question: &str,
+    blocked_reason: &str,
+    basis: &str,
+) -> Result<()> {
     crate::task_status_audit::execute(
         conn,
         basis,
         boss_protocol::LAST_STATUS_ACTOR_PROGRESSION,
         "UPDATE tasks
-         SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = ?2,
+         SET status = 'blocked', blocked_reason = ?5, blocked_detail = ?2,
              blocked_attempt_id = NULL, autostart = 0,
              dispatch_failed_reason = NULL, dispatch_failed_error = NULL, dispatch_failed_at = NULL,
              last_status_actor = ?4, updated_at = ?3
@@ -245,7 +271,8 @@ pub(crate) fn park_awaiting_answer(conn: &Connection, item_id: &str, question: &
             item_id,
             question,
             now_string(),
-            boss_protocol::LAST_STATUS_ACTOR_PROGRESSION
+            boss_protocol::LAST_STATUS_ACTOR_PROGRESSION,
+            blocked_reason,
         ],
     )?;
     crate::dispatch_admission::resolve_deliberate_park_attention(conn, item_id)?;

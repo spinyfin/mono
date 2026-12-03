@@ -1,0 +1,421 @@
+//! Wire and storage types for the background coordinator gatekeeper
+//! (`tools/boss/docs/designs/background-coordinator-gatekeeper-for-worker-questions.md`).
+//!
+//! Field ordering follows `types.rs`: identity fields first, then required
+//! non-`Option` fields alphabetically, then optional `Option<T>` fields
+//! alphabetically.
+
+use serde::{Deserialize, Serialize};
+
+/// `tasks.blocked_reason` stamped while a worker question or declared blocker
+/// is held pending background coordinator evaluation. Invisible to Kanban
+/// `Needs Attention` and `work.decisions`; held by `task_accepts_execution`
+/// and `progression_candidates` so neither auto-dispatch nor progression races
+/// the gatekeeper.
+pub const BLOCKED_REASON_AWAITING_GATEKEEPER: &str = "awaiting_gatekeeper";
+
+/// Calibrated per-execution cap on live non-terminal gatekeeper turns
+/// (`boss propose blocked` / `effort-escalation` and Stop fallback markers).
+///
+/// Calibration (isolated fixture baseline; production snapshot unavailable in
+/// worker sandbox): a normal execution raises 0–1 live signals; allowing 2
+/// autonomous live turns gives 2× headroom for a genuine effort escalation plus
+/// a follow-up blocker while bounding single-run churn. The 3rd live signal in
+/// one execution records the attention item and pauses auto-nudges as usual
+/// without waking the background coordinator again.
+pub const DEFAULT_MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION: u32 = 2;
+
+/// Calibrated cross-run ping-pong cap per work item (or PR revision chain):
+/// consecutive `gatekeeper_events` resolved autonomously (`answered`,
+/// `pushed_back`, `re_briefed`) without an intervening completed run or human
+/// `operator_questions` answer.
+///
+/// Calibration (isolated fixture baseline aligned with
+/// `ORPHAN_REDISPATCH_CHURN_GUARD_CONSECUTIVE_THRESHOLD = 3`): after 2
+/// autonomous bounces without forward progress, the 3rd question fails open
+/// (`passthrough_loop_cap`) so a worker-coordinator loop cannot burn unbounded
+/// attempts and the human sees the question immediately.
+pub const DEFAULT_MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS: u32 = 2;
+
+/// Calibrated rolling hourly storm cap per work item.
+///
+/// Calibration (isolated fixture baseline aligned with
+/// `CHURN_GUARD_THRESHOLD = 3` per 3600s): normal single-item question volume
+/// is 1–2 events per hour; setting the storm cap at 4 events per 3600s leaves
+/// 2× margin above normal bursts while guaranteeing that a runaway retry loop
+/// fails open (`passthrough_rate_limit`) without invoking the LLM.
+pub const DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR: u32 = 4;
+
+/// Rolling window (seconds) for [`DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR`].
+pub const GATEKEEPER_STORM_WINDOW_SECS: i64 = 60 * 60;
+
+/// Calibrated queued-state fail-open deadline (seconds from `created_at`).
+///
+/// Calibration: healthy single-turn gatekeeper evaluation takes ~15–45s; a
+/// 180s queued deadline provides 4× headroom for a 4-item burst queued behind
+/// an active turn while still surfacing degraded stalls within 3 minutes.
+pub const DEFAULT_GATEKEEPER_QUEUED_DEADLINE_SECS: i64 = 180;
+
+/// Calibrated evaluating-state fail-open deadline (seconds from `created_at`).
+///
+/// Calibration: 300s total budget gives >6× headroom above a 45s multi-tool
+/// evaluation turn before atomically promoting the stored question to an open
+/// human card (`passthrough_timeout`).
+pub const DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS: i64 = 300;
+
+/// Cadence (seconds) of `gatekeeper_timeout_sweep`.
+pub const GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS: u64 = 15;
+
+/// What worker signal created a `gatekeeper_events` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatekeeperTriggerKind {
+    OperatorQuestion,
+    UnparkableQuestion,
+    DeclaredBlocked,
+    LiveBlocked,
+    EffortEscalation,
+}
+
+impl GatekeeperTriggerKind {
+    pub const ALL: &'static [Self] = &[
+        Self::OperatorQuestion,
+        Self::UnparkableQuestion,
+        Self::DeclaredBlocked,
+        Self::LiveBlocked,
+        Self::EffortEscalation,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OperatorQuestion => "operator_question",
+            Self::UnparkableQuestion => "unparkable_question",
+            Self::DeclaredBlocked => "declared_blocked",
+            Self::LiveBlocked => "live_blocked",
+            Self::EffortEscalation => "effort_escalation",
+        }
+    }
+
+    pub fn is_live_signal(self) -> bool {
+        matches!(self, Self::LiveBlocked | Self::EffortEscalation)
+    }
+}
+
+impl std::fmt::Display for GatekeeperTriggerKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for GatekeeperTriggerKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "operator_question" => Ok(Self::OperatorQuestion),
+            "unparkable_question" => Ok(Self::UnparkableQuestion),
+            "declared_blocked" => Ok(Self::DeclaredBlocked),
+            "live_blocked" => Ok(Self::LiveBlocked),
+            "effort_escalation" => Ok(Self::EffortEscalation),
+            other => Err(format!("unknown gatekeeper trigger_kind `{other}`")),
+        }
+    }
+}
+
+/// Lifecycle state of a `gatekeeper_events` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatekeeperEventState {
+    Queued,
+    Evaluating,
+    Resolved,
+    Passthrough,
+}
+
+impl GatekeeperEventState {
+    pub const ALL: &'static [Self] = &[Self::Queued, Self::Evaluating, Self::Resolved, Self::Passthrough];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Evaluating => "evaluating",
+            Self::Resolved => "resolved",
+            Self::Passthrough => "passthrough",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Evaluating)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        !self.is_active()
+    }
+}
+
+impl std::fmt::Display for GatekeeperEventState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for GatekeeperEventState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "queued" => Ok(Self::Queued),
+            "evaluating" => Ok(Self::Evaluating),
+            "resolved" => Ok(Self::Resolved),
+            "passthrough" => Ok(Self::Passthrough),
+            other => Err(format!("unknown gatekeeper event state `{other}`")),
+        }
+    }
+}
+
+/// Terminal disposition of a `gatekeeper_events` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatekeeperDisposition {
+    Answered,
+    PushedBack,
+    ReBriefed,
+    Forwarded,
+    RaisedCard,
+    SupersededByOperator,
+    PassthroughUnavailable,
+    PassthroughTimeout,
+    PassthroughLoopCap,
+    PassthroughRateLimit,
+}
+
+impl GatekeeperDisposition {
+    pub const ALL: &'static [Self] = &[
+        Self::Answered,
+        Self::PushedBack,
+        Self::ReBriefed,
+        Self::Forwarded,
+        Self::RaisedCard,
+        Self::SupersededByOperator,
+        Self::PassthroughUnavailable,
+        Self::PassthroughTimeout,
+        Self::PassthroughLoopCap,
+        Self::PassthroughRateLimit,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Answered => "answered",
+            Self::PushedBack => "pushed_back",
+            Self::ReBriefed => "re_briefed",
+            Self::Forwarded => "forwarded",
+            Self::RaisedCard => "raised_card",
+            Self::SupersededByOperator => "superseded_by_operator",
+            Self::PassthroughUnavailable => "passthrough_unavailable",
+            Self::PassthroughTimeout => "passthrough_timeout",
+            Self::PassthroughLoopCap => "passthrough_loop_cap",
+            Self::PassthroughRateLimit => "passthrough_rate_limit",
+        }
+    }
+
+    /// Autonomous resolution outcomes that count toward the per-item ping-pong
+    /// loop cap ([`DEFAULT_MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS`]).
+    pub fn is_autonomous_resolution(self) -> bool {
+        matches!(self, Self::Answered | Self::PushedBack | Self::ReBriefed)
+    }
+
+    pub fn is_passthrough(self) -> bool {
+        matches!(
+            self,
+            Self::PassthroughUnavailable
+                | Self::PassthroughTimeout
+                | Self::PassthroughLoopCap
+                | Self::PassthroughRateLimit
+        )
+    }
+}
+
+impl std::fmt::Display for GatekeeperDisposition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for GatekeeperDisposition {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "answered" => Ok(Self::Answered),
+            "pushed_back" => Ok(Self::PushedBack),
+            "re_briefed" => Ok(Self::ReBriefed),
+            "forwarded" => Ok(Self::Forwarded),
+            "raised_card" => Ok(Self::RaisedCard),
+            "superseded_by_operator" => Ok(Self::SupersededByOperator),
+            "passthrough_unavailable" => Ok(Self::PassthroughUnavailable),
+            "passthrough_timeout" => Ok(Self::PassthroughTimeout),
+            "passthrough_loop_cap" => Ok(Self::PassthroughLoopCap),
+            "passthrough_rate_limit" => Ok(Self::PassthroughRateLimit),
+            other => Err(format!("unknown gatekeeper disposition `{other}`")),
+        }
+    }
+}
+
+/// Engine-recorded mutation kinds in `gatekeeper_actions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatekeeperActionKind {
+    UpdateBrief,
+    UpdateEffort,
+    ProbeLiveWorker,
+    StopWorker,
+    RestartWorker,
+    CreatePrerequisite,
+    CreateFollowup,
+    CreateRevision,
+    AddDependency,
+    ForwardCard,
+    RaiseCard,
+}
+
+impl GatekeeperActionKind {
+    pub const ALL: &'static [Self] = &[
+        Self::UpdateBrief,
+        Self::UpdateEffort,
+        Self::ProbeLiveWorker,
+        Self::StopWorker,
+        Self::RestartWorker,
+        Self::CreatePrerequisite,
+        Self::CreateFollowup,
+        Self::CreateRevision,
+        Self::AddDependency,
+        Self::ForwardCard,
+        Self::RaiseCard,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UpdateBrief => "update_brief",
+            Self::UpdateEffort => "update_effort",
+            Self::ProbeLiveWorker => "probe_live_worker",
+            Self::StopWorker => "stop_worker",
+            Self::RestartWorker => "restart_worker",
+            Self::CreatePrerequisite => "create_prerequisite",
+            Self::CreateFollowup => "create_followup",
+            Self::CreateRevision => "create_revision",
+            Self::AddDependency => "add_dependency",
+            Self::ForwardCard => "forward_card",
+            Self::RaiseCard => "raise_card",
+        }
+    }
+}
+
+impl std::fmt::Display for GatekeeperActionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for GatekeeperActionKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "update_brief" => Ok(Self::UpdateBrief),
+            "update_effort" => Ok(Self::UpdateEffort),
+            "probe_live_worker" => Ok(Self::ProbeLiveWorker),
+            "stop_worker" => Ok(Self::StopWorker),
+            "restart_worker" => Ok(Self::RestartWorker),
+            "create_prerequisite" => Ok(Self::CreatePrerequisite),
+            "create_followup" => Ok(Self::CreateFollowup),
+            "create_revision" => Ok(Self::CreateRevision),
+            "add_dependency" => Ok(Self::AddDependency),
+            "forward_card" => Ok(Self::ForwardCard),
+            "raise_card" => Ok(Self::RaiseCard),
+            other => Err(format!("unknown gatekeeper action_kind `{other}`")),
+        }
+    }
+}
+
+/// One durable row in `gatekeeper_events`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct GatekeeperEvent {
+    pub id: String,
+    pub work_item_id: String,
+    pub product_id: String,
+    pub execution_id: String,
+
+    pub created_at: String,
+    pub original_payload_json: String,
+    pub state: GatekeeperEventState,
+    pub task_description_sha256: String,
+    pub task_snapshot_updated_at: String,
+    pub trigger_kind: GatekeeperTriggerKind,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_spawn_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<GatekeeperDisposition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+}
+
+/// One durable audit row in `gatekeeper_actions`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct GatekeeperAction {
+    pub id: String,
+    pub gatekeeper_event_id: String,
+
+    pub action_kind: GatekeeperActionKind,
+    pub created_at: String,
+    pub detail_json: String,
+    pub target_id: String,
+}
+
+/// Origin label projected onto `OperatorQuestionView::provenance` by
+/// `open_operator_questions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorQuestionProvenanceOrigin {
+    Rewritten,
+    RaisedByCoordinator,
+    PassthroughUnavailable,
+    PassthroughTimeout,
+    PassthroughLoopCap,
+    PassthroughRateLimit,
+}
+
+/// Verbatim worker question preserved inside `OperatorQuestionProvenance` so
+/// the card's "Why?" popover can show the unrewritten text alongside the
+/// coordinator's rewritten decision card.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperatorQuestionOriginalSnapshot {
+    pub explanation: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_summary: Option<String>,
+}
+
+/// Gatekeeper provenance projected onto an open `OperatorQuestionView`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct OperatorQuestionProvenance {
+    pub gatekeeper_event_id: String,
+    pub origin: OperatorQuestionProvenanceOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_question: Option<OperatorQuestionOriginalSnapshot>,
+}

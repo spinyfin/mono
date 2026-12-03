@@ -85,6 +85,13 @@ pub struct SubmitWorkerProposalOutcome {
     pub signal_retirement: Option<super::SignalRetirement>,
 }
 
+/// Feature flags threaded from the engine into synchronous proposal apply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProposalApplyFlags {
+    pub pr_created_proposals_seam: bool,
+    pub background_coordinator: bool,
+}
+
 // ---- mapper ----
 
 pub(super) const SELECT_WORKER_PROPOSAL: &str = "SELECT id, execution_id, work_item_id, kind, payload_json,
@@ -199,6 +206,7 @@ impl WorkDb {
                        UNION SELECT source_proposal_id FROM attentions
                            WHERE source_proposal_id IS NOT NULL
                        UNION SELECT proposal_id FROM operator_questions
+                           WHERE proposal_id IS NOT NULL
                        UNION SELECT proposal_id FROM progression_actions
                        UNION SELECT proposal_id FROM pr_review_finding_dispositions)"
             ),
@@ -310,7 +318,24 @@ impl WorkDb {
         input: SubmitWorkerProposalInput<'_>,
         pr_created_proposals_seam_enabled: bool,
     ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-        self.submit_worker_proposal_with_guide_and_liveness(input, None, &|_| false, pr_created_proposals_seam_enabled)
+        self.submit_worker_proposal_with_apply_flags(
+            input,
+            ProposalApplyFlags {
+                pr_created_proposals_seam: pr_created_proposals_seam_enabled,
+                background_coordinator: false,
+            },
+        )
+    }
+
+    /// Test convenience passing full [`ProposalApplyFlags`] (including
+    /// `background_coordinator`) without needing a review-guide or host-pid probe.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn submit_worker_proposal_with_apply_flags(
+        &self,
+        input: SubmitWorkerProposalInput<'_>,
+        flags: ProposalApplyFlags,
+    ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
+        self.submit_worker_proposal_with_guide_liveness_and_flags(input, None, &|_| false, flags)
     }
 
     /// Submit a non-guide proposal with an injected worker-liveness observation.
@@ -319,7 +344,12 @@ impl WorkDb {
         input: SubmitWorkerProposalInput<'_>,
         pid_is_alive: &dyn Fn(Option<i64>) -> bool,
     ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-        self.submit_worker_proposal_with_guide_and_liveness(input, None, pid_is_alive, false)
+        self.submit_worker_proposal_with_guide_liveness_and_flags(
+            input,
+            None,
+            pid_is_alive,
+            ProposalApplyFlags::default(),
+        )
     }
 
     /// [`Self::submit_worker_proposal`] for a submission whose review-guide
@@ -336,7 +366,12 @@ impl WorkDb {
         input: SubmitWorkerProposalInput<'_>,
         guide: Option<&Result<super::review_guide_submission::PreparedGuide>>,
     ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-        self.submit_worker_proposal_with_guide_and_liveness(input, guide, &|_| false, false)
+        self.submit_worker_proposal_with_guide_liveness_and_flags(
+            input,
+            guide,
+            &|_| false,
+            ProposalApplyFlags::default(),
+        )
     }
 
     /// Observe question-worker liveness before applying a validated submission.
@@ -349,6 +384,26 @@ impl WorkDb {
         guide: Option<&Result<super::review_guide_submission::PreparedGuide>>,
         pid_is_alive: &dyn Fn(Option<i64>) -> bool,
         pr_created_proposals_seam_enabled: bool,
+    ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
+        self.submit_worker_proposal_with_guide_liveness_and_flags(
+            input,
+            guide,
+            pid_is_alive,
+            ProposalApplyFlags {
+                pr_created_proposals_seam: pr_created_proposals_seam_enabled,
+                background_coordinator: false,
+            },
+        )
+    }
+
+    /// Full submission entry point accepting review-guide validation,
+    /// host-pid liveness observation, and [`ProposalApplyFlags`].
+    pub fn submit_worker_proposal_with_guide_liveness_and_flags(
+        &self,
+        input: SubmitWorkerProposalInput<'_>,
+        guide: Option<&Result<super::review_guide_submission::PreparedGuide>>,
+        pid_is_alive: &dyn Fn(Option<i64>) -> bool,
+        flags: ProposalApplyFlags,
     ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
         let question_worker = if input.kind == ProposalKind::RunDone {
             let payload: boss_protocol::RunDoneProposalPayload = serde_json::from_str(input.payload_json)?;
@@ -456,7 +511,8 @@ impl WorkDb {
                     crate::proposal_apply::ApplyTransactionContext {
                         prepared_guide: guide,
                         question_worker: question_worker.as_ref(),
-                        pr_created_proposals_seam_enabled,
+                        pr_created_proposals_seam_enabled: flags.pr_created_proposals_seam,
+                        background_coordinator_enabled: flags.background_coordinator,
                     },
                 )?),
                 ProposalApplyPolicy::Gated => None,

@@ -1916,15 +1916,22 @@ pub struct OperatorQuestionView {
     pub answer_type: OperatorAnswerType,
     pub explanation: String,
     pub asked_at: String,
+    #[serde(default)]
     pub execution_id: String,
     /// Summary recorded by the run that declared this question.
     #[serde(default)]
     pub run_summary: Option<String>,
+    /// Optional gatekeeper provenance when this card passed through or was
+    /// raised by the background coordinator. Boxed so `Option<OperatorQuestionView>`
+    /// inside `Task` / `WorkItem` keeps a small stack footprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Box<super::OperatorQuestionProvenance>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OperatorQuestionStatus {
+    PendingGatekeeper,
     Open,
     Answered,
     Dismissed,
@@ -1965,6 +1972,11 @@ pub struct OperatorQuestionRecord {
     pub dismissal: Option<OperatorQuestionDismissal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersede_close: Option<SupersedeCloseAuthorization>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gatekeeper_event_id: Option<String>,
+    #[serde(default)]
+    #[builder(default)]
+    pub complete_item_on_yes: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

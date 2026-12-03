@@ -249,7 +249,13 @@ pub fn task_accepts_execution(task: &Task) -> bool {
     // start another attempt. Ordinary blocked dependency work still reconciles.
     if matches!(
         task.blocked_reason.as_deref(),
-        Some("worker_failed" | "awaiting_operator_answer" | "question_dismissed" | WORKSPACE_POSITIONING_REFUSED)
+        Some(
+            "worker_failed"
+                | "awaiting_operator_answer"
+                | boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER
+                | "question_dismissed"
+                | WORKSPACE_POSITIONING_REFUSED
+        )
     ) {
         return false;
     }

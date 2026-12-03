@@ -1906,6 +1906,14 @@ async fn serve_scoped(
             .build(),
     );
 
+    let gatekeeper_timeout_sweep = boss_engine_runtime::gatekeeper_timeout_sweep::GatekeeperTimeoutSweep::builder()
+        .work_db(server_state.work_db.clone())
+        .feature_flags(server_state.feature_flags.clone())
+        .build();
+    let _ = gatekeeper_timeout_sweep.run_startup_reconciliation(boss_engine_utils::epoch_time::now_epoch_secs());
+    let _gatekeeper_timeout_handle =
+        boss_engine_runtime::gatekeeper_timeout_sweep::spawn_loop(gatekeeper_timeout_sweep);
+
     let _stale_worker_sweep_handle = boss_engine_runtime::stale_worker_sweep::spawn_loop(
         boss_engine_runtime::stale_worker_sweep::StaleWorkerSweepDeps {
             work_db: server_state.work_db.clone(),

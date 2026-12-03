@@ -1183,13 +1183,14 @@ pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRe
                 .answer_type(question.answer_type)
                 .explanation(question.explanation)
                 .asked_at(row.get::<_, String>("created_at")?)
-                .execution_id(row.get::<_, String>("execution_id")?)
+                .execution_id(row.get::<_, Option<String>>("execution_id")?.unwrap_or_default())
                 .maybe_run_summary(row.get::<_, Option<String>>("run_summary")?)
                 .build(),
         )
         .work_item_id(row.get::<_, String>("work_item_id")?)
         .status(match status.as_str() {
             _ if dismissal.is_some() => OperatorQuestionStatus::Dismissed,
+            "pending_gatekeeper" => OperatorQuestionStatus::PendingGatekeeper,
             "open" => OperatorQuestionStatus::Open,
             "answered" => OperatorQuestionStatus::Answered,
             _ => OperatorQuestionStatus::Withdrawn,
@@ -1204,6 +1205,8 @@ pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRe
         })
         .maybe_dismissal(dismissal)
         .maybe_supersede_close(supersede_close)
+        .maybe_gatekeeper_event_id(row.get::<_, Option<String>>("gatekeeper_event_id")?)
+        .complete_item_on_yes(row.get::<_, i64>("complete_item_on_yes")? != 0)
         .build())
 }
 

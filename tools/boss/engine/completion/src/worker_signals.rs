@@ -353,6 +353,29 @@ impl WorkerCompletionHandler {
                  the marker is otherwise lost until a human reads the transcript by hand",
             );
         }
+        if self.feature_flags.is_enabled("background_coordinator") {
+            let trigger_kind = match signal.kind {
+                WorkerSignalKind::EffortEscalation => boss_protocol::GatekeeperTriggerKind::EffortEscalation,
+                WorkerSignalKind::Blocked => boss_protocol::GatekeeperTriggerKind::LiveBlocked,
+            };
+            let payload_json = serde_json::json!({
+                "source": "stop_marker_fallback",
+                "marker_line": signal.marker_line,
+                "parse_warning": signal.parse_warning,
+            })
+            .to_string();
+            if let Err(err) = self
+                .work_db
+                .enqueue_gatekeeper_live_signal(&execution.id, trigger_kind, &payload_json)
+            {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    %trigger_kind,
+                    ?err,
+                    "gatekeeper: failed to enqueue live worker signal from Stop marker fallback (non-fatal)",
+                );
+            }
+        }
         true
     }
 

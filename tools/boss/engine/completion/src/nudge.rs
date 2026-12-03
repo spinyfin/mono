@@ -1052,6 +1052,18 @@ impl WorkerCompletionHandler {
         question: Option<&boss_protocol::OperatorQuestion>,
         basis: WorkerFailureBasis,
     ) -> bool {
+        self.finalize_worker_failure_or_question_with_gatekeeper(execution, detail, question, basis, false)
+            .await
+    }
+
+    pub(super) async fn finalize_worker_failure_or_question_with_gatekeeper(
+        &self,
+        execution: &crate::work::WorkExecution,
+        detail: &str,
+        question: Option<&boss_protocol::OperatorQuestion>,
+        basis: WorkerFailureBasis,
+        route_bare_blocked_to_gatekeeper: bool,
+    ) -> bool {
         // Captured before `record_worker_failure` below nulls
         // `workspace_path` in the same transaction that terminalizes the
         // execution — this path terminalizes a live execution, so it
@@ -1063,6 +1075,10 @@ impl WorkerCompletionHandler {
             Some(question) => self
                 .work_db
                 .record_worker_awaiting_operator_answer(&execution.id, detail, question),
+            None if route_bare_blocked_to_gatekeeper => {
+                self.work_db
+                    .record_worker_failure_with_gatekeeper(&execution.id, detail, basis, true)
+            }
             None => self
                 .work_db
                 .record_worker_failure_with_basis(&execution.id, detail, basis),

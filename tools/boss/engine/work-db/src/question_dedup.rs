@@ -546,13 +546,15 @@ fn shareable_open_candidates(conn: &Connection, asking_task: &Task) -> Result<Ve
            AND t.product_id = ?2
          ORDER BY oq.created_at ASC, oq.id ASC",
     )?;
-    let candidates: Vec<(String, String, String, String)> =
+    let candidates: Vec<(String, String, String, Option<String>)> =
         collect_rows(stmt.query_map(params![asking_task.id, asking_task.product_id], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?)?;
     let mut shareable = Vec::new();
     for (oq_id, candidate_item_id, question_json, candidate_proposal) in candidates {
-        if has_bound_actions(&proposal_payload(conn, &candidate_proposal)?)? {
+        if let Some(proposal_id) = candidate_proposal.as_deref()
+            && has_bound_actions(&proposal_payload(conn, proposal_id)?)?
+        {
             continue;
         }
         let Ok(candidate_q) = serde_json::from_str::<OperatorQuestion>(&question_json) else {
@@ -829,6 +831,27 @@ pub(super) fn apply_item_answer_in_tx(
                 attribution,
             )?;
             effect.prerequisite_work_item_id = Some(linked.id);
+        }
+        (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo) if question.complete_item_on_yes => {
+            // Coordinator-raised external-action card on a prerequisite chore:
+            // confirming completes the chore and cascades dependent unblock
+            // without spawning a no-op worker.
+            let block = authorization_block(&question.question, &timestamp);
+            let description = format!("{}{block}", task.description);
+            crate::description_guard::validate_description_update(&task.description, &description, false)?;
+            let basis = attribution.basis("operator_question_complete_on_yes");
+            crate::task_status_audit::execute(
+                tx,
+                &basis,
+                attribution.actor,
+                "UPDATE tasks
+                 SET description = ?2, status = 'done', blocked_reason = NULL,
+                     blocked_detail = NULL, autostart = 0, last_status_actor = ?4,
+                     updated_at = ?3, completed_at = COALESCE(completed_at, ?3)
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                params![task.id, description, ctx.now, attribution.actor],
+            )?;
+            cascade_dependents_after_prereq_status_change(pending, tx, &task.id, "done", ctx.now)?;
         }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo) => {
             let block = authorization_block(&question.question, &timestamp);
