@@ -194,6 +194,14 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
          any critical or high one: the engine then refuses `delivered` and `no-changes-needed` until\n\
          you declare the run blocked with the confirm-or-overturn question (the refusal gives the exact\n\
          command). A rejection the owner overturns must be fixed, not rejected again.\n\
+         \n\
+         **A finding that lists a `Required resolution` of `scope_disposition`** asks for a recorded\n\
+         disposition instead of a code change, and its `Resolution rationale` says what that record\n\
+         must say. Resolve it with `--disposition scope_disposition` and checkable evidence that cites\n\
+         the PR, commit, or `file:line` named in that rationale. Unrelated checkable evidence is refused;\n\
+         a real disagreement is a rejection. This is the resolution the finding asked for, not a rejection:\n\
+         it does not go to the repo owner. It is accepted only for a finding that lists that resolution;\n\
+         a finding you dispute is still a rejection.\n\
          \n",
         origin.describe(),
         findings.len()
@@ -219,9 +227,22 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
                     .join(", ")
             )
         };
+        // Only a structured resolution is rendered; a rationale without one is
+        // dropped so the parsed value cannot disagree with the rendered text.
+        let resolution_line = f
+            .required_resolution
+            .map(|resolution| {
+                let rationale = f
+                    .resolution_rationale
+                    .as_deref()
+                    .map(|r| format!("**Resolution rationale:** {}  \n", r.trim().replace('\n', " ")))
+                    .unwrap_or_default();
+                format!("**Required resolution:** `{}`  \n{rationale}", resolution.as_str())
+            })
+            .unwrap_or_default();
         out.push_str(&format!(
             "### [{severity}] {title}\n\
-             {id_line}{sources_line}\
+             {id_line}{sources_line}{resolution_line}\
              **File:** `{file}`{loc}  \n\
              **Category:** {category}  \n\
              **Confidence:** {confidence}\n\n\
@@ -277,7 +298,8 @@ pub fn render_below_bar_comment(findings: &[&ReviewFinding], head_sha: &str) -> 
 
 /// A finding entry parsed from a revision description produced by
 /// [`render_revision_instructions`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct ParsedRevisionFinding {
     pub id: String,
     pub severity: ReviewFindingSeverity,
@@ -287,68 +309,70 @@ pub struct ParsedRevisionFinding {
     /// The finding's file path, from its `**File:**` line. Empty when the
     /// heading had no file line.
     pub file: String,
+    /// The non-code resolution the finding accepts, from its
+    /// `**Required resolution:**` line.
+    pub required_resolution: Option<ReviewFindingResolution>,
+    /// The rationale that resolution must give, from its
+    /// `**Resolution rationale:**` line.
+    pub resolution_rationale: Option<String>,
 }
 
-/// Parse finding ids, severities, reviewer sources, and file paths from a
-/// revision description rendered by [`render_revision_instructions`].
+/// Parse finding ids, severities, reviewer sources, file paths, and required
+/// resolutions from a revision description rendered by
+/// [`render_revision_instructions`].
 ///
 /// Only finding sections that carry a `**Finding id:** \`<id>\`` line are
 /// returned. Severity is read from the enclosing `### [<severity>] ...`
 /// heading, optional `**Sources:** \`a\`, \`b\`` lines are collected as
-/// reviewer source names, and `**File:** \`path\`` is the file identity.
+/// reviewer source names, `**File:** \`path\`` is the file identity, and the
+/// optional `**Required resolution:** \`<name>\`` and `**Resolution
+/// rationale:**` lines carry the structured resolution the finding accepts.
 pub fn parse_revision_findings(description: &str) -> Vec<ParsedRevisionFinding> {
-    let mut findings = Vec::new();
-    let mut current_severity: Option<ReviewFindingSeverity> = None;
-    let mut current_id: Option<String> = None;
-    let mut current_sources: Vec<String> = Vec::new();
-    let mut current_title = String::new();
-    let mut current_file = String::new();
-    let mut in_header = false;
+    /// A finding section being read; becomes a [`ParsedRevisionFinding`] once
+    /// it has both a severity heading and an id line.
+    #[derive(Default)]
+    struct Section {
+        severity: Option<ReviewFindingSeverity>,
+        id: Option<String>,
+        sources: Vec<String>,
+        title: String,
+        file: String,
+        required_resolution: Option<ReviewFindingResolution>,
+        resolution_rationale: Option<String>,
+    }
 
-    let flush = |findings: &mut Vec<ParsedRevisionFinding>,
-                 severity: &mut Option<ReviewFindingSeverity>,
-                 id: &mut Option<String>,
-                 sources: &mut Vec<String>,
-                 title: &mut String,
-                 file: &mut String| {
-        if let (Some(sev), Some(finding_id)) = (severity.take(), id.take()) {
+    fn flush(findings: &mut Vec<ParsedRevisionFinding>, section: Section) {
+        if let (Some(severity), Some(id)) = (section.severity, section.id) {
             findings.push(ParsedRevisionFinding {
-                id: finding_id,
-                severity: sev,
-                sources: std::mem::take(sources),
-                title: std::mem::take(title),
-                file: std::mem::take(file),
+                id,
+                severity,
+                sources: section.sources,
+                title: section.title,
+                file: section.file,
+                required_resolution: section.required_resolution,
+                resolution_rationale: section.resolution_rationale,
             });
-        } else {
-            *severity = None;
-            *id = None;
-            sources.clear();
-            title.clear();
-            file.clear();
         }
-    };
+    }
+
+    let mut findings = Vec::new();
+    let mut current = Section::default();
+    let mut in_header = false;
 
     for raw_line in description.lines() {
         let line = raw_line.trim_end();
         if let Some(rest) = line.strip_prefix("### [") {
-            flush(
-                &mut findings,
-                &mut current_severity,
-                &mut current_id,
-                &mut current_sources,
-                &mut current_title,
-                &mut current_file,
-            );
+            flush(&mut findings, std::mem::take(&mut current));
             if let Some(end) = rest.find(']') {
-                current_title = rest[end + 1..].trim().to_owned();
-                current_severity = match &rest[..end] {
+                current.title = rest[end + 1..].trim().to_owned();
+                current.severity = match &rest[..end] {
                     "critical" => Some(ReviewFindingSeverity::Critical),
                     "high" => Some(ReviewFindingSeverity::High),
                     "medium" => Some(ReviewFindingSeverity::Medium),
                     "low" => Some(ReviewFindingSeverity::Low),
                     _ => None,
                 };
-                in_header = current_severity.is_some();
+                in_header = current.severity.is_some();
             } else {
                 in_header = false;
             }
@@ -361,44 +385,33 @@ pub fn parse_revision_findings(description: &str) -> Vec<ParsedRevisionFinding> 
             in_header = false;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("**Finding id:**") {
-            if let Some(id) = rest
-                .trim()
+        let backticked = |rest: &str| {
+            rest.trim()
                 .strip_prefix('`')
                 .and_then(|s| s.strip_suffix('`'))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                current_id = Some(id.to_owned());
+                .map(str::to_owned)
+        };
+        if let Some(rest) = line.strip_prefix("**Finding id:**") {
+            if let Some(id) = backticked(rest) {
+                current.id = Some(id);
             }
         } else if let Some(rest) = line.strip_prefix("**Sources:**") {
-            current_sources = rest
-                .split(',')
-                .filter_map(|item| {
-                    item.trim()
-                        .strip_prefix('`')
-                        .and_then(|s| s.strip_suffix('`'))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                })
-                .collect();
+            current.sources = rest.split(',').filter_map(backticked).collect();
+        } else if let Some(rest) = line.strip_prefix("**Required resolution:**") {
+            current.required_resolution = backticked(rest).and_then(|name| ReviewFindingResolution::parse(&name));
+        } else if let Some(rest) = line.strip_prefix("**Resolution rationale:**") {
+            current.resolution_rationale = Some(rest.trim().to_owned()).filter(|r| !r.is_empty());
         } else if let Some(rest) = line.strip_prefix("**File:**")
             && let Some(start) = rest.find('`')
             && let Some(end) = rest[start + 1..].find('`')
         {
-            current_file = rest[start + 1..start + 1 + end].trim().to_owned();
+            current.file = rest[start + 1..start + 1 + end].trim().to_owned();
         }
     }
 
-    flush(
-        &mut findings,
-        &mut current_severity,
-        &mut current_id,
-        &mut current_sources,
-        &mut current_title,
-        &mut current_file,
-    );
+    flush(&mut findings, current);
     findings
 }
 
@@ -836,6 +849,7 @@ pub fn render_reviewer_initial_prompt(
          backstop the engine uses only if the file is unreadable. No other \
          terminal action is permitted.\n\
          \n\
+         {scope_disposition_guidance}\
          Schema:\n\
          \n\
          ```jsonc\n\
@@ -853,6 +867,7 @@ pub fn render_reviewer_initial_prompt(
                \"title\": \"<short scannable title>\",\n\
                \"detail\": \"<concrete description + what to change>\",\n\
                \"confidence\": \"high | medium | low\"\n\
+               // set `required_resolution`: \"scope_disposition\" and `resolution_rationale` only when the finding accepts a recorded disposition instead of a code change\n\
              }}\n\
            ],\n\
            \"regression_check\": {{\n\
@@ -864,6 +879,9 @@ pub fn render_reviewer_initial_prompt(
          \n\
          Rules:\n\
          \n\
+         - Omit `required_resolution` and `resolution_rationale` unless the finding is satisfied by a \
+           recorded scope disposition instead of a code change. When `required_resolution` is set, \
+           `resolution_rationale` is required and must not be empty.\n\
          - `revision_warranted`: set to `true` when there is at least one \
            finding at `critical`/`high` severity, or any finding with \
            `category: \"regression\"`, `category: \"duplication\"`, \
@@ -883,6 +901,7 @@ pub fn render_reviewer_initial_prompt(
            inside Boss.\n",
         brief_block = brief_block,
         brief_conformance = brief_conformance,
+        scope_disposition_guidance = crate::scope_gate_prompt::SCOPE_DISPOSITION_GUIDANCE,
         pr_url = pr_url,
         output_path = output_path,
         pr_metadata_block = pr_metadata_block,
@@ -1327,6 +1346,29 @@ mod tests {
         assert!(
             prompt.contains("Do **not** trust the PR body"),
             "conformance check must forbid trusting the PR body:\n{prompt}"
+        );
+    }
+
+    #[test]
+    fn reviewer_initial_prompt_includes_scope_disposition_guidance_and_schema_fields() {
+        let prompt = render_reviewer_initial_prompt(
+            "Fix the auth bug",
+            "Auth middleware drops sessions on timeout.",
+            "https://github.com/org/repo/pull/99",
+            "/tmp/bwo/exec.json",
+            ReviewScope::Code,
+            None,
+            "org/repo",
+        );
+        assert!(prompt.contains("**Required resolution.**"), "{prompt}");
+        assert!(
+            prompt.contains("`required_resolution`: \"scope_disposition\""),
+            "{prompt}"
+        );
+        assert!(prompt.contains("resolution_rationale"), "{prompt}");
+        assert!(
+            prompt.contains("When `required_resolution` is set, `resolution_rationale` is required"),
+            "{prompt}"
         );
     }
 
@@ -2544,6 +2586,8 @@ mod tests {
                     sources: vec!["claude_reviewer".into(), "codex_reviewer".into()],
                     title: "Critical bug".into(),
                     file: "b.rs".into(),
+                    required_resolution: None,
+                    resolution_rationale: None,
                 },
                 ParsedRevisionFinding {
                     id: "f_low".into(),
@@ -2551,9 +2595,65 @@ mod tests {
                     sources: vec!["grok_reviewer".into()],
                     title: "Minor style".into(),
                     file: "a.rs".into(),
+                    required_resolution: None,
+                    resolution_rationale: None,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn required_resolution_round_trips_through_the_revision_description() {
+        let result = ReviewResult {
+            pr_url: "https://github.com/org/repo/pull/42".into(),
+            head_sha: "cafebabe".into(),
+            summary: "One deferral, one bug.".into(),
+            revision_warranted: true,
+            findings: vec![
+                ReviewFinding::builder()
+                    .id("C1")
+                    .severity(ReviewFindingSeverity::High)
+                    .category(ReviewFindingCategory::DeferredScope)
+                    .file("a.rs")
+                    .title("Case left without a hunk")
+                    .detail("Record that it was handled elsewhere.")
+                    .confidence(ReviewFindingConfidence::High)
+                    .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                    .resolution_rationale("Already fixed\nby mono#3780")
+                    .build(),
+                ReviewFinding::builder()
+                    .id("C2")
+                    .severity(ReviewFindingSeverity::Medium)
+                    .category(ReviewFindingCategory::Correctness)
+                    .file("b.rs")
+                    .title("Plain bug")
+                    .detail("Fix it.")
+                    .confidence(ReviewFindingConfidence::High)
+                    .build(),
+            ],
+            regression_check: RegressionCheck {
+                performed: true,
+                suspected_deletions: vec![],
+            },
+        };
+        let instructions = render_revision_instructions(&result, test_origin());
+        assert!(
+            instructions.contains("**Required resolution:** `scope_disposition`"),
+            "{instructions}"
+        );
+        let parsed = parse_revision_findings(&instructions);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].required_resolution,
+            Some(ReviewFindingResolution::ScopeDisposition)
+        );
+        assert_eq!(
+            parsed[0].resolution_rationale.as_deref(),
+            Some("Already fixed by mono#3780"),
+            "a multi-line rationale is kept on one line so it cannot forge another field"
+        );
+        assert_eq!(parsed[1].required_resolution, None);
+        assert_eq!(parsed[1].resolution_rationale, None);
     }
 
     /// Acceptance fixture (chore scope, incident PR #1690): a reviewer that

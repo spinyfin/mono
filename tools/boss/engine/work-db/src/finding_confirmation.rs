@@ -1,6 +1,11 @@
 //! The decision raised for the repo owner when a revision worker rejects too
 //! many review findings, or a severe one.
 //!
+//! Only a rejection can need the owner. A `scope_disposition` row is the
+//! resolution a finding itself asked for ([`FindingDisposition::is_rejection`]
+//! is false): it is never counted, never marked `triggered_confirmation`, and
+//! never owed.
+//!
 //! A rejection is recorded without asking (see [`super::finding_dispositions`]).
 //! Two things make it need the owner: more than half of the revision's findings
 //! are rejected, or any critical or high finding is. Either marks the work
@@ -20,7 +25,9 @@
 
 use super::*;
 use boss_pr_review::{ReviewFindingSeverity, parse_revision_findings};
-use boss_protocol::{ExecutionKind, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, RunDoneOutcome};
+use boss_protocol::{
+    ExecutionKind, FindingDisposition, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, RunDoneOutcome,
+};
 
 pub(crate) const MIGRATION_ID: &str = "20261130_1900_finding_disposition_confirmation_question";
 
@@ -72,8 +79,13 @@ pub(crate) fn evaluate_trigger(
 ) -> Result<()> {
     let rejected: i64 = tx.query_row(
         "SELECT COUNT(DISTINCT finding_id) FROM pr_review_finding_dispositions
-         WHERE work_item_id = ?1 AND (owner_answer IS NULL OR owner_answer != ?2)",
-        params![work_item_id, ANSWER_OVERTURNED],
+         WHERE work_item_id = ?1 AND (owner_answer IS NULL OR owner_answer != ?2)
+           AND disposition != ?3",
+        params![
+            work_item_id,
+            ANSWER_OVERTURNED,
+            FindingDisposition::ScopeDisposition.as_str()
+        ],
         |row| row.get(0),
     )?;
     let has_owed: bool = tx.query_row(
@@ -88,8 +100,13 @@ pub(crate) fn evaluate_trigger(
              WHERE work_item_id = ?1
                AND triggered_confirmation = 0
                AND confirmation_question_id IS NULL
-               AND owner_answer IS NULL",
-            params![work_item_id, now_string()],
+               AND owner_answer IS NULL
+               AND disposition != ?3",
+            params![
+                work_item_id,
+                now_string(),
+                FindingDisposition::ScopeDisposition.as_str()
+            ],
         )?;
     }
     Ok(())
@@ -399,7 +416,8 @@ mod tests {
     use super::super::finding_dispositions::tests::{fixture_for_review, fixture_with_revision};
     use super::*;
     use boss_pr_review::{
-        RegressionCheck, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence, ReviewResult,
+        RegressionCheck, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingResolution,
+        ReviewResult,
     };
     use boss_protocol::{
         FindingDisposition, FindingDispositionProposalPayload, OperatorAnswer, OperatorChoiceOption, ProposalKind,
@@ -451,6 +469,64 @@ mod tests {
         .unwrap_or_else(|err| panic!("rejecting {finding_id} was refused: {err:?}"));
     }
 
+    /// One high `deferred_scope` finding, `C1`, optionally carrying the
+    /// structured request for a recorded scope disposition.
+    fn high_deferred_scope(structured_resolution: bool) -> ReviewResult {
+        let finding = ReviewFinding::builder()
+            .id("C1")
+            .sources(vec!["claude_reviewer".into()])
+            .severity(ReviewFindingSeverity::High)
+            .category(ReviewFindingCategory::DeferredScope)
+            .file("src/lib.rs")
+            .title("Case left without a hunk")
+            .detail("Record that the work was handled by an earlier PR.")
+            .confidence(ReviewFindingConfidence::High);
+        let finding = if structured_resolution {
+            finding
+                .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                .resolution_rationale("The hunk already landed in mono#3780")
+                .build()
+        } else {
+            finding.build()
+        };
+        ReviewResult {
+            pr_url: "https://github.com/org/repo/pull/42".into(),
+            head_sha: "cafebabe".into(),
+            summary: "One deferral.".into(),
+            revision_warranted: true,
+            findings: vec![finding],
+            regression_check: RegressionCheck {
+                performed: true,
+                suspected_deletions: vec![],
+            },
+        }
+    }
+
+    fn dispose(
+        db: &WorkDb,
+        revision_id: &str,
+        execution_id: &str,
+        finding_id: &str,
+        disposition: FindingDisposition,
+    ) -> std::result::Result<(), String> {
+        let payload = serde_json::to_string(&FindingDispositionProposalPayload {
+            finding_id: finding_id.into(),
+            disposition,
+            evidence: "`git log` shows mono#3780 landed the hunk at src/lib.rs:42".into(),
+        })
+        .unwrap();
+        db.submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id,
+            work_item_id: revision_id,
+            kind: ProposalKind::FindingDisposition,
+            payload_json: &payload,
+            idempotency_key: &format!("dispose-{finding_id}-{}", disposition.as_str()),
+        })
+        .unwrap()
+        .map(|_| ())
+        .map_err(|err| err.message)
+    }
+
     fn run_done(
         db: &WorkDb,
         revision_id: &str,
@@ -498,6 +574,116 @@ mod tests {
             .into_iter()
             .map(|row| (row.finding_id, row.triggered_confirmation))
             .collect()
+    }
+
+    #[test]
+    fn high_deferred_scope_finding_that_asks_for_a_disposition_is_resolved_without_the_owner() {
+        let (db, revision_id, execution_id, _) = fixture_for_review("resolved", &high_deferred_scope(true));
+        dispose(
+            &db,
+            &revision_id,
+            &execution_id,
+            "C1",
+            FindingDisposition::ScopeDisposition,
+        )
+        .expect("the finding asked for this resolution");
+
+        assert_eq!(
+            triggered(&db, &revision_id),
+            vec![("C1".into(), false)],
+            "a requested resolution is not a rejection, even on a high finding"
+        );
+        run_done(&db, &revision_id, &execution_id, RunDoneOutcome::Delivered, None)
+            .expect("`delivered` is accepted with no owner question");
+    }
+
+    #[test]
+    fn high_deferred_scope_finding_without_the_structured_field_still_gates_an_already_handled_rejection() {
+        let (db, revision_id, execution_id, _) = fixture_for_review("unstructured", &high_deferred_scope(false));
+
+        let refused = dispose(
+            &db,
+            &revision_id,
+            &execution_id,
+            "C1",
+            FindingDisposition::ScopeDisposition,
+        )
+        .expect_err("a finding that does not ask for a resolution cannot be dismissed as one");
+        assert!(refused.contains("does not ask for a scope disposition"), "{refused}");
+        assert!(
+            db.list_finding_dispositions_for_work_item(&revision_id)
+                .unwrap()
+                .is_empty()
+        );
+
+        dispose(
+            &db,
+            &revision_id,
+            &execution_id,
+            "C1",
+            FindingDisposition::AlreadyHandled,
+        )
+        .unwrap();
+        assert_eq!(triggered(&db, &revision_id), vec![("C1".into(), true)]);
+        let refusal = run_done(&db, &revision_id, &execution_id, RunDoneOutcome::Delivered, None)
+            .expect_err("a rejected high finding still needs the owner");
+        assert!(
+            refusal.contains(CONFIRM_REJECTIONS) && refusal.contains(OVERTURN_REJECTIONS),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn rejected_premise_on_a_high_finding_still_gates_even_when_it_asked_for_a_disposition() {
+        let (db, revision_id, execution_id, _) = fixture_for_review("premise", &high_deferred_scope(true));
+        dispose(
+            &db,
+            &revision_id,
+            &execution_id,
+            "C1",
+            FindingDisposition::RejectedPremise,
+        )
+        .unwrap();
+
+        assert_eq!(triggered(&db, &revision_id), vec![("C1".into(), true)]);
+        run_done(&db, &revision_id, &execution_id, RunDoneOutcome::Delivered, None)
+            .expect_err("disputing a high finding is a rejection and needs the owner");
+        run_done(
+            &db,
+            &revision_id,
+            &execution_id,
+            RunDoneOutcome::Blocked,
+            Some(decision()),
+        )
+        .expect("the confirm/overturn decision is still accepted");
+    }
+
+    #[test]
+    fn resolutions_do_not_count_toward_the_majority_threshold() {
+        let (db, revision_id, execution_id, _) = fixture_for_review("majority-resolved", &medium_findings(3));
+        // `medium_findings` carries no structured request, so reject the one
+        // finding and show a recorded resolution row cannot add to the count.
+        reject(&db, &revision_id, &execution_id, "f_1");
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "INSERT INTO pr_review_finding_dispositions
+                     (id, proposal_id, work_item_id, review_round, finding_id, severity,
+                      disposition, evidence, triggered_confirmation, created_at, updated_at)
+                 VALUES ('fdp_r', 'prop_r', ?1, 0, 'f_2', 'medium', 'scope_disposition',
+                         'src/lib.rs:1', 0, '1', '1')",
+                [&revision_id],
+            )
+            .unwrap();
+            evaluate_trigger(&conn, &revision_id, 3, &ReviewFindingSeverity::Medium).unwrap();
+        }
+        let mut rows = triggered(&db, &revision_id);
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![("f_1".into(), false), ("f_2".into(), false)],
+            "one rejection of three is not a majority, and the resolution is not a rejection"
+        );
     }
 
     #[test]

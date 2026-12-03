@@ -332,6 +332,9 @@ pub(crate) enum FindingDispositionArg {
     RejectedPremise,
     NotReproducible,
     AlreadyHandled,
+    /// Resolve a finding that lists `Required resolution: scope_disposition`.
+    /// Not a rejection: it does not go to the repo owner.
+    ScopeDisposition,
 }
 
 impl From<FindingDispositionArg> for boss_protocol::FindingDisposition {
@@ -340,6 +343,7 @@ impl From<FindingDispositionArg> for boss_protocol::FindingDisposition {
             FindingDispositionArg::RejectedPremise => boss_protocol::FindingDisposition::RejectedPremise,
             FindingDispositionArg::NotReproducible => boss_protocol::FindingDisposition::NotReproducible,
             FindingDispositionArg::AlreadyHandled => boss_protocol::FindingDisposition::AlreadyHandled,
+            FindingDispositionArg::ScopeDisposition => boss_protocol::FindingDisposition::ScopeDisposition,
         }
     }
 }
@@ -350,7 +354,8 @@ pub(crate) struct FindingDispositionArgs {
     #[arg(long = "finding", value_name = "ID")]
     finding: String,
 
-    /// Why the finding is being rejected rather than fixed in code.
+    /// Why the finding is being rejected rather than fixed in code, or
+    /// `scope_disposition` to resolve a finding that asks for a recorded one.
     #[arg(long, value_enum)]
     disposition: FindingDispositionArg,
 
@@ -2866,7 +2871,12 @@ mod tests {
 
     #[test]
     fn payload_for_finding_disposition_pins_wire_shapes() {
-        for disposition in ["rejected_premise", "not_reproducible", "already_handled"] {
+        for disposition in [
+            "rejected_premise",
+            "not_reproducible",
+            "already_handled",
+            "scope_disposition",
+        ] {
             let (kind, payload, _) = payload_for(command_for(&[
                 "finding-disposition",
                 "--finding",

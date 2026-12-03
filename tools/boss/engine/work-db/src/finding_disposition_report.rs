@@ -282,8 +282,11 @@ impl WorkDb {
         // then apply the disposition filter to those effective rows and to the
         // history shown in `rows`. Confirmation stats follow the same filter.
         let (rejected_total, by_product, by_severity, by_disposition, by_source) = {
+            // A scope disposition resolves a finding the reviewer asked to have
+            // recorded; it is not a rejection, so it is not a rejection stat.
             let effective: Vec<_> = canonical_effective_rows(&unfiltered)
                 .into_iter()
+                .filter(|row| row.disposition != boss_protocol::SCOPE_DISPOSITION)
                 .filter(|row| matches_disposition(row))
                 .collect();
             (
@@ -353,11 +356,12 @@ impl WorkDb {
                 .map(|task| parse_revision_findings(&task.description))
                 .unwrap_or_default();
             for row in rows {
-                let title = findings
-                    .iter()
-                    .find(|finding| finding.id == row.finding_id)
+                let matched = findings.iter().find(|finding| finding.id == row.finding_id);
+                let title = matched
                     .map(|finding| finding.title.clone())
                     .filter(|title| !title.is_empty());
+                let resolution_rationale = matched.and_then(|finding| finding.resolution_rationale.clone());
+                let is_resolution = row.disposition == boss_protocol::SCOPE_DISPOSITION;
                 out.push(
                     RejectedFindingContext::builder()
                         .finding_id(row.finding_id)
@@ -367,6 +371,8 @@ impl WorkDb {
                         .evidence(row.evidence)
                         .sources(row.reviewer_sources)
                         .overturned(row.owner_answer.as_deref() == Some(ANSWER_OVERTURNED))
+                        .scope_disposition(is_resolution)
+                        .maybe_resolution_rationale(resolution_rationale)
                         .build(),
                 );
             }
@@ -850,5 +856,115 @@ mod tests {
         assert!(!context[1].overturned);
         assert_eq!(context[1].disposition, "already_handled");
         assert!(context[1].evidence.contains("src/lib.rs:42"));
+    }
+
+    #[test]
+    fn recorded_scope_dispositions_are_not_rejection_stats_and_reach_the_next_round_as_satisfied() {
+        let (db, revision_id, execution_id, _) = fixture_with_revision("resolution-report");
+        reject(
+            &db,
+            &revision_id,
+            &execution_id,
+            "f_2",
+            FindingDisposition::AlreadyHandled,
+        );
+        // `f_1` does not ask for a resolution, so record the row directly: the
+        // report and review-context reads are what is under test here.
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO pr_review_finding_dispositions
+                     (id, proposal_id, work_item_id, review_round, finding_id, severity,
+                      disposition, evidence, triggered_confirmation, created_at, updated_at)
+                 SELECT 'fdp_r', 'prop_r', ?1, 0, 'f_1', 'high', 'scope_disposition',
+                        'mono#3780 landed it at src/lib.rs:42', 0, '9999999999', '9999999999'",
+                [&revision_id],
+            )
+            .unwrap();
+
+        let report = db
+            .finding_disposition_report(&FindingDispositionFilter::default())
+            .unwrap();
+        assert_eq!(report.rows.len(), 2, "the resolution stays in the history");
+        assert_eq!(report.stats.rejected_total, 1, "only the real rejection is counted");
+        assert!(
+            report
+                .stats
+                .by_disposition
+                .iter()
+                .all(|group| group.key != "scope_disposition"),
+            "{:?}",
+            report.stats.by_disposition
+        );
+
+        let context = db.rejected_findings_for_review(&[revision_id]).unwrap();
+        let resolved = context.iter().find(|c| c.finding_id == "f_1").expect("f_1 listed");
+        assert!(resolved.scope_disposition);
+        assert!(
+            !context
+                .iter()
+                .find(|c| c.finding_id == "f_2")
+                .unwrap()
+                .scope_disposition
+        );
+    }
+
+    #[test]
+    fn next_round_carries_the_requested_rationale_beside_recorded_evidence() {
+        use super::super::finding_dispositions::tests::fixture_for_review;
+        use boss_pr_review::{
+            RegressionCheck, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingResolution,
+            ReviewFindingSeverity, ReviewResult,
+        };
+
+        let review = ReviewResult {
+            pr_url: "https://github.com/org/repo/pull/42".into(),
+            head_sha: "cafebabe".into(),
+            summary: "One deferral.".into(),
+            revision_warranted: true,
+            findings: vec![
+                ReviewFinding::builder()
+                    .id("C1")
+                    .sources(vec!["claude_reviewer".into()])
+                    .severity(ReviewFindingSeverity::High)
+                    .category(ReviewFindingCategory::DeferredScope)
+                    .file("src/lib.rs")
+                    .title("Case left without a hunk")
+                    .detail("Record that the work was handled by an earlier PR.")
+                    .confidence(ReviewFindingConfidence::High)
+                    .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                    .resolution_rationale("The hunk already landed in mono#3780")
+                    .build(),
+            ],
+            regression_check: RegressionCheck {
+                performed: true,
+                suspected_deletions: vec![],
+            },
+        };
+        let (db, revision_id, execution_id, _) = fixture_for_review("rationale-carry", &review);
+        let payload = serde_json::to_string(&FindingDispositionProposalPayload {
+            finding_id: "C1".into(),
+            disposition: FindingDisposition::ScopeDisposition,
+            evidence: "`git log` shows mono#3780 landed the hunk at src/lib.rs:42".into(),
+        })
+        .unwrap();
+        db.submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &revision_id,
+            kind: ProposalKind::FindingDisposition,
+            payload_json: &payload,
+            idempotency_key: "key-carry",
+        })
+        .unwrap()
+        .expect("matching evidence is accepted");
+
+        let context = db.rejected_findings_for_review(&[revision_id]).unwrap();
+        assert_eq!(context.len(), 1);
+        assert!(context[0].scope_disposition);
+        assert_eq!(
+            context[0].resolution_rationale.as_deref(),
+            Some("The hunk already landed in mono#3780")
+        );
+        assert!(context[0].evidence.contains("mono#3780"));
     }
 }

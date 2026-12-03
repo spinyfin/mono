@@ -31,7 +31,7 @@ pub(crate) struct FindingsArgs {
     /// Only findings of this severity: `critical`, `high`, `medium` or `low`.
     #[arg(long)]
     pub(crate) severity: Option<String>,
-    /// Only this disposition: `rejected_premise`, `not_reproducible` or `already_handled`.
+    /// Only this disposition: `rejected_premise`, `not_reproducible`, `already_handled` or `scope_disposition`.
     #[arg(long)]
     pub(crate) disposition: Option<String>,
     /// Only findings this reviewer source raised (for example `claude_reviewer`).

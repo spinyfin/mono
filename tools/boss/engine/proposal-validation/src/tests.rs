@@ -981,6 +981,10 @@ fn finding_disposition_accepts_checkable_evidence_and_rejects_uncheckable_or_mis
             "The brief explicitly says \"left unused here\" for this column",
         ),
         ("rejected_premise", "Guard is already present in `apply_in_transaction`"),
+        (
+            "scope_disposition",
+            "The work was already landed by mono#3780, see `apply_in_transaction`",
+        ),
     ] {
         let canonical = ok(
             ProposalKind::FindingDisposition,

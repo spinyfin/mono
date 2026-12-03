@@ -481,7 +481,13 @@ pub struct ReviewVerdictProposalPayload {
 }
 
 /// Closed vocabulary for a revision worker's disposition of an automated-review
-/// finding whose premise it rejects rather than fixing in code.
+/// finding it resolves without the code change the finding's text implies.
+///
+/// The first three are *rejections*: the worker disputes the finding, so the
+/// repo owner may be asked to confirm them. [`Self::ScopeDisposition`] is a
+/// *resolution*: the finding itself asked for a recorded disposition (its
+/// structured `required_resolution` is `scope_disposition`) and the worker
+/// recorded it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingDisposition {
@@ -491,6 +497,13 @@ pub enum FindingDisposition {
     NotReproducible,
     /// The finding is already addressed by existing code or behaviour.
     AlreadyHandled,
+    /// The finding asked for a recorded scope disposition as its resolution
+    /// and the worker recorded one. Accepted only for a finding whose
+    /// structured `required_resolution` is `scope_disposition`, and only when
+    /// the evidence cites the PR, commit, or `file:line` named in that
+    /// finding's `resolution_rationale`. Not a rejection: it never counts
+    /// toward, or triggers, the owner's confirm-or-overturn decision.
+    ScopeDisposition,
 }
 
 impl FindingDisposition {
@@ -498,6 +511,7 @@ impl FindingDisposition {
         FindingDisposition::RejectedPremise,
         FindingDisposition::NotReproducible,
         FindingDisposition::AlreadyHandled,
+        FindingDisposition::ScopeDisposition,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -505,9 +519,20 @@ impl FindingDisposition {
             FindingDisposition::RejectedPremise => "rejected_premise",
             FindingDisposition::NotReproducible => "not_reproducible",
             FindingDisposition::AlreadyHandled => "already_handled",
+            FindingDisposition::ScopeDisposition => SCOPE_DISPOSITION,
         }
     }
+
+    /// Whether this disposition disputes the finding (and so is subject to the
+    /// owner's confirm-or-overturn gate) rather than resolving it as asked.
+    pub fn is_rejection(self) -> bool {
+        !matches!(self, FindingDisposition::ScopeDisposition)
+    }
 }
+
+/// Wire name of [`FindingDisposition::ScopeDisposition`], which is also the
+/// name of the structured resolution a review finding can require.
+pub const SCOPE_DISPOSITION: &str = "scope_disposition";
 
 impl std::fmt::Display for FindingDisposition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -522,16 +547,18 @@ impl std::str::FromStr for FindingDisposition {
             "rejected_premise" => Ok(FindingDisposition::RejectedPremise),
             "not_reproducible" => Ok(FindingDisposition::NotReproducible),
             "already_handled" => Ok(FindingDisposition::AlreadyHandled),
+            SCOPE_DISPOSITION => Ok(FindingDisposition::ScopeDisposition),
             other => Err(format!(
                 "unknown finding disposition `{other}`; expected one of: \
-                 rejected_premise, not_reproducible, already_handled"
+                 rejected_premise, not_reproducible, already_handled, scope_disposition"
             )),
         }
     }
 }
 
 /// Payload for [`ProposalKind::FindingDisposition`]: a revision worker's
-/// evidence-backed rejection of an automated-review finding listed in its
+/// evidence-backed disposition (a rejection, or the scope disposition the
+/// finding itself asked for) of an automated-review finding listed in its
 /// revision description.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FindingDispositionProposalPayload {

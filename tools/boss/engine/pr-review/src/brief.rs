@@ -110,7 +110,8 @@ pub struct RejectedFindingContext {
     /// The finding's title, when it can still be read from the revision brief.
     pub title: Option<String>,
     pub severity: String,
-    /// `rejected_premise`, `not_reproducible` or `already_handled`.
+    /// `rejected_premise`, `not_reproducible`, `already_handled`, or
+    /// `scope_disposition`.
     pub disposition: String,
     pub evidence: String,
     #[builder(default)]
@@ -119,6 +120,14 @@ pub struct RejectedFindingContext {
     /// raised again like any other.
     #[builder(default)]
     pub overturned: bool,
+    /// The worker did not reject the finding: it asked for a recorded scope
+    /// disposition and the worker recorded one. The finding is satisfied.
+    #[builder(default)]
+    pub scope_disposition: bool,
+    /// The rationale the finding required the recorded disposition to give,
+    /// when it can still be read from the revision brief. Shown next to the
+    /// worker's evidence so the next round can confirm they match.
+    pub resolution_rationale: Option<String>,
 }
 
 impl ReviewBriefPacket {
@@ -452,8 +461,13 @@ fn render_rejected_findings(findings: &[RejectedFindingContext]) -> String {
         } else {
             format!(" (raised by {})", finding.sources.join(", "))
         };
+        let rationale = finding
+            .resolution_rationale
+            .as_deref()
+            .map(|r| format!(" Required rationale: {}.", r.trim().replace('\n', " ")))
+            .unwrap_or_default();
         format!(
-            "- `{}` [{}]{title}{sources} — `{}`. Worker's evidence: {}\n",
+            "- `{}` [{}]{title}{sources} — `{}`.{rationale} Worker's evidence: {}\n",
             finding.finding_id,
             finding.severity,
             finding.disposition,
@@ -461,7 +475,27 @@ fn render_rejected_findings(findings: &[RejectedFindingContext]) -> String {
         )
     };
     let mut out = String::new();
-    let standing: Vec<_> = findings.iter().filter(|f| !f.overturned).collect();
+    let resolved: Vec<_> = findings.iter().filter(|f| f.scope_disposition).collect();
+    if !resolved.is_empty() {
+        out.push_str(
+            "**Findings satisfied by a recorded scope disposition** (an earlier review round raised these \
+             and asked for a scope disposition instead of a code change; the PR worker recorded one with \
+             evidence). Confirm the worker's evidence matches the required rationale listed here. Treat \
+             each as satisfied only then: **do NOT raise any of them again**, the same finding or the \
+             same concern worded differently, unless you can give NEW evidence, in a labelled \
+             `New evidence:` line, that the recorded evidence is wrong, does not match the rationale, \
+             or no longer holds. If the evidence is unrelated to or contradicts the rationale, re-raise \
+             with that labelled line:\n",
+        );
+        for finding in resolved {
+            out.push_str(&describe(finding));
+        }
+        out.push('\n');
+    }
+    let standing: Vec<_> = findings
+        .iter()
+        .filter(|f| !f.overturned && !f.scope_disposition)
+        .collect();
     if !standing.is_empty() {
         out.push_str(
             "**Findings the PR worker rejected with evidence** (an earlier review round raised these; the \
@@ -481,7 +515,10 @@ fn render_rejected_findings(findings: &[RejectedFindingContext]) -> String {
         }
         out.push('\n');
     }
-    let overturned: Vec<_> = findings.iter().filter(|f| f.overturned).collect();
+    let overturned: Vec<_> = findings
+        .iter()
+        .filter(|f| f.overturned && !f.scope_disposition)
+        .collect();
     if !overturned.is_empty() {
         out.push_str(
             "**Rejections the repo owner overturned** (the worker's rejection was reviewed and the \
@@ -717,6 +754,38 @@ mod tests {
 
         let none = render_brief_packet_block(&ReviewBriefPacket::from_task("Task", "Brief."));
         assert!(!none.contains("rejected with evidence"), "{none}");
+    }
+
+    #[test]
+    fn recorded_scope_dispositions_render_as_satisfied_not_rejected() {
+        let mut packet = ReviewBriefPacket::from_task("Address review findings", "Brief.");
+        packet.rejected_findings = vec![
+            RejectedFindingContext::builder()
+                .finding_id("C1")
+                .title("Case left without a hunk")
+                .severity("high")
+                .disposition("scope_disposition")
+                .evidence("mono#3780 already landed the hunk")
+                .scope_disposition(true)
+                .resolution_rationale("The hunk already landed in mono#3780")
+                .build(),
+        ];
+        let block = render_brief_packet_block(&packet);
+        assert!(block.contains("satisfied by a recorded scope disposition"), "{block}");
+        assert!(block.contains("`C1` [high] Case left without a hunk"), "{block}");
+        assert!(block.contains("mono#3780"), "{block}");
+        assert!(
+            block.contains("Required rationale: The hunk already landed in mono#3780"),
+            "the next round must see the rationale beside the evidence: {block}"
+        );
+        assert!(
+            block.contains("Confirm the worker's evidence matches the required rationale"),
+            "the next round must not treat a recorded disposition as unconditionally satisfied: {block}"
+        );
+        assert!(
+            !block.contains("rejected with evidence"),
+            "a resolution must not be presented as a rejection: {block}"
+        );
     }
 
     #[test]

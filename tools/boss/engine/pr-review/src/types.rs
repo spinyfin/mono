@@ -203,6 +203,256 @@ pub enum ReviewFindingConfidence {
     Low,
 }
 
+/// A resolution other than a code change that a finding itself accepts as
+/// satisfying it. Emitted by the review supervisor as a structured field, never
+/// parsed out of the finding's prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewFindingResolution {
+    /// The finding is satisfied by the worker recording an explicit scope
+    /// disposition with checkable evidence (`boss propose finding-disposition
+    /// --disposition scope_disposition`), e.g. a deferral of work that an
+    /// earlier PR already landed. The finding states the expected rationale in
+    /// [`ReviewFinding::resolution_rationale`].
+    ScopeDisposition,
+}
+
+impl ReviewFindingResolution {
+    /// The serialized (snake_case) name, matching the serde representation and
+    /// [`boss_protocol::FindingDisposition::ScopeDisposition`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ScopeDisposition => boss_protocol::SCOPE_DISPOSITION,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        (raw == boss_protocol::SCOPE_DISPOSITION).then_some(Self::ScopeDisposition)
+    }
+}
+
+/// Error text when `required_resolution` and `resolution_rationale` disagree.
+/// The field path is the caller's to prefix (e.g. `findings[0].resolution_rationale`).
+pub fn resolution_fields_error(
+    required_resolution: Option<ReviewFindingResolution>,
+    resolution_rationale: Option<&str>,
+) -> Option<&'static str> {
+    match (required_resolution, resolution_rationale) {
+        (Some(_), None) => Some(
+            "is required when `required_resolution` is set: state the rationale the recorded disposition must give",
+        ),
+        (Some(_), Some(rationale)) if rationale.trim().is_empty() => {
+            Some("must not be empty when `required_resolution` is set")
+        }
+        (None, Some(_)) => Some("must be omitted unless `required_resolution` is set"),
+        (Some(_), Some(_)) | (None, None) => None,
+    }
+}
+
+/// Whether recorded `evidence` cites the PR, commit, or `file:line` the
+/// finding's `resolution_rationale` named. A `scope_disposition` is accepted
+/// only when this is true, so checkable but unrelated evidence cannot resolve
+/// the finding.
+pub fn evidence_matches_resolution_rationale(evidence: &str, rationale: &str) -> bool {
+    let rationale = rationale.trim();
+    if rationale.is_empty() {
+        return false;
+    }
+    let required = unique_longest_citations(rationale);
+    if required.is_empty() {
+        return evidence_reuses_rationale_span(evidence, rationale);
+    }
+    let haystack = evidence.to_ascii_lowercase();
+    required
+        .iter()
+        .all(|cite| cite.iter().any(|form| haystack.contains(&form.to_ascii_lowercase())))
+}
+
+/// One required citation: evidence matches if it contains any listed form.
+type Citation = Vec<String>;
+
+fn unique_longest_citations(text: &str) -> Vec<Citation> {
+    let mut found: Vec<Citation> = Vec::new();
+    found.extend(github_ref_citations(text));
+    found.extend(hash_ref_citations(text));
+    found.extend(file_line_citations(text));
+    found.extend(sha_citations(text));
+    found.sort_by_key(|cite| std::cmp::Reverse(cite.iter().map(String::len).max().unwrap_or(0)));
+    let mut kept = Vec::new();
+    for cite in found {
+        let forms_lower: Vec<String> = cite.iter().map(|form| form.to_ascii_lowercase()).collect();
+        if kept.iter().any(|existing: &Citation| {
+            existing.iter().any(|form| {
+                forms_lower
+                    .iter()
+                    .any(|other| form.to_ascii_lowercase().contains(other))
+            })
+        }) {
+            continue;
+        }
+        kept.push(cite);
+    }
+    kept
+}
+
+fn github_ref_citations(text: &str) -> Vec<Citation> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("github.com/") {
+        let host_at = search_from + rel;
+        let after_host = host_at + "github.com/".len();
+        let Some((owner, rest)) = split_path_seg(&lower[after_host..]) else {
+            search_from = after_host;
+            continue;
+        };
+        let Some((repo, rest)) = split_path_seg(rest) else {
+            search_from = after_host;
+            continue;
+        };
+        let Some((kind, rest)) = split_path_seg(rest) else {
+            search_from = after_host;
+            continue;
+        };
+        if kind != "pull" && kind != "issues" && kind != "issue" {
+            search_from = after_host;
+            continue;
+        }
+        let number: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if number.len() < 2 {
+            search_from = after_host;
+            continue;
+        }
+        let url_form = format!("github.com/{owner}/{repo}/{kind}/{number}");
+        out.push(vec![
+            url_form,
+            format!("{owner}/{repo}#{number}"),
+            format!("{repo}#{number}"),
+        ]);
+        search_from = after_host;
+    }
+    out
+}
+
+fn split_path_seg(rest: &str) -> Option<(&str, &str)> {
+    let end = rest.find(|c: char| c == '/' || c == '#' || c.is_whitespace() || c == ')' || c == ']' || c == '"')?;
+    if end == 0 {
+        return None;
+    }
+    let seg = &rest[..end];
+    if !seg
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return None;
+    }
+    Some((seg, rest[end..].trim_start_matches('/')))
+}
+
+fn hash_ref_citations(text: &str) -> Vec<Citation> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'#' && i > 0 {
+            let digits_from = i + 1;
+            let mut digits_end = digits_from;
+            while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+                digits_end += 1;
+            }
+            if digits_end - digits_from >= 2 {
+                let mut start = i;
+                while start > 0 {
+                    let prev = bytes[start - 1];
+                    if prev.is_ascii_alphanumeric() || matches!(prev, b'.' | b'_' | b'-' | b'/') {
+                        start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if start < i {
+                    let ident = &text[start..i];
+                    if ident.chars().any(|c| c.is_ascii_alphabetic()) {
+                        out.push(vec![format!("{ident}#{}", &text[digits_from..digits_end])]);
+                    }
+                }
+            }
+            i = digits_end.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn file_line_citations(text: &str) -> Vec<Citation> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b':' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let mut line_end = i + 1;
+            while line_end < bytes.len() && bytes[line_end].is_ascii_digit() {
+                line_end += 1;
+            }
+            let mut start = i;
+            while start > 0 {
+                let prev = bytes[start - 1];
+                if prev.is_ascii_alphanumeric() || matches!(prev, b'.' | b'_' | b'-' | b'/') {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            let path = &text[start..i];
+            if path.contains('.') && path.chars().any(|c| c.is_ascii_alphabetic()) {
+                out.push(vec![format!("{path}:{}", &text[i + 1..line_end])]);
+            }
+            i = line_end;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn sha_citations(text: &str) -> Vec<Citation> {
+    let mut out = Vec::new();
+    for token in text.split(|c: char| !c.is_ascii_hexdigit()) {
+        if (7..=40).contains(&token.len())
+            && token.bytes().any(|b| b.is_ascii_alphabetic())
+            && token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            out.push(vec![token.to_ascii_lowercase()]);
+        }
+    }
+    out
+}
+
+fn evidence_reuses_rationale_span(evidence: &str, rationale: &str) -> bool {
+    let haystack = collapse_ws(&evidence.to_ascii_lowercase());
+    let needle = collapse_ws(&rationale.to_ascii_lowercase());
+    if needle.is_empty() {
+        return false;
+    }
+    if haystack.contains(&needle) {
+        return true;
+    }
+    const MIN_SPAN: usize = 12;
+    let chars: Vec<char> = needle.chars().collect();
+    if chars.len() < MIN_SPAN {
+        return false;
+    }
+    chars.windows(MIN_SPAN).any(|window| {
+        let span: String = window.iter().collect();
+        haystack.contains(&span)
+    })
+}
+
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A single actionable review finding.
 ///
 /// Every finding must name a file and state concretely what to change.
@@ -235,6 +485,14 @@ pub struct ReviewFinding {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub sources: Vec<String>,
+    /// A non-code resolution this finding accepts as satisfying it. Set by the
+    /// review supervisor only when the finding itself asks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_resolution: Option<ReviewFindingResolution>,
+    /// What a [`Self::required_resolution`] must say. Present exactly when
+    /// `required_resolution` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_rationale: Option<String>,
 }
 
 /// The submitted report's coverage declaration. A reviewer must make both
@@ -395,6 +653,15 @@ impl ReviewResult {
     /// reviewer wrote in the JSON (the reviewer always emits `suspected_deletions: []`).
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         let mut result: Self = serde_json::from_str(json)?;
+        for (index, finding) in result.findings.iter().enumerate() {
+            if let Some(msg) =
+                resolution_fields_error(finding.required_resolution, finding.resolution_rationale.as_deref())
+            {
+                return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+                    "findings[{index}].resolution_rationale {msg}"
+                )));
+            }
+        }
         result.regression_check.suspected_deletions = result
             .findings
             .iter()
@@ -428,6 +695,8 @@ mod tests {
                 confidence: ReviewFindingConfidence::High,
                 id: None,
                 sources: vec![],
+                required_resolution: None,
+                resolution_rationale: None,
             }],
             regression_check: RegressionCheck {
                 performed: true,
@@ -728,5 +997,82 @@ mod tests {
         let json = serde_json::to_string(&report_with_findings(1, None)).unwrap();
         assert!(!json.contains("\"id\""), "unassigned ids are not serialized: {json}");
         assert!(ReviewerReport::from_json(&json).is_ok());
+    }
+
+    #[test]
+    fn review_result_requires_rationale_with_required_resolution() {
+        let mut value = serde_json::json!({
+            "pr_url": "https://github.com/org/repo/pull/1",
+            "head_sha": "abc",
+            "summary": "ok",
+            "revision_warranted": true,
+            "findings": [{
+                "severity": "high",
+                "category": "deferred_scope",
+                "file": "src/lib.rs",
+                "title": "Case left without a hunk",
+                "detail": "Record that an earlier PR landed this.",
+                "confidence": "high",
+                "required_resolution": "scope_disposition"
+            }],
+            "regression_check": {"performed": true, "suspected_deletions": []}
+        });
+        let err = ReviewResult::from_json(&value.to_string()).expect_err("rationale is required");
+        assert!(err.to_string().contains("resolution_rationale"), "{err}");
+
+        value["findings"][0]["resolution_rationale"] = serde_json::json!("   ");
+        let err = ReviewResult::from_json(&value.to_string()).expect_err("blank rationale");
+        assert!(err.to_string().contains("must not be empty"), "{err}");
+
+        value["findings"][0]["resolution_rationale"] = serde_json::json!("The hunk landed in mono#3780");
+        let parsed = ReviewResult::from_json(&value.to_string()).expect("paired fields parse");
+        assert_eq!(
+            parsed.findings[0].required_resolution,
+            Some(ReviewFindingResolution::ScopeDisposition)
+        );
+        assert_eq!(
+            parsed.findings[0].resolution_rationale.as_deref(),
+            Some("The hunk landed in mono#3780")
+        );
+
+        value["findings"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("required_resolution");
+        let err = ReviewResult::from_json(&value.to_string()).expect_err("rationale without resolution");
+        assert!(err.to_string().contains("must be omitted"), "{err}");
+    }
+
+    #[test]
+    fn evidence_must_cite_the_ref_named_in_the_resolution_rationale() {
+        let rationale = "The hunk already landed in mono#3780";
+        assert!(evidence_matches_resolution_rationale(
+            "`git log` shows mono#3780 landed the hunk at src/lib.rs:42",
+            rationale
+        ));
+        assert!(
+            !evidence_matches_resolution_rationale("src/lib.rs:42 already guards null", rationale),
+            "a checkable but unrelated cite must not satisfy the rationale"
+        );
+        assert!(!evidence_matches_resolution_rationale(
+            "not done, leaving for later; see src/lib.rs:1",
+            rationale
+        ));
+        assert!(evidence_matches_resolution_rationale(
+            "https://github.com/spinyfin/mono/pull/3780 landed it",
+            "already handled in https://github.com/spinyfin/mono/pull/3780"
+        ));
+        assert!(evidence_matches_resolution_rationale(
+            "spinyfin/mono#3780 landed the hunk",
+            "already handled in https://github.com/spinyfin/mono/pull/3780"
+        ));
+        assert!(evidence_matches_resolution_rationale(
+            "the PR description already records the gap as intentionally deferred",
+            "intentionally deferred; the PR description already records the gap"
+        ));
+        assert!(!evidence_matches_resolution_rationale(
+            "not done, leaving for later",
+            "intentionally deferred; the PR description already records the gap"
+        ));
     }
 }
