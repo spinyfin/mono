@@ -507,6 +507,20 @@ enum DispatchAction {
         #[arg(long)]
         agy: Option<u8>,
     },
+    /// Show or override per-driver short-window concurrency pacing caps.
+    Pacing {
+        /// Optional driver slug (`grok`, `claude`, `codex`, `agy`) to inspect or override.
+        driver: Option<String>,
+        /// Override the concurrent worker cap for `<DRIVER>` (`>= 1`).
+        #[arg(long, value_name = "MAX_WORKERS", requires = "driver", conflicts_with_all = ["disable", "auto"])]
+        cap: Option<usize>,
+        /// Disable short-window concurrency pacing for `<DRIVER>`.
+        #[arg(long, requires = "driver", conflicts_with_all = ["cap", "auto"])]
+        disable: bool,
+        /// Restore automatic short-window concurrency pacing for `<DRIVER>`.
+        #[arg(long, requires = "driver", conflicts_with_all = ["cap", "disable"])]
+        auto: bool,
+    },
     /// Items without live work, grouped by the reason they are waiting.
     Stuck {
         #[arg(long, default_value = "7d")]
@@ -1605,6 +1619,27 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     claude,
                     codex,
                     agy,
+                },
+            )
+            .await
+        }
+        Command::Dispatch {
+            action:
+                DispatchAction::Pacing {
+                    driver,
+                    cap,
+                    disable,
+                    auto,
+                },
+        } => {
+            traffic_split::run_pacing(
+                &cli.socket_path,
+                cli.json,
+                traffic_split::PacingArgs {
+                    driver,
+                    cap,
+                    disable,
+                    auto,
                 },
             )
             .await

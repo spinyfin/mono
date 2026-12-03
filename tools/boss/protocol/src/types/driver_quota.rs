@@ -222,6 +222,106 @@ pub struct DriverQuotaSnapshot {
     /// treats an empty list as "nothing left to wait for".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_drivers: Vec<String>,
+    /// Engine-computed concurrency pacing status per driver, separate from the
+    /// raw provider figures in [`Self::entries`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pacing: Vec<DriverPacingStatus>,
+}
+
+/// Operator policy overriding automatic short-window concurrency pacing for one driver.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DriverPacingOverride {
+    /// Derive concurrency cap automatically from the short-window budget and observed rate.
+    #[default]
+    Auto,
+    /// Disable short-window concurrency pacing for this driver (uncapped by pacing).
+    Disabled,
+    /// Explicit concurrent-worker cap (`>= 1`), raising or replacing the automatic cap.
+    Cap { max_workers: usize },
+}
+
+/// How a driver or model group's short-window consumption rate was obtained.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverPacingRateSource {
+    /// No short-window quota reading applies to this driver yet.
+    #[default]
+    NoShortWindow,
+    /// Cold-start prior used until an in-window consumption interval is observed.
+    Prior,
+    /// Calibrated from observed provider short-window deltas and recorded worker-hours/tokens.
+    Measured,
+}
+
+/// Pacing status for one dispatchable short-window limit (and its model group, when present).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct DriverModelGroupPacing {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub active_workers: usize,
+    pub burn_bps_per_worker_hour: u32,
+    pub cap: usize,
+    #[serde(default)]
+    #[builder(default)]
+    pub rate_source: DriverPacingRateSource,
+    pub reason: String,
+    pub remaining_bps: u32,
+    pub remaining_secs: i64,
+    pub window_minutes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_epoch_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at_epoch_s: Option<i64>,
+}
+
+/// Per-driver concurrency pacing summary surfaced in Settings, `DriverEffectiveRouting`, and `bossctl`.
+///
+/// Kept separate from [`DriverQuotaReading`] so provider-reported percentages are never
+/// conflated with Boss's dispatch concurrency pacing or run-history rate measurements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct DriverPacingStatus {
+    pub driver: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub active_workers: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub groups: Vec<DriverModelGroupPacing>,
+    #[serde(default)]
+    #[builder(default)]
+    pub measured_runs: usize,
+    #[serde(default)]
+    #[builder(default)]
+    pub override_mode: DriverPacingOverride,
+    #[serde(default)]
+    #[builder(default)]
+    pub rate_source: DriverPacingRateSource,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_bps_per_worker_hour: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_bps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_per_worker_hour_tenths: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_epoch_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at_epoch_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_worker_hour: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_minutes: Option<u32>,
 }
 
 /// Display and probe order for the four implemented drivers. Alphabetical
@@ -325,6 +425,7 @@ mod tests {
             generated_at_epoch_s: Some(1_787_000_002),
             refresh_throttled: true,
             pending_drivers: vec!["grok".to_owned()],
+            pacing: Vec::new(),
         };
         let json = serde_json::to_string(&snapshot).expect("serialize");
         let back: DriverQuotaSnapshot = serde_json::from_str(&json).expect("deserialize");

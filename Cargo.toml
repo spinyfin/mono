@@ -74,6 +74,7 @@ members = [
   "tools/boss/engine/design-doc-fetcher",
   "tools/boss/engine/design-docs",
   "tools/boss/engine/driver",
+  "tools/boss/engine/driver-pacing",
   "tools/boss/engine/driver-quota",
   "tools/boss/engine/effort",
   "tools/boss/engine/editorial",

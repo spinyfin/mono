@@ -123,23 +123,184 @@ struct DriverTrafficSplit: Equatable, Sendable {
     }
 }
 
+/// Operator override for a driver's short-window concurrency pacing cap.
+enum DriverPacingOverride: Equatable, Sendable {
+    case auto
+    case disabled
+    case cap(maxWorkers: Int)
+
+    var wireDictionary: [String: Any] {
+        switch self {
+        case .auto:
+            return ["mode": "auto"]
+        case .disabled:
+            return ["mode": "disabled"]
+        case .cap(let maxWorkers):
+            return ["mode": "cap", "max_workers": maxWorkers]
+        }
+    }
+
+    var menuButtonLabel: String {
+        switch self {
+        case .auto: return "Auto"
+        case .disabled: return "Cap off"
+        case .cap(let maxWorkers): return "Override: \(maxWorkers)"
+        }
+    }
+
+    static func decode(_ raw: [String: Any]?) -> DriverPacingOverride {
+        guard let raw else { return .auto }
+        switch raw["mode"] as? String {
+        case "disabled":
+            return .disabled
+        case "cap":
+            let maxWorkers = (raw["max_workers"] as? NSNumber)?.intValue ?? 1
+            return .cap(maxWorkers: max(1, maxWorkers))
+        default:
+            return .auto
+        }
+    }
+}
+
+/// Pacing evaluation for one dispatchable short window (or model group) on a driver.
+struct DriverModelGroupPacing: Equatable, Sendable, Identifiable {
+    var id: String
+    var label: String
+    var modelGroup: String?
+    var windowMinutes: Int
+    var remainingBps: Int
+    var remainingSecs: Int
+    var resetsAtEpochS: Int?
+    var resumeAtEpochS: Int?
+    var activeWorkers: Int
+    var cap: Int
+    var burnBpsPerWorkerHour: Int
+    var reason: String
+
+    var summaryLine: String {
+        let name = modelGroup ?? label
+        return "\(name): cap \(cap) · \(activeWorkers) active"
+    }
+
+    static func decode(_ raw: [String: Any]) -> DriverModelGroupPacing? {
+        guard let id = raw["id"] as? String, !id.isEmpty,
+              let label = raw["label"] as? String,
+              let cap = (raw["cap"] as? NSNumber)?.intValue,
+              let reason = raw["reason"] as? String else {
+            return nil
+        }
+        return DriverModelGroupPacing(
+            id: id,
+            label: label,
+            modelGroup: raw["model_group"] as? String,
+            windowMinutes: (raw["window_minutes"] as? NSNumber)?.intValue ?? 300,
+            remainingBps: (raw["remaining_bps"] as? NSNumber)?.intValue ?? 0,
+            remainingSecs: (raw["remaining_secs"] as? NSNumber)?.intValue ?? 0,
+            resetsAtEpochS: (raw["resets_at_epoch_s"] as? NSNumber)?.intValue,
+            resumeAtEpochS: (raw["resume_at_epoch_s"] as? NSNumber)?.intValue,
+            activeWorkers: (raw["active_workers"] as? NSNumber)?.intValue ?? 0,
+            cap: cap,
+            burnBpsPerWorkerHour: (raw["burn_bps_per_worker_hour"] as? NSNumber)?.intValue ?? 0,
+            reason: reason
+        )
+    }
+}
+
+/// Current short-window concurrency pacing cap and explanation for one driver.
+struct DriverPacingStatus: Equatable, Sendable, Identifiable {
+    var driver: String
+    var cap: Int?
+    var activeWorkers: Int
+    var overrideMode: DriverPacingOverride = .auto
+    var reason: String
+    var groups: [DriverModelGroupPacing] = []
+    var tokensPerWorkerHour: Int?
+    var requestsPerWorkerHourTenths: Int?
+    var measuredRuns: Int = 0
+
+    var id: String { driver }
+
+    var capBadgeText: String {
+        switch (cap, overrideMode) {
+        case (.some(let cap), .cap):
+            return "Cap \(cap) · \(activeWorkers) active (override)"
+        case (.some(let cap), _):
+            return "Cap \(cap) · \(activeWorkers) active"
+        case (.none, .disabled):
+            return "Uncapped · \(activeWorkers) active (override)"
+        case (.none, _):
+            return "Uncapped · \(activeWorkers) active"
+        }
+    }
+
+    var isAtOrOverCap: Bool {
+        guard let cap else { return false }
+        return cap == 0 || activeWorkers >= cap
+    }
+
+    var measuredHistoryLine: String? {
+        guard measuredRuns > 0 else { return nil }
+        var metrics: [String] = []
+        if let tokens = tokensPerWorkerHour {
+            metrics.append("\(Self.compactTokens(tokens)) tok/worker-h")
+        }
+        if let tenths = requestsPerWorkerHourTenths {
+            metrics.append(String(format: "%.1f req/worker-h", Double(tenths) / 10.0))
+        }
+        guard !metrics.isEmpty else { return nil }
+        return "Run history (\(measuredRuns) \(measuredRuns == 1 ? "run" : "runs")): \(metrics.joined(separator: " · "))"
+    }
+
+    private static func compactTokens(_ tokens: Int) -> String {
+        if tokens >= 1_000_000 {
+            return String(format: "%.1fM", Double(tokens) / 1_000_000.0)
+        }
+        if tokens >= 1_000 {
+            return String(format: "%.0fk", Double(tokens) / 1_000.0)
+        }
+        return "\(tokens)"
+    }
+
+    static func decode(_ raw: [String: Any]) -> DriverPacingStatus? {
+        guard let driver = raw["driver"] as? String, !driver.isEmpty,
+              let reason = raw["reason"] as? String else {
+            return nil
+        }
+        let rawGroups = raw["groups"] as? [[String: Any]] ?? []
+        return DriverPacingStatus(
+            driver: driver,
+            cap: (raw["cap"] as? NSNumber)?.intValue,
+            activeWorkers: (raw["active_workers"] as? NSNumber)?.intValue ?? 0,
+            overrideMode: DriverPacingOverride.decode(raw["override_mode"] as? [String: Any]),
+            reason: reason,
+            groups: rawGroups.compactMap(DriverModelGroupPacing.decode),
+            tokensPerWorkerHour: (raw["tokens_per_worker_hour"] as? NSNumber)?.intValue,
+            requestsPerWorkerHourTenths: (raw["requests_per_worker_hour_tenths"] as? NSNumber)?.intValue,
+            measuredRuns: (raw["measured_runs"] as? NSNumber)?.intValue ?? 0
+        )
+    }
+}
+
 /// Additive routing snapshot on `driver_traffic_split_result`. Older
 /// payloads omit these fields; `empty` is that decode.
 struct DriverEffectiveRouting: Equatable, Sendable {
     var effective: DriverTrafficSplit?
     var exclusions: [String]
     var allUnavailable: Bool
+    var pacing: [DriverPacingStatus] = []
 
-    static let empty = DriverEffectiveRouting(effective: nil, exclusions: [], allUnavailable: false)
+    static let empty = DriverEffectiveRouting(effective: nil, exclusions: [], allUnavailable: false, pacing: [])
 
     static func decode(from payload: [String: Any]) -> DriverEffectiveRouting {
         let effective = (payload["effective"] as? [String: Any]).flatMap(DriverTrafficSplit.decode)
         let exclusions = payload["exclusions"] as? [String] ?? []
         let allUnavailable = (payload["all_unavailable"] as? NSNumber)?.boolValue ?? false
+        let rawPacing = payload["pacing"] as? [[String: Any]] ?? []
         return DriverEffectiveRouting(
             effective: effective,
             exclusions: exclusions,
-            allUnavailable: allUnavailable
+            allUnavailable: allUnavailable,
+            pacing: rawPacing.compactMap(DriverPacingStatus.decode)
         )
     }
 }

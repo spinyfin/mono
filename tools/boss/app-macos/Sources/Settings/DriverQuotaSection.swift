@@ -178,6 +178,8 @@ struct DriverQuotaSnapshot: Equatable, Sendable {
     /// Drivers whose probe is still running for the request this snapshot
     /// answers. Empty means nothing is left to wait for.
     var pendingDrivers: [String] = []
+    /// Per-driver short-window concurrency pacing caps and explanations.
+    var pacing: [DriverPacingStatus] = []
 
     static let empty = DriverQuotaSnapshot()
 
@@ -197,11 +199,13 @@ extension DriverQuotaSnapshot {
     /// then renders it as "no result from the engine".
     static func decode(_ payload: [String: Any]) -> DriverQuotaSnapshot {
         let rawEntries = payload["entries"] as? [[String: Any]] ?? []
+        let rawPacing = payload["pacing"] as? [[String: Any]] ?? []
         return DriverQuotaSnapshot(
             entries: rawEntries.compactMap(DriverQuotaEntry.decode),
             generatedAtEpochS: (payload["generated_at_epoch_s"] as? NSNumber)?.intValue,
             refreshThrottled: (payload["refresh_throttled"] as? NSNumber)?.boolValue ?? false,
-            pendingDrivers: payload["pending_drivers"] as? [String] ?? []
+            pendingDrivers: payload["pending_drivers"] as? [String] ?? [],
+            pacing: rawPacing.compactMap(DriverPacingStatus.decode)
         )
     }
 }
@@ -400,7 +404,15 @@ struct DriverQuotaSection: View {
                 DriverQuotaRow(
                     entry: entry,
                     now: now,
-                    checking: chatModel.driverQuota.pendingDrivers.contains(entry.driver)
+                    checking: chatModel.driverQuota.pendingDrivers.contains(entry.driver),
+                    pacing: DriverQuotaSection.resolvedPacing(
+                        driver: entry.driver,
+                        routing: chatModel.driverEffectiveRouting,
+                        quota: chatModel.driverQuota
+                    ),
+                    onSelectOverride: { mode in
+                        chatModel.setDriverPacingOverride(driver: entry.driver, mode)
+                    }
                 )
             }
             HStack(spacing: 8) {
@@ -427,12 +439,21 @@ struct DriverQuotaSection: View {
         } header: {
             Text("Driver Quota")
         } footer: {
-            Text("Provider quota windows. Exhausted limits for models Boss uses pause that driver until reset; work uses the remaining drivers.")
+            Text("Provider quota windows and short-window concurrency caps. Traffic split decides allocation; pacing limits concurrent workers within each driver's short-window budget and spills overflow to other funded drivers or waits.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .onReceive(tick) { now = $0 }
+    }
+
+    static func resolvedPacing(
+        driver: String,
+        routing: DriverEffectiveRouting,
+        quota: DriverQuotaSnapshot
+    ) -> DriverPacingStatus? {
+        routing.pacing.first(where: { $0.driver == driver })
+            ?? quota.pacing.first(where: { $0.driver == driver })
     }
 
     /// How old a row's own reading has to be, in absolute wall-clock terms,
@@ -482,12 +503,16 @@ struct DriverQuotaSection: View {
     }
 }
 
-/// One driver's row: name, figure or failure, and the "as of" that makes the
-/// figure meaningful.
+/// One driver's row: name, figure or failure, short-window concurrency cap,
+/// and the "as of" that makes the figure meaningful.
 struct DriverQuotaRow: View {
     let entry: DriverQuotaEntry
     let now: Date
     let checking: Bool
+    var pacing: DriverPacingStatus? = nil
+    var onSelectOverride: ((DriverPacingOverride) -> Void)? = nil
+
+    private static let presetCaps = [1, 2, 4, 6, 8, 12, 16]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -557,6 +582,55 @@ struct DriverQuotaRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            if let pacing {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("Concurrency: \(pacing.capBadgeText)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(pacing.isAtOrOverCap ? .orange : .primary)
+                            .monospacedDigit()
+                        Spacer()
+                        if let onSelectOverride {
+                            Menu(pacing.overrideMode.menuButtonLabel) {
+                                Button("Automatic (pace to short window)") {
+                                    onSelectOverride(.auto)
+                                }
+                                Divider()
+                                ForEach(Self.presetCaps, id: \.self) { count in
+                                    Button("Cap at \(count) \(count == 1 ? "worker" : "workers")") {
+                                        onSelectOverride(.cap(maxWorkers: count))
+                                    }
+                                }
+                                Divider()
+                                Button("Disable concurrency cap") {
+                                    onSelectOverride(.disabled)
+                                }
+                            }
+                            .controlSize(.small)
+                            .fixedSize()
+                        }
+                    }
+                    Text(pacing.reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if pacing.groups.count > 1 {
+                        ForEach(pacing.groups) { group in
+                            Text(group.summaryLine)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                    if let history = pacing.measuredHistoryLine {
+                        Text(history)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+                .padding(.top, 4)
+            }
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
@@ -605,16 +679,47 @@ struct DriverQuotaRow: View {
     }
 
     private var accessibilityValue: String {
+        let pacingClause = pacing.map { "; concurrency \($0.capBadgeText), \($0.reason)" } ?? ""
         switch entry.outcome {
         case .reading(let reading):
             let windows = reading.displayWindows.map { "\($0.title): \($0.reading.usedPercentText) used, \($0.reading.resetsText(now: now) ?? "reset not reported")" }.joined(separator: "; ")
             let blocked = reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS).map { "Blocked by \($0.title). " } ?? ""
-            return "\(blocked)\(windows), read \(observedText)"
+            return "\(blocked)\(windows), read \(observedText)\(pacingClause)"
         case .unavailable(let kind, let reason):
-            return "unavailable: \(kind.shortLabel), \(reason)"
+            return "unavailable: \(kind.shortLabel), \(reason)\(pacingClause)"
         case .pending:
-            return entry.outcome.headline(checking: checking)
+            return "\(entry.outcome.headline(checking: checking))\(pacingClause)"
         }
+    }
+}
+
+extension EngineClient {
+    func sendSetDriverPacingOverride(driver: String, mode: DriverPacingOverride) {
+        sendLine([
+            "type": "set_driver_pacing_override",
+            "driver": driver,
+            "override_mode": mode.wireDictionary,
+        ])
+    }
+}
+
+extension ChatViewModel {
+    func setDriverPacingOverride(driver: String, _ mode: DriverPacingOverride) {
+        let applyOverride = { (statuses: inout [DriverPacingStatus]) in
+            guard let index = statuses.firstIndex(where: { $0.driver == driver }) else { return }
+            statuses[index].overrideMode = mode
+            switch mode {
+            case .cap(let maxWorkers):
+                statuses[index].cap = maxWorkers
+            case .disabled:
+                statuses[index].cap = nil
+            case .auto:
+                break
+            }
+        }
+        applyOverride(&driverEffectiveRouting.pacing)
+        applyOverride(&driverQuota.pacing)
+        engine.sendSetDriverPacingOverride(driver: driver, mode: mode)
     }
 }
 
