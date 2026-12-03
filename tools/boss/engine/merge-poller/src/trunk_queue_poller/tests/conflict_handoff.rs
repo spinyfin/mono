@@ -505,7 +505,7 @@ async fn a_sibling_in_queue_conflict_hands_the_colliding_pr_to_the_conflict_lane
     assert_eq!(lane.asked().len(), 1, "dedups across sweeps");
 }
 
-/// C7: When a Trunk conflict eviction occurs on a PR with an accepted standing
+/// When a Trunk conflict eviction occurs on a PR with an accepted standing
 /// merge request, handing it to remediation (RevisionSpawned or AlreadyInFlight)
 /// projects the card into `resolving_conflicts` with a neutral status label
 /// instead of snapping it back to Review. When remediation cannot start

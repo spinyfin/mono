@@ -589,7 +589,20 @@ impl WorkDb {
         if rows > 0
             && let Some(attempt) = query_conflict_resolution(&tx, attempt_id)?
         {
-            crate::merge_conflict_merging::stop(&tx, &attempt.work_item_id, "Conflict resolution needs a revision")?;
+            let standing: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM merge_intents WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active')",
+                params![attempt.work_item_id, attempt.pr_url],
+                |row| row.get(0),
+            )?;
+            // A standing request includes the automatic conflict fix. Preserve
+            // its progress and confirmed revisions when that fix needs a worker.
+            if !standing {
+                crate::merge_conflict_merging::stop(
+                    &tx,
+                    &attempt.work_item_id,
+                    "Conflict resolution needs a revision",
+                )?;
+            }
         }
         finish_attempt_update(tx, rows, attempt_id, query_conflict_resolution)
     }

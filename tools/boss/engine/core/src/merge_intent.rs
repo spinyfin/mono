@@ -131,11 +131,26 @@ pub fn track_parked_request_claim(intent_id: impl Into<String>) -> ParkedRequest
     ParkedRequestClaimGuard { intent_id }
 }
 
-fn is_parked_request_claim_in_flight(intent_id: &str) -> bool {
-    IN_FLIGHT_PARKED_CLAIMS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(intent_id)
+/// Publish a durable claim while excluding background recovery until its live owner is registered.
+pub fn record_parked_request_claim(
+    db: &WorkDb,
+    work_item_id: &str,
+    pr_url: &str,
+) -> anyhow::Result<(String, ParkedRequestClaimGuard)> {
+    record_parked_request_claim_with(db, work_item_id, pr_url, || {})
+}
+
+fn record_parked_request_claim_with(
+    db: &WorkDb,
+    work_item_id: &str,
+    pr_url: &str,
+    after_commit: impl FnOnce(),
+) -> anyhow::Result<(String, ParkedRequestClaimGuard)> {
+    let mut claims = IN_FLIGHT_PARKED_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+    let intent = db.record_claimed_merge_intent(work_item_id, pr_url)?;
+    after_commit();
+    claims.insert(intent.id.clone());
+    Ok((intent.id.clone(), ParkedRequestClaimGuard { intent_id: intent.id }))
 }
 
 /// What to do with a standing request whose item is mergeable again.
@@ -426,7 +441,14 @@ async fn settle(
     // refused, recover it here once the PR is mergeable with no live conflict
     // resolution.
     if intent.reason.as_deref() == Some(crate::work::MERGE_INTENT_CLAIMED_REASON) {
-        if is_parked_request_claim_in_flight(&intent.id) {
+        let claims = IN_FLIGHT_PARKED_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+        if claims.contains(&intent.id)
+            || db
+                .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
+                .as_ref()
+                .map(|i| &i.id)
+                != Some(&intent.id)
+        {
             return Ok(None);
         }
         if task.pr_mergeable_state.as_deref() != Some("mergeable") {

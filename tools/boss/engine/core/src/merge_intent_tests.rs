@@ -2339,7 +2339,7 @@ async fn retired_conflict_revision_stays_merging_while_settlement_rearms() {
     assert_eq!(f.github.merges(), [FIXED]);
 }
 
-/// C9: A claimed parked Trunk request whose settlement task died (e.g.
+/// A claimed parked Trunk request whose settlement task died (e.g.
 /// engine restart) is recovered on the next clean probe after DB reopen:
 /// the parked Trunk intent advances to `awaiting_resubmit`, the card shows
 /// `queued`, and the claim is lifted without another Merge press.
@@ -2418,4 +2418,41 @@ async fn claimed_parked_trunk_request_recovers_after_db_reopen_on_clean_probe() 
         panic!("chore");
     };
     assert_eq!(task.merge_queue_state.as_deref(), Some("queued"));
+}
+
+#[test]
+fn recovery_cannot_enter_between_claim_commit_and_live_registration() {
+    let f = fixture(APPROVED);
+    let id = &f.candidate.work_item_id;
+    park_trunk_intent_for_conflict(&f);
+    std::thread::scope(|scope| {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (_claim, guard) = record_parked_request_claim_with(&f.db, id, PR, || {
+            assert!(
+                IN_FLIGHT_PARKED_CLAIMS.try_lock().is_err(),
+                "recovery must be excluded even after the durable commit"
+            );
+            assert_eq!(
+                f.db.active_merge_intent(id, PR).unwrap().unwrap().reason.as_deref(),
+                Some(crate::work::MERGE_INTENT_CLAIMED_REASON)
+            );
+            let f = &f;
+            scope.spawn(move || {
+                entered_tx.send(()).unwrap();
+                result_tx
+                    .send(matches!(settle(&f.db, &f.candidate).unwrap(), SettleAction::None))
+                    .unwrap();
+            });
+            entered_rx.recv().unwrap();
+            assert!(matches!(
+                result_rx.recv_timeout(std::time::Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+        })
+        .unwrap();
+        assert!(result_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        assert!(matches!(settle(&f.db, &f.candidate).unwrap(), SettleAction::None));
+        drop(guard);
+    });
 }

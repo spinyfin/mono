@@ -527,6 +527,7 @@ async fn repeated_temporary_failures_pause_at_refusal_limit() {
     }
 }
 
++++++++ Contents of side #1
 #[tokio::test]
 async fn failed_or_conflicting_wait_keeps_the_original_request_for_repair() {
     for state in [OpenPrStatus::ci_failing(vec![]), OpenPrStatus::conflict_only()] {
@@ -663,7 +664,7 @@ async fn disabled_repairs_end_a_check_wait_even_if_checks_later_turn_green() {
 }
 
 
-/// C3: When a waiting request hands off a conflict to resolution, its waiting
+/// When a waiting request hands off a conflict to resolution, its waiting
 /// marker is converted to an ordinary standing request so that once resolution
 /// finishes on a new head, the next sweep's `resume_waiting_merge` does not
 /// pause it with "the PR changed".
@@ -702,7 +703,7 @@ async fn conflict_handoff_from_waiting_request_survives_resolution_on_new_head()
     assert!(executor.heads.lock().unwrap().is_empty());
 }
 
-/// C4: An orchestration vague refusal followed by an UNKNOWN refresh yields
+/// An orchestration vague refusal followed by an UNKNOWN refresh yields
 /// `MergeabilityUnsettled`, which keeps the waiting request standing (never
 /// pausing with a misleading pending-checks banner) so a later CONFLICTING
 /// probe hands off to resolution with no second press.
@@ -777,12 +778,29 @@ async fn unsettled_unknown_refusal_keeps_waiting_request_until_conflict_probe_ha
 
     let (_dir, db, candidate, _) = fixture();
     let executor = ScriptedUnsettledExecutor {
-        steps: Mutex::new(VecDeque::from([Err(orchestration_err)])),
+        steps: Mutex::new(VecDeque::from([
+            Err(orchestration_err),
+            Err(MergeabilityUnsettled {
+                head_sha: "approved-head".into(),
+            }
+            .into()),
+            Err(MergeabilityUnsettled {
+                head_sha: "approved-head".into(),
+            }
+            .into()),
+            Err(MergeabilityUnsettled {
+                head_sha: "approved-head".into(),
+            }
+            .into()),
+        ])),
     };
 
     // Sweep 1: stale clean probe triggers executor -> MergeabilityUnsettled -> request stays standing.
     let stale_clean = probe(&candidate, OpenPrStatus::clean());
-    assert!(!resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &stale_clean, &executor).await);
+    for _ in 0..4 {
+        assert!(!resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &stale_clean, &executor).await);
+        assert!(request_stands(&db, &candidate));
+    }
     let intent = db
         .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
         .unwrap()
@@ -797,7 +815,7 @@ async fn unsettled_unknown_refusal_keeps_waiting_request_until_conflict_probe_ha
     assert!(request_stands(&db, &candidate));
 }
 
-/// C5: When a clean cached probe triggers a typed Conflict refusal during
+/// When a clean cached probe triggers a typed Conflict refusal during
 /// `resume_waiting_merge`, the same sweep pass must not immediately invoke
 /// `resume_merge_after_conflict` using that older clean probe and overwrite
 /// the resolving state with a terminal "Merge paused" failure.
@@ -872,6 +890,15 @@ async fn full_sweep_preserves_resolving_state_after_waiting_typed_conflict_refus
     super::super::resume_after_conflict(&db, &NoopExecutionPublisher, &candidate, executor.as_ref()).await;
     assert!(resolving(&db, &candidate));
     assert!(request_stands(&db, &candidate));
+    let calls = *executor.calls.lock().unwrap();
+    for _ in 0..4 {
+        super::super::resume_after_conflict(&db, &NoopExecutionPublisher, &candidate, executor.as_ref()).await;
+    }
+    assert_eq!(
+        *executor.calls.lock().unwrap(),
+        calls,
+        "stale clean sweeps must not retry the same conflict generation"
+    );
     let boss_protocol::WorkItem::Chore(task) = db.get_work_item(&candidate.work_item_id).unwrap() else {
         panic!("chore");
     };

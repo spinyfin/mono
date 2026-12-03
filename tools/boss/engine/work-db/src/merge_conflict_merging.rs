@@ -74,8 +74,9 @@ pub(crate) fn start(conn: &Connection, id: &str, pr_url: &str, base: &str) -> Re
         None => conn
             .query_row(
                 "SELECT c.request_id FROM merge_confirmed_revisions c
-                 INNER JOIN github_merge_intents i ON i.id = c.intent_id AND i.status = 'active'
-                 WHERE c.work_item_id = ?1 AND c.pr_url = ?2",
+                 WHERE c.work_item_id = ?1 AND c.pr_url = ?2
+                   AND (EXISTS(SELECT 1 FROM github_merge_intents i WHERE i.id = c.intent_id AND i.status = 'active')
+                        OR EXISTS(SELECT 1 FROM merge_intents i WHERE i.id = c.intent_id AND i.status = 'active'))",
                 params![id, pr_url],
                 |row| row.get(0),
             )
@@ -114,6 +115,15 @@ fn persist_observed_github_arm(
     prior_head: Option<&str>,
 ) -> Result<()> {
     if !matches!(prior_state, Some("auto_merge_enabled" | "queued")) {
+        return Ok(());
+    }
+    let direct: bool = conn.query_row(
+        "SELECT COALESCE(p.merge_mechanism, 'direct') = 'direct'
+         FROM tasks t JOIN products p ON p.id = t.product_id WHERE t.id = ?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    if !direct {
         return Ok(());
     }
     let already: bool = conn.query_row(

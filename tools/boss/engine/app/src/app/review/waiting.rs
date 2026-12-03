@@ -7,12 +7,12 @@ pub(super) async fn accept(
     event_bus: &EventBus,
     identity: (&str, &str, &str),
     reply: (&Arc<SessionSink>, &str),
-    head_sha: &str,
+    (head_sha, confirmation): (&str, &str),
     reply_already_sent: bool,
 ) {
     let (product_id, work_item_id, pr_url) = identity;
     let (sink, request_id) = reply;
-    match work_db.record_waiting_merge_intent(work_item_id, pr_url, head_sha) {
+    match work_db.record_confirmed_waiting_merge_intent(work_item_id, pr_url, head_sha, confirmation) {
         Ok(_) => {
             if !reply_already_sent {
                 send_response(
@@ -33,6 +33,7 @@ pub(super) async fn accept(
                 .await;
         }
         Err(err) => {
+            let _ = work_db.forget_confirmed_merge_revisions(confirmation);
             tracing::error!(?err, work_item_id, "could not save waiting merge request");
             let message = "This PR’s merge request could not be saved; try merging again.".to_owned();
             if reply_already_sent {

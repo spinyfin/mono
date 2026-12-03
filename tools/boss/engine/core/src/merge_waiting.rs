@@ -245,20 +245,15 @@ async fn resume(
         // unsettled sweeps so a subsequent `CONFLICTING` probe can hand off to
         // conflict resolution without losing the request.
         Err(err) if err.is::<MergeabilityUnsettled>() => {
-            let refusals = with_streaks(&intent.id, |s| {
+            let unsettled = with_streaks(&intent.id, |s| {
                 s.unsettled += 1;
-                s.refusals += 1;
-                s.refusals
+                s.refusals = 0;
+                s.unsettled
             });
-            if refusals >= UNCLASSIFIED_REFUSAL_LIMIT {
-                return pause(
-                    "Merge paused: GitHub kept refusing this merge while mergeability stayed unknown. Check the PR on GitHub, then merge again.".into(),
-                );
-            }
             tracing::info!(
                 work_item_id = %candidate.work_item_id,
                 pr_url = %candidate.pr_url,
-                refusals,
+                unsettled,
                 "mergeability still UNKNOWN after refusal; keeping waiting request active",
             );
             Ok(ResumeOutcome::Unchanged)

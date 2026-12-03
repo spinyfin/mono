@@ -360,6 +360,10 @@ fn trace_auto_merge_turned_off(
     );
 }
 
+type ConflictGeneration = (Option<String>, Option<String>);
+static CONFLICT_REFUSALS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, ConflictGeneration>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// Continue the user's standing request, never a merge inferred from readiness.
 /// Called only after a definitive clean probe. Keeping the request in the DB
 /// also recovers the gap between a successful rebase and an engine restart.
@@ -371,6 +375,10 @@ pub async fn resume_after_conflict(
 ) {
     let result: Result<bool> = async {
         if !db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)? {
+            CONFLICT_REFUSALS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&candidate.work_item_id);
             return Ok(false);
         }
         if db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)? {
@@ -410,6 +418,16 @@ pub async fn resume_after_conflict(
         if let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? {
             return db.hold_merge_intent_after_conflict(&intent);
         }
+        let attempt = db.latest_conflict_attempt_for_work_item(&candidate.work_item_id)?;
+        let generation = (None::<String>, attempt.as_ref().map(|a| a.id.clone()));
+        if CONFLICT_REFUSALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&candidate.work_item_id)
+            == Some(&generation)
+        {
+            return Ok(false);
+        }
         // The request this continuation serves; a different active request
         // seen after the GitHub call is a newer one the person made meanwhile.
         let prior_intent = db
@@ -417,6 +435,10 @@ pub async fn resume_after_conflict(
             .map(|intent| intent.id);
         match execute_observed(db, candidate, executor, "conflict_resolved").await {
             Ok(success) => {
+                CONFLICT_REFUSALS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&candidate.work_item_id);
                 if db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)? {
                     db.stop_merge_conflict_resolution(&candidate.work_item_id, "The merge request was withdrawn")?;
                     db.record_unrecorded_merge_disarm(
@@ -476,6 +498,10 @@ pub async fn resume_after_conflict(
                 }
             }
             Err(err) if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) => {
+                CONFLICT_REFUSALS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(candidate.work_item_id.clone(), generation);
                 // GitHub still reports a conflict on this head: keep the card
                 // in `resolving_conflicts` so the conflict watcher resolves it
                 // rather than formatting the conflict as a terminal failure.

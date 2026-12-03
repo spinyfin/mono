@@ -143,23 +143,17 @@ pub(super) async fn hand_eviction_to_conflict_lane(
         ctx.work_db
             .active_merge_intent(&member.intent.work_item_id, &member.intent.pr_url),
         Ok(Some(_))
-    ) && matches!(
-        ctx.work_db.start_merge_conflict_resolution(
-            &member.intent.work_item_id,
-            &member.intent.pr_url,
-            if member.intent.target_branch.is_empty() {
-                "main"
-            } else {
-                &member.intent.target_branch
-            },
-        ),
-        Ok(true)
-    );
+    ) && boss_work_db::merge_conflict_handoff::start_resolution(
+        ctx.work_db,
+        &member.intent.work_item_id,
+        &member.intent.pr_url,
+        &boss_work_db::merge_conflict_handoff::ConflictEvidence {
+            confirmed: true,
+            base_branch: Some(&member.intent.target_branch),
+        },
+    )
+    .is_some();
     if projected_resolving {
-        let _ = ctx.work_db.end_conflict_deferral(
-            &member.intent.work_item_id,
-            crate::work::ConflictDeferralEnd::MergeRequested,
-        );
         ctx.publisher
             .publish_work_item_changed(
                 &member.product_id,
@@ -167,7 +161,11 @@ pub(super) async fn hand_eviction_to_conflict_lane(
                 "merge_conflict_resolution_requested",
             )
             .await;
-    } else {
+    } else if !ctx
+        .work_db
+        .merge_conflict_resolution_requested(&member.intent.work_item_id, &member.intent.pr_url)
+        .unwrap_or(false)
+    {
         snap_card_back_to_review(ctx, member, "trunk_queue_merge_failure", outcome).await;
     }
     let title = match colliding_pr {

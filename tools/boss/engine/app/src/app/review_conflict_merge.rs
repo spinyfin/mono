@@ -79,16 +79,17 @@ pub(super) async fn resume_trunk_conflict_resolution(
     // (and the parked submission it resumes) alone while the in-process guard
     // is held, and recovers it automatically if the engine restarts or the
     // task is cancelled.
-    let claim = match work_db.record_claimed_merge_intent(&work_item_id, &pr_url) {
-        Ok(intent) => Some(intent.id),
+    let (claim, claim_guard) = match boss_engine_runtime::merge_intent::record_parked_request_claim(
+        work_db,
+        &work_item_id,
+        &pr_url,
+    ) {
+        Ok((id, guard)) => (Some(id), Some(guard)),
         Err(err) => {
             tracing::warn!(%work_item_id, %pr_url, ?err, "merge_when_ready: could not record the standing merge request");
-            None
+            (None, None)
         }
     };
-    let claim_guard = claim
-        .as_ref()
-        .map(|id| boss_engine_runtime::merge_intent::track_parked_request_claim(id.clone()));
     if !reply_already_sent {
         send_response(
             sink,
@@ -187,23 +188,6 @@ async fn settle_parked_trunk_intent(
         );
         return true;
     }
-    // Show the card as resolving, with no error banner, before the conflict
-    // lane takes over; the queue poller keeps ownership of the resubmission.
-    let projected = boss_engine_runtime::merge_conflict_handoff::start_resolution(
-        work_db,
-        work_item_id,
-        pr_url,
-        &ConflictEvidence {
-            confirmed: true,
-            base_branch: probe.base_ref_name.as_deref(),
-        },
-    );
-    if projected.is_some() {
-        server_state
-            .publisher
-            .publish_work_item_changed(&product_id, work_item_id, "merge_conflict_resolution_requested")
-            .await;
-    }
     let candidate = boss_work_db::PendingMergeCheck {
         work_item_id: work_item_id.to_owned(),
         product_id,
@@ -235,6 +219,22 @@ pub(super) enum TrunkRefusalProbe {
     Conflict,
     Unsettled,
     NotConflict,
+}
+
+pub(super) fn refusal_may_be_mergeability(err: &boss_trunk_client::TrunkError) -> bool {
+    let boss_trunk_client::TrunkError::QueueUnavailable(body) = err else {
+        return false;
+    };
+    let body = body.to_ascii_lowercase();
+    [
+        "merge conflict",
+        "mergeability",
+        "not mergeable",
+        "cannot merge",
+        "could not merge",
+    ]
+    .iter()
+    .any(|phrase| body.contains(phrase))
 }
 
 /// Probe GitHub after a Trunk submission refusal to distinguish a conflict or

@@ -725,6 +725,7 @@ struct FakeDirectMergeExecutor {
     head_sha: String,
     /// When set, GitHub refuses the merge request with this message.
     refusal: Option<String>,
+    failure: Option<boss_engine_runtime::merge_when_ready::MergeFailure>,
 }
 
 impl FakeDirectMergeExecutor {
@@ -733,6 +734,14 @@ impl FakeDirectMergeExecutor {
             calls: std::sync::Mutex::new(Vec::new()),
             head_sha: head_sha.to_owned(),
             refusal: None,
+            failure: None,
+        }
+    }
+
+    fn failing(failure: boss_engine_runtime::merge_when_ready::MergeFailure) -> Self {
+        Self {
+            failure: Some(failure),
+            ..Self::returning("unused-head")
         }
     }
 
@@ -754,6 +763,9 @@ impl Default for FakeDirectMergeExecutor {
 impl boss_engine_runtime::merge_when_ready::DirectMergeExecutor for FakeDirectMergeExecutor {
     async fn execute(&self, pr_url: &str) -> anyhow::Result<boss_engine_runtime::merge_when_ready::DirectMergeSuccess> {
         self.calls.lock().unwrap().push(pr_url.to_owned());
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone().into());
+        }
         if let Some(message) = &self.refusal {
             anyhow::bail!("{message}");
         }

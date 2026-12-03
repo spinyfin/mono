@@ -966,6 +966,7 @@ pub use gatekeeper_mutations::GatekeeperMutationResult;
 mod gatekeeper_resolution;
 mod github_api_usage_db;
 mod github_merge_intents;
+pub mod merge_conflict_handoff;
 mod merge_conflict_merging;
 mod schema_gatekeeper;
 mod schema_gatekeeper_guard;

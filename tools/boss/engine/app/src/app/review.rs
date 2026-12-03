@@ -8,7 +8,7 @@
 use super::review_ci_rebase::surface_ci_rebase_card_detail;
 use super::review_conflict_merge::{
     ConflictEvidence, TrunkRefusalProbe, handle_blocked_conflict_merge, is_parked_for_conflict, refusal_conflict_probe,
-    resume_trunk_conflict_resolution, start_conflict_resolution_for_merge,
+    refusal_may_be_mergeability, resume_trunk_conflict_resolution, start_conflict_resolution_for_merge,
 };
 use super::*;
 
@@ -667,14 +667,13 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                         .map(|u| u.head_sha.as_str())
                 })
                 .expect("typed waiting or unsettled result");
-            let _ = work_db.forget_confirmed_merge_revisions(&confirmation);
             waiting::accept(
                 &work_db,
                 publisher.as_ref(),
                 &event_bus,
                 (&product_id, &work_item_id, &pr_url),
                 (&sink, &request_id),
-                head_sha,
+                (head_sha, &confirmation),
                 reply_already_sent,
             )
             .await;
@@ -1175,16 +1174,16 @@ pub(super) async fn handle_trunk_queue_merge(
                     boss_trunk_client::TrunkError::Auth(_) | boss_trunk_client::TrunkError::Transport(_)
                 ) {
                     let probe_verdict = refusal_conflict_probe(&server_state_for_submit, &pr_url).await;
-                    if matches!(
-                        probe_verdict,
-                        TrunkRefusalProbe::Conflict | TrunkRefusalProbe::Unsettled
-                    ) && matches!(
-                        work_db.record_trunk_merge_intent_state(
-                            &intent.id,
-                            boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
-                        ),
-                        Ok(true)
-                    ) {
+                    if (probe_verdict == TrunkRefusalProbe::Conflict
+                        || (probe_verdict == TrunkRefusalProbe::Unsettled && refusal_may_be_mergeability(&err)))
+                        && matches!(
+                            work_db.record_trunk_merge_intent_state(
+                                &intent.id,
+                                boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
+                            ),
+                            Ok(true)
+                        )
+                    {
                         record_after_rebase(&work_db, &work_item_id, &pr_url, after_rebase.as_ref());
                         tracing::info!(
                             %work_item_id,
