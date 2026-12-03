@@ -13,7 +13,8 @@ mod envelope;
 pub use envelope::{FrontendEventEnvelope, FrontendRequestEnvelope, TaskListQuery, UnpopulatePreservedTask};
 
 mod requests;
-pub use requests::FrontendRequest;
+mod frontend_request;
+pub use frontend_request::FrontendRequest;
 
 mod coordinator_chat;
 pub use coordinator_chat::{
