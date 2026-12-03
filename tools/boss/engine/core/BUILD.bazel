@@ -112,13 +112,10 @@ rust_binary(
     ] + all_crate_deps(normal = True),
 )
 
-# engine_lib_test is ONE rust_test with native Bazel sharding
-# (shard_count = 12), enabled by the rules_rust#3774 backport patch in
-# //third_party/patches (see MODULE.bazel single_version_override). One
-# cfg(test) compile of the crate + 12 parallel shard executions, vs the
-# previous layout's 4 filter-partitioned rust_test targets = 4 full compiles.
-# See docs/investigations/rust-test-sharding-engine-lib-test.md for
-# the correctness gate and before/after measurements this adoption is based on.
+# engine_lib_test compiles once and runs in 12 native Bazel shards.
+# MODULE.bazel applies rules_rs-rules_rust-test-wrapper.patch through
+# rules_rust.patch(...); tools/test-sandbox:test_filter_guard_test verifies
+# exact partition coverage and shard-status acknowledgement.
 #
 # size = "small" / timeout = "moderate" (300 s):
 #   linux-amd64 CI runners run ~6-7x slower than macOS dev boxes, so the

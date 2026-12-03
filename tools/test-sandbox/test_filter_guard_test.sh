@@ -33,6 +33,7 @@ if [[ ! -x "${runfiles_root}/${wrapper_rel}" ]]; then
 fi
 
 failures=0
+shard_total=4
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -97,6 +98,8 @@ elif [[ "$(passed_count "${out}")" != "5" ]]; then
 ${out}"
 fi
 
+inventory="$(ran_tests "${out}")"
+
 # --- Case 2: TESTBRIDGE_TEST_ONLY restricts the run. -------------------------
 # This is the whole point: before the patch this ran all 5 and reported PASSED.
 rm -f "${shard_status_file}"
@@ -129,34 +132,31 @@ ${out}"
 fi
 
 # --- Case 4: sharding still partitions the suite. ----------------------------
-rm -f "${shard_status_file}"
-run_wrapper "" 0 2
-shard0_status=${status}
-shard0="$(ran_tests "${out}")"
-shard0_out="${out}"
-if [[ ! -e "${shard_status_file}" ]]; then
-  fail "wrapper must touch TEST_SHARD_STATUS_FILE to advertise sharding support"
-fi
-
-run_wrapper "" 1 2
-shard1_status=${status}
-shard1="$(ran_tests "${out}")"
-shard1_out="${out}"
-
-if [[ ${shard0_status} -ne 0 || ${shard1_status} -ne 0 ]]; then
-  fail "sharded runs exited ${shard0_status}/${shard1_status}; expected 0/0. Output:
-${shard0_out}
-${shard1_out}"
-else
-  union="$(printf '%s\n%s\n' "${shard0}" "${shard1}" | grep -c . || true)"
-  distinct="$(printf '%s\n%s\n' "${shard0}" "${shard1}" | sort -u | grep -c . || true)"
-  if [[ "${union}" != "5" || "${distinct}" != "5" ]]; then
-    fail "2 shards must together run all 5 tests exactly once (union=${union}, distinct=${distinct}):
-shard 0:
-${shard0}
-shard 1:
-${shard1}"
+all_shards="${TEST_TMPDIR}/all_shards"
+: > "${all_shards}"
+for ((index = 0; index < shard_total; index++)); do
+  rm -f "${shard_status_file}"
+  run_wrapper "" "${index}" "${shard_total}"
+  if [[ ${status} -ne 0 ]]; then
+    fail "shard ${index} exited ${status}: ${out}"
   fi
+  if [[ ! -e "${shard_status_file}" ]]; then
+    fail "shard ${index} must acknowledge TEST_SHARD_STATUS_FILE"
+  fi
+  names="$(ran_tests "${out}")"
+  if [[ -z "${names}" || "${names}" == "${inventory}" ]]; then
+    fail "shard ${index} did not split the inventory: ${out}"
+  fi
+  printf "%s\n" "${names}" >> "${all_shards}"
+  printf "shard %s: %s\n" "${index}" "${names}"
+done
+actual="$(sort "${all_shards}")"
+if [[ "${actual}" != "${inventory}" ]]; then
+  fail "shards must cover the unsharded inventory exactly once.
+Expected:
+${inventory}
+Actual (including duplicates):
+${actual}"
 fi
 
 # --- Case 5: filter and sharding compose. ------------------------------------
