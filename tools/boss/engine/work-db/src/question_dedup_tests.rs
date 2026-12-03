@@ -1363,3 +1363,95 @@ fn mixed_progression_and_worker_participants_keep_own_restart_paths_in_both_orde
         assert!(!prog_after.autostart, "progression item must keep autostart=false");
     }
 }
+
+#[test]
+fn related_listing_omits_questions_the_matcher_refuses() {
+    let (_dir, db) = open_test_db();
+    let product = db
+        .create_product(
+            CreateProductInput::builder()
+                .name("mono")
+                .repo_remote_url("https://github.com/spinyfin/mono")
+                .build(),
+        )
+        .unwrap();
+    let parent = create_parent_chore(&db, &product.id, "PR", "https://github.com/spinyfin/mono/pull/4034");
+    let (first, first_run) = seed_revision_with_exec(&db, &product.id, &parent.id, "First");
+    let (second, _second_run) = seed_revision_with_exec(&db, &product.id, &parent.id, "Second");
+    let q = yes_no_question("Copy sandbox.sh onto the four Linux build hosts?");
+    submit_run_done_proposal(
+        &db,
+        &first,
+        &first_run,
+        boss_protocol::RunDoneOutcome::Blocked,
+        Some(q.clone()),
+        "first",
+    );
+    db.record_worker_awaiting_operator_answer(&first_run, "blocked", &q)
+        .unwrap();
+    assert_eq!(db.list_related_open_questions(&second).unwrap().len(), 1);
+    // The asker's own question is never offered back to it.
+    assert!(db.list_related_open_questions(&first).unwrap().is_empty());
+    // A candidate whose proposal binds board actions is never shareable.
+    {
+        let conn = db.connect().unwrap();
+        let proposal_id: String = conn
+            .query_row("SELECT proposal_id FROM operator_questions", [], |row| row.get(0))
+            .unwrap();
+        let action = boss_protocol::OwnerAction::parse(&format!("set-priority {first} high")).unwrap();
+        let mut payload = super::question_dedup::proposal_payload(&conn, &proposal_id).unwrap();
+        payload["answer_actions"] = serde_json::json!([{"answer": "yes", "action": action}]);
+        conn.execute(
+            "UPDATE worker_proposals SET payload_json = ?2 WHERE id = ?1",
+            params![proposal_id, payload.to_string()],
+        )
+        .unwrap();
+    }
+    assert!(db.list_related_open_questions(&second).unwrap().is_empty());
+}
+
+#[test]
+fn legacy_link_with_bound_actions_never_runs_them_when_the_shared_question_is_answered() {
+    let (_dir, db) = open_test_db();
+    let product = db
+        .create_product(
+            CreateProductInput::builder()
+                .name("mono")
+                .repo_remote_url("https://github.com/spinyfin/mono")
+                .build(),
+        )
+        .unwrap();
+    let parent = create_parent_chore(&db, &product.id, "PR", "https://github.com/spinyfin/mono/pull/4034");
+    let (first, first_run) = seed_revision_with_exec(&db, &product.id, &parent.id, "First");
+    let (second, second_run) = seed_revision_with_exec(&db, &product.id, &parent.id, "Second");
+    let q = yes_no_question("Copy sandbox.sh onto the four Linux build hosts?");
+    for (item, run) in [(&first, &first_run), (&second, &second_run)] {
+        submit_run_done_proposal(
+            &db,
+            item,
+            run,
+            boss_protocol::RunDoneOutcome::Blocked,
+            Some(q.clone()),
+            "k",
+        );
+        db.record_worker_awaiting_operator_answer(run, "blocked", &q).unwrap();
+    }
+    assert_eq!(open_link_count(&db), 1);
+    // Reshape the link as one created before action-bearing proposals were refused.
+    let conn = db.connect().unwrap();
+    let proposal_id: String = conn
+        .query_row("SELECT proposal_id FROM operator_question_links", [], |row| row.get(0))
+        .unwrap();
+    let action = boss_protocol::OwnerAction::parse(&format!("set-priority {second} high")).unwrap();
+    let mut payload = super::question_dedup::proposal_payload(&conn, &proposal_id).unwrap();
+    payload["answer_actions"] = serde_json::json!([{"answer": "yes", "action": action}]);
+    conn.execute(
+        "UPDATE worker_proposals SET payload_json = ?2 WHERE id = ?1",
+        params![proposal_id, payload.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    db.answer_operator_question(&first, OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    assert_eq!(task_row(&db, &second).priority, "medium");
+}

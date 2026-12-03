@@ -64,7 +64,9 @@ pub fn gather_progression_brief(db: &WorkDb, work_item_id: &str) -> Result<Progr
     for id in &chain_ids {
         questions.extend(db.list_operator_questions(id).context("load operator questions")?);
     }
+    let mut reusable_question_ids = Vec::new();
     for question in db.list_related_open_questions(work_item_id)? {
+        reusable_question_ids.push(question.question.id.clone());
         if !questions.iter().any(|q| q.question.id == question.question.id) {
             questions.push(question);
         }
@@ -162,6 +164,7 @@ pub fn gather_progression_brief(db: &WorkDb, work_item_id: &str) -> Result<Progr
         other_pr_ci,
         attentions,
         questions,
+        reusable_question_ids,
         prior_progression,
         fingerprint,
         budget,

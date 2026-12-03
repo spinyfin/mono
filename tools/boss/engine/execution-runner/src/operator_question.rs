@@ -31,4 +31,30 @@ An answer is a decision, never a board chore for the repo owner. Do not ask them
   Recommendation: I recommend Yes because copying `sandbox.sh` unblocks CI without reverting the fix.
 
 Before submitting, read only Context, Question, the two options (Yes and No), and Recommendation. Can someone who has never seen the work decide what each button will do? If not, rewrite those parts yourself. This writing contract does not change when a question is warranted or grant permission to bypass checks.
+
+When your run prompt lists "Open owner questions on this PR or parent chain", another run already asked the owner something. If your blocker is the same decision, do not word a new question: pass `--same-as <id>` with the listed `oq_...` id on `propose done` and keep the answer options compatible with the listed ones. Your run then waits on that existing card. Only listed questions can be reused; a question that binds board actions, or one you asked yourself, cannot.
 "#;
+
+/// Prompt section listing open owner questions on the same PR or parent chain
+/// that this run may reuse with `--same-as`. Empty when there are none.
+pub(crate) fn related_open_questions_block(questions: &[boss_protocol::OperatorQuestionRecord]) -> String {
+    if questions.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n\n## Open owner questions on this PR or parent chain\n\n\
+         If your blocker is the same decision as one of these, pass `--same-as <id>` on `propose done` \
+         instead of asking a new question.\n",
+    );
+    for record in questions {
+        let q = &record.question;
+        out.push_str(&format!(
+            "\n- `{id}` ({answer_type:?}): {text}\n  explanation: {explanation}\n",
+            id = q.id,
+            answer_type = q.answer_type,
+            text = q.text,
+            explanation = q.explanation.replace('\n', " "),
+        ));
+    }
+    out
+}

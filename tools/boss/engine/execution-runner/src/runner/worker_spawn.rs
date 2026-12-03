@@ -11,6 +11,8 @@ mod experiment_arm_tests;
 #[cfg(test)]
 mod post_merge_slim_tests;
 #[cfg(test)]
+mod related_questions_tests;
+#[cfg(test)]
 #[path = "worker_spawn/tests.rs"]
 mod tests;
 #[cfg(test)]
@@ -1758,6 +1760,22 @@ pub async fn compose_worker_spawn(
                 tracing::warn!(%error, "Could not load advisory revision conflict notice");
                 String::new()
             })
+        )
+    } else {
+        prompt_text
+    };
+    let prompt_text = if crate::worker_setup::worker_kind_for_execution(&execution.kind)
+        == crate::worker_setup::WorkerKind::Standard
+    {
+        let related = work_db
+            .list_related_open_questions(&execution.work_item_id)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "Could not load related open owner questions");
+                Vec::new()
+            });
+        format!(
+            "{prompt_text}{}",
+            crate::operator_question::related_open_questions_block(&related)
         )
     } else {
         prompt_text

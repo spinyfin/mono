@@ -494,6 +494,41 @@ pub(super) fn find_matching_open_question(
     {
         return Ok(None);
     }
+    for (oq_id, candidate_q) in shareable_open_candidates(conn, asking_task)? {
+        if same_as.is_some_and(|id| id != oq_id) {
+            continue;
+        }
+        // A board action is authorized on its own card. Even equal actions can
+        // have different execution scopes, so only action-free questions share.
+        if incoming_has_actions {
+            continue;
+        }
+        let mut incoming = question.clone();
+        if same_as.is_some() {
+            // Explicit reuse establishes the cause; answer semantics must still match.
+            incoming.text.clone_from(&candidate_q.text);
+        }
+        if same_blocking_cause(&candidate_q, &incoming) {
+            return Ok(Some(oq_id));
+        }
+    }
+    anyhow::ensure!(
+        same_as.is_none(),
+        "the named question is not an open, compatible, action-free question on the same PR or parent chain"
+    );
+    Ok(None)
+}
+
+/// Open owner questions on other items of the same PR or parent chain that
+/// the matcher is willing to share: action-free, not engine-filed per-item
+/// questions (finding confirmation, conflict mismatch, progression ladder,
+/// scope gate), and never the asker's own. Both the matcher and the
+/// `--same-as` discovery listing use this, so a hinted id is never refused
+/// for a structural reason.
+fn shareable_open_candidates(conn: &Connection, asking_task: &Task) -> Result<Vec<(String, OperatorQuestion)>> {
+    if crate::review_scope_gate::is_scope_gate_item(asking_task) {
+        return Ok(Vec::new());
+    }
     let asking_root_id = crate::chain_helpers::chain_root(conn, &asking_task.id)?;
     let asking_pr_url = effective_pr_url(conn, asking_task, &asking_root_id)?;
     let mut stmt = conn.prepare(
@@ -515,13 +550,9 @@ pub(super) fn find_matching_open_question(
         collect_rows(stmt.query_map(params![asking_task.id, asking_task.product_id], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?)?;
+    let mut shareable = Vec::new();
     for (oq_id, candidate_item_id, question_json, candidate_proposal) in candidates {
-        if same_as.is_some_and(|id| id != oq_id) {
-            continue;
-        }
-        // A board action is authorized on its own card. Even equal actions can
-        // have different execution scopes, so only action-free questions share.
-        if incoming_has_actions || has_bound_actions(&proposal_payload(conn, &candidate_proposal)?)? {
+        if has_bound_actions(&proposal_payload(conn, &candidate_proposal)?)? {
             continue;
         }
         let Ok(candidate_q) = serde_json::from_str::<OperatorQuestion>(&question_json) else {
@@ -540,35 +571,19 @@ pub(super) fn find_matching_open_question(
             continue;
         }
         let candidate_root_id = crate::chain_helpers::chain_root(conn, &candidate_task.id)?;
-        let same_parent = candidate_root_id == asking_root_id;
-        let same_pr = if same_parent {
-            true
-        } else {
-            match (
+        let in_scope = candidate_root_id == asking_root_id
+            || match (
                 asking_pr_url.as_deref(),
                 effective_pr_url(conn, &candidate_task, &candidate_root_id)?,
             ) {
                 (Some(a), Some(b)) => boss_github::pr_url::same_pr(a, &b),
                 _ => false,
-            }
-        };
-        if !same_parent && !same_pr {
-            continue;
-        }
-        let mut incoming = question.clone();
-        if same_as.is_some() {
-            // Explicit reuse establishes the cause; answer semantics must still match.
-            incoming.text.clone_from(&candidate_q.text);
-        }
-        if same_blocking_cause(&candidate_q, &incoming) {
-            return Ok(Some(oq_id));
+            };
+        if in_scope {
+            shareable.push((oq_id, candidate_q));
         }
     }
-    anyhow::ensure!(
-        same_as.is_none(),
-        "the named question is not an open, compatible, action-free question on the same PR or parent chain"
-    );
-    Ok(None)
+    Ok(shareable)
 }
 
 pub(super) fn proposal_payload(conn: &Connection, id: &str) -> Result<serde_json::Value> {
@@ -592,35 +607,19 @@ fn has_bound_actions(payload: &serde_json::Value) -> Result<bool> {
 }
 
 impl WorkDb {
-    /// Open owner questions in the same product and PR or parent chain, for
-    /// askers to deliberately reuse with `--same-as` instead of rewording them.
+    /// Open owner questions in the same product and PR or parent chain that
+    /// askers can deliberately reuse with `--same-as` instead of rewording
+    /// them. Only questions the matcher would accept are listed.
     pub fn list_related_open_questions(&self, item: &str) -> Result<Vec<OperatorQuestionRecord>> {
         let conn = self.connect()?;
         let task = query_task(&conn, item)?.context("asking item missing")?;
-        let root = crate::chain_helpers::chain_root(&conn, item)?;
-        let pr = effective_pr_url(&conn, &task, &root)?;
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT t.id FROM tasks t JOIN operator_questions q ON q.work_item_id = t.id
-             WHERE t.product_id = ?1 AND t.deleted_at IS NULL AND q.status = 'open'",
-        )?;
-        let ids: Vec<String> = collect_rows(stmt.query_map([&task.product_id], |row| row.get(0))?)?;
-        let mut questions_stmt = conn.prepare(&format!(
-            "{} WHERE work_item_id = ?1 AND status = 'open' ORDER BY created_at, id",
+        let mut stmt = conn.prepare(&format!(
+            "{} WHERE id = ?1 AND status = 'open'",
             crate::mappers::OPERATOR_QUESTION_RECORD_SELECT,
         ))?;
         let mut questions = Vec::new();
-        for id in ids {
-            let candidate = query_task(&conn, &id)?.context("question owner missing")?;
-            let candidate_root = crate::chain_helpers::chain_root(&conn, &id)?;
-            let candidate_pr = effective_pr_url(&conn, &candidate, &candidate_root)?;
-            if root == candidate_root
-                || matches!((pr.as_deref(), candidate_pr.as_deref()),
-                (Some(a), Some(b)) if boss_github::pr_url::same_pr(a, b))
-            {
-                questions.extend(collect_rows(
-                    questions_stmt.query_map([&id], crate::mappers::map_question)?,
-                )?);
-            }
+        for (id, _) in shareable_open_candidates(&conn, &task)? {
+            questions.extend(collect_rows(stmt.query_map([&id], crate::mappers::map_question)?)?);
         }
         Ok(questions)
     }
@@ -934,20 +933,25 @@ pub(super) fn apply_item_answer_in_tx(
         (answer, answer_type) => anyhow::bail!("unhandled operator answer {answer:?} for {answer_type:?}"),
     }
     // A board change bound to the chosen answer is made here, or the answer is refused.
-    let bound = crate::answer_actions::apply_bound_in_tx(
-        db,
-        pending,
-        tx,
-        crate::answer_actions::BoundAnswerInput {
-            task,
-            question,
-            proposal_id,
-            answer: ctx.chosen,
-            actor: ctx.actor,
-        },
-    )?;
-    effect.touched_work_item_ids.extend(bound.touched);
-    effect.stopped_execution_ids.extend(bound.stopped_executions);
+    // Only the canonical card carries the authorization the owner saw; a linked
+    // item (including a link opened before linking refused action-bearing
+    // proposals) never runs its own actions off someone else's answer.
+    if ctx.is_canonical {
+        let bound = crate::answer_actions::apply_bound_in_tx(
+            db,
+            pending,
+            tx,
+            crate::answer_actions::BoundAnswerInput {
+                task,
+                question,
+                proposal_id,
+                answer: ctx.chosen,
+                actor: ctx.actor,
+            },
+        )?;
+        effect.touched_work_item_ids.extend(bound.touched);
+        effect.stopped_execution_ids.extend(bound.stopped_executions);
+    }
 
     if let Some(reason) = archive_reason {
         anyhow::ensure!(

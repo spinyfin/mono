@@ -520,7 +520,9 @@ fn render_questions(out: &mut String, packet: &ProgressionBriefPacket) {
             status = question.status,
             text = question.question.text,
         ));
-        if question.status == OperatorQuestionStatus::Open {
+        if question.status == OperatorQuestionStatus::Open
+            && packet.reusable_question_ids.contains(&question.question.id)
+        {
             out.push_str(&format!(
                 "  To reuse this blocking cause, pass `--same-as {}` with compatible answer options and no bound board actions. The engine rechecks scope and liveness.\n  answer type: {:?}\n  explanation: {}\n",
                 question.question.id, question.question.answer_type, question.question.explanation,
