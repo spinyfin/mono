@@ -816,6 +816,7 @@ name = "boss-engine-codex-hook-trust"
 version = "0.1.0"
 dependencies = [
  "bon",
+ "process-runner",
  "serde",
  "serde_json",
  "sha2",

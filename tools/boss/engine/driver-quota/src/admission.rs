@@ -77,6 +77,15 @@ fn windows(values: impl IntoIterator<Item = Option<(f64, Option<i64>)>>) -> Admi
 }
 
 /// Require complete plan evidence, including any individual spending cap.
+///
+/// The `"codex"` plan group (`applies_to_dispatch == true`: `codex:primary`,
+/// `codex:secondary`, and any `codex:individual` spending cap) always gates
+/// admission. Any non-plan metered limit group (`limitId != "codex"`) is
+/// model-specific and gates admission only when its `limitId` or `limitName`
+/// matches `model` (ASCII case-insensitive); when one matches, its `primary`
+/// and `secondary` windows (plus any individual cap) are also required.
+/// Models with no dedicated metered limit group are governed by the complete
+/// `"codex"` plan windows.
 pub fn codex(value: &Value, model: &str) -> AdmissionOutcome {
     use boss_protocol::{DriverQuotaFailureKind, DriverQuotaOutcome};
     let reading = match crate::windows::codex(value) {
@@ -87,10 +96,15 @@ pub fn codex(value: &Value, model: &str) -> AdmissionOutcome {
         } => return AdmissionOutcome::Failed(AdmissionFailure::Authentication),
         _ => return unknown(),
     };
-    // Only explicit provider model identities are safe to match. Unknown aliases
-    // and absent model tables fail closed instead of guessing a plan mapping.
     let relevant = |w: &&boss_protocol::DriverQuotaLimit| {
-        w.id.rsplit_once(':').is_some_and(|(id, _)| id == model) || w.model_group.as_deref() == Some(model)
+        !w.applies_to_dispatch
+            && (w
+                .id
+                .rsplit_once(':')
+                .is_some_and(|(id, _)| id.eq_ignore_ascii_case(model))
+                || w.model_group
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(model)))
     };
     let mut required = vec!["codex:primary".to_owned(), "codex:secondary".to_owned()];
     let groups: std::collections::BTreeSet<_> = reading
@@ -108,11 +122,7 @@ pub fn codex(value: &Value, model: &str) -> AdmissionOutcome {
         .filter(|w| w.applies_to_dispatch || relevant(w))
         .cloned()
         .collect();
-    let mut result = complete(&selected, &required.iter().map(String::as_str).collect::<Vec<_>>());
-    if groups.is_empty() && result == AdmissionOutcome::Verified {
-        result = unknown();
-    }
-    result
+    complete(&selected, &required.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 /// Gemini admission uses the shared provider window parser.

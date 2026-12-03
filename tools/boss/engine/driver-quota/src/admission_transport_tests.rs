@@ -251,12 +251,33 @@ async fn claude_transport_maps_provider_errors_and_missing_program() {
 }
 
 #[tokio::test]
+async fn codex_transport_verifies_healthy_plan_for_real_model_slug() {
+    let dir = FixtureDir::new();
+    let program = dir.script(r#"
+read -r initialize
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r request
+printf '%s\n' '{"id":2,"result":{"rateLimits":{"limitId":"codex","limitName":"Codex","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1800000000},"secondary":{"usedPercent":26,"windowDurationMins":10080,"resetsAt":1800100000}},"rateLimitsByLimitId":{"codex":{"limitId":"codex","limitName":"Codex","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1800000000},"secondary":{"usedPercent":26,"windowDurationMins":10080,"resetsAt":1800100000}}}}}'
+"#);
+    let report = CodexQuotaProbe::with_program(&program)
+        .probe_admission("gpt-5.6-terra")
+        .await;
+    assert_eq!(report.outcome, AdmissionOutcome::Verified);
+    assert_eq!(report.requests, 1);
+}
+
+#[tokio::test]
 async fn codex_transport_maps_auth_malformed_exit_missing_and_timeout() {
     let dir = FixtureDir::new();
     for (reply, expected) in [
         (
             r#"{"id":2,"error":{"code":-32000,"message":"Not Authenticated"}}"#,
             AdmissionFailure::Authentication,
+        ),
+        (
+            r#"{"id":2,"error":{"code":-32000,"message":"error sending request: connection refused"}}"#,
+            AdmissionFailure::Network,
         ),
         (
             r#"{"id":2,"error":{"code":-32000,"message":"author unavailable"}}"#,
@@ -283,7 +304,7 @@ async fn codex_transport_maps_auth_malformed_exit_missing_and_timeout() {
             .probe_admission("test-model")
             .await
             .outcome,
-        AdmissionOutcome::Failed(AdmissionFailure::Network)
+        AdmissionOutcome::Failed(AdmissionFailure::Unknown)
     );
     assert_eq!(
         CodexQuotaProbe::with_program(dir.0.join("missing"))

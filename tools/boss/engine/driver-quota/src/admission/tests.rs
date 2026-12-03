@@ -161,17 +161,50 @@ fn codex_only_relevant_model_groups_gate_admission() {
         codex(&value, "test-model"),
         AdmissionOutcome::Exhausted { .. }
     ));
-    assert_eq!(codex(&value, "unmapped"), unknown());
+    // An unrelated model-specific limit does not block models governed by the
+    // healthy `codex` plan.
+    assert_eq!(codex(&value, "gpt-5.6-terra"), AdmissionOutcome::Verified);
     value["rateLimitsByLimitId"]["unrelated"] = value["rateLimitsByLimitId"]["test-model"].take();
     value["rateLimitsByLimitId"]
         .as_object_mut()
         .unwrap()
         .remove("test-model");
-    assert_eq!(codex(&value, "test-model"), unknown());
+    assert_eq!(codex(&value, "test-model"), AdmissionOutcome::Verified);
     value["rateLimitsByLimitId"]["test-model"] = codex_fixture()["rateLimitsByLimitId"]["test-model"].clone();
     assert_eq!(codex(&value, "test-model"), AdmissionOutcome::Verified);
     value["rateLimitsByLimitId"]["test-model"]["secondary"] = Value::Null;
     assert_eq!(codex(&value, "test-model"), unknown());
+}
+
+#[test]
+fn codex_realistic_plan_response_verifies_real_model_slugs() {
+    let plan = json!({
+        "limitId": "codex",
+        "limitName": "Codex",
+        "primary": {"usedPercent": 12, "windowDurationMins": 300, "resetsAt": 1800000000},
+        "secondary": {"usedPercent": 26, "windowDurationMins": 10080, "resetsAt": 1800100000}
+    });
+    let mut value = json!({
+        "rateLimits": plan,
+        "rateLimitsByLimitId": {
+            "codex": plan
+        }
+    });
+    assert_eq!(codex(&value, "gpt-5.6-terra"), AdmissionOutcome::Verified);
+    assert_eq!(codex(&value, "gpt-5.5"), AdmissionOutcome::Verified);
+
+    value["rateLimits"]["individualLimit"] = json!({"remainingPercent": 40, "resetsAt": 1800200000});
+    value["rateLimitsByLimitId"]["codex"]["individualLimit"] = value["rateLimits"]["individualLimit"].clone();
+    assert_eq!(codex(&value, "gpt-5.6-terra"), AdmissionOutcome::Verified);
+
+    value["rateLimits"]["individualLimit"]["remainingPercent"] = json!(0);
+    value["rateLimitsByLimitId"]["codex"]["individualLimit"]["remainingPercent"] = json!(0);
+    assert_eq!(
+        codex(&value, "gpt-5.6-terra"),
+        AdmissionOutcome::Exhausted {
+            resets_at_epoch_s: Some(1800200000)
+        }
+    );
 }
 
 #[test]
