@@ -741,7 +741,13 @@ fn with_driver_pacing(
     mut snapshot: boss_protocol::DriverQuotaSnapshot,
 ) -> boss_protocol::DriverQuotaSnapshot {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    snapshot.pacing = work_db.driver_pacing_snapshot(now).unwrap_or_default();
+    snapshot.pacing = match work_db.driver_pacing_snapshot(now) {
+        Ok(pacing) => pacing,
+        Err(err) => {
+            tracing::warn!(?err, "could not load driver pacing for quota snapshot");
+            Vec::new()
+        }
+    };
     snapshot
 }
 

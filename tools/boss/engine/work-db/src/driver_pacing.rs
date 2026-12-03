@@ -9,8 +9,8 @@ use boss_engine_driver_pacing::{
     projection_anchor_epoch_s, short_window_minutes, update_stored_short_window,
 };
 use boss_protocol::{
-    DRIVER_QUOTA_ORDER, DRIVER_SLUG_CODEX, DriverModelGroupPacing, DriverPacingOverride, DriverPacingStatus,
-    DriverQuotaLimit, DriverTrafficSplit,
+    DRIVER_QUOTA_ORDER, DriverModelGroupPacing, DriverPacingOverride, DriverPacingStatus, DriverQuotaLimit,
+    DriverTrafficSplit,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -210,21 +210,21 @@ fn normalise_run_net_tokens(
     if usage_unavailable.is_some() {
         return None;
     }
-    let input = u64::try_from(input?).ok()?;
-    let output = u64::try_from(output?).ok()?;
-    let cache_creation = cache_creation.and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
-    let cache_read = cache_read.and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
-    // Codex reports `input_tokens` inclusive of `cache_read_tokens`.
-    let net_input = if driver == DRIVER_SLUG_CODEX {
-        input.saturating_sub(cache_read)
-    } else {
-        input
-    };
+    let tokens = boss_usage_report::normalise_run_tokens(
+        Some(driver),
+        boss_usage_report::RunTokens {
+            input,
+            output,
+            cache_creation,
+            cache_read,
+        },
+    );
     Some(
-        net_input
-            .saturating_add(cache_creation)
-            .saturating_add(cache_read)
-            .saturating_add(output),
+        u64::try_from(tokens.input?)
+            .ok()?
+            .saturating_add(u64::try_from(tokens.output?).ok()?)
+            .saturating_add(u64::try_from(tokens.cache_creation.unwrap_or(0)).ok()?)
+            .saturating_add(u64::try_from(tokens.cache_read.unwrap_or(0)).ok()?),
     )
 }
 
@@ -251,7 +251,15 @@ struct ExecutionUsageAccum {
 
 fn load_recent_execution_usage(conn: &Connection, since_epoch_s: i64, now: i64) -> Result<Vec<ExecutionUsageAccum>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT we.id,
+        "WITH recent_executions AS MATERIALIZED (
+            SELECT * FROM work_executions INDEXED BY work_executions_finished_at_idx
+             WHERE CAST(finished_at AS INTEGER) >= ?1
+               AND CAST(finished_at AS INTEGER) <= ?2
+               AND started_at IS NOT NULL
+             ORDER BY CAST(finished_at AS INTEGER) DESC, id
+             LIMIT ?3
+         )
+         SELECT we.id,
                 COALESCE(we.driver, edd.driver),
                 COALESCE(we.model, wr.model, edd.model),
                 CAST(we.started_at AS INTEGER),
@@ -262,14 +270,13 @@ fn load_recent_execution_usage(conn: &Connection, since_epoch_s: i64, now: i64) 
                 wr.cache_read_tokens,
                 wr.rounds,
                 wr.usage_unavailable
-           FROM work_executions we INDEXED BY work_executions_finished_at_idx
+           FROM recent_executions we
            CROSS JOIN work_runs wr INDEXED BY work_runs_execution_idx ON wr.execution_id = we.id
            LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
           WHERE CAST(we.finished_at AS INTEGER) >= ?1
             AND CAST(we.finished_at AS INTEGER) <= ?2
             AND we.started_at IS NOT NULL
-          ORDER BY CAST(we.finished_at AS INTEGER) DESC
-          LIMIT ?3",
+          ORDER BY CAST(we.finished_at AS INTEGER) DESC",
     )?;
     let rows = stmt.query_map(params![since_epoch_s, now, RUN_HISTORY_MAX_EXECUTIONS], |row| {
         Ok((
@@ -806,7 +813,7 @@ impl WorkDb {
         driver_pacing_statuses_conn(&conn, now, true)
     }
 
-    /// Persist or clear the operator concurrency-pacing override for `driver`,
+    /// Persist or clear the manual concurrency-pacing override for `driver`,
     /// refreshing waiting executions when capacity opens.
     pub fn set_driver_pacing_override(
         &self,
@@ -894,6 +901,51 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn history_limit_keeps_every_run_of_boundary_execution() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE work_executions (
+            id TEXT PRIMARY KEY, driver TEXT, model TEXT, started_at TEXT, finished_at TEXT);
+            CREATE INDEX work_executions_finished_at_idx ON work_executions(CAST(finished_at AS INTEGER));
+            CREATE TABLE work_runs (execution_id TEXT, model TEXT, input_tokens INTEGER,
+                output_tokens INTEGER, cache_creation_tokens INTEGER, cache_read_tokens INTEGER,
+                rounds INTEGER, usage_unavailable TEXT);
+            CREATE INDEX work_runs_execution_idx ON work_runs(execution_id);
+            CREATE TABLE execution_driver_decisions (execution_id TEXT, driver TEXT, model TEXT);",
+        )
+        .unwrap();
+        for i in 0..=super::RUN_HISTORY_MAX_EXECUTIONS {
+            conn.execute(
+                "INSERT INTO work_executions VALUES (?1, 'codex', 'gpt-sol', '0', ?2)",
+                rusqlite::params![format!("exec-{i}"), (i + 3600).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO work_runs VALUES (?1, NULL, 100, 10, 0, 80, 2, NULL)",
+                [format!("exec-{i}")],
+            )
+            .unwrap();
+        }
+        // The oldest included execution has two runs; the older execution is excluded.
+        conn.execute(
+            "INSERT INTO work_runs VALUES ('exec-1', NULL, 200, 20, 0, 160, 3, 'missing')",
+            [],
+        )
+        .unwrap();
+        let history = super::load_recent_execution_usage(&conn, 0, 10000).unwrap();
+        assert_eq!(history.len(), super::RUN_HISTORY_MAX_EXECUTIONS as usize);
+        assert!(!history.iter().any(|execution| execution.finished_at == 3600));
+        let boundary = history.iter().find(|execution| execution.finished_at == 3601).unwrap();
+        assert_eq!(boundary.tokens, 110);
+        assert_eq!(boundary.rounds, 5);
+        assert!(boundary.has_measured_tokens);
+        assert!(
+            !boundary.all_runs_measured,
+            "unavailable usage on any run excludes calibration"
+        );
     }
 
     #[test]
@@ -1112,7 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn operator_override_raises_or_disables_cap_and_wakes_waiters() {
+    fn manual_override_raises_or_disables_cap_and_wakes_waiters() {
         let (_dir, db) = open_db();
         let t0 = now();
         db.set_driver_traffic_split(DriverTrafficSplit::new(0, 100, 0, 0))
@@ -1147,7 +1199,7 @@ mod tests {
             DispatchClaimOutcome::Rejected
         );
 
-        // Raising the cap via operator override clears the quota deadline and allows immediate claim.
+        // Raising the cap via manual override clears the quota deadline and allows immediate claim.
         let statuses = db
             .set_driver_pacing_override("claude", DriverPacingOverride::Cap { max_workers: 3 })
             .unwrap();
