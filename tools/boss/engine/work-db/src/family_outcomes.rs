@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 
 use super::*;
-use crate::cost_report_db::{COST_RECORD_COLUMNS, map_cost_run_record};
+use crate::cost_report_db::{COST_RECORD_COLUMNS, map_staged_cost_run_record};
 use boss_engine_storage_values::{CostRunRecord, FamilyOutcomeRecord, RecordedLaunchArm};
 use boss_protocol::CREATED_VIA_CI_FIX_PREFIX;
 
@@ -561,7 +561,7 @@ fn read_merged_family_runs(conn: &Connection, ids: &str) -> Result<HashMap<Strin
     for join in [task_execution_join("we"), guide_execution_join("we")] {
         let mut stmt = conn.prepare(&format!(
             "{} SELECT {COST_RECORD_COLUMNS},
-                    (SELECT role FROM pr_review_batch_members WHERE execution_id = we.id),
+                    (SELECT role FROM pr_review_batch_members WHERE execution_id = we.id) AS review_role,
                     t.created_via,
                     roots.cycle_root_id
              FROM roots
@@ -573,17 +573,10 @@ fn read_merged_family_runs(conn: &Connection, ids: &str) -> Result<HashMap<Strin
             family_cte_of_bound_roots()
         ))?;
         let rows = stmt.query_map([ids], |row| {
-            // After the run's own columns: its review-batch role, its task's
-            // provenance, then the family root.
-            let columns = row.as_ref().column_count();
-            let mut run = map_cost_run_record(row)?;
-            let role: Option<String> = row.get(columns - 3)?;
-            let created_via: Option<String> = row.get(columns - 2)?;
-            run.pipeline_stage = Some(
-                boss_usage_report::pipeline_stage_of(&run.execution_kind, role.as_deref(), created_via.as_deref())
-                    .to_owned(),
-            );
-            Ok((run, row.get::<_, String>(columns - 1)?))
+            Ok((
+                map_staged_cost_run_record(row)?,
+                row.get::<_, String>(row.as_ref().column_count() - 1)?,
+            ))
         })?;
         for row in rows {
             let (run, root) = row?;

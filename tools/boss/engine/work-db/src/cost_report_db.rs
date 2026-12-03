@@ -138,6 +138,17 @@ pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> 
     })
 }
 
+/// Reads stage provenance appended to the standard cost columns.
+pub(crate) fn map_staged_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
+    let mut run = map_cost_run_record(row)?;
+    let role: Option<String> = row.get("review_role")?;
+    let created_via: Option<String> = row.get("created_via")?;
+    run.pipeline_stage = Some(
+        boss_usage_report::pipeline_stage_of(&run.execution_kind, role.as_deref(), created_via.as_deref()).to_owned(),
+    );
+    Ok(run)
+}
+
 /// Migration id for [`USAGE_WINDOW_INDEX_SQL`].
 pub(super) const USAGE_WINDOW_INDEX_MIGRATION_ID: &str = "20261123_1830_work_runs_created_at_epoch_idx";
 
@@ -1042,7 +1053,7 @@ impl WorkDb {
 
 mod sol_report_db {
     //! Fetch complete PR families in a consistent snapshot for the Sol comparison.
-    use super::{COST_RECORD_COLUMNS, map_cost_run_record};
+    use super::{COST_RECORD_COLUMNS, map_staged_cost_run_record};
     use crate::*;
     use boss_engine_storage_values::SolPrRecord;
 
@@ -1149,7 +1160,10 @@ mod sol_report_db {
                 let runs = tx
                     .prepare(&format!(
                         "{family}
-                SELECT {COST_RECORD_COLUMNS} FROM work_runs wr
+                SELECT {COST_RECORD_COLUMNS},
+                    (SELECT role FROM pr_review_batch_members WHERE execution_id = we.id) AS review_role,
+                    t.created_via
+                FROM work_runs wr
                 JOIN work_executions we ON we.id=wr.execution_id
                 JOIN tasks t ON t.id=we.work_item_id
                 JOIN roots ON roots.task_id=t.id
@@ -1157,7 +1171,7 @@ mod sol_report_db {
                 AND CAST(wr.created_at AS INTEGER)>=?3
                 AND (?2 IS NULL OR CAST(wr.created_at AS INTEGER)<=CAST(?2 AS INTEGER))"
                     ))?
-                    .query_map(params![root, merged_at, enrolled_at], map_cost_run_record)?
+                    .query_map(params![root, merged_at, enrolled_at], map_staged_cost_run_record)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 records.push(SolPrRecord {
                     family: families.remove(&root),
@@ -1170,6 +1184,10 @@ mod sol_report_db {
                 });
             }
             tx.commit()?;
+            drop(conn);
+            for record in &mut records {
+                self.resolve_cost_record_drivers(&mut record.runs);
+            }
             Ok(records)
         }
     }
@@ -1248,6 +1266,63 @@ mod sol_report_db {
             );
             assert!(db.sol_comparison_records_in_window(None, Some(5)).unwrap().is_empty());
             assert_eq!(db.sol_comparison_records_in_window(Some(5), None).unwrap().len(), 1);
+        }
+
+        #[test]
+        fn sol_runs_resolve_stage_provenance_and_historical_drivers() {
+            let (_dir, db) = open_db();
+            let product = create_product(&db);
+            db.set_codex_sol_percentage(100).unwrap();
+            let root = create_test_chore(&db, &product, "root");
+            let first = create_ready_chore_execution(&db, &root.id);
+            db.select_codex_sol_model(&first.id, true, ASTRA_MODEL).unwrap();
+            measured_run(&db, &first, SOL_MODEL, 100, 10);
+            let revision = create_test_chore(&db, &product, "review revision");
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET pr_url='https://github.com/org/repo/pull/9' WHERE id=?1",
+                [&root.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET kind='revision',parent_task_id=?2,created_via='pr_review:review' WHERE id=?1",
+                params![revision.id, root.id],
+            )
+            .unwrap();
+            drop(conn);
+            let fix = create_ready_chore_execution(&db, &revision.id);
+            measured_run(&db, &fix, SOL_MODEL, 50, 20);
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE work_executions SET kind='revision_implementation' WHERE id=?1",
+                [&fix.id],
+            )
+            .unwrap();
+            drop(conn);
+            let supervisor = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&root.id)
+                        .kind(ExecutionKind::PrReview)
+                        .status(ExecutionStatus::Running)
+                        .build(),
+                )
+                .unwrap();
+            measured_run(&db, &supervisor, SOL_MODEL, 30, 30);
+            let conn = db.connect().unwrap();
+            conn.execute("INSERT INTO pr_review_batches(id,cycle_root_id,base_sha,classification_json,created_at,phase,pr_number,pr_url,status,target_sha,updated_at) VALUES ('sol-batch',?1,'base','{}','1','pre_merge',9,'https://github.com/org/repo/pull/9','collecting','head','1')", [&root.id]).unwrap();
+            conn.execute("INSERT INTO pr_review_batch_members(id,batch_id,attempt,created_at,provider_effort,requested_driver,resolved_model,role,status,updated_at,execution_id) VALUES ('sol-member','sol-batch',1,'1','medium','codex',?2,'supervisor','pending','1',?1)", params![supervisor.id, SOL_MODEL]).unwrap();
+            conn.execute("UPDATE work_executions SET driver=NULL WHERE id=?1", [&supervisor.id])
+                .unwrap();
+            drop(conn);
+            let records = db.sol_comparison_records().unwrap();
+            let runs = &records[0].runs;
+            assert_eq!(runs.len(), 3);
+            let fix = runs.iter().find(|r| r.execution_id == fix.id).unwrap();
+            assert_eq!(fix.pipeline_stage.as_deref(), Some("review_finding_revision"));
+            let supervisor = runs.iter().find(|r| r.execution_id == supervisor.id).unwrap();
+            assert_eq!(supervisor.pipeline_stage.as_deref(), Some("review_supervisor"));
+            assert_eq!(supervisor.driver.as_deref(), Some("codex"));
         }
 
         #[test]

@@ -207,7 +207,12 @@ pub mod sol {
 
         #[test]
         fn sol_driver_split_measures_tokens_from_pr_runs_not_family_runs() {
-            let measured = run("gpt-6.1-sol", Some(100));
+            let mut measured = run("gpt-6.1-sol", Some(100));
+            measured.execution_kind = "revision_implementation".into();
+            measured.pipeline_stage = Some("review_finding_revision".into());
+            let mut supervisor = run("gpt-6.1-sol", Some(50));
+            supervisor.execution_kind = "pr_review".into();
+            supervisor.pipeline_stage = Some("review_supervisor".into());
             let family = boss_engine_storage_values::FamilyOutcomeRecord::builder()
                 .family_root("family")
                 .first_driver("codex")
@@ -225,15 +230,26 @@ pub mod sol {
                 .revisions(0)
                 .findings(0)
                 .family(family)
-                .runs(vec![measured])
+                .runs(vec![measured, supervisor])
                 .build()]);
             let sol = &report.arms[0];
             let driver = &sol.by_driver[0].outcomes;
-            assert_eq!(driver.tokens_per_merged_family, Some(100.0));
+            assert_eq!(driver.tokens_per_merged_family, Some(150.0));
             assert_eq!(driver.merged_families_tokens_unmeasured, 0);
             let outcomes = sol.outcomes.as_ref().unwrap();
-            assert_eq!(outcomes.tokens_per_merged_family, Some(100.0));
+            assert_eq!(outcomes.tokens_per_merged_family, Some(150.0));
             assert_eq!(outcomes.merged_families_tokens_unmeasured, 0);
+            for metrics in [outcomes, driver] {
+                let stages: Vec<_> = metrics
+                    .stage_tokens
+                    .iter()
+                    .map(|row| (row.stage.as_str(), row.total_tokens))
+                    .collect();
+                assert_eq!(
+                    stages,
+                    vec![("review_finding_revision", 100), ("review_supervisor", 50)]
+                );
+            }
         }
 
         #[test]

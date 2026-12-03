@@ -49,9 +49,11 @@ final class TokenUsageExperimentTests: XCTestCase {
         let stage = StageTokens(stage: "pre_merge_review", totalTokens: 80,
                                 meanTokensPerMergedFamily: 40, medianTokensPerMergedFamily: 35)
         var treatment = sampleMetrics(families: 2, merged: 2)
-        treatment.stageTokens = [stage, StageTokens(stage: "filed_work", meanTokensPerMergedFamily: 100)]
+        treatment.stageTokens = [StageTokens(stage: "filed_work", meanTokensPerMergedFamily: 100), stage,
+                                 StageTokens(stage: "review_finding_revision", meanTokensPerMergedFamily: 20)]
         var control = treatment
-        control.stageTokens[0].meanTokensPerMergedFamily = 60
+        control.stageTokens[1].meanTokensPerMergedFamily = 60
+        control.stageTokens.append(StageTokens(stage: "ci_fix_revision", meanTokensPerMergedFamily: 10))
         let report = ExperimentOutcomesReport(
             masterSwitchOn: true, experiments: [],
             outcomes: ExperimentOutcomes(
@@ -60,7 +62,8 @@ final class TokenUsageExperimentTests: XCTestCase {
                        ArmOutcomes(arm: "control", outcomes: control, byDriver: [])],
                 comparable: true,
                 deltas: ExperimentOutcomeDeltas(stageTokens: [
-                    StageTokens(stage: "pre_merge_review", meanTokensPerMergedFamily: -20)
+                    StageTokens(stage: "pre_merge_review", meanTokensPerMergedFamily: -20),
+                    StageTokens(stage: "automation_triage", meanTokensPerMergedFamily: 5)
                 ])
             )
         )
@@ -74,7 +77,12 @@ final class TokenUsageExperimentTests: XCTestCase {
         )
         XCTAssertEqual(snapshot.outcomeRows[0].id, "outcome-stage-pre_merge_review")
         XCTAssertEqual(snapshot.outcomeRows[1].id, "outcome-stage-filed_work")
-        XCTAssertEqual(snapshot.outcomeRows[2].id, "outcome-tokens-per-family")
+        XCTAssertEqual(Array(snapshot.outcomeRows.prefix(5).map(\.id)), [
+            "outcome-stage-pre_merge_review", "outcome-stage-filed_work",
+            "outcome-stage-review_finding_revision", "outcome-stage-ci_fix_revision",
+            "outcome-stage-automation_triage"
+        ])
+        XCTAssertEqual(snapshot.outcomeRows[5].id, "outcome-tokens-per-family")
         XCTAssertEqual(snapshot.outcomeRows[0].treatment.text, "40")
         XCTAssertEqual(snapshot.outcomeRows[0].control.text, "60")
         XCTAssertEqual(snapshot.outcomeRows[0].delta?.text, "-20")

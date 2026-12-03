@@ -59,8 +59,8 @@ pub struct CostMeasurement {
     pub tokens_partial: bool,
     /// `true` when at least one measured run folded into this total reports
     /// `input` inclusive of cache reads (`InputConvention::Gross`). The engine
-    /// normalises Codex to net before summing, so it no longer sets this; it
-    /// stays for clients of an older engine. A client should label such a
+    /// normalises Codex to net before summing and never sets this; the field
+    /// lets clients of older engines label gross totals. A client should label such a
     /// figure `gross`; mixed gross and net totals are not comparable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[builder(default)]
