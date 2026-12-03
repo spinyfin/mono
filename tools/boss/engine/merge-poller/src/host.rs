@@ -129,13 +129,17 @@ pub trait ConflictHandling: Send + Sync {
     ) -> bool;
 
     /// Reconcile an engine-held request using this pass's live GitHub observation.
+    /// Returns `true` when this pass handed a newly discovered conflict to
+    /// conflict resolution (so the sweep must not immediately resume the merge
+    /// using the older clean probe from this same pass).
     async fn resume_waiting_merge(
         &self,
         _work_db: &WorkDb,
         _publisher: &dyn ExecutionPublisher,
         _candidate: &PendingMergeCheck,
         _probe: &PrLifecycleProbe,
-    ) {
+    ) -> bool {
+        false
     }
 
     /// Continue a human-requested merge after a definitive clean probe.

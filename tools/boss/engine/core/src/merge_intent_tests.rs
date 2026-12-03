@@ -719,10 +719,12 @@ async fn a_background_settle_leaves_a_claimed_parked_request_alone() {
     let id = &f.candidate.work_item_id;
     park_trunk_intent_for_conflict(&f);
     let claimed = f.db.record_claimed_merge_intent(id, PR).unwrap();
+    let guard = track_parked_request_claim(&claimed.id);
     f.probe(APPROVED, "success");
 
     // Interleaving point: the background pass runs between the claim and
-    // the press's own settlement of the parked submission.
+    // the press's own settlement of the parked submission while the
+    // in-process guard is held.
     f.settle().await;
     assert!(f.standing().is_some(), "the claimed request stands");
     assert!(
@@ -731,6 +733,7 @@ async fn a_background_settle_leaves_a_claimed_parked_request_alone() {
     );
 
     // The press finishes and lifts the claim; ordinary settlement resumes.
+    drop(guard);
     assert!(f.db.release_merge_intent_claim(&claimed.id).unwrap());
     f.settle().await;
     assert!(f.standing().is_none());
@@ -2334,4 +2337,85 @@ async fn retired_conflict_revision_stays_merging_while_settlement_rearms() {
     f.probe(FIXED, "success");
     f.settle().await;
     assert_eq!(f.github.merges(), [FIXED]);
+}
+
+/// C9: A claimed parked Trunk request whose settlement task died (e.g.
+/// engine restart) is recovered on the next clean probe after DB reopen:
+/// the parked Trunk intent advances to `awaiting_resubmit`, the card shows
+/// `queued`, and the claim is lifted without another Merge press.
+#[tokio::test]
+async fn claimed_parked_trunk_request_recovers_after_db_reopen_on_clean_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    let db = WorkDb::open(db_path.clone()).unwrap();
+    let product = boss_work_db::test_support::create_test_product_named(&db, "Parked claim recovery");
+    let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Recoverable");
+    db.update_work_item(
+        &task.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(PR.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let candidate = PendingMergeCheck {
+        work_item_id: task.id.clone(),
+        product_id: product.id,
+        pr_url: PR.into(),
+    };
+    let claimed = db.record_claimed_merge_intent(&task.id, PR).unwrap();
+    assert_eq!(
+        claimed.reason.as_deref(),
+        Some(crate::work::MERGE_INTENT_CLAIMED_REASON)
+    );
+    db.insert_trunk_merge_intent(
+        crate::work::TrunkMergeIntentInsertInput::builder()
+            .work_item_id(&task.id)
+            .pr_url(PR)
+            .pr_number(42)
+            .repo("example/repo")
+            .target_branch("main")
+            .initial_trunk_state(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+            .build(),
+    )
+    .unwrap()
+    .expect("parked trunk intent");
+    db.update_task_pr_poll_state(
+        &task.id,
+        PrPollStateInput {
+            caller: "merge_intent_reopen_test",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            pr_mergeable_state: "mergeable",
+            pr_head_sha: Some(FIXED),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Simulate engine restart by dropping and reopening the database.
+    drop(db);
+    let reopened = WorkDb::open(db_path).unwrap();
+
+    settle_after_clean_probe(&reopened, &NoopExecutionPublisher, &candidate).await;
+
+    let trunk = reopened
+        .get_active_trunk_merge_intent(&task.id)
+        .unwrap()
+        .expect("trunk intent stays active for resubmit");
+    assert_eq!(
+        trunk.last_trunk_state.as_deref(),
+        Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_AWAITING_RESUBMIT),
+        "reconciliation must advance the parked Trunk intent to awaiting_resubmit",
+    );
+    let standing = reopened
+        .active_merge_intent(&task.id, PR)
+        .unwrap()
+        .expect("standing merge request remains active");
+    assert_eq!(standing.reason, None, "claim must be lifted after recovery");
+    let WorkItem::Chore(task) = reopened.get_work_item(&task.id).unwrap() else {
+        panic!("chore");
+    };
+    assert_eq!(task.merge_queue_state.as_deref(), Some("queued"));
 }

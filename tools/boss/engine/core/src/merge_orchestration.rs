@@ -80,9 +80,10 @@ pub(super) async fn orchestrate(
 ///
 /// When the fresh state still has not settled the outcome cannot depend on
 /// timing or on a second press: the request is held as a durable pending
-/// request ([`WaitingForChecks`]), which the merge poller reconciles against
-/// the PR's state on every pass, starting conflict resolution if it turns out
-/// to conflict.
+/// request ([`MergeabilityUnsettled`]), which the merge poller reconciles
+/// against the PR's state on every pass, starting conflict resolution if it
+/// turns out to conflict without pausing with a misleading pending-checks
+/// banner.
 async fn settle_refusal(
     client: &dyn MergeClient,
     pr_url: &str,
@@ -95,7 +96,7 @@ async fn settle_refusal(
             return MergeFailure::Conflict.into();
         }
         if settled.mergeable == "UNKNOWN" && settled.head_ref_oid == head_sha && settled.state == "OPEN" {
-            return WaitingForChecks {
+            return MergeabilityUnsettled {
                 head_sha: head_sha.to_owned(),
             }
             .into();

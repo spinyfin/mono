@@ -285,7 +285,13 @@ async fn an_unsettled_state_after_a_vague_refusal_holds_the_request_for_reconcil
         ])
         .await
         .unwrap_err();
-        let waiting = err.downcast_ref::<WaitingForChecks>().expect("a held request");
-        assert_eq!(waiting.head_sha, "head");
+        let unsettled = err
+            .downcast_ref::<MergeabilityUnsettled>()
+            .expect("an unsettled mergeability result");
+        assert!(
+            !err.is::<WaitingForChecks>(),
+            "must not be misclassified as WaitingForChecks"
+        );
+        assert_eq!(unsettled.head_sha, "head");
     }
 }

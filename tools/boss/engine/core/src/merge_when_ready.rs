@@ -15,7 +15,7 @@ use boss_gh_telemetry::{callers, scope as gh_scope};
 mod command_error;
 
 use command_error::MergeMode;
-pub use command_error::{MergeFailure, WaitingForChecks};
+pub use command_error::{MergeFailure, MergeabilityUnsettled, WaitingForChecks};
 
 #[path = "merge_waiting.rs"]
 mod waiting;
@@ -258,10 +258,14 @@ pub async fn disarm_stopped_merge(
                             let _ = db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
                             Ok(None)
                         }
-                        Err(err) if err.is::<WaitingForChecks>() => {
-                            let waiting = err.downcast_ref::<WaitingForChecks>().expect("typed waiting result");
+                        Err(err) if err.is::<WaitingForChecks>() || err.is::<MergeabilityUnsettled>() => {
+                            let head_sha = err
+                                .downcast_ref::<WaitingForChecks>()
+                                .map(|w| w.head_sha.as_str())
+                                .or_else(|| err.downcast_ref::<MergeabilityUnsettled>().map(|u| u.head_sha.as_str()))
+                                .expect("typed waiting or unsettled result");
                             db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
-                            db.record_waiting_merge_rearm(&candidate.work_item_id, &candidate.pr_url, &waiting.head_sha, &rearmed.id)?;
+                            db.record_waiting_merge_rearm(&candidate.work_item_id, &candidate.pr_url, head_sha, &rearmed.id)?;
                             Ok(Some("merge_waiting_for_checks"))
                         }
                         Err(err) => {
@@ -457,15 +461,31 @@ pub async fn resume_after_conflict(
                     }
                 }
             }
-            Err(err) if err.is::<WaitingForChecks>() => {
-                let waiting = err.downcast_ref::<WaitingForChecks>().expect("typed waiting result");
+            Err(err) if err.is::<WaitingForChecks>() || err.is::<MergeabilityUnsettled>() => {
+                let head_sha = err
+                    .downcast_ref::<WaitingForChecks>()
+                    .map(|w| w.head_sha.as_str())
+                    .or_else(|| err.downcast_ref::<MergeabilityUnsettled>().map(|u| u.head_sha.as_str()))
+                    .expect("typed waiting or unsettled result");
                 if let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? {
                     db.hold_merge_intent_after_conflict(&intent)?;
                 } else if !db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)? {
                     // Compatibility for mechanical requests predating the
                     // standing-intent record, never a withdrawn approval.
-                    db.record_waiting_merge_intent(&candidate.work_item_id, &candidate.pr_url, &waiting.head_sha)?;
+                    db.record_waiting_merge_intent(&candidate.work_item_id, &candidate.pr_url, head_sha)?;
                 }
+            }
+            Err(err) if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) => {
+                // GitHub still reports a conflict on this head: keep the card
+                // in `resolving_conflicts` so the conflict watcher resolves it
+                // rather than formatting the conflict as a terminal failure.
+                tracing::info!(
+                    work_item_id = %candidate.work_item_id,
+                    pr_url = %candidate.pr_url,
+                    "merge_when_ready: conflict persists when resuming merge; keeping resolving state",
+                );
+                return Ok(false);
+            }
             }
             Err(err) => {
                 db.stop_merge_conflict_resolution(

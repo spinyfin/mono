@@ -97,7 +97,7 @@ pub(crate) fn start(conn: &Connection, id: &str, pr_url: &str, base: &str) -> Re
     let changed = conn.execute(
         "UPDATE tasks SET merge_queue_state = 'resolving_conflicts', merge_queue_detail = ?3
          WHERE id = ?1 AND pr_url = ?2 AND deleted_at IS NULL
-           AND (status = 'in_review' OR (status = 'blocked' AND blocked_reason = 'merge_conflict'))",
+           AND (status = 'in_review' OR (status = 'blocked' AND blocked_reason IN ('merge_conflict', 'ci_failure', 'ci_failure_exhausted')))",
         params![id, pr_url, detail.to_string()],
     )? > 0;
     if changed {
@@ -557,6 +557,20 @@ impl WorkDb {
         start(&conn, id, pr_url, base)
     }
 
+    /// Put the card into `resolving_conflicts` and record (or replace) its
+    /// standing merge request in a single transaction. If either write fails,
+    /// neither takes effect.
+    pub fn start_merge_conflict_resolution_with_intent(&self, id: &str, pr_url: &str, base: &str) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !start(&tx, id, pr_url, base)? {
+            return Ok(false);
+        }
+        crate::merge_intent::record_merge_intent_in_tx(&tx, id, pr_url, None)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Keep GitHub's first refusal of the merge request with the standing
     /// request, so a later stop can be diagnosed.
     pub fn note_merge_refusal(&self, id: &str, message: &str) -> Result<bool> {
@@ -604,7 +618,7 @@ impl WorkDb {
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND pr_url = ?2
              AND deleted_at IS NULL AND merge_queue_state = 'resolving_conflicts'
-             AND (status = 'in_review' OR (status = 'blocked' AND blocked_reason = 'merge_conflict')))",
+             AND (status = 'in_review' OR (status = 'blocked' AND blocked_reason IN ('merge_conflict', 'ci_failure', 'ci_failure_exhausted'))))",
             params![id, pr_url],
             |row| row.get(0),
         )?)

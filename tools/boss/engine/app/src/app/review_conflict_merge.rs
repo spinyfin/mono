@@ -19,7 +19,8 @@ pub(super) use boss_engine_runtime::merge_conflict_handoff::ConflictEvidence;
 /// one while the request stays attached.
 ///
 /// Returns `false` (and records nothing) when the card could not enter the
-/// resolving state, so the caller keeps reporting the refusal.
+/// resolving state or the standing merge request could not be recorded, so the
+/// caller keeps reporting the refusal.
 pub(super) async fn start_conflict_resolution_for_merge(
     work_db: &WorkDb,
     publisher: &dyn boss_execution_contracts::ExecutionPublisher,
@@ -27,18 +28,14 @@ pub(super) async fn start_conflict_resolution_for_merge(
     (product_id, work_item_id, pr_url): (&str, &str, &str),
     evidence: ConflictEvidence<'_>,
 ) -> bool {
-    let Some(handoff) =
-        boss_engine_runtime::merge_conflict_handoff::start_resolution(work_db, work_item_id, pr_url, &evidence)
-    else {
+    let Some(handoff) = boss_engine_runtime::merge_conflict_handoff::start_resolution_with_intent(
+        work_db,
+        work_item_id,
+        pr_url,
+        &evidence,
+    ) else {
         return false;
     };
-    // GitHub refused the submission, so there is no accepted head to record:
-    // the request is for the PR as the merge poller last saw it.
-    if !super::review::remember_merge_request(work_db, work_item_id, pr_url, None) {
-        // The card is resolving but no request stands to continue from, so
-        // the caller keeps reporting the refusal rather than accepting.
-        return false;
-    }
     tracing::info!(
         %work_item_id,
         %pr_url,
@@ -75,13 +72,13 @@ pub(super) async fn resume_trunk_conflict_resolution(
     work_db: &Arc<WorkDb>,
     sink: &Arc<SessionSink>,
     request_id: &str,
-    product_id: &str,
-    work_item_id: String,
-    pr_url: String,
+    (product_id, work_item_id, pr_url): (&str, String, String),
+    reply_already_sent: bool,
 ) {
     // The request is recorded already claimed: background settlement leaves it
-    // (and the parked submission it resumes) alone until the probe below has
-    // decided what the parked submission is waiting for.
+    // (and the parked submission it resumes) alone while the in-process guard
+    // is held, and recovers it automatically if the engine restarts or the
+    // task is cancelled.
     let claim = match work_db.record_claimed_merge_intent(&work_item_id, &pr_url) {
         Ok(intent) => Some(intent.id),
         Err(err) => {
@@ -89,15 +86,20 @@ pub(super) async fn resume_trunk_conflict_resolution(
             None
         }
     };
-    send_response(
-        sink,
-        request_id,
-        FrontendEvent::MergeWhenReadyAccepted {
-            work_item_id: work_item_id.clone(),
-            pr_url: pr_url.clone(),
-            action: merge_when_ready::MergeAction::Requested.as_str().to_owned(),
-        },
-    );
+    let claim_guard = claim
+        .as_ref()
+        .map(|id| boss_engine_runtime::merge_intent::track_parked_request_claim(id.clone()));
+    if !reply_already_sent {
+        send_response(
+            sink,
+            request_id,
+            FrontendEvent::MergeWhenReadyAccepted {
+                work_item_id: work_item_id.clone(),
+                pr_url: pr_url.clone(),
+                action: merge_when_ready::MergeAction::Requested.as_str().to_owned(),
+            },
+        );
+    }
     if claim.is_some() {
         server_state
             .publisher
@@ -107,8 +109,11 @@ pub(super) async fn resume_trunk_conflict_resolution(
     let (server_state, work_db) = (server_state.clone(), work_db.clone());
     let product_id = product_id.to_owned();
     boss_task_scope::spawn(async move {
-        settle_parked_trunk_intent(&server_state, &work_db, product_id.clone(), &work_item_id, &pr_url).await;
-        if let Some(claim) = claim
+        let _guard = claim_guard;
+        let keep_claim =
+            settle_parked_trunk_intent(&server_state, &work_db, product_id.clone(), &work_item_id, &pr_url).await;
+        if !keep_claim
+            && let Some(claim) = claim
             && let Err(err) = work_db.release_merge_intent_claim(&claim)
         {
             tracing::warn!(%work_item_id, %pr_url, ?err, "merge_when_ready: could not lift the claim on a settled merge request");
@@ -121,23 +126,26 @@ pub(super) async fn resume_trunk_conflict_resolution(
     });
 }
 
+/// Returns `true` when the claim should remain durable so background
+/// reconciliation completes settlement on a subsequent sweep (e.g. GitHub
+/// still reports `mergeable == UNKNOWN` or the probe failed).
 async fn settle_parked_trunk_intent(
     server_state: &ServerState,
     work_db: &WorkDb,
     product_id: String,
     work_item_id: &str,
     pr_url: &str,
-) {
+) -> bool {
     let probe = match server_state.merge_probe.probe(pr_url).await {
         Ok(probe) => probe,
         Err(err) => {
             tracing::warn!(%work_item_id, %pr_url, ?err, "merge_when_ready: could not inspect a queue-parked PR; the merge poller will resolve it");
-            return;
+            return true;
         }
     };
     let boss_engine_merge_poller::PrLifecycleState::Open(open) = &probe.state else {
         tracing::info!(%work_item_id, %pr_url, state = ?probe.state, "merge_when_ready: PR is not open; leaving it to the merge poller");
-        return;
+        return false;
     };
     let resolution_live = work_db.has_live_conflict_revision_for_pr(pr_url).unwrap_or(true);
     if open.mergeability == boss_engine_merge_poller::OpenPrMergeability::Clean && !resolution_live {
@@ -157,7 +165,27 @@ async fn settle_parked_trunk_intent(
             .publish_work_item_changed(&product_id, work_item_id, "trunk_merge_resubmit_requested")
             .await;
         tracing::info!(%work_item_id, %pr_url, "merge_when_ready: queue-parked PR is mergeable again; resubmitting it to the merge queue");
-        return;
+        return false;
+    }
+    if open.mergeability == boss_engine_merge_poller::OpenPrMergeability::Unknown && !resolution_live {
+        // GitHub has not finished computing mergeability yet: keep the parked
+        // Trunk intent and the durable claim so the merge poller either hands
+        // off to conflict resolution if it settles to CONFLICTING or marks it
+        // awaiting_resubmit if it settles to CLEAN.
+        let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json();
+        if let Err(err) = work_db.set_task_merge_queue_state(work_item_id, Some("queued"), Some(&detail)) {
+            tracing::warn!(%work_item_id, ?err, "merge_when_ready: could not show unsettled Trunk request as pending");
+        }
+        server_state
+            .publisher
+            .publish_work_item_changed(&product_id, work_item_id, "trunk_merge_unsettled")
+            .await;
+        tracing::info!(
+            %work_item_id,
+            %pr_url,
+            "merge_when_ready: GitHub mergeability is still UNKNOWN after Trunk refusal; retaining durable reconciliation state",
+        );
+        return true;
     }
     // Show the card as resolving, with no error banner, before the conflict
     // lane takes over; the queue poller keeps ownership of the resubmission.
@@ -191,6 +219,7 @@ async fn settle_parked_trunk_intent(
     )
     .await;
     tracing::info!(%work_item_id, %pr_url, ?handoff, "merge_when_ready: conflict resolution requested for a queue-parked PR");
+    false
 }
 
 /// Whether `active` is this PR's Trunk intent, parked because the queue could
@@ -199,4 +228,110 @@ pub(super) fn is_parked_for_conflict(active: &boss_work_db::TrunkMergeIntent, pr
     active.pr_url == pr_url
         && active.last_trunk_state.as_deref()
             == Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrunkRefusalProbe {
+    Conflict,
+    Unsettled,
+    NotConflict,
+}
+
+/// Probe GitHub after a Trunk submission refusal to distinguish a conflict or
+/// still-computing (`UNKNOWN`) mergeability from a non-conflict refusal.
+pub(super) async fn refusal_conflict_probe(server_state: &ServerState, pr_url: &str) -> TrunkRefusalProbe {
+    match server_state.merge_probe.probe(pr_url).await.map(|probe| probe.state) {
+        Ok(boss_engine_merge_poller::PrLifecycleState::Open(open))
+            if open.mergeability == boss_engine_merge_poller::OpenPrMergeability::Conflict =>
+        {
+            TrunkRefusalProbe::Conflict
+        }
+        Ok(boss_engine_merge_poller::PrLifecycleState::Open(open))
+            if open.mergeability == boss_engine_merge_poller::OpenPrMergeability::Unknown =>
+        {
+            TrunkRefusalProbe::Unsettled
+        }
+        _ => TrunkRefusalProbe::NotConflict,
+    }
+}
+
+/// Handle a Merge press on a card already blocked on `merge_conflict`,
+/// respecting the product's merge mechanism (Direct vs TrunkQueue) and the
+/// open-revision confirmation snapshot.
+pub(super) async fn handle_blocked_conflict_merge(
+    server_state: &Arc<ServerState>,
+    work_db: &Arc<WorkDb>,
+    sink: &Arc<SessionSink>,
+    request_id: &str,
+    (product_id, work_item_id, pr_url): (&str, String, String),
+    mechanism: boss_engine_runtime::merge_mechanism::MergeMechanism,
+    confirmed_now: &[boss_protocol::OpenMergeRevision],
+) {
+    match mechanism {
+        boss_engine_runtime::merge_mechanism::MergeMechanism::Direct => {
+            let confirmation = match work_db.remember_confirmed_merge_revisions(&work_item_id, &pr_url, confirmed_now) {
+                Ok(confirmation) => confirmation,
+                Err(err) => {
+                    super::review::refuse_merge_when_ready(sink, request_id, &work_item_id, err.to_string());
+                    return;
+                }
+            };
+            let started = start_conflict_resolution_for_merge(
+                work_db,
+                server_state.publisher.as_ref(),
+                &server_state.event_bus,
+                (product_id, &work_item_id, &pr_url),
+                ConflictEvidence {
+                    confirmed: true,
+                    base_branch: None,
+                },
+            )
+            .await;
+            let confirmation_kept = started
+                && work_db
+                    .attach_confirmed_merge_revisions(&work_item_id, &pr_url, &confirmation)
+                    .unwrap_or(false);
+            if !confirmation_kept {
+                let _ = work_db.forget_confirmed_merge_revisions(&confirmation);
+            }
+            if started {
+                send_response(
+                    sink,
+                    request_id,
+                    FrontendEvent::MergeWhenReadyAccepted {
+                        work_item_id,
+                        pr_url,
+                        action: merge_when_ready::MergeAction::Requested.as_str().to_owned(),
+                    },
+                );
+            } else {
+                super::review::refuse_merge_when_ready(
+                    sink,
+                    request_id,
+                    &work_item_id,
+                    "merge_when_ready: the PR's merge conflict could not be handed to resolution".to_owned(),
+                );
+            }
+        }
+        boss_engine_runtime::merge_mechanism::MergeMechanism::TrunkQueue { target_branch } => {
+            if let Err(err) = super::review_ci_rebase::ensure_trunk_intent_superseded_by_conflict(
+                work_db,
+                &work_item_id,
+                &pr_url,
+                &target_branch,
+            ) {
+                super::review::refuse_merge_when_ready(sink, request_id, &work_item_id, err);
+                return;
+            }
+            resume_trunk_conflict_resolution(
+                server_state,
+                work_db,
+                sink,
+                request_id,
+                (product_id, work_item_id, pr_url),
+                false,
+            )
+            .await;
+        }
+    }
 }

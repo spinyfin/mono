@@ -178,7 +178,7 @@ impl ConflictHandling for CoreSweepHost {
         publisher: &dyn ExecutionPublisher,
         candidate: &PendingMergeCheck,
         probe: &PrLifecycleProbe,
-    ) {
+    ) -> bool {
         crate::merge_when_ready::resume_waiting_merge(
             work_db,
             publisher,
@@ -186,7 +186,7 @@ impl ConflictHandling for CoreSweepHost {
             probe,
             self.merge.executor.as_ref(),
         )
-        .await;
+        .await
     }
 
     async fn resume_merge_after_conflict(

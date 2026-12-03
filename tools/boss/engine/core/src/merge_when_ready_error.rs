@@ -225,6 +225,22 @@ impl std::fmt::Display for WaitingForChecks {
 }
 impl std::error::Error for WaitingForChecks {}
 
+/// GitHub refused a merge with an unclassified error and a fresh probe still
+/// reads `mergeable == UNKNOWN`. The caller holds the request standing while
+/// GitHub finishes computing mergeability so a subsequent `CONFLICTING` probe
+/// can hand off to conflict resolution without losing the request.
+#[derive(Debug)]
+pub struct MergeabilityUnsettled {
+    /// Exact head approved by this request.
+    pub head_sha: String,
+}
+impl std::fmt::Display for MergeabilityUnsettled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waiting for GitHub to finish checking mergeability")
+    }
+}
+impl std::error::Error for MergeabilityUnsettled {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MergeMode {
     Direct,

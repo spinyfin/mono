@@ -717,7 +717,7 @@ async fn arm_after_ci_rebase(args: ArmAfterCiRebaseArgs, after_rebase: AfterReba
 
 /// Create (or stamp) an active Trunk intent in `boss:superseded_by_conflict`
 /// so the existing cancel/resubmit path submits after the conflict fix lands.
-fn ensure_trunk_intent_superseded_by_conflict(
+pub(super) fn ensure_trunk_intent_superseded_by_conflict(
     work_db: &WorkDb,
     work_item_id: &str,
     pr_url: &str,

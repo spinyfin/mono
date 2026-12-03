@@ -661,3 +661,223 @@ async fn disabled_repairs_end_a_check_wait_even_if_checks_later_turn_green() {
         assert!(executor.heads.lock().unwrap().is_empty());
     }
 }
+
+
+/// C3: When a waiting request hands off a conflict to resolution, its waiting
+/// marker is converted to an ordinary standing request so that once resolution
+/// finishes on a new head, the next sweep's `resume_waiting_merge` does not
+/// pause it with "the PR changed".
+#[tokio::test]
+async fn conflict_handoff_from_waiting_request_survives_resolution_on_new_head() {
+    let (_dir, db, candidate, executor) = fixture();
+    let conflicting = probe(&candidate, OpenPrStatus::conflict_only());
+    assert!(
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &conflicting, &executor).await,
+        "first conflict probe hands off to resolution"
+    );
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .expect("standing request stays active");
+    assert_eq!(
+        intent.reason, None,
+        "waiting_for_checks marker must be cleared on handoff"
+    );
+
+    // Resolution finishes on a new head and arms GitHub auto-merge.
+    assert!(
+        db.finish_merge_conflict_resolution(&candidate.work_item_id, &candidate.pr_url, "resolved-head")
+            .unwrap()
+    );
+
+    // Next sweep arrives with a clean probe on the new head.
+    let mut clean_after_fix = probe(&candidate, OpenPrStatus::clean());
+    clean_after_fix.head_ref_oid = Some("resolved-head".into());
+    assert!(!resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &clean_after_fix, &executor).await);
+    let standing = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .expect("request must remain active after resolution lands on a new head");
+    assert_eq!(standing.detail, None, "no pause banner should be written");
+    assert!(executor.heads.lock().unwrap().is_empty());
+}
+
+/// C4: An orchestration vague refusal followed by an UNKNOWN refresh yields
+/// `MergeabilityUnsettled`, which keeps the waiting request standing (never
+/// pausing with a misleading pending-checks banner) so a later CONFLICTING
+/// probe hands off to resolution with no second press.
+#[tokio::test]
+async fn unsettled_unknown_refusal_keeps_waiting_request_until_conflict_probe_hands_off() {
+    use std::collections::VecDeque;
+
+    struct ScriptedUnsettledExecutor {
+        steps: Mutex<VecDeque<Result<DirectMergeSuccess>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DirectMergeExecutor for ScriptedUnsettledExecutor {
+        async fn execute(&self, _: &str) -> Result<DirectMergeSuccess> {
+            self.steps.lock().unwrap().pop_front().expect("step")
+        }
+        async fn execute_matching_head(&self, _: &str, _: Option<&str>) -> Result<DirectMergeSuccess> {
+            self.steps.lock().unwrap().pop_front().expect("step")
+        }
+        async fn disarm(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    // Drive `orchestrate` through: stale MERGEABLE probe -> vague Other refusal -> UNKNOWN refresh.
+    struct StaleThenUnknownClient {
+        probes: Mutex<VecDeque<super::super::MergeProbe>>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::orchestration::MergeClient for StaleThenUnknownClient {
+        async fn probe(&self, _: &str) -> Result<super::super::MergeProbe> {
+            Ok(self.probes.lock().unwrap().pop_front().expect("probe"))
+        }
+        async fn checks(&self, _: &str) -> Result<Vec<serde_json::Value>> {
+            Ok(vec![serde_json::json!({ "bucket": "pass" })])
+        }
+        async fn merge(&self, _: &str, _: &str, _: super::super::command_error::MergeMode) -> Result<(), MergeFailure> {
+            Err(MergeFailure::Other)
+        }
+    }
+
+    let client = StaleThenUnknownClient {
+        probes: Mutex::new(VecDeque::from([
+            super::super::MergeProbe::builder()
+                .head_ref_oid("approved-head")
+                .merge_state_status("CLEAN")
+                .mergeable("MERGEABLE")
+                .state("OPEN")
+                .is_draft(false)
+                .build(),
+            super::super::MergeProbe::builder()
+                .head_ref_oid("approved-head")
+                .merge_state_status("BLOCKED")
+                .mergeable("UNKNOWN")
+                .state("OPEN")
+                .is_draft(false)
+                .build(),
+        ])),
+    };
+    let orchestration_err = super::super::orchestration::orchestrate(
+        &client,
+        "https://github.com/example/repo/pull/42",
+        Some("approved-head"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        orchestration_err.is::<MergeabilityUnsettled>(),
+        "expected MergeabilityUnsettled, got {orchestration_err:?}"
+    );
+
+    let (_dir, db, candidate, _) = fixture();
+    let executor = ScriptedUnsettledExecutor {
+        steps: Mutex::new(VecDeque::from([Err(orchestration_err)])),
+    };
+
+    // Sweep 1: stale clean probe triggers executor -> MergeabilityUnsettled -> request stays standing.
+    let stale_clean = probe(&candidate, OpenPrStatus::clean());
+    assert!(!resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &stale_clean, &executor).await);
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .expect("waiting request must stay active after UNKNOWN refresh");
+    assert_eq!(intent.reason.as_deref(), Some("waiting_for_checks"));
+    assert_eq!(intent.detail.as_deref(), Some("Will merge when checks pass"));
+
+    // Sweep 2: GitHub settles to CONFLICTING -> hands off to conflict resolution with no second press.
+    let conflicting = probe(&candidate, OpenPrStatus::conflict_only());
+    assert!(resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &conflicting, &executor).await);
+    assert!(resolving(&db, &candidate));
+    assert!(request_stands(&db, &candidate));
+}
+
+/// C5: When a clean cached probe triggers a typed Conflict refusal during
+/// `resume_waiting_merge`, the same sweep pass must not immediately invoke
+/// `resume_merge_after_conflict` using that older clean probe and overwrite
+/// the resolving state with a terminal "Merge paused" failure.
+#[tokio::test]
+async fn full_sweep_preserves_resolving_state_after_waiting_typed_conflict_refusal() {
+    use boss_engine_merge_poller::MergeProbe;
+    use std::sync::Arc;
+
+    struct StaticCleanProbe(PrLifecycleProbe);
+
+    #[async_trait::async_trait]
+    impl MergeProbe for StaticCleanProbe {
+        async fn probe(&self, _pr_url: &str) -> Result<PrLifecycleProbe> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct ConflictExecutor {
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl DirectMergeExecutor for ConflictExecutor {
+        async fn execute(&self, _: &str) -> Result<DirectMergeSuccess> {
+            *self.calls.lock().unwrap() += 1;
+            Err(MergeFailure::Conflict.into())
+        }
+        async fn execute_matching_head(&self, _: &str, _: Option<&str>) -> Result<DirectMergeSuccess> {
+            *self.calls.lock().unwrap() += 1;
+            Err(MergeFailure::Conflict.into())
+        }
+        async fn disarm(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let (_dir, db, candidate, _) = fixture();
+    let executor = Arc::new(ConflictExecutor { calls: Mutex::new(0) });
+    let host =
+        crate::merge_poller_adapters::CoreSweepHost::with_remediation(None).with_merge_executor(executor.clone());
+    let clean_probe = StaticCleanProbe(probe(&candidate, OpenPrStatus::clean()));
+
+    // Run a full sweep pass with the clean cached probe and a Conflict-returning executor.
+    let _ = boss_engine_merge_poller::run_one_pass(&db, &clean_probe, &NoopExecutionPublisher, None, None, Some(&host))
+        .await;
+
+    assert_eq!(
+        *executor.calls.lock().unwrap(),
+        1,
+        "resume_merge_after_conflict must not run in the same sweep after a fresh conflict handoff"
+    );
+    assert!(resolving(&db, &candidate), "card must remain in resolving_conflicts");
+    assert!(
+        request_stands(&db, &candidate),
+        "standing merge request must remain active"
+    );
+    let boss_protocol::WorkItem::Chore(task) = db.get_work_item(&candidate.work_item_id).unwrap() else {
+        panic!("chore");
+    };
+    let detail = task.merge_queue_detail.unwrap_or_default();
+    assert!(
+        detail.contains("Resolving conflicts with"),
+        "expected neutral resolving detail, got {detail}"
+    );
+    assert!(
+        !detail.contains("Merge paused"),
+        "must not write a terminal Merge paused banner, got {detail}"
+    );
+
+    // Even if a later clean sweep invokes `resume_after_conflict` and GitHub still
+    // returns typed Conflict, it must retain the resolving state instead of pausing.
+    super::super::resume_after_conflict(&db, &NoopExecutionPublisher, &candidate, executor.as_ref()).await;
+    assert!(resolving(&db, &candidate));
+    assert!(request_stands(&db, &candidate));
+    let boss_protocol::WorkItem::Chore(task) = db.get_work_item(&candidate.work_item_id).unwrap() else {
+        panic!("chore");
+    };
+    let detail = task.merge_queue_detail.unwrap_or_default();
+    assert!(
+        !detail.contains("Merge paused"),
+        "typed Conflict in resume_after_conflict must not write a terminal failure, got {detail}"
+    );
+}

@@ -410,14 +410,19 @@ async fn a_typed_conflict_refusal_releases_a_deferred_conflict_and_starts_resolu
     assert!(state.work_db.open_conflict_deferral(&plain).unwrap().is_none());
 }
 
-/// A refusal that does not name a conflict only releases a conflict that was
-/// being held back; with nothing deferred the person sees the refusal.
+/// A non-conflict untyped refusal only releases a conflict that was already
+/// being held back; with nothing deferred and a clean probe, the person sees
+/// the refusal.
 #[tokio::test]
 async fn an_untyped_refusal_only_releases_a_deferred_conflict() {
     let server = MockServer::start().await;
-    let refusal = "Resolve the PR conflicts before merging again.";
+    let refusal = "GitHub could not complete the merge. Check the PR on GitHub and try again.";
     let executor = Arc::new(FakeDirectMergeExecutor::refusing(refusal));
-    let (state, _temp) = state_with(Some(executor), conflicting_probe(), trunk_client_for(server.uri()));
+    let (state, _temp) = state_with(
+        Some(executor),
+        Some(Arc::new(FixedMergeProbe(OpenPrMergeability::Clean))),
+        trunk_client_for(server.uri()),
+    );
     let product = create_test_product_with_repo(
         &state.work_db,
         "untyped-refusal-product",
@@ -446,7 +451,7 @@ async fn an_untyped_refusal_only_releases_a_deferred_conflict() {
 
     match press_merge(&state, &plain).await {
         FrontendEvent::WorkError { message } => assert_eq!(message, refusal),
-        other => panic!("an untyped refusal with nothing deferred is reported, got {other:?}"),
+        other => panic!("an untyped non-conflict refusal with nothing deferred is reported, got {other:?}"),
     }
     let task = chore(&state, &plain);
     assert_ne!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
@@ -620,4 +625,371 @@ async fn a_trunk_submission_refused_over_a_conflict_is_handed_to_resolution() {
         "the conflict lane is asked for a resolution"
     );
     assert!(chore(&state, &id).merge_intent.is_some_and(|intent| intent.is_active()));
+}
+
+/// C1: A Merge press on a `blocked: merge_conflict` card belonging to a
+/// `trunk_queue` product with no prior Trunk intent creates a parked Trunk
+/// continuation (`boss:superseded_by_conflict`) with the configured target
+/// branch instead of falling through to the Direct merge executor.
+#[tokio::test]
+async fn blocked_conflict_press_on_trunk_product_preserves_trunk_mechanism() {
+    let server = MockServer::start().await;
+    let executor = Arc::new(FakeDirectMergeExecutor::default());
+    let (state, _temp) = state_with(
+        Some(executor.clone()),
+        conflicting_probe(),
+        trunk_client_for(server.uri()),
+    );
+    let pr = "https://github.com/brianduff/flunge/pull/2160";
+    let (product_id, id) = seed_trunk_queue_chore(&state.work_db, "trunk-blocked-conflict", pr);
+    state.work_db.mark_chore_blocked_merge_conflict(&id, pr).unwrap();
+    assert!(
+        state.work_db.get_active_trunk_merge_intent(&id).unwrap().is_none(),
+        "starts with no active Trunk intent"
+    );
+
+    assert_accepted(press_merge(&state, &id).await);
+
+    assert!(
+        trunk_state_eventually(
+            &state,
+            &id,
+            boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
+        )
+        .await,
+        "must create a parked Trunk intent with the configured target branch"
+    );
+    let trunk_intent = state
+        .work_db
+        .get_active_trunk_merge_intent(&id)
+        .unwrap()
+        .expect("parked Trunk intent");
+    assert_eq!(trunk_intent.target_branch, "main");
+    assert!(
+        loop_until(|| chore(&state, &id).merge_queue_state.as_deref() == Some("resolving_conflicts")).await,
+        "card enters resolving_conflicts"
+    );
+
+    // Simulate resolution landing: unblock card back to in_review and run
+    // `resume_after_conflict`. The Direct executor must NEVER be called.
+    state
+        .work_db
+        .update_work_item(
+            &id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                ..WorkItemPatch::default()
+            },
+        )
+        .unwrap();
+    let candidate = boss_work_db::PendingMergeCheck {
+        work_item_id: id.clone(),
+        product_id,
+        pr_url: pr.to_owned(),
+    };
+    boss_engine_runtime::merge_when_ready::resume_after_conflict(
+        &state.work_db,
+        &boss_execution_contracts::NoopExecutionPublisher,
+        &candidate,
+        executor.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        executor.calls.lock().unwrap().len(),
+        0,
+        "Direct merge executor must never be called for a TrunkQueue product"
+    );
+
+    // Conflict retirement advances the parked Trunk intent to awaiting_resubmit.
+    boss_engine_merge_poller::trunk_merge::mark_trunk_intent_awaiting_resubmit(
+        &state.work_db,
+        &id,
+        &[boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT],
+    );
+    let updated = state
+        .work_db
+        .get_active_trunk_merge_intent(&id)
+        .unwrap()
+        .expect("trunk intent remains active");
+    assert_eq!(
+        updated.last_trunk_state.as_deref(),
+        Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_AWAITING_RESUBMIT),
+    );
+}
+
+/// C2: A Merge press on a `blocked: merge_conflict` card runs the open-revision
+/// confirmation step first and attaches the confirmation snapshot so
+/// `resume_after_conflict` does not later stop the merge over already-open
+/// revisions.
+#[tokio::test]
+async fn blocked_conflict_press_requires_open_revision_confirmation_and_preserves_snapshot() {
+    let server = MockServer::start().await;
+    let executor = Arc::new(FakeDirectMergeExecutor::default());
+    let (state, _temp) = state_with(
+        Some(executor.clone()),
+        conflicting_probe(),
+        trunk_client_for(server.uri()),
+    );
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "blocked-confirm-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+    let pr = "https://github.com/brianduff/flunge/pull/2161";
+    let id = in_review_chore(&state.work_db, &product.id, "blocked-confirm", pr);
+    state.work_db.mark_chore_blocked_merge_conflict(&id, pr).unwrap();
+
+    // Attach an open chain revision to the parent chore.
+    let rev = state
+        .work_db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&id)
+                .description("Open revision")
+                .build(),
+            &boss_work_db::StaticPrStateChecker(boss_work_db::PrOpenState::Open),
+        )
+        .unwrap();
+
+    // First press without confirmation must ask for MergeConfirmationRequired.
+    let revisions = match press_merge(&state, &id).await {
+        FrontendEvent::MergeConfirmationRequired {
+            work_item_id,
+            revisions,
+        } => {
+            assert_eq!(work_item_id, id);
+            assert!(revisions.iter().any(|r| r.id == rev.id), "{revisions:?}");
+            revisions
+        }
+        other => panic!("expected MergeConfirmationRequired, got {other:?}"),
+    };
+
+    // Second press with confirmed revisions is accepted and attaches the snapshot.
+    let sink = make_session_sink();
+    handle_merge_when_ready(
+        dispatch_ctx(&state, &sink),
+        FrontendRequest::MergeWhenReady {
+            work_item_id: id.clone(),
+            confirmed_revisions: revisions,
+        },
+    )
+    .await;
+    let response = tokio::time::timeout(Duration::from_secs(2), sink.next())
+        .await
+        .expect("answered")
+        .expect("event")
+        .payload;
+    assert_accepted(response);
+    assert_eq!(
+        chore(&state, &id).merge_queue_state.as_deref(),
+        Some("resolving_conflicts")
+    );
+
+    // After conflict resolution unblocks the card, `resume_after_conflict`
+    // sees the attached confirmation snapshot and proceeds with the merge.
+    state
+        .work_db
+        .update_work_item(
+            &id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                ..WorkItemPatch::default()
+            },
+        )
+        .unwrap();
+    let candidate = boss_work_db::PendingMergeCheck {
+        work_item_id: id.clone(),
+        product_id: product.id,
+        pr_url: pr.to_owned(),
+    };
+    boss_engine_runtime::merge_when_ready::resume_after_conflict(
+        &state.work_db,
+        &boss_execution_contracts::NoopExecutionPublisher,
+        &candidate,
+        executor.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        executor.calls.lock().unwrap().len(),
+        1,
+        "confirmed open revision must not stop resume_after_conflict"
+    );
+}
+
+/// C6 (post-CI-rebase): When acceptance was already sent (`reply_already_sent = true`,
+/// e.g. after a CI-merge rebase) and Trunk refuses due to a conflict, conflict
+/// handoff still runs (parking the Trunk intent and starting resolution) while
+/// suppressing duplicate responses and avoiding `ci_merge_rebase_arm_failed`.
+#[tokio::test]
+async fn post_ci_rebase_trunk_conflict_refusal_hands_off_without_duplicate_reply_or_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/submitPullRequest"))
+        .respond_with(ResponseTemplate::new(422).set_body_string("pull request has merge conflicts"))
+        .mount(&server)
+        .await;
+    let (state, _temp) = state_with(None, conflicting_probe(), trunk_client_for(server.uri()));
+    let pr = "https://github.com/brianduff/flunge/pull/2162";
+    let (product_id, id) = seed_trunk_queue_chore(&state.work_db, "trunk-post-ci-conflict", pr);
+    state
+        .work_db
+        .update_work_item(
+            &id,
+            WorkItemPatch {
+                status: Some("blocked".into()),
+                blocked_reason: Some("ci_failure".into()),
+                ..WorkItemPatch::default()
+            },
+        )
+        .unwrap();
+
+    let sink = make_session_sink();
+    handle_trunk_queue_merge(
+        state.clone(),
+        state.work_db.clone(),
+        sink.clone(),
+        "req-post-ci".to_owned(),
+        TrunkQueueMergeRequest::builder()
+            .product_id(product_id)
+            .work_item_id(id.clone())
+            .pr_url(pr)
+            .target_branch("main")
+            .retire_stale_and_retry(true)
+            .kick_pr_reconciler(true)
+            .publish_reason("ci_merge_rebase_trunk_submitted")
+            .after_rebase(AfterRebaseRecord {
+                base_branch: "main".to_owned(),
+                head_sha_before: Some("old-head".to_owned()),
+                rebased_head_sha: Some("new-head".to_owned()),
+            })
+            .reply_already_sent(true)
+            .build(),
+    )
+    .await;
+
+    assert!(
+        trunk_state_eventually(
+            &state,
+            &id,
+            boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
+        )
+        .await,
+        "post-CI-rebase conflict refusal must park the Trunk intent instead of deleting it"
+    );
+    assert!(
+        loop_until(|| !state
+            .work_db
+            .list_conflict_resolutions(None, &[], Some(&id), None)
+            .unwrap()
+            .is_empty())
+        .await,
+        "conflict resolution must be started"
+    );
+    let task = chore(&state, &id);
+    assert_eq!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    assert!(task.merge_intent.is_some_and(|intent| intent.is_active()));
+    assert!(
+        task.blocked_detail
+            .as_deref()
+            .is_none_or(|d| !d.contains("trunk queue submission failed")),
+        "must not surface ci_merge_rebase_arm_failed, got {:?}",
+        task.blocked_detail
+    );
+    // No duplicate response should have been sent on the sink.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), sink.next())
+            .await
+            .is_err(),
+        "must suppress duplicate reply when reply_already_sent is true"
+    );
+}
+
+/// C6 (UNKNOWN refresh): When Trunk refuses a submission and GitHub still
+/// reports `mergeable == UNKNOWN`, the Trunk intent is parked and the standing
+/// request is retained durably so background reconciliation can advance it to
+/// `awaiting_resubmit` once GitHub settles without requiring a second press.
+#[tokio::test]
+async fn trunk_refusal_with_unknown_mergeability_retains_durable_reconciliation_state() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/submitPullRequest"))
+        .respond_with(ResponseTemplate::new(422).set_body_string("mergeability unknown"))
+        .mount(&server)
+        .await;
+    let unknown_probe: Option<Arc<dyn MergeProbe>> = Some(Arc::new(FixedMergeProbe(OpenPrMergeability::Unknown)));
+    let (state, _temp) = state_with(None, unknown_probe, trunk_client_for(server.uri()));
+    let pr = "https://github.com/brianduff/flunge/pull/2163";
+    let (product_id, id) = seed_trunk_queue_chore(&state.work_db, "trunk-unknown-refusal", pr);
+
+    assert_accepted(press_merge(&state, &id).await);
+
+    assert!(
+        trunk_state_eventually(
+            &state,
+            &id,
+            boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
+        )
+        .await,
+        "Trunk intent must remain parked instead of rolling back"
+    );
+    assert!(
+        loop_until(|| {
+            state
+                .work_db
+                .active_merge_intent(&id, pr)
+                .unwrap()
+                .is_some_and(|i| i.reason.as_deref() == Some(boss_work_db::MERGE_INTENT_CLAIMED_REASON))
+        })
+        .await,
+        "standing merge request must retain its durable claim while GitHub is UNKNOWN"
+    );
+
+    // Once GitHub settles to mergeable (e.g. after conflict resolution or
+    // recomputation), background settlement advances the parked Trunk intent
+    // to `awaiting_resubmit` without another Merge press.
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &id,
+            boss_work_db::PrPollStateInput {
+                caller: "trunk_unknown_refusal_test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("settled-head"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let candidate = boss_work_db::PendingMergeCheck {
+        work_item_id: id.clone(),
+        product_id,
+        pr_url: pr.to_owned(),
+    };
+    // Wait briefly for the spawned settlement task to exit and drop its in-flight guard.
+    let mut advanced = false;
+    for _ in 0..40 {
+        boss_engine_runtime::merge_intent::settle_after_clean_probe(
+            &state.work_db,
+            &boss_execution_contracts::NoopExecutionPublisher,
+            &candidate,
+        )
+        .await;
+        if state
+            .work_db
+            .get_active_trunk_merge_intent(&id)
+            .unwrap()
+            .and_then(|t| t.last_trunk_state)
+            .as_deref()
+            == Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_AWAITING_RESUBMIT)
+        {
+            advanced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        advanced,
+        "background reconciliation must advance the parked Trunk intent to awaiting_resubmit once settled"
+    );
 }

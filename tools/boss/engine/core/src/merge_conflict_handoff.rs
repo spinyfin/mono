@@ -46,6 +46,28 @@ pub fn start_resolution(
     pr_url: &str,
     evidence: &ConflictEvidence<'_>,
 ) -> Option<ResolutionHandoff> {
+    start_resolution_inner(work_db, work_item_id, pr_url, evidence, false)
+}
+
+/// Like [`start_resolution`], but also records (or replaces) the standing
+/// `merge_intents` row in the same database transaction. If either write fails,
+/// neither takes effect and `None` is returned.
+pub fn start_resolution_with_intent(
+    work_db: &WorkDb,
+    work_item_id: &str,
+    pr_url: &str,
+    evidence: &ConflictEvidence<'_>,
+) -> Option<ResolutionHandoff> {
+    start_resolution_inner(work_db, work_item_id, pr_url, evidence, true)
+}
+
+fn start_resolution_inner(
+    work_db: &WorkDb,
+    work_item_id: &str,
+    pr_url: &str,
+    evidence: &ConflictEvidence<'_>,
+    record_intent: bool,
+) -> Option<ResolutionHandoff> {
     let deferral = match work_db.open_conflict_deferral(work_item_id) {
         Ok(deferral) => deferral.filter(|deferral| deferral.pr_url == pr_url),
         Err(err) => {
@@ -71,7 +93,12 @@ pub fn start_resolution(
                 .map(|attempt| attempt.base_branch)
         })
         .unwrap_or_else(|| "main".to_owned());
-    match work_db.start_merge_conflict_resolution(work_item_id, pr_url, &base_branch) {
+    let started = if record_intent {
+        work_db.start_merge_conflict_resolution_with_intent(work_item_id, pr_url, &base_branch)
+    } else {
+        work_db.start_merge_conflict_resolution(work_item_id, pr_url, &base_branch)
+    };
+    match started {
         Ok(true) => {}
         Ok(false) => return None,
         Err(err) => {

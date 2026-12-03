@@ -904,10 +904,12 @@ pub(crate) async fn sweep_one(
         None => work_db.is_parked_or_assume_not(&candidate.work_item_id, "merge poller sweep"),
     };
     let parked_for_action = || parked || work_db.is_parked_or_assume_not(&candidate.work_item_id, "merge poller sweep");
-    if let Some(host) = host {
+    let waiting_handed_off_conflict = if let Some(host) = host {
         host.resume_waiting_merge(work_db, publisher, candidate, &probe_result)
-            .await;
-    }
+            .await
+    } else {
+        false
+    };
     match &probe_result.state {
         PrLifecycleState::Merged => {
             let _ = work_db.clear_ci_merge_rebase(&candidate.work_item_id);
@@ -1251,6 +1253,7 @@ pub(crate) async fn sweep_one(
             work_db.observe_merge_lifecycle(&candidate.work_item_id, "deferred", "waiting_for_conflict_resolution");
         }
         if open.mergeability == OpenPrMergeability::Clean
+            && !waiting_handed_off_conflict
             && let Some(host) = host
             && !parked
         {
