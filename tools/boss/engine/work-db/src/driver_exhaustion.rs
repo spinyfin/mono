@@ -45,15 +45,17 @@ pub struct ActiveDriverBlock {
 }
 
 /// Configured split plus the routing that allocation actually uses after
-/// active exhaustion and probe holds. Expired diagnostic rows from
-/// [`WorkDb::list_driver_exhaustion`] are not treated as blocked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// active exhaustion, probe holds, and concurrency pacing. Expired diagnostic
+/// rows from [`WorkDb::list_driver_exhaustion`] are not treated as blocked.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct DriverAvailability {
     pub configured: boss_protocol::DriverTrafficSplit,
     pub effective: Option<boss_protocol::DriverTrafficSplit>,
     pub all_unavailable: bool,
     pub exclusions: Vec<String>,
     pub blocked: Vec<ActiveDriverBlock>,
+    #[builder(default)]
+    pub pacing: Vec<boss_protocol::DriverPacingStatus>,
 }
 
 impl DriverAvailability {
@@ -62,6 +64,7 @@ impl DriverAvailability {
             effective: self.effective,
             exclusions: self.exclusions.clone(),
             all_unavailable: self.all_unavailable,
+            pacing: self.pacing.clone(),
         }
     }
 }
@@ -74,12 +77,16 @@ pub struct DriverAllocationWait {
 }
 impl std::fmt::Display for DriverAllocationWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Waiting for {} quota reset at {}",
-            self.drivers.join(", "),
-            boss_engine_utils::iso8601::format_epoch_iso8601(self.until_epoch_s)
-        )
+        if self.until_epoch_s <= 0 {
+            write!(f, "Waiting for {} concurrency cap", self.drivers.join(", "))
+        } else {
+            write!(
+                f,
+                "Waiting for {} quota reset at {}",
+                self.drivers.join(", "),
+                boss_engine_utils::iso8601::format_epoch_iso8601(self.until_epoch_s)
+            )
+        }
     }
 }
 impl std::error::Error for DriverAllocationWait {}
@@ -209,10 +216,20 @@ pub(crate) struct AvailableDrivers<'a> {
     pub exhausted: Vec<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn available_drivers<'a>(
     conn: &Connection,
     drivers: &[&'a str],
     probe: Option<&str>,
+) -> Result<AvailableDrivers<'a>> {
+    available_drivers_with_model(conn, drivers, probe, None)
+}
+
+pub(crate) fn available_drivers_with_model<'a>(
+    conn: &Connection,
+    drivers: &[&'a str],
+    probe: Option<&str>,
+    candidate_model: Option<&str>,
 ) -> Result<AvailableDrivers<'a>> {
     let entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -222,6 +239,15 @@ pub(crate) fn available_drivers<'a>(
         })
     });
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
+    let exhaustion_untils: BTreeMap<String, i64> = drivers
+        .iter()
+        .filter_map(|d| {
+            entries
+                .get(*d)
+                .filter(|e| e.until_epoch_s > now)
+                .map(|e| ((*d).to_owned(), e.until_epoch_s))
+        })
+        .collect();
     if available.is_empty() && !drivers.is_empty() {
         return Err(DriverAllocationWait {
             drivers: drivers.iter().map(|s| (*s).to_owned()).collect(),
@@ -234,6 +260,23 @@ pub(crate) fn available_drivers<'a>(
         }
         .into());
     }
+    let enforce_slot_pacing = match probe {
+        Some(id) => query_execution(conn, id)?
+            .is_some_and(|e| matches!(e.status, ExecutionStatus::Claimed | ExecutionStatus::Running)),
+        None => false,
+    };
+    let available = crate::driver_pacing::filter_drivers_by_pacing(
+        conn,
+        drivers,
+        available,
+        &exhaustion_untils,
+        crate::driver_pacing::PacingFilterContext {
+            probe_execution_id: probe,
+            candidate_model,
+            enforce_slot_pacing,
+            now,
+        },
+    )?;
     Ok(AvailableDrivers { available, exhausted })
 }
 /// Returns whether the stored availability changed (a probe was reserved or
@@ -341,7 +384,10 @@ pub(crate) fn link_provider_resume(
     if query_execution(conn, id)?.is_some_and(|e| e.status == ExecutionStatus::Ready) {
         match super::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, id) {
             Ok(_) => {}
-            Err(err) if err.is::<DriverAllocationWait>() || err.is::<DriverAllocationRefused>() => {}
+            Err(err)
+                if err.is::<DriverAllocationWait>()
+                    || err.is::<crate::DriverPacingSlotWait>()
+                    || err.is::<DriverAllocationRefused>() => {}
             Err(err) => return Err(err),
         }
     }
@@ -362,7 +408,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         };
         if entry.until_epoch_s <= now {
             continue;
-        }
+        };
         let probing = entry.probe_execution_id.is_some();
         blocked.push(ActiveDriverBlock {
             driver: driver.to_owned(),
@@ -378,21 +424,40 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
             format!("{driver} excluded: quota exhausted until {until}")
         });
     }
+    let pacing = crate::driver_pacing::driver_pacing_statuses_conn(conn, now, false)?;
+    for status in &pacing {
+        let already_blocked = blocked.iter().any(|b| b.driver == status.driver);
+        if !already_blocked
+            && configured.share_for(&status.driver).is_some_and(|s| s > 0)
+            && let Some(cap) = status.cap
+            && (cap == 0 || status.active_workers >= cap)
+        {
+            exclusions.push(format!("{} paced: {}", status.driver, status.reason));
+        }
+    }
     let available: Vec<&str> = boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
         .into_iter()
-        .filter(|driver| blocked.iter().all(|block| block.driver != *driver))
+        .filter(|driver| {
+            blocked.iter().all(|block| block.driver != *driver)
+                && pacing
+                    .iter()
+                    .find(|p| p.driver == *driver)
+                    .and_then(|p| p.cap.map(|cap| (p.active_workers, cap)))
+                    .is_none_or(|(active, cap)| cap > 0 && active < cap)
+        })
         .collect();
     let (effective, all_unavailable) = match configured.renormalised_over(&available) {
         Ok(split) => (Some(split), false),
         Err(_) => (None, true),
     };
-    Ok(DriverAvailability {
-        configured,
-        effective,
-        all_unavailable,
-        exclusions,
-        blocked,
-    })
+    Ok(DriverAvailability::builder()
+        .configured(configured)
+        .maybe_effective(effective)
+        .all_unavailable(all_unavailable)
+        .exclusions(exclusions)
+        .blocked(blocked)
+        .pacing(pacing)
+        .build())
 }
 
 pub(crate) fn park_allocation(conn: &Connection, id: &str, wait: &DriverAllocationWait) -> Result<()> {
@@ -426,6 +491,7 @@ impl WorkDb {
             .map(serde_json::from_str)
             .transpose()?
             .unwrap_or_default();
+        let mut pacing_changed = false;
         for entry in &snapshot.entries {
             if !boss_protocol::DRIVER_QUOTA_ORDER.contains(&entry.driver.as_str())
                 || snapshot.pending_drivers.contains(&entry.driver)
@@ -445,6 +511,15 @@ impl WorkDb {
             // that every applicable window is healthy.
             if reading.windows.is_empty() {
                 continue;
+            }
+            if crate::driver_pacing::record_short_windows_in_tx(
+                &tx,
+                &entry.driver,
+                entry.observed_at_epoch_s,
+                &reading.windows,
+                now,
+            )? {
+                pacing_changed = true;
             }
             let binding = reading
                 .windows
@@ -506,11 +581,14 @@ impl WorkDb {
                 entries.remove(&entry.driver);
             }
         }
-        let changed = before != entries;
+        let exhaustion_changed = before != entries;
+        let changed = exhaustion_changed || pacing_changed;
         let mut pending = PendingEvents::new();
-        if changed {
+        if exhaustion_changed {
             store(&tx, &entries)?;
-            refresh_quota_waiters(&tx, &mut pending)?;
+        }
+        if changed {
+            crate::driver_pacing::refresh_quota_and_pacing_waiters(&tx, &mut pending)?;
         }
         tx.execute(
             "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -539,7 +617,16 @@ impl WorkDb {
     pub fn check_provider_before_launch(&self, execution_id: &str, driver: &str) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match available_drivers(&tx, &[driver], Some(execution_id)) {
+        let candidate_model: Option<String> = tx
+            .query_row(
+                "SELECT COALESCE(we.model, (SELECT t.model_override FROM tasks t WHERE t.id = +we.work_item_id))
+                   FROM work_executions we WHERE we.id = ?1",
+                [execution_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        match available_drivers_with_model(&tx, &[driver], Some(execution_id), candidate_model.as_deref()) {
             Ok(_) => {
                 let reserved = reserve_probe(&tx, execution_id, driver)?;
                 let execution = if reserved {
@@ -560,6 +647,16 @@ impl WorkDb {
                 Ok(())
             }
             Err(err) => {
+                if let Some(slot_wait) = err.downcast_ref::<crate::DriverPacingSlotWait>() {
+                    crate::driver_pacing::park_slot_wait(&tx, execution_id, slot_wait)?;
+                    let wait = DriverAllocationWait {
+                        drivers: slot_wait.drivers.clone(),
+                        until_epoch_s: 0,
+                        split: slot_wait.split,
+                    };
+                    tx.commit()?;
+                    return Err(anyhow::Error::new(wait));
+                }
                 if let Some(wait) = err.downcast_ref::<DriverAllocationWait>() {
                     park_allocation(&tx, execution_id, wait)?;
                     tx.commit()?;
@@ -600,7 +697,24 @@ impl WorkDb {
              WHERE id=?1 AND status='running'",
             [execution_id],
         )?;
-        park_allocation(&tx, execution_id, wait)?;
+        if wait.until_epoch_s <= 0 {
+            tx.execute(
+                "UPDATE work_executions
+                    SET dispatch_not_before = CASE WHEN dispatch_not_before_source = ?2 THEN NULL ELSE dispatch_not_before END,
+                        dispatch_not_before_source = CASE WHEN dispatch_not_before_source = ?2 THEN NULL ELSE dispatch_not_before_source END,
+                        dispatch_wait_reason = COALESCE(dispatch_wait_reason, ?3),
+                        dispatch_wait_since = COALESCE(dispatch_wait_since, ?4)
+                  WHERE id = ?1",
+                params![
+                    execution_id,
+                    DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+                    wait.to_string(),
+                    now_string(),
+                ],
+            )?;
+        } else {
+            park_allocation(&tx, execution_id, wait)?;
+        }
         if let Some(execution) = query_execution(&tx, execution_id)? {
             stage_execution_status_changed(&mut pending, &execution);
         }
@@ -611,28 +725,6 @@ impl WorkDb {
         let conn = self.connect()?;
         park_allocation(&conn, execution_id, wait)
     }
-}
-
-/// Only quota-owned ready rows may lose their deadline. Reuse allocation so
-/// explicit pins, pool drivers, capability gates and the split remain authoritative.
-fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEvents) -> Result<()> {
-    let ids = {
-        let mut stmt =
-            conn.prepare("SELECT id FROM work_executions WHERE status='ready' AND dispatch_not_before_source=?1")?;
-        stmt.query_map([DISPATCH_WAIT_REASON_DRIVER_QUOTA], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for id in ids {
-        match super::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, &id) {
-            Ok(_) => {}
-            Err(err) if err.is::<DriverAllocationWait>() || err.is::<DriverAllocationRefused>() => {}
-            Err(err) => return Err(err),
-        }
-        if let Some(updated) = query_execution(conn, &id)? {
-            stage_execution_status_changed(pending, &updated);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

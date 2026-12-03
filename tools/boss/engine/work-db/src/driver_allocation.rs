@@ -595,11 +595,11 @@ pub(crate) fn decide_execution_driver_for_probe(
         && let Some(member) = crate::review_batches::member_for_execution_in(conn, execution_id)?
     {
         let requested = member.requested_driver;
-        let exhausted = super::driver_exhaustion::available_drivers(conn, &[requested.as_str()], probe)?.exhausted;
+        let exhausted = super::driver_exhaustion::available_drivers_with_model(conn, &[requested.as_str()], probe, Some(member.resolved_model.as_str()))?.exhausted;
         return Ok(ProbeDriverRouting::new(DriverDecision::pool(requested), exhausted));
     }
     if let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind) {
-        let available = super::driver_exhaustion::available_drivers(conn, &[pool_driver], probe)?;
+        let available = super::driver_exhaustion::available_drivers_with_model(conn, &[pool_driver], probe, None)?;
         return Ok(ProbeDriverRouting::new(
             DriverDecision::pool(pool_driver),
             available.exhausted,
@@ -646,6 +646,11 @@ pub(crate) fn decide_execution_driver_for_probe(
         })?;
     let design_or_investigation_tier =
         boss_engine_effort::is_design_or_investigation_tier(task_kind.as_ref().ok(), reasoning);
+    let model_override = row
+        .model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
     let explicit_driver = row.explicit_driver.filter(|s| !s.trim().is_empty());
     let from_task_pin = explicit_driver.is_some();
     let pinned = explicit_driver.or_else(|| row.product_default_driver.filter(|s| !s.trim().is_empty()));
@@ -664,7 +669,7 @@ pub(crate) fn decide_execution_driver_for_probe(
             from_task_pin,
         );
         if pin_honourable {
-            let exhausted = super::driver_exhaustion::available_drivers(conn, &[driver.as_str()], probe)?.exhausted;
+            let exhausted = super::driver_exhaustion::available_drivers_with_model(conn, &[driver.as_str()], probe, model_override)?.exhausted;
             return Ok(ProbeDriverRouting::new(DriverDecision::explicit(driver), exhausted));
         }
         tracing::info!(
@@ -681,11 +686,6 @@ pub(crate) fn decide_execution_driver_for_probe(
              refusing to allocate a driver for a kind whose capability requirements this engine cannot resolve",
         ))
     })?;
-    let model_override = row
-        .model_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|model| !model.is_empty());
     let eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
     let split = load_driver_traffic_split_conn(conn)?;
     let funded: Vec<_> = eligible
@@ -696,11 +696,15 @@ pub(crate) fn decide_execution_driver_for_probe(
     let (eligible, exhausted_drivers): (Vec<&'static str>, Vec<String>) = if funded.is_empty() {
         (eligible, Vec::new())
     } else {
-        let filtered = super::driver_exhaustion::available_drivers(conn, &funded, probe).map_err(|err| {
+        let filtered = super::driver_exhaustion::available_drivers_with_model(conn, &funded, probe, model_override).map_err(|err| {
             if let Some(wait) = err.downcast_ref::<DriverAllocationWait>() {
                 let mut wait = wait.clone();
                 wait.split = Some(split);
                 anyhow::Error::new(wait)
+            } else if let Some(slot_wait) = err.downcast_ref::<crate::DriverPacingSlotWait>() {
+                let mut slot_wait = slot_wait.clone();
+                slot_wait.split = Some(split);
+                anyhow::Error::new(slot_wait)
             } else {
                 err
             }

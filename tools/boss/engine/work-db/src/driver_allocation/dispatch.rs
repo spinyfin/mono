@@ -12,17 +12,30 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = refresh_execution_driver_decision_conn(&tx, execution_id);
-        // Persist a failed-decision audit even when allocation is refused, so
-        // launch composition records why the row cannot run. Other errors
-        // roll the transaction back.
-        if result.is_ok()
-            || result.as_ref().err().is_some_and(|err| {
-                err.downcast_ref::<DriverAllocationRefused>().is_some() || err.is::<DriverAllocationWait>()
-            })
-        {
-            tx.commit()?;
+        // Persist a failed-decision audit even when allocation is refused or
+        // waiting, so launch composition records why the row cannot run. Other
+        // errors roll the transaction back.
+        match result {
+            Ok(decision) => {
+                tx.commit()?;
+                Ok(decision)
+            }
+            Err(err) => {
+                if let Some(slot_wait) = err.downcast_ref::<crate::DriverPacingSlotWait>() {
+                    let wait = DriverAllocationWait {
+                        drivers: slot_wait.drivers.clone(),
+                        until_epoch_s: 0,
+                        split: slot_wait.split,
+                    };
+                    tx.commit()?;
+                    return Err(anyhow::Error::new(wait));
+                }
+                if err.downcast_ref::<DriverAllocationRefused>().is_some() || err.is::<DriverAllocationWait>() {
+                    tx.commit()?;
+                }
+                Err(err)
+            }
         }
-        result
     }
 }
 
@@ -47,6 +60,16 @@ pub(crate) fn refresh_execution_driver_decision_conn(
                         &DriverDecision::allocation_wait(wait.split),
                         &now_string(),
                         &wait.drivers,
+                    )?;
+                }
+                if let Some(slot_wait) = err.downcast_ref::<crate::DriverPacingSlotWait>() {
+                    crate::driver_pacing::park_slot_wait(conn, execution_id, slot_wait)?;
+                    record_execution_driver_decision(
+                        conn,
+                        execution_id,
+                        &execution.work_item_id,
+                        &DriverDecision::allocation_wait(slot_wait.split),
+                        &now_string(),
                     )?;
                 }
                 if let Some(refused) = err.downcast_ref::<DriverAllocationRefused>() {
@@ -77,11 +100,18 @@ pub(crate) fn refresh_execution_driver_decision_conn(
     // produces the same decision; clear the stale wait label before the
     // equality early return so the card is no longer "Waiting for quota".
     conn.execute(
-        "UPDATE work_executions SET dispatch_not_before=NULL, dispatch_not_before_source=NULL, dispatch_wait_reason=NULL
-         WHERE id=?1 AND dispatch_not_before_source=?2",
+        "UPDATE work_executions
+            SET dispatch_not_before = NULL,
+                dispatch_not_before_source = NULL,
+                dispatch_wait_reason = NULL,
+                dispatch_wait_since = NULL
+          WHERE id = ?1
+            AND (dispatch_not_before_source = ?2
+                 OR (dispatch_not_before_source IS NULL AND ?3 = 1))",
         params![
             execution_id,
-            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA
+            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+            i32::from(previous.as_ref().is_some_and(|p| p.reason == REASON_ALLOCATION_WAIT)),
         ],
     )?;
     if previous.as_ref() == Some(&decision) {

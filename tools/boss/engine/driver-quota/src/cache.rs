@@ -253,6 +253,7 @@ impl QuotaCache {
             generated_at_epoch_s: Some(now_epoch_s()),
             refresh_throttled: false,
             pending_drivers: Vec::new(),
+            pacing: Vec::new(),
         }
     }
 

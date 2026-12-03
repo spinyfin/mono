@@ -442,6 +442,7 @@ fn quota_issue_without_a_reported_reset_says_it_will_be_checked_again() {
             probing: false,
             reset_reported: false,
         }],
+        pacing: Vec::new(),
     };
     let issues = super::super::driver_availability::quota_health_issues(&availability, now);
     assert_eq!(issues.len(), 1);
@@ -451,4 +452,93 @@ fn quota_issue_without_a_reported_reset_says_it_will_be_checked_again() {
         issues[0].body
     );
     assert!(!issues[0].body.contains("Quota resets"), "{}", issues[0].body);
+}
+
+#[tokio::test]
+async fn set_driver_pacing_override_updates_routing_and_publishes_to_subscribers() {
+    let (state, _dir) = test_server_state();
+    let caller = make_session_sink();
+    let subscriber = make_session_sink();
+    for (id, sink) in [("caller", &caller), ("subscriber", &subscriber)] {
+        state.topic_broker.register_session(id, sink.clone()).await;
+    }
+    state
+        .topic_broker
+        .subscribe("subscriber", &[boss_protocol::TOPIC_DRIVER_TRAFFIC_SPLIT.to_owned()])
+        .await;
+    let dispatch = |request_id: &str| {
+        Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(caller.clone())
+            .session_id("caller")
+            .request_id(request_id)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build()
+    };
+
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let snapshot = boss_protocol::DriverQuotaSnapshot {
+        entries: vec![boss_protocol::DriverQuotaEntry {
+            driver: "claude".into(),
+            observed_at_epoch_s: now,
+            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                vec![
+                    boss_protocol::DriverQuotaLimit::builder()
+                        .id("five_hour")
+                        .label("Current session")
+                        .applies_to_dispatch(true)
+                        .used_percent(96.0)
+                        .window(boss_protocol::DriverQuotaWindow::from_minutes(300))
+                        .resets_at_epoch_s(now + 3600)
+                        .source("claude -p /usage")
+                        .build(),
+                ],
+                0,
+            )),
+        }],
+        generated_at_epoch_s: Some(now),
+        ..Default::default()
+    };
+    super::super::engine_meta::apply_quota_availability(&state, &snapshot);
+    state.publish_driver_availability_if_changed().await;
+    let initial_push = subscriber.next().await.unwrap();
+    let FrontendEvent::DriverTrafficSplitResult { routing, .. } = initial_push.payload else {
+        panic!("expected split push");
+    };
+    let claude = routing.pacing.iter().find(|p| p.driver == "claude").unwrap();
+    assert_eq!(claude.cap, Some(0));
+
+    crate::app::engine_meta::handle_set_driver_pacing_override(
+        dispatch("override-cap"),
+        FrontendRequest::SetDriverPacingOverride {
+            driver: "claude".into(),
+            override_mode: boss_protocol::DriverPacingOverride::Cap { max_workers: 4 },
+        },
+    )
+    .await;
+    let reply = caller.next().await.unwrap();
+    assert_eq!(reply.request_id.as_deref(), Some("override-cap"));
+    let FrontendEvent::DriverTrafficSplitResult {
+        routing: reply_routing, ..
+    } = reply.payload
+    else {
+        panic!("expected split reply");
+    };
+    let claude_reply = reply_routing.pacing.iter().find(|p| p.driver == "claude").unwrap();
+    assert_eq!(claude_reply.cap, Some(4));
+    assert_eq!(
+        claude_reply.override_mode,
+        boss_protocol::DriverPacingOverride::Cap { max_workers: 4 }
+    );
+
+    let sub_push = subscriber.next().await.unwrap();
+    let FrontendEvent::DriverTrafficSplitResult {
+        routing: sub_routing, ..
+    } = sub_push.payload
+    else {
+        panic!("expected subscriber split push");
+    };
+    assert_eq!(sub_routing.pacing, reply_routing.pacing);
 }
