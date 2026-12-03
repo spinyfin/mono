@@ -27,6 +27,7 @@ mod experiment_outcomes;
 mod persona_live_state;
 mod project_postmortem;
 mod queue_ci_evidence;
+mod rereview_new_head;
 mod review_guide_jobs;
 mod review_guide_source_capture;
 mod review_recovery_ownership;

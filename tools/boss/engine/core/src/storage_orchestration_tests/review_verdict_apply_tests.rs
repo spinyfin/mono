@@ -1352,7 +1352,7 @@ fn stage_clean_verdict(db: &WorkDb, cycle_root_id: &str, target_sha: &str) -> (S
     stage_clean_verdict_with_key(db, cycle_root_id, target_sha, "verdict-1")
 }
 
-fn stage_clean_verdict_with_key(
+pub(super) fn stage_clean_verdict_with_key(
     db: &WorkDb,
     cycle_root_id: &str,
     target_sha: &str,
@@ -1391,7 +1391,7 @@ fn stage_clean_verdict_with_key(
     (batch.id, outcome.proposal.id)
 }
 
-fn stage_findings_verdict(db: &WorkDb, cycle_root_id: &str, target_sha: &str) -> (String, String) {
+pub(super) fn stage_findings_verdict(db: &WorkDb, cycle_root_id: &str, target_sha: &str) -> (String, String) {
     stage_finding_verdict(db, cycle_root_id, target_sha, "high", "correctness")
 }
 

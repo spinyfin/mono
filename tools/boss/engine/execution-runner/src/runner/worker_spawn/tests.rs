@@ -2544,6 +2544,7 @@ mod delta_rereview_spawn_tests {
                 &r1_prop.proposal.id,
                 &FakePrStateChecker::always(PrOpenState::Open),
                 ReviewVerdictObservation {
+                    head_observation_generation: db.pr_head_observation_generation(&inputs.cycle_root_id).unwrap(),
                     inputs,
                     freshness: Some(PreMergeTargetFreshness::Current),
                     deletions: Some(Vec::new()),

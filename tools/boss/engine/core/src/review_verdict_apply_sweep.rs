@@ -97,6 +97,7 @@ pub fn apply_review_verdict_proposal_with(
         return Ok(None);
     }
     let inputs = db.review_verdict_comparison(proposal_id)?;
+    let head_observation_generation = db.pr_head_observation_generation(&inputs.cycle_root_id)?;
     // Freshness is decided once here and carried to storage, so `gh pr view` runs once per apply.
     let freshness = if inputs.pre_merge {
         Some(db.review_verdict_target_freshness(proposal_id, pr_checker)?)
@@ -119,6 +120,7 @@ pub fn apply_review_verdict_proposal_with(
         pr_checker,
         ReviewVerdictObservation {
             inputs,
+            head_observation_generation,
             freshness,
             deletions,
             revision_gate_bar,

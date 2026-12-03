@@ -711,11 +711,16 @@ pub async fn run_one_pass_tracked(
         }
     };
     let active_products = state.tiering().active_products.clone();
+    let awaiting_ci = work_db.list_reviewed_heads_awaiting_ci().unwrap_or_else(|err| {
+        tracing::warn!(?err, "merge poller: failed to list reviewed heads awaiting CI");
+        Vec::new()
+    });
     let always_full: Vec<&str> = blocked_conflict
         .iter()
         .chain(blocked_ci.iter())
         .chain(blocked_other.iter())
         .chain(stranded_blocked.iter())
+        .chain(awaiting_ci.iter())
         .map(|candidate| candidate.pr_url.as_str())
         .collect();
     let crate::probe_tier::TieredProbe {
