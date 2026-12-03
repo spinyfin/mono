@@ -273,6 +273,7 @@ impl ProbeDepth {
 /// realistically-shaped PR.
 pub(crate) const PR_PROBE_FIELDS: &str = concat!(
     "repository { defaultBranchRef { name } } ",
+    "baseRef { target { oid } } ",
     "state mergedAt closedAt mergeable mergeStateStatus baseRefOid headRefOid headRefName baseRefName ",
     "labels(first: 10) { nodes { name } } ",
     "reviewDecision reviews(last: 10) { nodes { author { login } state } } ",
@@ -889,6 +890,7 @@ pub(crate) fn flatten_batched_pr_node(node: &serde_json::Value) -> serde_json::V
         "mergeable": node["mergeable"],
         "mergeStateStatus": node["mergeStateStatus"],
         "baseRefOid": node["baseRefOid"],
+        "baseRefTargetOid": node["baseRef"]["target"]["oid"],
         "headRefOid": node["headRefOid"],
         "headRefName": node["headRefName"],
         "baseRefName": node["baseRefName"],
@@ -1140,6 +1142,11 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let base_branch_tip_oid = root
+        .get("baseRefTargetOid")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let head_ref_oid = root
         .get("headRefOid")
         .and_then(|v| v.as_str())
@@ -1249,6 +1256,7 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
         url: url.to_owned(),
         state,
         base_ref_oid,
+        base_branch_tip_oid,
         head_ref_oid,
         head_ref_name,
         base_branch_error: boss_github::require_default_branch(

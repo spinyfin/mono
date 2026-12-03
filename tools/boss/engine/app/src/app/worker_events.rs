@@ -945,6 +945,12 @@ async fn dispatch_live_worker_state_outcome(
         if summarizes && !stale_event {
             server_state.live_status_manager.notify(slot_id, Trigger::PostToolUse);
         }
+        if !stale_event {
+            let _ =
+                server_state
+                    .work_db
+                    .observe_post_tool_use_failed_command(run_id, tool_name, tool_input, tool_response);
+        }
         // Primary-path PR URL capture. Every worker that opens a
         // PR does it via a shell `gh pr create|view|list|edit` /
         // `cube pr create|update|ensure`; the PR URL is

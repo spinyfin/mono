@@ -166,7 +166,16 @@ impl WorkerCompletionHandler {
     ) -> StopOutcome {
         let lock = self.boundary_lock(execution_id);
         let _boundary = lock.lock().await;
-        self.finalize_declared_run_done_locked(execution_id, outcome).await
+        let stop_outcome = self.finalize_declared_run_done_locked(execution_id, outcome).await;
+        if let Ok(execution) = self.work_db.get_execution(execution_id)
+            && matches!(
+                execution.kind,
+                ExecutionKind::RevisionImplementation | ExecutionKind::ConflictResolution
+            )
+        {
+            crate::on_heap(|| self.finalize_conflict_resolution_attempt(&execution, &stop_outcome)).await;
+        }
+        stop_outcome
     }
 
     async fn finalize_declared_run_done_locked(

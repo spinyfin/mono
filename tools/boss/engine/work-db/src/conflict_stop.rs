@@ -2,8 +2,51 @@
 use super::*;
 
 pub const CONFLICT_WORKSPACE_FAILURE: &str = "workspace_preparation_failed: ";
+pub const REPEATED_DECLARED_BLOCKER_REASON: &str = "repeated_declared_blocker";
 
 pub(super) const MIGRATION_ID: &str = "20261109_1500_conflict_workspace_recovery";
+pub(super) const DECLARED_BLOCKER_MIGRATION_ID: &str = "20261203_1945_conflict_declared_blocker";
+
+/// Outcome of evaluating a dead conflict-resolution revision before superseding
+/// its attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeadConflictRevisionVerdict {
+    /// No declared blocker, or first occurrence on the current base (now
+    /// recorded on the attempt so a repeat on the same base stops).
+    AllowRetry,
+    /// A prior attempt on the same PR head and unchanged base already failed
+    /// with the same declared blocker; this attempt was marked `failed` and
+    /// surfaced on the parent card and attention item.
+    StoppedRepeatedBlocker(Box<ConflictResolution>),
+}
+
+/// Durable columns for tracking declared conflict-worker blockers, the base
+/// branch tip observed when an attempt ran, and the last failing shell command
+/// observed on an execution.
+pub(super) fn migrate_declared_blocker(conn: &Connection) -> Result<()> {
+    for (table, column, ddl) in [
+        (
+            "conflict_resolutions",
+            "observed_base_sha",
+            "ALTER TABLE conflict_resolutions ADD COLUMN observed_base_sha TEXT",
+        ),
+        (
+            "conflict_resolutions",
+            "declared_blocker",
+            "ALTER TABLE conflict_resolutions ADD COLUMN declared_blocker TEXT",
+        ),
+        (
+            "work_executions",
+            "last_failed_command",
+            "ALTER TABLE work_executions ADD COLUMN last_failed_command TEXT",
+        ),
+    ] {
+        if !super::schema_init::table_has_column(conn, table, column)? {
+            conn.execute_batch(ddl)?;
+        }
+    }
+    Ok(())
+}
 
 /// Per-attempt recovery bookkeeping for a failed conflict workspace: how many
 /// times a recovery probe resumed it, the host whose refusal failed it
@@ -49,6 +92,631 @@ pub fn conflict_workspace_failed(attempt: &ConflictResolution) -> bool {
             .is_some_and(|reason| reason.starts_with(CONFLICT_WORKSPACE_FAILURE))
 }
 
+#[derive(Debug, Clone, Default)]
+struct DeclaredConflictBlocker {
+    explanation: String,
+    recorded_failed_command: Option<String>,
+    failing_command: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ConflictStopWorkerContext {
+    declared_explanation: Option<String>,
+    fallback_error: Option<String>,
+    failing_command: Option<String>,
+    preserved: Option<(String, String)>,
+}
+
+fn strip_worker_failure_header(detail: &str) -> &str {
+    const MARKER: &str = "This attempt will not be retried automatically.";
+    let trimmed = detail.trim();
+    if trimmed.starts_with("Execution `")
+        && let Some((_, rest)) = trimmed.split_once(MARKER)
+    {
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
+    trimmed
+}
+
+fn compact_single_line(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut out: String = collapsed.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn format_failed_command(command: &str, exit_code: i64) -> String {
+    let cmd = compact_single_line(command, 320).replace('`', "'");
+    format!("`{cmd}` (exit {exit_code})")
+}
+
+fn extract_exit_code_from_tool_response(tool_response: &serde_json::Value) -> Option<i64> {
+    if let Some(code) = tool_response
+        .get("exit_code")
+        .or_else(|| tool_response.get("exitCode"))
+        .and_then(|v| v.as_i64())
+    {
+        return Some(code);
+    }
+    if let Some(code) = tool_response
+        .get("metadata")
+        .and_then(|m| m.get("exit_code").or_else(|| m.get("exitCode")))
+        .and_then(|v| v.as_i64())
+    {
+        return Some(code);
+    }
+    if let Some(text) = tool_response.as_str()
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text.trim())
+    {
+        return extract_exit_code_from_tool_response(&parsed);
+    }
+    if let Some(items) = tool_response.as_array() {
+        for item in items.iter().rev() {
+            if let Some(text) = item.get("text").and_then(|v| v.as_str())
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text.trim())
+                && let Some(code) = extract_exit_code_from_tool_response(&parsed)
+            {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn extract_bash_command_and_exit_code(
+    tool_name: &str,
+    tool_input: &serde_json::Value,
+    tool_response: &serde_json::Value,
+) -> Option<(String, i64)> {
+    if !matches!(tool_name, "Bash" | "run_command" | "exec_command") {
+        return None;
+    }
+    let command = tool_input
+        .get("command")
+        .or_else(|| tool_input.get("CommandLine"))
+        .or_else(|| tool_input.get("cmd"))
+        .and_then(|v| v.as_str())
+        .or_else(|| tool_input.as_str())?
+        .trim();
+    if command.is_empty() || command.contains("propose done") || command.contains("propose blocked") {
+        return None;
+    }
+    let exit_code = extract_exit_code_from_tool_response(tool_response)?;
+    Some((command.to_owned(), exit_code))
+}
+
+const KNOWN_COMMAND_PREFIXES: &[&str] = &[
+    "bazel ",
+    "bin/checkleft",
+    "checkleft ",
+    "\"$CUBE_BIN\"",
+    "cube ",
+    "cargo ",
+    "npm ",
+    "pnpm ",
+    "yarn ",
+    "pytest",
+    "go ",
+    "jj ",
+    "git ",
+    "gh ",
+    "make ",
+    "python",
+    "uv ",
+    "sh ",
+    "bash ",
+    "rustc ",
+    "swift ",
+];
+
+fn extract_exit_code_near(text: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["exited with code ", "exited ", "exit code ", "(exit "] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = &lower[idx + marker.len()..];
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if let Ok(code) = digits.parse::<i64>()
+                && code != 0
+            {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn extract_command_from_explanation(explanation: &str) -> Option<String> {
+    let mut rest = explanation;
+    while let Some(start) = rest.find('`') {
+        let after_start = &rest[start + 1..];
+        let Some(end) = after_start.find('`') else {
+            break;
+        };
+        let span = after_start[..end].trim();
+        let tail = &after_start[end + 1..];
+        if KNOWN_COMMAND_PREFIXES.iter().any(|p| span.starts_with(p)) {
+            return Some(match extract_exit_code_near(tail.lines().next().unwrap_or(tail)) {
+                Some(code) => format!("`{span}` (exit {code})"),
+                None => format!("`{span}`"),
+            });
+        }
+        rest = tail;
+    }
+    for line in explanation.lines() {
+        let lower = line.to_ascii_lowercase();
+        let Some(code) = extract_exit_code_near(&lower) else {
+            continue;
+        };
+        for tool in [
+            "bazel",
+            "bin/checkleft",
+            "checkleft",
+            "cargo",
+            "npm",
+            "pnpm",
+            "yarn",
+            "pytest",
+            "cube",
+            "jj",
+            "git",
+            "gh",
+        ] {
+            for (idx, _) in lower.match_indices(tool) {
+                if idx > 0 && lower.as_bytes()[idx - 1].is_ascii_alphanumeric() {
+                    continue;
+                }
+                let after = line[idx..].trim();
+                let mut words = after.split_whitespace();
+                let Some(first) = words.next() else {
+                    continue;
+                };
+                let cmd = match words.next() {
+                    Some(sub)
+                        if sub
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | ':'))
+                            && !matches!(sub.to_ascii_lowercase().as_str(), "exited" | "failed" | "returned") =>
+                    {
+                        format!("{first} {sub}")
+                    }
+                    _ => first.to_owned(),
+                };
+                return Some(format!("`{cmd}` (exit {code})"));
+            }
+        }
+    }
+    None
+}
+
+fn is_volatile_run_token(token: &str) -> bool {
+    if token.starts_with("exec_") || token.starts_with("crz_") || token.starts_with("task_") {
+        return true;
+    }
+    if let Some((_, suffix)) = token.rsplit_once("-agent-")
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn normalize_blocker_text(text: &str) -> String {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '/' | '.' | ':'))
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_ascii_lowercase())
+        .filter(|tok| !is_volatile_run_token(tok))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn diagnostic_locations(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split_whitespace() {
+        let token = raw.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '\'' | '"' | '`'));
+        let token = token.trim_end_matches('.');
+        let Some((path, line_part)) = token.split_once(':') else {
+            continue;
+        };
+        let line_digits: String = line_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if line_digits.is_empty() || !path.contains('/') {
+            continue;
+        }
+        let Some((_, file)) = path.rsplit_once('/') else {
+            continue;
+        };
+        let valid_ext = file.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty() && !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        });
+        if valid_ext {
+            let loc = format!("{}:{line_digits}", path.to_ascii_lowercase());
+            if !out.contains(&loc) {
+                out.push(loc);
+            }
+        }
+    }
+    out
+}
+
+fn same_declared_blocker(a: &DeclaredConflictBlocker, b: &DeclaredConflictBlocker) -> bool {
+    let norm_a = normalize_blocker_text(&a.explanation);
+    let norm_b = normalize_blocker_text(&b.explanation);
+    if !norm_a.is_empty() && norm_a == norm_b {
+        return true;
+    }
+    if let (Some(cmd_a), Some(cmd_b)) = (
+        a.recorded_failed_command.as_deref(),
+        b.recorded_failed_command.as_deref(),
+    ) {
+        let norm_cmd_a = normalize_blocker_text(cmd_a);
+        let norm_cmd_b = normalize_blocker_text(cmd_b);
+        if !norm_cmd_a.is_empty() && norm_cmd_a == norm_cmd_b {
+            return true;
+        }
+    }
+    let locs_a = diagnostic_locations(&a.explanation);
+    let locs_b = diagnostic_locations(&b.explanation);
+    !locs_a.is_empty() && locs_a.iter().any(|loc| locs_b.contains(loc))
+}
+
+fn declared_blocker_for_revision_on(
+    conn: &Connection,
+    revision_task_id: &str,
+) -> Result<Option<DeclaredConflictBlocker>> {
+    let has_open_question: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')
+             OR EXISTS(SELECT 1 FROM operator_question_links WHERE work_item_id = ?1 AND status = 'open')",
+        [revision_task_id],
+        |row| row.get(0),
+    )?;
+    if has_open_question {
+        return Ok(None);
+    }
+    struct RevisionExecRow {
+        id: String,
+        run_done_outcome: Option<String>,
+        last_failed_command: Option<String>,
+        last_error: Option<String>,
+    }
+    let Some(exec_row) = conn
+        .query_row(
+            "SELECT id, run_done_outcome, last_failed_command, last_error
+               FROM work_executions
+              WHERE work_item_id = ?1 AND kind = 'revision_implementation'
+              ORDER BY created_at DESC, rowid DESC
+              LIMIT 1",
+            [revision_task_id],
+            |row| {
+                Ok(RevisionExecRow {
+                    id: row.get(0)?,
+                    run_done_outcome: row.get(1)?,
+                    last_failed_command: row.get(2)?,
+                    last_error: row.get(3)?,
+                })
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let RevisionExecRow {
+        id: exec_id,
+        run_done_outcome,
+        last_failed_command,
+        last_error,
+    } = exec_row;
+
+    let mut proposal_texts: Vec<String> = Vec::new();
+    let mut proposal_blocked = false;
+    let mut queue_ci_failed_cmd: Option<String> = None;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT kind, payload_json FROM worker_proposals
+              WHERE work_item_id = ?1 AND execution_id = ?2
+                AND kind IN ('run_done', 'blocked') AND state = 'applied'
+              ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![revision_task_id, exec_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (kind, payload_json) = row?;
+            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
+                continue;
+            };
+            if kind == "blocked" {
+                proposal_blocked = true;
+                if let Some(reason) = payload.get("reason").and_then(|v| v.as_str()).map(str::trim)
+                    && !reason.is_empty()
+                    && !proposal_texts.iter().any(|seen| seen == reason)
+                {
+                    proposal_texts.push(reason.to_owned());
+                }
+            } else if kind == "run_done" && payload.get("outcome").and_then(|v| v.as_str()) == Some("blocked") {
+                proposal_blocked = true;
+                if let Some(summary) = payload.get("summary").and_then(|v| v.as_str()).map(str::trim)
+                    && !summary.is_empty()
+                    && !proposal_texts.iter().any(|seen| seen == summary)
+                {
+                    proposal_texts.push(summary.to_owned());
+                }
+                if queue_ci_failed_cmd.is_none()
+                    && let Some(runs) = payload
+                        .get("queue_ci_evidence")
+                        .and_then(|e| e.get("runs"))
+                        .and_then(|r| r.as_array())
+                {
+                    for run in runs {
+                        let code = run.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if code != 0
+                            && let Some(cmd) = run.get("command").and_then(|v| v.as_str()).map(str::trim)
+                            && !cmd.is_empty()
+                        {
+                            queue_ci_failed_cmd = Some(format_failed_command(cmd, code));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let audit_declared_blocked: bool = if proposal_blocked || run_done_outcome.as_deref() == Some("blocked") {
+        true
+    } else {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_status_audit WHERE work_item_id = ?1 AND basis = 'declared_blocked')",
+            [revision_task_id],
+            |row| row.get(0),
+        )?
+    };
+    if !audit_declared_blocked {
+        return Ok(None);
+    }
+
+    let explanation = if !proposal_texts.is_empty() {
+        proposal_texts.join("\n\n")
+    } else {
+        let task_detail: Option<String> = conn
+            .query_row(
+                "SELECT blocked_detail FROM tasks WHERE id = ?1",
+                [revision_task_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let run_error: Option<String> = conn
+            .query_row(
+                "SELECT error_text FROM work_runs WHERE execution_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [&exec_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        task_detail
+            .or(run_error)
+            .or(last_error)
+            .map(|text| strip_worker_failure_header(&text).to_owned())
+            .unwrap_or_default()
+    };
+    if explanation.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let recorded_failed_command = last_failed_command
+        .filter(|s| !s.trim().is_empty())
+        .or(queue_ci_failed_cmd);
+    let failing_command = recorded_failed_command
+        .clone()
+        .or_else(|| extract_command_from_explanation(&explanation));
+
+    Ok(Some(DeclaredConflictBlocker {
+        explanation,
+        recorded_failed_command,
+        failing_command,
+    }))
+}
+
+fn collect_conflict_stop_worker_context(
+    conn: &Connection,
+    attempt: &ConflictResolution,
+) -> Result<ConflictStopWorkerContext> {
+    let mut ctx = ConflictStopWorkerContext::default();
+    let mut stmt = conn.prepare(
+        "SELECT cr.id, cr.declared_blocker, cr.revision_task_id, cr.head_sha_before
+           FROM conflict_resolutions cr
+          WHERE cr.work_item_id = ?1 AND cr.pr_url = ?2
+          ORDER BY CASE WHEN cr.id = ?3 THEN 0 ELSE 1 END, cr.created_at DESC, cr.id DESC",
+    )?;
+    let attempts = stmt
+        .query_map(params![attempt.work_item_id, attempt.pr_url, attempt.id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    for (_cr_id, stored_blocker, revision_task_id, head_sha_before) in &attempts {
+        let Some(rev_id) = revision_task_id.as_deref() else {
+            if ctx.declared_explanation.is_none()
+                && let Some(stored) = stored_blocker.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                ctx.declared_explanation = Some(stored.to_owned());
+                ctx.failing_command = extract_command_from_explanation(stored);
+            }
+            continue;
+        };
+
+        if ctx.declared_explanation.is_none() {
+            if let Some(blocker) = declared_blocker_for_revision_on(conn, rev_id)? {
+                ctx.declared_explanation = Some(blocker.explanation);
+                ctx.failing_command = blocker.failing_command;
+            } else if let Some(stored) = stored_blocker.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                ctx.declared_explanation = Some(stored.to_owned());
+                ctx.failing_command = extract_command_from_explanation(stored);
+            }
+        }
+
+        if ctx.fallback_error.is_none() {
+            struct RevisionFallbackErrors {
+                dispatch_err: Option<String>,
+                blocked_detail: Option<String>,
+                exec_err: Option<String>,
+                run_err: Option<String>,
+            }
+            let fallback = conn
+                .query_row(
+                    "SELECT t.dispatch_failed_error, t.blocked_detail,
+                            (SELECT we.last_error FROM work_executions we
+                              WHERE we.work_item_id = t.id ORDER BY we.created_at DESC, we.rowid DESC LIMIT 1),
+                            (SELECT wr.error_text FROM work_executions we
+                              JOIN work_runs wr ON wr.execution_id = we.id
+                              WHERE we.work_item_id = t.id ORDER BY wr.created_at DESC, wr.id DESC LIMIT 1)
+                       FROM tasks t WHERE t.id = ?1",
+                    [rev_id],
+                    |row| {
+                        Ok(RevisionFallbackErrors {
+                            dispatch_err: row.get(0)?,
+                            blocked_detail: row.get(1)?,
+                            exec_err: row.get(2)?,
+                            run_err: row.get(3)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(RevisionFallbackErrors {
+                dispatch_err,
+                blocked_detail,
+                exec_err,
+                run_err,
+            }) = fallback
+            {
+                let candidate = dispatch_err
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        run_err
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| strip_worker_failure_header(&s).to_owned())
+                    })
+                    .or_else(|| exec_err.filter(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        blocked_detail
+                            .filter(|s| !s.trim().is_empty() && !s.starts_with("Spawning remediation attempt"))
+                            .map(|s| strip_worker_failure_header(&s).to_owned())
+                    });
+                if let Some(err) = candidate {
+                    ctx.fallback_error = Some(err);
+                }
+            }
+        }
+
+        if ctx.failing_command.is_none() {
+            let exec_cmd: Option<String> = conn
+                .query_row(
+                    "SELECT last_failed_command FROM work_executions
+                      WHERE work_item_id = ?1 AND last_failed_command IS NOT NULL AND last_failed_command != ''
+                      ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    [rev_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(cmd) = exec_cmd {
+                ctx.failing_command = Some(cmd);
+            }
+        }
+
+        if ctx.preserved.is_none() && (attempt.head_sha_before.is_none() || head_sha_before == &attempt.head_sha_before)
+        {
+            let preserved: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT id, preserved_commit_id FROM work_executions
+                      WHERE work_item_id = ?1 AND preserved_commit_id IS NOT NULL AND preserved_commit_id != ''
+                      ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    [rev_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some(p) = preserved {
+                ctx.preserved = Some(p);
+            }
+        }
+    }
+
+    if ctx.failing_command.is_none()
+        && let Some(exp) = ctx.declared_explanation.as_deref()
+    {
+        ctx.failing_command = extract_command_from_explanation(exp);
+    }
+
+    Ok(ctx)
+}
+
+fn format_conflict_stop_detail(conn: &Connection, attempt: &ConflictResolution) -> Result<String> {
+    let reason = attempt
+        .failure_reason
+        .as_deref()
+        .unwrap_or("Conflict remediation stopped without a result");
+    if conflict_workspace_failed(attempt) || reason.starts_with("lockfile_regeneration_failed:") {
+        return Ok(format!("Conflict remediation stopped: {reason}"));
+    }
+    let ctx = collect_conflict_stop_worker_context(conn, attempt)?;
+    let mut detail = if reason == CHURN_GUARD_REASON {
+        if ctx.declared_explanation.is_some() {
+            "Conflict remediation stopped after repeated unsuccessful attempts.".to_owned()
+        } else {
+            format!(
+                "Conflict remediation stopped after repeated unsuccessful attempts.{}",
+                ctx.fallback_error
+                    .as_deref()
+                    .map(|error| format!(" Last workspace or worker error: {error}"))
+                    .unwrap_or_default()
+            )
+        }
+    } else if reason == REPEATED_DECLARED_BLOCKER_REASON {
+        "Conflict remediation stopped after repeated attempts hit the same declared blocker on an unchanged base."
+            .to_owned()
+    } else {
+        format!("Conflict remediation stopped: {reason}")
+    };
+
+    if let Some(explanation) = ctx.declared_explanation.as_deref()
+        && explanation != reason
+    {
+        detail.push_str(&format!("\n\nLast worker explanation: {explanation}"));
+    } else if reason == REPEATED_DECLARED_BLOCKER_REASON
+        && let Some(error) = ctx.fallback_error.as_deref()
+    {
+        detail.push_str(&format!(" Last workspace or worker error: {error}"));
+    }
+
+    if let Some(cmd) = ctx.failing_command.as_deref() {
+        detail.push_str(&format!("\n\nFailing command: {cmd}"));
+    }
+
+    if let Some((exec_id, commit_id)) = ctx.preserved.as_ref() {
+        detail.push_str(&format!(
+            "\n\nPreserved work: `preserved/{exec_id}` (commit `{commit_id}`)."
+        ));
+    }
+
+    Ok(detail)
+}
+
 /// Record why a failed or abandoned conflict attempt stopped.
 ///
 /// The parent task's `blocked_detail` and `blocked_attempt_id` name the
@@ -66,25 +734,7 @@ pub(crate) fn surface_conflict_stop(conn: &rusqlite::Transaction<'_>, attempt_id
         .failure_reason
         .as_deref()
         .unwrap_or("Conflict remediation stopped without a result");
-    let detail = if reason == CHURN_GUARD_REASON {
-        let last_error: Option<String> = conn
-            .query_row(
-                "SELECT t.dispatch_failed_error FROM conflict_resolutions cr JOIN tasks t ON t.id = cr.revision_task_id
-                 WHERE cr.work_item_id = ?1 AND t.dispatch_failed_error IS NOT NULL
-                 ORDER BY cr.created_at DESC, cr.id DESC LIMIT 1",
-                [&attempt.work_item_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        format!(
-            "Conflict remediation stopped after repeated unsuccessful attempts.{}",
-            last_error
-                .map(|error| format!(" Last workspace or worker error: {error}"))
-                .unwrap_or_default()
-        )
-    } else {
-        format!("Conflict remediation stopped: {reason}")
-    };
+    let detail = format_conflict_stop_detail(conn, &attempt)?;
     // The scalar blocked reason is only overwritten when the parent is waiting
     // on the merge conflict itself. A higher-priority blocker (dependency,
     // review feedback) keeps its reason, but the stop is still raised below.
@@ -132,11 +782,26 @@ fn conflict_stop_missing(conn: &rusqlite::Connection, attempt_id: &str) -> Resul
              OR NOT EXISTS(
              SELECT 1 FROM work_attention_items a WHERE a.work_item_id = t.id
                AND a.kind = CASE WHEN cr.failure_reason LIKE 'lockfile_regeneration_failed:%' THEN ?3 ELSE ?2 END
-               AND a.status = 'open')))",
+               AND a.status = 'open')
+             OR (COALESCE(cr.failure_reason, '') NOT LIKE ?4 || '%'
+                 AND COALESCE(cr.failure_reason, '') NOT LIKE 'lockfile_regeneration_failed:%'
+                 AND EXISTS(
+                     SELECT 1 FROM conflict_resolutions p
+                       JOIN work_executions we ON we.work_item_id = p.revision_task_id
+                      WHERE p.work_item_id = cr.work_item_id AND p.pr_url = cr.pr_url
+                        AND (cr.head_sha_before IS NULL OR p.head_sha_before IS cr.head_sha_before)
+                        AND we.preserved_commit_id IS NOT NULL AND we.preserved_commit_id != ''
+                 )
+                 AND EXISTS(
+                     SELECT 1 FROM work_attention_items a WHERE a.work_item_id = t.id
+                       AND a.kind = ?2 AND a.status = 'open'
+                       AND a.body_markdown NOT LIKE '%preserved/%'
+                 ))))",
         params![
             attempt_id,
             CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND,
-            LOCKFILE_REGENERATION_FAILED_ATTENTION_KIND
+            LOCKFILE_REGENERATION_FAILED_ATTENTION_KIND,
+            CONFLICT_WORKSPACE_FAILURE,
         ],
         |row| row.get(0),
     )?)
@@ -540,5 +1205,388 @@ impl WorkDb {
             [attempt_id],
         )?;
         Ok(())
+    }
+
+    /// Record or clear the last failing shell command observed on `execution_id`
+    /// from a `PostToolUse` hook event. When the exact command that last failed
+    /// later exits `0` in the same run, clear it so an intermediate failure is
+    /// not reported as the terminal failing command.
+    pub fn observe_post_tool_use_failed_command(
+        &self,
+        execution_id: &str,
+        tool_name: &str,
+        tool_input: &serde_json::Value,
+        tool_response: &serde_json::Value,
+    ) -> Result<bool> {
+        let Some((command, exit_code)) = extract_bash_command_and_exit_code(tool_name, tool_input, tool_response)
+        else {
+            return Ok(false);
+        };
+        if exit_code != 0 {
+            return self.record_execution_failed_command(execution_id, &command, exit_code);
+        }
+        let cmd_prefix = format!("`{}` (exit ", compact_single_line(&command, 320).replace('`', "'"));
+        let conn = self.connect()?;
+        Ok(conn.execute(
+            "UPDATE work_executions SET last_failed_command = NULL
+              WHERE id = ?1 AND last_failed_command LIKE ?2 || '%'",
+            params![execution_id, cmd_prefix],
+        )? > 0)
+    }
+
+    /// Record a non-zero shell command exit on `execution_id` so stopped
+    /// remediation diagnostics can report the concrete failing command.
+    pub fn record_execution_failed_command(&self, execution_id: &str, command: &str, exit_code: i64) -> Result<bool> {
+        if exit_code == 0 || command.trim().is_empty() {
+            return Ok(false);
+        }
+        let formatted = format_failed_command(command, exit_code);
+        let conn = self.connect()?;
+        Ok(conn.execute(
+            "UPDATE work_executions SET last_failed_command = ?2 WHERE id = ?1",
+            params![execution_id, formatted],
+        )? > 0)
+    }
+
+    /// Persist the live target-branch tip SHA observed when `attempt_id` was
+    /// created (`baseRef.target.oid`, distinct from GitHub's PR-open `baseRefOid`
+    /// stored in `base_sha_at_trigger`). Unlike `base_sha_at_trigger`, this
+    /// column is never nulled when freeing the `(work_item_id, base, head)`
+    /// UNIQUE slot, so prior attempts retain the base SHA they actually ran on.
+    pub fn record_conflict_observed_base_sha(&self, attempt_id: &str, observed_base_sha: &str) -> Result<bool> {
+        if observed_base_sha.trim().is_empty() {
+            return Ok(false);
+        }
+        let conn = self.connect()?;
+        Ok(conn.execute(
+            "UPDATE conflict_resolutions SET observed_base_sha = ?2 WHERE id = ?1",
+            params![attempt_id, observed_base_sha],
+        )? > 0)
+    }
+
+    /// The target-branch SHA `attempt_id` observed (falling back to
+    /// `base_sha_at_trigger` when no separate branch tip was recorded).
+    pub fn conflict_observed_base_sha(&self, attempt_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .connect()?
+            .query_row(
+                "SELECT COALESCE(observed_base_sha, base_sha_at_trigger)
+                   FROM conflict_resolutions WHERE id = ?1",
+                [attempt_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Free the `(work_item_id, base_sha_at_trigger, head_sha_before)` UNIQUE
+    /// slot held by a `repeated_declared_blocker` attempt once the target
+    /// branch's live tip has advanced (GitHub's `baseRefOid` stays pinned to
+    /// PR-open time, so without clearing `base_sha_at_trigger` a moved `main`
+    /// would still collide on insert). `observed_base_sha` keeps the SHA the
+    /// failed attempt actually ran against.
+    pub fn release_repeated_blocker_key_for_moved_base(&self, attempt_id: &str) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let rows = tx.execute(
+            "UPDATE conflict_resolutions
+                SET observed_base_sha   = COALESCE(observed_base_sha, base_sha_at_trigger),
+                    base_sha_at_trigger = NULL
+              WHERE id = ?1
+                AND status = 'failed'
+                AND failure_reason = ?2
+                AND base_sha_at_trigger IS NOT NULL",
+            params![attempt_id, REPEATED_DECLARED_BLOCKER_REASON],
+        )?;
+        tx.commit()?;
+        Ok(rows > 0)
+    }
+
+    /// When a prior conflict-resolution attempt for the same PR and `head_sha`
+    /// already produced a preserved local resolution (or is still releasing its
+    /// workspace lease to preserve one), return `Some(residual_conflict_files)`
+    /// so the mechanical ladder skips `cube workspace rebase` (which would
+    /// rewrite the PR bookmark onto conflicted commits and discard the worker's
+    /// resolved history) and lets the next worker resume `preserved/<exec>`.
+    pub fn conflict_attempt_has_preserved_predecessor(&self, attempt_id: &str) -> Result<Option<Option<usize>>> {
+        let conn = self.connect()?;
+        let prior_rung: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT p.resolved_by_rung
+                   FROM conflict_resolutions cur
+                   JOIN conflict_resolutions p
+                     ON p.work_item_id = cur.work_item_id
+                    AND p.pr_url = cur.pr_url
+                    AND p.id != cur.id
+                    AND (cur.head_sha_before IS NULL OR p.head_sha_before = cur.head_sha_before)
+                   JOIN work_executions we
+                     ON we.work_item_id = p.revision_task_id
+                  WHERE cur.id = ?1
+                    AND we.kind = 'revision_implementation'
+                    AND we.status IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+                    AND ((we.preserved_commit_id IS NOT NULL AND we.preserved_commit_id != '')
+                         OR (we.cube_lease_id IS NOT NULL AND we.cube_lease_id != ''))
+                  ORDER BY we.created_at DESC, we.rowid DESC
+                  LIMIT 1",
+                [attempt_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?;
+        Ok(prior_rung.map(|rung| if rung == Some(2) { Some(1) } else { None }))
+    }
+
+    /// Inspect a conflict attempt whose revision worker stopped without pushing
+    /// after declaring itself `blocked` (with no open operator question).
+    ///
+    /// Records the declared blocker on `attempt_id`. When an earlier attempt
+    /// for the same `(work_item_id, pr_url)` on the same PR head and unchanged
+    /// base already failed with the same declared blocker, marks `attempt_id`
+    /// `failed` (`repeated_declared_blocker`), surfaces the explanation,
+    /// failing command, and `preserved/<exec>` pointer on the parent card and
+    /// attention item, archives the moot revision, and returns
+    /// [`DeadConflictRevisionVerdict::StoppedRepeatedBlocker`].
+    pub fn evaluate_dead_conflict_revision(
+        &self,
+        attempt_id: &str,
+        current_base_sha: Option<&str>,
+    ) -> Result<DeadConflictRevisionVerdict> {
+        {
+            let conn = self.connect()?;
+            let Some(attempt) = query_conflict_resolution(&conn, attempt_id)? else {
+                return Ok(DeadConflictRevisionVerdict::AllowRetry);
+            };
+            if attempt.status == "failed" && attempt.failure_reason.as_deref() == Some(REPEATED_DECLARED_BLOCKER_REASON)
+            {
+                return Ok(DeadConflictRevisionVerdict::StoppedRepeatedBlocker(Box::new(attempt)));
+            }
+            if !matches!(attempt.status.as_str(), "pending" | "running") {
+                return Ok(DeadConflictRevisionVerdict::AllowRetry);
+            }
+            let Some(ref rev_id) = attempt.revision_task_id else {
+                return Ok(DeadConflictRevisionVerdict::AllowRetry);
+            };
+            if declared_blocker_for_revision_on(&conn, rev_id)?.is_none() {
+                return Ok(DeadConflictRevisionVerdict::AllowRetry);
+            }
+        }
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut pending = crate::PendingEvents::new();
+
+        let Some(attempt) = query_conflict_resolution(&tx, attempt_id)? else {
+            return Ok(DeadConflictRevisionVerdict::AllowRetry);
+        };
+        if attempt.status == "failed" && attempt.failure_reason.as_deref() == Some(REPEATED_DECLARED_BLOCKER_REASON) {
+            return Ok(DeadConflictRevisionVerdict::StoppedRepeatedBlocker(Box::new(attempt)));
+        }
+        if !matches!(attempt.status.as_str(), "pending" | "running") {
+            return Ok(DeadConflictRevisionVerdict::AllowRetry);
+        }
+        let Some(ref rev_id) = attempt.revision_task_id else {
+            return Ok(DeadConflictRevisionVerdict::AllowRetry);
+        };
+        let Some(blocker) = declared_blocker_for_revision_on(&tx, rev_id)? else {
+            return Ok(DeadConflictRevisionVerdict::AllowRetry);
+        };
+
+        let base_hint = current_base_sha.filter(|s| !s.trim().is_empty());
+        tx.execute(
+            "UPDATE conflict_resolutions
+                SET declared_blocker  = ?2,
+                    observed_base_sha = COALESCE(observed_base_sha, ?3, base_sha_at_trigger)
+              WHERE id = ?1",
+            params![attempt_id, blocker.explanation, base_hint],
+        )?;
+
+        let attempt_base: Option<String> = tx.query_row(
+            "SELECT COALESCE(observed_base_sha, base_sha_at_trigger)
+               FROM conflict_resolutions WHERE id = ?1",
+            [attempt_id],
+            |row| row.get(0),
+        )?;
+
+        // If the live target branch has already advanced past the base this
+        // attempt ran against, the environment has changed and a fresh attempt
+        // on the new base should proceed.
+        let live_base_advanced = match (base_hint, attempt_base.as_deref()) {
+            (Some(live), Some(recorded)) => live != recorded,
+            _ => false,
+        };
+
+        let mut repeated = false;
+        if !live_base_advanced {
+            let mut stmt = tx.prepare(
+                "SELECT id, revision_task_id, declared_blocker, head_sha_before,
+                        COALESCE(observed_base_sha, base_sha_at_trigger)
+                   FROM conflict_resolutions
+                  WHERE work_item_id = ?1
+                    AND pr_url = ?2
+                    AND id != ?3
+                    AND event_source NOT IN ('speculative_predicted', ?4)
+                    AND deferral_end_reason IS NULL
+                    AND (declared_blocker IS NOT NULL OR revision_task_id IS NOT NULL)
+                  ORDER BY created_at DESC, id DESC",
+            )?;
+            let priors = stmt
+                .query_map(
+                    params![
+                        attempt.work_item_id,
+                        attempt.pr_url,
+                        attempt.id,
+                        crate::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE,
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+
+            for (_prior_id, prior_rev_id, prior_stored_blocker, prior_head, prior_base) in priors {
+                if attempt.head_sha_before.is_some() && prior_head != attempt.head_sha_before {
+                    continue;
+                }
+                if prior_base != attempt_base {
+                    continue;
+                }
+                let prior_blocker = if let Some(stored) =
+                    prior_stored_blocker.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let recorded_cmd = match prior_rev_id.as_deref() {
+                        Some(r) => declared_blocker_for_revision_on(&tx, r)?.and_then(|b| b.recorded_failed_command),
+                        None => None,
+                    };
+                    Some(DeclaredConflictBlocker {
+                        explanation: stored.to_owned(),
+                        failing_command: recorded_cmd
+                            .clone()
+                            .or_else(|| extract_command_from_explanation(stored)),
+                        recorded_failed_command: recorded_cmd,
+                    })
+                } else if let Some(r) = prior_rev_id.as_deref() {
+                    declared_blocker_for_revision_on(&tx, r)?
+                } else {
+                    None
+                };
+                if let Some(ref prior_blocker) = prior_blocker
+                    && same_declared_blocker(&blocker, prior_blocker)
+                {
+                    repeated = true;
+                    break;
+                }
+            }
+        }
+
+        if !repeated {
+            tx.commit()?;
+            return Ok(DeadConflictRevisionVerdict::AllowRetry);
+        }
+
+        let now = now_string();
+        tx.execute(
+            "UPDATE conflict_resolutions
+                SET status           = 'failed',
+                    failure_reason   = ?2,
+                    finished_at      = COALESCE(finished_at, ?3),
+                    resolved_by_rung = NULL
+              WHERE id = ?1
+                AND status IN ('pending', 'running')",
+            params![attempt_id, REPEATED_DECLARED_BLOCKER_REASON, now],
+        )?;
+        crate::conflict_res::retire_superseded_pending_conflict_attempts_in_tx(
+            &tx,
+            &attempt.work_item_id,
+            attempt_id,
+            &now,
+        )?;
+        surface_conflict_stop(&tx, attempt_id)?;
+        crate::merge_conflict_merging::stop(&tx, &attempt.work_item_id, REPEATED_DECLARED_BLOCKER_REASON)?;
+        let _ = crate::conflict_res::close_moot_revision_task_in_tx(
+            &tx,
+            &mut pending,
+            rev_id,
+            ArchiveProvenance::new(
+                ARCHIVE_MECHANISM_CONFLICT_WATCH_SUPERSESSION,
+                "conflict remediation stopped on repeated declared blocker",
+            ),
+            "engine",
+        )?;
+        crate::board_notifications::stage_task_board_change(&mut pending, &tx, &attempt.work_item_id)?;
+        let updated = query_conflict_resolution(&tx, attempt_id)?
+            .with_context(|| format!("missing conflict_resolution after repeated-blocker stop: {attempt_id}"))?;
+        crate::commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(DeadConflictRevisionVerdict::StoppedRepeatedBlocker(Box::new(updated)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_blocker_matching_ignores_run_tokens_and_catches_shared_source_anchor() {
+        let first = DeclaredConflictBlocker {
+            explanation: "workspace /tmp/mono-agent-582 (exec_18edaa51387040dc_1d3f): pre-existing failure on main at tools/boss/app-macos/Tests/AttentionTests.swift:1278".into(),
+            recorded_failed_command: None,
+            failing_command: None,
+        };
+        let exact_with_new_run_ids = DeclaredConflictBlocker {
+            explanation: "workspace /tmp/mono-agent-583 (exec_18edaa51387040dc_2a00): pre-existing failure on main at tools/boss/app-macos/Tests/AttentionTests.swift:1278".into(),
+            recorded_failed_command: None,
+            failing_command: None,
+        };
+        assert!(same_declared_blocker(&first, &exact_with_new_run_ids));
+
+        let paraphrased_same_location = DeclaredConflictBlocker {
+            explanation: "Cannot push resolved conflict because `bazel test //tools/boss/app-macos/...` fails on unchanged main in tools/boss/app-macos/Tests/AttentionTests.swift:1278.".into(),
+            recorded_failed_command: None,
+            failing_command: None,
+        };
+        assert!(same_declared_blocker(&first, &paraphrased_same_location));
+
+        let different_blocker = DeclaredConflictBlocker {
+            explanation: "Cannot resolve conflict: missing remote credentials for registry.example.com".into(),
+            recorded_failed_command: None,
+            failing_command: None,
+        };
+        assert!(!same_declared_blocker(&first, &different_blocker));
+    }
+
+    #[test]
+    fn extracts_failing_command_from_post_tool_use_and_explanation_prose() {
+        let extracted = extract_bash_command_and_exit_code(
+            "Bash",
+            &serde_json::json!({"command": "bazel test //tools/boss/app-macos/..."}),
+            &serde_json::json!({"exit_code": 3, "stdout": "FAILED"}),
+        );
+        assert_eq!(extracted, Some(("bazel test //tools/boss/app-macos/...".to_owned(), 3)));
+
+        // Self-invocation of `boss propose done` must never overwrite the failing command.
+        assert_eq!(
+            extract_bash_command_and_exit_code(
+                "Bash",
+                &serde_json::json!({"command": "\"$BOSS_BIN\" propose done --outcome blocked"}),
+                &serde_json::json!({"exit_code": 1}),
+            ),
+            None
+        );
+
+        assert_eq!(
+            extract_command_from_explanation(
+                "Blocked by pre-existing failure: `bazel test //tools/boss/app-macos/...` exited with code 3."
+            ),
+            Some("`bazel test //tools/boss/app-macos/...` (exit 3)".to_owned())
+        );
+        assert_eq!(
+            extract_command_from_explanation("bazel build exited 1 on main (AttentionTests.swift:1278)"),
+            Some("`bazel build` (exit 1)".to_owned())
+        );
     }
 }

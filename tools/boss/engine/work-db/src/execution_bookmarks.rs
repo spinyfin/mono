@@ -280,6 +280,19 @@ impl WorkDb {
                 |row| row.get(0),
             )
             .optional()?;
+        let id = match id {
+            Some(id) => Some(id),
+            None if execution.kind == boss_protocol::ExecutionKind::RevisionImplementation => {
+                blocked_workspace::prior_conflict_revision_execution_id(
+                    &conn,
+                    &execution.work_item_id,
+                    &execution.id,
+                    Some(&execution.created_at),
+                    true,
+                )?
+            }
+            None => None,
+        };
         let Some(id) = id else { return Ok(None) };
         let prior = query_execution(&conn, &id)?.context("recovery predecessor disappeared")?;
         Ok(prior.status.is_terminal().then_some(prior))

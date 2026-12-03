@@ -227,7 +227,10 @@ pub async fn restore_preserved(
         )
         .await?;
     }
-    let sources = format!("({}) ~ ::{base}", unpublished(&tip));
+    let rebased_trunk = resolve_rebased_trunk_base(jj, record, base, &tip).await?;
+    let effective_base = rebased_trunk.as_deref().unwrap_or(base);
+    let pr_bound = rebased_trunk.is_some();
+    let sources = format!("({}) ~ ::{effective_base}", unpublished(&tip));
     let commits = log(
         jj,
         &record.repo_path,
@@ -237,42 +240,58 @@ pub async fn restore_preserved(
     .await?;
     let mut selected_tip = tip.clone();
     if !commits.is_empty() {
-        let change = log(jj, &record.repo_path, &tip, "change_id").await?;
-        // Include empty connectors in the roots; exclude published history.
-        let roots = format!("roots(::{tip} ~ (::remote_bookmarks() | ::{base}))");
-        jj.run(workspace, &["rebase", "-s", &roots, "-d", base]).await?;
-        let evolved = log(
-            jj,
-            &record.repo_path,
-            &format!("{change} & {base}::"),
-            "commit_id ++ \"\\n\"",
-        )
-        .await?;
-        let mut selected = None;
-        for candidate in evolved.lines() {
-            let history = jj
-                .run(
-                    &record.repo_path,
-                    &[
-                        "--ignore-working-copy",
-                        "evolog",
-                        "--no-graph",
-                        "-r",
-                        candidate,
-                        "-T",
-                        "commit_id ++ \"\\n\"",
-                    ],
-                )
+        let trunk_already_ancestor = pr_bound
+            && log(
+                jj,
+                &record.repo_path,
+                &format!("{effective_base} ~ ::{tip}"),
+                "commit_id",
+            )
+            .await?
+            .trim()
+            .is_empty();
+        if trunk_already_ancestor {
+            jj.run(workspace, &["edit", &selected_tip]).await?;
+        } else {
+            let change = log(jj, &record.repo_path, &tip, "change_id").await?;
+            let change = super::preserved::change_revset(change.trim());
+            // Include empty connectors in the roots; exclude published history.
+            let roots = format!("roots(::{tip} ~ (::remote_bookmarks() | ::{effective_base}))");
+            jj.run(workspace, &["rebase", "-s", &roots, "-d", effective_base])
                 .await?;
-            if history.lines().any(|version| version == tip) {
-                selected = Some(candidate);
-                break;
+            let evolved = log(
+                jj,
+                &record.repo_path,
+                &format!("({change}) & {effective_base}::"),
+                "commit_id ++ \"\\n\"",
+            )
+            .await?;
+            let mut selected = None;
+            for candidate in evolved.lines() {
+                let history = jj
+                    .run(
+                        &record.repo_path,
+                        &[
+                            "--ignore-working-copy",
+                            "evolog",
+                            "--no-graph",
+                            "-r",
+                            candidate,
+                            "-T",
+                            "commit_id ++ \"\\n\"",
+                        ],
+                    )
+                    .await?;
+                if history.lines().any(|version| version == tip) {
+                    selected = Some(candidate);
+                    break;
+                }
             }
+            let selected = selected
+                .ok_or_else(|| pointer_integrity_error("rebased preserved change has no identifiable evolution"))?;
+            selected_tip = selected.to_owned();
+            jj.run(workspace, &["edit", selected]).await?;
         }
-        let selected = selected
-            .ok_or_else(|| pointer_integrity_error("rebased preserved change has no identifiable evolution"))?;
-        selected_tip = selected.to_owned();
-        jj.run(workspace, &["edit", selected]).await?;
         if discard_positioning {
             let remaining = log(
                 jj,
@@ -293,7 +312,7 @@ pub async fn restore_preserved(
                 "log",
                 "--no-graph",
                 "-r",
-                &format!("({base}..@) & conflicts()"),
+                &format!("({effective_base}..@) & conflicts()"),
                 "-T",
                 "change_id ++ \" \" ++ description.first_line() ++ \"\\n\"",
             ],
@@ -332,13 +351,56 @@ pub async fn restore_preserved(
         RestoreReport::builder()
             .pointer(preserved_name(&record.execution_id))
             .commits(commits)
-            .base_sha(base)
+            .base_sha(effective_base)
             .inherited_base(base)
+            .pr_bound(pr_bound)
             .conflicts(conflicts)
             .discarded_tips(discarded.join("\n"))
             .unrestaged_unpublished(unrestaged.join("\n"))
             .build(),
     ))
+}
+
+/// When `tip` already incorporates `trunk()` commits beyond the positioned PR
+/// head `base` (e.g. a conflict-resolution worker rebased the PR branch onto
+/// `main` and resolved conflicts locally before failing a pre-push gate),
+/// restaging onto `base` would undo that rebase and replay the rebased commits
+/// on top of the unrebased PR head. Return the current `trunk()` commit instead
+/// whenever the PR head itself has not moved away from the predecessor's floor.
+async fn resolve_rebased_trunk_base(
+    jj: &dyn Jj,
+    record: &ExecutionBookmark,
+    base: &str,
+    tip: &str,
+) -> Result<Option<String>> {
+    let trunk_out = log(jj, &record.repo_path, "present(trunk())", "commit_id ++ \"\\n\"").await?;
+    let trunk_commits: Vec<_> = trunk_out.lines().filter(|s| !s.is_empty()).collect();
+    let [trunk] = trunk_commits.as_slice() else {
+        return Ok(None);
+    };
+    if *trunk == base {
+        return Ok(None);
+    }
+    let same_pr_head = record.base_commit.as_deref() == Some(base)
+        || record.pr_head_before.as_deref() == Some(base)
+        || log(jj, &record.repo_path, &format!("{base} ~ ::{tip}"), "commit_id")
+            .await?
+            .trim()
+            .is_empty();
+    if !same_pr_head {
+        return Ok(None);
+    }
+    let ahead_trunk_in_tip = log(
+        jj,
+        &record.repo_path,
+        &format!("(::{tip} & ::{trunk}) ~ ::{base}"),
+        "commit_id",
+    )
+    .await?;
+    if ahead_trunk_in_tip.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((*trunk).to_owned()))
 }
 
 /// Keep variant-selection provenance separate from integrity archives.

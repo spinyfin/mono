@@ -239,9 +239,9 @@ impl WorkDb {
         let rows = tx.execute(
             "INSERT OR IGNORE INTO conflict_resolutions
                 (id, product_id, work_item_id, pr_url, pr_number,
-                 head_branch, base_branch, base_sha_at_trigger,
+                 head_branch, base_branch, base_sha_at_trigger, observed_base_sha,
                  head_sha_before, status, failure_reason, created_at, finished_at, event_source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 id,
                 input.product_id,
@@ -1256,10 +1256,21 @@ impl WorkDb {
             tx.commit()?;
             return Ok(released);
         }
+        let was_repeated_blocker: bool = tx
+            .query_row(
+                "SELECT failure_reason = ?2 FROM conflict_resolutions WHERE id = ?1",
+                params![attempt_id, crate::REPEATED_DECLARED_BLOCKER_REASON],
+                |row| row.get::<_, Option<bool>>(0),
+            )
+            .optional()?
+            .flatten()
+            .unwrap_or(false);
         let rows = tx.execute(
             "UPDATE conflict_resolutions
                 SET status            = 'pending',
                     failure_reason    = NULL,
+                    declared_blocker  = NULL,
+                    revision_task_id  = CASE WHEN failure_reason = ?2 THEN NULL ELSE revision_task_id END,
                     head_sha_after    = NULL,
                     cube_lease_id     = NULL,
                     cube_workspace_id = NULL,
@@ -1268,7 +1279,7 @@ impl WorkDb {
                     finished_at       = NULL
               WHERE id = ?1
                 AND status IN ('failed', 'abandoned')",
-            params![attempt_id],
+            params![attempt_id, crate::REPEATED_DECLARED_BLOCKER_REASON],
         )?;
         if rows == 0 {
             tx.commit()?;
@@ -1276,6 +1287,13 @@ impl WorkDb {
         }
         let reset = query_conflict_resolution(&tx, attempt_id)?
             .with_context(|| format!("unknown conflict_resolution after retry: {attempt_id}"))?;
+        if was_repeated_blocker {
+            tx.execute(
+                "UPDATE conflict_resolutions SET declared_blocker = NULL
+                  WHERE work_item_id = ?1 AND pr_url = ?2",
+                params![reset.work_item_id, reset.pr_url],
+            )?;
+        }
         // Re-stamp the parent's blocked state so the kanban shows the
         // card in `blocked: merge_conflict` again, and so the dispatcher
         // re-picks the row up. The flip is best-effort — if the parent
@@ -1837,7 +1855,13 @@ fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id
     // that question keeps the same hold — the owner closed it without
     // answering, and only an explicit start resumes the revision.
     if status == "blocked"
-        && super::conflict_mismatch::conflict_revision_awaits_mismatch_answer(conn, revision_task_id)?
+        && (super::conflict_mismatch::conflict_revision_awaits_mismatch_answer(conn, revision_task_id)?
+            || conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')
+                     OR EXISTS(SELECT 1 FROM operator_question_links WHERE work_item_id = ?1 AND status = 'open')",
+                [revision_task_id],
+                |row| row.get(0),
+            )?)
     {
         return Ok(true);
     }

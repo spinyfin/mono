@@ -586,3 +586,122 @@ async fn queue_eviction_conflict_no_op_rejects_advanced_base_and_allows_unchange
         }
     }
 }
+
+#[tokio::test]
+async fn conflict_revision_declared_blocked_stops_attempt_immediately_on_repeat() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4146";
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let (_dir, db, product_id, parent_chore_id, revision_1, execution_1, attempt_1) =
+        conflict_revision_fixture(workspace.path(), pr, head);
+    db.set_conflict_resolution_revision_task_id(&attempt_1, &revision_1)
+        .unwrap();
+
+    let TestHarness { handler, publisher, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+
+    // Attempt 1 declares `blocked`: first occurrence records the blocker and
+    // leaves `attempt_1` pending so `conflict_watch` can spawn one retry that
+    // resumes `preserved/<exec_1>`.
+    let payload = serde_json::to_string(&boss_protocol::RunDoneProposalPayload {
+        outcome: boss_protocol::RunDoneOutcome::Blocked,
+        summary: "Pre-push test gate failed on unchanged main at tools/boss/app-macos/Tests/AttentionTests.swift:1278"
+            .into(),
+        question: None,
+        queue_ci_evidence: None,
+        superseded_by: None,
+    })
+    .unwrap();
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution_1,
+        work_item_id: &revision_1,
+        kind: boss_protocol::ProposalKind::RunDone,
+        payload_json: &payload,
+        idempotency_key: "blocked-1",
+    })
+    .unwrap()
+    .unwrap();
+    let outcome_1 = handler
+        .finalize_declared_run_done(&execution_1, boss_protocol::RunDoneOutcome::Blocked)
+        .await;
+    assert!(matches!(outcome_1, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }));
+    assert_eq!(handler.on_stop(&execution_1).await, StopOutcome::AlreadyTerminal);
+    assert_eq!(
+        db.get_conflict_resolution(&attempt_1).unwrap().unwrap().status,
+        "pending"
+    );
+
+    // Supersede Attempt 1 (as `conflict_watch` does) and run Attempt 2 on the
+    // same base + head with the same declared blocker.
+    db.abandon_conflict_resolution_for_supersede(&attempt_1, "superseded_stale_head")
+        .unwrap();
+    let attempt_2 = db
+        .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+            product_id: product_id.clone(),
+            work_item_id: parent_chore_id.clone(),
+            pr_url: pr.into(),
+            pr_number: 4146,
+            head_branch: "feature".into(),
+            base_branch: "main".into(),
+            base_sha_at_trigger: Some("base_sha_1".into()),
+            head_sha_before: Some(head.into()),
+        })
+        .unwrap()
+        .unwrap()
+        .id;
+    let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);
+    let revision_2 = db
+        .create_revision(
+            crate::work::CreateRevisionInput::builder()
+                .parent_task_id(parent_chore_id.clone())
+                .description("Resolve merge conflict against main")
+                .created_via(format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}{attempt_2}"))
+                .build(),
+            &checker,
+        )
+        .unwrap()
+        .id;
+    db.set_conflict_resolution_revision_task_id(&attempt_2, &revision_2)
+        .unwrap();
+    let execution_2 = db.list_executions(Some(&revision_2)).unwrap()[0].id.clone();
+    db.start_execution_run(
+        &execution_2,
+        "worker-2",
+        "mono",
+        "lease-2",
+        "ws-2",
+        workspace.path().to_str().unwrap(),
+    )
+    .unwrap();
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution_2,
+        work_item_id: &revision_2,
+        kind: boss_protocol::ProposalKind::RunDone,
+        payload_json: &payload,
+        idempotency_key: "blocked-2",
+    })
+    .unwrap()
+    .unwrap();
+
+    let outcome_2 = handler
+        .finalize_declared_run_done(&execution_2, boss_protocol::RunDoneOutcome::Blocked)
+        .await;
+    assert!(matches!(outcome_2, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }));
+    assert_eq!(handler.on_stop(&execution_2).await, StopOutcome::AlreadyTerminal);
+
+    let stopped = db.get_conflict_resolution(&attempt_2).unwrap().unwrap();
+    assert_eq!(stopped.status, "failed");
+    assert_eq!(
+        stopped.failure_reason.as_deref(),
+        Some(crate::work::REPEATED_DECLARED_BLOCKER_REASON)
+    );
+    let typed = publisher.typed_events.lock().await.clone();
+    assert!(typed.iter().any(|(pid, ev)| {
+        pid == &product_id
+            && matches!(
+                ev,
+                FrontendEvent::ConflictResolutionFailed { attempt_id, failure_reason, .. }
+                    if attempt_id == &attempt_2
+                        && failure_reason == crate::work::REPEATED_DECLARED_BLOCKER_REASON
+            )
+    }));
+}

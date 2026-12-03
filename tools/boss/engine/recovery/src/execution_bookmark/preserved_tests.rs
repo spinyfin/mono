@@ -1740,3 +1740,198 @@ async fn unpublished_amendment_of_a_pushed_change_is_preserved() {
     );
     assert_eq!(preserved.trim(), amended);
 }
+
+#[tokio::test]
+async fn conflict_resolution_preserved_across_retries_keeps_rebased_stack_on_main_and_advances_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(dir.path());
+
+    // Build a two-commit PR branch (`pr-branch`) on the initial `main`.
+    JjRepo::run(&repo.worker, &["new", "main", "-m", "PR commit 1"]);
+    std::fs::write(repo.worker.join("conflict.txt"), "from pr commit 1\n").unwrap();
+    JjRepo::run(&repo.worker, &["new", "-m", "PR commit 2"]);
+    std::fs::write(repo.worker.join("feature.txt"), "from pr commit 2\n").unwrap();
+    JjRepo::snapshot(&repo.worker);
+    JjRepo::run(&repo.worker, &["bookmark", "set", "pr-branch", "-r", "@"]);
+    JjRepo::run(&repo.worker, &["git", "export"]);
+    JjRepo::run(&repo.repo, &["git", "fetch"]);
+    let pr_head_sha = JjRepo::run(&repo.repo, &["log", "--no-graph", "-r", "pr-branch", "-T", "commit_id"])
+        .trim()
+        .to_owned();
+
+    // Advance `main` with a conflicting edit on `conflict.txt`.
+    JjRepo::run(&repo.worker, &["new", "main", "-m", "Main base 1"]);
+    std::fs::write(repo.worker.join("conflict.txt"), "from main base 1\n").unwrap();
+    JjRepo::snapshot(&repo.worker);
+    JjRepo::run(&repo.worker, &["bookmark", "set", "main", "-r", "@"]);
+    JjRepo::run(&repo.worker, &["git", "export"]);
+    JjRepo::run(&repo.repo, &["git", "fetch"]);
+    let base_1 = JjRepo::run(
+        &repo.repo,
+        &["log", "--no-graph", "-r", "main@origin", "-T", "commit_id"],
+    )
+    .trim()
+    .to_owned();
+
+    // Attempt 1 (`exec_conflict_1`): positioned on the unpushed `pr-branch`,
+    // rebases the two-commit stack onto `main@origin`, resolves the conflict,
+    // and exits without pushing.
+    JjRepo::run(&repo.worker, &["new", "pr-branch"]);
+    let record_1 = create_from(
+        &LocalJj,
+        &repo.worker,
+        "exec_conflict_1",
+        "local",
+        None,
+        Some(&pr_head_sha),
+    )
+    .await
+    .unwrap();
+    assert_eq!(record_1.base_commit.as_deref(), Some(pr_head_sha.as_str()));
+
+    JjRepo::run(
+        &repo.worker,
+        &[
+            "rebase",
+            "--ignore-immutable",
+            "-s",
+            "roots(trunk()..pr-branch)",
+            "-d",
+            "main@origin",
+        ],
+    );
+    let rebased_c1 = JjRepo::run(
+        &repo.worker,
+        &["log", "--no-graph", "-r", "roots(main@origin..@)", "-T", "change_id"],
+    )
+    .trim()
+    .to_owned();
+    let tip_change = JjRepo::run(&repo.worker, &["log", "--no-graph", "-r", "@-", "-T", "change_id"])
+        .trim()
+        .to_owned();
+    JjRepo::run(&repo.worker, &["edit", "--ignore-immutable", &rebased_c1]);
+    std::fs::write(
+        repo.worker.join("conflict.txt"),
+        "resolved: main base 1 + pr commit 1\n",
+    )
+    .unwrap();
+    JjRepo::snapshot(&repo.worker);
+    JjRepo::run(&repo.worker, &["new", &tip_change]);
+
+    // Reset the local `pr-branch` bookmark back to `pr-branch@origin` so the
+    // shared store matches a worker that never pushed to GitHub (`pr-branch` on
+    // origin is still `pr_head_sha`).
+    JjRepo::run(
+        &repo.worker,
+        &["bookmark", "set", "pr-branch", "-r", &pr_head_sha, "--allow-backwards"],
+    );
+    let saved_1 = preserve(&LocalJj, &record_1, &repo.worker, None, None)
+        .await
+        .unwrap()
+        .tip
+        .expect("resolved stack must be preserved");
+    assert_eq!(saved_1.count, 2);
+
+    // Attempt 2 (`exec_conflict_2`) on unchanged `main` (`base_1`): Cube
+    // positions `replacement` onto the still-unrebased `pr-branch`, then
+    // `restore_preserved` resumes `preserved/exec_conflict_1`.
+    JjRepo::run(&repo.replacement, &["new", "pr-branch"]);
+    let report_2 = restore_preserved(&LocalJj, &record_1, &repo.replacement, Some(&saved_1))
+        .await
+        .unwrap()
+        .expect("must restore preserved conflict resolution");
+    assert_eq!(report_2.base_sha, base_1);
+    assert_eq!(report_2.inherited_base.as_deref(), Some(pr_head_sha.as_str()));
+
+    let conflicts_2 = JjRepo::run(
+        &repo.replacement,
+        &["log", "--no-graph", "-r", "main@origin..@", "-T", "conflict ++ \"\\n\""],
+    );
+    assert!(
+        !conflicts_2.lines().any(|line| line.trim() == "true"),
+        "restored stack must stay conflict-free: {conflicts_2}"
+    );
+    let ancestor_main = JjRepo::run(
+        &repo.replacement,
+        &["log", "--no-graph", "-r", "main@origin & ::@", "-T", "commit_id"],
+    );
+    assert_eq!(
+        ancestor_main.trim(),
+        base_1,
+        "restored stack must remain based on main@origin, not replayed back onto the stale PR head"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.replacement.join("conflict.txt")).unwrap(),
+        "resolved: main base 1 + pr commit 1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.replacement.join("feature.txt")).unwrap(),
+        "from pr commit 2\n"
+    );
+
+    // Attempt 2 also exits without pushing; its bookmark record keeps the PR
+    // head floor so preservation chains across a third retry.
+    let record_2 = create_from(
+        &LocalJj,
+        &repo.replacement,
+        "exec_conflict_2",
+        "local",
+        Some(&record_1),
+        report_2.inherited_base.as_deref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(record_2.base_commit.as_deref(), Some(pr_head_sha.as_str()));
+    let saved_2 = preserve(&LocalJj, &record_2, &repo.replacement, None, None)
+        .await
+        .unwrap()
+        .tip
+        .expect("chained attempt must still preserve resolved stack");
+
+    // Now `main` advances further (`base_2`, fixing an unrelated failure on main).
+    JjRepo::run(&repo.worker, &["new", "main", "-m", "Main base 2 fix"]);
+    std::fs::write(repo.worker.join("unrelated_main.txt"), "fixed on main\n").unwrap();
+    JjRepo::snapshot(&repo.worker);
+    JjRepo::run(&repo.worker, &["bookmark", "set", "main", "-r", "@"]);
+    JjRepo::run(&repo.worker, &["git", "export"]);
+    // Fetch only `main` so the self-origin fixture does not import local
+    // `preserved/*` bookmarks as `@origin` remote bookmarks.
+    JjRepo::run(&repo.repo, &["git", "fetch", "--branch", "main"]);
+    let base_2 = JjRepo::run(
+        &repo.repo,
+        &["log", "--no-graph", "-r", "main@origin", "-T", "commit_id"],
+    )
+    .trim()
+    .to_owned();
+    assert_ne!(base_2, base_1);
+
+    // Attempt 3 (`exec_conflict_3`): positioned on `pr-branch` again, restores
+    // `preserved/exec_conflict_2` and automatically rebases the already-resolved
+    // stack from `base_1` onto `base_2` with zero conflicts.
+    JjRepo::run(&repo.worker, &["new", "pr-branch"]);
+    let report_3 = restore_preserved(&LocalJj, &record_2, &repo.worker, Some(&saved_2))
+        .await
+        .unwrap()
+        .expect("must restore and advance onto moved main");
+    assert_eq!(report_3.base_sha, base_2);
+    let conflicts_3 = JjRepo::run(
+        &repo.worker,
+        &["log", "--no-graph", "-r", "main@origin..@", "-T", "conflict ++ \"\\n\""],
+    );
+    assert!(
+        !conflicts_3.lines().any(|line| line.trim() == "true"),
+        "rebased preserved stack on advanced main must have no conflicts: {conflicts_3}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.worker.join("conflict.txt")).unwrap(),
+        "resolved: main base 1 + pr commit 1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.worker.join("feature.txt")).unwrap(),
+        "from pr commit 2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.worker.join("unrelated_main.txt")).unwrap(),
+        "fixed on main\n"
+    );
+}
