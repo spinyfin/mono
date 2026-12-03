@@ -214,6 +214,15 @@ pub trait ExecutionPublisher: Send + Sync {
     /// Default is a no-op — only the production `BrokerExecutionPublisher`
     /// overrides this.
     fn kick_scheduler(&self) {}
+
+    /// Whether the family rooted at `family_root_id` is in the treatment arm of
+    /// the experiment `experiment_key` right now. Read-only: it resolves the
+    /// same decision the engine's other experiment consumers use, including the
+    /// master switch, the A/B split bucket and lane holds. Default is `false`
+    /// (control) — only the production `BrokerExecutionPublisher` overrides it.
+    fn experiment_treated(&self, _experiment_key: &str, _family_root_id: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
