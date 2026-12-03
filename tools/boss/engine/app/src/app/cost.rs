@@ -287,7 +287,11 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
         experiment.as_deref(),
         experiment
             .as_deref()
-            .and_then(|key| boss_feature_flags::EXPERIMENTS.iter().find(|spec| spec.key == key))
+            .and_then(|key| {
+                boss_feature_flags::EXPERIMENT_REGISTRY
+                    .iter()
+                    .find(|spec| spec.key == key)
+            })
             .map(|spec| spec.primary_stage),
         &records,
         since_epoch_s,

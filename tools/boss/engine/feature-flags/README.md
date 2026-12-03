@@ -19,7 +19,7 @@ misbehaving.
 
 ## Architecture
 
-There are three pieces. A `const` **registry** is the single source of truth
+There are three pieces. A **registry** (per-file flags plus a shrinking central list) is the single source of truth
 for which flags exist, their human-readable descriptions, their grouping
 category for the debug pane, and their defaults. A thread-safe **store**
 holds an in-memory map of overrides keyed by flag name, falling back
@@ -41,22 +41,59 @@ a flag needs no protocol or UI change.
 
 ## Adding a flag
 
-Two edits. Both are one line.
+Two steps; the first adds one new file and edits nothing shared.
 
-**1. Register the flag.** Append a `FeatureFlagSpec` to the `REGISTRY`
-slice in this crate's `src/lib.rs`:
+**1. Register the flag.** Create `src/flags/<your_flag_name>.rs`:
 
 ```rust
-pub const REGISTRY: &[FeatureFlagSpec] = &[
-    // … existing entries …
-    FeatureFlagSpec {
-        name: "your_flag_name",
-        description: "What this flag does and what the off-position means.",
-        category: "completion", // group label in the debug pane
-        default_enabled: true,  // see §Safety contract
-    },
-];
+use crate::FeatureFlagSpec;
+
+/// Debug-pane position: lower sorts first, ties break by name.
+pub const RANK: u32 = 1000;
+
+pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
+    name: "your_flag_name",
+    description: "What this flag does and what the off-position means.",
+    category: "completion", // group label in the debug pane
+    default_enabled: true,  // see §Safety contract
+    capability_id: None,
+};
 ```
+
+That is all. The build collects every file in `src/flags/` into `REGISTRY`
+(a Bazel genrule over `glob(["src/flags/*.rs"])`; `build.rs` does the same
+under Cargo), so neither `lib.rs` nor `BUILD.bazel` names the flag and two
+PRs adding flags never conflict. The file name is the module name, so use
+the flag name. Each file is spliced into a module, so use `//` comments, not
+`//!`. `REGISTRY` is the per-file flags merged with the older central list
+by `RANK` (ties by name). Per-file ranks may share a value; two flags that
+pick the same rank sort by name. To appear after every remaining central
+flag, pick a rank above the last `LEGACY_REGISTRY` entry. Do not add to
+`LEGACY_REGISTRY` in `src/lib.rs`: it holds flags not yet moved to their own
+file, each with a written-out rank (210, 220, …), so moving one into its own
+file means copying that rank and never shifts the others. `registry_baseline_order_is_pinned`
+protects the existing order while allowing new entries.
+
+**Experiments and companion flags.** A `src/flags/` file may also declare,
+alongside or instead of `SPEC`:
+
+```rust
+use crate::{ExperimentLane, ExperimentSpec, FeatureFlagSpec};
+
+pub const EXPERIMENT_PRIORITY: u32 = 15; // lower wins a lane first
+pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    key: "your_experiment",
+    lane: Some(ExperimentLane::WorkerPrompt),
+    requires: &[],
+    splits: true,
+};
+// Companion flags (e.g. the `_ab_split` flag), each with a rank.
+pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[/* ... */];
+```
+
+The build collects them into `EXPERIMENT_REGISTRY` (ordered by priority, ties
+by key; central experiments have written-out priorities in `src/experiments.rs`) and
+`REGISTRY`. Lane precedence is the priority order, not file order.
 
 **2. Check it at the consumer site.** Anywhere the engine wants to
 gate optional behaviour:
@@ -105,9 +142,9 @@ A token-spend experiment is a change that half of PR families get and half
 do not, measured against each other and stopped in one click. It is built
 from the flags above rather than beside them:
 
-- **One registry entry.** `EXPERIMENTS` in `src/experiments.rs` lists each
+- **One registry entry.** `EXPERIMENT_REGISTRY` merges central and per-file declarations of each
   experiment's `key`, optional `lane`, the flags it `requires`, and whether it
-  `splits`. Registration order is lane priority.
+  `splits`. Explicit priority determines lane order.
 - **Flags in the ordinary registry**, category `experiments`: `<key>` (default
   **off**), `<key>_ab_split` (default **on**; only for experiments that
   split) and one master switch, `token_experiments` (default **on**). Three
@@ -117,7 +154,7 @@ from the flags above rather than beside them:
   ships inert.
 - **A pure assignment.** `experiment_state` turns flag values into a state
   (applying the master switch, required flags and the lane rule: when two
-  experiments in one lane are on, the one registered first runs and the other
+  experiments in one lane are on, the one with the lowest priority runs and the other
   is held) and `assign_arm` turns a state and a bucket in `[0, 100)` into an
   arm. The bucket is a hash of the PR family and the experiment key, computed
   by the work database, so this crate takes no dependency on it. Below 50 is
@@ -134,8 +171,8 @@ arm set once per launch (`FeatureFlagsStore::resolve_experiment_arms`), turns
 it into plain options for the prompt composer and the drivers, and passes the
 rest of the engine the recorded set.
 
-To add an experiment: append an `ExperimentSpec` to `EXPERIMENTS`, register its
-flags in `REGISTRY` with category `experiments` (a test fails if the two
+To add an experiment: create a per-file declaration with `EXPERIMENT`,
+`EXPERIMENT_PRIORITY` and flags with category `experiments` (a test fails if the two
 registries disagree), and add its section to the operator doc. A key names one
 treatment for its whole life: change a threshold under a new key, and never
 reuse a key. Adopted or dropped experiments move to `RETIRED_EXPERIMENTS`

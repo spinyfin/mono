@@ -407,7 +407,7 @@ fn execution_nodes_project_recorded_experiment_arms_and_omit_when_absent() {
 #[test]
 fn every_experiments_primary_stage_is_a_known_pipeline_stage() {
     use crate::{PIPELINE_STAGES, pipeline_stage_of};
-    for spec in boss_feature_flags::EXPERIMENTS {
+    for spec in boss_feature_flags::EXPERIMENT_REGISTRY.iter() {
         assert!(
             PIPELINE_STAGES.contains(&spec.primary_stage),
             "{} names primary stage {:?}, which is not a pipeline stage",
