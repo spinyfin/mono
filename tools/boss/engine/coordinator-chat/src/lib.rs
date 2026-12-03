@@ -18,6 +18,7 @@
 //! fetches, and reconnects with replay. [`retention`] creates and prunes the
 //! per-generation directories the files live in.
 
+mod images;
 pub mod intent;
 pub mod queue;
 pub mod redact;
@@ -62,5 +63,3 @@ pub use snapshot::{
     SnapshotLoad, SnapshotLoadStatus, SnapshotProjection, UnsentDispatchPolicy, load_snapshot, load_snapshot_bytes,
     read_wire_file_if_exists, recover_from_files, recover_from_slices, recover_from_snapshot_and_tail, save_snapshot,
 };
-
-mod images;

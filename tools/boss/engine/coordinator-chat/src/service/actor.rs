@@ -395,15 +395,26 @@ impl Actor {
         }
         let generation = self.wiring.generation.clone();
         let intent_id = self.convo.intent.next_intent_id();
-        let images = tokio::task::spawn_blocking(move || crate::images::store(&generation, intent_id, &attachments))
-            .await
-            .map_err(|error| ChatError::Storage(error.to_string()))?
-            .map_err(ChatError::AttachmentsRejected)?;
+        let image_text = text.clone();
+        let images = tokio::task::spawn_blocking(move || {
+            crate::images::store(&generation, intent_id, &attachments, &image_text)
+        })
+        .await
+        .map_err(|error| ChatError::Storage(error.to_string()))?
+        .map_err(ChatError::AttachmentsRejected)?;
         let record = self
             .convo
             .intent
-            .append_queued(PromptOrigin::Operator, text, Some(client_message_id.clone()), images)
-            .map_err(|error| self.storage_failed(&error))?;
+            .append_queued(
+                PromptOrigin::Operator,
+                text,
+                Some(client_message_id.clone()),
+                images.clone(),
+            )
+            .map_err(|error| {
+                crate::images::remove(&self.wiring.generation, &images);
+                self.storage_failed(&error)
+            })?;
         self.convo.client_message_ids.insert(client_message_id);
         self.convo.reducer.apply_intent_record(&record);
         self.dispatch().await;
@@ -666,7 +677,9 @@ impl Actor {
     /// Items are selected by the last record that changed them, not the one
     /// that created them: a tool call created at record 30 and finished at
     /// record 40 is news to a client that has seen only up to record 35, and
-    /// a client that missed the push for the update needs it here.
+    /// a client that missed the push for the update needs it here. Local
+    /// intent failure notices have no wire cursor, so always include them;
+    /// clients deduplicate their stable item ids.
     fn fetch(&self, after_seq: u64) -> CoordinatorChatFetchOutcome {
         CoordinatorChatFetchOutcome {
             generation: self.wiring.generation.id().to_owned(),
@@ -675,7 +688,7 @@ impl Actor {
                 .reducer
                 .items()
                 .iter()
-                .filter(|item| item.updated_seq > after_seq)
+                .filter(|item| item.updated_seq > after_seq || item.id.starts_with("intent-image-error-"))
                 .cloned()
                 .collect(),
             last_seq: self.convo.reducer.last_wire_seq(),
@@ -833,35 +846,61 @@ impl Actor {
         if !ready {
             return;
         }
-        let Some(next) = self.convo.reducer.queue().peek_next_dispatchable().cloned() else {
+        loop {
+            let Some(next) = self.convo.reducer.queue().peek_next_dispatchable().cloned() else {
+                return;
+            };
+            let id = self
+                .convo
+                .reducer
+                .highest_numeric_client_request_id()
+                .map_or(1, |highest| highest + 1);
+            let generation = self.wiring.generation.clone();
+            let images = next.images().to_vec();
+            let blocks =
+                match tokio::task::spawn_blocking(move || crate::images::content_blocks(&generation, &images)).await {
+                    Ok(Ok(blocks)) => blocks,
+                    _ => {
+                        let record = match self
+                            .convo
+                            .intent
+                            .append_withdrawn(next.intent_id, WithdrawReason::ImageUnavailable)
+                        {
+                            Ok(record) => record,
+                            Err(error) => {
+                                self.storage_failed(&error);
+                                return;
+                            }
+                        };
+                        let delta = self.convo.reducer.apply_intent_record(&record);
+                        for id in delta.upserted_item_ids {
+                            if let Some(item) = self.convo.reducer.items().iter().find(|item| item.id == id) {
+                                self.publish.queue.push_item(item.clone(), Instant::now());
+                            }
+                        }
+                        self.fail_prompt_watcher(
+                            next.intent_id,
+                            ChatError::Rejected("stored image is unavailable or invalid".to_owned()),
+                        );
+                        continue;
+                    }
+                };
+            // Logged as sent before the line is written. A crash in between leaves
+            // a prompt the log says was sent and the journal never saw, which
+            // recovery sends again; the other order could send a prompt twice.
+            let record = match self.convo.intent.append_sent(next.intent_id, RequestId::Number(id)) {
+                Ok(record) => record,
+                Err(error) => {
+                    self.storage_failed(&error);
+                    return;
+                }
+            };
+            self.convo.reducer.apply_intent_record(&record);
+            let _ = self
+                .write(&lines::prompt_line(id, &session_id, next.text(), blocks))
+                .await;
             return;
-        };
-        let id = self
-            .convo
-            .reducer
-            .highest_numeric_client_request_id()
-            .map_or(1, |highest| highest + 1);
-        let blocks = match crate::images::content_blocks(&self.wiring.generation, next.images()) {
-            Ok(blocks) => blocks,
-            Err(error) => {
-                self.storage_failed(&error);
-                return;
-            }
-        };
-        // Logged as sent before the line is written. A crash in between leaves
-        // a prompt the log says was sent and the journal never saw, which
-        // recovery sends again; the other order could send a prompt twice.
-        let record = match self.convo.intent.append_sent(next.intent_id, RequestId::Number(id)) {
-            Ok(record) => record,
-            Err(error) => {
-                self.storage_failed(&error);
-                return;
-            }
-        };
-        self.convo.reducer.apply_intent_record(&record);
-        let _ = self
-            .write(&lines::prompt_line(id, &session_id, next.text(), blocks))
-            .await;
+        }
     }
 
     async fn write(&mut self, line: &str) -> Result<(), ChatError> {

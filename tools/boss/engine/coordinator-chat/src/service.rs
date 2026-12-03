@@ -300,6 +300,7 @@ pub enum ChatError {
     /// operation can be tried again.
     #[error("the agent host is not connected right now")]
     Disconnected,
+    /// Rejections indexed by zero-based position in the submitted attachment list.
     #[error("one or more image attachments were rejected")]
     AttachmentsRejected(Vec<boss_protocol::CoordinatorChatAttachmentRejection>),
     /// The intent log could not be written. The service has stopped.
@@ -314,6 +315,7 @@ pub struct ReturnedDraft {
     pub client_message_id: Option<String>,
     /// The message text, with the generation's credential removed.
     pub text: String,
+    /// Stored images to restore alongside the returned text.
     pub images: Vec<boss_protocol::CoordinatorChatMessageImage>,
 }
 

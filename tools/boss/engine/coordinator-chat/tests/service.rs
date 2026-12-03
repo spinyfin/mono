@@ -161,9 +161,6 @@ fn prompt_response(id: i64, stop_reason: &str) -> String {
     rpc(json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": stop_reason}}))
 }
 
-/// The `session/prompt` line the service must write. Built from the typed
-/// schema, as the service builds it, so only the wire contract (method,
-/// id, session, text) is what this pins.
 const IMAGE_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x0b\x40\0\0\x07\x08";
 
 fn image_prompt_request(id: i64, text: &str) -> String {
@@ -185,6 +182,9 @@ fn image_attachment(harness: &Harness) -> boss_protocol::CoordinatorChatSendAtta
     }
 }
 
+/// The `session/prompt` line the service must write. Built from the typed
+/// schema, as the service builds it, so only the wire contract (method,
+/// id, session, text) is what this pins.
 fn prompt_request(id: i64, text: &str) -> String {
     let params = serde_json::to_value(PromptRequest::new(
         SESSION.to_owned(),
@@ -1920,4 +1920,121 @@ async fn image_only_send_reaches_acp_and_replays_after_source_is_removed() {
         vec![image]
     );
     recovered.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_stored_image_withdraws_only_its_prompt_and_survives_restart() {
+    let mut script = session_setup();
+    script.extend([
+        expects(prompt_request(3, "first")),
+        says(permission_request(0, "toolu_1", "touch x")),
+        expects(permission_selected(0, "allow-once")),
+        says(prompt_response(3, "end_turn")),
+        expects(prompt_request(4, "later")),
+        says(prompt_response(4, "end_turn")),
+        expects("never sent".to_owned()),
+    ]);
+    let harness = Harness::start(&script, &[]).await;
+    harness.establish_session().await;
+    let service = harness.start_service().await;
+    wait_live(&service).await;
+    service
+        .send_operator_message("first".into(), "first".into())
+        .await
+        .unwrap();
+    wait_fetch(&service, "permission", |f| pending_permission(f).is_some()).await;
+    service
+        .send_operator_message_with_attachments("broken".into(), "broken".into(), vec![image_attachment(&harness)])
+        .await
+        .unwrap();
+    std::fs::remove_file(harness.generation.images_dir().join("2-0.image")).unwrap();
+    service
+        .send_operator_message("later".into(), "later".into())
+        .await
+        .unwrap();
+    service
+        .handle(CoordinatorChatOperation::AnswerPermission {
+            request_id: "0".into(),
+            option_id: "allow-once".into(),
+        })
+        .await
+        .unwrap();
+    let done = wait_fetch(&service, "later turn", |f| turns_ended(f) == 2).await;
+    let incremental = service.fetch(done.last_seq).await.unwrap();
+    assert!(incremental.items.iter().any(
+        |i| matches!(&i.kind, CoordinatorChatItemKind::Notice(n) if n.text.contains("stored image is unavailable"))
+    ));
+    assert!(done.items.iter().any(
+        |i| matches!(&i.kind, CoordinatorChatItemKind::Notice(n) if n.text.contains("stored image is unavailable"))
+    ));
+    wait_live(&service).await;
+    assert!(
+        read_intent_file(&harness.generation.intent_path())
+            .unwrap()
+            .iter()
+            .any(|r| matches!(
+                r.kind,
+                boss_engine_coordinator_chat::IntentRecordKind::Withdrawn {
+                    reason: boss_engine_coordinator_chat::WithdrawReason::ImageUnavailable,
+                    ..
+                }
+            ))
+    );
+    service.shutdown().await;
+    std::fs::remove_file(harness.generation.snapshot_path()).unwrap();
+    let restarted = harness.start_service().await;
+    wait_live(&restarted).await;
+    let replay = restarted.fetch(0).await.unwrap();
+    assert!(replay.items.iter().any(
+        |i| matches!(&i.kind, CoordinatorChatItemKind::Notice(n) if n.text.contains("stored image is unavailable"))
+    ));
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_batches_leave_no_intent_or_files_and_multi_image_delivery_works() {
+    let mut request: Value = serde_json::from_str(&image_prompt_request(3, "two")).unwrap();
+    let image = request["params"]["prompt"][1].clone();
+    request["params"]["prompt"].as_array_mut().unwrap().push(image);
+    let mut script = session_setup();
+    script.extend([
+        expects(rpc(request)),
+        says(prompt_response(3, "end_turn")),
+        expects("never sent".to_owned()),
+    ]);
+    let harness = Harness::start(&script, &[]).await;
+    harness.establish_session().await;
+    let service = harness.start_service().await;
+    wait_live(&service).await;
+    let attachment = image_attachment(&harness);
+    let source = std::path::Path::new(&attachment.path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(source)
+        .unwrap()
+        .set_len(3_750_000)
+        .unwrap();
+    for count in [5, 8, 9, 20] {
+        let outcome = service
+            .handle(CoordinatorChatOperation::Send {
+                text: "large".into(),
+                client_message_id: format!("large-{count}"),
+                attachments: vec![attachment.clone(); count],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, CoordinatorChatOutcome::AttachmentsRejected { .. }));
+        assert!(read_intent_file(&harness.generation.intent_path()).unwrap().is_empty());
+        assert!(!harness.generation.images_dir().exists());
+        wait_live(&service).await;
+    }
+    std::fs::write(source, IMAGE_BYTES).unwrap();
+    service
+        .send_operator_message_with_attachments("two".into(), "two".into(), vec![attachment.clone(), attachment])
+        .await
+        .unwrap();
+    let done = wait_fetch(&service, "two image turn", |f| turns_ended(f) == 1).await;
+    assert_eq!(messages(&done, CoordinatorChatMessageRole::Operator)[0].images.len(), 2);
+    wait_live(&service).await;
+    service.shutdown().await;
 }

@@ -311,6 +311,8 @@ fn image_messages_and_returned_drafts_remain_backwards_compatible() {
 fn attachment_rejections_have_typed_chip_indices() {
     use crate::{CoordinatorChatAttachmentRejection, CoordinatorChatAttachmentRejectionReason as Reason};
     for reason in [
+        Reason::TooManyAttachments { max_attachments: 8 },
+        Reason::TotalTooLarge { max_bytes: 15_000_000 },
         Reason::FileAccess,
         Reason::NotRegularFile,
         Reason::UnsupportedFormat,

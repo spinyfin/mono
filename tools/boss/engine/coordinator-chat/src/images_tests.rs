@@ -60,14 +60,14 @@ fn batch_rejection_stores_nothing_and_success_is_private_and_encodable() {
         path: dir.path().join("missing").to_string_lossy().into_owned(),
     };
     assert_eq!(
-        store(&generation, 1, &[attachment.clone(), invalid]).unwrap_err()[0].attachment_index,
+        store(&generation, 1, &[attachment.clone(), invalid], "").unwrap_err()[0].attachment_index,
         1
     );
     assert!(
         !generation.images_dir().exists(),
         "rejected batches create no storage directory"
     );
-    let stored = store(&generation, 1, &[attachment]).unwrap();
+    let stored = store(&generation, 1, &[attachment], "").unwrap();
     let path = generation.dir().join(&stored[0].path);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
@@ -122,4 +122,90 @@ fn stored_references_cannot_escape_the_generation() {
         let image = PromptImageRef::builder().path(path).mime_type("image/png").build();
         assert!(content_blocks(&generation, &[image]).is_err());
     }
+}
+
+#[test]
+fn batch_limits_reject_before_reading_or_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let missing = CoordinatorChatSendAttachment {
+        path: dir.path().join("missing").to_string_lossy().into_owned(),
+    };
+    assert_eq!(
+        store(&generation, 1, &vec![missing; MAX_ATTACHMENTS + 1], "").unwrap_err()[0].reason,
+        Rejection::TooManyAttachments {
+            max_attachments: MAX_ATTACHMENTS
+        }
+    );
+    let path = dir.path().join("large.png");
+    std::fs::write(&path, png(2880, 1800)).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(MAX_BYTES)
+        .unwrap();
+    let attachment = CoordinatorChatSendAttachment {
+        path: path.to_string_lossy().into_owned(),
+    };
+    let batch = vec![attachment.clone(); 5];
+    assert_eq!(
+        store(&generation, 1, &batch, "").unwrap_err()[0].reason,
+        Rejection::TotalTooLarge {
+            max_bytes: MAX_TOTAL_BYTES
+        }
+    );
+    assert!(!generation.images_dir().exists());
+    // JSON control-character escaping also counts against the wire budget.
+    assert!(
+        store(
+            &generation,
+            1,
+            std::slice::from_ref(&attachment),
+            &"\0".repeat(4_000_000)
+        )
+        .is_err()
+    );
+    assert!(!generation.images_dir().exists());
+    let stored = store(&generation, 1, &vec![attachment; 4], "").unwrap();
+    assert_eq!(stored.len(), 4);
+    let blocks = content_blocks(&generation, &stored).unwrap();
+    let line = serde_json::to_string(&blocks).unwrap();
+    assert!(line.len() < MAX_WIRE_BYTES as usize);
+}
+
+#[test]
+fn second_write_failure_removes_first_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let path = dir.path().join("image.png");
+    std::fs::write(&path, png(1, 1)).unwrap();
+    let attachment = CoordinatorChatSendAttachment {
+        path: path.to_string_lossy().into_owned(),
+    };
+    std::fs::create_dir_all(generation.images_dir().join("1-1.image")).unwrap();
+    let rejected = store(&generation, 1, &[attachment.clone(), attachment], "").unwrap_err();
+    assert_eq!(rejected[0].attachment_index, 1);
+    assert_eq!(rejected[0].reason, Rejection::FileAccess);
+    assert!(!generation.images_dir().join("1-0.image").exists());
+}
+
+#[test]
+fn truncated_stored_image_is_rejected_at_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let path = dir.path().join("source.png");
+    std::fs::write(&path, png(1, 1)).unwrap();
+    let attachment = CoordinatorChatSendAttachment {
+        path: path.to_string_lossy().into_owned(),
+    };
+    let stored = store(&generation, 1, &[attachment], "").unwrap();
+    std::fs::write(generation.dir().join(&stored[0].path), b"broken").unwrap();
+    assert!(content_blocks(&generation, &stored).is_err());
 }

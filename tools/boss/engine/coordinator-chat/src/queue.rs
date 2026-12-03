@@ -70,8 +70,10 @@ pub struct PromptImageRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub byte_len: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Validated image width in pixels.
     pub pixel_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Validated image height in pixels.
     pub pixel_height: Option<u32>,
 }
 
