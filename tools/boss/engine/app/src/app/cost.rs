@@ -984,9 +984,10 @@ mod tests {
                 "blocking_waits",
                 "terse_worker_output",
                 "ci_as_build",
-                "ci_fix_detailed_brief"
+                "ci_fix_detailed_brief",
+                "containing_project_slim"
             ],
-            "batched_search must not hold worker_prompt; only the registered brief experiments should, got {:?}",
+            "worker_prompt must list its registered experiments, got {:?}",
             report.experiments
         );
         assert!(

@@ -1587,7 +1587,8 @@ mod tests {
                 BLOCKING_WAITS_EXPERIMENT,
                 TERSE_WORKER_OUTPUT_EXPERIMENT,
                 CI_AS_BUILD_EXPERIMENT,
-                CI_FIX_DETAILED_BRIEF_EXPERIMENT
+                CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+                "containing_project_slim"
             ]
         );
         assert!(

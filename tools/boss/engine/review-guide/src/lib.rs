@@ -20,6 +20,8 @@ use boss_pr_template::{HeadingToken, parse_all_headings};
 
 mod composition;
 mod context;
+mod slim_context;
+pub use slim_context::render_slim_project;
 mod reference_links;
 
 pub use composition::{compose_prompt, linked_range_ok, valid_linked_path};

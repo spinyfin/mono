@@ -465,6 +465,10 @@ fn compute_deltas(
         ))
         .maybe_review_batches_per_pr(delta(treatment.review_batches_per_pr, control.review_batches_per_pr))
         .maybe_review_findings_per_pr(delta(treatment.review_findings_per_pr, control.review_findings_per_pr))
+        .maybe_review_findings_per_review(delta(
+            treatment.review_findings_per_review,
+            control.review_findings_per_review,
+        ))
         .maybe_post_merge_followups_per_merged_pr(delta(
             treatment.post_merge_followups_per_merged_pr,
             control.post_merge_followups_per_merged_pr,
@@ -655,6 +659,7 @@ fn metrics_scoped(
     let followups = merged.iter().map(|family| family.followups).sum();
     let review_batches = cohort.iter().map(|family| family.review_batches).sum();
     let findings = cohort.iter().map(|family| family.findings).sum();
+    let accepted_reviews = cohort.iter().map(|family| family.accepted_reviews).sum();
     let mut time_to_merge_secs: Vec<i64> = merged
         .iter()
         .filter_map(|family| {
@@ -735,6 +740,7 @@ fn metrics_scoped(
         .maybe_revisions_per_merged_pr(ratio(revisions_before_merge, merged_families))
         .maybe_review_batches_per_pr(ratio(review_batches, families))
         .maybe_review_findings_per_pr(ratio(findings, families))
+        .maybe_review_findings_per_review(ratio(findings, accepted_reviews))
         .maybe_post_merge_followups_per_merged_pr(ratio(followups, merged_families))
         .maybe_tokens_per_merged_family(ratio(measured_tokens, measured_families))
         .maybe_median_tokens_per_merged_family(median(&mut family_tokens.clone()))
@@ -1207,6 +1213,7 @@ mod tests {
         open.runs = vec![];
         open.review_batches = 3;
         open.findings = 4;
+        open.accepted_reviews = 3;
         open.first_ci = Some(false);
         open.ci_fix_loops = 4;
         open.revisions = 9; // counted in all-families revisions, not merged-only revisions
@@ -1215,6 +1222,7 @@ mod tests {
         merged.ci_fix_loops = 1;
         merged.review_batches = 1;
         merged.findings = 2;
+        merged.accepted_reviews = 2;
         merged.followups = 3;
         merged.first_ci = Some(true);
         merged.opened_at_epoch_s = Some(100);
@@ -1251,6 +1259,7 @@ mod tests {
         // Batches and findings: over every family, merged or not.
         assert_eq!(treatment.review_batches_per_pr, Some(4.0 / 3.0));
         assert_eq!(treatment.review_findings_per_pr, Some(2.0));
+        assert_eq!(treatment.review_findings_per_review, Some(6.0 / 5.0));
     }
 
     #[test]

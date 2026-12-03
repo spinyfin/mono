@@ -204,6 +204,7 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
             .revisions_per_merged_pr(-0.5)
             .review_batches_per_pr(0.0)
             .review_findings_per_pr(-1.25)
+            .review_findings_per_review(-0.5)
             .post_merge_followups_per_merged_pr(-0.1)
             .tokens_per_merged_family(-250_000.0)
             .median_tokens_per_merged_family(-300_000.0)
@@ -249,7 +250,7 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
     assert!(text.contains("Window:"), "{text}");
     assert!(
         text.contains(
-            "Delta (treatment - control): merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; median time to ready -5m; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10; tokens/merged family -250,000 (median -300,000, trimmed mean -280,000); output tokens/merged family -15,000; cache-read tokens/merged family -210,000"
+            "Delta (treatment - control): merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; median time to ready -5m; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; findings/review -0.50; post-merge follow-ups/merged PR -0.10; tokens/merged family -250,000 (median -300,000, trimmed mean -280,000); output tokens/merged family -15,000; cache-read tokens/merged family -210,000"
         ),
         "{text}"
     );
