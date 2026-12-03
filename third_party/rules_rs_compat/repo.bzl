@@ -19,6 +19,24 @@ on two things every Rust BUILD file here uses:
 This rule generates a second, tiny repository that carries the crate_universe
 surface and forwards to the rules_rs hub, so existing BUILD files keep loading
 the same labels.
+
+Deprecation deadline and migration plan (March 1, 2027):
+  rules_rs v0.2.5 marks both hub-wide `defs.bzl`/`data.bzl` and root alias
+  targets (`@<hub>//:<crate>`) for removal after March 1, 2027 (see
+  `rs/extensions.bzl` in rules_rs). This compatibility hub depends on both
+  surfaces: it loads `all_crate_deps`/`aliases` from `@mono_crates_rs//:defs.bzl`
+  and parses root `alias(...)` entries out of `@mono_crates_rs//:BUILD.bazel`.
+
+  The pinned rules_rs 0.2.5 continues to work, but bumping rules_rs past that
+  date will break every BUILD file still using `@mono_crates`. Before upgrading
+  past that removal:
+    1. Migrate workspace BUILD files off `@mono_crates//:defs.bzl` and
+       `@mono_crates//:<crate>` root aliases to per-crate package labels
+       (e.g. `@mono_crates_rs//<pkg>:...` / explicit crate targets).
+    2. Set `incompatible_no_root_alias_targets = True` and
+       `incompatible_no_root_crate_data = True` on `crate.from_cargo` in
+       `MODULE.bazel`.
+    3. Remove this compatibility repository rule (`//third_party/rules_rs_compat`).
 """
 
 _DEFS_BZL = '''"""crate_universe-shaped `all_crate_deps` over a rules_rs hub. @generated"""

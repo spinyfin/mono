@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # Scale regression for the `rust_test` sharding wrapper installed by
-# third_party/patches/rules_rust-0.70.0-test-wrapper.patch.
+# third_party/patches/rules_rs-rules_rust-test-wrapper.patch.
 #
 # test_filter_guard_test.sh proves the wrapper honours TESTBRIDGE_TEST_ONLY and
 # the TEST_SHARD_* protocol on a 5-test fixture. This test drives the wrapper

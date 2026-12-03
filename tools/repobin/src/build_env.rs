@@ -96,10 +96,10 @@ pub(crate) fn compute_env_key(
         }
     }
 
-    // `crate_universe` resolves feature unification across the entire Cargo
-    // workspace (`crate.from_cargo(manifests = ["//:Cargo.toml"])`), so editing
-    // any sibling member's dependency features can change shared crates without
-    // touching Cargo.lock or a stale MODULE.bazel.lock.
+    // `rules_rs` resolves feature unification across the entire Cargo
+    // workspace (`crate.from_cargo(cargo_toml = "//:Cargo.toml", ...)`), so
+    // editing any sibling member's dependency features can change shared
+    // crates without touching Cargo.lock or a stale MODULE.bazel.lock.
     let cargo_members = collect_cargo_workspace_member_manifests(repo_root);
     update_framed(
         &mut hasher,
@@ -210,7 +210,7 @@ fn extract_call_name_arg(contents: &str, fn_name: &str) -> Option<String> {
 }
 
 /// Collect all Cargo workspace member `Cargo.toml` paths (repo-relative) that
-/// feed `crate_universe` feature unification, combining `[workspace].members`
+/// feed `rules_rs` feature unification, combining `[workspace].members`
 /// (with glob and `exclude` support) from root `Cargo.toml` and any live
 /// `FILE:@@//.../Cargo.toml` inputs recorded in `MODULE.bazel.lock`.
 pub(crate) fn collect_cargo_workspace_member_manifests(repo_root: &Path) -> BTreeSet<String> {

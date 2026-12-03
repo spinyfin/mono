@@ -338,7 +338,7 @@
     },
     "//tools/checkleft/musl:ext.bzl%musl_rust_toolchain": {
       "general": {
-        "bzlTransitiveDigest": "zY2/F96i/RyCq+enf8zbOZU1hUmZF1mUq9KWltsgldk=",
+        "bzlTransitiveDigest": "OTGZHJMk7QajZFt2mMqnfbWh6fY25gqwNx2cluWoYfs=",
         "usagesDigest": "N3rcLiecjqeLHp+Wzf/rS9xSSnwbhd3n8qoMmTFz3LY=",
         "recordedInputs": [
           "REPO_MAPPING:,rules_rust rules_rs++rules_rust+rules_rust",

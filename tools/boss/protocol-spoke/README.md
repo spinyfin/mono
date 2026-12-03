@@ -71,8 +71,9 @@ but it is a Bazel crate: the generated code exists only in Bazel's output tree,
 so `cargo build -p boss-protocol-spoke` is not a supported path.
 
 To upgrade prost or tonic, move the runtime crates and the matching plugin
-together in `Cargo.toml`, refresh `Cargo.lock` with
-`bazel run @rules_rust//tools/upstream_wrapper:cargo -- generate-lockfile`,
+together in `Cargo.toml`, refresh `Cargo.lock` with a targeted update
+(adjusting the `-p` flags to the crates actually moved), e.g.
+`bazel run @rules_rust//tools/upstream_wrapper:cargo -- update -p prost -p prost-build -p tonic -p tonic-build -p protoc-gen-prost -p protoc-gen-tonic`,
 run `bazel mod deps --lockfile_mode=update`, and run
 `bazel test //tools/boss/protocol-spoke/...`.
 
