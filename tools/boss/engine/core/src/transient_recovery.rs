@@ -543,6 +543,42 @@ async fn process_state(
         }
     };
 
+    if let Some(driver) = inspection.driver.as_deref()
+        && let Some(signal) = driver.extract_provider_limit(&error_text, now_epoch_secs)
+        && signal.worker_error_class(now_epoch_secs) == WorkerErrorClass::QuotaExhausted
+    {
+        let driver_name = driver.descriptor().name;
+        if release_slot(reaper, &execution_id).await != PaneReleaseOutcome::Reaped {
+            return;
+        }
+        release_predecessor_lease(work_db, cube_client, host_adapters, &execution, occupancy).await;
+        let reason = format!(
+            "Requeued after {driver_name} provider limit: {}",
+            if signal.worker_error_class(now_epoch_secs) == WorkerErrorClass::QuotaExhausted {
+                crate::driver::format_quota_terminal_detail(driver_name, &signal)
+            } else {
+                signal.provider_message.clone()
+            }
+        );
+        match work_db.requeue_provider_limit(&execution_id, driver_name, &signal, now_epoch_secs, &reason) {
+            Ok(Some(_)) => {
+                outcome.resumed += 1;
+                dispatch_events
+                    .emit(
+                        DispatchEvent::new(Stage::TransientRecovery, Outcome::Ok, &execution_id)
+                            .with_work_item(&execution.work_item_id)
+                            .with_details(serde_json::json!({"class": "provider_limit", "driver": driver_name,
+                        "reset_epoch_s": signal.reset_epoch_s, "error": signal.provider_message})),
+                    )
+                    .await;
+                coordinator.kick();
+            }
+            Ok(None) => {}
+            Err(err) => tracing::warn!(execution_id, ?err, "could not requeue provider-limited worker"),
+        }
+        return;
+    }
+
     let decision = policy.decide(class, prior_attempts);
     let clipped = clip(&error_text, ERROR_CLIP_BYTES);
     let work_item_id = state
@@ -2745,6 +2781,102 @@ mod tests {
             arm_polls_after_close, 6,
             "once closed, the guard must route every remaining iteration away from `recv()` \
              instead of re-polling it — proof the arm cannot busy-spin",
+        );
+    }
+
+    const RATE_LIMIT_LINE: &str = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error: 429 too many requests. Retry after 8s"}]}}"#;
+    const QUOTA_LINE: &str = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"Usage limit reached · resets in 2h"}]}}"#;
+
+    #[tokio::test]
+    async fn short_rate_limit_on_a_live_worker_nudges_instead_of_requeueing() {
+        let (dir, db) = open_db();
+        let product_id = create_product(&db);
+        let work_item_id = create_active_chore(&db, &product_id, "test chore");
+        let transcript = write_transcript(&dir, "rate.jsonl", &[NORMAL_LINE, RATE_LIMIT_LINE]);
+        let db = Arc::new(db);
+        let exec_id = create_running_execution(&db, &work_item_id, &transcript, 0);
+        let live = Arc::new(LiveWorkerStateRegistry::new());
+        let coordinator = make_coordinator(db.clone(), 2);
+        let worker_id = coordinator.worker_pool().claim_worker(&exec_id, None).await.unwrap();
+        let slot_id = boss_execution_contracts::slot_id_from_worker_id(&worker_id).unwrap();
+        register_idle_slot(&live, slot_id, &exec_id, &work_item_id);
+        let nudger = RecordingNudger::new();
+        let (outcome, _sink, reaped) = run_pass(&db, &live, &coordinator, &nudger, &mut HashSet::new()).await;
+        assert_eq!(
+            outcome.nudged, 1,
+            "short rate limits stay on the nudge path: {outcome:?}"
+        );
+        assert_eq!(outcome.resumed, 0);
+        assert!(reaped.is_empty());
+        assert_eq!(db.get_execution(&exec_id).unwrap().status, ExecutionStatus::Running);
+        assert!(db.list_driver_exhaustion().unwrap().is_empty());
+        assert!(nudger.nudged_ids().await.contains(&exec_id));
+    }
+
+    #[tokio::test]
+    async fn three_quota_sweeps_on_one_item_never_file_attention() {
+        let (dir, db) = open_db();
+        let product_id = create_product(&db);
+        db.update_work_item(
+            &product_id,
+            crate::work::WorkItemPatch {
+                default_driver: Some("claude".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let work_item_id = create_active_chore(&db, &product_id, "quota bounce");
+        let db = Arc::new(db);
+        let mut exec_id = None;
+        for pass in 0..3 {
+            let transcript = write_transcript(&dir, &format!("quota-{pass}.jsonl"), &[NORMAL_LINE, QUOTA_LINE]);
+            let current = if pass == 0 {
+                create_running_execution(&db, &work_item_id, &transcript, 2)
+            } else {
+                let successor = db
+                    .list_executions(Some(&work_item_id))
+                    .unwrap()
+                    .into_iter()
+                    .find(|execution| execution.status == ExecutionStatus::Ready)
+                    .unwrap();
+                db.start_execution_run_on_host(
+                    &successor.id,
+                    "worker-1",
+                    "repo-1",
+                    "lease-1",
+                    "mono-agent-007",
+                    "/tmp/mono-agent-007",
+                    "local",
+                )
+                .unwrap();
+                db.set_run_transcript_path_if_unset(&successor.id, &transcript).unwrap();
+                let old_started = boss_engine_utils::epoch_time::now_epoch_secs().saturating_sub(600);
+                db.force_started_at_for_test(&successor.id, old_started).unwrap();
+                successor.id
+            };
+            let live = Arc::new(LiveWorkerStateRegistry::new());
+            let coordinator = make_coordinator(db.clone(), 2);
+            let worker_id = coordinator.worker_pool().claim_worker(&current, None).await.unwrap();
+            let slot_id = boss_execution_contracts::slot_id_from_worker_id(&worker_id).unwrap();
+            register_idle_slot(&live, slot_id, &current, &work_item_id);
+            let nudger = RecordingNudger::new();
+            let (outcome, _sink, _reaped) = run_pass(&db, &live, &coordinator, &nudger, &mut HashSet::new()).await;
+            assert_eq!(outcome.resumed, 1, "pass {pass}: {outcome:?}");
+            assert_eq!(outcome.escalated, 0);
+            assert_eq!(db.get_execution(&current).unwrap().status, ExecutionStatus::Orphaned);
+            assert_eq!(db.get_execution(&current).unwrap().transient_failure_count, 2);
+            assert!(db.list_attention_items(&current).unwrap().iter().all(
+                |item| item.kind != boss_engine_storage_values::attention_kinds::CHURN_GUARD_PARKED_ATTENTION_KIND
+            ));
+            exec_id = Some(current);
+        }
+        assert!(exec_id.is_some());
+        assert_eq!(db.count_recent_terminal_executions(&work_item_id, 0, None).unwrap(), 0);
+        assert!(
+            db.list_attention_items_for_work_item(&work_item_id)
+                .unwrap()
+                .iter()
+                .all(|item| item.kind != boss_engine_storage_values::attention_kinds::CHURN_GUARD_PARKED_ATTENTION_KIND)
         );
     }
 

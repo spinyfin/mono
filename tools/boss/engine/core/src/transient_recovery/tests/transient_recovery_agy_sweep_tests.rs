@@ -33,39 +33,31 @@ async fn quota_sweep(prior_attempts: i64) {
     let nudger = RecordingNudger::new();
     let (outcome, sink, _reaped) = run_pass(&db, &live, &coordinator, &nudger, &mut HashSet::new()).await;
 
-    assert_eq!(outcome.escalated, 1, "raw agy quota row must escalate: {outcome:?}");
-    assert_eq!(outcome.resumed, 0);
+    assert_eq!(
+        outcome.escalated, 0,
+        "quota must reroute without escalation: {outcome:?}"
+    );
+    assert_eq!(outcome.resumed, 1);
     assert_eq!(outcome.nudged, 0);
     assert!(nudger.nudged_ids().await.is_empty(), "no nudge into a quota wall");
-    let attn = db.list_attention_items_for_work_item(&work_item_id).unwrap();
-    assert_eq!(attn.len(), 1, "escalation must raise an attention item");
-    assert!(
-        attn[0].title.contains("quota"),
-        "quota wall must use a quota-specific title, got {:?}",
-        attn[0].title
+    assert!(db.list_attention_items_for_work_item(&work_item_id).unwrap().is_empty());
+    assert_eq!(
+        db.get_execution(&exec_id).unwrap().transient_failure_count,
+        prior_attempts
     );
-    assert!(
-        attn[0].body_markdown.contains("quota_exhausted"),
-        "attention body must name the quota class, got {}",
-        attn[0].body_markdown
-    );
-    assert!(
-        !attn[0].title.to_lowercase().contains("claude"),
-        "quota title must be driver-neutral, got {:?}",
-        attn[0].title
-    );
+    assert!(db.list_driver_exhaustion().unwrap().contains_key("agy"));
     let events = sink.events().await;
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].details["class"], "quota_exhausted");
+    assert_eq!(events[0].details["class"], "provider_limit");
 }
 
 #[tokio::test]
-async fn raw_agy_quota_row_escalates_at_zero_prior_attempts() {
+async fn raw_agy_quota_row_requeues_at_zero_prior_attempts() {
     quota_sweep(0).await;
 }
 
 #[tokio::test]
-async fn raw_agy_quota_row_escalates_at_positive_prior_attempts() {
+async fn raw_agy_quota_row_requeues_at_positive_prior_attempts() {
     quota_sweep(2).await;
 }
 

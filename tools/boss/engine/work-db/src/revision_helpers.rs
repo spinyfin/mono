@@ -1998,8 +1998,13 @@ pub fn insert_execution(conn: &Connection, input: CreateExecutionInput) -> Resul
     // roll back execution creation for every other item reconciled in the
     // same product transaction. Claim-time revalidation refuses the row and
     // fails it visibly. Any other error (database access) still propagates.
-    let decision = match decide_execution_driver(conn, &input.work_item_id, input.kind) {
+    let decision = match decide_execution_driver_for_probe(conn, &input.work_item_id, input.kind, Some(&id)) {
         Ok(decision) => decision,
+        Err(err) if err.is::<DriverAllocationWait>() => {
+            let wait = err.downcast_ref::<DriverAllocationWait>().unwrap();
+            super::driver_exhaustion::park_allocation(conn, &id, wait)?;
+            DriverDecision::allocation_wait(wait.split)
+        }
         Err(err) if err.downcast_ref::<DriverAllocationRefused>().is_some() => {
             tracing::warn!(
                 execution_id = %id,

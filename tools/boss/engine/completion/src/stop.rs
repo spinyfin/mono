@@ -578,6 +578,17 @@ impl WorkerCompletionHandler {
         if execution.kind == ExecutionKind::Progression {
             let driver_error = if turn_end.map(|end| end.reason) == Some(boss_protocol::StopReason::Other) {
                 let recovered = on_heap(|| self.recover_fatal_driver_detail(execution_id)).await;
+                if let (Some(signal), Some(driver)) = (&recovered.signal, recovered.driver_name.as_deref())
+                    && let Err(err) =
+                        self.work_db
+                            .record_driver_exhaustion(driver, &execution.id, signal, recovered.now_epoch_s)
+                {
+                    tracing::warn!(
+                        execution_id,
+                        ?err,
+                        "could not record driver exhaustion for a failed progression run"
+                    );
+                }
                 Some(recovered.detail_for_progression())
             } else {
                 None
@@ -600,6 +611,9 @@ impl WorkerCompletionHandler {
         // renudging) an already-exited process while its cube lease leaked.
         if turn_end.map(|end| end.reason) == Some(boss_protocol::StopReason::Other) {
             let recovered = on_heap(|| self.recover_fatal_driver_detail(execution_id)).await;
+            if recovered.signal.is_some() {
+                return on_heap(|| self.finalize_provider_limited(&execution, &recovered)).await;
+            }
             let detail = recovered.detail.clone();
             tracing::error!(
                 execution_id,
@@ -621,9 +635,6 @@ impl WorkerCompletionHandler {
                 && let Err(err) = self.work_db.fail_pr_review_guide_attempt(&attempt.id, &detail)
             {
                 tracing::warn!(execution_id, attempt_id = %attempt.id, ?err, "review-guide finalizer: failed to record the driver-terminal-error failure");
-            }
-            if recovered.is_quota_exhausted() {
-                return on_heap(|| self.finalize_driver_quota_exhausted(&execution, &recovered)).await;
             }
             return on_heap(|| self.finalize_driver_terminal_error(&execution, &detail)).await;
         }
@@ -1930,12 +1941,6 @@ pub(super) struct RecoveredFatalDriverDetail {
 }
 
 impl RecoveredFatalDriverDetail {
-    pub(super) fn is_quota_exhausted(&self) -> bool {
-        self.signal.as_ref().is_some_and(|signal| {
-            signal.worker_error_class(self.now_epoch_s) == crate::driver::WorkerErrorClass::QuotaExhausted
-        })
-    }
-
     pub(super) fn detail_for_progression(&self) -> String {
         if self.had_diagnostic {
             self.detail.clone()

@@ -598,6 +598,13 @@ fn insert_batch_member_in_tx(
             input_member.execution_id,
         ],
     )?;
+    if let Some(execution_id) = input_member.execution_id.as_deref() {
+        match crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(tx, execution_id) {
+            Ok(_) => {}
+            Err(err) if err.is::<crate::DriverAllocationWait>() || err.is::<crate::DriverAllocationRefused>() => {}
+            Err(err) => return Err(err),
+        }
+    }
     Ok(ReviewBatchMember::builder()
         .id(id)
         .batch_id(batch_id.to_owned())

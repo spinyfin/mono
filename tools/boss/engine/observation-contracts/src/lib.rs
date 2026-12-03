@@ -752,6 +752,9 @@ pub enum StopOutcome {
     /// execution on a dead process the way an unparsed provider error used
     /// to.
     DriverTerminalError { detail: String },
+    /// Provider availability ended this run; its successor is queued without
+    /// charging retries or escalating the work item.
+    ProviderLimitRequeued { detail: String },
     /// Unexpected DB failure while recording completion.
     DbError,
     /// The pre-completion probe pass in

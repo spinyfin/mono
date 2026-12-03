@@ -78,6 +78,10 @@ pub const DISPATCH_WAIT_REASON_PROJECT_ORDER: &str = "project_order";
 /// The row is `ready` but its `dispatch_not_before` deadline is still ahead.
 pub const DISPATCH_WAIT_REASON_NOT_BEFORE: &str = "not_before";
 
+/// Provider quota reset gates dispatch without consuming a retry.
+pub const DISPATCH_WAIT_REASON_DRIVER_QUOTA: &str = "driver_quota";
+/// A brief provider throttle keeps the same deterministic driver allocation.
+pub const DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT: &str = "provider_rate_limit";
 /// The row is `ready` behind a `dispatch_not_before` stamped after a
 /// pre-start or transient failure. Distinct from [`DISPATCH_WAIT_REASON_NOT_BEFORE`]
 /// (a scheduled delay that is not a failure).
@@ -184,6 +188,11 @@ pub use boss_protocol::DISPATCH_WAIT_REASON_UNCLASSIFIED;
 /// reported as [`DISPATCH_WAIT_REASON_UNCLASSIFIED`], so a new hold cannot
 /// reach a card as a bare identifier.
 pub const DISPATCH_WAIT_REASON_CODES: &[(&str, &str)] = &[
+    (DISPATCH_WAIT_REASON_DRIVER_QUOTA, "Waiting for driver quota reset"),
+    (
+        DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
+        "Waiting for provider rate limit",
+    ),
     (
         DISPATCH_WAIT_REASON_DISPATCHING,
         "dispatching: preparing the worker launch",

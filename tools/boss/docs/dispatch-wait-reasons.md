@@ -127,3 +127,11 @@ Dropping a card on Doing launches the item in the same request: its execution is
 The same request then reconciles the product. The reconciler holds every project task but the first unfinished one in `waiting_dependency` (the project's ordinal chain), and applying that to the row the move had just minted would leave it where no scheduler pass looks, with no worker and no reason.
 
 The chain decides which task the engine starts next, so it no longer applies to a task that is already `active`. A declared `blocks` prerequisite still gates an active task.
+
+## Provider availability
+
+`driver_quota` means every driver allowed by the item's pin, model or traffic split is exhausted. The label names the drivers and the earliest reset time. The row stays ready until that deadline; the configured traffic split is never changed. Unpinned work is allocated over the remaining funded drivers.
+
+Quota signals without a reset time are held for 15 minutes before a real dispatch probes the entitlement. The first claim after expiry holds that driver for 120 seconds, preventing a burst of simultaneous probes. The probing execution retains permission through its launch recheck. Availability is stored in metadata and survives engine restarts.
+
+`provider_rate_limit` is a short throttle (at most 15 minutes when a duration is supplied). It delays the successor until retry-after without excluding its driver. Provider-limited runs preserve both retry counters and do not count toward the terminal-execution churn guard. Errors without a provider-limit signal retain ordinary failure handling.

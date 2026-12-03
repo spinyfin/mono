@@ -15,8 +15,9 @@ use super::unscheduled_wait::{self, Candidate, ClassifyCost};
 use super::*;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AUTOSTART_OFF, DISPATCH_WAIT_REASON_AWAITING_DISPATCH, DISPATCH_WAIT_REASON_AWAITING_MERGE,
-    DISPATCH_WAIT_REASON_FAILURE_BACKOFF, DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HOST_LEASE_PARK,
-    DISPATCH_WAIT_REASON_NOT_BEFORE, DISPATCH_WAIT_REASON_PROJECT_ORDER, DISPATCH_WAIT_REASON_UNCLASSIFIED,
+    DISPATCH_WAIT_REASON_DRIVER_QUOTA, DISPATCH_WAIT_REASON_FAILURE_BACKOFF, DISPATCH_WAIT_REASON_FOCUS_MODE,
+    DISPATCH_WAIT_REASON_HOST_LEASE_PARK, DISPATCH_WAIT_REASON_NOT_BEFORE, DISPATCH_WAIT_REASON_PROJECT_ORDER,
+    DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT, DISPATCH_WAIT_REASON_UNCLASSIFIED,
     DISPATCH_WAIT_REASON_WAITING_DEPENDENCY, ReviewHeadReview, UnexplainedWait, dispatch_wait_phrase,
     failure_backoff_wait_label, is_unlabelled_wait_code, review_head_wait_label,
 };
@@ -324,6 +325,23 @@ fn not_before_wait(conn: &Connection, execution: &WorkExecution) -> Result<Dispa
         [&execution.id],
         |row| row.get(0),
     )?;
+    if matches!(
+        source.as_deref(),
+        Some(DISPATCH_WAIT_REASON_DRIVER_QUOTA | DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT)
+    ) {
+        let label = execution.dispatch_wait_reason.clone().unwrap_or_else(|| {
+            format!(
+                "Waiting for provider limit until {}",
+                execution.dispatch_not_before.as_deref().unwrap_or("reset")
+            )
+        });
+        return Ok(DispatchWait::builder()
+            .reason(source.unwrap())
+            .label(label)
+            .failures(Vec::new())
+            .reads_other_items(false)
+            .build());
+    }
     if source.as_deref() == Some(DISPATCH_WAIT_REASON_FAILURE_BACKOFF) {
         let failures = collect_dispatch_failures(conn, execution)?;
         return Ok(DispatchWait::builder()

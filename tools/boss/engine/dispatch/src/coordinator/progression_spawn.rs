@@ -259,6 +259,33 @@ impl ExecutionCoordinator {
                     )
                     .await;
             }
+            Err(err) if err.is::<boss_work_db::DriverAllocationWait>() => {
+                let wait = err.downcast_ref::<boss_work_db::DriverAllocationWait>().unwrap();
+                tracing::info!(
+                    execution_id = %execution.id,
+                    work_item_id = %execution.work_item_id,
+                    run_id = %run.id,
+                    wait = %wait,
+                    "progression launch-time provider wait; returning execution to ready"
+                );
+                self.dispatch_events
+                    .emit(
+                        DispatchEvent::new(Stage::SpawnFailed, DispatchOutcome::Skipped, &execution.id)
+                            .with_work_item(&execution.work_item_id)
+                            .with_worker(&worker_id)
+                            .with_details(serde_json::json!({
+                                "run_id": run.id,
+                                "wait": wait.to_string(),
+                            })),
+                    )
+                    .await;
+                self.lifecycle
+                    .teardown_driver_workspace(&execution.id, Some(scratch.as_path()), TeardownReason::SpawnFailed)
+                    .await;
+                if let Err(error) = self.work_db.defer_provider_launch(&execution.id, wait) {
+                    tracing::error!(?error, "could not requeue progression launch-time quota wait");
+                }
+            }
             Err(err) => {
                 let err_detail = format!("{err:#}");
                 tracing::error!(

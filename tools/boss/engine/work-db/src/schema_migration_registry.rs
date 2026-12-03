@@ -428,6 +428,19 @@ pub(super) fn all() -> Vec<Migration> {
             apply: cost_report_db::migrate_execution_owner_task,
         },
         Migration {
+            id: "20261202_0600_execution_provider_limit_cause".into(),
+            legacy_version: None,
+            apply: |conn| {
+                if !table_has_column(conn, "work_executions", "terminal_cause")? {
+                    conn.execute_batch("ALTER TABLE work_executions ADD COLUMN terminal_cause TEXT")?;
+                }
+                if !table_has_column(conn, "work_executions", "provider_resume_id")? {
+                    conn.execute_batch("ALTER TABLE work_executions ADD COLUMN provider_resume_id TEXT")?;
+                }
+                Ok(())
+            },
+        },
+        Migration {
             id: wait_diagnostics::MIGRATION_ID.into(),
             legacy_version: None,
             apply: wait_diagnostics::migrate,

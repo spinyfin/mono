@@ -4,21 +4,30 @@ use super::permanent_start_failure::{PermanentStartFailure, StartFailureAttentio
 use super::*;
 
 impl ExecutionCoordinator {
-    /// When a dispatch claim failed because driver allocation was refused (no
-    /// eligible driver holds a share), fail that one execution visibly: the
-    /// execution ends `failed` with the refusal as its error, and the same
-    /// permanent-failure surfaces a pre-start failure raises are applied (an
-    /// attention item, a bounce to Backlog, a dispatch event and the app
-    /// broadcasts). Without this the claim rolls back to `ready` and the same
-    /// refusal repeats on every drain, invisibly.
+    /// When a dispatch claim failed because every allowed driver is exhausted,
+    /// park the row until the earliest reset (`DriverAllocationWait`) and
+    /// return true so the drain does not treat it as a start failure. When
+    /// allocation was refused (no eligible driver holds a share), fail that
+    /// one execution visibly: the execution ends `failed` with the refusal as
+    /// its error, and the same permanent-failure surfaces a pre-start failure
+    /// raises are applied (an attention item, a bounce to Backlog, a dispatch
+    /// event and the app broadcasts). Without this the claim rolls back to
+    /// `ready` and the same refusal repeats on every drain, invisibly.
     ///
-    /// Returns whether `err` was an allocation refusal that was handled; any
-    /// other claim error is left to the caller.
+    /// Returns whether `err` was a quota wait or allocation refusal that was
+    /// handled; any other claim error is left to the caller.
     pub(super) async fn fail_execution_if_allocation_refused(
         &self,
         execution: &WorkExecution,
         err: &anyhow::Error,
     ) -> bool {
+        if let Some(wait) = err.downcast_ref::<crate::work::DriverAllocationWait>() {
+            if let Err(err) = self.work_db.park_driver_allocation(&execution.id, wait) {
+                tracing::error!(?err, "could not park quota wait");
+                return false;
+            }
+            return true;
+        }
         let Some(refusal) = err.downcast_ref::<crate::work::DriverAllocationRefused>() else {
             return false;
         };

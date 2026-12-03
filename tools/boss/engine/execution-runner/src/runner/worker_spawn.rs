@@ -1708,6 +1708,7 @@ pub async fn compose_worker_spawn(
         .get(&spawn_config.driver)
         .expect("slug validated by resolve_spawn_config_in");
     check_model_driver_compatibility(resolved_driver.descriptor(), &spawn_config.model)?;
+    work_db.check_provider_before_launch(&execution.id, &spawn_config.driver)?;
 
     // Capability gate: fail closed before the pane spawns when the resolved
     // driver cannot satisfy the work-item kind's requirements. Products and

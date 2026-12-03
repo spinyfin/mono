@@ -494,9 +494,64 @@ impl WorkDb {
         dispatch_not_before_epoch: i64,
         reason: &str,
     ) -> Result<Option<WorkExecution>> {
+        self.resume_execution_with_limit(dead_execution_id, new_count, dispatch_not_before_epoch, reason, None)
+    }
+
+    /// Requeue a provider-limited attempt without charging either retry budget.
+    pub fn requeue_provider_limit(
+        &self,
+        execution_id: &str,
+        driver: &str,
+        signal: &boss_engine_driver::ProviderLimitSignal,
+        now: i64,
+        reason: &str,
+    ) -> Result<Option<WorkExecution>> {
+        self.resume_execution_with_limit(execution_id, 0, now, reason, Some((driver, signal, now)))
+    }
+
+    fn resume_execution_with_limit(
+        &self,
+        dead_execution_id: &str,
+        new_count: i64,
+        dispatch_not_before_epoch: i64,
+        reason: &str,
+        provider: Option<(&str, &boss_engine_driver::ProviderLimitSignal, i64)>,
+    ) -> Result<Option<WorkExecution>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let dead = query_execution(&tx, dead_execution_id).require("execution", dead_execution_id)?;
+        let mut new_count = new_count;
+        let mut dispatch_not_before_epoch = dispatch_not_before_epoch;
+        let mut source = "failure_backoff";
+        if let Some((driver, signal, now)) = provider {
+            let existing: Option<String> = tx.query_row(
+                "SELECT provider_resume_id FROM work_executions WHERE id=?1",
+                [dead_execution_id],
+                |row| row.get(0),
+            )?;
+            if let Some(id) = existing {
+                return query_execution(&tx, &id);
+            }
+            new_count = dead.transient_failure_count;
+            if signal.worker_error_class(now) == boss_engine_driver::WorkerErrorClass::QuotaExhausted {
+                super::driver_exhaustion::record_exhaustion(&tx, driver, dead_execution_id, signal, now)?;
+                source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA;
+            } else {
+                super::driver_exhaustion::clear_own_probe(&tx, driver, dead_execution_id)?;
+                dispatch_not_before_epoch =
+                    now.saturating_add(i64::try_from(signal.wait_secs(now).unwrap_or(60)).unwrap_or(60));
+                source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT;
+            }
+            tx.execute(
+                "UPDATE work_executions SET terminal_cause='provider_limit', last_error=?2 WHERE id=?1",
+                params![dead_execution_id, reason],
+            )?;
+        }
+
+        if provider.is_some() {
+            tx.execute("UPDATE work_runs SET error_text=?2 WHERE id=(SELECT id FROM work_runs WHERE execution_id=?1 ORDER BY created_at DESC, id DESC LIMIT 1)",
+                params![dead_execution_id, reason])?;
+        }
 
         if dead.status.is_terminal() && dead.status != ExecutionStatus::Orphaned {
             return Ok(None);
@@ -583,14 +638,24 @@ impl WorkDb {
                              dispatch_not_before_source = CASE
                                  WHEN dispatch_not_before IS NULL
                                       OR CAST(dispatch_not_before AS INTEGER) < ?3
-                                 THEN 'failure_backoff' ELSE dispatch_not_before_source END,
+                                 THEN ?4 ELSE dispatch_not_before_source END,
                              dispatch_not_before = CASE
                                  WHEN dispatch_not_before IS NULL
                                       OR CAST(dispatch_not_before AS INTEGER) < ?3
                                  THEN ?3 ELSE dispatch_not_before END
                          WHERE id = ?1",
-                        params![id, new_count, dispatch_not_before_epoch.to_string()],
+                        params![id, new_count, dispatch_not_before_epoch.to_string(), source],
                     )?;
+                    if let Some((driver, _, _)) = provider {
+                        super::driver_exhaustion::link_provider_resume(
+                            &tx,
+                            &dead,
+                            &id,
+                            source,
+                            dispatch_not_before_epoch,
+                            driver,
+                        )?;
+                    }
                     let successor = query_execution(&tx, &id)?.context("resume successor disappeared")?;
                     tx.commit()?;
                     return Ok(Some(successor));
@@ -611,7 +676,7 @@ impl WorkDb {
                 created_at, started_at, finished_at, prefer_is_soft,
                 transient_failure_count, dispatch_not_before, branch_naming, dispatch_not_before_source,
                 owner_task_id
-             ) VALUES (?1, ?2, ?3, 'ready', ?4, ?5, NULL, NULL, NULL, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11, 'failure_backoff',
+             ) VALUES (?1, ?2, ?3, 'ready', ?4, ?5, NULL, NULL, NULL, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11, ?13,
                 (SELECT owner_task_id FROM work_executions WHERE id = ?12))",
             params![
                 new_id,
@@ -626,8 +691,19 @@ impl WorkDb {
                 dispatch_not_before,
                 branch_naming_json,
                 dead_execution_id,
+                source,
             ],
         )?;
+        if let Some((driver, _, _)) = provider {
+            super::driver_exhaustion::link_provider_resume(
+                &tx,
+                &dead,
+                &new_id,
+                source,
+                dispatch_not_before_epoch,
+                driver,
+            )?;
+        }
 
         let new_execution = query_execution(&tx, &new_id)?
             .with_context(|| format!("missing execution after resume insert: {new_id}"))?;

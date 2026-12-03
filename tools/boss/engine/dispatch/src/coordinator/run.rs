@@ -523,6 +523,31 @@ impl ExecutionCoordinator {
                     )
                     .await;
             }
+            Err(err) if err.is::<boss_work_db::DriverAllocationWait>() => {
+                // Allocation was rechecked before any worker was spawned. Close
+                // this run and release its lease, preserving both retry budgets.
+                let wait = err.downcast_ref::<boss_work_db::DriverAllocationWait>().unwrap();
+                tracing::info!(
+                    execution_id = %execution.id,
+                    work_item_id = %execution.work_item_id,
+                    wait = %wait,
+                    "launch-time provider wait; returning execution to ready"
+                );
+                self.lifecycle
+                    .teardown_driver_workspace(&execution.id, Some(&lease.workspace_path), TeardownReason::SpawnFailed)
+                    .await;
+                self.lifecycle
+                    .apply_proven_workspace_release(
+                        &execution,
+                        &lease.lease_id,
+                        TerminalCause::ProvenStopped,
+                        adapter.as_ref(),
+                    )
+                    .await;
+                if let Err(error) = self.work_db.defer_provider_launch(&execution.id, wait) {
+                    tracing::error!(?error, "could not requeue launch-time quota wait");
+                }
+            }
             Err(err) => {
                 // FIRST, before anything that can block or fail: say what
                 // went wrong, in the log and in the dispatch stream.
