@@ -62,6 +62,9 @@ pub const DELTA_REREVIEW_EXPERIMENT: &str = "delta_rereview";
 /// Splits [`DELTA_REREVIEW_EXPERIMENT`] between half of families and all.
 pub const DELTA_REREVIEW_AB_SPLIT_FLAG: &str = "delta_rereview_ab_split";
 
+/// Retired first window; preserves the historical Claude-only read filter.
+const RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT: &str = "claude_lean_environment";
+
 /// Key of the Claude-only lean-environment restart: launch Claude workers without
 /// personal skills/slash commands, inherited MCP servers, unused built-in tools,
 /// or the user-level `CLAUDE.md`. No lane; it may overlap any other experiment.
@@ -253,7 +256,7 @@ pub fn ab_split_flag_name(key: &str) -> String {
 
 /// Applicable drivers declared for a key in the complete experiment registry.
 pub fn experiment_applicable_drivers(key: &str) -> ApplicableDrivers {
-    if key == "claude_lean_environment" {
+    if key == RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT {
         return ApplicableDrivers::Only(&["claude"]);
     }
     EXPERIMENT_REGISTRY
@@ -426,7 +429,7 @@ pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
         outcome: RetiredExperimentOutcome::Adopted,
     },
     RetiredExperiment {
-        key: "claude_lean_environment",
+        key: RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         on: "2026-12-03",
         outcome: RetiredExperimentOutcome::Restarted,
     },
@@ -2145,7 +2148,8 @@ mod tests {
     #[test]
     fn lean_environment_restart_uses_a_fresh_claude_only_key() {
         let (_tmp, store) = store();
-        let old = "claude_lean_environment";
+        let old = RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT;
+        assert_eq!(experiment_applicable_drivers(old), ApplicableDrivers::Only(&["claude"]));
         let retired = retired_experiment(old).unwrap();
         assert_eq!(retired.outcome, RetiredExperimentOutcome::Restarted);
         assert_eq!(store.experiment_state(old), ExperimentState::Off);
