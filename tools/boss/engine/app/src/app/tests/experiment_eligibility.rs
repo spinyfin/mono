@@ -5,7 +5,7 @@
 use super::*;
 use boss_feature_flags::{
     BLOCKING_WAITS_EXPERIMENT, CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_EXPERIMENT,
-    TERSE_WORKER_OUTPUT_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
+    TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
 };
 
 fn publisher_for(state: &Arc<ServerState>) -> BrokerExecutionPublisher {
@@ -86,8 +86,11 @@ fn a_family_whose_lane_is_held_by_another_experiment_is_not_treated() {
     let publisher = publisher_for(&state);
     publisher.set_feature_flags(state.feature_flags.clone());
     state.feature_flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
-    state.feature_flags.set(TERSE_WORKER_OUTPUT_EXPERIMENT, true).unwrap();
-    let held = TERSE_WORKER_OUTPUT_EXPERIMENT;
+    state
+        .feature_flags
+        .set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, true)
+        .unwrap();
+    let held = TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT;
     for n in 0..50 {
         let family = format!("task_family_{n}");
         assert!(!publisher.experiment_treated(held, &family), "{family}");

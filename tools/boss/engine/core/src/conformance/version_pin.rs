@@ -28,8 +28,8 @@ use crate::conformance::fixtures::{
     assert_codex_spawn_contract, codex_shaped_driver, decode_jsonl,
 };
 use crate::conformance::{
-    agy_cli_binary, claude_cli_binary, codex_cli_binary, require_agy_cli, require_claude_cli, require_codex_cli,
-    require_grok_cli,
+    agy_cli_binary, claude_cli_binary, codex_cli_binary, grok_cli_binary, require_agy_cli, require_claude_cli,
+    require_codex_cli, require_grok_cli,
 };
 use crate::driver::agy::{
     AGY_VERSION_TIMEOUT, DISABLE_AUTO_UPDATE_ENV, DISABLE_AUTO_UPDATE_VALUE, MIN_QUALIFIED_AGY_VERSION,
@@ -486,7 +486,10 @@ fn grok_cli_available() -> bool {
 fn run_live_grok(args: &[&str]) -> Option<std::process::Output> {
     let require = require_grok_cli();
     let joined = args.join(" ");
-    match Command::new("grok").args(args).output() {
+    match Command::new(grok_cli_binary().unwrap_or_else(|| "grok".into()))
+        .args(args)
+        .output()
+    {
         Ok(o) if o.status.success() => Some(o),
         Ok(o) => {
             if require {
@@ -539,7 +542,7 @@ fn hidden_trust_flag_still_parses_on_installed_grok() {
     if !grok_cli_available() {
         return;
     }
-    let output = Command::new("grok")
+    let output = Command::new(grok_cli_binary().unwrap_or_else(|| "grok".into()))
         .args(["--trust", "--help"])
         .output()
         .expect("grok confirmed available by grok_cli_available()");
@@ -561,6 +564,33 @@ fn hidden_trust_flag_still_parses_on_installed_grok() {
 }
 
 #[test]
+fn inline_rules_still_parse_and_append_on_installed_grok() {
+    if !grok_cli_available() {
+        return;
+    }
+    let output = Command::new(grok_cli_binary().unwrap_or_else(|| "grok".into()))
+        .args([
+            "--rules",
+            "Keep project rules; it's quiet time, not a file path.",
+            "--help",
+        ])
+        .output()
+        .expect("grok confirmed available");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "inline --rules rejected: {stdout} {stderr}");
+    assert!(
+        stdout.contains("Extra rules to append to the system prompt"),
+        "Grok must retain the additive --rules contract; got {stdout}"
+    );
+    let negative = Command::new(grok_cli_binary().unwrap_or_else(|| "grok".into()))
+        .args(["--boss-invalid-rules-flag", "--help"])
+        .output()
+        .expect("negative control");
+    assert!(!negative.status.success(), "--help must still reject unknown options");
+}
+
+#[test]
 fn grok_models_menu_matches_pinned_descriptor() {
     // `grok models` requires auth (spike Q1/Q9), so an availability probe
     // that only checks `--help` (which needs no login) is not sufficient
@@ -575,7 +605,7 @@ fn grok_models_menu_matches_pinned_descriptor() {
     if run_live_grok(&["inspect", "--json"]).is_none() {
         return;
     }
-    let output = Command::new("grok")
+    let output = Command::new(grok_cli_binary().unwrap_or_else(|| "grok".into()))
         .arg("models")
         .output()
         .expect("grok confirmed available by grok_cli_available()");
@@ -1083,6 +1113,21 @@ fn installed_claude_accepts_lean_launch_flags_when_present() {
 
     let cases = [
         (
+            "worker_output_instruction_channel",
+            SpawnRequest {
+                model: "sonnet",
+                effort: None,
+                settings_path: Some(settings_path.as_path()),
+                non_opus_auto_mode: false,
+                permission_mode_override: None,
+                run_id: None,
+            },
+            LaunchOptions {
+                worker_output_directive: Some("Keep project rules; it's quiet time."),
+                ..LaunchOptions::default()
+            },
+        ),
+        (
             "lean_only_opus_auto",
             SpawnRequest {
                 model: "opus",
@@ -1306,6 +1351,7 @@ fn installed_claude_lean_flags_exclude_user_env_and_keep_hooks_when_present() {
         spawn_req,
         &LaunchOptions {
             lean_environment: true,
+            worker_output_directive: Some("WORKER_OUTPUT_DIRECTIVE_SENTINEL"),
             ..LaunchOptions::default()
         },
     );
@@ -1341,6 +1387,10 @@ fn installed_claude_lean_flags_exclude_user_env_and_keep_hooks_when_present() {
         "control launch must still load user-level CLAUDE.md so the treated exclusion is meaningful"
     );
     let raw_msg = messages.last().expect("treated /messages body");
+    assert!(
+        raw_msg.contains("WORKER_OUTPUT_DIRECTIVE_SENTINEL"),
+        "--append-system-prompt must deliver the directive alongside project rules"
+    );
 
     assert!(
         !raw_msg.contains(user_sentinel),

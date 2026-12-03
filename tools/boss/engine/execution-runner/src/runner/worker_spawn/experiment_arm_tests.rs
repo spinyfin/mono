@@ -760,13 +760,18 @@ async fn compose_terse_for_driver(
     .unwrap()
 }
 
-/// Every registered driver (`claude`, `codex`, `grok`, `agy`) gets the
-/// `terse_worker_output` directive in its composed initial prompt when treated
-/// and keeps today's prompt byte-for-byte in control, stopped, and unrecorded
-/// launches.
+/// Every registered driver (`claude`, `codex`, `grok`, `agy`) keeps today's
+/// prompt byte-for-byte in control, stopped, and unrecorded launches. A treated
+/// launch on a driver with an instruction channel (`claude`, `codex`, `grok`)
+/// also keeps the prompt body unchanged, because the directive rides the launch
+/// line (see `launch_options_tests` in `pane_spawn`); only `agy`, which has no
+/// such channel, gets it at the top of the prompt. Each treated run records
+/// which channel carried the rule, and runs recorded under the retired
+/// prompt-placement key treat nothing.
 #[tokio::test]
-async fn terse_worker_output_injects_into_every_registered_driver_prompt_only_when_treated() {
-    use crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT;
+async fn terse_worker_output_instructions_reach_every_registered_driver_through_its_channel() {
+    use crate::effort::{WORKER_OUTPUT_CHANNEL_INSTRUCTIONS, WORKER_OUTPUT_CHANNEL_PROMPT};
+    use crate::feature_flags::{TERSE_WORKER_OUTPUT_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT};
 
     let workspace = tempfile::tempdir().unwrap();
     let registry = crate::driver::DriverRegistry::default();
@@ -779,41 +784,73 @@ async fn terse_worker_output_injects_into_every_registered_driver_prompt_only_wh
         assert_eq!(untreated.spawn_config.driver, slug);
         assert_eq!(untreated.prompt_text.matches(TERSE_RULE).count(), 0, "{slug}");
         assert_eq!(untreated.spawn_config.experiment_arms.as_deref(), Some("{}"));
+        assert_eq!(untreated.spawn_config.worker_output_channel, None, "{slug}");
 
         let mut treated_arms = ExperimentArmSet::new();
-        treated_arms.insert(TERSE_WORKER_OUTPUT_EXPERIMENT, ExperimentArm::Treatment);
+        treated_arms.insert(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
         let treated = compose_terse_for_driver(slug, Some(treated_arms), workspace.path()).await;
         assert_eq!(treated.spawn_config.driver, slug);
-        assert_eq!(treated.prompt_text.matches(TERSE_RULE).count(), 1, "{slug}");
+        let has_channel = slug != "agy";
+        assert_eq!(
+            treated.prompt_text.matches(TERSE_RULE).count(),
+            usize::from(!has_channel),
+            "{slug}: only a driver without an instruction channel gets the rule in the prompt"
+        );
+        if has_channel {
+            assert_eq!(treated.prompt_text, untreated.prompt_text, "{slug}");
+        }
+        assert_eq!(
+            treated.spawn_config.worker_output_channel,
+            Some(if has_channel {
+                WORKER_OUTPUT_CHANNEL_INSTRUCTIONS
+            } else {
+                WORKER_OUTPUT_CHANNEL_PROMPT
+            }),
+            "{slug}"
+        );
         assert_eq!(
             treated.spawn_config.experiment_arms.as_deref(),
-            Some(r#"{"terse_worker_output":"treatment"}"#),
+            Some(r#"{"terse_worker_output_instructions":"treatment"}"#),
             "{slug}"
         );
 
         for (arm, recorded) in [
-            (ExperimentArm::Control, r#"{"terse_worker_output":"control"}"#),
-            (ExperimentArm::Stopped, r#"{"terse_worker_output":"stopped"}"#),
+            (
+                ExperimentArm::Control,
+                r#"{"terse_worker_output_instructions":"control"}"#,
+            ),
+            (
+                ExperimentArm::Stopped,
+                r#"{"terse_worker_output_instructions":"stopped"}"#,
+            ),
         ] {
             let mut arms = ExperimentArmSet::new();
-            arms.insert(TERSE_WORKER_OUTPUT_EXPERIMENT, arm);
+            arms.insert(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, arm);
             let composed = compose_terse_for_driver(slug, Some(arms), workspace.path()).await;
             assert_eq!(composed.spawn_config.driver, slug);
             assert_eq!(composed.prompt_text, untreated.prompt_text, "{slug} {arm:?}");
+            assert_eq!(composed.spawn_config.worker_output_channel, None, "{slug} {arm:?}");
             assert_eq!(
                 composed.spawn_config.experiment_arms.as_deref(),
                 Some(recorded),
                 "{slug} {arm:?}"
             );
         }
+
+        // An arm recorded under the retired prompt-placement key treats nothing.
+        let mut retired_arms = ExperimentArmSet::new();
+        retired_arms.insert(TERSE_WORKER_OUTPUT_EXPERIMENT, ExperimentArm::Treatment);
+        let retired = compose_terse_for_driver(slug, Some(retired_arms), workspace.path()).await;
+        assert_eq!(retired.prompt_text, untreated.prompt_text, "{slug} retired key");
+        assert_eq!(retired.spawn_config.worker_output_channel, None, "{slug} retired key");
     }
 }
 
 #[tokio::test]
-async fn terse_worker_output_arm_assignment_lane_priority_and_kill_switch_reach_compose() {
+async fn terse_worker_output_instructions_arm_assignment_lane_priority_and_kill_switch_reach_compose() {
     use crate::feature_flags::{
-        BLOCKING_WAITS_EXPERIMENT, FeatureFlagsStore, TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG,
-        TERSE_WORKER_OUTPUT_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
+        BLOCKING_WAITS_EXPERIMENT, FeatureFlagsStore, TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG,
+        TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
     };
     use crate::runner::experiment_arms::resolve_launch_experiment_arms;
     use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
@@ -837,26 +874,31 @@ async fn terse_worker_output_arm_assignment_lane_priority_and_kill_switch_reach_
     // Held behind blocking_waits in the worker_prompt lane when both are on.
     flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
     flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
-    flags.set(TERSE_WORKER_OUTPUT_EXPERIMENT, true).unwrap();
+    flags.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, true).unwrap();
     let held_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
-    assert_eq!(held_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT), None);
+    assert_eq!(held_arms.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT), None);
     assert!(held_arms.get(BLOCKING_WAITS_EXPERIMENT).is_some());
 
-    // Turning blocking_waits off lets terse_worker_output split 50/50 by family bucket.
+    // Turning blocking_waits off lets terse_worker_output_instructions split 50/50 by family bucket.
     flags.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
     let split_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
-    let expected_arm = if experiment_bucket(&task.id, TERSE_WORKER_OUTPUT_EXPERIMENT) < 50 {
+    let expected_arm = if experiment_bucket(&task.id, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT) < 50 {
         ExperimentArm::Treatment
     } else {
         ExperimentArm::Control
     };
-    assert_eq!(split_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT), Some(expected_arm));
+    assert_eq!(
+        split_arms.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+        Some(expected_arm)
+    );
 
-    // With the split off, the first launch is treated and gets the rule.
-    flags.set(TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG, false).unwrap();
+    // With the split off, the first launch is treated and carries the rule on its launch line, not in the prompt.
+    flags
+        .set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG, false)
+        .unwrap();
     let first_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     assert_eq!(
-        first_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+        first_arms.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
         Some(ExperimentArm::Treatment)
     );
     let first = compose_worker_spawn(
@@ -873,7 +915,8 @@ async fn terse_worker_output_arm_assignment_lane_priority_and_kill_switch_reach_
     )
     .await
     .unwrap();
-    assert_eq!(first.prompt_text.matches(TERSE_RULE).count(), 1);
+    assert_eq!(first.prompt_text.matches(TERSE_RULE).count(), 0);
+    assert_eq!(first.spawn_config.worker_output_channel, Some("instructions"));
     db.record_execution_launch(&ExecutionLaunchRecord {
         execution_id: &execution.id,
         driver: &first.spawn_config.driver,
@@ -884,10 +927,10 @@ async fn terse_worker_output_arm_assignment_lane_priority_and_kill_switch_reach_
     .unwrap();
 
     // Flipping the kill switch off stops a retry cleanly and restores today's prompt.
-    flags.set(TERSE_WORKER_OUTPUT_EXPERIMENT, false).unwrap();
+    flags.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, false).unwrap();
     let retry_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     assert_eq!(
-        retry_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+        retry_arms.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
         Some(ExperimentArm::Stopped)
     );
     let retry = compose_worker_spawn(
@@ -905,9 +948,10 @@ async fn terse_worker_output_arm_assignment_lane_priority_and_kill_switch_reach_
     .await
     .unwrap();
     assert_eq!(retry.prompt_text.matches(TERSE_RULE).count(), 0);
+    assert_eq!(retry.spawn_config.worker_output_channel, None);
     assert_eq!(
         retry.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"terse_worker_output":"stopped"}"#)
+        Some(r#"{"terse_worker_output_instructions":"stopped"}"#)
     );
 }
 
@@ -1286,7 +1330,7 @@ async fn ci_as_build_reaches_the_prompt_only_when_treated_in_an_eligible_repo() 
 async fn ci_as_build_ships_off_and_is_held_behind_the_other_worker_prompt_experiments() {
     use crate::feature_flags::{
         BLOCKING_WAITS_EXPERIMENT, CI_AS_BUILD_AB_SPLIT_FLAG, CI_AS_BUILD_EXPERIMENT, FeatureFlagsStore,
-        TERSE_WORKER_OUTPUT_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
+        TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
     };
     use crate::runner::experiment_arms::resolve_launch_experiment_arms;
     use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
@@ -1303,7 +1347,7 @@ async fn ci_as_build_ships_off_and_is_held_behind_the_other_worker_prompt_experi
     flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
     assert!(resolve_launch_experiment_arms(&flags, &db, &execution, "claude").is_empty());
 
-    for holder in [BLOCKING_WAITS_EXPERIMENT, TERSE_WORKER_OUTPUT_EXPERIMENT] {
+    for holder in [BLOCKING_WAITS_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT] {
         flags.set(holder, true).unwrap();
         flags.set(CI_AS_BUILD_EXPERIMENT, true).unwrap();
         let held = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");

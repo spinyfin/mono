@@ -37,7 +37,11 @@ use ci_monitoring::ci_monitoring_directive;
 use conflict_ground_truth::{compose_conflict_ground_truth_fragment, conflict_origin};
 use design::{compose_design_directive, compose_design_postmortem_directive};
 pub(super) use revision_rebase::revision_conflict_notice;
-use tool_use::{with_long_command_directive, with_terse_worker_output_directive, worker_wait_protocol_directive};
+pub(super) use tool_use::{
+    TERSE_WORKER_OUTPUT_DIRECTIVE, driver_has_worker_instruction_channel, with_terse_worker_output_rule,
+    worker_output_channel,
+};
+use tool_use::{with_long_command_directive, worker_wait_protocol_directive};
 
 #[derive(bon::Builder)]
 pub(super) struct ExecutionPromptParams<'a> {
@@ -136,11 +140,6 @@ pub(super) struct ExecutionPromptParams<'a> {
     bazel_workspace: Option<bool>,
     #[builder(default)]
     remote_workspace: bool,
-    /// Whether this run gets the terse-worker-output rule: do not narrate
-    /// between tool calls while keeping deliverables and required structured
-    /// outputs intact. Applies to Standard workers only.
-    #[builder(default)]
-    terse_worker_output: bool,
     /// Whether this run is in the `ci_as_build` treatment arm: instead of a
     /// full local build and test before pushing, push and wait for the PR's
     /// CI as the build. Applies to Standard implementation and revision runs
@@ -231,13 +230,7 @@ pub(super) fn structured_output_env_vars(
 }
 
 pub(super) fn compose_execution_prompt(params: ExecutionPromptParams<'_>) -> String {
-    let terse_worker_output =
-        params.terse_worker_output && worker_kind_for_execution(&params.execution.kind) == WorkerKind::Standard;
-    let mut prompt = with_bazel_caching_rule(compose_execution_prompt_body(params));
-    if terse_worker_output {
-        prompt = with_terse_worker_output_directive(prompt);
-    }
-    prompt
+    with_bazel_caching_rule(compose_execution_prompt_body(params))
 }
 
 /// The long-command rule for a treated Claude Standard worker. Claude is the
@@ -275,7 +268,6 @@ fn compose_execution_prompt_body(params: ExecutionPromptParams<'_>) -> String {
         merge_order_preservation,
         bazel_workspace,
         remote_workspace,
-        terse_worker_output: _,
         ci_as_build,
         ci_fix_detailed_brief,
     } = params;

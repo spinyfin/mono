@@ -46,10 +46,60 @@ pub(super) fn with_long_command_directive(prompt: String) -> String {
 /// Worker rule telling a worker not to narrate between tool calls while keeping
 /// deliverables and required structured outputs intact. Names nothing about why
 /// it is there: a worker has no use for the experiment it happens to be in.
-const TERSE_WORKER_OUTPUT_DIRECTIVE: &str = "\n**Do not narrate between tool calls.** No one is watching your terminal. Do not announce next steps, restate plans, or recap what you just did between tool calls — invoke tools directly. Write full prose only where it is consumed: commit messages, PR titles and bodies, code comments, design or investigation documents and other files you are asked to write, and direct replies to questions or probes. Keep any required structured markers or final-output sections intact; otherwise, end with at most a few lines stating the outcome and anything that needs a human.\n";
+/// The same text rides a driver's instruction channel or, for a driver with
+/// none, the top of the prompt (see [`with_terse_worker_output_directive`]).
+pub(in crate::runner) const TERSE_WORKER_OUTPUT_DIRECTIVE: &str = "**Do not narrate between tool calls.** No one is watching your terminal. Do not announce next steps, restate plans, or recap what you just did between tool calls — invoke tools directly. Write full prose only where it is consumed: commit messages, PR titles and bodies, code comments, design or investigation documents and other files you are asked to write, and direct replies to questions or probes. Keep any required structured markers or final-output sections intact; otherwise, end with at most a few lines stating the outcome and anything that needs a human.";
 
 /// Insert [`TERSE_WORKER_OUTPUT_DIRECTIVE`] directly under the prompt's opening
 /// line, where the other rules every worker inherits sit.
 pub(super) fn with_terse_worker_output_directive(prompt: String) -> String {
-    super::insert_under_opening_line(prompt, TERSE_WORKER_OUTPUT_DIRECTIVE)
+    super::insert_under_opening_line(prompt, &format!("\n{TERSE_WORKER_OUTPUT_DIRECTIVE}\n"))
+}
+
+/// Whether `driver` has a developer/system instruction channel that carries
+/// the terse worker output directive outside the prompt body: Claude's
+/// `--append-system-prompt`, Codex's `developer_instructions` and Grok's
+/// `--rules`. Agy has only a rules-root `AGENTS.md`, which this directive does
+/// not use, so it keeps the prompt-top placement.
+pub(in crate::runner) fn driver_has_worker_instruction_channel(driver: &str) -> bool {
+    matches!(driver, "claude" | "codex" | "grok")
+}
+
+/// Which channel carries the terse worker output rule for this launch, as
+/// recorded on the run: `None` when the launch carries no rule (control,
+/// stopped, unrecorded, or a non-Standard worker).
+pub(in crate::runner) fn worker_output_channel(
+    treated: bool,
+    driver: &str,
+    kind: &boss_protocol::ExecutionKind,
+) -> Option<&'static str> {
+    if !treated || super::worker_kind_for_execution(kind) != super::WorkerKind::Standard {
+        return None;
+    }
+    Some(if driver_has_worker_instruction_channel(driver) {
+        crate::effort::WORKER_OUTPUT_CHANNEL_INSTRUCTIONS
+    } else {
+        crate::effort::WORKER_OUTPUT_CHANNEL_PROMPT
+    })
+}
+
+/// The terse worker output rule for a treated Standard worker on a driver with
+/// no instruction channel: the same text, at the top of the prompt. A driver
+/// that has an instruction channel gets the rule through its launch line
+/// instead (see `worker_launch_options`), so its prompt comes back unchanged,
+/// as does every control launch and every non-Standard worker.
+pub(in crate::runner) fn with_terse_worker_output_rule(
+    prompt: String,
+    treated: bool,
+    driver: &str,
+    kind: &boss_protocol::ExecutionKind,
+) -> String {
+    if treated
+        && !driver_has_worker_instruction_channel(driver)
+        && super::worker_kind_for_execution(kind) == super::WorkerKind::Standard
+    {
+        with_terse_worker_output_directive(prompt)
+    } else {
+        prompt
+    }
 }

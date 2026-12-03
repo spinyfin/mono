@@ -231,85 +231,9 @@ pub fn tmux_session_config_for(driver_name: &str) -> Option<&'static str> {
 ///
 /// Args are shell-quoted for safe insertion into the pane command string.
 /// Empty `extra_args` leaves `command` unchanged (Claude path).
-pub fn apply_permission_extra_args(command: &str, extra_args: &[String]) -> String {
-    if extra_args.is_empty() {
-        return command.to_owned();
-    }
+pub use permission_args::apply_permission_extra_args;
 
-    let mut cmd = command.to_owned();
-
-    // Strip flags that extra_args will re-introduce so policy values win.
-    let mut i = 0usize;
-    while i < extra_args.len() {
-        let arg = &extra_args[i];
-        if arg.starts_with('-') {
-            let takes_value = i + 1 < extra_args.len() && !extra_args[i + 1].starts_with('-');
-            cmd = strip_cli_flag_token(&cmd, arg, takes_value);
-            i += if takes_value { 2 } else { 1 };
-        } else {
-            i += 1;
-        }
-    }
-
-    let insert = extra_args
-        .iter()
-        .map(|a| boss_ssh_transport::shell_quote(a))
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    // Prefer inserting before `-m` / stdin redirect so flags stay together
-    // with the rest of the CLI options (Codex and Claude both put model
-    // after flags).
-    if let Some(pos) = cmd.find(" -m ") {
-        format!("{} {}{}", &cmd[..pos], insert, &cmd[pos..])
-    } else if let Some(pos) = cmd.find(" < ") {
-        format!("{} {}{}", &cmd[..pos], insert, &cmd[pos..])
-    } else if let Some(pos) = cmd.rfind('\n') {
-        format!("{} {}{}", &cmd[..pos], insert, &cmd[pos..])
-    } else {
-        format!("{cmd} {insert}")
-    }
-}
-
-/// Remove ` flag` (and optionally its following value token) from a generated
-/// pane command. Only used on engine-built command lines (whitespace-delimited
-/// flags); not a general shell parser.
-fn strip_cli_flag_token(command: &str, flag: &str, takes_value: bool) -> String {
-    let needle = format!(" {flag}");
-    let Some(start) = command.find(&needle) else {
-        // Flag at the very start of the command (no leading space).
-        if command == flag || command.starts_with(&format!("{flag} ")) || command.starts_with(&format!("{flag}\n")) {
-            let after = flag.len();
-            if takes_value {
-                let rest = command[after..].trim_start();
-                let skipped = command[after..].len() - rest.len();
-                let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-                return command[after + skipped + token_end..].trim_start().to_owned();
-            }
-            return command[after..].trim_start().to_owned();
-        }
-        return command.to_owned();
-    };
-    let after_flag = start + needle.len();
-    if !takes_value {
-        return format!("{}{}", &command[..start], &command[after_flag..]);
-    }
-    let rest = &command[after_flag..];
-    let rest_trimmed = rest.trim_start();
-    let ws = rest.len() - rest_trimmed.len();
-    // Value may be shell-quoted (`'workspace-write'`) or bare.
-    let token_end = if let Some(inside) = rest_trimmed.strip_prefix('\'') {
-        // Find closing unescaped single quote (shell_quote form).
-        inside
-            .find('\'')
-            .map(|i| i + 2) // include both quotes
-            .unwrap_or(rest_trimmed.len())
-    } else {
-        rest_trimmed.find(char::is_whitespace).unwrap_or(rest_trimmed.len())
-    };
-    let end = after_flag + ws + token_end;
-    format!("{}{}", &command[..start], &command[end..])
-}
+mod permission_args;
 
 /// A named capability Boss needs from an agent driver.
 ///
@@ -1972,6 +1896,13 @@ pub struct LaunchOptions {
     /// the rules preamble as the poll yield, so the agent is asked for a
     /// yield the setting actually allows.
     pub codex_background_terminal_timeout_ms: Option<u64>,
+    /// Text the driver delivers through its own developer/system instruction
+    /// channel, appended to whatever instructions the driver already carries:
+    /// Claude `--append-system-prompt`, Codex `-c developer_instructions=`,
+    /// Grok `--rules`. `None` keeps today's launch line. A driver with no
+    /// such channel (Agy) ignores it, so the runner must not set it for one
+    /// (see `worker_output_directive_channel` in the execution runner).
+    pub worker_output_directive: Option<&'static str>,
 }
 
 /// Driver-neutral inputs for the [`Capability::Spawn`] capability. Every
@@ -2121,7 +2052,9 @@ pub trait AgentDriver: Send + Sync {
     /// launch line, so the many `SpawnRequest` struct-literal sites stay
     /// on the control path. Claude always passes `--autocompact` with
     /// [`CLAUDE_WORKER_AUTO_COMPACT_WINDOW`] and applies
-    /// [`LaunchOptions::lean_environment`].
+    /// [`LaunchOptions::lean_environment`]; Claude, Codex and Grok apply
+    /// [`LaunchOptions::worker_output_directive`] through their own
+    /// instruction channels.
     fn spawn_invocation_with_options(&self, request: SpawnRequest<'_>, options: &LaunchOptions) -> SpawnPlan {
         let _ = options;
         self.spawn_invocation(request)

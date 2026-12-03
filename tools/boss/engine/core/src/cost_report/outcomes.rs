@@ -974,6 +974,31 @@ mod tests {
     }
 
     #[test]
+    fn retired_prompt_placement_retries_leave_the_old_comparison() {
+        use crate::feature_flags::{
+            ExperimentArm, ExperimentArmSet, FeatureFlagsStore, TERSE_WORKER_OUTPUT_EXPERIMENT,
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let flags = FeatureFlagsStore::new(tmp.path().join("flags.toml"));
+        flags.load().unwrap();
+        let completed: ExperimentArmSet = [(TERSE_WORKER_OUTPUT_EXPERIMENT, ExperimentArm::Treatment)]
+            .into_iter()
+            .collect();
+        let mut retry = completed.clone();
+        flags.stop_experiments_not_running(&mut retry);
+        let outcomes = build_experiment_outcomes(
+            Some(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            &[
+                family(&[arm_val(completed.get(TERSE_WORKER_OUTPUT_EXPERIMENT).unwrap().as_str())]),
+                family(&[arm_val(retry.get(TERSE_WORKER_OUTPUT_EXPERIMENT).unwrap().as_str())]),
+            ],
+        );
+        assert_eq!(outcomes.stopped_families, 1);
+        assert_eq!(arm(&outcomes, "treatment").outcomes.families, 1);
+        assert_eq!(arm(&outcomes, "control").outcomes.families, 0);
+    }
+
+    #[test]
     fn a_family_enrols_in_the_arm_every_launch_recorded() {
         let outcomes = build_experiment_outcomes(
             Some("alpha"),
@@ -1602,7 +1627,7 @@ mod tests {
             records.push(control);
         }
 
-        let outcomes = build_experiment_outcomes(Some("terse_worker_output"), &records);
+        let outcomes = build_experiment_outcomes(Some("terse_worker_output_instructions"), &records);
         assert!(outcomes.comparable);
         let treatment = &arm(&outcomes, "treatment").outcomes;
         assert_eq!(treatment.output_tokens_per_merged_family, Some(300.0));

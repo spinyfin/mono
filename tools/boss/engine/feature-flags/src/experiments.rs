@@ -149,13 +149,24 @@ pub const BLOCKING_WAITS_EXPERIMENT: &str = "blocking_waits";
 /// Splits [`BLOCKING_WAITS_EXPERIMENT`] between half of families and all.
 pub const BLOCKING_WAITS_AB_SPLIT_FLAG: &str = "blocking_waits_ab_split";
 
-/// Key of the terse worker output experiment: tell Standard workers on every
-/// driver not to narrate between tool calls while preserving deliverables and
-/// required structured outputs. Shares the `worker_prompt` lane with
-/// `blocking_waits` (registered after it).
+/// Key of the first terse worker output experiment, which put the directive
+/// in the worker prompt body. Retired in favour of
+/// [`TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT`]: a placement change is a new
+/// key, so runs under the two placements never mix in one report. It holds no
+/// lane and has no flags; its recorded arms still read through
+/// `boss cost experiment terse_worker_output`.
 pub const TERSE_WORKER_OUTPUT_EXPERIMENT: &str = "terse_worker_output";
-/// Splits [`TERSE_WORKER_OUTPUT_EXPERIMENT`] between half of families and all.
-pub const TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG: &str = "terse_worker_output_ab_split";
+
+/// Key of the terse worker output experiment, version two: tell Standard
+/// workers not to narrate between tool calls while preserving deliverables and
+/// required structured outputs, delivered through each driver's
+/// developer/system instruction channel (prompt top only for a driver with no
+/// such channel). Shares the `worker_prompt` lane with `blocking_waits`
+/// (registered after it).
+pub const TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT: &str = "terse_worker_output_instructions";
+/// Splits [`TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT`] between half of
+/// families and all.
+pub const TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG: &str = "terse_worker_output_instructions_ab_split";
 
 /// Key of the CI-as-build experiment: a treated Standard worker in a Bazel
 /// repository that runs Buildkite CI on its PRs does not run a full local
@@ -462,7 +473,7 @@ central_experiments! {
         },
     }),
     (130, ExperimentSpec {
-        key: TERSE_WORKER_OUTPUT_EXPERIMENT,
+        key: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
         splits: true,
@@ -518,6 +529,11 @@ pub struct RetiredExperiment {
     pub on: &'static str,
     /// Whether the treatment became the default, was removed or was restarted.
     pub outcome: RetiredExperimentOutcome,
+    /// The key that replaced this one when the experiment was re-run as a new
+    /// version (a change to how a treatment is delivered is a new key, so runs
+    /// under the two versions are reported separately). `None` when nothing
+    /// replaced it.
+    pub successor: Option<&'static str>,
 }
 
 /// Experiments that have closed, in retirement order.
@@ -526,16 +542,25 @@ pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
         key: BATCHED_SEARCH_EXPERIMENT,
         on: "2026-12-01",
         outcome: RetiredExperimentOutcome::Dropped,
+        successor: None,
     },
     RetiredExperiment {
         key: WORKER_AUTOCOMPACT_EXPERIMENT,
         on: "2026-12-01",
         outcome: RetiredExperimentOutcome::Adopted,
+        successor: None,
+    },
+    RetiredExperiment {
+        key: TERSE_WORKER_OUTPUT_EXPERIMENT,
+        on: "2026-12-02",
+        outcome: RetiredExperimentOutcome::Dropped,
+        successor: Some(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
     },
     RetiredExperiment {
         key: RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         on: "2026-12-03",
         outcome: RetiredExperimentOutcome::Restarted,
+        successor: Some(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
     },
 ];
 
@@ -1017,12 +1042,14 @@ impl FeatureFlagsStore {
     /// Rewrite every key of `arms` whose experiment is not running now to
     /// [`ExperimentArm::Stopped`]. A retired (adopted or dropped) experiment's
     /// key keeps its recorded arm because that arm is history. Restarted keys
-    /// become stopped on retry so new launches leave the closed comparison.
+    /// and prompt-placed terse output become stopped on retry so new launches
+    /// leave the old comparison.
     /// See [`ExperimentArmSet::stop_where_not_running`].
     pub fn stop_experiments_not_running(&self, arms: &mut ExperimentArmSet) {
         arms.stop_where_not_running(|key| {
-            retired_experiment(key).is_some_and(|entry| entry.outcome != RetiredExperimentOutcome::Restarted)
-                || self.experiment_state(key).is_running()
+            key != TERSE_WORKER_OUTPUT_EXPERIMENT
+                && (retired_experiment(key).is_some_and(|entry| entry.outcome != RetiredExperimentOutcome::Restarted)
+                    || self.experiment_state(key).is_running())
         });
     }
 }
@@ -1574,6 +1601,49 @@ mod tests {
     }
 
     #[test]
+    fn prompt_placed_terse_worker_output_is_retired_beside_its_instruction_channel_successor() {
+        assert!(is_retired_experiment(TERSE_WORKER_OUTPUT_EXPERIMENT));
+        assert!(
+            !EXPERIMENTS
+                .iter()
+                .any(|spec| spec.key == TERSE_WORKER_OUTPUT_EXPERIMENT)
+        );
+        assert!(!is_retired_experiment(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT));
+        let retired = retired_experiment(TERSE_WORKER_OUTPUT_EXPERIMENT).expect("retired");
+        assert_eq!(retired.successor, Some(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT));
+        assert_eq!(retired.outcome, RetiredExperimentOutcome::Dropped);
+        for retired in RETIRED_EXPERIMENTS {
+            if let Some(successor) = retired.successor {
+                assert!(
+                    EXPERIMENTS.iter().any(|spec| spec.key == successor),
+                    "successor {successor} of {} must be a registered experiment",
+                    retired.key
+                );
+            }
+        }
+        assert_ne!(
+            TERSE_WORKER_OUTPUT_EXPERIMENT,
+            TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT
+        );
+        // Turning the old flag on is inert: it names no registered experiment.
+        assert_eq!(
+            experiment_state(EXPERIMENTS, TERSE_WORKER_OUTPUT_EXPERIMENT, &|_| true),
+            ExperimentState::Off
+        );
+        // A subsequent launch no longer delivers the retired directive.
+        let (_tmp, store) = store();
+        let mut recorded: ExperimentArmSet = [(TERSE_WORKER_OUTPUT_EXPERIMENT, ExperimentArm::Treatment)]
+            .into_iter()
+            .collect();
+        store.stop_experiments_not_running(&mut recorded);
+        assert_eq!(
+            recorded.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            Some(ExperimentArm::Stopped)
+        );
+        assert!(!store.is_experiment_treated(TERSE_WORKER_OUTPUT_EXPERIMENT, 0));
+    }
+
+    #[test]
     fn batched_search_is_retired_and_does_not_hold_worker_prompt() {
         assert_eq!(ExperimentLane::WorkerPrompt.as_str(), "worker_prompt");
         let holders: Vec<&str> = EXPERIMENT_REGISTRY
@@ -1585,7 +1655,7 @@ mod tests {
             holders,
             [
                 BLOCKING_WAITS_EXPERIMENT,
-                TERSE_WORKER_OUTPUT_EXPERIMENT,
+                TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
                 CI_AS_BUILD_EXPERIMENT,
                 CI_FIX_DETAILED_BRIEF_EXPERIMENT
             ]
@@ -1600,6 +1670,7 @@ mod tests {
         let retired = retired_experiment(BATCHED_SEARCH_EXPERIMENT).expect("retired");
         assert_eq!(retired.on, "2026-12-01");
         assert_eq!(retired.outcome, RetiredExperimentOutcome::Dropped);
+        assert_eq!(retired.successor, None);
         assert_eq!(
             experiment_state(&EXPERIMENT_REGISTRY, BATCHED_SEARCH_EXPERIMENT, &|_| true),
             ExperimentState::Off
@@ -2205,75 +2276,80 @@ mod tests {
     }
 
     #[test]
-    fn terse_worker_output_shares_the_worker_prompt_lane_behind_blocking_waits() {
+    fn terse_worker_output_instructions_shares_the_worker_prompt_lane_behind_blocking_waits() {
         let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
-        assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(TERSE_WORKER_OUTPUT_EXPERIMENT));
+        assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT));
         let spec = EXPERIMENTS
             .iter()
-            .find(|spec| spec.key == TERSE_WORKER_OUTPUT_EXPERIMENT)
-            .expect("terse_worker_output is registered");
+            .find(|spec| spec.key == TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT)
+            .expect("terse_worker_output_instructions is registered");
         assert_eq!(spec.lane, Some(ExperimentLane::WorkerPrompt));
         assert!(spec.requires.is_empty());
         assert!(spec.splits);
-        assert_eq!(ab_split_flag_name(spec.key), TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG);
+        assert_eq!(
+            ab_split_flag_name(spec.key),
+            TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG
+        );
 
         let (_tmp, store) = store();
         assert_eq!(
-            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            store.experiment_state(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
             ExperimentState::Off
         );
 
-        // blocking_waits is registered before terse_worker_output, so it holds terse.
+        // blocking_waits is registered before terse_worker_output_instructions, so it holds terse.
         store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
-        store.set(TERSE_WORKER_OUTPUT_EXPERIMENT, true).unwrap();
+        store.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, true).unwrap();
         assert_eq!(
-            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            store.experiment_state(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
             ExperimentState::Held {
                 holder: BLOCKING_WAITS_EXPERIMENT,
             }
         );
         store.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
 
-        // With blocking_waits off, terse_worker_output runs its 50/50 split.
+        // With blocking_waits off, terse_worker_output_instructions runs its 50/50 split.
         assert_eq!(
-            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            store.experiment_state(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
             ExperimentState::Split
         );
         assert_eq!(
             store
                 .resolve_experiment_arms(|_| 10)
-                .get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+                .get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
             Some(ExperimentArm::Treatment)
         );
         assert_eq!(
             store
                 .resolve_experiment_arms(|_| 90)
-                .get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+                .get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
             Some(ExperimentArm::Control)
         );
 
         // Turning the split off treats every family.
-        store.set(TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG, false).unwrap();
+        store
+            .set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG, false)
+            .unwrap();
         assert_eq!(
-            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            store.experiment_state(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
             ExperimentState::All
         );
         assert!(
             store
                 .resolve_experiment_arms(|_| 90)
-                .is_treated(TERSE_WORKER_OUTPUT_EXPERIMENT)
+                .is_treated(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT)
         );
 
         // Turning the master switch or experiment flag off stops it.
         store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
         assert_eq!(
-            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            store.experiment_state(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
             ExperimentState::Off
         );
         store.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
-        store.set(TERSE_WORKER_OUTPUT_EXPERIMENT, false).unwrap();
+        store.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, false).unwrap();
         assert_eq!(
-            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            store.experiment_state(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
             ExperimentState::Off
         );
     }
@@ -2292,7 +2368,7 @@ mod tests {
             (REVISION_GATE_BAR_EXPERIMENT, ApplicableDrivers::All),
             (MIN_REVIEW_CHANGED_LINES_EXPERIMENT, ApplicableDrivers::All),
             (BLOCKING_WAITS_EXPERIMENT, ApplicableDrivers::Only(&["claude", "codex"])),
-            (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
+            (TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ApplicableDrivers::All),
             (CI_AS_BUILD_EXPERIMENT, ApplicableDrivers::All),
             (CI_FIX_DETAILED_BRIEF_EXPERIMENT, ApplicableDrivers::All),
         ];
@@ -2406,7 +2482,7 @@ mod tests {
     fn ci_as_build_ships_off_and_queues_behind_every_other_worker_prompt_experiment() {
         let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
         assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(CI_AS_BUILD_EXPERIMENT));
-        assert!(position(TERSE_WORKER_OUTPUT_EXPERIMENT) < position(CI_AS_BUILD_EXPERIMENT));
+        assert!(position(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT) < position(CI_AS_BUILD_EXPERIMENT));
         let spec = EXPERIMENTS
             .iter()
             .find(|spec| spec.key == CI_AS_BUILD_EXPERIMENT)
@@ -2427,7 +2503,7 @@ mod tests {
 
         // Each earlier worker-prompt experiment holds the lane against it, and a
         // held experiment resolves to no arm at all.
-        for holder in [TERSE_WORKER_OUTPUT_EXPERIMENT, BLOCKING_WAITS_EXPERIMENT] {
+        for holder in [TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, BLOCKING_WAITS_EXPERIMENT] {
             store.set(holder, true).unwrap();
             assert_eq!(
                 store.experiment_state(CI_AS_BUILD_EXPERIMENT),
@@ -2436,7 +2512,7 @@ mod tests {
             assert_eq!(store.resolve_experiment_arms(|_| 10).get(CI_AS_BUILD_EXPERIMENT), None);
         }
         store.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
-        store.set(TERSE_WORKER_OUTPUT_EXPERIMENT, false).unwrap();
+        store.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, false).unwrap();
 
         // The split flag defaults on; turning it off treats every family.
         assert_eq!(

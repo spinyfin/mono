@@ -14,6 +14,8 @@
 //!   and is not treated. A retired (adopted or dropped) experiment's key keeps
 //!   its recorded arm because that arm is history. A restarted experiment
 //!   stops the old key on retry, leaving completed launches unchanged.
+//!   Prompt-placed terse output is also absent on retries, so its old arm
+//!   becomes `stopped` on the next launch.
 //!   A key that started after the first launch is not added.
 //! - **Later run of an execution that recorded no arms** (it launched before the
 //!   column existed). Nothing is treated and nothing is added: a run that cannot
@@ -302,6 +304,27 @@ mod tests {
         assert_eq!(arms.get(KEY), None);
         // Resolving a retry never rewrites the previous launch record.
         assert_eq!(stored(&db, &execution), recorded);
+    }
+
+    #[test]
+    fn a_retry_stops_retired_prompt_placement_without_rewriting_completed_launches() {
+        use crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT as OLD_KEY;
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        let completed = execution(&db);
+        let retried = execution(&db);
+        let first: ExperimentArmSet = [(OLD_KEY, ExperimentArm::Treatment)].into_iter().collect();
+        launch(&db, &completed, &first);
+        db.force_execution_status_for_test(&completed.work_item_id, boss_protocol::ExecutionStatus::Completed)
+            .unwrap();
+        launch(&db, &retried, &first);
+
+        let retry = resolve(&flags, &db, &retried);
+        assert_eq!(retry.get(OLD_KEY), Some(ExperimentArm::Stopped));
+        assert!(!retry.is_treated(OLD_KEY));
+        launch(&db, &retried, &retry);
+        assert_eq!(stored(&db, &retried).get(OLD_KEY), Some(ExperimentArm::Stopped));
+        assert_eq!(stored(&db, &completed).get(OLD_KEY), Some(ExperimentArm::Treatment));
     }
 
     #[test]
