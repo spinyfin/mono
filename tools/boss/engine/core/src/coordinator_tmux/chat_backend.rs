@@ -99,11 +99,12 @@ impl ChatPreflightProbe for RealChatPreflightProbe {
 
 /// Why a live chat service is about to be replaced. The app observer publishes
 /// a Failed topic update only when [`ChatReplacementCause::published_failure`]
-/// returns a reason; an operator-confirmed reset only aborts the forwarder.
+/// returns a reason; a deliberate replacement only aborts the forwarder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatReplacementCause {
-    /// Confirmed reset or model change. Do not publish Failed.
-    OperatorConfirmed,
+    /// A deliberate replacement: an operator-confirmed reset or model change,
+    /// or an automatic context-size rotation. Do not publish Failed.
+    IntentionalReplacement,
     SessionMissing,
     PaneDead {
         observed: String,
@@ -120,10 +121,10 @@ pub enum ChatReplacementCause {
 
 impl ChatReplacementCause {
     /// Readable failure published on the chat topic, or `None` when replacement
-    /// should stay silent (operator-confirmed reset).
+    /// should stay silent (deliberate replacement).
     pub fn published_failure(&self) -> Option<(String, CoordinatorChatAuthState)> {
         match self {
-            Self::OperatorConfirmed => None,
+            Self::IntentionalReplacement => None,
             Self::SessionMissing => Some((
                 "coordinator tmux session is missing".to_owned(),
                 CoordinatorChatAuthState::Unknown,
@@ -146,8 +147,8 @@ impl ChatReplacementCause {
         observed: String,
         auth_state: CoordinatorChatAuthState,
     ) -> Self {
-        if trigger == "operator_confirmation" {
-            return Self::OperatorConfirmed;
+        if matches!(trigger, "operator_confirmation" | "context_size_rotation") {
+            return Self::IntentionalReplacement;
         }
         match failed_check {
             "tmux_session_exists" => Self::SessionMissing,

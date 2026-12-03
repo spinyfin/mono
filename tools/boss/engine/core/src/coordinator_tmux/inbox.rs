@@ -100,21 +100,41 @@ pub const AUTHORIZATION_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(15 
 /// `accept` rather than inherited from user or default configuration.
 pub const COORDINATOR_INBOUND_SETTINGS: &str = r#"{"crossSessionInbound":"accept"}"#;
 
+/// Auto-compact window passed to `claude --autocompact` when the
+/// `coordinator_autocompact` experiment is active for a fresh session.
+pub const COORDINATOR_AUTO_COMPACT_WINDOW: &str = "150k";
+
 /// Shared production command. The brief is never part of it: the terminal
 /// relay delivers it from a private file (see [`relay_launch_command`]).
-fn coordinator_launch_command(executable: &str, model: &str) -> String {
-    format!(
+fn coordinator_launch_command(executable: &str, model: &str, auto_compact_window: Option<&str>) -> String {
+    let mut command = format!(
         "exec {} --model {} --permission-mode auto --settings {}",
         boss_ssh_transport::shell_quote(executable),
         boss_ssh_transport::shell_quote(model),
         boss_ssh_transport::shell_quote(COORDINATOR_INBOUND_SETTINGS)
-    )
+    );
+    if let Some(window) = auto_compact_window {
+        command.push_str(&format!(" --autocompact {}", boss_ssh_transport::shell_quote(window)));
+    }
+    command
 }
 
-/// The exact pane command `start_new` runs: the coordinator behind the terminal
-/// relay that delivers the private brief from `input_dir`.
+/// The exact pane command `start_new` runs when no auto-compact window override
+/// is set: the coordinator behind the terminal relay that delivers the private
+/// brief from `input_dir`.
 pub fn relay_launch_command(input_dir: &Path, executable: &str, model: &str) -> String {
-    let driver_command = coordinator_launch_command(executable, model);
+    relay_launch_command_with_autocompact(input_dir, executable, model, None)
+}
+
+/// Like [`relay_launch_command`], appending `--autocompact <window>` when
+/// `auto_compact_window` is `Some`.
+pub fn relay_launch_command_with_autocompact(
+    input_dir: &Path,
+    executable: &str,
+    model: &str,
+    auto_compact_window: Option<&str>,
+) -> String {
+    let driver_command = coordinator_launch_command(executable, model, auto_compact_window);
     format!(
         "exec {}",
         crate::driver::initial_prompt::launcher_command(

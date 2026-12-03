@@ -607,6 +607,7 @@ struct ServerStateOverrides {
     /// Prepared coordinator session directory. `None` uses the production
     /// directory under Application Support.
     coordinator_working_directory: Option<PathBuf>,
+    coordinator_usage_recorder: Option<Arc<boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder>>,
     /// Skip hub binding and its startup guard, for a test that rebuilds a server
     /// over spoke hosts without hub configuration. Injecting a database alone does not.
     #[builder(default)]
@@ -816,10 +817,16 @@ struct ServerState {
     coordinator_handoff_delivery: Arc<dyn boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery>,
     #[builder(default = boss_engine_runtime::coordinator_tmux::inbox::DELIVERY_TIMEOUT)]
     coordinator_chat_delivery_timeout: std::time::Duration,
-    /// Set while a detached coordinator reset is running, so a repeated
-    /// request is refused instead of stacking a second handoff wait.
+    /// Set while a detached coordinator reset or automatic size rotation is
+    /// running, so a repeated request is refused instead of stacking a second
+    /// handoff wait.
     #[builder(default)]
     coordinator_reset_in_flight: Arc<AtomicBool>,
+    /// Threshold and cooldown gate for automatic `coordinator_size_rotation`
+    /// handoffs.
+    #[builder(default)]
+    coordinator_size_rotation_gate:
+        Arc<StdMutex<boss_engine_runtime::coordinator_tmux::size_rotation::CoordinatorSizeRotationGate>>,
     /// The handoff credential delivery to the coordinator's main inbox that
     /// awaits confirmation, keyed to the session it targets, so adoption and
     /// `boss handoff show --redeliver` do not queue the same credential twice for one
@@ -1443,6 +1450,7 @@ impl ServerState {
             tmux: tmux_override,
             coordinator_tmux: coordinator_tmux_override,
             coordinator_working_directory: coordinator_working_directory_override,
+            coordinator_usage_recorder: coordinator_usage_recorder_override,
             skip_hub_installation,
         } = overrides;
         // Constructed here (rather than left to `ServerState::builder`'s
@@ -2002,6 +2010,7 @@ impl ServerState {
                 .maybe_resolved_tmux_override(tmux_override)
                 .maybe_coordinator_tmux_override(coordinator_tmux_override)
                 .maybe_coordinator_working_directory_override(coordinator_working_directory_override)
+                .maybe_coordinator_usage_recorder(coordinator_usage_recorder_override)
                 .tmux_socket_path(cfg.work.resolved_tmux_socket_path())
                 .maybe_coordinator_fixture(CoordinatorFixture::for_socket(cfg.work.frontend_socket_path.as_deref()))
                 .execution_coordinator(execution_coordinator)

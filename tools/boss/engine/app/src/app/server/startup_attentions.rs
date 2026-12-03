@@ -57,8 +57,8 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                     boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref())
                         .await
                         .clone();
-                let experiment_arms =
-                    crate::app::sessions::coordinator_experiment_arms(&coordinator_supervisor_state.feature_flags);
+                let launch_experiments =
+                    crate::app::sessions::coordinator_launch_experiments(&coordinator_supervisor_state.feature_flags);
                 let restart = match working_directory {
                     Some(working_directory) => Some(
                         boss_engine_runtime::coordinator_tmux::restart_if_dead_with_chat(
@@ -71,7 +71,8 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                                 .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
                                 .design_docs(&coordinator_supervisor_state.design_docs)
                                 .maybe_engine_socket_path(coordinator_supervisor_state.coordinator_engine_socket())
-                                .experiment_arms(experiment_arms.as_str())
+                                .experiment_arms(launch_experiments.experiment_arms.as_str())
+                                .maybe_auto_compact_window(launch_experiments.auto_compact_window)
                                 .backend(desired_backend)
                                 .chat(&chat_ctx)
                                 .build(),
@@ -182,6 +183,13 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                     // Capture runs in the background so a slow transcript read
                     // never delays attach and liveness handling.
                     coordinator_supervisor_state.spawn_coordinator_usage_refresh();
+                    if let Some(record) = record.as_ref() {
+                        crate::app::sessions::maybe_rotate_coordinator_for_context_size(
+                            coordinator_supervisor_state.clone(),
+                            tmux.clone(),
+                            record,
+                        );
+                    }
                     if let (true, Some(record)) = (app_registered, record) {
                         let attached = coordinator_supervisor_state
                             .coordinator_attached_spawn_token

@@ -661,7 +661,7 @@ mod failure_publication_tests {
             .coordinator_chat_launch_context(&guard)
             .replacement_observer
             .unwrap()
-            .replacing(ChatReplacementCause::OperatorConfirmed)
+            .replacing(ChatReplacementCause::IntentionalReplacement)
             .await;
         tokio::task::yield_now().await;
         assert!(

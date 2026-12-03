@@ -1143,7 +1143,7 @@ async fn preflight_failure_after_reset_keeps_previous_session_handoff() {
     .expect_err("preflight must fail after the confirmed reset");
     assert_eq!(
         observer.0.lock().unwrap().as_slice(),
-        &[ChatReplacementCause::OperatorConfirmed]
+        &[ChatReplacementCause::IntentionalReplacement]
     );
     let pending = db.coordinator_tmux_record().unwrap().unwrap();
     assert_eq!(pending.spawn_state, "intended");

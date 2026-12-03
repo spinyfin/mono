@@ -23,4 +23,8 @@ pub enum CoordinatorRecreateReason {
     /// a newer `claude` binary, clear accumulated context, or apply an
     /// environment change. Never triggered automatically.
     OperatorReset,
+    /// Automatic rotation triggered by the `coordinator_size_rotation`
+    /// experiment once observed main-session context passes the rotation
+    /// threshold. Runs through the existing handoff flow.
+    ContextSizeRotation,
 }
