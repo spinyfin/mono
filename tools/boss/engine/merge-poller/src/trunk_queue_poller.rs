@@ -1362,6 +1362,8 @@ async fn resubmit_intent(
         .pr(TrunkPrRef::new(member.intent.pr_number as u64))
         .target_branch(target_branch)
         .build();
+    ctx.work_db
+        .observe_merge_lifecycle(&member.intent.work_item_id, "merge_attempted", "trunk_resubmit");
     match ctx.api.submit_pull_request(&request).await {
         Ok(()) => {
             outcome.resubmits += 1;
@@ -1405,6 +1407,12 @@ async fn resubmit_intent(
             );
         }
         Err(err) => {
+            ctx.work_db.observe_merge_lifecycle_detail(
+                &member.intent.work_item_id,
+                "attempt_failed",
+                "trunk_resubmit_error",
+                Some(&format!("{err:#}")),
+            );
             outcome.probe_failures += 1;
             tracing::warn!(
                 work_item_id = %member.intent.work_item_id,
@@ -2091,6 +2099,9 @@ async fn handle_trunk_queue_eviction(
         failing_builds = failures.len(),
         "trunk queue poller: entry left the queue; classified before routing",
     );
+
+    ctx.work_db
+        .observe_merge_lifecycle(&member.intent.work_item_id, "dequeued", cause.label());
 
     match cause {
         TrunkEvictionCause::TestFailure => {

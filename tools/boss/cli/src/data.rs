@@ -1758,7 +1758,7 @@ pub(crate) async fn run_task_executions(
                 &serde_json::json!({
                     "work_item_id": work_item_id,
                     "executions": execution_runs,
-                    "field_audit": field_audit,
+                    "field_audit": field_audit.iter().filter(|row| row.property != "merge_intent").collect::<Vec<_>>(),
                 }),
                 || {
                     if execution_runs.is_empty() {

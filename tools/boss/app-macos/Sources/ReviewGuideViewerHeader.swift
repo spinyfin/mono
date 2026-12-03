@@ -91,6 +91,8 @@ struct ReviewGuideViewerHeader: View {
                         MergeWhenReadyControl(
                             isRequesting: chatModel.mergingWhenReadyIDs.contains(task.id),
                             style: .regular,
+                            workItemID: task.id,
+                            surface: inlineGuide == nil ? "review_guide_viewer" : "board_inline_guide",
                             onConfirm: {
                                 chatModel.mergeWhenReady(for: task, origin: inlineGuide == nil ? .reviewGuideViewer : .board)
                             }

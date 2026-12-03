@@ -84,6 +84,27 @@ impl DirectMergeExecutor for ResumeExecutor {
     }
 }
 
+/// The (event, reason) pairs of the merge history, oldest first, and the
+/// `detail` of each, read back from the ledger.
+fn merge_history(db: &WorkDb, id: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    db.list_task_field_audit(id)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.property == "merge_intent")
+        .map(|row| {
+            let event: serde_json::Value = serde_json::from_str(row.new_value.as_deref().unwrap()).unwrap();
+            (event["event"].as_str().unwrap().to_owned(), row.reason_code, row.detail)
+        })
+        .collect()
+}
+
+fn position(history: &[(String, Option<String>, Option<String>)], event: &str) -> usize {
+    history
+        .iter()
+        .position(|(name, ..)| name == event)
+        .unwrap_or_else(|| panic!("no {event} in {history:?}"))
+}
+
 #[tokio::test]
 async fn merge_resumes_once_only_after_the_requested_resolution_finishes() {
     for fail in [false, true] {
@@ -159,6 +180,18 @@ async fn merge_resumes_once_only_after_the_requested_resolution_finishes() {
             .into_iter()
             .find(|t| t.id == task.id)
             .unwrap();
+        let history = merge_history(&db, &task.id);
+        let attempts: Vec<_> = history.iter().filter(|(name, ..)| name == "merge_attempted").collect();
+        assert_eq!(attempts.len(), 1, "one command, one attempt record: {history:?}");
+        assert_eq!(attempts[0].1.as_deref(), Some("conflict_resolved"));
+        if fail {
+            let failed = &history[position(&history, "attempt_failed")];
+            assert_eq!(failed.1.as_deref(), Some("direct_merge_error"));
+            assert!(failed.2.as_deref().unwrap().contains("GitHub rejected the merge"));
+            assert!(position(&history, "merge_attempted") < position(&history, "attempt_failed"));
+        } else {
+            assert!(position(&history, "merge_attempted") < position(&history, "enqueued"));
+        }
         if fail {
             assert_eq!(card.merge_queue_state, None);
             assert!(card.merge_queue_detail.unwrap().contains("GitHub rejected the merge"));
@@ -510,10 +543,82 @@ async fn a_failed_rearm_after_a_disarm_retires_the_request_and_says_so() {
         .into_iter()
         .find(|t| t.id == task.id)
         .unwrap();
+    let history = merge_history(&db, &task.id);
+    let attempted = position(&history, "merge_attempted");
+    assert_eq!(history[attempted].1.as_deref(), Some("rearm_after_disarm_race"));
+    let failed = &history[position(&history, "attempt_failed")];
+    assert_eq!(failed.1.as_deref(), Some("direct_merge_error"));
+    assert!(failed.2.as_deref().unwrap().contains("not allowed"));
+    assert!(attempted < position(&history, "attempt_failed"));
     assert_eq!(card.merge_queue_state, None, "the card must not claim a queued merge");
     let detail = card.merge_queue_detail.unwrap();
     assert!(detail.contains("turn auto-merge back on"), "{detail}");
     assert!(!detail.contains("turn off auto-merge"), "{detail}");
+}
+
+/// A fresh request lands while the disarm runs and GitHub accepts the re-arm.
+struct RearmSucceeds<'a>(RearmFails<'a>);
+
+#[async_trait]
+impl DirectMergeExecutor for RearmSucceeds<'_> {
+    async fn execute(&self, _: &str) -> Result<DirectMergeSuccess> {
+        Ok(DirectMergeSuccess {
+            head_sha: "fresh-head".into(),
+        })
+    }
+
+    async fn disarm(&self, pr_url: &str) -> Result<()> {
+        self.0.disarm(pr_url).await
+    }
+}
+
+#[tokio::test]
+async fn a_successful_rearm_after_a_disarm_is_recorded_as_an_attempt_and_its_outcome() {
+    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let product = boss_work_db::test_support::create_test_product_named(&db, "Rearm ok");
+    let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
+    let pr_url = "https://github.com/example/repo/pull/42".to_owned();
+    db.update_work_item(
+        &task.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(pr_url.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.record_github_merge_intent(
+        boss_work_db::GithubMergeIntentInsertInput::builder()
+            .work_item_id(&task.id)
+            .pr_url(&pr_url)
+            .head_sha("head")
+            .build(),
+        "{}",
+    )
+    .unwrap();
+    db.mark_chore_blocked_merge_conflict(&task.id, &pr_url).unwrap();
+    db.stop_merge_conflict_resolution(&task.id, "manual_abandon").unwrap();
+    let candidate = PendingMergeCheck {
+        work_item_id: task.id.clone(),
+        product_id: product.id.clone(),
+        pr_url: pr_url.clone(),
+    };
+    let executor = RearmSucceeds(RearmFails {
+        waiting: false,
+        db: &db,
+        id: &task.id,
+        pr_url: &pr_url,
+    });
+    disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &executor).await;
+    let history = merge_history(&db, &task.id);
+    let attempted = position(&history, "merge_attempted");
+    assert_eq!(history[attempted].1.as_deref(), Some("rearm_after_disarm_race"));
+    let enqueued = history
+        .iter()
+        .rposition(|(name, reason, _)| name == "enqueued" && reason.as_deref() == Some("rearm_after_disarm_race"))
+        .unwrap_or_else(|| panic!("no rearm outcome in {history:?}"));
+    assert!(attempted < enqueued);
+    assert!(history.iter().all(|(name, ..)| name != "attempt_failed"), "{history:?}");
 }
 
 #[tokio::test]

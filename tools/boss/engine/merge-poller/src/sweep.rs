@@ -166,6 +166,9 @@ pub async fn reconcile_batch(
     }
     super::disarm_drain::trace_ended_merge_requests(work_db);
     if let Some(host) = host {
+        host.emit_merge_intent_audit(work_db);
+    }
+    if let Some(host) = host {
         super::disarm_drain::drain_pending_merge_disarms(work_db, probe, publisher, host).await;
     }
 
@@ -1244,6 +1247,12 @@ pub(crate) async fn sweep_one(
             caller,
         )
         .await;
+        if work_db
+            .merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap_or(false)
+        {
+            work_db.observe_merge_lifecycle(&candidate.work_item_id, "deferred", "waiting_for_conflict_resolution");
+        }
         if open.mergeability == OpenPrMergeability::Clean
             && let Some(host) = host
             && !parked

@@ -202,6 +202,30 @@ pub trait DirectMergeExecutor: Send + Sync {
 #[derive(Debug, Default)]
 pub struct CommandDirectMergeExecutor;
 
+/// Run the GitHub merge command and record it in the merge lifecycle history:
+/// the attempt before the call, and a failure afterwards. A successful call
+/// is recorded by the caller once it knows what the success was recorded as.
+async fn execute_observed(
+    db: &crate::work::WorkDb,
+    candidate: &crate::work::PendingMergeCheck,
+    executor: &dyn DirectMergeExecutor,
+    basis: &str,
+) -> Result<DirectMergeSuccess> {
+    db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", basis);
+    let result = executor.execute(&candidate.pr_url).await;
+    if let Err(err) = &result
+        && !err.is::<WaitingForChecks>()
+    {
+        db.observe_merge_lifecycle_detail(
+            &candidate.work_item_id,
+            "attempt_failed",
+            "direct_merge_error",
+            Some(&format!("{err:#}")),
+        );
+    }
+    result
+}
+
 /// Finish stopping a merge request whose GitHub auto-merge was still armed
 /// when conflict resolution gave up: turn auto-merge off. A failure is shown
 /// on the card (the pause is not real yet) and retried on the next sweep.
@@ -228,8 +252,9 @@ pub async fn disarm_stopped_merge(
                 if let Some(rearmed) =
                     db.get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
                 {
-                    match executor.execute(&candidate.pr_url).await {
+                    match execute_observed(db, candidate, executor, "rearm_after_disarm_race").await {
                         Ok(_) => {
+                            db.observe_merge_lifecycle(&candidate.work_item_id, "enqueued", "rearm_after_disarm_race");
                             let _ = db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
                             Ok(None)
                         }
@@ -381,7 +406,7 @@ pub async fn resume_after_conflict(
         let prior_intent = db
             .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
             .map(|intent| intent.id);
-        match executor.execute(&candidate.pr_url).await {
+        match execute_observed(db, candidate, executor, "conflict_resolved").await {
             Ok(success) => {
                 if db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)? {
                     db.stop_merge_conflict_resolution(&candidate.work_item_id, "The merge request was withdrawn")?;

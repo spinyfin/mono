@@ -310,6 +310,23 @@ pub fn record_event<T: Serialize>(event: &str, payload: &T) {
     write_record(epoch_now_s(), event, value);
 }
 
+/// Unlike auxiliary events, a durable outbox must retain failed writes for retry.
+pub fn record_merge_intent_event(payload: &Value) -> anyhow::Result<()> {
+    let path = resolve_path().ok_or_else(|| anyhow::anyhow!("no engine audit path"))?;
+    let mut record = payload.clone();
+    record["lifecycle_event"] = record["event"].take();
+    record["event"] = json!("merge_intent");
+    record["ts"] = record["timestamp"].clone();
+    record["ts_epoch_s"] = json!(
+        record["timestamp"]
+            .as_str()
+            .and_then(boss_engine_utils::iso8601::parse_iso8601_to_epoch)
+    );
+    record["pid"] = json!(std::process::id());
+    append_to(&path, &record)?;
+    Ok(())
+}
+
 fn epoch_now_s() -> i64 {
     boss_engine_utils::epoch_time::now_epoch_secs()
 }
@@ -433,6 +450,35 @@ mod tests {
     use tempfile::TempDir;
 
     use super::lock_audit_globals_for_tests as lock_globals;
+
+    #[test]
+    fn merge_lifecycle_log_preserves_event_time_and_attribution() {
+        let _globals = lock_globals();
+        let payload = json!({
+            "audit_id": 42, "work_item_id": "merge-audit-format-probe",
+            "event": "requested", "timestamp": "2026-12-03T17:00:00.123Z",
+            "actor": "human", "surface": "app_button", "head_sha": "approved-head",
+            "code_path": "handle_merge_when_ready request=one", "reason": "merge_when_ready"
+        });
+        record_merge_intent_event(&payload).unwrap();
+        let records = parse_lines(&resolve_path().unwrap());
+        let record = records
+            .iter()
+            .find(|record| record["work_item_id"] == "merge-audit-format-probe")
+            .unwrap();
+        assert_eq!(record["event"], "merge_intent");
+        assert_eq!(record["lifecycle_event"], "requested");
+        assert_eq!(record["ts"], payload["timestamp"]);
+        assert_eq!(
+            record["ts_epoch_s"],
+            json!(boss_engine_utils::iso8601::parse_iso8601_to_epoch(
+                "2026-12-03T17:00:00.123Z"
+            ))
+        );
+        for key in ["audit_id", "actor", "surface", "head_sha", "code_path", "reason"] {
+            assert_eq!(record[key], payload[key]);
+        }
+    }
 
     fn parse_lines(path: &Path) -> Vec<Value> {
         let raw = fs::read_to_string(path).unwrap();

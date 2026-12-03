@@ -299,6 +299,12 @@ impl PopulationRequests for CoreSweepHost {
 }
 
 impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
+    fn emit_merge_intent_audit(&self, work_db: &WorkDb) {
+        if let Err(err) = work_db.emit_merge_intent_audit(crate::audit::record_merge_intent_event) {
+            tracing::warn!(?err, "could not emit merge intent audit");
+        }
+    }
+
     fn slim_post_merge_review(&self, cycle_root_id: &str) -> bool {
         self.feature_flags.as_ref().is_some_and(|flags| {
             flags

@@ -171,6 +171,7 @@ mod guidance;
 mod handoff;
 mod idea_args;
 mod idea_commands;
+mod merge_intent_history;
 mod operator_question_text;
 mod output;
 mod project_create_args;

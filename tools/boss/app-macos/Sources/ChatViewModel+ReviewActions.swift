@@ -43,9 +43,16 @@ extension ChatViewModel {
     /// `origin` is the window whose merge control was used, so the
     /// open-revision confirmation can present on that window.
     func mergeWhenReady(for task: WorkTask, origin: MergeRevisionConfirmationOrigin = .board) {
-        guard let prURL = task.prURL, !prURL.isEmpty else { return }
+        MergeRequestDiagnostics.record("request_started", body: ["work_item_id": task.id, "origin": String(describing: origin)])
+        guard let prURL = task.prURL, !prURL.isEmpty else {
+            MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": task.id, "reason": "no_pr"])
+            return
+        }
         _ = prURL  // consumed by the engine; kept here for the guard above
-        guard !mergingWhenReadyIDs.contains(task.id) else { return }
+        guard !mergingWhenReadyIDs.contains(task.id) else {
+            MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": task.id, "reason": "request_in_flight"])
+            return
+        }
         // A prior failure banner must not survive a fresh attempt — otherwise
         // a later accept shows the green notice for five seconds and then
         // falls through to the stale error for the rest of the session.
@@ -57,6 +64,7 @@ extension ChatViewModel {
         // A send dropped while disconnected never gets a reply; release the
         // in-flight state now so the control isn't stuck.
         if engine.sendMergeWhenReady(workItemID: task.id) == nil {
+            MergeRequestDiagnostics.record("send_failed", body: ["work_item_id": task.id])
             mergingWhenReadyIDs.remove(task.id)
             mergeRequestStartedAt.removeValue(forKey: task.id)
             mergeRevisionConfirmationOrigins.removeValue(forKey: task.id)
@@ -107,6 +115,7 @@ extension ChatViewModel {
     /// `workItemID` is not the currently pending confirmation — a stale
     /// click from another window must not confirm a different task.
     func confirmMergeRevision(workItemID: String) {
+        MergeRequestDiagnostics.record("confirmation_answer", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "confirm", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID])
         guard let confirmation = pendingMergeRevisionConfirmation,
               confirmation.workItemID == workItemID else { return }
         pendingMergeRevisionConfirmation = nil
@@ -115,6 +124,7 @@ extension ChatViewModel {
         mergeRevisionConfirmationOrigins[workItemID] = confirmation.origin
         beginMergeRequestFeedback(for: workItemID)
         if engine.sendMergeWhenReady(workItemID: confirmation.workItemID, confirmedRevisions: confirmation.revisions) == nil {
+            MergeRequestDiagnostics.record("send_failed", body: ["work_item_id": workItemID])
             mergingWhenReadyIDs.remove(workItemID)
             mergeRequestStartedAt.removeValue(forKey: workItemID)
             mergeRevisionConfirmationOrigins.removeValue(forKey: workItemID)
@@ -127,6 +137,7 @@ extension ChatViewModel {
     /// guard so a fresh attempt can be made later. Ignored when
     /// `workItemID` is not the currently pending confirmation.
     func cancelMergeRevisionConfirmation(workItemID: String) {
+        MergeRequestDiagnostics.record("confirmation_answer", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "cancel", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID])
         guard let confirmation = pendingMergeRevisionConfirmation,
               confirmation.workItemID == workItemID else { return }
         pendingMergeRevisionConfirmation = nil
