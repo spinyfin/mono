@@ -1420,6 +1420,10 @@ mod floor_tests {
             "20261203_0516_operator_question_promotion_notifications",
             Box::new(|c| super::super::question_dedup::migrate_promotion_notifications(c).unwrap()),
         ));
+        steps.push((
+            super::super::schema_provider_credits::MIGRATION_ID,
+            Box::new(|c| super::super::schema_provider_credits::migrate(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

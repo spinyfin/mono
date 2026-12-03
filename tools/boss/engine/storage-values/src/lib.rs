@@ -16,6 +16,7 @@ pub mod merge_queue_section;
 pub mod pool_policy;
 pub mod postmortem_brief;
 pub mod progression;
+pub mod provider_credits;
 
 mod semantic_progress;
 pub use semantic_progress::{

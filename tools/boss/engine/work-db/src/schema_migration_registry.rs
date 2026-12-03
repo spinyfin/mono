@@ -722,6 +722,11 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: crate::schema_provider_credits::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::schema_provider_credits::migrate,
+        },
+        Migration {
             id: "20261102_2105_recovery_fresh_start".into(),
             legacy_version: None,
             apply: execution_recovery_rearm::migrate_fresh_start,

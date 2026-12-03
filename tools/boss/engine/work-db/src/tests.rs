@@ -601,6 +601,7 @@ mod legacy_store_cleanup_tests;
 mod preserved_cleanup_tests;
 mod progression_candidates_tests;
 mod project_membership_move_tests;
+mod provider_credit_tests;
 mod remediation_state;
 mod resolve_repo_tests;
 mod review_batch_remint_tests;
