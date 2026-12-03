@@ -708,9 +708,9 @@ pub(crate) fn bazel_prepush_gate_text(worker_signal_seam_enabled: bool, run_done
         "Emit a `[blocked] reason=\"...\"` marker in your final response naming the failing/timed-out command and its output, and stop (see \"If you are blocked or the work is bigger than estimated\" below for the exact syntax)"
     };
     let clean_bullet = if run_done_seam_enabled {
-        "- Both `bazel build` and `bazel test` must finish clean — exit 0, no build errors, no failing tests — before you push, unless a still-red target is evidence-backed as pre-existing or environmental (see the validation-failure exception in \"Declaring your run finished\"). Clippy/lint is not reported by bazel; it runs at push time via the checkleft guard (and in CI).\n"
+        "- Both `bazel build` and `bazel test` must finish clean — exit 0, no build errors, no failing tests — before you push, unless a still-red target is evidence-backed as pre-existing or environmental (see the validation-failure exception in \"Declaring your run finished\"). A plain `bazel build` may not run lint checks such as Clippy; run them as the repository's AGENTS.md describes before pushing (they also gate CI).\n"
     } else {
-        "- Both `bazel build` and `bazel test` must finish clean — exit 0, no build errors, no failing tests — before you push. Clippy/lint is not reported by bazel; it runs at push time via the checkleft guard (and in CI).\n"
+        "- Both `bazel build` and `bazel test` must finish clean — exit 0, no build errors, no failing tests — before you push. A plain `bazel build` may not run lint checks such as Clippy; run them as the repository's AGENTS.md describes before pushing (they also gate CI).\n"
     };
     let timeout_clause = bazel_no_shell_timeout_clause(run_done_seam_enabled);
     let background_wait = crate::prompt_fragments::background_wait_declaration("\"$BOSS_BIN\"");
@@ -2928,3 +2928,14 @@ mod compose_prompt_tests;
 #[cfg(test)]
 #[path = "prompt/conflict_prompt_tests.rs"]
 mod conflict_prompt_tests;
+
+#[cfg(test)]
+#[test]
+fn bazel_gate_defers_lint_commands_to_repository_instructions() {
+    for run_done in [false, true] {
+        let gate = bazel_prepush_gate_text(false, run_done);
+        assert!(gate.contains("A plain `bazel build` may not run lint checks such as Clippy"));
+        assert!(gate.contains("AGENTS.md describes before pushing"));
+        assert!(!gate.contains("runs at push time via the checkleft guard"));
+    }
+}

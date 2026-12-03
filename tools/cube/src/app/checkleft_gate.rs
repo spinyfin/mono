@@ -30,10 +30,12 @@ const CHECKLEFT_RUN_TIMEOUT: Duration = Duration::from_secs(7200);
 /// This is the ergonomic, sanctioned-flow half of the "run checkleft
 /// before every PR push" guard — the same enforcement the Boss runtime
 /// applies to raw `jj git push` is applied here for `cube pr create` /
-/// `cube pr update`, and it is the *only* gate that runs for a rung-0
+/// `cube pr update`, and it also runs for a rung-0
 /// conflict-ladder push (`CubeClient::push_resolution` calls straight into
 /// `cube --json workspace push`, with no Claude Code session and therefore
-/// no `PreToolUse` hook involved). Single source of truth: it shells out to
+/// no `PreToolUse` hook involved). That path additionally builds Bazel
+/// repositories before publishing, independently of checkleft lint policy.
+/// Single source of truth: it shells out to
 /// checkleft and trusts its exit code (0 = clean, non-zero = errors) — no
 /// policy logic is duplicated. checkleft's own "no CHECKS.yaml → exit 0"
 /// behaviour means repos without convention checks pass transparently.

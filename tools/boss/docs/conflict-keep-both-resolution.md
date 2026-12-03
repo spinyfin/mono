@@ -33,7 +33,7 @@ Statements and list entries are deliberately excluded from the built-in. Their o
 
 Keeping both does not prove the merged code is right. A new test may call a function whose signature the other side changed. The decision is left to the gates that apply to every mechanical resolution:
 
-1. **The push gate.** The resolution is pushed with `cube workspace push`, which runs `checkleft run` first. For Rust that includes the format check and clippy on the crates that own the changed files, so a combination that does not compile is refused before anything reaches GitHub. A refused push falls through to an agent, exactly as before.
+1. **The push gate.** The resolution is pushed with `cube workspace push`, which runs `checkleft run` first. For Bazel repositories it also queries all Rust targets and builds them, independently of which checkleft lint checks are enabled. This compiles Rust tests and consumers, so a combination that does not compile is refused before anything reaches GitHub. The query includes manual Rust targets, with incompatible explicit targets skipped on the current platform. CI separately runs the Clippy aspect. A refused push falls through to an agent, exactly as before.
 2. **The deletion tripwire.** Every pushed mechanical resolution is compared with both merge parents. A resolution that drops something a parent added halts the attempt for human sign-off. Keep-both resolutions go through it like any other.
 3. **CI on the PR.** A pushed resolution that fails its tests is handled by the ordinary CI-fix lifecycle.
 

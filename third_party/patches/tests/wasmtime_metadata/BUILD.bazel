@@ -1,0 +1,21 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load(":metadata.bzl", "paired_metadata")
+
+paired_metadata(
+    name = "wasmtime_artifacts",
+    dep = "@mono_crates//:wasmtime-wasi",
+)
+
+sh_test(
+    name = "metadata_hash_test",
+    size = "small",
+    srcs = ["metadata_hash_test.py"],
+    args = [
+        "$(rootpath @rules_rust//tools/upstream_wrapper:rustc)",
+        "$(rootpaths :wasmtime_artifacts)",
+    ],
+    data = [
+        ":wasmtime_artifacts",
+        "@rules_rust//tools/upstream_wrapper:rustc",
+    ],
+)

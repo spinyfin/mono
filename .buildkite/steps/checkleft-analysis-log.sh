@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Capture analysis-cache discards after the CI bootstrap, including provisioning
-# and Clippy subprocesses whose successful stderr is otherwise hidden.
+# subprocesses whose successful stderr is otherwise hidden.
 #
 # java.log is a symlink to the current Bazel server's log. If the server
 # restarts mid-step, the symlink moves to a fresh file and a byte offset

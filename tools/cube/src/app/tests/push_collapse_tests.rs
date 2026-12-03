@@ -118,10 +118,21 @@ fn ctx<'a>(repo: &'a Repo) -> JjCtx<'a> {
 struct PushFixtureRunner {
     jj: DeclaredJj,
     origin: String,
+    build_fails: std::cell::Cell<bool>,
 }
 
 impl CommandRunner for PushFixtureRunner {
     fn run(&self, invocation: &CommandInvocation) -> Result<String> {
+        if invocation.program == "bazel" {
+            if invocation.args[0] == "query" {
+                return Ok("//fixture:consumer_test".into());
+            }
+            return if self.build_fails.get() {
+                Err(CubeError::InvalidArgument("resolved consumer fails compilation".into()))
+            } else {
+                Ok(String::new())
+            };
+        }
         if invocation.program == "gh" {
             return self.run_gh(invocation);
         }
@@ -214,6 +225,7 @@ fn resolved_lockfile_child_with_legacy_pr_pointer_pushes_only_after_gate_passes(
         "fixture must start with a conflicted PR commit under the resolved child"
     );
     assert!(repo.conflicted("@").trim().is_empty(), "child is already resolved");
+    std::fs::write(repo.root.join("MODULE.bazel"), "").unwrap();
     let tree_before = repo.jj(&repo.root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
 
     let runner = PushFixtureRunner {
@@ -222,6 +234,7 @@ fn resolved_lockfile_child_with_legacy_pr_pointer_pushes_only_after_gate_passes(
             config: repo.runner.config.clone(),
         },
         origin,
+        build_fails: std::cell::Cell::new(true),
     };
     let _lock = ENV_MUTEX.lock().unwrap();
     let _env = CheckleftEnvGuard {
@@ -243,6 +256,20 @@ fn resolved_lockfile_child_with_legacy_pr_pointer_pushes_only_after_gate_passes(
         remote_before
     );
     write_fake_checkleft(&gate_root, 0, "resolution gate passed");
+    let refused = workspace_push_at(repo.root.clone(), None, &runner, Some("boss/exec_x".into()), Some(9))
+        .expect_err("a failed compile gate must prevent the push even when checkleft passes");
+    assert!(
+        refused.to_string().contains("resolved consumer fails compilation"),
+        "{refused}"
+    );
+    assert_eq!(
+        repo.jj(
+            &repo.root,
+            &["log", "-r", "boss/exec_x@origin", "--no-graph", "-T", "commit_id"]
+        ),
+        remote_before
+    );
+    runner.build_fails.set(false);
     let result = workspace_push_at(repo.root.clone(), None, &runner, Some("boss/exec_x".into()), Some(9))
         .expect("resolved history must push");
     assert_eq!(result.payload["status"], "pushed");

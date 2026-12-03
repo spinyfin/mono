@@ -48,7 +48,7 @@ expect_resolve() {
 }
 
 expect_resolve "--compilation_mode=fastbuild" "default (unspecified)"
-expect_resolve "--config=ci-strip --compilation_mode=fastbuild" \
+expect_resolve "--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true" \
   "CI_BAZEL_VERIFY_ONLY=1 matches bazel_verify_only" \
   "CI_BAZEL_VERIFY_ONLY=1"
 expect_resolve "--compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true" \

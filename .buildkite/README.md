@@ -139,14 +139,25 @@ Runs `bazel build` with the rules_rust Clippy aspect, then `bazel test`, in one 
 
 The shared `.bazelrc` policy sets `clippy_flags=-Dwarnings`, disables both diagnostic capture modes, and selects human-readable output. Capture mode caps lints at warnings and would make Bazel succeed on violations. With capture disabled, a lint fails the build action and prints the file, line, lint name and suggested fix directly in the Buildkite log, including under remote execution with minimal downloads. Build and Clippy failures expand the `[bazel-build]` log group; tests use `[bazel-test]`. The GitHub status remains `buildkite/mono/bazel-build-test` — see `REQUIRED_CHECKS.md`.
 
-Clippy shares the build's analysis settings and dependency compilation, and runs as cacheable remote actions alongside ordinary build actions. The following local command matches the PR target set (omit the exclusions on macOS to cover the integrity target set):
+Clippy shares the build's analysis settings and dependency compilation, and runs as cacheable remote actions alongside ordinary build actions. Verification steps also enable `--@rules_rust//rust/settings:pipelined_compilation=true` for both tool bootstrap and the main build. With the metadata patch guarded by `//third_party/patches/tests/clippy_metadata/...`, Clippy can consume dependency metadata instead of waiting for complete dependency rlibs. The ordinary build still produces its normal outputs; this shortens the dependency chain into Clippy rather than removing checks or changing cache policy. Wasmtime 42.0.2 needs the component-macro relative-include patch in `MODULE.bazel`: absolute worker paths in generated dependency-tracking tokens made metadata and full-library crate hashes disagree, causing `E0463` in checkleft consumers. `//third_party/patches/tests/wasmtime_metadata:metadata_hash_test` compares the two naturally produced artifacts without rebuilding uncached. The following local command matches the PR target set (omit the exclusions on macOS to cover the integrity target set):
 
 ```sh
 bazel build --remote_download_outputs=minimal \
+  --config=ci-strip --compilation_mode=fastbuild \
+  --@rules_rust//rust/settings:pipelined_compilation=true \
   --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect \
   --output_groups=+clippy_checks -- \
   //... -//tools/boss/app-macos/... -//tools/boss/installer/...
 ```
+
+Warm-cache measurement on macOS arm64 (2026-12-03), with the execution-runner prompt change included in `//tools/boss/engine/core:runtime`: after warming both variants with the full CI build, run the command above for that single target, first without then with the aspect/output-group flags, then repeat in reverse order. All four commands exited 0; no cache settings or source inputs were changed between them.
+
+| Variant        | Elapsed seconds (two runs) | Critical-path seconds |
+| -------------- | -------------------------- | --------------------- |
+| Build only     | 1.681, 1.213               | 0.68, 0.70            |
+| Build + Clippy | 1.064, 1.844               | 0.58, 0.67            |
+
+These measurements establish that the extra lint work is reused on a warm engine dependency graph; they do not establish a cold-build or merge-queue latency bound. The initial full 512-target build with the aspect took 1018.985s (1014.77s critical path), including remote scheduling waits and compilation after the Wasmtime patch. That run is not a matched comparison with the earlier PR's CI timings. Pipelining bounds the dependency work Clippy must wait for to metadata production, while normal compilation and linking still gate completion. Remote queue time and new lint actions can still increase elapsed time.
 
 `integrity-bazel.sh` uses the same aspect and output group over its full macOS `//...` build, including app and installer targets. Both PR/queue `checks` and scheduled `integrity-checkleft` read mono's root `CHECKS.yaml`, where `lint/rust` is disabled. The bundled check remains available unchanged to other repositories. Other checkleft checks retain their existing scopes, including the scheduled `--all` run.
 

@@ -1,5 +1,32 @@
 """Analysis test that checkleft_opt builds checkleft in opt with pipelining off."""
 
+# The wrapper's ordinary transition clears Bazel's analysis-test marker. Use
+# ordinary transitions for controls too, so configuration-path comparisons
+# measure compiler settings rather than that bookkeeping flag.
+def _opt_unpipelined_impl(_settings, _attr):
+    return {
+        "//command_line_option:compilation_mode": "opt",
+        "@rules_rust//rust/settings:pipelined_compilation": False,
+    }
+
+def _opt_pipelined_impl(_settings, _attr):
+    return {
+        "//command_line_option:compilation_mode": "opt",
+        "@rules_rust//rust/settings:pipelined_compilation": True,
+    }
+
+_opt_unpipelined = transition(
+    implementation = _opt_unpipelined_impl,
+    inputs = [],
+    outputs = ["//command_line_option:compilation_mode", "@rules_rust//rust/settings:pipelined_compilation"],
+)
+
+_opt_pipelined = transition(
+    implementation = _opt_pipelined_impl,
+    inputs = [],
+    outputs = ["//command_line_option:compilation_mode", "@rules_rust//rust/settings:pipelined_compilation"],
+)
+
 def _config_mnemonic(path):
     parts = path.split("/")
     if len(parts) < 2 or parts[0] != "bazel-out":
@@ -69,6 +96,7 @@ checkleft_opt_config_test = rule(
     implementation = _impl,
     analysis_test = True,
     attrs = {
+        "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
         "target_under_test": attr.label(
             mandatory = True,
             cfg = analysis_test_transition(settings = {
@@ -78,17 +106,11 @@ checkleft_opt_config_test = rule(
         ),
         "opt_unpipelined": attr.label(
             mandatory = True,
-            cfg = analysis_test_transition(settings = {
-                "//command_line_option:compilation_mode": "opt",
-                "@rules_rust//rust/settings:pipelined_compilation": False,
-            }),
+            cfg = _opt_unpipelined,
         ),
         "opt_pipelined": attr.label(
             mandatory = True,
-            cfg = analysis_test_transition(settings = {
-                "//command_line_option:compilation_mode": "opt",
-                "@rules_rust//rust/settings:pipelined_compilation": True,
-            }),
+            cfg = _opt_pipelined,
         ),
     },
 )

@@ -32,6 +32,7 @@ mod release_bookmark_gc;
 mod repo;
 mod repo_reclone;
 mod reset;
+mod resolution_build_gate;
 mod salvage;
 mod stage;
 pub(crate) mod store_gc;

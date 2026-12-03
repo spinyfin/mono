@@ -110,5 +110,5 @@ The whole-lines scope and Mergiraf were not gated in this run. Their numbers abo
 
 - The corpus only contains conflicts that were resolved by a force-push. A conflict on a PR that was closed or is still open and conflicted is missing.
 - `git merge-tree` and jj do not always split a merge into the same hunks. `jj-check` measures how often that changes the verdict.
-- The gate builds with `bazel build` and `bazel test`. It does not run clippy, which the push gate does.
+- The gate builds with `bazel build` and `bazel test`. Neither the replay nor the Bazel resolution push gate runs Clippy; mono’s CI runs it through the Bazel aspect. The resolution push gate queries and builds all Rust targets, including manual tests, independently of checkleft.
 - Mergiraf's output is checked for syntax and compared with the pushed resolution, but not built.
