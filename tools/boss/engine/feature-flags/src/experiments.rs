@@ -2367,7 +2367,7 @@ mod tests {
             (REVISION_GATE_BAR_EXPERIMENT, ApplicableDrivers::All),
             (MIN_REVIEW_CHANGED_LINES_EXPERIMENT, ApplicableDrivers::All),
             (BLOCKING_WAITS_EXPERIMENT, ApplicableDrivers::Only(&["claude", "codex"])),
-            (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
+            (TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ApplicableDrivers::All),
             (CI_AS_BUILD_EXPERIMENT, ApplicableDrivers::All),
             (CI_FIX_DETAILED_BRIEF_EXPERIMENT, ApplicableDrivers::All),
         ];

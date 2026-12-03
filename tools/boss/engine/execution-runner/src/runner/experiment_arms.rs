@@ -319,7 +319,7 @@ mod tests {
             .unwrap();
         launch(&db, &retried, &first);
 
-        let retry = resolve_launch_experiment_arms(&flags, &db, &retried);
+        let retry = resolve(&flags, &db, &retried);
         assert_eq!(retry.get(OLD_KEY), Some(ExperimentArm::Stopped));
         assert!(!retry.is_treated(OLD_KEY));
         launch(&db, &retried, &retry);
