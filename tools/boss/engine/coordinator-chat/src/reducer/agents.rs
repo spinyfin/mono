@@ -1,7 +1,7 @@
 //! Native AIR child sessions are separate from coordinator turns. The bundled
 //! adapter announces each child before routing its traffic to that session.
 use super::*;
-use boss_protocol::{CoordinatorChatAgentItem, CoordinatorChatAgentStatus};
+use boss_protocol::{CoordinatorChatAgentItem, CoordinatorChatAgentLaunchMode, CoordinatorChatAgentStatus};
 
 impl ConversationReducer {
     pub(super) fn is_child_session(&self, session_id: &str) -> bool {
@@ -28,9 +28,21 @@ impl ConversationReducer {
         if self.is_child_session(owner) && self.agent_index(owner).is_none() {
             return true;
         }
-        if matches!(kind, "subagent_spawned" | "subagent_state_update") {
+        if matches!(
+            kind,
+            "subagent_spawned" | "subagent_state_update" | "subagent_launch_update"
+        ) {
             let Some(session_id) = update["subagentSessionId"].as_str() else {
                 return true;
+            };
+            let launch_mode = if self.state.supports_native_subagent_launch_mode {
+                match update["launchMode"].as_str() {
+                    Some("foreground") => CoordinatorChatAgentLaunchMode::Foreground,
+                    Some("background") => CoordinatorChatAgentLaunchMode::Background,
+                    _ => CoordinatorChatAgentLaunchMode::Unknown,
+                }
+            } else {
+                CoordinatorChatAgentLaunchMode::Unknown
             };
             if kind == "subagent_spawned" && self.agent_index(session_id).is_none() {
                 let parent = self.agent_index(owner).map(|_| owner.to_owned());
@@ -48,11 +60,21 @@ impl ConversationReducer {
                             .session_id(session_id)
                             .name(self.redact_and_bound(update["name"].as_str().unwrap_or("Agent")))
                             .status(CoordinatorChatAgentStatus::Running)
+                            .launch_mode(launch_mode)
                             .maybe_parent_session_id(parent)
                             .build(),
                     ),
                 });
                 delta.upserted_item_ids.push(id);
+            } else if kind == "subagent_launch_update"
+                && let Some(idx) = self.agent_index(session_id)
+            {
+                let item = &mut self.items.items[idx];
+                if let CoordinatorChatItemKind::Agent(agent) = &mut item.kind {
+                    agent.launch_mode = launch_mode;
+                    item.updated_seq = record.seq;
+                    delta.upserted_item_ids.push(item.id.clone());
+                }
             } else if kind == "subagent_state_update"
                 && let Some(idx) = self.agent_index(session_id)
             {

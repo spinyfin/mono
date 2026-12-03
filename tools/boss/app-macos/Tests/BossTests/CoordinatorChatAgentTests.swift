@@ -22,7 +22,7 @@ final class CoordinatorChatAgentTests: XCTestCase {
         apply(try item("agent", seq: 1, kind: running))
         apply(try item("end", seq: 2, kind: ["type": "turn_boundary", "stop_reason": "end_turn"]))
         XCTAssertEqual(model.runningAgentCount, 1)
-        XCTAssertEqual(model.statusSummary.runningAgentsLabel, "1 agent running")
+        XCTAssertEqual(model.statusSummary.runningAgentsLabel, "1 agent running (launch mode unavailable)")
 
         let child = try item("tool", seq: 3, kind: [
             "type": "tool_call", "tool_call_id": "bash", "title": "bazel test", "status": "completed",
@@ -65,6 +65,7 @@ final class CoordinatorChatAgentTests: XCTestCase {
             output: "Async agent launched successfully", parentToolCallId: nil, toolName: "Agent"
         )
         XCTAssertEqual(CoordinatorChatAgentItem.legacy(launch)?.status, .unknown)
+        XCTAssertEqual(CoordinatorChatAgentItem.legacy(launch)?.launchMode, .background)
         let child = CoordinatorChatToolCallItem(
             toolCallId: "child", blockedByAutoMode: false, status: .completed, title: "Read file",
             toolKind: .read, input: nil, nonExecutionKind: nil, output: nil,
@@ -103,7 +104,7 @@ final class CoordinatorChatAgentTests: XCTestCase {
         model.loadFixture(items: [parent, nested, nestedTool, siblingTool])
         XCTAssertEqual(model.transcriptItems, [parent])
         XCTAssertEqual(model.runningAgentCount, 2)
-        XCTAssertEqual(model.statusSummary.runningAgentsLabel, "2 agents running")
+        XCTAssertEqual(model.statusSummary.runningAgentsLabel, "2 agents running (launch mode unavailable)")
         XCTAssertEqual(model.agentDescendants(of: parent), [nested, nestedTool, siblingTool])
         XCTAssertEqual(CoordinatorChatAgentItem.descendants(of: nested, in: model.items), [nestedTool])
     }
@@ -144,6 +145,68 @@ final class CoordinatorChatAgentTests: XCTestCase {
             XCTAssertEqual(presentation.input?.body, tool.input)
             XCTAssertEqual(presentation.notRunLabel, notRun.isEmpty ? nil : "Not run · refused")
             XCTAssertEqual(CoordinatorChatAgentItem.legacy(tool)?.status, status == .failed ? .failed : .completed)
+            XCTAssertEqual(CoordinatorChatAgentItem.legacy(tool)?.launchMode, .foreground)
         }
     }
+    @MainActor
+    func testLaunchModeMapsToWaitingQueueAndFooterWithoutTimingInference() throws {
+        let client = EngineClient(socketPath: "/tmp/unused-launch-mode.sock")
+        for (wire, mode) in [("foreground", CoordinatorChatAgentLaunchMode.foreground),
+                             ("background", .background), ("unknown", .unknown), ("future", .unknown)] {
+            let item = try XCTUnwrap(client.parseCoordinatorChatItem([
+                "id": "agent", "seq": 1, "updated_seq": 1, "ts_ms": 1000,
+                "kind": ["type": "agent", "session_id": "child", "name": "Find quota notices",
+                         "status": "running", "launch_mode": wire],
+            ]))
+            XCTAssertEqual(item.agent?.launchMode, mode)
+            let model = CoordinatorChatModel()
+            model.loadFixture(items: [item], state: agentState(.working))
+            XCTAssertEqual(model.waitingAgents.count, mode == .foreground ? 1 : 0)
+            XCTAssertEqual(model.statusSummary.title, mode == .foreground ? "Working (waiting on agent)" : "Working")
+            let base = "Queued — sent when the coordinator finishes its current turn"
+            XCTAssertEqual(model.queuedMessageLabel, mode == .foreground ? "\(base) (waiting on agent: Find quota notices)" : base)
+            XCTAssertEqual(model.statusSummary.runningAgentsLabel, mode == .background ? "1 background agent running" :
+                mode == .unknown ? "1 agent running (launch mode unavailable)" : nil)
+            if mode == .foreground {
+                XCTAssertEqual(item.agent?.modeLabel(coordinatorIsWaiting: true), "Coordinator is waiting on this agent")
+            }
+            if mode == .background { XCTAssertEqual(item.agent?.modeLabel(), "Running in the background") }
+            model.loadFixture(items: [item], state: agentState(.idle))
+            XCTAssertTrue(model.waitingAgents.isEmpty)
+            XCTAssertEqual(model.statusSummary.title, "Idle")
+            XCTAssertEqual(model.queuedMessageLabel, base)
+        }
+    }
+
+    @MainActor
+    func testTerminalNestedAndPreviousTurnAgentsDoNotBlockCoordinator() {
+        let model = CoordinatorChatModel()
+        func item(_ status: CoordinatorChatAgentStatus, parent: String? = nil) -> CoordinatorChatItem {
+            CoordinatorChatItem(id: "agent", seq: 1, updatedSeq: 1, tsMs: 1000, kind: .agent(
+                CoordinatorChatAgentItem(sessionId: "child", name: "Inspect", status: status,
+                    parentSessionId: parent, endedTsMs: nil, latestActivity: nil, launchMode: .foreground)
+            ))
+        }
+        for status in [CoordinatorChatAgentStatus.completed, .failed, .stopped, .unknown] {
+            model.loadFixture(items: [item(status)], state: agentState(.working))
+            XCTAssertTrue(model.waitingAgents.isEmpty)
+        }
+        model.loadFixture(items: [item(.running, parent: "background-parent")], state: agentState(.working))
+        XCTAssertTrue(model.waitingAgents.isEmpty)
+        let boundary = CoordinatorChatItem(id: "end", seq: 2, updatedSeq: 2, tsMs: 2000, kind: .turnBoundary(
+            CoordinatorChatTurnBoundaryItem(agentInitiated: false, error: nil, origin: .human, stopReason: "end_turn")
+        ))
+        model.loadFixture(items: [item(.running), boundary], state: agentState(.working))
+        XCTAssertTrue(model.waitingAgents.isEmpty)
+    }
+
+    private func agentState(_ phase: CoordinatorChatConnectionPhase) -> CoordinatorChatConnectionState {
+        CoordinatorChatConnectionState(
+            authState: .authenticated, cancelRequested: false, lastSeq: 1, phase: phase,
+            supportsAsyncTasks: true, supportsBackgroundSubagents: true,
+            agentName: "claude-agent-acp", agentVersion: nil, mode: nil, model: nil,
+            sessionId: "root", usage: nil
+        )
+    }
+
 }

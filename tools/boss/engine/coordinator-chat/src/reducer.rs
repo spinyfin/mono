@@ -750,6 +750,8 @@ impl ConversationReducer {
                 .pointer("/_meta/jetbrains/air/capabilities")
                 .and_then(Value::as_array)
             {
+                self.state.supports_native_subagent_launch_mode =
+                    caps.iter().any(|cap| cap.as_str() == Some("nativeSubagentLaunchMode"));
                 self.state.supports_background_subagents =
                     caps.iter().any(|cap| cap.as_str() == Some("backgroundSubagents"));
                 self.state.supports_async_tasks = caps.iter().any(|cap| cap.as_str() == Some("asyncTasks"));
