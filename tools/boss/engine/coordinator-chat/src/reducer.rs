@@ -51,6 +51,10 @@ pub struct ReduceDelta {
     pub message_delta: Option<CoordinatorChatMessageDelta>,
     /// True when [`ConversationReducer::state`] changed during this step.
     pub state_changed: bool,
+    /// Intent id whose `session/prompt` wire echo was observed in this step.
+    pub sent_intent_id: Option<u64>,
+    /// Intent id whose `session/prompt` response completed in this step.
+    pub finished_intent_id: Option<u64>,
 }
 
 /// Pure, deterministic reducer from [`WireRecord`]s to coordinator chat state.
@@ -435,6 +439,7 @@ impl ConversationReducer {
                 self.flush_streams(record.seq, delta);
                 self.wire.turns.last_turn_boundary_idx = None;
                 if let Some(in_flight) = self.queue_state.queue.on_wire_prompt_sent(id, record.seq) {
+                    delta.sent_intent_id = Some(in_flight.prompt.intent_id);
                     let item_id = format!("prompt-{}", record.seq);
                     let mut item = CoordinatorChatItem {
                         id: item_id.clone(),
@@ -773,7 +778,9 @@ impl ConversationReducer {
     ) {
         self.flush_streams(record.seq, delta);
         self.state.cancel_requested = false;
-        self.queue_state.queue.on_wire_prompt_finished(id);
+        if let Some(finished) = self.queue_state.queue.on_wire_prompt_finished(id) {
+            delta.finished_intent_id = Some(finished.prompt.intent_id);
+        }
         let origin = self.wire.turns.current_turn_origin.take();
         self.wire.turns.current_turn_origin_from_intent = false;
 

@@ -16,6 +16,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use boss_acp_client::framing::{Frame, LineFramer};
 use boss_agent_host::Handshake;
@@ -100,10 +101,24 @@ pub struct HostConnection {
     writer: OwnedWriteHalf,
     framer: LineFramer,
     chunk: Vec<u8>,
-    write_hook: Option<WriteHook>,
+    writes: WriteControls,
+}
+
+/// What may stop or bound a line written to the host.
+struct WriteControls {
+    hook: Option<WriteHook>,
+    timeout: Option<Duration>,
 }
 
 impl HostConnection {
+    /// Bounds each socket write. A host that stops reading (its socket buffer
+    /// full) would otherwise block the writer forever; on expiry the write
+    /// fails like a broken pipe so the service drops the link and reconnects.
+    pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
+        self.writes.timeout = Some(timeout);
+        self
+    }
+
     /// Connects, verifies the peer, and asks for the journal from `replay_from`
     /// with opt-in takeover fencing.
     pub async fn connect(
@@ -129,7 +144,10 @@ impl HostConnection {
             writer,
             framer: LineFramer::new(),
             chunk: vec![0; REPLAY_READ_BUFFER_BYTES],
-            write_hook,
+            writes: WriteControls {
+                hook: write_hook,
+                timeout: None,
+            },
         })
     }
 
@@ -174,7 +192,7 @@ impl HostConnection {
     /// Writes one line for the agent. The host journals it and echoes it back
     /// as a record, which is how the reducer sees what the service sent.
     pub async fn write_line(&mut self, line: &str) -> Result<(), LinkError> {
-        if let Some(hook) = &self.write_hook
+        if let Some(hook) = &self.writes.hook
             && !hook.allow(line)
         {
             return Err(LinkError::Write(io::Error::new(
@@ -186,8 +204,20 @@ impl HostConnection {
         framed.extend_from_slice(line.as_bytes());
         framed.push(b'\n');
         // One write: the host drops a line cut short, never half-delivers it.
-        self.writer.write_all(&framed).await.map_err(LinkError::Write)?;
-        self.writer.flush().await.map_err(LinkError::Write)
+        let write = async {
+            self.writer.write_all(&framed).await?;
+            self.writer.flush().await
+        };
+        match self.writes.timeout {
+            Some(limit) => tokio::time::timeout(limit, write).await.unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the agent host did not accept the line before the write deadline",
+                ))
+            }),
+            None => write.await,
+        }
+        .map_err(LinkError::Write)
     }
 }
 

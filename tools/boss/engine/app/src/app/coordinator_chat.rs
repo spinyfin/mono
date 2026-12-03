@@ -38,6 +38,9 @@ pub(super) struct CoordinatorChatSlot {
     /// running and cleared when a healthy service is installed or switched back
     /// to the terminal backend.
     pub(super) failure_reason: Option<String>,
+    /// Test-only overrides merged into `coordinator_chat_launch_context`.
+    #[cfg(test)]
+    pub(super) test_launch_overrides: Option<ChatLaunchContext>,
 }
 
 struct AppChatReplacementObserver(std::sync::Weak<ServerState>);
@@ -68,6 +71,16 @@ impl ServerState {
             .clone()
     }
 
+    /// The currently attached live [`ChatService`], if the coordinator runs on
+    /// the chat backend.
+    pub(super) fn live_coordinator_chat_service(&self) -> Option<ChatService> {
+        self.coordinator_chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .live_service
+            .clone()
+    }
+
     /// Makes `backend` the chat service the `CoordinatorChat` RPC talks to.
     #[cfg(test)]
     pub(super) fn set_coordinator_chat(&self, backend: Option<Arc<dyn ChatBackend>>) {
@@ -78,6 +91,28 @@ impl ServerState {
         if let Some(handle) = slot.forwarder.take() {
             handle.abort();
         }
+    }
+
+    /// Installs a live [`ChatService`] directly for reset/handoff tests without
+    /// spawning the topic forwarder.
+    #[cfg(test)]
+    pub(super) fn set_live_coordinator_chat_service(&self, service: Option<ChatService>) {
+        let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
+        slot.backend = service
+            .as_ref()
+            .map(|svc| Arc::new(svc.clone()) as Arc<dyn ChatBackend>);
+        slot.live_service = service;
+        slot.failure_reason = None;
+    }
+
+    /// Overrides chat launch settings (preflight, host socket, generation store)
+    /// for in-process chat lifecycle tests.
+    #[cfg(test)]
+    pub(super) fn set_test_chat_launch_overrides(&self, overrides: Option<ChatLaunchContext>) {
+        self.coordinator_chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .test_launch_overrides = overrides;
     }
 
     /// Backend selected for the next freshly created coordinator session.
@@ -98,17 +133,36 @@ impl ServerState {
         self: &Arc<Self>,
         _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> ChatLaunchContext {
-        let live_service = self
-            .coordinator_chat
-            .lock()
-            .expect("coordinator_chat lock")
-            .live_service
-            .clone();
-        ChatLaunchContext::builder()
+        let (live_service, test_overrides) = {
+            let slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
+            #[cfg(test)]
+            let overrides = slot.test_launch_overrides.clone();
+            #[cfg(not(test))]
+            let overrides: Option<ChatLaunchContext> = None;
+            (slot.live_service.clone(), overrides)
+        };
+        let pending_auth = self.coordinator_authorization_delivery_pending.clone();
+        let is_authorization_pending: boss_engine_runtime::coordinator_tmux::chat_delivery::AuthorizationPendingChecker =
+            Arc::new(move |id, spawn_token| {
+                super::coordinator_handoff::is_authorization_pending_for(&pending_auth, id, spawn_token)
+            });
+        let mut ctx = ChatLaunchContext::builder()
             .maybe_adapter_cmd(self.coordinator_acp_adapter_cmd.clone())
             .maybe_live_service(live_service)
             .replacement_observer(Arc::new(AppChatReplacementObserver(Arc::downgrade(self))))
-            .build()
+            .is_authorization_pending(is_authorization_pending)
+            .build();
+        if let Some(overrides) = test_overrides {
+            ctx.adapter_cmd = overrides.adapter_cmd.or(ctx.adapter_cmd);
+            ctx.host_socket_path_override = overrides.host_socket_path_override;
+            ctx.generation_store_root_override = overrides.generation_store_root_override;
+            ctx.preflight_override = overrides.preflight_override;
+            ctx.service_tuning = overrides.service_tuning;
+            ctx.setup_timeout = overrides.setup_timeout;
+            ctx.service_live_timeout = overrides.service_live_timeout;
+            ctx.nudge_delivery_timeout = overrides.nudge_delivery_timeout;
+        }
+        ctx
     }
 
     /// Latest recorded chat backend failure reason, if any.

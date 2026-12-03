@@ -26,6 +26,7 @@ use crate::tmux_session_options::insert_color_environment;
 use crate::work::{CoordinatorTmuxRecord, WorkDb};
 
 pub mod chat_backend;
+pub mod chat_delivery;
 pub mod inbox;
 pub mod reset_handoff;
 
@@ -361,6 +362,7 @@ pub async fn restart_if_dead_with_chat(
                         &record,
                         spawn.working_directory,
                         Some(&chat_service),
+                        spawn.chat.and_then(|ctx| ctx.nudge_delivery_timeout),
                     )
                     .await;
                     return Ok(CoordinatorSupervisorOutcome::AdoptedChat { record, chat_service });
@@ -833,6 +835,7 @@ async fn reconcile_existing(
         &record,
         spawn.working_directory,
         chat_service.as_ref(),
+        spawn.chat.and_then(|ctx| ctx.nudge_delivery_timeout),
     )
     .await;
     Ok(CoordinatorLifecycleOutcome { record, chat_service })
@@ -1023,37 +1026,27 @@ fn seed_prompt_nudge_baseline(work_db: &WorkDb, working_directory: &Path) {
     }
 }
 
-/// Nudge an *adopted* coordinator session to re-read its instructions when
-/// the rendered prompt has changed since the last successfully sent
-/// nudge. Best-effort and non-fatal by design: this must never fail the
-/// attach flow adoption is part of. A send failure is recorded via
-/// `tracing` and the engine-audit log, and the stored hash is left
-/// unchanged so the next restart's adoption retries rather than silently
-/// dropping the change. `send_keys` succeeding only proves tmux accepted
-/// the bytes into the pane pty — not that the coordinator treated them as
-/// a pending prompt — so audit/log outcomes use `"sent"`, not `"delivered"`.
+/// Nudge an *adopted* coordinator session to re-read its instructions when the
+/// rendered prompt changed. Best-effort and non-fatal; a failure leaves the
+/// stored hash unchanged so the next restart retries. Terminal `send_keys` only
+/// proves pty acceptance (`"sent"`); chat delivery goes through `ChatDelivery`
+/// with wire-confirmed delivery proof (`"delivered"`).
 async fn maybe_nudge_prompt_change_with_chat(
     work_db: &WorkDb,
     tmux: &Tmux,
     record: &CoordinatorTmuxRecord,
     working_directory: &Path,
     service: Option<&ChatService>,
+    nudge_timeout: Option<Duration>,
 ) {
     let current_hash = match hash_rendered_prompt(working_directory) {
         Ok(hash) => hash,
         Err(error) => {
             let error = format!("{error:#}");
-            tracing::error!(
-                error = %error,
-                "coordinator prompt nudge: could not hash rendered prompt; skipping"
-            );
+            tracing::error!(%error, "coordinator prompt nudge: could not hash rendered prompt; skipping");
             audit::record_event(
                 "coordinator_prompt_nudge",
-                &json!({
-                    "outcome": "skipped",
-                    "reason": "hash_unavailable",
-                    "error": error,
-                }),
+                &json!({"outcome": "skipped", "reason": "hash_unavailable", "error": error}),
             );
             return;
         }
@@ -1062,30 +1055,18 @@ async fn maybe_nudge_prompt_change_with_chat(
         Ok(value) => value,
         Err(error) => {
             let error = format!("{error:#}");
-            tracing::warn!(
-                error = %error,
-                "coordinator prompt nudge: could not read last-nudged hash; skipping"
-            );
+            tracing::warn!(%error, "coordinator prompt nudge: could not read last-nudged hash; skipping");
             audit::record_event(
                 "coordinator_prompt_nudge",
-                &json!({
-                    "outcome": "skipped",
-                    "reason": "metadata_unavailable",
-                    "error": error,
-                }),
+                &json!({"outcome": "skipped", "reason": "metadata_unavailable", "error": error}),
             );
             return;
         }
     };
     let Some(last_nudged_hash) = last_nudged_hash else {
-        // No recorded baseline: a live session from before this feature
-        // (or a failed seed) gives no evidence the prompt changed, so
-        // establish the current hash and do not send.
+        // No recorded baseline: establish the current hash and do not send.
         if let Err(error) = work_db.set_metadata(PROMPT_NUDGE_HASH_KEY, &current_hash) {
-            tracing::warn!(
-                error = %format!("{error:#}"),
-                "coordinator prompt nudge: failed to seed baseline hash for session with no recorded baseline"
-            );
+            tracing::warn!(error = %format!("{error:#}"), "coordinator prompt nudge: failed to seed baseline hash");
         }
         return;
     };
@@ -1098,58 +1079,50 @@ async fn maybe_nudge_prompt_change_with_chat(
         "Your coordinator instructions changed since this session started. Re-read {} now and follow the updated instructions.",
         prompt_path.display()
     );
-    let markers = crate::driver::DriverRegistry::default()
-        .require("claude")
-        .expect("the coordinator driver is registered")
-        .blocking_dialog_markers();
-    let tmux = tmux.clone().with_blocking_dialog_markers(markers);
-    let sent = if let Some(service) = service {
-        service
-            .queue_engine_prompt(message)
-            .await
-            .map(|_| ())
-            .map_err(anyhow::Error::from)
-    } else {
-        tmux.send_keys(&record.session_name, &message).await
+    let (sent, outcome_ok, outcome_unpersisted) = match record.backend {
+        CoordinatorBackend::Chat => (
+            chat_delivery::deliver_prompt_change_nudge(service, tmux, record, &message, nudge_timeout).await,
+            "delivered",
+            "delivered_unpersisted",
+        ),
+        CoordinatorBackend::Terminal => {
+            let markers = crate::driver::DriverRegistry::default()
+                .require("claude")
+                .expect("the coordinator driver is registered")
+                .blocking_dialog_markers();
+            let tmux = tmux.clone().with_blocking_dialog_markers(markers);
+            (
+                tmux.send_keys(&record.session_name, &message).await,
+                "sent",
+                "sent_unpersisted",
+            )
+        }
     };
     match sent {
         Ok(()) => {
             if let Err(error) = work_db.set_metadata(PROMPT_NUDGE_HASH_KEY, &current_hash) {
-                // Sent but couldn't persist: leave this to the next
-                // restart's comparison rather than risk under-reporting a
-                // sent nudge as a failed one.
                 let error = format!("{error:#}");
-                tracing::error!(
-                    error = %error,
-                    "coordinator prompt nudge: sent but failed to persist the new hash; will re-nudge next restart"
-                );
+                tracing::error!(%error, "coordinator prompt nudge: sent but failed to persist new hash");
                 audit::record_event(
                     "coordinator_prompt_nudge",
-                    &json!({
-                        "outcome": "sent_unpersisted",
-                        "session_name": record.session_name,
-                        "error": error,
-                    }),
+                    &json!({"outcome": outcome_unpersisted, "session_name": record.session_name, "error": error}),
                 );
                 return;
             }
             audit::record_event(
                 "coordinator_prompt_nudge",
-                &json!({"outcome": "sent", "session_name": record.session_name}),
+                &json!({"outcome": outcome_ok, "session_name": record.session_name}),
             );
             tracing::info!(
                 session_name = %record.session_name,
-                "coordinator prompt nudge sent: instructions changed since session start"
+                outcome = outcome_ok,
+                "coordinator prompt nudge delivered: instructions changed since session start"
             );
         }
         Err(error) => {
             audit::record_event(
                 "coordinator_prompt_nudge",
-                &json!({
-                    "outcome": "failed",
-                    "session_name": record.session_name,
-                    "error": format!("{error:#}"),
-                }),
+                &json!({"outcome": "failed", "session_name": record.session_name, "error": format!("{error:#}")}),
             );
             tracing::error!(
                 error = %format!("{error:#}"),

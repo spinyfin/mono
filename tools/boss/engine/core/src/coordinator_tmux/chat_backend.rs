@@ -201,6 +201,12 @@ pub struct ChatLaunchContext {
     /// Optional override for `_meta.claudeCode.options.settings`. Defaults to
     /// [`inbox::COORDINATOR_INBOUND_SETTINGS`].
     pub inbound_settings_json: Option<String>,
+    /// Predicate checking whether an in-memory authorization delivery id is
+    /// still pending in this engine, used to withdraw stale queued
+    /// authorization prompts on restart recovery.
+    pub is_authorization_pending: Option<super::chat_delivery::AuthorizationPendingChecker>,
+    /// Optional delivery deadline override for prompt-changed nudges (tests).
+    pub nudge_delivery_timeout: Option<Duration>,
 }
 
 impl Default for ChatLaunchContext {
@@ -1201,7 +1207,14 @@ pub async fn adopt_chat_session(
         .await
         .context("reading pane PID for chat coordinator adoption")?;
     let redactor = redactor_for_work_db(work_db)?;
-    let tuning = chat_ctx.map(|ctx| ctx.service_tuning.clone()).unwrap_or_default();
+    let mut tuning = chat_ctx.map(|ctx| ctx.service_tuning.clone()).unwrap_or_default();
+    if tuning.stale_prompt_filter.is_none() {
+        let is_auth_pending = chat_ctx.and_then(|ctx| ctx.is_authorization_pending.clone());
+        tuning.stale_prompt_filter = Some(super::chat_delivery::stale_prompt_filter(
+            record.spawn_token.clone(),
+            is_auth_pending,
+        ));
+    }
     let live_timeout = chat_ctx
         .map(|ctx| ctx.service_live_timeout)
         .unwrap_or(DEFAULT_SERVICE_LIVE_TIMEOUT);
@@ -1362,7 +1375,14 @@ pub(super) async fn complete_chat_launch(
         marker.sync_all()?;
         std::fs::File::open(prepared.generation.dir())?.sync_all()?;
         let redactor = redactor_for_work_db(work_db)?;
-        let tuning = chat_ctx.map(|ctx| ctx.service_tuning.clone()).unwrap_or_default();
+        let mut tuning = chat_ctx.map(|ctx| ctx.service_tuning.clone()).unwrap_or_default();
+        if tuning.stale_prompt_filter.is_none() {
+            let is_auth_pending = chat_ctx.and_then(|ctx| ctx.is_authorization_pending.clone());
+            tuning.stale_prompt_filter = Some(super::chat_delivery::stale_prompt_filter(
+                spawn_token.to_owned(),
+                is_auth_pending,
+            ));
+        }
         let live_timeout = chat_ctx
             .map(|ctx| ctx.service_live_timeout)
             .unwrap_or(DEFAULT_SERVICE_LIVE_TIMEOUT);

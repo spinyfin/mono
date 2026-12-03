@@ -30,6 +30,26 @@ rust_library(
     ] + all_crate_deps(normal = True),
 )
 
+# In-process mock `boss-agent-host` shared by the chat-backend tests of the
+# engine core and app crates (one implementation instead of one per test file).
+rust_library(
+    name = "mock_host",
+    testonly = True,
+    srcs = ["testing/mock_host.rs"],
+    crate_name = "boss_engine_coordinator_chat_mock_host",
+    crate_root = "testing/mock_host.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+    ],
+    deps = [
+        ":coordinator-chat",
+        "@mono_crates//:serde_json",
+        "@mono_crates//:tokio",
+    ],
+)
+
 rust_test(
     name = "coordinator-chat_test",
     size = "small",

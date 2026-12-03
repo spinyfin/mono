@@ -169,6 +169,7 @@ rust_test(
     ),
     shard_count = 7,
     deps = TEST_DEPS + [
+        "//tools/boss/engine/coordinator-chat:mock_host",
         "//tools/boss/engine/pane-summary",
         "//tools/boss/engine/prose-vocabulary",
         "//tools/boss/engine/recovery-fixtures",
@@ -681,6 +682,49 @@ network_enabled_rust_test(
         "manual",
         "requires-credentials",
     ],
+    deps = [
+        ":tmux_fixture",
+        "//tools/boss/protocol",
+        "//tools/boss/tmux",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# Opt-in live test for a coordinator reset with a fresh handoff on the chat
+# backend under an isolated engine (real `boss-agent-host`, real ACP adapter,
+# real `claude`, and the built `boss` CLI).
+network_enabled_rust_test(
+    name = "coordinator_chat_handoff_live_test",
+    size = "medium",
+    timeout = "moderate",
+    srcs = ["tests/coordinator_chat_handoff_live.rs"],
+    crate_root = "tests/coordinator_chat_handoff_live.rs",
+    data = [
+        ":engine",
+        "//tools/boss/agent-host:boss-agent-host",
+        "//tools/boss/cli:boss",
+        "@coordinator_chat_live_tools//:adapter_entry",
+        "@coordinator_chat_live_tools//:node",
+        "@coordinator_chat_live_tools//:runtime",
+        "@host_claude//:claude",
+        "@host_tmux//:tmux",
+    ],
+    edition = "2024",
+    env = {
+        "BOSS_CHAT_TEST_ENGINE": "$(rootpath :engine)",
+        "BOSS_CHAT_TEST_BOSS": "$(rootpath //tools/boss/cli:boss)",
+        "BOSS_CHAT_TEST_NODE": "$(rootpath @coordinator_chat_live_tools//:node)",
+        "BOSS_CHAT_TEST_ADAPTER": "$(rootpath @coordinator_chat_live_tools//:adapter_entry)",
+        "CLAUDE_CODE_EXECUTABLE": "$(rootpath @host_claude//:claude)",
+        "BOSS_AGENT_HOST_BIN": "$(rootpath //tools/boss/agent-host:boss-agent-host)",
+    },
+    tags = [
+        "manual",
+        "requires-credentials",
+    ],
+    visibility = ["//visibility:private"],
     deps = [
         ":tmux_fixture",
         "//tools/boss/protocol",

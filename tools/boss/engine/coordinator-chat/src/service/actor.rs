@@ -30,7 +30,10 @@ use tokio::time::{Instant as TokioInstant, sleep_until};
 use super::host_link::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError};
 use super::lines::{self, PermissionAnswer};
 use super::push::{ChatPush, PushQueue};
-use super::{CancelOutcome, ChatError, ConnectionStatus, ReturnedDraft, ServiceTuning};
+use super::{
+    CancelOutcome, ChatError, ConnectionStatus, EnginePromptDelivery, EnginePromptWaitReason, EngineWithdrawal,
+    ReturnedDraft, ServiceTuning,
+};
 use crate::intent::{IntentLog, WithdrawReason};
 use crate::queue::PromptOrigin;
 use crate::redact::CredentialRedactor;
@@ -49,6 +52,19 @@ pub(super) enum Command {
     QueueEngine {
         text: String,
         reply: oneshot::Sender<Result<u64, ChatError>>,
+    },
+    QueueEngineTracked {
+        text: String,
+        reply: oneshot::Sender<Result<EnginePromptDelivery, ChatError>>,
+    },
+    WithdrawEngine {
+        intent_id: u64,
+        reason: WithdrawReason,
+        reply: oneshot::Sender<Result<EngineWithdrawal, ChatError>>,
+    },
+    QueueWaitReason {
+        intent_id: u64,
+        reply: oneshot::Sender<EnginePromptWaitReason>,
     },
     Cancel {
         reply: oneshot::Sender<Result<CancelOutcome, ChatError>>,
@@ -98,6 +114,13 @@ struct Wiring {
     commands: mpsc::Receiver<Command>,
 }
 
+/// Callers awaiting wire dispatch and turn completion for a tracked engine
+/// prompt.
+struct PromptWatcher {
+    sent: Option<oneshot::Sender<Result<(), ChatError>>>,
+    finished: Option<oneshot::Sender<()>>,
+}
+
 /// The conversation and what is needed to extend it.
 struct Conversation {
     reducer: ConversationReducer,
@@ -109,6 +132,8 @@ struct Conversation {
     /// whose echo has not yet cleared them from the reducer, tagged with the
     /// connection epoch that wrote the answer.
     answered_permissions: HashMap<String, u64>,
+    /// Tracked engine prompts awaiting wire dispatch and/or prompt response.
+    prompt_watchers: HashMap<u64, PromptWatcher>,
 }
 
 /// How the conversation reaches the app.
@@ -213,6 +238,7 @@ impl Actor {
                 intent: init.intent,
                 client_message_ids: init.client_message_ids,
                 answered_permissions: HashMap::new(),
+                prompt_watchers: HashMap::new(),
             },
             publish: Publishing {
                 pushes: init.pushes,
@@ -299,6 +325,30 @@ impl Actor {
             Command::QueueEngine { text, reply } => {
                 let _ = reply.send(self.queue_engine(text).await);
             }
+            Command::QueueEngineTracked { text, reply } => {
+                // Acceptance is the durable intent append. Reply before
+                // dispatching so a host that stalls the socket write cannot
+                // delay the caller's acceptance (and its lifecycle lock).
+                match self.queue_engine_tracked(text) {
+                    Ok(delivery) => {
+                        let _ = reply.send(Ok(delivery));
+                        self.dispatch().await;
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+            }
+            Command::WithdrawEngine {
+                intent_id,
+                reason,
+                reply,
+            } => {
+                let _ = reply.send(self.withdraw_engine(intent_id, reason));
+            }
+            Command::QueueWaitReason { intent_id, reply } => {
+                let _ = reply.send(self.queue_wait_reason(intent_id));
+            }
             Command::Cancel { reply } => {
                 let _ = reply.send(self.cancel().await);
             }
@@ -362,6 +412,111 @@ impl Actor {
         self.convo.reducer.apply_intent_record(&record);
         self.dispatch().await;
         Ok(intent_id)
+    }
+
+    fn queue_engine_tracked(&mut self, text: String) -> Result<EnginePromptDelivery, ChatError> {
+        if let CoordinatorChatConnectionPhase::Failed { reason } = &self.convo.reducer.state().phase {
+            return Err(ChatError::NotRunning(reason.clone()));
+        }
+        let record = self
+            .convo
+            .intent
+            .append_queued(PromptOrigin::Engine, text, None, Vec::new())
+            .map_err(|error| self.storage_failed(&error))?;
+        let intent_id = record.intent_id();
+        self.convo.reducer.apply_intent_record(&record);
+        let (sent_tx, sent_rx) = oneshot::channel();
+        let (finished_tx, finished_rx) = oneshot::channel();
+        self.convo.prompt_watchers.insert(
+            intent_id,
+            PromptWatcher {
+                sent: Some(sent_tx),
+                finished: Some(finished_tx),
+            },
+        );
+        Ok(EnginePromptDelivery::new(intent_id, sent_rx, finished_rx))
+    }
+
+    fn withdraw_engine(&mut self, intent_id: u64, reason: WithdrawReason) -> Result<EngineWithdrawal, ChatError> {
+        let queue = self.convo.reducer.queue();
+        let in_queued = queue
+            .queued()
+            .iter()
+            .any(|entry| entry.intent_id == intent_id && entry.origin == PromptOrigin::Engine);
+        let in_dispatched = queue.dispatched_awaiting_wire().iter().any(|entry| {
+            entry.prompt.intent_id == intent_id && entry.prompt.origin == PromptOrigin::Engine && !entry.withdrawn
+        });
+        if !in_queued && !in_dispatched {
+            return Ok(EngineWithdrawal::NotPending);
+        }
+        let record = self
+            .convo
+            .intent
+            .append_withdrawn(intent_id, reason)
+            .map_err(|error| self.storage_failed(&error))?;
+        self.convo.reducer.apply_intent_record(&record);
+        if in_queued {
+            self.fail_prompt_watcher(intent_id, ChatError::Rejected("engine prompt was withdrawn".to_owned()));
+            Ok(EngineWithdrawal::Withdrawn)
+        } else {
+            // Already written to the host: the adapter will run it and its wire
+            // echo still resolves the sent watcher.
+            Ok(EngineWithdrawal::AlreadyDispatched)
+        }
+    }
+
+    fn queue_wait_reason(&self, intent_id: u64) -> EnginePromptWaitReason {
+        if let CoordinatorChatConnectionPhase::Failed { reason } = &self.convo.reducer.state().phase {
+            return EnginePromptWaitReason::SessionFailed { reason: reason.clone() };
+        }
+        let queue = self.convo.reducer.queue();
+        if queue
+            .dispatched_awaiting_wire()
+            .iter()
+            .any(|entry| entry.prompt.intent_id == intent_id)
+        {
+            return EnginePromptWaitReason::AwaitingHostEcho;
+        }
+        if !queue.queued().iter().any(|entry| entry.intent_id == intent_id) {
+            return EnginePromptWaitReason::NotWaiting;
+        }
+        if !self.is_live_for_writes() {
+            let status = match &*self.publish.status.borrow() {
+                ConnectionStatus::Connecting => "connecting".to_owned(),
+                ConnectionStatus::CatchingUp => "catching up".to_owned(),
+                ConnectionStatus::Reconnecting { reason } => format!("reconnecting ({reason})"),
+                ConnectionStatus::Stopped { reason } => format!("stopped ({reason})"),
+                ConnectionStatus::Live => "disconnected".to_owned(),
+            };
+            return EnginePromptWaitReason::HostNotLive { status };
+        }
+        if self.convo.reducer.state().session_id.is_none() {
+            return EnginePromptWaitReason::SessionNotReady;
+        }
+        if queue.has_active_turn() {
+            return EnginePromptWaitReason::CoordinatorMidTurn;
+        }
+        EnginePromptWaitReason::QueuedBehindEnginePrompt
+    }
+
+    fn fail_prompt_watcher(&mut self, intent_id: u64, error: ChatError) {
+        if let Some(mut watcher) = self.convo.prompt_watchers.remove(&intent_id)
+            && let Some(tx) = watcher.sent.take()
+        {
+            let _ = tx.send(Err(error));
+        }
+    }
+
+    fn fail_unsent_watchers(&mut self, reason: &str) {
+        let unsent: Vec<u64> = self
+            .convo
+            .prompt_watchers
+            .iter()
+            .filter_map(|(&id, watcher)| watcher.sent.is_some().then_some(id))
+            .collect();
+        for id in unsent {
+            self.fail_prompt_watcher(id, ChatError::NotRunning(reason.to_owned()));
+        }
     }
 
     /// True when the host connection is up and has finished catching up, so
@@ -544,6 +699,25 @@ impl Actor {
                 continue;
             }
             let delta = self.convo.reducer.apply_record(&record);
+            if let Some(intent_id) = delta.sent_intent_id
+                && let Some(watcher) = self.convo.prompt_watchers.get_mut(&intent_id)
+                && let Some(tx) = watcher.sent.take()
+            {
+                let _ = tx.send(Ok(()));
+            }
+            if let Some(intent_id) = delta.finished_intent_id
+                && let Some(mut watcher) = self.convo.prompt_watchers.remove(&intent_id)
+            {
+                if let Some(tx) = watcher.sent.take() {
+                    let _ = tx.send(Ok(()));
+                }
+                if let Some(tx) = watcher.finished.take() {
+                    let _ = tx.send(());
+                }
+            }
+            if let CoordinatorChatConnectionPhase::Failed { reason } = self.convo.reducer.state().phase.clone() {
+                self.fail_unsent_watchers(&reason);
+            }
             for id in &delta.upserted_item_ids {
                 if let Some(item) = self.convo.reducer.items().iter().rev().find(|item| item.id == *id) {
                     self.publish.queue.push_item(item.clone(), now);
@@ -596,6 +770,39 @@ impl Actor {
                 Err(error) => {
                     self.storage_failed(&error);
                     return;
+                }
+            }
+        }
+        // Run the stale-prompt filter once on initial startup catch-up (after
+        // engine restart recovery), never on later in-process host reconnects
+        // where live delivery handles already own withdrawal.
+        if let Some(filter) = self.wiring.tuning.stale_prompt_filter.take() {
+            let stale_ids: Vec<u64> = self
+                .convo
+                .reducer
+                .queue()
+                .queued()
+                .iter()
+                .filter(|prompt| prompt.origin == PromptOrigin::Engine && filter.is_stale(prompt))
+                .map(|prompt| prompt.intent_id)
+                .collect();
+            for intent_id in stale_ids {
+                match self
+                    .convo
+                    .intent
+                    .append_withdrawn(intent_id, WithdrawReason::StaleOnRestart)
+                {
+                    Ok(record) => {
+                        self.convo.reducer.apply_intent_record(&record);
+                        self.fail_prompt_watcher(
+                            intent_id,
+                            ChatError::Rejected("engine prompt was withdrawn as stale on restart".to_owned()),
+                        );
+                    }
+                    Err(error) => {
+                        self.storage_failed(&error);
+                        return;
+                    }
                 }
             }
         }
@@ -657,6 +864,7 @@ impl Actor {
         let write_hook = self.wiring.tuning.write_hook.clone();
         match HostConnection::connect(&self.wiring.endpoint, replay_from, write_hook).await {
             Ok(connection) => {
+                let connection = connection.with_write_timeout(self.wiring.tuning.write_timeout);
                 tracing::info!(
                     generation = self.wiring.generation.id(),
                     replay_from,
@@ -738,7 +946,11 @@ impl Actor {
     }
 
     fn set_status(&mut self, status: ConnectionStatus) {
-        self.publish.status.send_if_modified(|current| {
+        let stopped_reason = match &status {
+            ConnectionStatus::Stopped { reason } => Some(reason.clone()),
+            _ => None,
+        };
+        let modified = self.publish.status.send_if_modified(|current| {
             // Stopped is final.
             if matches!(current, ConnectionStatus::Stopped { .. }) || *current == status {
                 return false;
@@ -746,6 +958,9 @@ impl Actor {
             *current = status;
             true
         });
+        if modified && let Some(reason) = stopped_reason {
+            self.fail_unsent_watchers(&reason);
+        }
     }
 
     // ---- publishing and persistence -----------------------------------------

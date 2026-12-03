@@ -19,6 +19,8 @@ use boss_protocol::CoordinatorRecreateReason;
 const TOKEN: &str = "token";
 
 mod authorization;
+mod chat;
+mod chat_parity;
 mod latency;
 
 /// Models a live coordinator tmux server: answers the read-only probes,
