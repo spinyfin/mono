@@ -1,20 +1,58 @@
 //! Deterministic validation of the footprint declared by a design author.
 
+/// Maximum changed lines an entry may estimate, excluding declared
+/// [`GeneratedDeletions`].
+const MAX_CHANGED_LINES: usize = 1_500;
+
+/// Generated lockfiles whose whole-file deletion may be reported separately
+/// from the changed-line estimate. Matched on the path's basename only.
+const GENERATED_LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "Cargo.lock",
+    "MODULE.bazel.lock",
+    "go.sum",
+    "poetry.lock",
+    "uv.lock",
+    "Gemfile.lock",
+];
+
+/// Whole-file deletions of generated lockfiles, declared with
+/// `Generated deletions: ~K lines (<path>, <path>)`. The lines are reported
+/// separately and do not count against the changed-line limit; the files still
+/// count toward the file limit.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GeneratedDeletions {
+    pub lines: usize,
+    pub paths: Vec<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct TaskFootprint {
     pub deliverables: Vec<String>,
     pub likely_changed_files: Vec<String>,
     pub files: usize,
+    /// Changed lines excluding any [`GeneratedDeletions`].
     pub changed_lines: usize,
+    pub generated_deletions: Option<GeneratedDeletions>,
 }
 
 impl TaskFootprint {
     pub fn brief(&self) -> String {
         let files = self.likely_changed_files.join("\n- ");
-        format!(
+        let mut brief = format!(
             "Likely changed files:\n- {files}\n\nEstimated size: ~{} files / ~{} changed lines",
             self.files, self.changed_lines
-        )
+        );
+        if let Some(generated) = &self.generated_deletions {
+            brief.push_str(&format!(
+                "\nGenerated deletions: ~{} lines ({})",
+                generated.lines,
+                generated.paths.join(", ")
+            ));
+        }
+        brief
     }
 }
 
@@ -25,6 +63,7 @@ pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
     let mut deliverables = Vec::new();
     let mut files = Vec::new();
     let mut estimate = None;
+    let mut generated = None;
     let mut seen = std::collections::HashSet::new();
     let mut active = "";
     let mut in_fence = false;
@@ -52,6 +91,7 @@ pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
                 "major deliverables" | "deliverables" => "deliverables",
                 "likely changed files" | "likely-changed files" => "files",
                 "estimated size" => "estimate",
+                "generated deletions" => "generated",
                 "scope" | "effort" | "effort hint" | "dependencies" | "depends on" => "",
                 _ => continue,
             };
@@ -61,6 +101,7 @@ pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
                 }
                 match active {
                     "estimate" => estimate = Some(parse_estimate(value.trim_end_matches("**"))?),
+                    "generated" => generated = Some(parse_generated_deletions(value.trim_end_matches("**"))?),
                     "files" if !value.trim().is_empty() => files.push(value.trim().to_owned()),
                     _ => {}
                 }
@@ -104,6 +145,7 @@ pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
         return Err("missing Likely changed files list".to_owned());
     }
     let mut listed_files = 0usize;
+    let mut deleted_paths = std::collections::HashSet::new();
     for item in &files {
         let (path, rest) = if let Some(quoted) = item.strip_prefix('`') {
             quoted
@@ -124,11 +166,19 @@ pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
             1
         };
         listed_files = listed_files.checked_add(count).ok_or("file count overflow")?;
+        if rest.trim_start().starts_with("(delete)") {
+            deleted_paths.insert(path);
+        }
     }
+    let generated_deletions = generated
+        .map(|generated| validate_generated_deletions(generated, &deleted_paths))
+        .transpose()?;
     let (file_count, changed_lines) = estimate.ok_or("missing Estimated size: ~N files / ~M changed lines")?;
-    if file_count > 25 || changed_lines > 1_500 {
+    if file_count > 25 || changed_lines > MAX_CHANGED_LINES {
         return Err(format!(
-            "estimated {file_count} files / {changed_lines} changed lines exceeds limit of 25 files / 1,500 changed lines"
+            "estimated {file_count} files / {changed_lines} changed lines exceeds limit of 25 files / 1,500 changed lines \
+             (whole-file deletions of generated lockfiles may be declared separately with \
+             `Generated deletions: ~K lines (<path>, <path>)`, each path also listed under Likely changed files as `(delete)`)"
         ));
     }
     if listed_files > file_count {
@@ -141,6 +191,7 @@ pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
         likely_changed_files: files,
         files: file_count,
         changed_lines,
+        generated_deletions,
     })
 }
 
@@ -153,6 +204,52 @@ fn parse_estimate(value: &str) -> Result<(usize, usize), String> {
         .strip_suffix(" changed lines")
         .ok_or("estimate must include changed lines")?;
     Ok((parse_count(files)?, parse_count(lines)?))
+}
+
+/// Parse `~K lines (<path>, <path>)`; paths may be wrapped in backticks.
+fn parse_generated_deletions(value: &str) -> Result<GeneratedDeletions, String> {
+    const FORMAT: &str = "expected Generated deletions: ~K lines (<path>, <path>)";
+    let (count, paths) = value.trim().split_once('(').ok_or(FORMAT)?;
+    let count = count.trim().strip_suffix("lines").ok_or(FORMAT)?;
+    let paths = paths.trim().strip_suffix(')').ok_or(FORMAT)?;
+    let paths: Vec<String> = paths
+        .split(',')
+        .map(|path| path.trim().trim_matches('`').trim().to_owned())
+        .collect();
+    if paths.iter().any(String::is_empty) {
+        return Err(format!("Generated deletions has an empty path; {FORMAT}"));
+    }
+    Ok(GeneratedDeletions {
+        lines: parse_count(count)?,
+        paths,
+    })
+}
+
+/// Every declared path must be listed under Likely changed files as `(delete)`
+/// and be a known generated lockfile; anything else is rejected by name.
+fn validate_generated_deletions(
+    generated: GeneratedDeletions,
+    deleted_paths: &std::collections::HashSet<&str>,
+) -> Result<GeneratedDeletions, String> {
+    let mut seen = std::collections::HashSet::new();
+    for path in &generated.paths {
+        if !seen.insert(path.as_str()) {
+            return Err(format!("Generated deletions lists {path} more than once"));
+        }
+        if !deleted_paths.contains(path.as_str()) {
+            return Err(format!(
+                "Generated deletions path {path} is not listed under Likely changed files marked (delete)"
+            ));
+        }
+        let basename = path.rsplit('/').next().unwrap_or(path);
+        if !GENERATED_LOCKFILES.contains(&basename) {
+            return Err(format!(
+                "Generated deletions path {path} is not an allowed generated lockfile (allowed basenames: {})",
+                GENERATED_LOCKFILES.join(", ")
+            ));
+        }
+    }
+    Ok(generated)
 }
 
 /// Read the approximate count from a glob's parenthetical, e.g. `(~3 files)`,

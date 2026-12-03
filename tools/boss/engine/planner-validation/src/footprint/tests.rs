@@ -125,3 +125,145 @@ fn glob_parse_error_names_the_unparsed_line() {
     );
     assert!(error.contains("positive integers"), "{error}");
 }
+
+const LOCKFILE_ENTRY: &str = "Scope: in-scope
+Major deliverables:
+1. Retire npm.
+Likely changed files:
+- `package.json`
+- `package-lock.json` (delete)
+- `frontend/package-lock.json` (delete)
+Estimated size: ~3 files / ~550 changed lines
+Generated deletions: ~7851 lines (package-lock.json, frontend/package-lock.json)
+Effort: small";
+
+#[test]
+fn generated_lockfile_deletions_are_reported_separately() {
+    let footprint = parse_task_footprint(LOCKFILE_ENTRY).unwrap();
+    assert_eq!(footprint.changed_lines, 550);
+    let generated = footprint.generated_deletions.as_ref().unwrap();
+    assert_eq!(generated.lines, 7851);
+    assert_eq!(generated.paths, ["package-lock.json", "frontend/package-lock.json"]);
+    assert!(
+        footprint
+            .brief()
+            .contains("Generated deletions: ~7851 lines (package-lock.json, frontend/package-lock.json)")
+    );
+
+    let styled = LOCKFILE_ENTRY.replace(
+        "Generated deletions: ~7851 lines (package-lock.json, frontend/package-lock.json)",
+        "**Generated deletions:** ~7,851 lines (`package-lock.json`, `frontend/package-lock.json`)",
+    );
+    assert_eq!(
+        parse_task_footprint(&styled)
+            .unwrap()
+            .generated_deletions
+            .unwrap()
+            .lines,
+        7851
+    );
+}
+
+#[test]
+fn generated_deletions_still_count_toward_file_limit() {
+    let doc = LOCKFILE_ENTRY.replace("~3 files", "~26 files");
+    assert!(parse_task_footprint(&doc).unwrap_err().contains("exceeds limit"));
+    let doc = LOCKFILE_ENTRY.replace("~3 files", "~2 files");
+    assert!(parse_task_footprint(&doc).unwrap_err().contains("file list covers"));
+}
+
+#[test]
+fn generated_deletions_do_not_excuse_other_lines() {
+    let doc = LOCKFILE_ENTRY.replace("~550 changed", "~1,501 changed");
+    assert!(parse_task_footprint(&doc).unwrap_err().contains("exceeds limit"));
+}
+
+#[test]
+fn generated_deletions_fail_closed_naming_the_path_and_rule() {
+    for (doc, path, rule) in [
+        (
+            LOCKFILE_ENTRY.replace("`frontend/package-lock.json` (delete)", "`frontend/package-lock.json`"),
+            "frontend/package-lock.json",
+            "marked (delete)",
+        ),
+        (
+            LOCKFILE_ENTRY.replace(
+                "`frontend/package-lock.json` (delete)",
+                "`frontend/package-lock.json` (modify)",
+            ),
+            "frontend/package-lock.json",
+            "marked (delete)",
+        ),
+        (
+            LOCKFILE_ENTRY.replace(
+                "(package-lock.json, frontend/package-lock.json)",
+                "(package-lock.json, frontend/package-lock.json, other.json)",
+            ),
+            "other.json",
+            "marked (delete)",
+        ),
+        (
+            LOCKFILE_ENTRY.replace("frontend/package-lock.json", "frontend/data.json"),
+            "frontend/data.json",
+            "allowed generated lockfile",
+        ),
+        (
+            LOCKFILE_ENTRY.replace(
+                "(package-lock.json, frontend",
+                "(package-lock.json, package-lock.json, frontend",
+            ),
+            "package-lock.json",
+            "more than once",
+        ),
+        (
+            LOCKFILE_ENTRY
+                .replace("- `package.json`", "- `package.json` (delete)")
+                .replace("(package-lock.json, frontend", "(package.json, frontend"),
+            "package.json",
+            "allowed generated lockfile",
+        ),
+    ] {
+        let error = parse_task_footprint(&doc).unwrap_err();
+        assert!(error.contains(path) && error.contains(rule), "{path}/{rule}: {error}");
+    }
+}
+
+#[test]
+fn generated_deletions_line_must_be_well_formed_and_unique() {
+    for (doc, reason) in [
+        (
+            LOCKFILE_ENTRY.replace("~7851 lines (", "~7851 ("),
+            "expected Generated deletions",
+        ),
+        (
+            LOCKFILE_ENTRY.replace("~7851 lines", "lots of lines"),
+            "positive integers",
+        ),
+        (
+            LOCKFILE_ENTRY.replace("(package-lock.json, frontend/package-lock.json)", "()"),
+            "empty path",
+        ),
+        (
+            format!("{LOCKFILE_ENTRY}\nGenerated deletions: ~1 lines (yarn.lock)"),
+            "duplicate generated deletions",
+        ),
+    ] {
+        let error = parse_task_footprint(&doc).unwrap_err();
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+}
+
+#[test]
+fn entries_without_generated_deletions_are_unchanged() {
+    let footprint = parse_task_footprint(ENTRY).unwrap();
+    assert_eq!(footprint.generated_deletions, None);
+    assert!(!footprint.brief().contains("Generated deletions"));
+    // A lockfile listed as (delete) without the explicit line still counts nothing special.
+    let doc = LOCKFILE_ENTRY
+        .replace(
+            "Generated deletions: ~7851 lines (package-lock.json, frontend/package-lock.json)\n",
+            "",
+        )
+        .replace("~550", "~8400");
+    assert!(parse_task_footprint(&doc).unwrap_err().contains("exceeds limit"));
+}

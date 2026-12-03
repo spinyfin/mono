@@ -1244,7 +1244,13 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                list and line estimate plausible, including tests, build wiring, and \
                mechanical edits? Flag missing or implausibly low estimates. Entries \
                over 3 major deliverables, 25 files, or 1,500 changed lines must be \
-               split by the design author along capability boundaries before approval.\n\
+               split by the design author along capability boundaries before approval. \
+               The one exception is an optional `Generated deletions: ~K lines (<path>, <path>)` \
+               line for whole-file deletions of generated lockfiles (package-lock.json, \
+               pnpm-lock.yaml, yarn.lock, Cargo.lock, MODULE.bazel.lock, go.sum, poetry.lock, \
+               uv.lock, Gemfile.lock); each path must also be listed under Likely changed files \
+               marked (delete), and K must be left out of the changed-line estimate. Flag any \
+               other use as hiding or understating size.\n\
              \n\
              Do NOT apply the code rubric (correctness, regressions, \
              architecture, tests, edge cases) to this docs-only PR.\n\
