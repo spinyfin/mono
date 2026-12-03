@@ -105,6 +105,10 @@ fn evidence_preserves_each_launch_and_bounds_prompt_reads() {
             |r| r.get(0),
         )
         .unwrap();
+    let StoredLaunchEvidence::Recorded(unpruned) = db.launch_evidence(&execution.id, None, 10).unwrap() else {
+        panic!("missing launch history")
+    };
+    assert!(unpruned.iter().all(|launch| launch.prompt_pruned_at.is_none()));
     assert_eq!(db.prune_launch_prompts(created, 10).unwrap(), 0);
     assert_eq!(db.prune_launch_prompts(created + 100, 10).unwrap(), 2);
     assert_eq!(db.prune_launch_prompts(created + 100, 10).unwrap(), 0);
@@ -113,6 +117,10 @@ fn evidence_preserves_each_launch_and_bounds_prompt_reads() {
         panic!("pruning must keep launch history")
     };
     assert_eq!(kept.len(), 2);
+    assert!(
+        kept.iter()
+            .all(|launch| launch.prompt_pruned_at.as_deref() == Some((created + 100).to_string().as_str()))
+    );
     assert_eq!(kept[1].prompt_bytes, "first prompt\nλ".len() as u64);
     let StoredLaunchEvidence::Recorded(latest) = db.launch_evidence(&execution.id, None, 1).unwrap() else {
         panic!("missing launch")

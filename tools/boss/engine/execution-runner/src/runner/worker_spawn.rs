@@ -1860,7 +1860,7 @@ pub async fn compose_worker_spawn(
                 member,
                 work_item_kind,
                 supervisor_standard_tier,
-                codex_review_sol::model_override(work_db, member, &experiment_arms)?,
+                codex_review_sol::model_override(work_db, member, &experiment_arms, &mut applications)?,
                 &mut applications,
             )?,
             None => resolve_main_pool_spawn_config(

@@ -35,6 +35,7 @@ pub struct LaunchEvidenceSummary {
     pub transport: String,
     pub created_at: String,
     pub prompt_bytes: u64,
+    pub prompt_pruned_at: Option<String>,
     pub arms: Option<String>,
     pub applications: TreatmentApplications,
 }
@@ -135,7 +136,7 @@ impl WorkDb {
         anyhow::ensure!((1..=100).contains(&limit), "launch evidence limit must be 1..=100");
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT id, run_id, driver, model, transport, created_at, prompt_bytes, arms, applications
+            "SELECT id, run_id, driver, model, transport, created_at, prompt_bytes, arms, applications, prompt_pruned_at
              FROM worker_launch_evidence WHERE execution_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![execution_id, before.unwrap_or(i64::MAX), limit], |row| {
@@ -150,6 +151,7 @@ impl WorkDb {
                     prompt_bytes: row.get(6)?,
                     arms: row.get(7)?,
                     applications: BTreeMap::new(),
+                    prompt_pruned_at: row.get(9)?,
                 },
                 row.get::<_, String>(8)?,
             ))

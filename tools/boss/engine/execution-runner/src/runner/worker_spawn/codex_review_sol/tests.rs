@@ -52,14 +52,62 @@ fn batch(
 }
 
 fn resolve(db: &WorkDb, member: &ReviewBatchMember, arms: &ExperimentArmSet) -> crate::effort::SpawnConfig {
-    super::super::resolve_batch_reviewer_spawn(
+    let mut applications = super::super::application::initial(arms);
+    let config = super::super::resolve_batch_reviewer_spawn(
         &crate::driver::DriverRegistry::default(),
         member,
         None,
         false,
-        model_override(db, member, arms).unwrap(),
+        model_override(db, member, arms, &mut applications).unwrap(),
     )
-    .unwrap()
+    .unwrap();
+    let encoded = arms.encode();
+    db.record_launch_evidence(
+        &crate::work::LaunchEvidenceInput::builder()
+            .execution_id(member.execution_id.as_deref().unwrap())
+            .driver(&config.driver)
+            .model(&config.model)
+            .prompt("review prompt")
+            .arms(&encoded)
+            .applications(&applications)
+            .transport("local")
+            .build(),
+    )
+    .unwrap();
+    let crate::work::StoredLaunchEvidence::Recorded(stored) = db
+        .launch_evidence(member.execution_id.as_deref().unwrap(), None, 1)
+        .unwrap()
+    else {
+        panic!("missing launch evidence")
+    };
+    assert_eq!(stored[0].model, config.model);
+    assert_eq!(stored[0].applications, applications);
+    if let Some(arm) = arms.get(CODEX_REVIEW_SOL_EXPERIMENT) {
+        let reason = match arm {
+            ExperimentArm::Control => Some("control"),
+            ExperimentArm::Stopped => Some("stopped"),
+            ExperimentArm::NotApplicable => Some("driver_not_applicable"),
+            ExperimentArm::Treatment => None,
+        };
+        if let Some(reason) = reason {
+            assert_eq!(
+                stored[0].applications[CODEX_REVIEW_SOL_EXPERIMENT],
+                crate::work::TreatmentApplication::NotApplied(reason.into())
+            );
+        }
+    }
+    if arms.is_treated(CODEX_REVIEW_SOL_EXPERIMENT) {
+        let batch = db.review_batch(&member.batch_id).unwrap().unwrap();
+        let expected = if member.role != ReviewBatchMemberRole::CodexReviewer {
+            crate::work::TreatmentApplication::NotApplied("review_role".into())
+        } else if batch.classification.profile == ReviewProfile::Deep {
+            crate::work::TreatmentApplication::NotApplied("review_profile".into())
+        } else {
+            crate::work::TreatmentApplication::Applied
+        };
+        assert_eq!(stored[0].applications[CODEX_REVIEW_SOL_EXPERIMENT], expected);
+    }
+    config
 }
 
 #[test]
@@ -117,6 +165,7 @@ fn other_roles_drivers_and_post_merge_batches_are_untouched() {
     let arms = [(CODEX_REVIEW_SOL_EXPERIMENT, ExperimentArm::Treatment)]
         .into_iter()
         .collect();
+    let mut applications = super::super::application::initial(&arms);
     for role in [
         ReviewBatchMemberRole::Supervisor,
         ReviewBatchMemberRole::PostMergeReviewer,
@@ -125,12 +174,20 @@ fn other_roles_drivers_and_post_merge_batches_are_untouched() {
         ReviewBatchMemberRole::AgyReviewer,
     ] {
         member.role = role;
-        assert_eq!(model_override(&db, &member, &arms).unwrap(), None);
+        assert_eq!(model_override(&db, &member, &arms, &mut applications).unwrap(), None);
+        assert_eq!(
+            applications[CODEX_REVIEW_SOL_EXPERIMENT],
+            crate::work::TreatmentApplication::NotApplied("review_role".into())
+        );
     }
     member.role = ReviewBatchMemberRole::CodexReviewer;
     for driver in ["claude", "grok", "agy"] {
         member.requested_driver = driver.into();
-        assert_eq!(model_override(&db, &member, &arms).unwrap(), None);
+        assert_eq!(model_override(&db, &member, &arms, &mut applications).unwrap(), None);
+        assert_eq!(
+            applications[CODEX_REVIEW_SOL_EXPERIMENT],
+            crate::work::TreatmentApplication::NotApplied("driver".into())
+        );
     }
     member.requested_driver = "codex".into();
     db.connect()
@@ -140,7 +197,11 @@ fn other_roles_drivers_and_post_merge_batches_are_untouched() {
             [&member.batch_id],
         )
         .unwrap();
-    assert_eq!(model_override(&db, &member, &arms).unwrap(), None);
+    assert_eq!(model_override(&db, &member, &arms, &mut applications).unwrap(), None);
+    assert_eq!(
+        applications[CODEX_REVIEW_SOL_EXPERIMENT],
+        crate::work::TreatmentApplication::NotApplied("review_phase".into())
+    );
 }
 
 #[test]
