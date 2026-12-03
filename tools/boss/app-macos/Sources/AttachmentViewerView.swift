@@ -26,10 +26,18 @@ import SwiftUI
 
 enum AttachmentImageCache {
     private struct ThumbnailKey: Hashable {
-        let digest: String
+        let identity: String
         let maxPixelSize: Int
 
-        var cacheKey: NSString { "\(digest)#\(maxPixelSize)" as NSString }
+        var cacheKey: NSString { "\(identity)#\(maxPixelSize)" as NSString }
+
+        static func digest(_ digest: String, maxPixelSize: Int) -> ThumbnailKey {
+            ThumbnailKey(identity: digest, maxPixelSize: maxPixelSize)
+        }
+
+        static func file(_ url: URL, maxPixelSize: Int) -> ThumbnailKey {
+            ThumbnailKey(identity: "path:\(url.standardizedFileURL.path)", maxPixelSize: maxPixelSize)
+        }
     }
 
     /// Full-resolution images are the expensive ones (up to 8 MiB decoded
@@ -68,7 +76,24 @@ enum AttachmentImageCache {
     /// key is stable and collision-free regardless of which row references
     /// the blob.
     static func thumbnail(for attachment: AttachmentVM, maxPixelSize: Int = 80) -> NSImage? {
-        let key = ThumbnailKey(digest: attachment.contentDigest, maxPixelSize: maxPixelSize)
+        thumbnail(at: AttachmentBlobPaths.blobURL(for: attachment), maxPixelSize: maxPixelSize, key: .digest(attachment.contentDigest, maxPixelSize: maxPixelSize))
+    }
+
+    /// A downsampled thumbnail for an on-disk image, cached by file path.
+    /// Used by coordinator-chat chips and sent-message thumbnails, which
+    /// read generation files rather than work-item attachment blobs.
+    static func thumbnail(at url: URL, maxPixelSize: Int = 80) -> NSImage? {
+        thumbnail(at: url, maxPixelSize: maxPixelSize, key: .file(url, maxPixelSize: maxPixelSize))
+    }
+
+    /// The full-resolution image for `attachment`, cached by content
+    /// digest. Used by the detail pane, where a large image is legitimately
+    /// wanted at full size — but only decoded once, not on every re-render.
+    static func fullImage(for attachment: AttachmentVM) -> NSImage? {
+        fullImage(at: AttachmentBlobPaths.blobURL(for: attachment), identity: attachment.contentDigest)
+    }
+
+    private static func thumbnail(at url: URL, maxPixelSize: Int, key: ThumbnailKey) -> NSImage? {
         if let cached = thumbnailCache.object(forKey: key.cacheKey) {
             return cached
         }
@@ -79,7 +104,7 @@ enum AttachmentImageCache {
         }
         lock.unlock()
 
-        let loaded = loadThumbnail(for: attachment, maxPixelSize: maxPixelSize)
+        let loaded = loadThumbnail(at: url, maxPixelSize: maxPixelSize)
 
         if let loaded {
             thumbnailCache.setObject(loaded.image, forKey: key.cacheKey, cost: loaded.cost)
@@ -91,39 +116,34 @@ enum AttachmentImageCache {
         return loaded?.image
     }
 
-    /// The full-resolution image for `attachment`, cached by content
-    /// digest. Used by the detail pane, where a large image is legitimately
-    /// wanted at full size — but only decoded once, not on every re-render.
-    static func fullImage(for attachment: AttachmentVM) -> NSImage? {
-        let digest = attachment.contentDigest
-        let key = digest as NSString
+    private static func fullImage(at url: URL, identity: String) -> NSImage? {
+        let key = identity as NSString
         if let cached = fullImageCache.object(forKey: key) {
             return cached
         }
         lock.lock()
-        if fullImageNegativeCache.contains(digest) {
+        if fullImageNegativeCache.contains(identity) {
             lock.unlock()
             return nil
         }
         lock.unlock()
 
-        let loaded = NSImage(contentsOf: AttachmentBlobPaths.blobURL(for: attachment))
+        let loaded = NSImage(contentsOf: url)
 
         if let loaded {
             fullImageCache.setObject(loaded, forKey: key, cost: imageCost(loaded))
         } else {
             lock.lock()
-            fullImageNegativeCache.insert(digest)
+            fullImageNegativeCache.insert(identity)
             lock.unlock()
         }
         return loaded
     }
 
     private static func loadThumbnail(
-        for attachment: AttachmentVM,
+        at url: URL,
         maxPixelSize: Int
     ) -> (image: NSImage, cost: Int)? {
-        let url = AttachmentBlobPaths.blobURL(for: attachment)
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

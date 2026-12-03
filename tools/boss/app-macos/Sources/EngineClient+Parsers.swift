@@ -901,13 +901,19 @@ extension EngineClient {
         case "sent":
             guard let clientMessageId = payload["client_message_id"] as? String else { return nil }
             return .sent(clientMessageId: clientMessageId)
+        case "attachments_rejected":
+            guard let clientMessageId = payload["client_message_id"] as? String else { return nil }
+            let rawRejections = payload["rejections"] as? [[String: Any]] ?? []
+            let rejections = rawRejections.compactMap(parseCoordinatorChatAttachmentRejection)
+            return .attachmentsRejected(clientMessageId: clientMessageId, rejections: rejections)
         case "cancelled":
             let rawDrafts = payload["returned_to_composer"] as? [[String: Any]] ?? []
             let drafts = rawDrafts.compactMap { entry -> CoordinatorChatReturnedDraft? in
                 guard let text = entry["text"] as? String else { return nil }
                 return CoordinatorChatReturnedDraft(
                     clientMessageId: entry["client_message_id"] as? String,
-                    text: text
+                    text: text,
+                    images: parseCoordinatorChatMessageImages(entry["images"])
                 )
             }
             return .cancelled(returnedToComposer: drafts)
@@ -1029,7 +1035,8 @@ extension EngineClient {
                 text: text,
                 clientMessageId: payload["client_message_id"] as? String,
                 messageId: payload["message_id"] as? String,
-                sender: payload["sender"] as? String
+                sender: payload["sender"] as? String,
+                images: parseCoordinatorChatMessageImages(payload["images"])
             ))
         case "thought":
             guard let text = payload["text"] as? String else { return nil }
@@ -1115,6 +1122,69 @@ extension EngineClient {
             return .usage(usage)
         default:
             return .unknown(rawType: type)
+        }
+    }
+
+    func parseCoordinatorChatMessageImages(_ value: Any?) -> [CoordinatorChatMessageImage] {
+        let raw = value as? [[String: Any]] ?? []
+        return raw.compactMap(parseCoordinatorChatMessageImage)
+    }
+
+    func parseCoordinatorChatMessageImage(_ payload: [String: Any]) -> CoordinatorChatMessageImage? {
+        guard let path = payload["path"] as? String,
+              !path.isEmpty,
+              let mimeType = payload["mime_type"] as? String,
+              !mimeType.isEmpty,
+              let byteLen = parseCoordinatorUInt64(payload["byte_len"])
+        else { return nil }
+        return CoordinatorChatMessageImage(
+            path: path,
+            mimeType: mimeType,
+            filename: payload["filename"] as? String,
+            byteLen: byteLen,
+            pixelWidth: parseCoordinatorInt(payload["pixel_width"]).flatMap { $0 >= 0 ? $0 : nil },
+            pixelHeight: parseCoordinatorInt(payload["pixel_height"]).flatMap { $0 >= 0 ? $0 : nil }
+        )
+    }
+
+    func parseCoordinatorChatAttachmentRejection(_ payload: [String: Any]) -> CoordinatorChatAttachmentRejection? {
+        guard let index = parseCoordinatorInt(payload["attachment_index"]),
+              index >= 0,
+              let reasonPayload = payload["reason"] as? [String: Any]
+        else { return nil }
+        let reason = parseCoordinatorChatAttachmentRejectionReason(reasonPayload) ?? .unknown
+        return CoordinatorChatAttachmentRejection(attachmentIndex: index, reason: reason)
+    }
+
+    func parseCoordinatorChatAttachmentRejectionReason(
+        _ payload: [String: Any]
+    ) -> CoordinatorChatAttachmentRejectionReason? {
+        guard let type = payload["type"] as? String else { return nil }
+        switch type {
+        case "too_many_attachments":
+            guard let maxAttachments = parseCoordinatorInt(payload["max_attachments"]), maxAttachments >= 0 else {
+                return nil
+            }
+            return .tooManyAttachments(maxAttachments: maxAttachments)
+        case "total_too_large":
+            guard let maxBytes = parseCoordinatorUInt64(payload["max_bytes"]) else { return nil }
+            return .totalTooLarge(maxBytes: maxBytes)
+        case "file_access":
+            return .fileAccess
+        case "not_regular_file":
+            return .notRegularFile
+        case "unsupported_format":
+            return .unsupportedFormat
+        case "too_large":
+            guard let maxBytes = parseCoordinatorUInt64(payload["max_bytes"]) else { return nil }
+            return .tooLarge(maxBytes: maxBytes)
+        case "invalid_dimensions":
+            guard let maxDimension = parseCoordinatorInt(payload["max_dimension"]), maxDimension >= 0 else {
+                return nil
+            }
+            return .invalidDimensions(maxDimension: maxDimension)
+        default:
+            return .unknown
         }
     }
 }

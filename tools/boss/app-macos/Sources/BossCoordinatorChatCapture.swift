@@ -7,7 +7,8 @@ import SwiftUI
 ///   brief, coordinator markdown with work-item links and code blocks, generic
 ///   collapsed tool/unknown rows, operator and peer messages, compaction and
 ///   login/error notices, turn boundaries, and a split streaming tail), plus
-///   the status row, a composer draft, and a queued and a failed message.
+///   the status row, a composer draft with image chips (one rejected inline),
+///   a queued and a failed message, and a sent operator thumbnail.
 /// - `--capture-reveal-state=coordinator-chat-failed --capture-to <png>`:
 ///   renders the inline failure state with its "Switch to terminal coordinator"
 ///   action.
@@ -58,6 +59,21 @@ enum BossCoordinatorChatCapture {
                 failureReason: "Claude login required: run `claude login` in a terminal, or verify `claude-agent-acp` is installed."
             )
         } else {
+            let screenshot = writeFixturePNG()
+            if let screenshot,
+               let stored = CoordinatorChatImagePaths.fileURL(
+                   generation: "fixture-gen-1",
+                   relativePath: "images/1-0.image"
+               )
+            {
+                try? FileManager.default.createDirectory(
+                    at: stored.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                if !FileManager.default.fileExists(atPath: stored.path) {
+                    try? FileManager.default.copyItem(at: screenshot, to: stored)
+                }
+            }
             model.loadFixture(
                 items: fixtureItems(),
                 state: CoordinatorChatConnectionState(
@@ -94,13 +110,37 @@ enum BossCoordinatorChatCapture {
             )
             // Input side: one message queued behind the running turn, one that
             // failed, and a draft in the composer.
+            let chipURL = screenshot ?? URL(fileURLWithPath: "/tmp/boss-chat-capture-missing.png")
             model.loadSendFixture(
                 draft: "Also check whether the PR still needs a review before the rebase.",
+                draftAttachments: [
+                    CoordinatorChatDraftAttachment(
+                        id: "chip-ok",
+                        fileURL: chipURL,
+                        filename: "screenshot.png",
+                        isStaged: false
+                    ),
+                    CoordinatorChatDraftAttachment(
+                        id: "chip-rejected",
+                        fileURL: chipURL,
+                        filename: "notes.pdf",
+                        isStaged: false,
+                        rejection: .unsupportedFormat
+                    ),
+                ],
                 outgoing: [
                     CoordinatorChatOutgoingMessage(
                         clientMessageId: "fixture-queued",
                         text: "/compact keep the project notes",
-                        status: .queued
+                        status: .queued,
+                        attachments: screenshot.map {
+                            [CoordinatorChatDraftAttachment(
+                                id: "queued-shot",
+                                fileURL: $0,
+                                filename: "screenshot.png",
+                                isStaged: false
+                            )]
+                        } ?? []
                     ),
                     CoordinatorChatOutgoingMessage(
                         clientMessageId: "fixture-failed",
@@ -113,7 +153,7 @@ enum BossCoordinatorChatCapture {
 
         let size: NSSize = switch scenario {
         case .failed: NSSize(width: 420, height: 420)
-        case .conversation: NSSize(width: 420, height: 920)
+        case .conversation: NSSize(width: 420, height: 1020)
         case .activity: NSSize(width: 420, height: 2000)
         }
         let captureWindow = NSWindow(
@@ -231,7 +271,17 @@ enum BossCoordinatorChatCapture {
                     text: "Summarize what is blocked in P7 and check if T18 needs a rebase.",
                     clientMessageId: "client-1",
                     messageId: nil,
-                    sender: nil
+                    sender: nil,
+                    images: [
+                        CoordinatorChatMessageImage(
+                            path: "images/1-0.image",
+                            mimeType: "image/png",
+                            filename: "screenshot.png",
+                            byteLen: 1200,
+                            pixelWidth: 80,
+                            pixelHeight: 48
+                        ),
+                    ]
                 ))
             ),
             CoordinatorChatItem(
@@ -319,5 +369,30 @@ enum BossCoordinatorChatCapture {
                 ))
             ),
         ]
+    }
+
+    private static func writeFixturePNG() -> URL? {
+        let width = 80
+        let height = 48
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor.systemBlue.setFill()
+        NSBezierPath(rect: NSRect(x: 0, y: 0, width: width, height: height)).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        let image = NSImage(size: NSSize(width: width, height: height))
+        image.addRepresentation(rep)
+        return CoordinatorChatImageStaging.stagePNG(image, filename: "screenshot.png")?.fileURL
     }
 }

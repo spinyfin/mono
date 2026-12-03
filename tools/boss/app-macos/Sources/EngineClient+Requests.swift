@@ -1434,13 +1434,21 @@ extension EngineClient {
     /// Not queued across a disconnect — the chat model resends whatever is
     /// still unacknowledged once the app session registers again.
     @discardableResult
-    func sendCoordinatorChatSend(text: String, clientMessageId: String) -> String? {
-        sendLine([
+    func sendCoordinatorChatSend(
+        text: String,
+        clientMessageId: String,
+        attachments: [CoordinatorChatSendAttachment] = []
+    ) -> String? {
+        var payload: [String: Any] = [
             "type": "coordinator_chat",
             "op": "send",
             "text": text,
             "client_message_id": clientMessageId,
-        ], queueIfDisconnected: false, reportIfDisconnected: false)
+        ]
+        if !attachments.isEmpty {
+            payload["attachments"] = attachments.map { ["path": $0.path] }
+        }
+        return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
     /// Cancel the coordinator's in-flight turn. The engine returns operator

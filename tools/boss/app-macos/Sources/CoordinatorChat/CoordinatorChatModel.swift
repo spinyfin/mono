@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 // MARK: - Wire Vocabulary (mirrors `tools/boss/protocol/src/types/coordinator_chat.rs`)
@@ -103,6 +104,7 @@ struct CoordinatorChatMessageItem: Equatable, Sendable {
     let clientMessageId: String?
     let messageId: String?
     let sender: String?
+    var images: [CoordinatorChatMessageImage] = []
 }
 
 /// A collapsed reasoning / thought block produced by the agent.
@@ -346,6 +348,7 @@ struct CoordinatorChatMessageDelta: Equatable, Sendable {
 struct CoordinatorChatReturnedDraft: Equatable, Sendable {
     let clientMessageId: String?
     let text: String
+    var images: [CoordinatorChatMessageImage] = []
 }
 
 /// Snapshot returned by `CoordinatorChatOperation::Fetch`.
@@ -361,6 +364,8 @@ struct CoordinatorChatFetchOutcome: Equatable, Sendable {
 enum CoordinatorChatOutcome: Equatable, Sendable {
     case backendNotRunning(reason: String)
     case sent(clientMessageId: String)
+    /// No part of the send was queued; indices identify rejected composer chips.
+    case attachmentsRejected(clientMessageId: String, rejections: [CoordinatorChatAttachmentRejection])
     case cancelled(returnedToComposer: [CoordinatorChatReturnedDraft])
     case permissionAnswered(requestId: String)
     case fetch(CoordinatorChatFetchOutcome)
@@ -498,6 +503,8 @@ final class CoordinatorChatModel: ObservableObject {
     /// The composer's text. Held here rather than in the view so it survives
     /// the panel being unmounted while collapsed and app-side reconnects.
     @Published var draft: String = ""
+    /// Images staged in the composer (paste, drop, or a Stop/Edit restore).
+    @Published var draftAttachments: [CoordinatorChatDraftAttachment] = []
     /// Messages sent from this app that the conversation has not yet echoed:
     /// pending, queued, or failed. Delivered messages leave this list and
     /// appear as ordinary operator items.
@@ -529,9 +536,9 @@ final class CoordinatorChatModel: ObservableObject {
     /// Returns the request id of the feature-flag change that starts the
     /// switch (when one was sent) so its error can be routed back here.
     var switchToTerminalCoordinator: () -> String? = { nil }
-    /// Sends `(text, clientMessageId)` to the coordinator; returns the request
-    /// id, or nil when the request could not be written.
-    var sendMessage: (String, String) -> String? = { _, _ in nil }
+    /// Sends `(text, clientMessageId, attachments)` to the coordinator;
+    /// returns the request id, or nil when the request could not be written.
+    var sendMessage: (String, String, [CoordinatorChatSendAttachment]) -> String? = { _, _, _ in nil }
     /// Asks the engine to cancel the in-flight turn; returns the request id.
     var cancelTurn: () -> String? = { nil }
     /// Sends `(permissionRequestId, optionId)` to the coordinator; returns the
@@ -754,7 +761,12 @@ final class CoordinatorChatModel: ObservableObject {
     var canSend: Bool { sendUnavailableReason == nil }
 
     var canSubmitDraft: Bool {
-        canSend && !Self.isBlank(draft)
+        canSend && draftAttachmentLimitMessage == nil && (!Self.isBlank(draft) || !draftAttachments.isEmpty)
+    }
+
+    var draftAttachmentLimitMessage: String? {
+        guard draftAttachments.count > CoordinatorChatImagePaths.maxAttachments else { return nil }
+        return "Too many images (max \(CoordinatorChatImagePaths.maxAttachments)). Remove images before sending."
     }
 
     var statusSummary: CoordinatorChatStatusSummary {
@@ -770,9 +782,31 @@ final class CoordinatorChatModel: ObservableObject {
     /// sending cannot start.
     @discardableResult
     func submitDraft() -> Bool {
-        guard send(text: draft) else { return false }
+        guard send(text: draft, attachments: draftAttachments) else { return false }
         draft = ""
+        draftAttachments = []
         return true
+    }
+
+    /// Adds pasted or dropped images to the composer, up to the engine's
+    /// per-message attachment cap.
+    func addDraftAttachments(from pasteboard: NSPasteboard) {
+        let remaining = CoordinatorChatImagePaths.maxAttachments - draftAttachments.count
+        let added = CoordinatorChatImageStaging.ingest(from: pasteboard, remaining: remaining)
+        guard !added.isEmpty else { return }
+        draftAttachments.append(contentsOf: added)
+    }
+
+    func addDraftAttachments(_ attachments: [CoordinatorChatDraftAttachment]) {
+        let remaining = CoordinatorChatImagePaths.maxAttachments - draftAttachments.count
+        guard remaining > 0 else { return }
+        draftAttachments.append(contentsOf: attachments.prefix(remaining))
+    }
+
+    func removeDraftAttachment(id: String) {
+        guard let index = draftAttachments.firstIndex(where: { $0.id == id }) else { return }
+        let removed = draftAttachments.remove(at: index)
+        CoordinatorChatImageStaging.removeIfStaged([removed])
     }
 
     /// The one send operation, shared by the composer and Ideas "Send to
@@ -781,12 +815,19 @@ final class CoordinatorChatModel: ObservableObject {
     /// The message shows at once as pending. Returns false, leaving no trace,
     /// when the chat backend is not live or the request could not be written.
     @discardableResult
-    func send(text: String) -> Bool {
-        guard canSend, !Self.isBlank(text) else { return false }
+    func send(text: String, attachments: [CoordinatorChatDraftAttachment] = []) -> Bool {
+        guard canSend, attachments.count <= CoordinatorChatImagePaths.maxAttachments,
+              !Self.isBlank(text) || !attachments.isEmpty else { return false }
         let clientMessageId = makeClientMessageId()
         let sendGeneration = awaitingPostReconnectFetch ? nil : generation
-        sendLedger.beginSend(clientMessageId: clientMessageId, text: text, generation: sendGeneration)
-        guard let requestId = sendMessage(text, clientMessageId) else {
+        sendLedger.beginSend(
+            clientMessageId: clientMessageId,
+            text: text,
+            attachments: attachments,
+            generation: sendGeneration
+        )
+        let payload = attachments.map(\.sendAttachment)
+        guard let requestId = sendMessage(text, clientMessageId, payload) else {
             sendLedger.remove(clientMessageId: clientMessageId)
             return false
         }
@@ -818,6 +859,7 @@ final class CoordinatorChatModel: ObservableObject {
         }
         sendLedger.remove(clientMessageId: clientMessageId)
         draft = Self.prependingToDraft(message.text, to: draft)
+        restoreDraftAttachments(message.attachments, clearingRejections: true)
         publishOutgoing()
     }
 
@@ -826,6 +868,7 @@ final class CoordinatorChatModel: ObservableObject {
             return
         }
         sendLedger.remove(clientMessageId: clientMessageId)
+        CoordinatorChatImageStaging.removeIfStaged(message.attachments)
         publishOutgoing()
     }
 
@@ -935,8 +978,14 @@ final class CoordinatorChatModel: ObservableObject {
 
     private func transmit(_ message: CoordinatorChatOutgoingMessage) {
         let sendGeneration = awaitingPostReconnectFetch ? nil : generation
-        sendLedger.beginSend(clientMessageId: message.clientMessageId, text: message.text, generation: sendGeneration)
-        if let requestId = sendMessage(message.text, message.clientMessageId) {
+        sendLedger.beginSend(
+            clientMessageId: message.clientMessageId,
+            text: message.text,
+            attachments: message.attachments,
+            generation: sendGeneration
+        )
+        let payload = message.attachments.map(\.sendAttachment)
+        if let requestId = sendMessage(message.text, message.clientMessageId, payload) {
             sendLedger.bind(requestId: requestId, to: message.clientMessageId)
         } else {
             sendLedger.markFailed(
@@ -991,7 +1040,9 @@ final class CoordinatorChatModel: ObservableObject {
                 delivered.insert(id)
             }
         }
+        let deliveredMessages = sendLedger.messages.filter { delivered.contains($0.clientMessageId) }
         if sendLedger.removeDelivered(clientMessageIds: delivered) {
+            CoordinatorChatImageStaging.removeIfStaged(deliveredMessages.flatMap(\.attachments))
             publishOutgoing()
         }
     }
@@ -1002,12 +1053,74 @@ final class CoordinatorChatModel: ObservableObject {
         pendingStopRecovery = nil
         stopErrorMessage = nil
         guard !drafts.isEmpty else { return }
-        for draft in drafts {
-            sendLedger.removeReturned(draft)
+        var restoredAttachments: [CoordinatorChatDraftAttachment] = []
+        for returnedDraft in drafts {
+            let outgoing = sendLedger.removeReturned(returnedDraft)
+            var restored: [CoordinatorChatDraftAttachment] = []
+            for (index, image) in returnedDraft.images.enumerated() {
+                if var attachment = CoordinatorChatImagePaths.draftAttachment(
+                    from: image,
+                    generation: generation
+                ) {
+                    if let outgoing, outgoing.attachments.indices.contains(index) {
+                        attachment = CoordinatorChatDraftAttachment(
+                            id: attachment.id,
+                            fileURL: attachment.fileURL,
+                            filename: outgoing.attachments[index].filename,
+                            isStaged: false
+                        )
+                    }
+                    restored.append(attachment)
+                }
+            }
+            if restored.isEmpty, let outgoing {
+                restored = outgoing.attachments
+            } else if let outgoing {
+                CoordinatorChatImageStaging.removeIfStaged(outgoing.attachments)
+            }
+            restoredAttachments.append(contentsOf: restored)
         }
         let returned = drafts.map(\.text).joined(separator: "\n\n")
         draft = Self.prependingToDraft(returned, to: draft)
+        restoreDraftAttachments(restoredAttachments, clearingRejections: true)
         publishOutgoing()
+    }
+
+    /// Engine refused the whole send; put the chips back with inline reasons.
+    private func applyAttachmentsRejected(
+        clientMessageId: String,
+        rejections: [CoordinatorChatAttachmentRejection]
+    ) {
+        guard let message = sendLedger.remove(clientMessageId: clientMessageId) else { return }
+        draft = Self.prependingToDraft(message.text, to: draft)
+        var restored = message.attachments
+        var placedRejection = false
+        for rejection in rejections where restored.indices.contains(rejection.attachmentIndex) {
+            restored[rejection.attachmentIndex].rejection = rejection.reason
+            placedRejection = true
+        }
+        if !placedRejection {
+            for index in restored.indices {
+                restored[index].rejection = .unknown
+            }
+        }
+        restoreDraftAttachments(restored, clearingRejections: false)
+        publishOutgoing()
+    }
+
+    private func restoreDraftAttachments(
+        _ attachments: [CoordinatorChatDraftAttachment],
+        clearingRejections: Bool
+    ) {
+        guard !attachments.isEmpty else { return }
+        let restored = clearingRejections
+            ? attachments.map { attachment in
+                var copy = attachment
+                copy.rejection = nil
+                return copy
+            }
+            : attachments
+        draftAttachments = restored + draftAttachments
     }
 
     /// If the socket dropped after Stop was sent and before its response
@@ -1031,15 +1144,18 @@ final class CoordinatorChatModel: ObservableObject {
         guard stopConfirmed else { return }
 
         var returnedTexts: [String] = []
+        var restoredAttachments: [CoordinatorChatDraftAttachment] = []
         for id in recovery.queuedClientMessageIds {
             if let message = sendLedger.message(clientMessageId: id), message.status == .queued {
                 sendLedger.remove(clientMessageId: id)
                 returnedTexts.append(message.text)
+                restoredAttachments.append(contentsOf: message.attachments)
             }
         }
         guard !returnedTexts.isEmpty else { return }
         let returned = returnedTexts.joined(separator: "\n\n")
         draft = Self.prependingToDraft(returned, to: draft)
+        restoreDraftAttachments(restoredAttachments, clearingRejections: true)
         publishOutgoing()
     }
 
@@ -1145,6 +1261,9 @@ final class CoordinatorChatModel: ObservableObject {
             sendLedger.markAccepted(clientMessageId: clientMessageId)
             publishOutgoing()
             return
+        case let .attachmentsRejected(clientMessageId, rejections):
+            applyAttachmentsRejected(clientMessageId: clientMessageId, rejections: rejections)
+            return
         case let .cancelled(returnedToComposer):
             applyCancelled(returned: returnedToComposer)
             return
@@ -1194,7 +1313,7 @@ final class CoordinatorChatModel: ObservableObject {
             needsFollowUpFetch = false
             awaitingPostReconnectFetch = false
             noteBackendNotRunning(reason: reason)
-        case .sent, .cancelled, .permissionAnswered:
+        case .sent, .attachmentsRejected, .cancelled, .permissionAnswered:
             break
         }
     }
@@ -1255,11 +1374,20 @@ final class CoordinatorChatModel: ObservableObject {
 
     /// Populates the composer draft and the in-flight messages for quiet
     /// screenshot captures and unit tests.
-    func loadSendFixture(draft: String, outgoing messages: [CoordinatorChatOutgoingMessage]) {
+    func loadSendFixture(
+        draft: String,
+        draftAttachments: [CoordinatorChatDraftAttachment] = [],
+        outgoing messages: [CoordinatorChatOutgoingMessage]
+    ) {
         self.draft = draft
+        self.draftAttachments = draftAttachments
         sendLedger = CoordinatorChatSendLedger()
         for message in messages {
-            sendLedger.beginSend(clientMessageId: message.clientMessageId, text: message.text)
+            sendLedger.beginSend(
+                clientMessageId: message.clientMessageId,
+                text: message.text,
+                attachments: message.attachments
+            )
             switch message.status {
             case .pending:
                 break
