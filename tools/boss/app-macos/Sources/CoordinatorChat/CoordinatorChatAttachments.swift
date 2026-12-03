@@ -321,7 +321,7 @@ struct CoordinatorChatAttachmentChipStrip: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 8) {
                     ForEach(attachments) { attachment in
-                        CoordinatorChatAttachmentChip(attachment: attachment) {
+                        CoordinatorChatAttachmentChip(attachment: attachment, urls: attachments.map(\.fileURL)) {
                             onRemove(attachment.id)
                         }
                     }
@@ -335,12 +335,13 @@ struct CoordinatorChatAttachmentChipStrip: View {
 
 private struct CoordinatorChatAttachmentChip: View {
     let attachment: CoordinatorChatDraftAttachment
+    let urls: [URL]
     let onRemove: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                CoordinatorChatImageThumbnail(url: attachment.fileURL, slot: 36)
+                CoordinatorChatPreviewThumbnail(url: attachment.fileURL, urls: urls, slot: 36)
                 Text(attachment.filename)
                     .font(.caption)
                     .lineLimit(1)
@@ -388,7 +389,7 @@ struct CoordinatorChatSentImageStrip: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(Array(urls.enumerated()), id: \.offset) { _, url in
-                        CoordinatorChatImageThumbnail(url: url, slot: 48)
+                        CoordinatorChatPreviewThumbnail(url: url, urls: urls)
                     }
                 }
             }

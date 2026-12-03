@@ -52,6 +52,46 @@ final class CoordinatorChatAttachmentTests: XCTestCase {
         ))
     }
 
+    // MARK: - Full-resolution previews
+
+    func testPreviewResolvesStoredBlobAndPreservesFullImageBytes() throws {
+        let root = CoordinatorChatImageStaging.writableRoot().appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stored = try XCTUnwrap(CoordinatorChatImagePaths.fileURL(
+            generation: "test-generation", relativePath: "images/1-0.image", storeRoot: root
+        ))
+        try FileManager.default.createDirectory(at: stored.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let original = try pngData()
+        try original.write(to: stored)
+        var files: CoordinatorChatPreviewFiles? = try XCTUnwrap(CoordinatorChatPreviewFiles(urls: [stored], selected: stored))
+        let preview = try XCTUnwrap(files?.urls.first)
+        XCTAssertEqual(preview.pathExtension, "png")
+        XCTAssertEqual(try Data(contentsOf: preview), original)
+        files = nil
+        XCTAssertFalse(FileManager.default.fileExists(atPath: preview.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stored.path))
+    }
+
+    @MainActor
+    func testClickMissingImageReportsUnavailable() {
+        let missing = CoordinatorChatImageStaging.writableRoot().appendingPathComponent(UUID().uuidString)
+        let preview = CoordinatorChatImagePreview()
+        XCTAssertFalse(preview.open(urls: [missing], selected: missing))
+    }
+
+    func testPreviewSelectsClickedImageAndSkipsMissingNeighbors() throws {
+        let first = try writePNG(named: "preview-first.png")
+        let second = try writePNG(named: "preview-second.png")
+        let missing = first.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        let files = try XCTUnwrap(CoordinatorChatPreviewFiles(urls: [first, missing, second], selected: second))
+        XCTAssertEqual(files.urls.count, 2)
+        XCTAssertEqual(files.selectedIndex, 1)
+        XCTAssertEqual(try Data(contentsOf: files.urls[1]), try Data(contentsOf: second))
+        XCTAssertNil(CoordinatorChatPreviewFiles(urls: [first, missing, second], selected: missing))
+        try FileManager.default.removeItem(at: second)
+        XCTAssertNil(CoordinatorChatPreviewFiles(urls: [first, second], selected: second))
+    }
+
     // MARK: - Image cache
 
     func testThumbnailLoadsFromFilePath() throws {
