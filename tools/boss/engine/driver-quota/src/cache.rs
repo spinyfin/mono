@@ -315,6 +315,7 @@ mod tests {
         async fn probe(&self) -> DriverQuotaOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             DriverQuotaOutcome::Reading(DriverQuotaReading {
+                windows: Vec::new(),
                 used_percent: self.percent,
                 window: DriverQuotaWindow::Weekly,
                 resets_at_epoch_s: None,
@@ -500,6 +501,7 @@ mod tests {
         async fn probe(&self) -> DriverQuotaOutcome {
             self.gate.notified().await;
             DriverQuotaOutcome::Reading(DriverQuotaReading {
+                windows: Vec::new(),
                 used_percent: 9.0,
                 window: DriverQuotaWindow::Weekly,
                 resets_at_epoch_s: None,

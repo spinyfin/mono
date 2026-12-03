@@ -719,13 +719,26 @@ pub(super) async fn handle_get_driver_quota_usage(ctx: Dispatch, req: FrontendRe
             // Each driver's result is pushed as its probe lands; the final
             // snapshot (no pending drivers) closes the request.
             let progress_sink = Arc::clone(&sink);
+            let progress_state = Arc::clone(&server_state);
             let snapshot = quota
                 .snapshot_with_progress(refresh, move |snapshot| {
+                    apply_quota_availability(&progress_state, &snapshot);
                     send_push(&progress_sink, FrontendEvent::DriverQuotaUsageResult { snapshot });
                 })
                 .await;
+            apply_quota_availability(&server_state, &snapshot);
+            server_state.publish_driver_availability_if_changed().await;
             send_push(&sink, FrontendEvent::DriverQuotaUsageResult { snapshot });
         });
+    }
+}
+
+pub(super) fn apply_quota_availability(server_state: &Arc<ServerState>, snapshot: &boss_protocol::DriverQuotaSnapshot) {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    match server_state.work_db.record_quota_snapshot(snapshot, now) {
+        Ok(true) => server_state.execution_coordinator.kick(),
+        Ok(false) => {}
+        Err(err) => tracing::error!(?err, "could not apply provider quota windows to driver availability"),
     }
 }
 

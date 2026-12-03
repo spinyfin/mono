@@ -17,6 +17,214 @@ fn now() -> i64 {
     boss_engine_utils::epoch_time::now_epoch_secs()
 }
 
+fn quota_snapshot(observed: i64, windows: &[(f64, Option<i64>, bool)]) -> boss_protocol::DriverQuotaSnapshot {
+    let windows = windows
+        .iter()
+        .enumerate()
+        .map(|(i, (used, reset, applies))| {
+            boss_protocol::DriverQuotaLimit::builder()
+                .id(i.to_string())
+                .label(format!("window {i}"))
+                .model_group(if *applies {
+                    "Gemini Models"
+                } else {
+                    "Claude and GPT models"
+                })
+                .applies_to_dispatch(*applies)
+                .used_percent(*used)
+                .window(boss_protocol::DriverQuotaWindow::Weekly)
+                .maybe_resets_at_epoch_s(*reset)
+                .source("fixture")
+                .build()
+        })
+        .collect();
+    boss_protocol::DriverQuotaSnapshot {
+        entries: vec![boss_protocol::DriverQuotaEntry {
+            driver: "agy".into(),
+            observed_at_epoch_s: observed,
+            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                windows, 0,
+            )),
+        }],
+        generated_at_epoch_s: Some(observed),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn quota_read_uses_last_applicable_reset_and_preserves_configured_shares() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    let split = boss_protocol::DriverTrafficSplit::new(0, 50, 0, 50);
+    db.set_driver_traffic_split(split).unwrap();
+    let sample = quota_snapshot(
+        observed,
+        &[
+            (100.0, Some(observed + 200), true),
+            (100.0, Some(observed + 100), true),
+            (100.0, Some(observed + 1000), false),
+        ],
+    );
+    assert!(db.record_quota_snapshot(&sample, observed).unwrap());
+    let row = &db.list_driver_exhaustion().unwrap()["agy"];
+    assert_eq!(row.until_epoch_s, observed + 200);
+    assert!(row.provider_message.contains("Gemini Models: window 0"));
+    assert_eq!(row.source, DriverExhaustionSource::QuotaRead);
+    let availability = db.driver_availability().unwrap();
+    assert_eq!(availability.configured, split);
+    assert_eq!(availability.effective.unwrap().claude, 100);
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, &product.id, "quota reading allocation");
+    let exec = create_ready_chore_execution(&db, &task.id);
+    assert_eq!(
+        db.get_execution_driver_decision(&exec.id)
+            .unwrap()
+            .unwrap()
+            .driver
+            .as_deref(),
+        Some("claude")
+    );
+    assert_eq!(db.get_driver_traffic_split().unwrap(), split);
+    db.record_driver_exhaustion("codex", "failed", &quota(Some(observed + 300)), observed)
+        .unwrap();
+    let conn = db.connect().unwrap();
+    let err = available_drivers(&conn, &["agy", "codex"], None).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<DriverAllocationWait>().unwrap().until_epoch_s,
+        observed + 200
+    );
+}
+
+#[test]
+fn healthy_week_does_not_mask_exhausted_five_hour_window_or_unrelated_group() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    let sample = quota_snapshot(
+        observed,
+        &[
+            (26.3, Some(observed + 604800), true),
+            (100.0, Some(observed + 6662), true),
+            (100.0, Some(observed + 700000), false),
+        ],
+    );
+    db.record_quota_snapshot(&sample, observed).unwrap();
+    assert_eq!(
+        db.list_driver_exhaustion().unwrap()["agy"].until_epoch_s,
+        observed + 6662
+    );
+    let healthy = quota_snapshot(
+        observed + 1,
+        &[
+            (26.3, Some(observed + 604800), true),
+            (0.0, Some(observed + 18000), true),
+            (100.0, Some(observed + 700000), false),
+        ],
+    );
+    assert!(db.record_quota_snapshot(&healthy, observed + 1).unwrap());
+    assert!(db.list_driver_exhaustion().unwrap().is_empty());
+}
+
+#[test]
+fn cached_stale_pending_and_failed_readings_neither_extend_nor_clear_holds() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    let sample = quota_snapshot(observed, &[(100.0, None, true)]);
+    let mut pending = sample.clone();
+    pending.pending_drivers.push("agy".into());
+    assert!(!db.record_quota_snapshot(&pending, observed).unwrap());
+    assert!(db.record_quota_snapshot(&sample, observed).unwrap());
+    assert!(!db.record_quota_snapshot(&sample, observed + 100).unwrap());
+    assert!(
+        !db.record_quota_snapshot(&sample, observed + DRIVER_REPROBE_SECS + 1)
+            .unwrap()
+    );
+    assert_eq!(
+        db.list_driver_exhaustion().unwrap()["agy"].until_epoch_s,
+        observed + DRIVER_REPROBE_SECS
+    );
+    let mut failed = sample.clone();
+    failed.entries[0].observed_at_epoch_s += 1;
+    failed.entries[0].outcome = boss_protocol::DriverQuotaOutcome::Unavailable {
+        kind: boss_protocol::DriverQuotaFailureKind::Timeout,
+        reason: "timeout".into(),
+    };
+    assert!(!db.record_quota_snapshot(&failed, observed + 1).unwrap());
+    let stale_healthy = quota_snapshot(observed - DRIVER_REPROBE_SECS - 1, &[(0.0, None, true)]);
+    assert!(!db.record_quota_snapshot(&stale_healthy, observed).unwrap());
+    assert_eq!(
+        db.list_driver_exhaustion().unwrap()["agy"].until_epoch_s,
+        observed + DRIVER_REPROBE_SECS
+    );
+}
+
+#[test]
+fn past_resets_never_become_new_fifteen_minute_holds() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    for i in 0..3 {
+        let sample = quota_snapshot(observed + i, &[(100.0, Some(observed - 1), true)]);
+        assert!(!db.record_quota_snapshot(&sample, observed + i).unwrap());
+    }
+    assert!(db.list_driver_exhaustion().unwrap().is_empty());
+}
+
+#[test]
+fn a_fresh_exhausted_window_revokes_a_probe_reservation() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    db.record_driver_exhaustion("agy", "failed", &quota(None), observed)
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute("UPDATE metadata SET value=json_set(value, '$.agy.probe_execution_id', 'probe') WHERE key='driver_exhaustion'", []).unwrap();
+    }
+    let sample = quota_snapshot(observed, &[(100.0, Some(observed + 3600), true)]);
+    assert!(db.record_quota_snapshot(&sample, observed).unwrap());
+    let row = &db.list_driver_exhaustion().unwrap()["agy"];
+    assert_eq!(row.probe_execution_id, None);
+    let conn = db.connect().unwrap();
+    clear_own_probe(&conn, "agy", "probe").unwrap();
+    assert_eq!(load_exhaustion(&conn).unwrap()["agy"].until_epoch_s, observed + 3600);
+    assert!(
+        available_drivers(&conn, &["agy"], Some("probe"))
+            .unwrap_err()
+            .is::<DriverAllocationWait>()
+    );
+}
+
+#[test]
+fn quota_reads_preserve_failed_request_diagnostics_and_longer_holds() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    db.record_driver_exhaustion("agy", "failed", &quota(Some(observed + 3600)), observed)
+        .unwrap();
+    let short = quota_snapshot(observed, &[(100.0, Some(observed + 600), true)]);
+    assert!(!db.record_quota_snapshot(&short, observed).unwrap());
+    let long = quota_snapshot(observed + 1, &[(100.0, Some(observed + 7200), true)]);
+    assert!(db.record_quota_snapshot(&long, observed + 1).unwrap());
+    let healthy = quota_snapshot(observed + 2, &[(0.0, None, true)]);
+    assert!(!db.record_quota_snapshot(&healthy, observed + 2).unwrap());
+    let row = &db.list_driver_exhaustion().unwrap()["agy"];
+    assert_eq!(row.until_epoch_s, observed + 7200);
+    assert_eq!(row.provider_message, "429: quota exhausted");
+    assert!(matches!(row.source, DriverExhaustionSource::FailedRun { .. }));
+}
+
+#[test]
+fn a_failed_request_without_reset_keeps_the_longer_reset_known_from_a_quota_read() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    let sample = quota_snapshot(observed, &[(100.0, Some(observed + 7200), true)]);
+    db.record_quota_snapshot(&sample, observed).unwrap();
+    db.record_driver_exhaustion("agy", "failed", &quota(None), observed)
+        .unwrap();
+    let row = &db.list_driver_exhaustion().unwrap()["agy"];
+    assert_eq!(row.until_epoch_s, observed + 7200);
+    assert!(row.reset_reported);
+    assert_eq!(row.window_label.as_deref(), Some("Gemini Models: window 0"));
+    assert_eq!(row.provider_message, "429: quota exhausted");
+}
+
 #[test]
 fn exhaustion_renormalizes_without_editing_split_and_probes_once() {
     let (_dir, db) = open_db();

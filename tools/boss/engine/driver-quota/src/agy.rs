@@ -1,10 +1,11 @@
 //! agy 1.5.10 local `/usage` JSON: provider fractions, not token accounting.
-use boss_protocol::{DriverQuotaFailureKind, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow};
+use boss_protocol::{
+    DriverQuotaFailureKind, DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow,
+};
 
 use crate::parse::unavailable;
 
-/// Select Gemini's weekly bucket, never the independent Claude/GPT allowance
-/// or the five-hour burst limit. Boss dispatches Gemini models through agy.
+/// Preserve all reported groups and buckets. Only Gemini gates agy dispatch.
 pub fn parse_usage_json(stdout: &str) -> DriverQuotaOutcome {
     let malformed = || unavailable(DriverQuotaFailureKind::Unparseable, "Unrecognized agy quota output");
     let Ok(payload) = serde_json::from_str::<serde_json::Value>(stdout) else {
@@ -24,40 +25,65 @@ pub fn parse_usage_json(stdout: &str) -> DriverQuotaOutcome {
     let Some(groups) = payload.pointer("/command/data/groups").and_then(|v| v.as_array()) else {
         return malformed();
     };
-    let mut matches = groups
-        .iter()
-        .filter_map(|group| group.get("buckets").and_then(|v| v.as_array()))
-        .flatten()
-        .filter(|bucket| bucket.get("id").and_then(|v| v.as_str()) == Some("gemini-weekly"));
-    let Some(bucket) = matches.next() else {
+    let mut windows = Vec::new();
+    for group in groups {
+        let Some(name) = group.get("name").and_then(|v| v.as_str()) else {
+            return malformed();
+        };
+        let Some(buckets) = group.get("buckets").and_then(|v| v.as_array()) else {
+            return malformed();
+        };
+        for bucket in buckets {
+            let Some(id) = bucket.get("id").and_then(|v| v.as_str()) else {
+                return malformed();
+            };
+            let Some(label) = bucket.get("window").and_then(|v| v.as_str()) else {
+                return malformed();
+            };
+            let window = match label {
+                "weekly" => DriverQuotaWindow::Weekly,
+                "5h" => DriverQuotaWindow::from_minutes(300),
+                _ => DriverQuotaWindow::Other { minutes: 0 },
+            };
+            let Some(remaining) = bucket
+                .get("remaining_fraction")
+                .and_then(|v| v.as_f64())
+                .filter(|r| r.is_finite() && (0.0..=1.0).contains(r))
+            else {
+                return malformed();
+            };
+            let reset = match bucket.get("reset_time") {
+                None => None,
+                Some(value) => match value
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                {
+                    Some(time) => Some(time.timestamp()),
+                    None => return malformed(),
+                },
+            };
+            if windows.iter().any(|w: &DriverQuotaLimit| w.id == id) {
+                return malformed();
+            }
+            windows.push(
+                DriverQuotaLimit::builder()
+                    .id(id)
+                    .label(label)
+                    .model_group(name)
+                    .applies_to_dispatch(id.starts_with("gemini-"))
+                    .used_percent((1.0 - remaining) * 100.0)
+                    .window(window)
+                    .maybe_resets_at_epoch_s(reset)
+                    .source("agy --print /usage")
+                    .build(),
+            );
+        }
+    }
+    if windows.is_empty() {
         return unavailable(DriverQuotaFailureKind::NotReported, "Quota not reported by agy");
-    };
-    if matches.next().is_some() || bucket.get("window").and_then(|v| v.as_str()) != Some("weekly") {
-        return malformed();
     }
-    let Some(remaining) = bucket.get("remaining_fraction").and_then(|v| v.as_f64()) else {
-        return malformed();
-    };
-    if !remaining.is_finite() || !(0.0..=1.0).contains(&remaining) {
-        return malformed();
-    }
-    let reset = match bucket.get("reset_time") {
-        None => None,
-        Some(value) => match value
-            .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        {
-            Some(time) => Some(time.timestamp()),
-            None => return malformed(),
-        },
-    };
-    DriverQuotaOutcome::Reading(DriverQuotaReading {
-        used_percent: (1.0 - remaining) * 100.0,
-        window: DriverQuotaWindow::Weekly,
-        resets_at_epoch_s: reset,
-        resets_at_text: None,
-        source: "agy --print /usage (Gemini weekly)".to_owned(),
-    })
+    let summary = windows.iter().position(|w| w.id == "gemini-weekly").unwrap_or(0);
+    DriverQuotaOutcome::Reading(DriverQuotaReading::from_windows(windows, summary))
 }
 
 #[cfg(test)]
@@ -79,19 +105,20 @@ mod tests {
     }
 
     #[test]
-    fn missing_bucket_is_not_zero_or_another_models_quota() {
+    fn missing_weekly_bucket_preserves_the_five_hour_reading() {
         let mut value = fixture();
         value["command"]["data"]["groups"][0]["buckets"]
             .as_array_mut()
             .unwrap()
             .remove(0);
-        assert!(matches!(
-            parse_usage_json(&value.to_string()),
-            DriverQuotaOutcome::Unavailable {
-                kind: DriverQuotaFailureKind::NotReported,
-                ..
-            }
-        ));
+        let DriverQuotaOutcome::Reading(reading) = parse_usage_json(&value.to_string()) else {
+            panic!("reading")
+        };
+        assert_eq!(reading.windows.len(), 2);
+        assert_eq!(reading.windows[0].id, "gemini-5h");
+        assert_eq!(reading.windows[0].window, DriverQuotaWindow::from_minutes(300));
+        assert!(reading.windows[0].applies_to_dispatch);
+        assert!(!reading.windows[1].applies_to_dispatch);
     }
 
     #[test]
@@ -101,7 +128,7 @@ mod tests {
             ("remaining_fraction", serde_json::json!(1.1)),
             ("remaining_fraction", serde_json::Value::Null),
             ("reset_time", serde_json::json!("secret")),
-            ("window", serde_json::json!("5h")),
+            ("window", serde_json::Value::Null),
         ] {
             let mut payload = fixture();
             payload["command"]["data"]["groups"][0]["buckets"][0][field] = value;

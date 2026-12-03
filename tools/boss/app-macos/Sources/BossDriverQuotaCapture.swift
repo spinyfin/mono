@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Quiet Settings quota fixture, using the captured agy provider reading.
+/// Quiet Settings quota fixture: healthy weekly allowance, exhausted five-hour window.
 @MainActor
 enum BossDriverQuotaCapture {
     private static var window: NSWindow?
@@ -10,14 +10,9 @@ enum BossDriverQuotaCapture {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let model = ChatViewModel(paths: BossEnginePaths.production())
         let now = Int(Date().timeIntervalSince1970)
-        model.driverQuota = DriverQuotaSnapshot(entries: [
-            DriverQuotaEntry(driver: "agy", observedAtEpochS: now, outcome: .reading(DriverQuotaReading(
-                usedPercent: 0.84230303764343, window: .weekly, resetsAtEpochS: 1795567941,
-                source: "agy --print /usage (Gemini weekly)"
-            ))),
-        ], generatedAtEpochS: nil, pendingDrivers: ["claude", "codex", "grok"])
+        model.driverQuota = snapshot(now: now)
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 440),
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 760),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.title = "Boss [agent capture]"
@@ -34,5 +29,28 @@ enum BossDriverQuotaCapture {
                 exit(1)
             }
         }
+    }
+
+    static func snapshot(now: Int) -> DriverQuotaSnapshot {
+        let windows = [
+            limit("gemini-weekly", group: "Gemini Models", used: 26.3, minutes: 10080, reset: now + 604800),
+            limit("gemini-5h", group: "Gemini Models", used: 100, minutes: 300, reset: now + 6662),
+            limit("3p-weekly", group: "Claude and GPT models", used: 0, minutes: 10080, reset: now + 604800),
+            limit("3p-5h", group: "Claude and GPT models", used: 0, minutes: 300, reset: now + 18000),
+        ]
+        return DriverQuotaSnapshot(entries: [
+            DriverQuotaEntry(driver: "agy", observedAtEpochS: now, outcome: .reading(DriverQuotaReading(
+                usedPercent: 26.3, window: .weekly, resetsAtEpochS: now + 604800,
+                source: "agy --print /usage", windows: windows
+            ))),
+        ], generatedAtEpochS: now, pendingDrivers: ["claude", "codex", "grok"])
+    }
+
+    private static func limit(_ id: String, group: String, used: Double, minutes: Int, reset: Int) -> DriverQuotaLimit {
+        DriverQuotaLimit(id: id, label: minutes == 300 ? "5h" : "weekly",
+            modelGroup: group, appliesToDispatch: id.hasPrefix("gemini-"),
+            reading: DriverQuotaReading(usedPercent: used,
+                window: minutes == 10080 ? .weekly : .other(minutes: minutes),
+                resetsAtEpochS: reset, source: "agy --print /usage"))
     }
 }
