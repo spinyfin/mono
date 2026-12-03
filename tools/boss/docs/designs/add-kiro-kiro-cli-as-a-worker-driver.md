@@ -1,7 +1,7 @@
 # Kiro workers: persistent sessions with enforced permissions and measured accounting
 
 - Date: 2026-12-02 (local); trials completed 2026-12-03 UTC.
-- Status: proposed design; no implementation or allocation change.
+- Status: **not qualified; dependent implementation stopped**; no implementation or allocation change.
 - Baseline: repository parent `22da8f18`; local `kiro-cli 3.8.1`.
 - Related design: [Antigravity driver](antigravity-driver-fourth-driver-google-gemini-cli.md).
 
@@ -10,6 +10,19 @@ The central bet is that Kiro's persistent V3 terminal session can meet Boss's li
 ## Verdict
 
 Use a `kiro` driver following Antigravity's isolated per-run environment, guarded initial prompt, hook adapters and durable transcript pattern. Qualify the actual terminal and usage surfaces before implementing that driver. Ship at **0% traffic**, retain existing allocations, and refuse production eligibility until the qualification and end-to-end acceptance requirements below pass. Approval of this design does not certify that Kiro already meets the project's accounting goal.
+
+## Qualification amendment — 2026-12-03
+
+The [qualification report](../investigations/kiro-driver-qualification.md) and [hook, terminal and accounting follow-up](../investigations/kiro-hook-and-accounting-followup.md) supersede the discovery-only evidence below. CLI 3.8.1 / KAS 0.66.145 is an evidence baseline, **not** a production-qualified version. Failure of an outer PreToolUse hook permits an otherwise trusted read; explicit denial and supervised child failures do block. Native ask plus PermissionRequest is a candidate requiring configuration integrity and bounded handling of unanswered approval prompts. Exact provider input/output/cache counters remain unavailable; input-padding credit slopes cannot satisfy token-experiment parity.
+
+All seven dependent implementation scopes remain stopped with automatic dispatch disabled, as recorded at qualification. Merging the investigation does not resume them or enable traffic. Their [revised entry conditions](../investigations/kiro-driver-qualification.md#revised-implementation-entry-conditions) now govern the decomposition below:
+
+- Launcher and host admission require isolated authentication, qualified terminal controls, and failure-safe mediation of every supported capability on named hosts.
+- Progress and transcripts require terminal-created records, generation-safe normal/cancelled boundaries, explicit resume, and replay/containment evidence.
+- Credit persistence requires main/auxiliary provenance and deduplication; usage experiments remain ineligible without exact provider token/cache categories.
+- Model registration keeps the production-qualified version set empty and all existing allocations unchanged; genuine Boss acceptance follows successful qualification and implementation.
+
+Positive qualification and a reviewed design amendment are required before dependent implementation resumes. Production traffic additionally requires completed end-to-end acceptance and enablement by the repo owner. No alternate transport or relaxed accounting requirement is selected by this amendment.
 
 ## Goals
 

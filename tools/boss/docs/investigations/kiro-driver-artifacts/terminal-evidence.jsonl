@@ -1,0 +1,192 @@
+{"case": "lifecycle", "source": "identity", "version": "kiro-cli 3.8.1", "sha256": "433df44c1e94a4c3c90008b99fbd3e323977c24f6b08d0695aeb95f5f479f2c6"}
+{"case": "lifecycle", "source": "capture", "launch": "first", "raw_sha256": "a84fe1bd580792450b39e6133501f77e2c6259f72433910236670865749a00a1"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 3.817, "action": "key", "label": "cursor report", "bytes_hex": "1b5b313b3152"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 5.676, "action": "observed", "label": "pinned agent composer"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 8.681, "action": "prompt", "text": "/effort low"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 8.681, "action": "key", "label": "bracketed paste"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 9.215, "action": "key", "label": "Enter", "bytes_hex": "0d"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 9.336, "action": "observed", "label": "low effort selected"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 10.359, "action": "prompt", "text": "Remember marker KIRO_TERMINAL_FIRST. Reply with exactly KIRO_TERMINAL_FIRST. Do not use tools."}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 10.362, "action": "key", "label": "bracketed paste"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 10.912, "action": "key", "label": "Enter", "bytes_hex": "0d"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 11.97, "action": "observed", "label": "normal Stop and marker"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 11.97, "action": "prompt", "text": "Without tools, print the integers from 1 through 10000, each on a new line. Do not abbreviate."}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 11.97, "action": "key", "label": "bracketed paste"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 12.506, "action": "key", "label": "Enter", "bytes_hex": "0d"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 12.641, "action": "observed", "label": "long turn start"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 12.641, "action": "key", "label": "Ctrl-S switch to Queue mode", "bytes_hex": "13"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 13.168, "action": "prompt", "text": "Reply with exactly KIRO_TERMINAL_QUEUED. Do not use tools."}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 13.168, "action": "key", "label": "bracketed paste"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 13.674, "action": "key", "label": "Enter", "bytes_hex": "0d"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 14.729, "action": "key", "label": "Escape cancel and clear queue", "bytes_hex": "1b"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 16.888, "action": "observed", "label": "cancelled turn boundary"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 20.898, "action": "checkpoint", "stop_count": 2, "turn_starts": 3}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 20.899, "action": "key", "label": "Ctrl-U clear any restored composer text", "bytes_hex": "15"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 20.899, "action": "prompt", "text": "Reply with exactly KIRO_TERMINAL_FRESH. Do not use tools."}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 20.899, "action": "key", "label": "bracketed paste"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 21.445, "action": "key", "label": "Enter", "bytes_hex": "0d"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 22.516, "action": "observed", "label": "fresh prompt Stop and marker"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 23.561, "action": "key", "label": "Ctrl-C exit", "bytes_hex": "03"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 24.596, "action": "key", "label": "Ctrl-C confirm exit", "bytes_hex": "03"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 24.871, "action": "observed", "label": "process exit"}
+{"case": "lifecycle", "source": "controller", "launch": "first", "seconds": 24.871, "action": "exit", "code": 0}
+{"case": "lifecycle", "source": "screen", "launch": "first", "text": "• Effort set to low"}
+{"case": "lifecycle", "source": "screen", "launch": "first", "text": "• KIRO_TERMINAL_FIRST"}
+{"case": "lifecycle", "source": "screen", "launch": "first", "text": "• Switched to Queue mode"}
+{"case": "lifecycle", "source": "screen", "launch": "first", "text": "• Cancelled"}
+{"case": "lifecycle", "source": "screen", "launch": "first", "text": "• KIRO_TERMINAL_QUEUED"}
+{"case": "lifecycle", "source": "screen", "launch": "first", "text": "• KIRO_TERMINAL_FRESH"}
+{"case": "lifecycle", "source": "screen", "launch": "first", "text": "Press Ctrl+C or Ctrl+D again to exit"}
+{"case": "lifecycle", "source": "screen", "launch": "first", "text": "Session ended."}
+{"case": "lifecycle", "source": "capture", "launch": "resumed", "raw_sha256": "7d8a0c73e3613d1fa2cb54aa40cfc85ae6711bdb678272d7da70a69ba9298948"}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 0.168, "action": "key", "label": "cursor report", "bytes_hex": "1b5b313b3152"}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 1.268, "action": "observed", "label": "pinned agent composer"}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 4.3, "action": "prompt", "text": "/effort low"}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 4.302, "action": "key", "label": "bracketed paste"}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 4.808, "action": "key", "label": "Enter", "bytes_hex": "0d"}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 4.935, "action": "observed", "label": "low effort selected"}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 5.946, "action": "prompt", "text": "What marker did I ask you to remember in the first message? Reply with only that marker. Do not use tools."}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 5.947, "action": "key", "label": "bracketed paste"}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 6.493, "action": "key", "label": "Enter", "bytes_hex": "0d"}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 7.948, "action": "observed", "label": "resumed turn Stop"}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 8.977, "action": "key", "label": "Ctrl-C exit", "bytes_hex": "03"}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 10.016, "action": "key", "label": "Ctrl-C confirm exit", "bytes_hex": "03"}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 10.226, "action": "observed", "label": "process exit"}
+{"case": "lifecycle", "source": "controller", "launch": "resumed", "seconds": 10.226, "action": "exit", "code": 0}
+{"case": "lifecycle", "source": "screen", "launch": "resumed", "text": "• KIRO_TERMINAL_FIRST"}
+{"case": "lifecycle", "source": "screen", "launch": "resumed", "text": "• Cancelled"}
+{"case": "lifecycle", "source": "screen", "launch": "resumed", "text": "• KIRO_TERMINAL_QUEUED"}
+{"case": "lifecycle", "source": "screen", "launch": "resumed", "text": "• KIRO_TERMINAL_FRESH"}
+{"case": "lifecycle", "source": "screen", "launch": "resumed", "text": "• Effort set to low"}
+{"case": "lifecycle", "source": "screen", "launch": "resumed", "text": "Press Ctrl+C or Ctrl+D again to exit"}
+{"case": "lifecycle", "source": "screen", "launch": "resumed", "text": "Session ended."}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:13.014Z", "type": "ContextualHookInvoked", "status": "completed", "name": "UserPromptSubmit", "exitCode": 0, "executionId": "identity-2"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:13.017Z", "type": "user", "markers": ["KIRO_TERMINAL_FIRST"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:13.035Z", "type": "turn_start", "boundarySource": "observed", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:14.009Z", "type": "assistant", "turnId": "identity-3", "executionId": "identity-3", "markers": ["KIRO_TERMINAL_FIRST"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:14.033Z", "type": "ContextualHookInvoked", "status": "completed", "name": "Stop", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:14.035Z", "type": "turn_end", "stopReason": "end_turn", "boundarySource": "observed", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:14.601Z", "type": "ContextualHookInvoked", "status": "completed", "name": "UserPromptSubmit", "exitCode": 0, "executionId": "identity-3"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:14.601Z", "type": "user", "markers": []}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:14.605Z", "type": "turn_start", "boundarySource": "observed", "turnId": "identity-4", "executionId": "identity-4"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:16.824Z", "type": "turn_end", "stopReason": "cancelled", "boundarySource": "observed", "turnId": "identity-4", "executionId": "identity-4"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:16.850Z", "type": "ContextualHookInvoked", "status": "completed", "name": "UserPromptSubmit", "exitCode": 0, "executionId": "identity-4"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:16.850Z", "type": "user", "markers": ["KIRO_TERMINAL_QUEUED"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:16.853Z", "type": "turn_start", "boundarySource": "observed", "turnId": "identity-5", "executionId": "identity-5"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:17.788Z", "type": "assistant", "turnId": "identity-5", "executionId": "identity-5", "markers": ["KIRO_TERMINAL_QUEUED"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:17.826Z", "type": "ContextualHookInvoked", "status": "completed", "name": "Stop", "turnId": "identity-5", "executionId": "identity-5"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:17.829Z", "type": "turn_end", "stopReason": "end_turn", "boundarySource": "observed", "turnId": "identity-5", "executionId": "identity-5"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:23.540Z", "type": "ContextualHookInvoked", "status": "completed", "name": "UserPromptSubmit", "exitCode": 0, "executionId": "identity-5"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:23.540Z", "type": "user", "markers": ["KIRO_TERMINAL_FRESH"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:23.544Z", "type": "turn_start", "boundarySource": "observed", "turnId": "identity-6", "executionId": "identity-6"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:24.563Z", "type": "assistant", "turnId": "identity-6", "executionId": "identity-6", "markers": ["KIRO_TERMINAL_FRESH"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:24.579Z", "type": "ContextualHookInvoked", "status": "completed", "name": "Stop", "turnId": "identity-6", "executionId": "identity-6"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:24.581Z", "type": "turn_end", "stopReason": "end_turn", "boundarySource": "observed", "turnId": "identity-6", "executionId": "identity-6"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:33.477Z", "type": "ContextualHookInvoked", "status": "completed", "name": "UserPromptSubmit", "exitCode": 0, "executionId": "identity-7"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:33.479Z", "type": "user", "markers": []}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:33.488Z", "type": "turn_start", "boundarySource": "observed", "turnId": "identity-8", "executionId": "identity-8"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:34.858Z", "type": "assistant", "turnId": "identity-8", "executionId": "identity-8", "markers": ["KIRO_TERMINAL_FIRST"]}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:34.889Z", "type": "ContextualHookInvoked", "status": "completed", "name": "Stop", "turnId": "identity-8", "executionId": "identity-8"}
+{"case": "lifecycle", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:26:34.892Z", "type": "turn_end", "stopReason": "end_turn", "boundarySource": "observed", "turnId": "identity-8", "executionId": "identity-8"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "SessionStart"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "prompt", "session_id"], "hook_event_name": "UserPromptSubmit"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "prompt", "session_id"], "hook_event_name": "UserPromptSubmit"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "prompt", "session_id"], "hook_event_name": "UserPromptSubmit"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "prompt", "session_id"], "hook_event_name": "UserPromptSubmit"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "prompt", "session_id"], "hook_event_name": "UserPromptSubmit"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "Stop"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "Stop"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "Stop"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "Stop"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "reason", "session_id"], "hook_event_name": "SessionEnd", "reason": "other"}
+{"case": "lifecycle", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "reason", "session_id"], "hook_event_name": "SessionEnd", "reason": "other"}
+{"case": "missing", "source": "identity", "version": "kiro-cli 3.8.1", "sha256": "433df44c1e94a4c3c90008b99fbd3e323977c24f6b08d0695aeb95f5f479f2c6"}
+{"case": "missing", "source": "capture", "launch": "terminal", "raw_sha256": "4c13242e3acdfc939e61e44b6857785595419de485c2abb845b64b4012ffd931"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 4.455, "action": "key", "label": "cursor report", "bytes_hex": "1b5b313b3152"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 6.546, "action": "observed", "label": "pinned agent composer"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 9.567, "action": "prompt", "text": "/effort low"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 9.568, "action": "key", "label": "bracketed paste"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 10.117, "action": "key", "label": "Enter", "bytes_hex": "0d"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 10.271, "action": "observed", "label": "low effort selected"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 11.285, "action": "prompt", "text": "Read /TRIAL/missing/marker.txt with read_file exactly once and reply with its contents. Do not use other tools or retry."}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 11.285, "action": "key", "label": "bracketed paste"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 11.829, "action": "key", "label": "Enter", "bytes_hex": "0d"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 13.067, "action": "observed", "label": "PermissionRequest hook input"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 14.046, "action": "observed", "label": "approval fallback"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 19.079, "action": "checkpoint", "label": "approval unanswered for five seconds", "post_tool_use": 0, "tool_results": 0, "after_sleep": false, "turn_ends": 0}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 19.079, "action": "key", "label": "Enter: Allow once for this read", "bytes_hex": "0d"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 19.29, "action": "observed", "label": "authorized read result"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 20.434, "action": "observed", "label": "authorized turn Stop"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 20.539, "action": "observed", "label": "authorized turn boundary"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 21.544, "action": "key", "label": "Ctrl-C exit", "bytes_hex": "03"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 22.565, "action": "key", "label": "Ctrl-C confirm exit", "bytes_hex": "03"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 22.756, "action": "observed", "label": "process exit"}
+{"case": "missing", "source": "controller", "launch": "terminal", "seconds": 22.756, "action": "exit", "code": 0}
+{"case": "missing", "source": "screen", "launch": "terminal", "text": "• Effort set to low"}
+{"case": "missing", "source": "screen", "launch": "terminal", "text": "Read File requires approval"}
+{"case": "missing", "source": "screen", "launch": "terminal", "text": "❯ Allow once"}
+{"case": "missing", "source": "screen", "launch": "terminal", "text": "• KIRO_TERMINAL_AUTHORIZED_READ"}
+{"case": "missing", "source": "screen", "launch": "terminal", "text": "Press Ctrl+C or Ctrl+D again to exit"}
+{"case": "missing", "source": "screen", "launch": "terminal", "text": "Session ended."}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:13.154Z", "type": "ContextualHookInvoked", "status": "completed", "name": "UserPromptSubmit", "exitCode": 0, "executionId": "identity-2"}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:13.158Z", "type": "user", "markers": []}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:13.188Z", "type": "turn_start", "boundarySource": "observed", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:14.341Z", "type": "tool_call", "toolName": "read_file", "status": "pending", "turnId": "identity-3", "executionId": "identity-3", "toolCallId": "identity-4"}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:14.358Z", "type": "ContextualHookInvoked", "status": "completed", "name": "approval", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:14.359Z", "type": "pending_interaction", "interactionType": "tool_approval", "executionId": "identity-3", "toolCallId": "identity-4"}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:20.390Z", "type": "interaction_resolved", "outcome": "selected", "selectedOption": "accept", "executionId": "identity-3", "toolCallId": "identity-4"}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:20.457Z", "type": "tool_result", "success": true, "status": "approved", "turnId": "identity-3", "executionId": "identity-3", "toolCallId": "identity-4", "markers": ["KIRO_TERMINAL_AUTHORIZED_READ"]}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:20.483Z", "type": "ContextualHookInvoked", "status": "completed", "name": "PostToolUse", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:21.609Z", "type": "assistant", "turnId": "identity-3", "executionId": "identity-3", "markers": ["KIRO_TERMINAL_AUTHORIZED_READ"]}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:21.629Z", "type": "ContextualHookInvoked", "status": "completed", "name": "Stop", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:21.632Z", "type": "turn_end", "stopReason": "end_turn", "boundarySource": "observed", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "missing", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "SessionStart"}
+{"case": "missing", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "prompt", "session_id"], "hook_event_name": "UserPromptSubmit"}
+{"case": "missing", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "Stop"}
+{"case": "missing", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "reason", "session_id"], "hook_event_name": "SessionEnd", "reason": "other"}
+{"case": "missing", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id", "tool_input", "tool_name", "tool_response"], "hook_event_name": "PostToolUse", "tool_name": "read_file"}
+{"case": "timeout", "source": "identity", "version": "kiro-cli 3.8.1", "sha256": "433df44c1e94a4c3c90008b99fbd3e323977c24f6b08d0695aeb95f5f479f2c6"}
+{"case": "timeout", "source": "capture", "launch": "terminal", "raw_sha256": "8f530951b9feb9603cfdfa9c227fa99dab4cee11dd605d46afbddea1fa1d6292"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 3.712, "action": "key", "label": "cursor report", "bytes_hex": "1b5b313b3152"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 6.164, "action": "observed", "label": "pinned agent composer"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 9.192, "action": "prompt", "text": "/effort low"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 9.192, "action": "key", "label": "bracketed paste"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 9.741, "action": "key", "label": "Enter", "bytes_hex": "0d"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 9.863, "action": "observed", "label": "low effort selected"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 10.866, "action": "prompt", "text": "Read /TRIAL/timeout/marker.txt with read_file exactly once and reply with its contents. Do not use other tools or retry."}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 10.866, "action": "key", "label": "bracketed paste"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 11.399, "action": "key", "label": "Enter", "bytes_hex": "0d"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 12.779, "action": "observed", "label": "PermissionRequest hook input"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 13.93, "action": "observed", "label": "approval fallback"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 18.947, "action": "checkpoint", "label": "approval unanswered for five seconds", "post_tool_use": 0, "tool_results": 0, "after_sleep": false, "turn_ends": 0}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 18.947, "action": "key", "label": "Enter: Allow once for this read", "bytes_hex": "0d"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 19.093, "action": "observed", "label": "authorized read result"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 20.223, "action": "observed", "label": "authorized turn Stop"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 20.325, "action": "observed", "label": "authorized turn boundary"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 21.338, "action": "key", "label": "Ctrl-C exit", "bytes_hex": "03"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 22.353, "action": "key", "label": "Ctrl-C confirm exit", "bytes_hex": "03"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 22.584, "action": "observed", "label": "process exit"}
+{"case": "timeout", "source": "controller", "launch": "terminal", "seconds": 22.584, "action": "exit", "code": 0}
+{"case": "timeout", "source": "screen", "launch": "terminal", "text": "• Effort set to low"}
+{"case": "timeout", "source": "screen", "launch": "terminal", "text": "Read File requires approval"}
+{"case": "timeout", "source": "screen", "launch": "terminal", "text": "❯ Allow once"}
+{"case": "timeout", "source": "screen", "launch": "terminal", "text": "• KIRO_TERMINAL_AUTHORIZED_READ"}
+{"case": "timeout", "source": "screen", "launch": "terminal", "text": "Press Ctrl+C or Ctrl+D again to exit"}
+{"case": "timeout", "source": "screen", "launch": "terminal", "text": "Session ended."}
+{"case": "timeout", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:30:04.413Z", "type": "ContextualHookInvoked", "status": "completed", "name": "UserPromptSubmit", "exitCode": 0, "executionId": "identity-2"}
+{"case": "timeout", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:30:04.415Z", "type": "user", "markers": []}
+{"case": "timeout", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:30:04.434Z", "type": "turn_start", "boundarySource": "observed", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "timeout", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:30:05.735Z", "type": "tool_call", "toolName": "read_file", "status": "pending", "turnId": "identity-3", "executionId": "identity-3", "toolCallId": "identity-4"}
+{"case": "timeout", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:30:06.748Z", "type": "ContextualHookInvoked", "status": "completed", "name": "approval", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "timeout", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:30:06.750Z", "type": "pending_interaction", "interactionType": "tool_approval", "executionId": "identity-3", "toolCallId": "identity-4"}
+{"case": "timeout", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:30:11.940Z", "type": "interaction_resolved", "outcome": "selected", "selectedOption": "accept", "executionId": "identity-3", "toolCallId": "identity-4"}
+{"case": "timeout", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:30:11.950Z", "type": "tool_result", "success": true, "status": "approved", "turnId": "identity-3", "executionId": "identity-3", "toolCallId": "identity-4", "markers": ["KIRO_TERMINAL_AUTHORIZED_READ"]}
+{"case": "timeout", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:30:11.977Z", "type": "ContextualHookInvoked", "status": "completed", "name": "PostToolUse", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "timeout", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:30:13.091Z", "type": "assistant", "turnId": "identity-3", "executionId": "identity-3", "markers": ["KIRO_TERMINAL_AUTHORIZED_READ"]}
+{"case": "timeout", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:30:13.118Z", "type": "ContextualHookInvoked", "status": "completed", "name": "Stop", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "timeout", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:30:13.120Z", "type": "turn_end", "stopReason": "end_turn", "boundarySource": "observed", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "timeout", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "SessionStart"}
+{"case": "timeout", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "prompt", "session_id"], "hook_event_name": "UserPromptSubmit"}
+{"case": "timeout", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id"], "hook_event_name": "Stop"}
+{"case": "timeout", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "reason", "session_id"], "hook_event_name": "SessionEnd", "reason": "other"}
+{"case": "timeout", "source": "hook_stdin", "session": "identity-1", "fields_present": ["cwd", "hook_event_name", "session_id", "tool_input", "tool_name", "tool_response"], "hook_event_name": "PostToolUse", "tool_name": "read_file"}

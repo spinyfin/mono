@@ -1,0 +1,37 @@
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+package(default_visibility = ["//visibility:private"])
+
+# An explicitly invoked, authenticated qualification tool, never a CI test.
+sh_binary(
+    name = "terminal_probe",
+    srcs = ["terminal_probe.sh"],
+    args = ["$(location :terminal_probe.py)"],
+    data = [
+        "pty_capture.py",
+        "terminal_probe.py",
+    ],
+    tags = ["requires-credentials"],
+)
+
+sh_binary(
+    name = "project_evidence",
+    srcs = ["terminal_probe.sh"],
+    args = ["$(location :project_evidence.py)"],
+    data = ["project_evidence.py"],
+)
+
+sh_test(
+    name = "evidence_test",
+    size = "small",
+    srcs = ["terminal_probe.sh"],
+    args = [
+        "$(location :evidence_test.py)",
+        "$(location :terminal-evidence.jsonl)",
+    ],
+    data = [
+        "evidence_test.py",
+        "terminal-evidence.jsonl",
+    ],
+)
