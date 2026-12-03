@@ -16,7 +16,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
     }
 
     func testLayoutGrowthAndComposerResizeNeverUnpin() {
-        var follow = CoordinatorChatFollowState()
+        let follow = CoordinatorChatFollowState()
         follow.geometryChanged(geometry(600))
         follow.pinToBottom()
         // Send, streamed deltas, tool output, and turn end all grow the document
@@ -30,7 +30,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
     }
 
     func testScrollUpDuringStreamStaysUnpinnedUntilSendOrJump() {
-        var follow = CoordinatorChatFollowState()
+        let follow = CoordinatorChatFollowState()
         follow.geometryChanged(geometry(600))
         follow.phaseChanged(.interacting, geometry: geometry(600))
         follow.geometryChanged(geometry(400))
@@ -49,7 +49,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
     }
 
     func testScrollingDownWhileContentGrowsDoesNotUnpin() {
-        var follow = CoordinatorChatFollowState()
+        let follow = CoordinatorChatFollowState()
         follow.geometryChanged(geometry(600))
         follow.phaseChanged(.interacting, geometry: geometry(600))
         follow.geometryChanged(geometry(600, height: 1200))
@@ -59,7 +59,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
     }
 
     func testExplicitPinSupersedesAnActiveGesture() {
-        var follow = CoordinatorChatFollowState()
+        let follow = CoordinatorChatFollowState()
         follow.geometryChanged(geometry(600))
         follow.phaseChanged(.interacting, geometry: geometry(400))
         XCTAssertFalse(follow.isFollowing)
@@ -70,7 +70,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
     }
 
     func testLayoutDuringGestureAndProgrammaticScrollingDoNotUnpin() {
-        var follow = CoordinatorChatFollowState()
+        let follow = CoordinatorChatFollowState()
         follow.geometryChanged(geometry(600))
         follow.phaseChanged(.interacting, geometry: geometry(600))
         follow.geometryChanged(geometry(700, height: 1200))
@@ -83,7 +83,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
     }
 
     func testScrollingBackToBottomRepinsIncludingFinalPhaseMovement() {
-        var follow = CoordinatorChatFollowState()
+        let follow = CoordinatorChatFollowState()
         follow.geometryChanged(geometry(600))
         follow.phaseChanged(.interacting, geometry: geometry(400))
         XCTAssertFalse(follow.isFollowing)
@@ -119,7 +119,9 @@ final class CoordinatorChatFollowTests: XCTestCase {
 
     private func checkHostedPanel(scrollUp: Bool) throws {
         let fixture = CoordinatorChatFollowFixture()
-        let host = NSHostingView(rootView: CoordinatorChatPanel(model: fixture.model).frame(width: 420, height: 620))
+        let metrics = CoordinatorChatScrollMetrics()
+        let host = NSHostingView(rootView: CoordinatorChatPanel(model: fixture.model, scrollMetrics: metrics)
+            .frame(width: 420, height: 620))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 620),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = host
@@ -143,10 +145,12 @@ final class CoordinatorChatFollowTests: XCTestCase {
             XCTAssertLessThan(scroll.documentVisibleRect.maxY, (scroll.documentView?.frame.height ?? 0) - 100)
         }
         let offset = scroll.documentVisibleRect.minY
+        let commandsBeforeReply = metrics.scrollCommands
         fixture.stream()
         fixture.finish()
         settle(host)
         if scrollUp {
+            XCTAssertEqual(metrics.scrollCommands, commandsBeforeReply)
             XCTAssertEqual(scroll.documentVisibleRect.minY, offset, accuracy: 1)
             fixture.model.draft = "Send again to resume following"
             XCTAssertTrue(fixture.model.submitDraft())
@@ -159,6 +163,53 @@ final class CoordinatorChatFollowTests: XCTestCase {
             settle(host)
         }
         assertAtBottom(scroll)
+    }
+
+    func testLongStaticTranscriptScrollWorkIsBounded() throws {
+        try checkStaticScroll(trackpad: false)
+    }
+
+    func testLongStaticTranscriptTrackpadMomentumWorkIsBounded() throws {
+        try checkStaticScroll(trackpad: true)
+    }
+
+    private func checkStaticScroll(trackpad: Bool) throws {
+        let fixture = CoordinatorChatFollowFixture(historyCount: 300)
+        let metrics = CoordinatorChatScrollMetrics()
+        let host = NSHostingView(rootView: CoordinatorChatPanel(model: fixture.model, scrollMetrics: metrics)
+            .frame(width: 420, height: 620))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 620),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        settle(host)
+        let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+        assertAtBottom(scroll)
+        metrics.bodyEvaluations = 0
+        metrics.geometryCallbacks = 0
+        metrics.stateUpdates = 0
+        metrics.scrollCommands = 0
+        let initialOffset = scroll.documentVisibleRect.minY
+        for index in 0..<60 {
+            if trackpad {
+                // Quartz phase values: began, changed, ended; then momentum
+                // begin, continue, end. Deliver directly to the isolated view.
+                let phase: Int64 = index == 0 ? 1 : (index < 30 ? 2 : (index == 30 ? 4 : 0))
+                let momentum: Int64 = index == 31 ? 1 : (index > 31 ? (index == 59 ? 3 : 2) : 0)
+                try CoordinatorChatFollowFixture.scroll(in: host, pixels: 100, phase: phase, momentum: momentum)
+            } else {
+                try CoordinatorChatFollowFixture.scrollUp(in: host)
+            }
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        settle(host)
+        print("STATIC SCROLL trackpad=\(trackpad): geometry=\(metrics.geometryCallbacks) state=\(metrics.stateUpdates) body=\(metrics.bodyEvaluations) commands=\(metrics.scrollCommands)")
+        XCTAssertLessThan(scroll.documentVisibleRect.minY, initialOffset - 1000)
+        XCTAssertGreaterThan(metrics.geometryCallbacks, 30)
+        XCTAssertEqual(metrics.scrollCommands, 0)
+        XCTAssertLessThanOrEqual(metrics.stateUpdates, trackpad ? 6 : 4)
+        XCTAssertLessThanOrEqual(metrics.bodyEvaluations, 4)
     }
 
     private func settle(_ host: NSView) {
