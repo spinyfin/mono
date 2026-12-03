@@ -158,6 +158,12 @@ fn park_item_on_question(conn: &Connection, execution: &WorkExecution) -> Result
     Ok(false)
 }
 
+enum DeclaredSplitOutcome {
+    Applied,
+    Question,
+    AttentionFiled,
+}
+
 /// Apply a declared over-limit split from the applied `run_done` payload
 /// before the run tries to park on a question that was never stored.
 fn auto_apply_declared_over_limit_split(
@@ -165,7 +171,7 @@ fn auto_apply_declared_over_limit_split(
     tx: &mut rusqlite::Transaction<'_>,
     execution: &WorkExecution,
     execution_id: &str,
-) -> Result<bool> {
+) -> Result<DeclaredSplitOutcome> {
     let declaration: Option<(String, String)> = tx
         .query_row(
             "SELECT id, payload_json FROM worker_proposals
@@ -176,34 +182,34 @@ fn auto_apply_declared_over_limit_split(
         )
         .optional()?;
     let Some((proposal_id, payload_json)) = declaration else {
-        return Ok(false);
+        return Ok(DeclaredSplitOutcome::Question);
     };
     let payload: RunDoneProposalPayload = match serde_json::from_str(&payload_json) {
         Ok(payload) => payload,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(DeclaredSplitOutcome::Question),
     };
     let Some(question) = payload.question.as_ref() else {
-        return Ok(false);
+        return Ok(DeclaredSplitOutcome::Question);
     };
     if question.answer_type.over_limit_split().is_none() {
-        return Ok(false);
+        return Ok(DeclaredSplitOutcome::Question);
     }
     let Some(task) = query_task(tx, &execution.work_item_id)? else {
-        return Ok(false);
+        return Ok(DeclaredSplitOutcome::Question);
     };
     let now = now_string();
     if crate::prerequisite_question::try_auto_apply_over_limit_split(pending, tx, &task, execution_id, question, &now)?
         .is_some()
     {
-        return Ok(true);
+        return Ok(DeclaredSplitOutcome::Applied);
     }
     // Retain a failed split as an answerable question instead of treating the
     // missing question row as a withdrawn declaration.
     if crate::pr_flow::insert_question_with_liveness(tx, execution_id, &proposal_id, question, None)?.is_some() {
-        return Ok(false);
+        return Ok(DeclaredSplitOutcome::Question);
     }
     crate::attentions::worker_questions::create_in_tx(tx, &task, execution_id, question)?;
-    Ok(true)
+    Ok(DeclaredSplitOutcome::AttentionFiled)
 }
 
 /// Move `item_id` to `blocked: awaiting_operator_answer` with `question` as its
@@ -306,12 +312,13 @@ impl WorkDb {
         let mut pending = PendingEvents::new();
         if disposition == ProgressionDisposition::Asked {
             let auto_applied = auto_apply_declared_over_limit_split(&mut pending, &mut tx, &execution, execution_id)?;
-            if auto_applied {
+            if matches!(auto_applied, DeclaredSplitOutcome::Applied) {
                 tx.execute(
                     "UPDATE work_executions SET progression_disposition = ?2 WHERE id = ?1",
                     params![execution_id, ProgressionDisposition::Progressed.as_str()],
                 )?;
-            } else if park_item_on_question(&tx, &execution)? {
+            } else if matches!(auto_applied, DeclaredSplitOutcome::Question) && park_item_on_question(&tx, &execution)?
+            {
                 tx.execute(
                     "UPDATE work_executions SET progression_disposition = ?2 WHERE id = ?1",
                     params![execution_id, ProgressionDisposition::Withdrawn.as_str()],

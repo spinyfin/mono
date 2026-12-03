@@ -831,6 +831,14 @@ impl WorkDb {
         };
         let mut question_attention = None;
         if !auto_applied {
+            if let Some(question) = auto_split {
+                let proposal_id: String = tx.query_row(
+                    "SELECT id FROM worker_proposals WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied' ORDER BY created_at DESC, id DESC LIMIT 1",
+                    [execution_id],
+                    |row| row.get(0),
+                )?;
+                insert_question_with_liveness(&tx, execution_id, &proposal_id, question, None)?;
+            }
             let fallback_question = if let Some(question) = question {
                 let has_open_question = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE execution_id = ?1 AND status = 'open')",
@@ -2883,7 +2891,7 @@ impl WorkDb {
                     file_count_bypass: Some(spec),
                     ..
                 },
-            ) if question.question.answer_type.no_coherent_split().is_none() => {
+            ) if question.question.answer_type.no_authorizes_file_count_bypass() => {
                 let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
                 let block = file_count_bypass_authorization_block(&question.question, spec, &timestamp);
                 let restart = restart_after_answer_from(
