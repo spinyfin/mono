@@ -23,6 +23,11 @@ pub const WAITING_FOR_WORKSPACE_REASON: &str = "Waiting for a workspace";
 /// Worker pool has no free slot this drain pass.
 pub const DISPATCH_WAIT_REASON_POOL_EXHAUSTED: &str = "pool_exhausted";
 
+/// An explicit board start found its pool at the hard cap and is waiting for
+/// the first slot to free. Distinct from [`DISPATCH_WAIT_REASON_POOL_EXHAUSTED`]:
+/// that is the same capacity wait for ordinary auto-dispatched rows.
+pub const DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED: &str = "explicit_start_queued";
+
 /// Global dispatch pause is holding this ready row.
 pub const DISPATCH_WAIT_REASON_DISPATCH_PAUSED: &str = "dispatch_paused";
 
@@ -218,6 +223,7 @@ pub const DISPATCH_WAIT_REASON_CODES: &[(&str, &str)] = &[
         "its worker stopped; waiting for a person",
     ),
     (DISPATCH_WAIT_REASON_POOL_EXHAUSTED, "worker pool full"),
+    (DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED, "waiting for a worker slot"),
     (DISPATCH_WAIT_REASON_DISPATCH_PAUSED, "dispatch paused"),
     (DISPATCH_WAIT_REASON_AUTOMATION_PAUSED, "automation paused"),
     (DISPATCH_WAIT_REASON_FOCUS_MODE, "outside the dispatch focus set"),
@@ -428,6 +434,7 @@ pub fn is_capacity_wait_reason(reason: &str) -> bool {
         reason,
         WAITING_FOR_WORKSPACE_REASON
             | DISPATCH_WAIT_REASON_POOL_EXHAUSTED
+            | DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED
             | DISPATCH_WAIT_REASON_DISPATCH_PAUSED
             | DISPATCH_WAIT_REASON_AUTOMATION_PAUSED
             | DISPATCH_WAIT_REASON_FOCUS_MODE
@@ -472,6 +479,7 @@ mod tests {
             interactive_cap_wait_reason(8, 0),
             interactive_cap_wait_reason(6, 2),
             DISPATCH_WAIT_REASON_POOL_EXHAUSTED.to_owned(),
+            DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED.to_owned(),
             DISPATCH_WAIT_REASON_DISPATCH_PAUSED.to_owned(),
             DISPATCH_WAIT_REASON_AUTOMATION_PAUSED.to_owned(),
             DISPATCH_WAIT_REASON_FOCUS_MODE.to_owned(),

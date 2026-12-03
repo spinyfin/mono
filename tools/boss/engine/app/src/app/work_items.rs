@@ -1339,8 +1339,11 @@ pub(super) async fn apply_work_item_patch_from(
                     } else if let Some(outcome) = board_launch {
                         launched_now = outcome.launched;
                         claimed_past_pause = pause_bypass.is_some() && outcome.launched;
-                        let reason = (!outcome.launched).then(|| format!("an execution already owns the dispatch slot for this work item (id={}, status={:?}); nothing was launched", outcome.execution.id, outcome.execution.status));
-                        (Some(outcome.execution.id), outcome.launched, reason)
+                        // A start queued for the next free slot created the
+                        // row it will run: that is a dispatch, held like any
+                        // other `ready` row, not a skipped one.
+                        let reason = (!outcome.launched && !outcome.queued).then(|| format!("an execution already owns the dispatch slot for this work item (id={}, status={:?}); nothing was launched", outcome.execution.id, outcome.execution.status));
+                        (Some(outcome.execution.id), outcome.launched || outcome.queued, reason)
                     } else if needs_dispatch {
                         let live_states = server_state.live_worker_states.clone();
                         let dispatch_input = RequestExecutionInput::builder()

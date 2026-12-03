@@ -1025,6 +1025,18 @@ impl ExecutionCoordinator {
                 HashSet::new()
             }
         };
+        // An explicit start that found its pool at the hard cap waits for the
+        // first slot to free, not for the interactive cap it would have
+        // skipped had a slot been free. A dispatch pause still holds it.
+        // Recorded launch intent already places the row inside any focus set,
+        // so focus does not hold it.
+        let explicit_start_queued_ids =
+            self.work_db
+                .explicit_start_queued_ready_execution_ids()
+                .unwrap_or_else(|err| {
+                    tracing::warn!(?err, "failed to list queued explicit starts — treating none as queued");
+                    HashSet::new()
+                });
 
         // Queue-level depth/oldest-wait gauges, sampled here (before the
         // pause gate and any filtering below) so they reflect the true
@@ -1395,7 +1407,7 @@ impl ExecutionCoordinator {
             if is_review && review_pool_exhausted {
                 changed_waits.extend(self.record_dispatch_wait_reason(
                     &execution,
-                    DISPATCH_WAIT_REASON_POOL_EXHAUSTED,
+                    pool_exhausted_wait_reason(&explicit_start_queued_ids, &execution.id),
                     None,
                 ));
                 continue;
@@ -1403,7 +1415,7 @@ impl ExecutionCoordinator {
             if is_progression && progression_pool_exhausted {
                 changed_waits.extend(self.record_dispatch_wait_reason(
                     &execution,
-                    DISPATCH_WAIT_REASON_POOL_EXHAUSTED,
+                    pool_exhausted_wait_reason(&explicit_start_queued_ids, &execution.id),
                     None,
                 ));
                 continue;
@@ -1411,7 +1423,7 @@ impl ExecutionCoordinator {
             if is_main && main_pool_exhausted {
                 changed_waits.extend(self.record_dispatch_wait_reason(
                     &execution,
-                    DISPATCH_WAIT_REASON_POOL_EXHAUSTED,
+                    pool_exhausted_wait_reason(&explicit_start_queued_ids, &execution.id),
                     None,
                 ));
                 continue;
@@ -1460,6 +1472,7 @@ impl ExecutionCoordinator {
             };
             let capped = !is_critical
                 && !is_operator_forced
+                && !explicit_start_queued_ids.contains(&execution.id)
                 && occupancy_at_cap_check.is_some_and(|occ| occ.working >= self.max_concurrent_interactive_workers());
 
             if capped {
@@ -1952,7 +1965,7 @@ impl ExecutionCoordinator {
                     .await;
                 changed_waits.extend(self.record_dispatch_wait_reason(
                     &execution,
-                    DISPATCH_WAIT_REASON_POOL_EXHAUSTED,
+                    pool_exhausted_wait_reason(&explicit_start_queued_ids, &execution.id),
                     None,
                 ));
 
@@ -2035,7 +2048,7 @@ impl ExecutionCoordinator {
                     .await;
                 changed_waits.extend(self.record_dispatch_wait_reason(
                     &execution,
-                    DISPATCH_WAIT_REASON_POOL_EXHAUSTED,
+                    pool_exhausted_wait_reason(&explicit_start_queued_ids, &execution.id),
                     None,
                 ));
 
@@ -2779,6 +2792,18 @@ impl ExecutionCoordinator {
                 );
             }
         }
+    }
+}
+
+/// A full pool holds an ordinary ready row as `pool_exhausted`. A row the
+/// board already queued as an explicit start keeps `explicit_start_queued`
+/// so its card says it is waiting for a worker slot rather than "worker
+/// pool full".
+fn pool_exhausted_wait_reason(explicit_start_queued_ids: &HashSet<String>, execution_id: &str) -> &'static str {
+    if explicit_start_queued_ids.contains(execution_id) {
+        DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED
+    } else {
+        DISPATCH_WAIT_REASON_POOL_EXHAUSTED
     }
 }
 

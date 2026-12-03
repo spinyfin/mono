@@ -453,6 +453,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: dispatch_focus::migrate_explicit_launch,
         },
         Migration {
+            id: explicit_start_queue::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: explicit_start_queue::migrate,
+        },
+        Migration {
             id: finding_confirmation::MIGRATION_ID.into(),
             legacy_version: None,
             apply: finding_confirmation::migrate,

@@ -6,6 +6,7 @@ use super::*;
 use crate::app::projects::handle_reorder_project_tasks;
 use crate::app::work_items::{handle_move_work_item_on_board, handle_update_work_item};
 use boss_engine_runtime::test_support::{create_test_chore_manual, create_test_product_with_repo};
+use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED;
 use boss_protocol::{
     BoardColumn, BoardDropTarget, BoardRefusalAction, BoardRefusalCode, FrontendRequest, TaskStatus, WorkItem,
     WorkItemPatch,
@@ -478,51 +479,140 @@ async fn board_drag_on_bounced_todo_with_pr_restores_in_review_and_starts_review
     );
 }
 
+/// A bounced review card with a churn-guard stop on it and a review pool
+/// with every slot it can ever have in use. `reuse` leaves a reviewer
+/// execution already queued for the card.
+async fn bounced_review_with_a_full_review_pool(
+    reuse: bool,
+) -> (Arc<ServerState>, tempfile::TempDir, boss_protocol::Task) {
+    let (state, dir) = state_with_pr_state(boss_work_db::PrOpenState::Open);
+    let product = create_test_product_with_repo(&state.work_db, "ReviewFull", Some("git@example.com:board/review.git"));
+    let chore = create_test_chore_manual(&state.work_db, product.id, "interrupted review");
+    bind_pr(&state, &chore.id, Some("todo"));
+    if reuse {
+        state
+            .work_db
+            .request_pr_review(
+                &chore.id,
+                &boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open),
+            )
+            .unwrap();
+    }
+
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET autostart = 0, dispatch_failed_reason = 'no_eligible_host',
+     dispatch_failed_error = 'unavailable', dispatch_failed_at = '1000' WHERE id = ?1",
+            [&chore.id],
+        )
+        .unwrap();
+    state.work_db.file_churn_guard_parked_attention(
+        &chore.id,
+        "review_recovery",
+        1,
+        &[],
+        "terminal reviewer executions",
+    );
+    let pool = state.execution_coordinator.review_worker_pool();
+    let mut count = 0;
+    while pool
+        .claim_worker_force(&format!("occupied-review-{count}"), None)
+        .await
+        .is_some()
+    {
+        count += 1;
+    }
+    assert_eq!(pool.capacity().await, pool.hard_cap());
+    (state, dir, chore)
+}
+
+/// The owner restarts a review card the churn guard stopped while every
+/// review slot is busy. The start is not dropped: the card leaves Backlog,
+/// the guard's stop is lifted, and one reviewer execution waits for a slot.
+/// Nothing is created only to be cancelled.
+#[tokio::test]
+async fn bounced_review_at_a_full_pool_queues_and_lifts_the_churn_guard_stop() {
+    for reuse in [false, true] {
+        let (state, _dir, chore) = bounced_review_with_a_full_review_pool(reuse).await;
+        let sink = make_session_sink();
+        handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+        let FrontendEvent::WorkItemUpdated {
+            item: WorkItem::Chore(after),
+        } = sole_response(&sink).await
+        else {
+            panic!("expected the start to be accepted and queued")
+        };
+        assert_eq!(after.status, TaskStatus::InReview);
+        assert!(after.dispatch_failed_reason.is_none(), "the stop must be lifted");
+        assert!(after.dispatch_failed_error.is_none());
+
+        // The kicked queue pass may hold the row briefly before it finds the
+        // pool full and puts it back.
+        let mut executions = state.work_db.list_executions(Some(&chore.id)).unwrap();
+        for _ in 0..200 {
+            if executions
+                .iter()
+                .all(|e| e.status == boss_protocol::ExecutionStatus::Ready)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            executions = state.work_db.list_executions(Some(&chore.id)).unwrap();
+        }
+        assert_eq!(executions.len(), 1, "no throwaway execution: {executions:#?}");
+        assert_eq!(executions[0].status, boss_protocol::ExecutionStatus::Ready);
+        assert_eq!(
+            executions[0].dispatch_wait_reason.as_deref(),
+            Some(DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED)
+        );
+
+        // A review slot frees and the queued reviewer takes it.
+        let pool = state.execution_coordinator.review_worker_pool();
+        let claim = pool
+            .claims()
+            .await
+            .into_iter()
+            .find(|claim| claim.execution_id == "occupied-review-0")
+            .expect("the occupant holds a slot");
+        assert!(
+            pool.release_worker_if_execution(&claim.worker_id, "occupied-review-0", None)
+                .await
+        );
+        let _ = state.execution_coordinator.drain_ready_queue_for_test().await;
+        let mut status = state.work_db.get_execution(&executions[0].id).unwrap().status;
+        for _ in 0..200 {
+            if status != boss_protocol::ExecutionStatus::Ready {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            status = state.work_db.get_execution(&executions[0].id).unwrap().status;
+        }
+        assert_ne!(
+            status,
+            boss_protocol::ExecutionStatus::Ready,
+            "the queued reviewer must leave the queue once a slot frees"
+        );
+    }
+}
+
+/// When the pool is full and the start cannot be queued either, the move is
+/// refused and everything the card carried is preserved.
 #[tokio::test]
 async fn bounced_review_full_pool_refusal_preserves_status_and_failure_fields() {
     for reuse in [false, true] {
-        let (state, _dir) = state_with_pr_state(boss_work_db::PrOpenState::Open);
-        let product =
-            create_test_product_with_repo(&state.work_db, "ReviewFull", Some("git@example.com:board/review.git"));
-        let chore = create_test_chore_manual(&state.work_db, product.id, "interrupted review");
-        bind_pr(&state, &chore.id, Some("todo"));
-        if reuse {
-            state
-                .work_db
-                .request_pr_review(
-                    &chore.id,
-                    &boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open),
-                )
-                .unwrap();
-        }
-
+        let (state, _dir, chore) = bounced_review_with_a_full_review_pool(reuse).await;
         state
             .work_db
             .connect()
             .unwrap()
-            .execute(
-                "UPDATE tasks SET autostart = 0, dispatch_failed_reason = 'no_eligible_host',
-         dispatch_failed_error = 'unavailable', dispatch_failed_at = '1000' WHERE id = ?1",
-                [&chore.id],
+            .execute_batch(
+                "CREATE TRIGGER refuse_queue BEFORE UPDATE OF explicit_start_queued ON work_executions
+             BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END;",
             )
             .unwrap();
-        state.work_db.file_churn_guard_parked_attention(
-            &chore.id,
-            "review_recovery",
-            1,
-            &[],
-            "terminal reviewer executions",
-        );
-        let pool = state.execution_coordinator.review_worker_pool();
-        let mut count = 0;
-        while pool
-            .claim_worker_force(&format!("occupied-review-{count}"), None)
-            .await
-            .is_some()
-        {
-            count += 1;
-        }
-        assert_eq!(pool.capacity().await, pool.hard_cap());
         let sink = make_session_sink();
         handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
         assert!(matches!(

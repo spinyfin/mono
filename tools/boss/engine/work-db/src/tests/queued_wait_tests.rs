@@ -146,6 +146,7 @@ fn every_waiting_state_yields_a_named_reason() {
     // Every hold the scheduler records under a code.
     for hold in [
         DISPATCH_WAIT_REASON_POOL_EXHAUSTED,
+        DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED,
         DISPATCH_WAIT_REASON_DISPATCH_PAUSED,
         DISPATCH_WAIT_REASON_AUTOMATION_PAUSED,
         DISPATCH_WAIT_REASON_FOCUS_MODE,
