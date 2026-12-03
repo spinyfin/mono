@@ -240,13 +240,31 @@ pub fn spawn_loop(
     feature_flags: Arc<crate::feature_flags::FeatureFlagsStore>,
     launch_backoff: Arc<LaunchBackoffSignal>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_loop_with_host_probe(
+        work_db,
+        settings,
+        kick_fn,
+        feature_flags,
+        launch_backoff,
+        Arc::new(|_, _| Box::pin(async { Err(crate::progression_network_gate::HostProbeFailure::Unavailable) })),
+    )
+}
+
+pub fn spawn_loop_with_host_probe(
+    work_db: Arc<WorkDb>,
+    settings: ProgressionSettings,
+    kick_fn: Arc<dyn Fn() + Send + Sync>,
+    feature_flags: Arc<crate::feature_flags::FeatureFlagsStore>,
+    launch_backoff: Arc<LaunchBackoffSignal>,
+    host_probe: crate::progression_network_gate::HostProbe,
+) -> tokio::task::JoinHandle<()> {
     spawn_loop_with_gate(
         work_db,
         settings,
         kick_fn,
         feature_flags,
         launch_backoff,
-        Arc::new(NetworkGate::<SystemProber>::system()),
+        Arc::new(NetworkGate::<SystemProber>::system().with_host_probe(host_probe)),
     )
 }
 

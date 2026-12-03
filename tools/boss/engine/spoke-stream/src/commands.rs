@@ -122,6 +122,7 @@ pub(crate) fn supported(command: &Command, selection: &boss_protocol_spoke::nego
             .iter()
             .all(|feature| selection.revision(&feature.name) == Some(feature.revision)),
         Some(command::Body::Capture(_)) => selection.has(feature::PANE_CAPTURE),
+        Some(command::Body::NetworkProbe(_)) => selection.revision(feature::NETWORK_PROBE) == Some(1),
         Some(command::Body::Upgrade(_)) => selection.has(feature::UPGRADE),
         Some(command::Body::Workspace(_)) if reset_release(command) => {
             selection.revision(feature::WORKSPACE_RESET_RELEASE) == Some(1)

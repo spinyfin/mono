@@ -1867,6 +1867,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "boss-engine-driver",
+ "boss-engine-network-verification",
  "boss-engine-stdout-progress",
  "boss-host-enrollment",
  "boss-host-execution",

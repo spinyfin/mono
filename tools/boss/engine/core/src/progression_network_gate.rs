@@ -74,18 +74,24 @@
 //!
 //! ## What is not verified
 //!
-//! Work that ran on another host is not probed: the engine has no bounded
-//! probe to run there, and a probe from this machine would say nothing about
-//! that one. Such work stays unverified, with repair and restart verbs refused.
+//! Work that ran on another host is probed on that host through the authenticated
+//! command stream when the spoke advertises the probe contract. An unavailable or
+//! older spoke releases the item as unverified so an agent can investigate. The
+//! hub's Bazel configuration never stands in for a remote workspace's
+//! configuration. Otherwise a probe from this machine would say nothing about
+//! that host.
 //! Local endpoints (loopback, link-local) that are not the build's configured
 //! service are instead cleared: a service the work started itself says nothing
 //! about the network. A configured loopback executor is probed for local work.
 //! Generic transport failures with no endpoint are also cleared. Service-class
 //! failures without an endpoint, ambiguous endpoints, and probes that cannot
-//! verify recovery stay unverified. A failed required check ran on a CI machine
-//! and is not this gate's business either.
+//! verify recovery stay unverified, with repair and restart verbs refused. A
+//! failed required check ran on a CI machine and is not this gate's business
+//! either.
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use bazel_support::{logical_bazelrc_lines, shell_split};
@@ -147,9 +153,41 @@ impl Default for NetworkGateConfig {
 /// that named none. `None` when they cannot be established faithfully.
 pub type RemoteEndpointSource = Arc<dyn Fn(Option<&str>, &str) -> Option<BazelRemoteEndpoints> + Send + Sync>;
 
-/// The gate. Generic over the prober so every decision is testable without a
-/// network.
+#[derive(Debug, Clone)]
+pub enum HostProbeFailure {
+    Invalid(String),
+    Unavailable,
+}
+
+impl HostProbeFailure {
+    fn evidence(&self) -> String {
+        match self {
+            Self::Invalid(reason) => format!("Host probe unsupported or invalid: {reason}."),
+            Self::Unavailable => {
+                "Host probe unavailable after one bounded attempt; releasing for agent investigation.".into()
+            }
+        }
+    }
+}
+
+/// Probe a bounded batch on a remote host, distinguishing invalid and unavailable results.
+pub type HostProbe = Arc<
+    dyn Fn(String, Vec<Endpoint>) -> Pin<Box<dyn Future<Output = Result<Vec<EndpointProbe>, HostProbeFailure>> + Send>>
+        + Send
+        + Sync,
+>;
+
+fn default_host_probe() -> HostProbe {
+    Arc::new(|_, _| Box::pin(async { Err(HostProbeFailure::Unavailable) }))
+}
+
+/// The gate, with injectable local and remote probers for deterministic tests.
+#[derive(bon::Builder)]
 pub struct NetworkGate<P> {
+    #[builder(default = default_host_probe())]
+    host_probe: HostProbe,
+    #[builder(default)]
+    unavailable: std::sync::Mutex<HashMap<(String, String), (i64, HostProbeFailure)>>,
     prober: Arc<P>,
     pr_checker: Arc<dyn PrStateChecker>,
     config: NetworkGateConfig,
@@ -213,20 +251,17 @@ struct Suspect {
 }
 
 impl Suspect {
-    /// Ran on this machine and names an endpoint a probe from here can check.
+    /// Names an endpoint a probe on the original worker host can check.
     fn probeable_endpoint(&self) -> Option<&Endpoint> {
-        (self.evidence.host_id == boss_protocol::LOCAL_HOST_ID
-            && !self.local_endpoint
-            && !self.custom_tls
-            && !self.custom_auth)
+        (!self.local_endpoint && !self.custom_tls && !self.custom_auth)
             .then_some(self.endpoint.as_ref())
             .flatten()
     }
 }
 
-/// The probes one pass has in hand, by endpoint and request fingerprint. `None` marks a request
+/// The probes one pass has in hand, by host and request fingerprint. `None` marks a request
 /// this pass could not probe (no stored result and no room for a fresh one).
-type ProbeBook = HashMap<String, Option<EndpointProbe>>;
+type ProbeBook = HashMap<(String, String), Option<EndpointProbe>>;
 
 // Transport and outage identity remains endpoint-wide. Application evidence
 // is reusable only for the same effective request, without storing secrets.
@@ -302,11 +337,19 @@ impl<P: Prober + 'static> NetworkGate<P> {
         remote_endpoints: RemoteEndpointSource,
     ) -> Self {
         Self {
+            host_probe: default_host_probe(),
+            unavailable: std::sync::Mutex::new(HashMap::new()),
             prober: Arc::new(prober),
             pr_checker,
             config,
             remote_endpoints,
         }
+    }
+
+    /// Route non-local probes to the authenticated worker host.
+    pub fn with_host_probe(mut self, probe: HostProbe) -> Self {
+        self.host_probe = probe;
+        self
     }
 
     /// Run the gate for one sweep pass at `now` (epoch seconds). An error
@@ -318,36 +361,43 @@ impl<P: Prober + 'static> NetworkGate<P> {
 
         let mut book = ProbeBook::new();
         let mut fresh_probes = 0usize;
-        let local = |suspect: &&Suspect| suspect.evidence.host_id == boss_protocol::LOCAL_HOST_ID;
-        let named: Vec<(&Endpoint, &ProbeOptions)> = suspects
+        let named: Vec<(&str, &Endpoint, &ProbeOptions)> = suspects
             .iter()
-            .filter_map(|suspect| Some((suspect.probeable_endpoint()?, &suspect.probe_options)))
+            .filter_map(|suspect| {
+                suspect
+                    .probeable_endpoint()
+                    .map(|endpoint| (suspect.evidence.host_id.as_str(), endpoint, &suspect.probe_options))
+            })
             .collect();
         self.shared_probes(work_db, named, now, &mut book, &mut fresh_probes)
             .await;
-        // References are only consulted when something is unreachable or
-        // nothing was named: a reachable endpoint is transient whatever else
-        // is going on.
-        let needs_general = suspects.iter().filter(local).any(|suspect| {
+        let default_options = ProbeOptions::default();
+        let mut reference_hosts = std::collections::BTreeSet::new();
+        for suspect in &suspects {
             if suspect.local_endpoint || suspect.custom_tls || suspect.custom_auth {
-                return false;
+                continue;
             }
-            match &suspect.endpoint {
-                Some(endpoint) => matches!(book.get(&probe_key(endpoint, &suspect.probe_options)), Some(Some(probe)) if !probe.reachable()),
+            let needs_general = match &suspect.endpoint {
+                Some(endpoint) => matches!(
+                    book.get(&(
+                        suspect.evidence.host_id.clone(),
+                        probe_key(endpoint, &suspect.probe_options)
+                    )),
+                    Some(Some(probe)) if !probe.reachable()
+                ),
                 None => true,
+            };
+            if needs_general {
+                reference_hosts.insert(suspect.evidence.host_id.as_str());
             }
-        });
-        if needs_general {
-            let default_options = ProbeOptions::default();
-            let references: Vec<(&Endpoint, &ProbeOptions)> = self
-                .config
-                .references
-                .iter()
-                .map(|reference| (reference, &default_options))
-                .collect();
-            self.shared_probes(work_db, references, now, &mut book, &mut fresh_probes)
-                .await;
         }
+        let references = reference_hosts
+            .into_iter()
+            .flat_map(|host| self.config.references.iter().map(move |endpoint| (host, endpoint)))
+            .map(|(host, endpoint)| (host, endpoint, &default_options))
+            .collect();
+        self.shared_probes(work_db, references, now, &mut book, &mut fresh_probes)
+            .await;
 
         let apply = Apply::builder()
             .work_db(work_db.clone())
@@ -355,6 +405,14 @@ impl<P: Prober + 'static> NetworkGate<P> {
             .retry(self.config.retry)
             .references(self.config.references.clone())
             .book(book)
+            .unavailable(
+                self.unavailable
+                    .lock()
+                    .expect("network probe attempts")
+                    .iter()
+                    .map(|(key, (_, reason))| (key.clone(), reason.evidence()))
+                    .collect(),
+            )
             .now(now)
             .build();
         Ok(tokio::task::spawn_blocking(move || apply.run(cleared, suspects)).await?)
@@ -383,7 +441,8 @@ impl<P: Prober + 'static> NetworkGate<P> {
                 Some((evidence, failure)) => {
                     let driver = evidence.driver.clone();
                     let remote_execution = failure.class == FailureClass::RemoteExecution;
-                    let remote = remote_execution
+                    // Bazel rc on this machine describes this host, not a spoke.
+                    let remote = (remote_execution && evidence.host_id == boss_protocol::LOCAL_HOST_ID)
                         .then(|| (self.remote_endpoints)(evidence.workspace_path.as_deref(), &evidence.text))
                         .flatten();
                     // A failure about the cache is about the cache's
@@ -517,24 +576,35 @@ impl<P: Prober + 'static> NetworkGate<P> {
     async fn shared_probes(
         &self,
         work_db: &Arc<WorkDb>,
-        endpoints: Vec<(&Endpoint, &ProbeOptions)>,
+        endpoints: Vec<(&str, &Endpoint, &ProbeOptions)>,
         now: i64,
         book: &mut ProbeBook,
         fresh_probes: &mut usize,
     ) {
-        let host = boss_protocol::LOCAL_HOST_ID;
-        let mut to_probe: Vec<(Endpoint, ProbeOptions)> = Vec::new();
-        for (endpoint, options) in endpoints {
-            let key = probe_key(endpoint, options);
+        // A failed transport is not an endpoint observation, but still needs
+        // a shared cadence so many items cannot flood an unavailable spoke.
+        let unavailable = {
+            let mut unavailable = self.unavailable.lock().expect("network probe attempts");
+            unavailable
+                .retain(|_, (at, _)| now.saturating_sub(*at) < self.config.cadence.min_interval.as_secs() as i64);
+            unavailable.clone()
+        };
+        let mut to_probe: Vec<(String, Endpoint, ProbeOptions)> = Vec::new();
+        for (host, endpoint, options) in endpoints {
+            let key = (host.to_owned(), probe_key(endpoint, options));
             if book.contains_key(&key) {
                 continue;
             }
             let db = work_db.clone();
             let lookup_key = key.clone();
-            let stored = match tokio::task::spawn_blocking(move || db.network_probe_result(host, &lookup_key)).await {
+            let stored = match tokio::task::spawn_blocking(move || {
+                db.network_probe_result(&lookup_key.0, &lookup_key.1)
+            })
+            .await
+            {
                 Ok(Ok(stored)) => stored,
                 error => {
-                    tracing::warn!(?error, endpoint = %key, "network gate: could not read the stored probe");
+                    tracing::warn!(?error, endpoint = ?key, "network gate: could not read the stored probe");
                     None
                 }
             };
@@ -550,43 +620,92 @@ impl<P: Prober + 'static> NetworkGate<P> {
             });
             if let Some(probe) = fresh {
                 book.insert(key, Some(probe));
-            } else if *fresh_probes >= self.config.max_probes_per_pass {
+            } else if unavailable.contains_key(&key) || *fresh_probes >= self.config.max_probes_per_pass {
                 book.insert(key, None);
             } else {
                 *fresh_probes += 1;
                 // Reserve the key so a duplicate in this call is not probed twice.
                 book.insert(key, None);
-                to_probe.push((endpoint.clone(), options.clone()));
+                to_probe.push((host.to_owned(), endpoint.clone(), options.clone()));
             }
         }
 
         let mut probes = tokio::task::JoinSet::new();
-        for (endpoint, options) in to_probe {
+        let mut remote: HashMap<String, Vec<(Endpoint, ProbeOptions)>> = HashMap::new();
+        for (host, endpoint, options) in to_probe {
+            if host != boss_protocol::LOCAL_HOST_ID {
+                remote.entry(host).or_default().push((endpoint, options));
+                continue;
+            }
             let prober = self.prober.clone();
             probes.spawn(async move {
                 let probe = prober.probe_with(&endpoint, &options).await;
-                (probe_key(&endpoint, &options), probe)
+                vec![((host, probe_key(&endpoint, &options)), Ok(probe))]
             });
         }
+        for (host, batch) in remote {
+            // The wire contract caps each command at eight endpoints.
+            for chunk in batch.chunks(8) {
+                let chunk = chunk.to_vec();
+                let host = host.clone();
+                let host_probe = self.host_probe.clone();
+                probes.spawn(async move {
+                    let endpoints: Vec<Endpoint> = chunk.iter().map(|(endpoint, _)| endpoint.clone()).collect();
+                    let received = tokio::time::timeout(
+                        std::time::Duration::from_secs(35),
+                        host_probe(host.clone(), endpoints.clone()),
+                    )
+                    .await
+                    .unwrap_or(Err(HostProbeFailure::Unavailable));
+                    chunk
+                        .into_iter()
+                        .map(|(endpoint, options)| {
+                            let fingerprint = probe_key(&endpoint, &options);
+                            let key = endpoint.key();
+                            let probe = received.as_ref().map_err(Clone::clone).and_then(|received| {
+                                received
+                                    .iter()
+                                    .find(|probe| probe.endpoint == key)
+                                    .cloned()
+                                    .ok_or_else(|| HostProbeFailure::Invalid("missing endpoint evidence".into()))
+                            });
+                            ((host.clone(), fingerprint), probe)
+                        })
+                        .collect()
+                });
+            }
+        }
         while let Some(joined) = probes.join_next().await {
-            let Ok((key, probe)) = joined else {
+            let Ok(results) = joined else {
                 tracing::warn!("network gate: a probe task did not finish");
                 continue;
             };
-            tracing::info!(endpoint = %key, reachable = probe.reachable(), summary = %probe.summary(), "network gate: probed");
-            let db = work_db.clone();
-            let record_key = key.clone();
-            let reachable = probe.reachable();
-            let evidence_json = serde_json::to_string(&probe).unwrap_or_default();
-            match tokio::task::spawn_blocking(move || {
-                db.record_network_probe(host, &record_key, reachable, &evidence_json, now)
-            })
-            .await
-            {
-                Ok(Ok(_)) => {}
-                error => tracing::warn!(?error, endpoint = %key, "network gate: could not store the probe"),
+            for (key, probe) in results {
+                let probe = match probe {
+                    Ok(probe) => probe,
+                    Err(reason) => {
+                        self.unavailable
+                            .lock()
+                            .expect("network probe attempts")
+                            .insert(key, (now, reason));
+                        continue;
+                    }
+                };
+                tracing::info!(endpoint = ?key, reachable = probe.reachable(), summary = %probe.summary(), "network gate: probed");
+                let db = work_db.clone();
+                let record_key = key.clone();
+                let reachable = probe.reachable();
+                let evidence_json = serde_json::to_string(&probe).unwrap_or_default();
+                match tokio::task::spawn_blocking(move || {
+                    db.record_network_probe(&record_key.0, &record_key.1, reachable, &evidence_json, now)
+                })
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    error => tracing::warn!(?error, endpoint = ?key, "network gate: could not store the probe"),
+                }
+                book.insert(key, Some(probe));
             }
-            book.insert(key, Some(probe));
         }
     }
 }
@@ -599,6 +718,8 @@ struct Apply {
     retry: RetryPolicy,
     references: Vec<Endpoint>,
     book: ProbeBook,
+    #[builder(default)]
+    unavailable: HashMap<(String, String), String>,
     now: i64,
 }
 
@@ -644,18 +765,6 @@ impl Apply {
 
     fn act(&self, suspect: &Suspect, outcome: &mut NetworkGateOutcome) -> anyhow::Result<()> {
         let item = suspect.work_item_id.as_str();
-        if suspect.evidence.host_id != boss_protocol::LOCAL_HOST_ID {
-            let evidence = format!(
-                "Not probed: the work ran on host `{}`, and Boss can only probe from its own machine. Nothing \
-                 confirms or rules out an outage.",
-                suspect.evidence.host_id
-            );
-            self.work_db
-                .hold_for_network(&self.observation(suspect, evidence), NetworkVerdict::Unverified)?;
-            outcome.cleared.insert(item.to_owned());
-            return Ok(());
-        }
-
         if let Some(endpoint) = suspect.endpoint.as_ref().filter(|_| suspect.local_endpoint) {
             let evidence = format!(
                 "Not probed: the failure names `{endpoint}`, an address on the machine the work ran on. A service \
@@ -692,10 +801,26 @@ impl Apply {
             return Ok(());
         }
 
+        // One bounded transport attempt is sufficient: absence of host evidence
+        // must not prevent an agent from investigating an unreachable/old spoke.
+        if let Some(reason) = self
+            .unavailable
+            .iter()
+            .find_map(|((host, _), reason)| (host == &suspect.evidence.host_id).then_some(reason))
+        {
+            self.work_db
+                .hold_for_network(&self.observation(suspect, reason.clone()), NetworkVerdict::Unverified)?;
+            outcome.cleared.insert(item.to_owned());
+            return Ok(());
+        }
+
         let endpoint_probe = match &suspect.endpoint {
             Some(endpoint) => match self
                 .book
-                .get(&probe_key(endpoint, &suspect.probe_options))
+                .get(&(
+                    suspect.evidence.host_id.clone(),
+                    probe_key(endpoint, &suspect.probe_options),
+                ))
                 .cloned()
                 .flatten()
             {
@@ -720,7 +845,10 @@ impl Apply {
                 .iter()
                 .filter_map(|reference| {
                     self.book
-                        .get(&probe_key(reference, &ProbeOptions::default()))
+                        .get(&(
+                            suspect.evidence.host_id.clone(),
+                            probe_key(reference, &ProbeOptions::default()),
+                        ))
                         .cloned()
                         .flatten()
                 })
@@ -759,18 +887,27 @@ impl Apply {
             }
         }
         let decided = decide(endpoint_probe.as_ref(), suspect.failure.class, &general);
-        // A bare address's protocol is a guess. When a connection was made
-        // and only the request failed, the endpoint may speak another
-        // protocol rather than be down, so no outage is declared.
-        let guessed_protocol = decided == Verdict::EndpointOutage
-            && suspect.scheme_inferred
+        // A successful TCP connection cannot establish a service outage when
+        // the protocol was guessed or the original host's TLS settings are
+        // unknown: the request may fail because the probe is configured differently.
+        let uncertain_configuration = decided == Verdict::EndpointOutage
+            && (suspect.scheme_inferred
+                || (suspect.evidence.host_id != boss_protocol::LOCAL_HOST_ID
+                    && suspect
+                        .endpoint
+                        .as_ref()
+                        .is_some_and(|e| e.scheme == boss_engine_network_verification::Scheme::Grpcs)))
             && endpoint_probe.as_ref().is_some_and(|probe| probe.connect_successes > 0);
-        let verdict = if guessed_protocol { Verdict::Unverified } else { decided };
-        let mut evidence = self.evidence(verdict, endpoint_probe.as_ref(), &general);
-        if guessed_protocol {
+        let verdict = if uncertain_configuration {
+            Verdict::Unverified
+        } else {
+            decided
+        };
+        let mut evidence = self.evidence(&suspect.evidence.host_id, verdict, endpoint_probe.as_ref(), &general);
+        if uncertain_configuration {
             evidence.push_str(
-                "\nThe protocol for this address was inferred, not configured, and a connection to it succeeded, \
-                 so the failed request is not called an outage: the service may speak a different protocol.",
+                "\nA connection succeeded, but the request failed with an inferred protocol or without the original \
+                 remote host TLS configuration. Protocol or TLS configuration equivalence is unknown, so this is not called an outage.",
             );
         }
         let observation = self.observation(suspect, evidence);
@@ -848,7 +985,13 @@ impl Apply {
     }
 
     /// The probe results in words, recorded beside the decision.
-    fn evidence(&self, verdict: Verdict, endpoint: Option<&EndpointProbe>, general: &GeneralReachability) -> String {
+    fn evidence(
+        &self,
+        host: &str,
+        verdict: Verdict,
+        endpoint: Option<&EndpointProbe>,
+        general: &GeneralReachability,
+    ) -> String {
         let checked = boss_engine_utils::iso8601::format_epoch_iso8601(self.now);
         let endpoint = match endpoint {
             Some(probe) if verdict == Verdict::Unverified && probe.reachable() => format!(
@@ -871,7 +1014,6 @@ impl Apply {
         };
         format!(
             "Checked {checked} from host `{host}`; verdict `{verdict}`.\n{endpoint}\n{general}",
-            host = boss_protocol::LOCAL_HOST_ID,
             verdict = verdict.as_str(),
         )
     }
@@ -953,6 +1095,7 @@ mod tests {
     /// a test keeps a handle on the prober it gave the gate.
     #[derive(Default, Clone)]
     struct FakeProber {
+        batches: Arc<Mutex<Vec<usize>>>,
         down: Arc<Mutex<HashSet<String>>>,
         probes: Arc<Mutex<Vec<String>>>,
         calls: Arc<AtomicUsize>,
@@ -2124,11 +2267,14 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn work_that_ran_on_another_host_is_not_probed_and_its_agent_is_refused_repair_work_and_a_blind_restart() {
-        let fx = fx();
-        fx.prober.set_down(&[HUB]);
-        let item = fx.failed("Ran on a spoke", ERROR);
+    fn remote_item(fx: &Fx, host: &str, error: &str) -> String {
+        let count: i64 = fx
+            .db
+            .connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        let item = fx.failed(&format!("Ran on a spoke {count}"), error);
         let execution: String = fx
             .db
             .connect()
@@ -2141,36 +2287,148 @@ mod tests {
             .unwrap();
         fx.sql(
             "INSERT INTO work_runs (id, execution_id, agent_id, status, created_at, host_id)
-             VALUES ('run_spoke', ?1, 'worker-1', 'failed', '1', 'spoke-1')",
-            [&execution],
+             VALUES (?1, ?2, 'worker-1', 'failed', '1', ?3)",
+            [&format!("run_{item}"), &execution, host],
         );
+        item
+    }
 
+    fn remote_prober(fx: &mut Fx) -> FakeProber {
+        let prober = FakeProber::default();
+        let remote = prober.clone();
+        fx.gate.host_probe = Arc::new(move |host, endpoints| {
+            assert_eq!(host, "spoke-1");
+            remote.batches.lock().unwrap().push(endpoints.len());
+            let remote = remote.clone();
+            Box::pin(async move {
+                let mut probes = Vec::new();
+                for endpoint in endpoints {
+                    probes.push(remote.probe(&endpoint).await);
+                }
+                Ok(probes)
+            })
+        });
+        prober
+    }
+
+    #[tokio::test]
+    async fn remote_probes_share_cadence_and_one_host_signal_then_recover() {
+        let mut fx = fx();
+        let remote = remote_prober(&mut fx);
+        remote.set_down(&[HUB, REFERENCES[0], REFERENCES[1]]);
+        let error = format!("connection timed out {HUB}");
+        let first = remote_item(&fx, "spoke-1", &error);
+        let second = remote_item(&fx, "spoke-1", &error);
+        let local = fx.failed("Local host is healthy", &error);
         let (gated, mint) = fx.pass(NOW).await;
-
+        assert_eq!((gated.retried, gated.held), (1, 2), "{gated:?}");
+        assert_eq!(fx.live_work(&local), 1);
+        assert_eq!(fx.live_work(&first), 0);
+        assert_eq!(fx.live_work(&second), 0);
+        assert!(mint.minted.is_empty());
+        assert_eq!(remote.calls(), 3);
         assert_eq!(
-            fx.prober.calls(),
-            0,
-            "no probe from this machine stands in for that host"
+            *remote.batches.lock().unwrap(),
+            vec![1, 2],
+            "references share one bounded command"
         );
-        assert_eq!((gated.retried, gated.held), (0, 0), "{gated:?}");
+        assert_eq!(remote.probed(HUB), 1);
+        assert_eq!(fx.prober.calls(), 1);
+        assert_eq!(gated.signals.len(), 1);
+        assert_eq!(gated.signals[0].host_id, "spoke-1");
+        assert_eq!(gated.signals[0].waiting_items, 2);
+        assert!(gated.signals[0].evidence.contains("from host `spoke-1`"));
+        assert_eq!(gated.signals[0].kind, NetworkSignalKind::HostNetworkDegraded);
         assert!(
-            gated.signals.is_empty(),
-            "nothing is claimed about an endpoint that was not probed"
+            fx.db
+                .network_probe_result(
+                    "spoke-1",
+                    &probe_key(&Endpoint::parse(HUB).unwrap(), &ProbeOptions::default())
+                )
+                .unwrap()
+                .is_some()
         );
+        remote.set_down(&[]);
+        assert_eq!(fx.gate(NOW + 30).await.held, 2);
+        assert_eq!(remote.calls(), 3, "reuse the host's cached failures");
+        let recovered = fx.gate(NOW + 121).await;
+        assert_eq!(recovered.retried, 2, "{recovered:?}");
+        assert!(recovered.signals.is_empty());
+        assert_eq!(remote.probed(HUB), 2);
+    }
+
+    #[tokio::test]
+    async fn remote_private_ca_executor_is_unverified_with_healthy_references() {
+        let mut fx = fx();
+        let remote = remote_prober(&mut fx);
+        let executor = "grpcs://private-executor.example:8443";
+        // Default TLS cannot authenticate the private CA used by the build:
+        // all TCP connects succeed, but the gRPC TLS handshake fails.
+        remote.set_request_failing(&[executor]);
+        let item = remote_item(
+            &fx,
+            "spoke-1",
+            &format!("Failed to query remote execution capabilities: connection timed out {executor}"),
+        );
+        let gated = fx.gate(NOW).await;
+        assert!(gated.signals.is_empty());
+        assert!(gated.cleared.contains(&item));
         let record = fx.db.progression_network_record(&item).unwrap().unwrap();
         assert_eq!(record.verdict, NetworkVerdict::Unverified);
-        assert!(record.evidence.contains("spoke-1"), "{}", record.evidence);
-        // It goes to an agent, which the engine refuses the guesses.
-        assert_eq!(mint.minted.len(), 1);
-        let run = fx.start_progression(&mint, &item);
-        fx.assert_repair_and_blind_restart_refused(&run, &item);
-        let tasks: i64 = fx
-            .db
-            .connect()
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(tasks, 1, "no repair chore was filed");
+        assert!(record.evidence.contains("TLS configuration"));
+        assert_eq!(remote.probed(executor), 1);
+        assert_eq!(remote.probed(REFERENCES[0]), 1);
+        assert_eq!(fx.prober.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn remote_endpoint_outage_uses_remote_references() {
+        let mut fx = fx();
+        let remote = remote_prober(&mut fx);
+        remote.set_down(&[HUB]);
+        fx.prober.set_down(&[HUB, REFERENCES[0], REFERENCES[1]]);
+        remote_item(&fx, "spoke-1", &format!("connection timed out {HUB}"));
+        let gated = fx.gate(NOW).await;
+        assert_eq!(gated.held, 1);
+        assert_eq!(gated.signals.len(), 1);
+        assert_eq!(gated.signals[0].kind, NetworkSignalKind::EndpointOutage);
+        assert_eq!(gated.signals[0].host_id, "spoke-1");
+        assert_eq!(fx.prober.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn unavailable_and_unsupported_spokes_release_for_an_agent() {
+        for reason in [
+            HostProbeFailure::Unavailable,
+            HostProbeFailure::Invalid("network-probe/1 unsupported".into()),
+        ] {
+            let mut fx = fx();
+            fx.gate.host_probe = Arc::new(move |_, _| {
+                let reason = reason.clone();
+                Box::pin(async move { Err(reason) })
+            });
+            let item = remote_item(&fx, "spoke-1", &format!("connection timed out {HUB}"));
+            let (gated, mint) = fx.pass(NOW).await;
+            assert_eq!(gated.held, 0);
+            assert!(gated.signals.is_empty());
+            assert!(!mint.minted.is_empty());
+            assert!(fx.db.progression_network_record(&item).unwrap().is_some());
+            assert_eq!(fx.prober.calls(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_failure_without_endpoint_never_uses_hub_bazel_configuration() {
+        let mut fx = fx();
+        let remote = remote_prober(&mut fx);
+        remote.set_down(&[REFERENCES[0], REFERENCES[1]]);
+        remote_item(&fx, "spoke-1", ERROR);
+        let gated = fx.gate(NOW).await;
+        assert_eq!(gated.held, 1);
+        assert_eq!(gated.signals[0].kind, NetworkSignalKind::HostNetworkDegraded);
+        assert_eq!(remote.probed(HUB), 0);
+        assert_eq!(remote.calls(), 2);
+        assert_eq!(fx.prober.calls(), 0);
     }
 
     #[tokio::test]
@@ -2511,7 +2769,10 @@ mod tests {
         fx.gate
             .shared_probes(
                 &fx.db,
-                options.iter().map(|option| (&endpoint, option)).collect(),
+                options
+                    .iter()
+                    .map(|option| (boss_protocol::LOCAL_HOST_ID, &endpoint, option))
+                    .collect(),
                 NOW,
                 &mut book,
                 &mut fresh,
@@ -2519,9 +2780,33 @@ mod tests {
             .await;
         assert_eq!(fresh, 3);
         assert_eq!(book.len(), 3);
-        assert!(book[&probe_key(&endpoint, &options[0])].as_ref().unwrap().reachable());
-        assert!(!book[&probe_key(&endpoint, &options[1])].as_ref().unwrap().reachable());
-        assert!(!book[&probe_key(&endpoint, &options[2])].as_ref().unwrap().reachable());
+        assert!(
+            book[&(
+                boss_protocol::LOCAL_HOST_ID.to_string(),
+                probe_key(&endpoint, &options[0])
+            )]
+                .as_ref()
+                .unwrap()
+                .reachable()
+        );
+        assert!(
+            !book[&(
+                boss_protocol::LOCAL_HOST_ID.to_string(),
+                probe_key(&endpoint, &options[1])
+            )]
+                .as_ref()
+                .unwrap()
+                .reachable()
+        );
+        assert!(
+            !book[&(
+                boss_protocol::LOCAL_HOST_ID.to_string(),
+                probe_key(&endpoint, &options[2])
+            )]
+                .as_ref()
+                .unwrap()
+                .reachable()
+        );
         assert_eq!(fx.prober.options_for(HUB).len(), 3);
         for option in &options {
             let key = probe_key(&endpoint, option);
@@ -2533,22 +2818,55 @@ mod tests {
         fx.gate
             .shared_probes(
                 &fx.db,
-                options.iter().map(|option| (&endpoint, option)).collect(),
+                options
+                    .iter()
+                    .map(|option| (boss_protocol::LOCAL_HOST_ID, &endpoint, option))
+                    .collect(),
                 NOW + 1,
                 &mut book,
                 &mut fresh,
             )
             .await;
         assert_eq!(fresh, 3, "matching stored results are reused");
-        assert!(book[&probe_key(&endpoint, &options[0])].as_ref().unwrap().reachable());
-        assert!(!book[&probe_key(&endpoint, &options[1])].as_ref().unwrap().reachable());
-        assert!(!book[&probe_key(&endpoint, &options[2])].as_ref().unwrap().reachable());
+        assert!(
+            book[&(
+                boss_protocol::LOCAL_HOST_ID.to_string(),
+                probe_key(&endpoint, &options[0])
+            )]
+                .as_ref()
+                .unwrap()
+                .reachable()
+        );
+        assert!(
+            !book[&(
+                boss_protocol::LOCAL_HOST_ID.to_string(),
+                probe_key(&endpoint, &options[1])
+            )]
+                .as_ref()
+                .unwrap()
+                .reachable()
+        );
+        assert!(
+            !book[&(
+                boss_protocol::LOCAL_HOST_ID.to_string(),
+                probe_key(&endpoint, &options[2])
+            )]
+                .as_ref()
+                .unwrap()
+                .reachable()
+        );
         let changed = ProbeOptions {
             instance_name: "third".into(),
             ..ProbeOptions::default()
         };
         fx.gate
-            .shared_probes(&fx.db, vec![(&endpoint, &changed)], NOW + 2, &mut book, &mut fresh)
+            .shared_probes(
+                &fx.db,
+                vec![(boss_protocol::LOCAL_HOST_ID, &endpoint, &changed)],
+                NOW + 2,
+                &mut book,
+                &mut fresh,
+            )
             .await;
         assert_eq!(fresh, 4, "a configuration change requires new evidence");
     }

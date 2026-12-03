@@ -11,6 +11,8 @@
 //! the receipt, and [`projection::Projector`] applies them to work state on its
 //! own cursor. See that module for what makes an effect happen once.
 
+mod network_probe;
+pub use network_probe::NetworkProbeOutcome;
 pub mod projection;
 mod serve;
 mod store;

@@ -167,9 +167,57 @@ impl Prepared {
     }
 }
 
+/// Look up the current listener handle for each probe without retaining server
+/// state through the progression sweep's lifetime.
+pub(super) fn progression_network_probe(
+    state: &Arc<super::ServerState>,
+) -> boss_engine_runtime::progression_network_gate::HostProbe {
+    let state = Arc::downgrade(state);
+    Arc::new(move |host, endpoints| {
+        let stream = state.upgrade().and_then(|state| state.hub_stream());
+        Box::pin(async move {
+            let keys = endpoints.iter().map(|endpoint| endpoint.key()).collect();
+            use boss_engine_runtime::progression_network_gate::HostProbeFailure;
+            let Some(stream) = stream else {
+                return Err(HostProbeFailure::Unavailable);
+            };
+            match stream.network_probe(&host, keys).await {
+                boss_engine_runtime::hub::NetworkProbeOutcome::Evidence(evidence) => evidence
+                    .iter()
+                    .map(|json| {
+                        serde_json::from_str(json)
+                            .map_err(|error| HostProbeFailure::Invalid(format!("invalid evidence JSON: {error}")))
+                    })
+                    .collect(),
+                boss_engine_runtime::hub::NetworkProbeOutcome::Invalid(reason) => {
+                    Err(HostProbeFailure::Invalid(reason))
+                }
+                boss_engine_runtime::hub::NetworkProbeOutcome::Unavailable => Err(HostProbeFailure::Unavailable),
+            }
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn progression_probe_does_not_retain_server_and_missing_listener_is_unavailable() {
+        let (state, _dir) = super::super::tests::test_server_state();
+        let probe = progression_network_probe(&state);
+        assert!(matches!(
+            probe("spoke".into(), vec![]).await,
+            Err(boss_engine_runtime::progression_network_gate::HostProbeFailure::Unavailable)
+        ));
+        let weak = Arc::downgrade(&state);
+        drop(state);
+        assert!(weak.upgrade().is_none());
+        assert!(matches!(
+            probe("spoke".into(), vec![]).await,
+            Err(boss_engine_runtime::progression_network_gate::HostProbeFailure::Unavailable)
+        ));
+    }
+
     #[test]
     fn missing_configuration_is_inert_only_without_spoke_ownership_history() {
         let dir = tempfile::tempdir().unwrap();

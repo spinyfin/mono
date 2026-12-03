@@ -556,3 +556,101 @@ async fn a_queued_proposal_gets_its_decision_over_the_live_stream_and_is_settled
     projecting.abort();
     hub.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn network_probe_submission_classifies_unavailable_unsupported_and_invalid_results() {
+    use boss_spoke_hub::NetworkProbeOutcome;
+    let fx = Credentials::new();
+    let (_dir, db) = work_db();
+    spoke_ready(&db, "edge-1");
+    let hub = start(db, fx.credentials.clone()).await;
+    let endpoint = || vec!["host://localhost".to_owned()];
+    assert_eq!(
+        hub.stream.network_probe("absent", endpoint()).await,
+        NetworkProbeOutcome::Unavailable
+    );
+    let (spoke, cert) = enroll_edge(&hub, &fx.credentials).await;
+    let mut greeting = hello("edge-1");
+    greeting.features.retain(|f| f.name != "network-probe");
+    let mut peer = connect(dial(&hub, Some(identity_of(&spoke, &cert))).await.unwrap(), greeting)
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, Some(v1::hub_frame::Body::Welcome(_))));
+    assert!(matches!(
+        hub.stream.network_probe("edge-1", endpoint()).await,
+        NetworkProbeOutcome::Invalid(_)
+    ));
+    drop(peer);
+    let mut greeting = hello("edge-1");
+    greeting.features.retain(|f| f.name != "network-probe");
+    greeting.features.push(v1::Feature {
+        name: "network-probe".into(),
+        revision: 1,
+    });
+    let mut peer = connect(dial(&hub, Some(identity_of(&spoke, &cert))).await.unwrap(), greeting)
+        .await
+        .unwrap();
+    let Some(v1::hub_frame::Body::Welcome(welcome)) = peer.next().await else {
+        panic!("missing welcome")
+    };
+    let command_journal_id = welcome.command_journal_id;
+    let cases = [
+        (ResultCode::Rejected, None),
+        (
+            ResultCode::Ok,
+            Some(v1::command_result::Value::Workspace(Default::default())),
+        ),
+        (
+            ResultCode::Ok,
+            Some(v1::command_result::Value::NetworkProbe(v1::NetworkProbeResult {
+                evidence_json: vec!["not JSON".into()],
+            })),
+        ),
+        (ResultCode::Ok, None),
+    ];
+    for (index, (code, value)) in cases.into_iter().enumerate() {
+        let stream = hub.stream.clone();
+        let waiting =
+            tokio::spawn(async move { stream.network_probe("edge-1", vec!["host://localhost".into()]).await });
+        let Some(v1::hub_frame::Body::Command(command)) = peer.next().await else {
+            panic!("missing probe command")
+        };
+        assert!(command.run.is_none());
+        peer.tx
+            .send(v1::SpokeFrame {
+                body: Some(spoke_frame::Body::CommandReceipt(v1::Cursor {
+                    journal_id: command_journal_id.clone(),
+                    through: command.sequence,
+                })),
+            })
+            .await
+            .unwrap();
+        peer.tx
+            .send(v1::SpokeFrame {
+                body: Some(spoke_frame::Body::Record(v1::Record {
+                    sequence: index as u64 + 1,
+                    observed: Some(stamp()),
+                    body: Some(record::Body::Result(CommandResult {
+                        command_id: command.command_id,
+                        code: code.into(),
+                        value,
+                        reason: "fixture result".into(),
+                    })),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(peer.next().await, Some(v1::hub_frame::Body::RecordReceipt(_))));
+        assert!(matches!(waiting.await.unwrap(), NetworkProbeOutcome::Invalid(_)));
+    }
+    let stream = hub.stream.clone();
+    let waiting = tokio::spawn(async move { stream.network_probe("edge-1", vec!["host://localhost".into()]).await });
+    assert!(matches!(peer.next().await, Some(v1::hub_frame::Body::Command(_))));
+    drop(peer); // Disconnect before returning any result.
+    assert_eq!(
+        tokio::time::timeout(STEP, waiting).await.unwrap().unwrap(),
+        NetworkProbeOutcome::Unavailable
+    );
+    hub.stop().await;
+}
