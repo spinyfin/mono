@@ -591,14 +591,19 @@ fn provision_home(
     let environment =
         AgyProcessEnvironment::resolve(&process_home, &log_file, &session_settings_path, agy_binary.clone())
             .context("resolving scoped agy worker environment")?;
-    environment
-        .provision_home_delegates()
-        .context("delegating host tool state into scoped agy HOME")?;
+    let delegates = environment.provision_home_delegates();
+    super::credentials::record_inventory(&process_home, &control_dir, "provisioned")?;
+    delegates.context("delegating host tool state into scoped agy HOME")?;
+    if !skip_posture_assert() {
+        environment.validate_credentials_bridge()?;
+    }
 
     assert_agy_posture(&process_home, workspace)?;
 
     if probe_models && !skip_posture_assert() {
-        probe_agy_models(&environment).context("live agy models posture probe")?;
+        let probe = probe_agy_models(&environment);
+        super::credentials::record_inventory(&process_home, &control_dir, "after-probe")?;
+        probe.context("live agy models posture probe")?;
         // The probe is a CLI start in this home, and a start does not leave
         // the private settings as they were written above.
         restore_private_cli_settings_after_cli_start(&process_home, workspace)
@@ -812,20 +817,22 @@ fn probe_agy_models(environment: &AgyProcessEnvironment) -> anyhow::Result<()> {
         environment.session_settings_path(),
         environment.agy_binary().to_path_buf(),
     )?;
+    // Each invocation must prove its own sign-in, including a reprovision of
+    // the same run. The vendor log may otherwise append to an earlier probe.
+    check_private_entry(environment.log_file())?;
+    crate::initial_prompt::write_private(environment.log_file(), b"")?;
     let mut command = Command::new(environment.agy_binary());
     command.args(environment.launch_args()).arg("models");
     environment.apply_to_command(&mut command);
-    let output = super::environment::run_agy_bounded(&mut command, super::environment::AGY_MODELS_TIMEOUT)?;
-    if !output.status.success() {
-        bail!(
-            "agy models failed under scoped HOME {} (status {}): stdout={} stderr={}",
-            environment.process_home().display(),
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    Ok(())
+    let output = super::environment::run_agy_bounded(&mut command, super::environment::AGY_MODELS_TIMEOUT)
+        .with_context(|| {
+            format!(
+                "{}: agy models authentication check did not complete",
+                super::credentials::ERROR_PREFIX
+            )
+        })?;
+    let log = fs::read_to_string(environment.log_file()).unwrap_or_default();
+    super::credentials::verify_probe(output.status, &log)
 }
 
 /// Delete a quota-probe container entirely.
@@ -857,6 +864,9 @@ pub fn reclaim_agy_run(process_home: &Path) -> anyhow::Result<()> {
     let container = process_home.parent().context("agy run container")?;
     assert_agy_home_safe_to_delete(container)?;
     validate_private_layout(process_home)?;
+    if process_home.exists() {
+        super::credentials::record_inventory(process_home, &container.join(CONTROL_LEAF), "teardown")?;
+    }
     let mut keep: Vec<Vec<&str>> = if brain_link_is_symlink(process_home) {
         Vec::new()
     } else {

@@ -115,6 +115,10 @@ impl AgyProcessEnvironment {
         self.host_tools.provision_into(&self.process_home)
     }
 
+    pub(super) fn validate_credentials_bridge(&self) -> anyhow::Result<()> {
+        super::credentials::validate_bridge(&self.process_home, self.host_tools.login_keychain.as_deref())
+    }
+
     /// Arguments shared by model probing and the pane launch composer.
     ///
     /// The rules root is added to the CLI workspace only for a run that has

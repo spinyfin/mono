@@ -33,7 +33,7 @@ fn agy_state(root: &std::path::Path) -> (AgyRuntimeState, String) {
         .join(" ");
     std::fs::write(&state.session_settings_path, &body).unwrap();
     let matching = format!(
-        "CLI settings initialized: permissions=&{{Allow:[] Deny:[{deny}] Ask:[]}}, toolPermission=request-review\n{HOOKS_LOADED_LINE}"
+        "CLI settings initialized: permissions=&{{Allow:[] Deny:[{deny}] Ask:[]}}, toolPermission=request-review\n{HOOKS_LOADED_LINE}\nChainedAuth: authenticated via keyring\n"
     );
     (state, matching)
 }

@@ -36,6 +36,7 @@ use super::{
 };
 
 mod classify_error;
+mod credentials;
 mod environment;
 mod home;
 mod hooks;
@@ -346,6 +347,11 @@ impl AgentDriver for AgyDriver {
         // `--settings`, which the CLI never writes back.
         if let Err(error) = home::assert_agy_posture(&process_home, &workspace) {
             return refuse_agy_plan(env, &format!("agy spawn refused: private HOME posture: {error:#}"));
+        }
+        if !home::skip_posture_assert()
+            && let Err(error) = environment.validate_credentials_bridge()
+        {
+            return refuse_agy_plan(env, &format!("{error:#}"));
         }
         if !skip_binary_assert()
             && let Err(error) = verify_cached_agy_binary(environment.agy_binary())
@@ -1414,22 +1420,25 @@ mod tests {
             .await
             .unwrap_err();
         let text = format!("{error:#}");
-        assert!(text.contains("live agy models posture probe"), "{text}");
-        assert!(text.contains("Please sign in to view available models"), "{text}");
-
-        // The one CLI start was the non-interactive `models` probe in the
-        // run's home. Nothing was launched to sign in, and no pane command
-        // exists for a run that failed here.
-        let starts = test_environment::fake_agy_starts(&homes);
-        assert_eq!(starts.len(), 1, "{starts:?}");
-        assert_eq!(
-            starts[0]["home"],
-            process_home_for_run(run_id).unwrap().display().to_string()
+        assert!(
+            text.contains("agy credentials missing or invalid in worker home: host login keychain is missing"),
+            "{text}"
         );
-        assert_eq!(starts[0]["argv"].as_array().unwrap().last().unwrap(), "models");
+        assert!(test_environment::fake_agy_starts(&homes).is_empty());
         let plan = driver.spawn_invocation(spawn_request("gemini-4-carbon-high", None, Some(run_id)));
         assert!(plan.command.starts_with("printf"), "{}", plan.command);
-        assert!(plan.command.contains("agy spawn refused"), "{}", plan.command);
+        assert!(
+            plan.command
+                .contains("agy credentials missing or invalid in worker home"),
+            "{}",
+            plan.command
+        );
+        assert!(
+            control_dir_for_run(run_id)
+                .unwrap()
+                .join("credential-files-provisioned.json")
+                .is_file()
+        );
     }
     // ── TranscriptAccess ────────────────────────────────────────────────────
 

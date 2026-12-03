@@ -262,6 +262,7 @@ fn reclaim_keeps_control_and_legacy_transcripts_and_removes_process_settings() {
     fs::write(&brain, b"keep-brain").unwrap();
     fs::write(cli.join("settings.json"), b"drop-settings").unwrap();
     fs::write(cli.join("log"), b"drop-log").unwrap();
+    fs::write(cli.join("antigravity-oauth-token"), b"secret fallback sentinel").unwrap();
     let rules_root = container.join("rules-root");
     fs::create_dir_all(&rules_root).unwrap();
     fs::write(rules_root.join("AGENTS.md"), b"drop-rules").unwrap();
@@ -282,6 +283,10 @@ fn reclaim_keeps_control_and_legacy_transcripts_and_removes_process_settings() {
         "keep-control"
     );
     assert_eq!(fs::read_to_string(control.join("agy.log")).unwrap(), "startup failure");
+    let inventory = fs::read_to_string(control.join("credential-files-teardown.json")).unwrap();
+    assert!(inventory.contains("antigravity-oauth-token"));
+    assert!(!inventory.contains("secret fallback sentinel"));
+    assert!(!cli.join("antigravity-oauth-token").exists());
 }
 
 #[test]
@@ -305,7 +310,8 @@ fn models_probe_initialization_cannot_contaminate_session_log() {
         &binary,
         r#"#!/bin/sh
 test "$1" = "--log-file" || exit 1
-printf '%s\n' 'CLI settings initialized: permissions=&{Allow:[] Deny:[] Ask:[]}, toolPermission=request-review' >> "$2"
+printf '%s\n' 'ChainedAuth: authenticated via keyring
+CLI settings initialized: permissions=&{Allow:[] Deny:[] Ask:[]}, toolPermission=request-review' >> "$2"
 "#,
     )
     .unwrap();
@@ -331,7 +337,7 @@ printf '%s\n' 'CLI settings initialized: permissions=&{Allow:[] Deny:[] Ask:[]},
     fs::write(
         &log,
         format!(
-            "CLI settings initialized: permissions=&{{Allow:[] Deny:[{}] Ask:[]}}, toolPermission=request-review\n{}\n",
+            "CLI settings initialized: permissions=&{{Allow:[] Deny:[{}] Ask:[]}}, toolPermission=request-review\n{}\nChainedAuth: authenticated via keyring\n",
             settings.deny_rules().join(" "),
             super::super::permissions::HOOKS_LOADED_LINE,
         ),

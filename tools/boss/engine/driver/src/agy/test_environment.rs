@@ -129,6 +129,8 @@ if sys.argv[-1:] != ["models"]:
 print("Fetching available models...")
 if not os.path.exists(os.path.join(home, "Library", "Keychains", "login.keychain-db")):
     sys.exit("Error: Please sign in to view available models. Launch the CLI without arguments to sign in.")
+with open(sys.argv[sys.argv.index("--log-file") + 1], "a") as log:
+    log.write("ChainedAuth: authenticated via keyring\n")
 print("gemini-3.8-flash")
 "#;
 

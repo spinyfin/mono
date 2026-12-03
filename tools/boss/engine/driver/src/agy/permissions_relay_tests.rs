@@ -374,7 +374,8 @@ fn relay_holds_the_brief_until_the_cli_log_shows_the_hooks_loaded() {
         serde_json::to_string(&serde_json::json!({
             "log_path": root.path().join("agy.log"),
             "expected": expected,
-            "require": [HOOKS_LOADED_LINE],
+            "require": [HOOKS_LOADED_LINE, super::super::credentials::AUTHENTICATED],
+            "authentication": super::super::credentials::AUTHENTICATED,
             "forbid": [HOOKS_UNPARSEABLE_LINE, HOOKS_NONE_LOADED_LINE],
         }))
         .unwrap(),
@@ -392,9 +393,14 @@ hooks = {
     'absent': 'I1117 hooks_manager.go:54] loaded 0 named hooks from 0 hooks.json file(s)',
     'unparseable': 'E1117 hooks_manager.go:34] failed to parse hooks.json at /h: bad\nI1117 hooks_manager.go:54] loaded 0 named hooks from 1 hooks.json file(s)',
     'missing': '',
-}[mode]
+}['loaded' if mode.startswith('auth-') else mode]
 (root / 'agy.log').write_text(init + '\n' + hooks + '\n')
-if mode != 'loaded':
+if mode == 'auth-delayed':
+    assert not select.select([0], [], [], 2.5)[0], 'brief before authentication'
+if mode != 'auth-missing':
+    with (root / 'agy.log').open('a') as log:
+        log.write('ChainedAuth: authenticated via keyring\n')
+if mode not in ('loaded', 'auth-delayed'):
     assert not select.select([0], [], [], 3.5)[0], 'brief although the hooks did not load'
     raise SystemExit(7)
 data = b''
@@ -404,7 +410,14 @@ os.write(1, b'\r\nprivate sentinel')
 assert os.read(0, 1) == b'\r'
 "#;
     fs::write(root.path().join("stub.py"), code).unwrap();
-    for mode in ["loaded", "missing", "absent", "unparseable"] {
+    for mode in [
+        "loaded",
+        "missing",
+        "absent",
+        "unparseable",
+        "auth-missing",
+        "auth-delayed",
+    ] {
         for name in [
             "agy.log",
             initial_prompt::DELIVERED_MARKER,
@@ -424,7 +437,7 @@ assert os.read(0, 1) == b'\r'
         )
         .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if mode == "loaded" {
+        if mode == "loaded" || mode == "auth-delayed" {
             assert!(output.status.success(), "{stderr}");
             assert!(root.path().join(initial_prompt::DELIVERED_MARKER).exists());
         } else {
@@ -435,6 +448,12 @@ assert os.read(0, 1) == b'\r'
             );
             assert!(!root.path().join(initial_prompt::DELIVERED_MARKER).exists(), "{mode}");
             assert!(root.path().join(initial_prompt::UNDELIVERED_MARKER).exists(), "{mode}");
+            if mode == "auth-missing" {
+                assert!(
+                    stderr.contains("agy credentials missing or invalid in worker home"),
+                    "{stderr}"
+                );
+            }
             if mode == "absent" {
                 assert!(
                     stderr.contains("startup failure that disarms the guards"),
