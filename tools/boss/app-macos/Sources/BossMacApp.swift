@@ -10,13 +10,11 @@ private let appOpenLog = Logger(subsystem: "dev.spinyfin.bossmacapp", category: 
 @main
 struct BossMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var chatModel: ChatViewModel = {
-        if BossMetricsCapture.enabled { return BossMetricsCapture.model }
-        if TokenUsageCapture.enabled { return TokenUsageCapture.model }
-        return ChatViewModel(paths: BossEnginePaths.production())
-    }()
+    @StateObject private var models = BossAppModels()
+    private var chatModel: ChatViewModel { models.chat }
 
     var body: some Scene {
+        let _ = BossTooltipCapture.recordSceneBody()
         WindowGroup {
             ContentView()
                 .task {

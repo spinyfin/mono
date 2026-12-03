@@ -90,12 +90,22 @@ final class BoardDiagnostics {
     }
 
     func register(_ view: NSView, id: String) {
-        probes.setObject(view, forKey: token(id) as NSString)
+        let key = token(id)
+        guard probes.object(forKey: key as NSString) !== view else { return }
+        probes.setObject(view, forKey: key as NSString)
+        record("card-viewport-mounted", ["id": key])
+    }
+
+    func viewport(for id: String) -> NSView? {
+        probes.object(forKey: token(id) as NSString)
     }
 
     func unregister(_ view: NSView, id: String) {
         let key = token(id) as NSString
-        if probes.object(forKey: key) === view { probes.removeObject(forKey: key) }
+        if probes.object(forKey: key) === view {
+            probes.removeObject(forKey: key)
+            record("card-viewport-unmounted", ["id": key as String])
+        }
     }
 
     func geometry(board: NSView?) -> [[String: String]] {
