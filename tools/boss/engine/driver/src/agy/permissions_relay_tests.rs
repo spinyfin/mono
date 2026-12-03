@@ -478,6 +478,66 @@ for opener, body in ((b"\x1b]0;", b"x" * 65000), (b"\x1b[", b"1;" * 32000)):
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
+#[test]
+fn screen_view_batches_text_without_changing_cursor_or_wrapping() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("initial-prompt.py"), LAUNCHER).unwrap();
+    let harness = r#"
+import importlib.util, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("launcher", root / "initial-prompt.py")
+launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launcher)
+
+view = launcher.TerminalTail(height=0, width=0)
+view.feed(b"abc")
+assert view.text() == b"c", view.text()
+
+view = launcher.TerminalTail(height=2, width=5)
+view.feed(b"abcdefghijk")
+assert view.text() == b"fghij\nk", view.text()
+assert (view.x, view.y) == (1, 1)
+view.feed(b"\rXY\x1b[1;4HZ")
+assert view.text() == b"fghZj\nXY", view.text()
+view.feed(b"\x1b[2J\x1b[2;4H12")
+assert view.text() == b"\n   12", view.text()
+assert (view.x, view.y) == (5, 1)  # wrapping waits for the next character
+view.feed(b"3")
+assert view.text() == b"   12\n3", view.text()
+
+# Feeding byte by byte exercises every UTF-8/control boundary. Whole chunks
+# must give the same screen, cursor, pending escape, and subsequent output.
+payload = ("ascii text wraps " * 40 + "界e\u0301🙂\rreplace\b!\nnext"
+           + "\x1b[2;3Hoverwrite\x1b[K\x1b]0;title\x07tail\x1b[").encode()
+for height, width in ((1, 1), (2, 5), (3, 17), (50, 220)):
+    reference = launcher.TerminalTail(height, width)
+    for byte in payload:
+        reference.feed(bytes([byte]))
+    completed = launcher.TerminalTail(height, width)
+    suffix = b"2J\x1b[Hstill tracked"
+    for byte in payload + suffix:
+        completed.feed(bytes([byte]))
+    for chunk_size in (7, 64, len(payload)):
+        view = launcher.TerminalTail(height, width)
+        for offset in range(0, len(payload), chunk_size):
+            view.feed(payload[offset:offset + chunk_size])
+        assert (view.rows, view.x, view.y, view.pending) == (
+            reference.rows, reference.x, reference.y, reference.pending)
+        view.feed(suffix)
+        assert view.pending == ""
+        assert (view.rows, view.x, view.y) == (completed.rows, completed.x, completed.y)
+"#;
+    let output = boss_command_runner::output_blocking_timeout(
+        std::process::Command::new("python3")
+            .args(["-c", harness])
+            .arg(root.path())
+            .stdin(std::process::Stdio::null()),
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 /// A CLI that finds no credential in the run's home stops on its sign-in menu,
 /// where Return selects `Google OAuth` and opens a browser. The relay must
 /// write nothing to that screen and must fail the delivery naming it. Closed
@@ -507,9 +567,11 @@ tty.setraw(0)
 menu = (b' Welcome to the Antigravity CLI. You are currently not signed in.\r\n'
         b' Select login method:\r\n > 1. Google OAuth\r\n   2. Use a Google Cloud project\r\n'
         b'   \xe2\x86\x91/\xe2\x86\x93 Navigate \xc2\xb7 enter Select\r\n')
-os.write(1, b'\x1b[?2004h' + (menu if sys.argv[1] == 'menu' else b'') + b'? for shortcuts')
 received = root / ('received-' + sys.argv[1])
 received.write_bytes(b'')
+# Publishing a blocking menu lets the relay terminate us immediately. Make
+# the input recorder observable before publishing that readiness signal.
+os.write(1, b'\x1b[?2004h' + (menu if sys.argv[1] == 'menu' else b'') + b'? for shortcuts')
 data = b''
 while not data.endswith(b'\r'):
     if select.select([0], [], [], 0.05)[0]:
