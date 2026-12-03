@@ -395,6 +395,33 @@ pub struct CoordinatorChatUsage {
     pub model: Option<String>,
 }
 
+/// A native child session, updated in place by the adapter's lifecycle events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorChatAgentItem {
+    pub session_id: String,
+    pub name: String,
+    pub status: CoordinatorChatAgentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_ts_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_activity: Option<String>,
+}
+
+/// Lifecycle status; Unknown covers non-terminal or unrecognised adapter states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinatorChatAgentStatus {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+    #[serde(other)]
+    Unknown,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,30 +537,4 @@ mod tests {
         assert_eq!(encoded["kind"]["notice_kind"], "compaction");
         assert_eq!(serde_json::from_value::<CoordinatorChatItem>(encoded).unwrap(), notice);
     }
-}
-
-/// A native child session, updated in place by the adapter's lifecycle events.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
-#[builder(on(String, into))]
-pub struct CoordinatorChatAgentItem {
-    pub session_id: String,
-    pub name: String,
-    pub status: CoordinatorChatAgentStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended_ts_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_activity: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CoordinatorChatAgentStatus {
-    Running,
-    Completed,
-    Failed,
-    Stopped,
-    #[serde(other)]
-    Unknown,
 }

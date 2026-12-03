@@ -203,3 +203,54 @@ fn foreground_agent_finishes_before_parent_turn_and_redacts_its_labels() {
     restored.apply_record(&duplicate);
     assert_eq!(restored.items(), reducer.items());
 }
+
+#[test]
+fn child_permissions_preserve_open_coordinator_stream() {
+    for session in ["child", "unannounced"] {
+        let mut reducer = ConversationReducer::new(CredentialRedactor::none());
+        for record in &records("completed")[..5] {
+            reducer.apply_record(record);
+        }
+        let stream = reducer.in_progress_message().unwrap();
+        reducer.apply_record(&WireRecord {
+            seq: 6,
+            ts_ms: 6000,
+            dir: Direction::FromAgent,
+            line: json!({"jsonrpc":"2.0","id":22,"method":"session/request_permission",
+                "params":{"sessionId":session,"toolCall":{"toolCallId":"permission-tool","title":"Read file","kind":"read"},
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}).to_string(),
+            invalid: None,
+        });
+        assert_eq!(reducer.in_progress_message(), Some(stream));
+        assert!(
+            reducer
+                .items()
+                .iter()
+                .any(|item| matches!(item.kind, CoordinatorChatItemKind::PermissionRequest(_)))
+        );
+    }
+}
+
+#[test]
+fn unannounced_session_traffic_never_becomes_coordinator_activity() {
+    let mut reducer = ConversationReducer::new(CredentialRedactor::none());
+    for record in &records("completed")[..5] {
+        reducer.apply_record(record);
+    }
+    let before = reducer.items().to_vec();
+    let stream = reducer.in_progress_message();
+    for (index, frame) in [
+        update("unannounced", json!({"sessionUpdate":"tool_call","toolCallId":"unknown-tool","title":"Child tool","kind":"execute","status":"pending"})),
+        update("unannounced", json!({"sessionUpdate":"tool_call_update","toolCallId":"unknown-tool","status":"completed"})),
+        update("unannounced", json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Child prose"}})),
+        update("root", json!({"sessionUpdate":"subagent_state_update","subagentSessionId":"missing","state":"completed"})),
+    ].iter().enumerate() {
+        reducer.apply_record(&WireRecord {
+            seq: 6 + index as u64, ts_ms: 6000, dir: Direction::FromAgent,
+            line: frame.to_string(), invalid: None,
+        });
+    }
+    assert_eq!(reducer.items(), before);
+    assert_eq!(reducer.in_progress_message(), stream);
+    assert!(reducer.agent_index("missing").is_none());
+}

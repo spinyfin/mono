@@ -497,10 +497,10 @@ final class CoordinatorChatModel: ObservableObject {
     /// internal telemetry (surfaced in the status footer via `state.usage`)
     /// and must not appear as transcript rows.
     var transcriptItems: [CoordinatorChatItem] {
-        items.filter { item in
+        let agentIds = Set(items.compactMap { $0.agent?.sessionId })
+        return items.filter { item in
             if case .usage = item.kind { return false }
-            if case let .toolCall(tool) = item.kind, tool.parentToolCallId != nil || tool.agentSessionId != nil { return false }
-            if case let .agent(agent) = item.kind, agent.parentSessionId != nil { return false }
+            if let owner = item.owningAgentId, agentIds.contains(owner) { return false }
             return true
         }
     }

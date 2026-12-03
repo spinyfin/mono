@@ -567,7 +567,7 @@ impl ConversationReducer {
         let is_child_permission = params
             .get("sessionId")
             .and_then(Value::as_str)
-            .is_some_and(|id| self.agent_index(id).is_some())
+            .is_some_and(|id| self.is_child_session(id))
             || params
                 .pointer("/toolCall/_meta/claudeCode/parentToolUseId")
                 .or_else(|| params.pointer("/_meta/claudeCode/parentToolUseId"))

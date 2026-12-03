@@ -107,4 +107,43 @@ final class CoordinatorChatAgentTests: XCTestCase {
         XCTAssertEqual(model.agentDescendants(of: parent), [nested, nestedTool, siblingTool])
         XCTAssertEqual(CoordinatorChatAgentItem.descendants(of: nested, in: model.items), [nestedTool])
     }
+
+    @MainActor
+    func testUnresolvedOwnersFallBackToTranscriptRows() {
+        let client = EngineClient(socketPath: "/tmp/unused-chat-owner.sock")
+        let kinds: [[String: Any]] = [
+            ["type": "tool_call", "tool_call_id": "skill", "tool_name": "Skill", "title": "Skill", "status": "completed"],
+            ["type": "tool_call", "tool_call_id": "child", "parent_tool_call_id": "skill", "title": "Read", "status": "completed"],
+            ["type": "tool_call", "tool_call_id": "orphan", "agent_session_id": "missing", "title": "Search", "status": "completed"],
+        ]
+        let items = kinds.enumerated().compactMap { index, kind in
+            client.parseCoordinatorChatItem([
+                "id": "item-\(index)", "seq": index + 1, "updated_seq": index + 1, "ts_ms": 1000, "kind": kind,
+            ])
+        }
+        XCTAssertEqual(items.count, 3)
+        let model = CoordinatorChatModel()
+        model.loadFixture(items: items)
+        XCTAssertEqual(model.transcriptItems, items)
+    }
+
+    @MainActor
+    func testLegacyLaunchDetailsRetainFailureAndForegroundResult() {
+        for (status, output, notRun) in [
+            (CoordinatorChatToolStatus.failed, "Agent launch failed: unavailable", "refused"),
+            (.completed, "Found the relevant source file", ""),
+        ] {
+            let tool = CoordinatorChatToolCallItem(
+                toolCallId: "launch", blockedByAutoMode: false, status: status, title: "Inspect source",
+                toolKind: .think, input: "{\"prompt\":\"Inspect source\",\"run_in_background\":false}",
+                nonExecutionKind: notRun.isEmpty ? nil : notRun, output: output,
+                parentToolCallId: nil, toolName: "Agent"
+            )
+            let presentation = CoordinatorChatToolPresentation(tool)
+            XCTAssertEqual(presentation.output?.body, output)
+            XCTAssertEqual(presentation.input?.body, tool.input)
+            XCTAssertEqual(presentation.notRunLabel, notRun.isEmpty ? nil : "Not run · refused")
+            XCTAssertEqual(CoordinatorChatAgentItem.legacy(tool)?.status, status == .failed ? .failed : .completed)
+        }
+    }
 }

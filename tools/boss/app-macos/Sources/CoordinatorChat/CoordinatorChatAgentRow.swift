@@ -99,7 +99,7 @@ struct CoordinatorChatAgentRow: View {
                         .font(.caption2)
                     Image(systemName: "person.crop.rectangle.stack")
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Background agent").font(.caption.weight(.semibold))
+                        Text("Agent").font(.caption.weight(.semibold))
                         Text(agent.name).font(.callout).lineLimit(2)
                         if agent.status == .running {
                             TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -119,6 +119,10 @@ struct CoordinatorChatAgentRow: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("coordinator-chat-agent-\(agent.sessionId)")
             if expanded {
+                if case let .toolCall(tool) = item.kind {
+                    CoordinatorChatToolDetails(model: CoordinatorChatToolPresentation(tool))
+                        .padding(.leading, 18)
+                }
                 ForEach(children) { child in
                     if let nested = child.agent {
                         // Type erasure bounds recursive SwiftUI view inference.
@@ -127,7 +131,7 @@ struct CoordinatorChatAgentRow: View {
                             items: CoordinatorChatAgentItem.descendants(of: child, in: items)
                         ))
                     } else if case let .toolCall(tool) = child.kind {
-                        CoordinatorChatToolRow(tool: tool)
+                        CoordinatorChatToolRow(tool: tool, isNested: false)
                     }
                 }
                 .padding(.leading, 18)

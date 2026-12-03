@@ -4,6 +4,11 @@ use super::*;
 use boss_protocol::{CoordinatorChatAgentItem, CoordinatorChatAgentStatus};
 
 impl ConversationReducer {
+    pub(super) fn is_child_session(&self, session_id: &str) -> bool {
+        self.agent_index(session_id).is_some()
+            || self.state.session_id.as_deref().is_some_and(|root| root != session_id)
+    }
+
     pub(super) fn agent_index(&self, session_id: &str) -> Option<usize> {
         self.items.items.iter().position(
             |item| matches!(&item.kind, CoordinatorChatItemKind::Agent(agent) if agent.session_id == session_id),
@@ -19,6 +24,10 @@ impl ConversationReducer {
         let update = &params["update"];
         let kind = update["sessionUpdate"].as_str().unwrap_or_default();
         let owner = params["sessionId"].as_str().unwrap_or_default();
+        // Unannounced sessions cannot own coordinator activity or lifecycle events.
+        if self.is_child_session(owner) && self.agent_index(owner).is_none() {
+            return true;
+        }
         if matches!(kind, "subagent_spawned" | "subagent_state_update") {
             let Some(session_id) = update["subagentSessionId"].as_str() else {
                 return true;
@@ -74,11 +83,12 @@ impl ConversationReducer {
         let Some(agent_idx) = self.agent_index(owner) else {
             // Legacy child text also carries attribution. It must never become
             // coordinator prose; legacy tool calls retain their parent id.
-            return !matches!(kind, "tool_call" | "tool_call_update")
-                && update
-                    .pointer("/_meta/claudeCode/parentToolUseId")
-                    .and_then(Value::as_str)
-                    .is_some();
+            return self.is_child_session(owner)
+                || !matches!(kind, "tool_call" | "tool_call_update")
+                    && update
+                        .pointer("/_meta/claudeCode/parentToolUseId")
+                        .and_then(Value::as_str)
+                        .is_some();
         };
         // Child model/config/usage/text updates do not mutate the coordinator's
         // state or streaming buffers. Latest activity comes from its tool rows.

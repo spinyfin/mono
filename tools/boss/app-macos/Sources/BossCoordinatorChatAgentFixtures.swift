@@ -25,8 +25,16 @@ enum BossCoordinatorChatAgentFixtures {
         func tool(_ id: String, owner: String, title: String, status: CoordinatorChatToolStatus) -> CoordinatorChatItemKind {
             .toolCall(CoordinatorChatToolCallItem(
                 toolCallId: id, blockedByAutoMode: false, status: status, title: title, toolKind: .execute,
-                input: nil, nonExecutionKind: nil, output: nil, parentToolCallId: nil, toolName: "Bash",
+                input: nil, nonExecutionKind: nil, output: nil, parentToolCallId: id == "a" ? "legacy-launch" : nil, toolName: "Bash",
                 agentSessionId: owner
+            ))
+        }
+        func legacy(_ id: String, status: CoordinatorChatToolStatus, output: String) -> CoordinatorChatItemKind {
+            .toolCall(CoordinatorChatToolCallItem(
+                toolCallId: id, blockedByAutoMode: false, status: status, title: "Inspect source",
+                toolKind: .think, input: "{\"prompt\":\"Inspect source\",\"run_in_background\":false}",
+                nonExecutionKind: status == .failed ? "refused" : nil, output: output,
+                parentToolCallId: nil, toolName: "Agent"
             ))
         }
         model.loadFixture(items: [
@@ -44,8 +52,10 @@ enum BossCoordinatorChatAgentFixtures {
             item("tool-c", 7, tool("c", owner: "done", title: "Inspect source files", status: .completed)),
             item("agent-failed", 8, agent("failed", name: "Check unavailable dependency", status: .failed)),
             item("agent-stopped", 9, agent("stopped", name: "Search older revisions", status: .stopped)),
+            item("legacy-failed", 10, legacy("legacy-failed", status: .failed, output: "Agent launch failed: unavailable")),
+            item("legacy-result", 11, legacy("legacy-result", status: .completed, output: "Found the relevant source file")),
         ], state: CoordinatorChatConnectionState(
-            authState: .authenticated, cancelRequested: false, lastSeq: 9, phase: .idle,
+            authState: .authenticated, cancelRequested: false, lastSeq: 11, phase: .idle,
             supportsAsyncTasks: true, supportsBackgroundSubagents: true,
             agentName: "claude-agent-acp", agentVersion: "0.110.0", mode: "auto", model: nil,
             sessionId: "capture-agents", usage: nil

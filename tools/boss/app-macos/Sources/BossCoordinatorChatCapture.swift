@@ -174,7 +174,7 @@ enum BossCoordinatorChatCapture {
 
         let size: NSSize
         if captureAgents {
-            size = NSSize(width: 480, height: 980)
+            size = NSSize(width: 480, height: scenario == .activity ? 1900 : 1100)
         } else {
             size = switch scenario {
             case .failed: NSSize(width: 420, height: 420)
