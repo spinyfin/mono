@@ -271,12 +271,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                     | Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
             )
         {
-            refuse_merge_when_ready(
-                &sink,
-                &request_id,
-                &work_item_id,
-                "This PR is still leaving the merge queue; try again shortly.".to_owned(),
-            );
+            super::review::reply_duplicate_trunk_merge_click(&sink, &request_id, work_item_id, pr_url, active);
             return;
         }
 

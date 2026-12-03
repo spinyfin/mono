@@ -345,15 +345,15 @@ enum EngineEvent {
     case liveWorkspaceTerminalReady(workItemID: String, workspacePath: String)
     /// No merge initiated; these open revisions must be acknowledged before merging.
     case mergeConfirmationRequired(workItemID: String, revisions: [OpenMergeRevision])
-    /// Response to `merge_when_ready` — the engine has successfully
-    /// initiated the merge process for the PR. `action` is
-    /// `"merge_requested"` (GitHub accepted the request while its derived
-    /// state converges), `"trunk_enqueued"` (submitted to a `trunk_queue`-mechanism
-    /// product's Trunk merge queue), `"trunk_already_enqueued"` (already
-    /// live in that queue; this click did not re-submit), or
-    /// `"rebasing_onto_base"` (CI-blocked branch is behind base and the engine
-    /// is rebasing before arming). The PR-reconciler
-    /// is kicked on the engine side so the kanban state refreshes promptly.
+    /// Response to the merge request: a neutral acknowledgement of the current
+    /// merge status, not necessarily a new submission. Values from the engine's
+    /// MergeAction::as_str are: "merge_requested" (GitHub accepted the request),
+    /// "trunk_enqueued" (submitted to Trunk), "trunk_already_enqueued" (already
+    /// live in Trunk; no resubmission), "resolving_conflicts" (conflict resolution
+    /// requested), "merge_request_recorded" (a standing request is retained,
+    /// including a failed or conflict-superseded intent), "already_merged",
+    /// "rebasing_onto_base", "rebase_waiting_for_checks", and "merge_in_progress".
+    /// The last three report preparation already underway or waiting on checks.
     case mergeWhenReadyAccepted(workItemID: String, prURL: String, action: String)
     /// GitHub OAuth auth-state push (OAuth device-flow design §4).
     /// Delivered both as the immediate reply to a `git_hub_auth_*`

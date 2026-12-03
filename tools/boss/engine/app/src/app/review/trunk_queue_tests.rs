@@ -126,6 +126,7 @@ async fn merge_preflight_failures_are_plain_language() {
 }
 
 mod auto_merge_disabled;
+mod plain_refusals;
 
 use std::time::Duration;
 
@@ -1201,11 +1202,10 @@ async fn refused_merge_request_releases_a_deferred_conflict() {
         task.merge_intent.as_ref().is_some_and(|intent| intent.is_active()),
         "a request GitHub refused over the conflict still stands"
     );
-    assert!(
-        task.merge_queue_detail
-            .unwrap()
-            .contains("Resolving conflicts with main")
-    );
+    let detail = task.merge_queue_detail.unwrap();
+    assert!(detail.contains("Resolving conflicts with main"));
+    let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(detail["refusal"], refusal);
 
     let message = merge_error(plain).await;
     assert_eq!(

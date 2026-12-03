@@ -653,12 +653,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                     resolved_at: None,
                 });
             }
-            if conflict_released
-                && let Err(err) = work_db.note_merge_refusal(
-                    &work_item_id,
-                    "Boss is resolving conflicts and will merge this PR afterwards.",
-                )
-            {
+            if conflict_released && let Err(err) = work_db.note_merge_refusal(&work_item_id, &message) {
                 tracing::warn!(work_item_id = %work_item_id, ?err, "merge_when_ready: could not keep the refusal");
             }
             if kick_reconciler_on_error {
@@ -1208,7 +1203,7 @@ fn rebase_arm_error(after_rebase: Option<&AfterRebaseRecord>, detail: &str) -> S
 /// for this work item. Never calls `submitPullRequest`. Distinguishes
 /// "already in the queue" from "intent exists but is not advancing" so
 /// a click is never reported as a submission that did not happen.
-fn reply_duplicate_trunk_merge_click(
+pub(super) fn reply_duplicate_trunk_merge_click(
     sink: &Arc<SessionSink>,
     request_id: &str,
     work_item_id: String,

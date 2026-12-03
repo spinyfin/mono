@@ -1681,18 +1681,15 @@ pub enum FrontendEvent {
         work_item_id: String,
         revisions: Vec<crate::OpenMergeRevision>,
     },
-    /// Response to [`FrontendRequest::MergeWhenReady`]: the engine has
-    /// successfully initiated the merge process for the PR. `action`
-    /// identifies what happened: `"merge_requested"` (GitHub accepted the
-    /// request but its queue/auto-merge projection may still be converging),
-    /// `"trunk_enqueued"` (PR submitted to a `trunk_queue`-mechanism
-    /// product's Trunk merge queue), or `"trunk_already_enqueued"` (duplicate
-    /// click while an intent is still live in that queue; `submitPullRequest`
-    /// was not called). A duplicate click against a terminal/non-advancing
-    /// intent (e.g. `last_trunk_state = "failed"`) is a [`Self::WorkError`],
-    /// not this event. The PR-reconciler is kicked on the engine side so the
-    /// kanban state refreshes promptly without waiting for the next periodic
-    /// sweep.
+    /// Response to the merge request: a neutral acknowledgement of the current
+    /// merge status, not necessarily a new submission. Values from the engine's
+    /// MergeAction::as_str are: "merge_requested" (GitHub accepted the request),
+    /// "trunk_enqueued" (submitted to Trunk), "trunk_already_enqueued" (already
+    /// live in Trunk; no resubmission), "resolving_conflicts" (conflict resolution
+    /// requested), "merge_request_recorded" (a standing request is retained,
+    /// including a failed or conflict-superseded intent), "already_merged",
+    /// "rebasing_onto_base", "rebase_waiting_for_checks", and "merge_in_progress".
+    /// The last three report preparation already underway or waiting on checks.
     #[worker(passthrough)]
     MergeWhenReadyAccepted {
         work_item_id: String,
