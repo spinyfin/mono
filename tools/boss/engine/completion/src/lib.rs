@@ -877,15 +877,6 @@ struct DiffSignatureFile {
 /// Used by the pure-rebase skip gate: identical signatures at two different
 /// `head` values (same `base`) mean the content introduced is identical,
 /// i.e. nothing changed but the base.
-async fn fetch_compare_files_json_cmd(repo_slug: &str, base: &str, head: &str) -> Result<String> {
-    let trimmed = gh_scope(
-        callers::COMPLETION,
-        gh_compare_jq(repo_slug, base, head, "[.files[] | {filename, status, patch}]"),
-    )
-    .await?;
-    Ok(trimmed)
-}
-
 async fn fetch_diff_signature_cmd(repo_slug: &str, base: &str, head: &str) -> Result<String> {
     let trimmed = fetch_compare_files_json_cmd(repo_slug, base, head).await?;
     let endpoint = format!("repos/{repo_slug}/compare/{base}...{head}");
@@ -900,6 +891,16 @@ async fn fetch_diff_signature_cmd(repo_slug: &str, base: &str, head: &str) -> Re
         })
         .collect::<Vec<_>>()
         .join("\u{1e}"))
+}
+
+/// GitHub compare `.files[]` JSON (`filename`, `status`, `patch`) for band-aid classification.
+async fn fetch_compare_files_json_cmd(repo_slug: &str, base: &str, head: &str) -> Result<String> {
+    let trimmed = gh_scope(
+        callers::COMPLETION,
+        gh_compare_jq(repo_slug, base, head, "[.files[] | {filename, status, patch}]"),
+    )
+    .await?;
+    Ok(trimmed)
 }
 
 /// Strip the numeric line-position range out of every unified-diff hunk

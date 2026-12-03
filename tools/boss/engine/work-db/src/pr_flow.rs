@@ -264,11 +264,14 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         if execution.status.is_terminal() {
+            let mut pending = PendingEvents::new();
             if matches!(target, WorkerPrCompletionTarget::Done) {
-                let mut pending = PendingEvents::new();
                 merge_evidence::record_and_stage(&mut pending, &tx, &execution.work_item_id, pr_url, &now_string())?;
-                commit_and_publish(tx, pending, &self.event_bus)?;
             }
+            if let Some(task) = query_task(&tx, &execution.work_item_id)? {
+                ci_repair_outcomes::maybe_record_push_from_completion(&tx, &execution, &task, pr_head_after)?;
+            }
+            commit_and_publish(tx, pending, &self.event_bus)?;
             return Ok(None);
         }
         if !execution.status.is_live() {

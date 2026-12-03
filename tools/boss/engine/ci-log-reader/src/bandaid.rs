@@ -25,15 +25,17 @@ pub enum BandaidDetection {
 }
 
 /// Classify a compare between the original failing head and the pushed repair
-/// head. `patch` is the concatenated unified diffs (GitHub `files[].patch`).
-/// Without patch text, a change cannot be classified and returns
-/// [`BandaidDetection::Unavailable`].
-pub fn classify_bandaid_change(_paths: &[&str], patch: &str) -> BandaidDetection {
+/// head. `paths` scopes new-key limit relaxations to config files (CHECKS.yaml,
+/// BUILD/Bazel, `*.toml`); `patch` is the concatenated unified diffs
+/// (GitHub `files[].patch`). Without patch text, a change cannot be classified
+/// and returns [`BandaidDetection::Unavailable`].
+pub fn classify_bandaid_change(paths: &[&str], patch: &str) -> BandaidDetection {
     if patch.trim().is_empty() {
         return BandaidDetection::Unavailable;
     }
+    let path = paths.first().copied().unwrap_or("");
     let (added, removed) = extract_patch_lines(patch);
-    classify_delta(&added, &removed)
+    classify_file_delta(path, &added, &removed)
 }
 
 #[derive(Debug)]
@@ -85,17 +87,19 @@ pub fn classify_bandaid_from_compare_files_json(json: &str) -> BandaidDetection 
     let Some(files) = parse_compare_files(&raw_files) else {
         return BandaidDetection::Unavailable;
     };
-    let mut added = Vec::new();
-    let mut removed = Vec::new();
+    let mut deltas = Vec::new();
     for file in &files {
         let Some(patch) = file.patch else {
             return BandaidDetection::Unavailable;
         };
-        let (file_added, file_removed) = extract_patch_lines(patch);
-        added.extend(file_added);
-        removed.extend(file_removed);
+        let (added, removed) = extract_patch_lines(patch);
+        deltas.push(FileDelta {
+            path: file.filename,
+            added,
+            removed,
+        });
     }
-    classify_delta(&added, &removed)
+    classify_file_deltas(&deltas)
 }
 
 /// Isolate and classify a worker's change across a rebase by comparing the PR's
@@ -126,8 +130,7 @@ pub fn classify_bandaid_from_rebased_compares_json(before_json: &str, after_json
     let before_map: HashMap<&str, &CompareFile<'_>> = before_files.iter().map(|f| (f.filename, f)).collect();
     let after_map: HashMap<&str, &CompareFile<'_>> = after_files.iter().map(|f| (f.filename, f)).collect();
 
-    let mut worker_added = Vec::new();
-    let mut worker_removed = Vec::new();
+    let mut deltas = Vec::new();
 
     for after in &after_files {
         if let Some(before) = before_map.get(after.filename) {
@@ -142,32 +145,68 @@ pub fn classify_bandaid_from_rebased_compares_json(before_json: &str, after_json
             };
             let (b_add, b_rem) = extract_patch_lines(bp);
             let (a_add, a_rem) = extract_patch_lines(ap);
-            worker_added.extend(multiset_subtract(&a_add, &b_add));
-            worker_added.extend(multiset_subtract(&b_rem, &a_rem));
-            worker_removed.extend(multiset_subtract(&a_rem, &b_rem));
-            worker_removed.extend(multiset_subtract(&b_add, &a_add));
+            let Some((added, removed)) = isolate_rebased_worker_delta(&b_add, &b_rem, &a_add, &a_rem) else {
+                return BandaidDetection::Unavailable;
+            };
+            if added.is_empty() && removed.is_empty() {
+                continue;
+            }
+            deltas.push(FileDelta {
+                path: after.filename,
+                added,
+                removed,
+            });
         } else {
             let Some(ap) = after.patch else {
                 return BandaidDetection::Unavailable;
             };
-            let (a_add, a_rem) = extract_patch_lines(ap);
-            worker_added.extend(a_add);
-            worker_removed.extend(a_rem);
+            let (added, removed) = extract_patch_lines(ap);
+            deltas.push(FileDelta {
+                path: after.filename,
+                added,
+                removed,
+            });
         }
     }
 
     for before in &before_files {
         if !after_map.contains_key(before.filename) {
-            let Some(bp) = before.patch else {
+            if before.patch.is_none() {
                 return BandaidDetection::Unavailable;
-            };
-            let (b_add, b_rem) = extract_patch_lines(bp);
-            worker_removed.extend(b_add);
-            worker_added.extend(b_rem);
+            }
+            // A file present in the original PR three-dot diff and absent after
+            // rebase may be an upstream absorb, not a worker deletion.
+            return BandaidDetection::Unavailable;
         }
     }
 
-    classify_delta(&worker_added, &worker_removed)
+    classify_file_deltas(&deltas)
+}
+
+/// Isolate a worker's added/removed lines from two three-dot PR diffs of the
+/// same file. Trust only a pure extension (after has extra `+`/`-` lines, none
+/// of the original PR lines disappeared) or identical content. Mixed extras
+/// and missings are the overlapping-base-setting case: different merge bases
+/// invent worker edits, so the caller must treat the change as unmeasurable.
+fn isolate_rebased_worker_delta(
+    before_add: &[String],
+    before_rem: &[String],
+    after_add: &[String],
+    after_rem: &[String],
+) -> Option<(Vec<String>, Vec<String>)> {
+    let extra_add = multiset_subtract(after_add, before_add);
+    let extra_rem = multiset_subtract(after_rem, before_rem);
+    let missing_add = multiset_subtract(before_add, after_add);
+    let missing_rem = multiset_subtract(before_rem, after_rem);
+    let has_extra = !extra_add.is_empty() || !extra_rem.is_empty();
+    let has_missing = !missing_add.is_empty() || !missing_rem.is_empty();
+    if has_extra && has_missing {
+        return None;
+    }
+    if has_missing {
+        return None;
+    }
+    Some((extra_add, extra_rem))
 }
 
 fn normalize_hunk_headers(patch: &str) -> String {
@@ -202,6 +241,12 @@ fn multiset_subtract(minuend: &[String], subtrahend: &[String]) -> Vec<String> {
     result
 }
 
+struct FileDelta<'a> {
+    path: &'a str,
+    added: Vec<String>,
+    removed: Vec<String>,
+}
+
 fn extract_patch_lines(patch: &str) -> (Vec<String>, Vec<String>) {
     let mut added = Vec::new();
     let mut removed = Vec::new();
@@ -225,7 +270,34 @@ fn extract_patch_lines(patch: &str) -> (Vec<String>, Vec<String>) {
     (added, removed)
 }
 
-fn classify_delta(added: &[String], removed: &[String]) -> BandaidDetection {
+fn classify_file_deltas(deltas: &[FileDelta<'_>]) -> BandaidDetection {
+    if deltas.is_empty() {
+        return BandaidDetection::NotDetected;
+    }
+    let mut any_change = false;
+    let mut all_bandaid = true;
+    for delta in deltas {
+        match classify_file_delta(delta.path, &delta.added, &delta.removed) {
+            BandaidDetection::Unavailable => return BandaidDetection::Unavailable,
+            BandaidDetection::Detected => any_change = true,
+            BandaidDetection::NotDetected => {
+                if !delta.added.is_empty() || !delta.removed.is_empty() {
+                    any_change = true;
+                    all_bandaid = false;
+                }
+            }
+        }
+    }
+    if !any_change {
+        BandaidDetection::NotDetected
+    } else if all_bandaid {
+        BandaidDetection::Detected
+    } else {
+        BandaidDetection::NotDetected
+    }
+}
+
+fn classify_file_delta(path: &str, added: &[String], removed: &[String]) -> BandaidDetection {
     if added.is_empty() && removed.is_empty() {
         return BandaidDetection::NotDetected;
     }
@@ -243,15 +315,42 @@ fn classify_delta(added: &[String], removed: &[String]) -> BandaidDetection {
             removed_limits.entry(key).or_default().push(val);
         }
     }
+    let mut added_limit_counts: HashMap<String, usize> = HashMap::new();
+    for line in added {
+        if let Some((key, _)) = parse_limit_assignment(&line.to_ascii_lowercase()) {
+            *added_limit_counts.entry(key).or_default() += 1;
+        }
+    }
+    if removed_limits.values().any(|vals| vals.len() > 1) || added_limit_counts.values().any(|count| *count > 1) {
+        return BandaidDetection::Unavailable;
+    }
 
+    let config = is_config_path(path);
     if added
         .iter()
-        .all(|line| added_line_is_bandaid(&line.to_ascii_lowercase(), &removed_limits))
+        .all(|line| added_line_is_bandaid(&line.to_ascii_lowercase(), &removed_limits, config))
     {
         BandaidDetection::Detected
     } else {
         BandaidDetection::NotDetected
     }
+}
+
+fn is_config_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name == "checks.yaml"
+        || name == "checks.yml"
+        || name == "build"
+        || name == "build.bazel"
+        || name == "workspace"
+        || name == "workspace.bazel"
+        || name == ".bazelrc"
+        || name == "user.bazelrc"
+        || name.ends_with(".bazel")
+        || name.ends_with(".bzl")
+        || name.ends_with(".toml")
+        || name.ends_with(".yaml")
+        || name.ends_with(".yml")
 }
 
 fn removed_deletes_test_or_assertion(removed: &[String]) -> bool {
@@ -284,7 +383,7 @@ fn removed_deletes_test_or_assertion(removed: &[String]) -> bool {
 
 /// A raised limit, enabled skip/ignore attribute, or cache-disabling Bazel
 /// flag — not a tightening change, cache enablement, or legitimate code.
-fn added_line_is_bandaid(lower: &str, removed_limits: &HashMap<String, Vec<LimitValue>>) -> bool {
+fn added_line_is_bandaid(lower: &str, removed_limits: &HashMap<String, Vec<LimitValue>>, is_config: bool) -> bool {
     let t = lower.trim();
     if has_test_skip_directive(t) || has_cache_bypass_flag(t) {
         return true;
@@ -293,11 +392,9 @@ fn added_line_is_bandaid(lower: &str, removed_limits: &HashMap<String, Vec<Limit
         return enabled;
     }
     if let Some((key, after_val)) = parse_limit_assignment(t) {
-        return match removed_limits.get(&key) {
-            Some(before_vals) if !before_vals.is_empty() => before_vals
-                .iter()
-                .any(|before_val| after_val.is_greater_than(*before_val)),
-            _ => after_val.is_new_relaxation(),
+        return match removed_limits.get(&key).and_then(|vals| vals.first()) {
+            Some(before_val) => after_val.is_greater_than(*before_val),
+            None => is_config && after_val.is_new_relaxation(),
         };
     }
     false
@@ -311,13 +408,68 @@ fn has_test_skip_directive(t: &str) -> bool {
     if compact.contains("#[cfg(not(ci))]") || compact.contains("#[cfg(not(test))]") {
         return true;
     }
-    t.contains("@pytest.mark.skip")
-        || t.contains("@pytest.mark.xfail")
-        || t.contains("pytest.skip(")
-        || t.contains("pytest.xfail(")
-        || t.contains("unittest.skip")
-        || t.contains(".skip(")
-        || t.contains("xctskip(")
+    let code = strip_comments_and_strings(t);
+    if code.contains("@pytest.mark.skip")
+        || code.contains("@pytest.mark.xfail")
+        || code.contains("pytest.skip(")
+        || code.contains("pytest.xfail(")
+        || code.contains("unittest.skip")
+        || code.contains("xctskip(")
+    {
+        return true;
+    }
+    has_framework_skip_call(&code)
+}
+
+/// Recognised test-framework skip calls, matched as whole tokens with a
+/// non-identifier boundary before the receiver. Ordinary iterator
+/// `.skip(` (Rust `chars().skip`, `iter().skip`) does not match.
+fn has_framework_skip_call(t: &str) -> bool {
+    const RECEIVERS: &[&str] = &["it.skip(", "test.skip(", "describe.skip(", "this.skip(", "t.skip("];
+    for receiver in RECEIVERS {
+        let mut rest = t;
+        while let Some(idx) = rest.find(receiver) {
+            let before = if idx == 0 {
+                None
+            } else {
+                rest[..idx].chars().next_back()
+            };
+            if before.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_') {
+                return true;
+            }
+            rest = &rest[idx + receiver.len()..];
+        }
+    }
+    false
+}
+
+fn strip_comments_and_strings(t: &str) -> String {
+    let chars: Vec<char> = t.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
+            break;
+        }
+        if chars[i] == '#' && chars.get(i + 1) != Some(&'[') {
+            break;
+        }
+        if chars[i] == '"' || chars[i] == '\'' {
+            let quote = chars[i];
+            i += 1;
+            while i < chars.len() && chars[i] != quote {
+                if chars[i] == '\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 fn has_cache_bypass_flag(t: &str) -> bool {
@@ -359,7 +511,7 @@ fn has_cache_bypass_flag(t: &str) -> bool {
 /// boolean assignment.
 fn parse_skip_assignment(lower: &str) -> Option<bool> {
     let (key, raw_val) = split_assignment(lower)?;
-    if key != "skip" {
+    if key != "skip" && key != "flaky" {
         return None;
     }
     let val = raw_val
@@ -419,6 +571,8 @@ fn is_limit_key(ident: &str) -> bool {
             | "max_rss"
             | "max_memory"
             | "memory_limit"
+            | "size"
+            | "shard_count"
     ) || ident.ends_with("_timeout")
         || ident.ends_with("_timeout_secs")
         || ident.ends_with("_timeout_ms")
@@ -536,8 +690,8 @@ mod tests {
         );
         assert_eq!(
             classify_bandaid_change(
-                &["src/lib.rs"],
-                "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@\n+timeout = 120\n"
+                &["CHECKS.yaml"],
+                "--- a/CHECKS.yaml\n+++ b/CHECKS.yaml\n@@\n+timeout = 120\n"
             ),
             BandaidDetection::Detected
         );
@@ -725,6 +879,111 @@ mod tests {
         assert_eq!(
             classify_bandaid_from_rebased_compares_json(before, after_missing_patch),
             BandaidDetection::Unavailable
+        );
+    }
+
+    #[test]
+    fn overlapping_base_setting_and_upstream_absorb_are_unavailable() {
+        // Original PR raised timeout 60 → 120; main then changed the baseline
+        // to 90; the rebased repair only raises the retained PR value 120 → 180.
+        // Subtracting the two three-dot diffs invents a worker addition of 60.
+        let before =
+            r#"[{"filename":"CHECKS.yaml","status":"modified","patch":"@@\n-timeout = 60\n+timeout = 120\n"}]"#;
+        let after = r#"[{"filename":"CHECKS.yaml","status":"modified","patch":"@@\n-timeout = 90\n+timeout = 180\n"}]"#;
+        assert_eq!(
+            classify_bandaid_from_rebased_compares_json(before, after),
+            BandaidDetection::Unavailable
+        );
+
+        // Upstream landed the original PR's added function; after rebase the
+        // file disappears from the three-dot PR diff.
+        let before_feature = r#"[{"filename":"src/app.rs","status":"modified","patch":"@@\n+fn feature() {}\n"}]"#;
+        let after_absorbed = r#"[]"#;
+        assert_eq!(
+            classify_bandaid_from_rebased_compares_json(before_feature, after_absorbed),
+            BandaidDetection::Unavailable
+        );
+    }
+
+    #[test]
+    fn iterator_skip_is_not_a_test_skip_but_framework_forms_are() {
+        assert_eq!(
+            classify_bandaid_change(
+                &["src/lib.rs"],
+                "@@\n-doc.chars().take(length)\n+doc.chars().skip(start).take(length)\n"
+            ),
+            BandaidDetection::NotDetected
+        );
+        assert_eq!(
+            classify_bandaid_change(&["src/lib.rs"], "@@\n+let rest = lines.iter().skip(1);\n"),
+            BandaidDetection::NotDetected
+        );
+        assert_eq!(
+            classify_bandaid_change(&["src/lib.rs"], "@@\n+let comment = \"please .skip( this\";\n"),
+            BandaidDetection::NotDetected
+        );
+        assert_eq!(
+            classify_bandaid_change(&["tests/foo.js"], "@@\n+it.skip('flaky', () => {});\n"),
+            BandaidDetection::Detected
+        );
+        assert_eq!(
+            classify_bandaid_change(&["tests/foo.js"], "@@\n+test.skip('flaky', () => {});\n"),
+            BandaidDetection::Detected
+        );
+        assert_eq!(
+            classify_bandaid_change(&["tests/foo.js"], "@@\n+describe.skip('flaky', () => {});\n"),
+            BandaidDetection::Detected
+        );
+        assert_eq!(
+            classify_bandaid_change(&["tests/foo.js"], "@@\n+this.skip();\n"),
+            BandaidDetection::Detected
+        );
+        assert_eq!(
+            classify_bandaid_change(&["foo_test.go"], "@@\n+t.Skip(\"flaky\")\n"),
+            BandaidDetection::Detected
+        );
+    }
+
+    #[test]
+    fn bazel_size_bump_and_flaky_addition_are_detected() {
+        assert_eq!(
+            classify_bandaid_change(&["BUILD.bazel"], "@@\n-size = \"medium\"\n+size = \"enormous\"\n"),
+            BandaidDetection::Detected
+        );
+        assert_eq!(
+            classify_bandaid_change(&["BUILD.bazel"], "@@\n+flaky = True\n"),
+            BandaidDetection::Detected
+        );
+        assert_eq!(
+            classify_bandaid_change(&["BUILD.bazel"], "@@\n-shard_count = 2\n+shard_count = 8\n"),
+            BandaidDetection::Detected
+        );
+    }
+
+    #[test]
+    fn limit_pairing_is_per_file_and_ambiguous_pairs_are_unavailable() {
+        let mixed_files = r#"[
+            {"filename":"a.yaml","status":"modified","patch":"@@\n-timeout = 120\n+timeout = 60\n"},
+            {"filename":"b.yaml","status":"modified","patch":"@@\n-timeout = 30\n+timeout = 45\n"}
+        ]"#;
+        assert_eq!(
+            classify_bandaid_from_compare_files_json(mixed_files),
+            BandaidDetection::NotDetected
+        );
+
+        let same_file_multi = r#"[{"filename":"CHECKS.yaml","status":"modified","patch":"@@\n-timeout = 120\n-timeout = 30\n+timeout = 60\n+timeout = 45\n"}]"#;
+        assert_eq!(
+            classify_bandaid_from_compare_files_json(same_file_multi),
+            BandaidDetection::Unavailable
+        );
+
+        assert_eq!(
+            classify_bandaid_change(&["src/lib.rs"], "@@\n+let rate_limit = 10;\n"),
+            BandaidDetection::NotDetected
+        );
+        assert_eq!(
+            classify_bandaid_change(&["src/lib.rs"], "@@\n+retry_limit = 3\n"),
+            BandaidDetection::NotDetected
         );
     }
 }

@@ -2470,3 +2470,103 @@ async fn queue_rebounce_override_does_not_stamp_synthetic_fail_on_green_repair_h
         "raw green PR-head rollup must not be overwritten by the synthetic queue-rebounce fail override"
     );
 }
+
+/// A worker can push a repair head, have that head observed green, and have
+/// the PR merge (cancelling the live revision) before it declares completion.
+/// The repair attempt and its first CI result must remain queryable.
+#[tokio::test]
+async fn merged_sweep_after_green_observation_keeps_ci_repair_outcome_through_cancellation() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/4126";
+    let (product, chore) = make_chore_in_review(&db, "repair-merge-cancel", pr);
+
+    let attempt = db
+        .insert_ci_remediation(crate::work::CiRemediationInsertInput {
+            product_id: product,
+            work_item_id: chore.clone(),
+            pr_url: pr.to_owned(),
+            pr_number: 4126,
+            head_branch: "feature".into(),
+            head_sha_at_trigger: "orig".into(),
+            attempt_kind: "fix".into(),
+            consumes_budget: 1,
+            failed_checks: "[]".into(),
+            failure_kind: "pr_branch_ci".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .unwrap();
+    let revision = db
+        .create_revision(
+            crate::work::CreateRevisionInput::builder()
+                .parent_task_id(&chore)
+                .name("fix-ci")
+                .description("fix CI")
+                .created_via(format!("ci-fix:{}", attempt.id))
+                .build(),
+            &crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open),
+        )
+        .unwrap();
+    db.set_ci_remediation_revision_task_id(&attempt.id, &revision.id)
+        .unwrap();
+
+    let exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&revision.id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .repo_remote_url("git@github.com:foo/bar.git")
+                .build(),
+        )
+        .unwrap();
+    let (exec, run) = db
+        .start_execution_run(&exec.id, "agent-1", "repo-1", "lease-1", "ws-1", "/workspaces/ws-1")
+        .unwrap();
+    finish_run_worker_pane_alive(&db, &exec.id, &run.id, Some("Spawned worker pane in slot 1."));
+    db.set_execution_pr_head_before(&exec.id, "orig").unwrap();
+    db.mark_ci_remediation_running(&attempt.id, "lease-1", "ws-1", &exec.id)
+        .unwrap();
+
+    let probe = StubProbe::new();
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(pr.to_owned(), Ok(probe_ci_clean(pr, "repair")));
+    let publisher = Arc::new(RecordingPublisher::default());
+    let handler = RecordingCompletionHandler::default();
+
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, Some(&handler), None).await;
+    let after_open = db
+        .ci_repair_outcome(&attempt.id)
+        .unwrap()
+        .expect("observation binds the attempt");
+    assert_eq!(after_open.repair_head.as_deref(), Some("repair"));
+    assert_eq!(after_open.ci_result, Some(crate::work::CiRepairCiResult::Success));
+
+    probe.set(pr, PrLifecycleState::Merged);
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, Some(&handler), None).await;
+    assert_eq!(db.get_execution(&exec.id).unwrap().status, ExecutionStatus::Cancelled);
+
+    let later = db
+        .record_worker_pr_completion(
+            &exec.id,
+            pr,
+            Some("repair"),
+            None,
+            crate::work::WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap();
+    assert!(later.is_none(), "cancelled execution cannot re-complete");
+
+    let kept = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
+    assert_eq!(kept.repair_head.as_deref(), Some("repair"));
+    assert_eq!(kept.ci_result, Some(crate::work::CiRepairCiResult::Success));
+    let totals = db.ci_repair_outcome_totals_for_roots(&[&chore]).unwrap();
+    let row = totals.get(&chore).unwrap();
+    assert_eq!(row.countable, 1);
+    assert_eq!(row.next_ci_green, 1);
+}

@@ -4,8 +4,8 @@
 //! pushed repair head. The merge poller's `update_task_pr_poll_state` observes
 //! the first terminal CI result on each `(family_root, head)` (first write
 //! wins), retaining observations that arrive before worker completion so they
-//! attach when the push is recorded. Retrigger and rebase-only attempts are
-//! stored with an exclusion so green and band-aid rates omit them. Superseding
+//! attach when the push is recorded. Retrigger, rebase-only, and no-push
+//! completions are stored with an exclusion so green and band-aid rates omit them. Superseding
 //! the remediation row does not delete the outcome. See
 //! `tools/boss/docs/ci-repair-outcomes.md`.
 
@@ -51,6 +51,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 pub enum CiRepairExclusion {
     Retrigger,
     Rebase,
+    NoPush,
 }
 
 impl CiRepairExclusion {
@@ -58,6 +59,7 @@ impl CiRepairExclusion {
         match self {
             Self::Retrigger => "retrigger",
             Self::Rebase => "rebase",
+            Self::NoPush => "no_push",
         }
     }
 
@@ -65,6 +67,7 @@ impl CiRepairExclusion {
         match value {
             Some("retrigger") => Some(Self::Retrigger),
             Some("rebase") => Some(Self::Rebase),
+            Some("no_push") => Some(Self::NoPush),
             _ => None,
         }
     }
@@ -154,6 +157,9 @@ pub struct CiRepairOutcomeTotals {
     pub excluded_retrigger: u64,
     #[builder(default)]
     pub excluded_rebase: u64,
+    /// Completions that finished without advancing the PR head.
+    #[builder(default)]
+    pub excluded_no_push: u64,
     #[builder(default)]
     pub next_ci_green: u64,
     #[builder(default)]
@@ -405,6 +411,16 @@ pub(crate) fn maybe_record_push_from_completion(
     task: &Task,
     pr_head_after: Option<&str>,
 ) -> Result<()> {
+    record_push_from_execution(conn, execution, task, pr_head_after, true)
+}
+
+fn record_push_from_execution(
+    conn: &Connection,
+    execution: &WorkExecution,
+    task: &Task,
+    pr_head_after: Option<&str>,
+    record_no_push: bool,
+) -> Result<()> {
     let repair_head = pr_head_after.map(str::trim).filter(|head| !head.is_empty());
     let Some(repair_head) = repair_head else {
         return Ok(());
@@ -417,17 +433,14 @@ pub(crate) fn maybe_record_push_from_completion(
         return Ok(());
     }
     let original_head = resolve_original_head(&attempt, Some(execution));
-    // Guard against no-push completions (early stop, already green, mark-failed):
-    // if the PR head did not advance beyond the failing/baseline head, do not
-    // record a countable repair outcome.
-    if original_head.as_deref() == Some(repair_head)
+    let no_push = original_head.as_deref() == Some(repair_head)
         || execution
             .pr_head_before
             .as_deref()
             .map(str::trim)
             .filter(|head| !head.is_empty())
-            == Some(repair_head)
-    {
+            == Some(repair_head);
+    if no_push && !record_no_push {
         return Ok(());
     }
     record_push_in_tx(
@@ -445,7 +458,144 @@ pub(crate) fn maybe_record_push_from_completion(
             bandaid: CiRepairBandaid::Unavailable,
             execution_id: Some(execution.id.clone()),
         },
-    )
+    )?;
+    if no_push {
+        mark_exclusion_with_head_in_tx(
+            conn,
+            &attempt.id,
+            CiRepairExclusion::NoPush,
+            &attempt,
+            Some(repair_head),
+        )?;
+    }
+    Ok(())
+}
+
+fn family_has_ci_remediation(conn: &Connection, root: &str) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM ci_remediations c
+          WHERE c.work_item_id = ?1
+             OR EXISTS (
+                 SELECT 1 FROM tasks t
+                  WHERE t.id = c.work_item_id AND t.parent_task_id = ?1
+             )
+             OR EXISTS (
+                 SELECT 1 FROM tasks t
+                  WHERE t.id = c.revision_task_id AND (t.id = ?1 OR t.parent_task_id = ?1)
+             )",
+        [root],
+        |row| row.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+fn prune_observations_without_remediation(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM ci_head_first_observations
+          WHERE NOT EXISTS (
+              SELECT 1 FROM ci_remediations c
+               WHERE c.work_item_id = ci_head_first_observations.work_item_id
+                  OR EXISTS (
+                      SELECT 1 FROM tasks t
+                       WHERE t.id = c.work_item_id
+                         AND t.parent_task_id = ci_head_first_observations.work_item_id
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM tasks t
+                       WHERE t.id = c.revision_task_id
+                         AND (t.id = ci_head_first_observations.work_item_id
+                              OR t.parent_task_id = ci_head_first_observations.work_item_id)
+                  )
+          )",
+        [],
+    )?;
+    Ok(())
+}
+
+fn prune_attached_observation(conn: &Connection, root: &str, head: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM ci_head_first_observations
+          WHERE work_item_id = ?1
+            AND head_sha = ?2
+            AND EXISTS (
+                SELECT 1 FROM ci_repair_outcomes o
+                 WHERE o.work_item_id = ?1
+                   AND o.repair_head = ?2
+                   AND o.ci_result IS NOT NULL
+            )",
+        params![root, head],
+    )?;
+    Ok(())
+}
+
+fn bind_live_attempts_to_observed_head(conn: &Connection, root: &str, head: &str) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT e.id FROM work_executions e
+          JOIN ci_remediations c
+            ON c.worker_id = e.id OR c.revision_task_id = e.work_item_id
+         WHERE e.status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+           AND (
+                c.work_item_id = ?1
+                OR EXISTS (
+                    SELECT 1 FROM tasks t
+                     WHERE t.id = c.work_item_id AND t.parent_task_id = ?1
+                )
+                OR EXISTS (
+                    SELECT 1 FROM tasks t
+                     WHERE t.id = e.work_item_id AND (t.id = ?1 OR t.parent_task_id = ?1)
+                )
+           )",
+    )?;
+    let ids: Vec<String> = stmt
+        .query_map([root], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+    for exec_id in ids {
+        let Some(execution) = query_execution(conn, &exec_id)? else {
+            continue;
+        };
+        let Some(task) = query_task(conn, &execution.work_item_id)? else {
+            continue;
+        };
+        record_push_from_execution(conn, &execution, &task, Some(head), false)?;
+    }
+    Ok(())
+}
+
+/// Bind a CI-repair attempt from a cancelled (or otherwise ending) execution
+/// using the observed PR head, so merge retirement cannot drop the row.
+pub(crate) fn maybe_record_push_from_cancelled_execution(conn: &Connection, execution: &WorkExecution) -> Result<()> {
+    let Some(task) = query_task(conn, &execution.work_item_id)? else {
+        return Ok(());
+    };
+    let root = chain_helpers::chain_root(conn, &execution.work_item_id)?;
+    let observed: Option<String> = conn
+        .query_row(
+            "SELECT head_sha FROM ci_head_first_observations
+              WHERE work_item_id = ?1
+              ORDER BY updated_at DESC, head_sha DESC
+              LIMIT 1",
+            [&root],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let root_pr_head: Option<String> = conn
+        .query_row(
+            "SELECT NULLIF(pr_head_sha, '') FROM tasks WHERE id = ?1",
+            [&root],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let head = execution
+        .pr_head_after
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+        .or(observed)
+        .or(root_pr_head);
+    record_push_from_execution(conn, execution, &task, head.as_deref(), false)
 }
 
 pub(crate) fn observe_ci(conn: &Connection, work_item_id: &str, head: Option<&str>, state: &str) -> Result<()> {
@@ -454,6 +604,10 @@ pub(crate) fn observe_ci(conn: &Connection, work_item_id: &str, head: Option<&st
     };
     let now = now_string();
     let root = chain_helpers::chain_root(conn, work_item_id)?;
+    prune_observations_without_remediation(conn)?;
+    if !family_has_ci_remediation(conn, &root)? {
+        return Ok(());
+    }
     if state == "in_progress" || state == "pending" {
         conn.execute(
             "INSERT OR IGNORE INTO ci_head_first_observations (
@@ -479,6 +633,7 @@ pub(crate) fn observe_ci(conn: &Connection, work_item_id: &str, head: Option<&st
                 AND ci_result IS NULL",
             params![root, head, now],
         )?;
+        bind_live_attempts_to_observed_head(conn, &root, head)?;
         return Ok(());
     }
     if state != "success" && state != "fail" {
@@ -500,6 +655,7 @@ pub(crate) fn observe_ci(conn: &Connection, work_item_id: &str, head: Option<&st
             AND ci_result IS NULL",
         params![root, head, state, now],
     )?;
+    bind_live_attempts_to_observed_head(conn, &root, head)?;
     conn.execute(
         "UPDATE ci_repair_outcomes
             SET ci_result = ?3,
@@ -510,6 +666,7 @@ pub(crate) fn observe_ci(conn: &Connection, work_item_id: &str, head: Option<&st
             AND ci_result IS NULL",
         params![root, head, state, now],
     )?;
+    prune_attached_observation(conn, &root, head)?;
     Ok(())
 }
 
@@ -577,6 +734,7 @@ fn add_to_totals(totals: &mut CiRepairOutcomeTotals, outcome: &CiRepairOutcome) 
     match outcome.exclusion {
         Some(CiRepairExclusion::Retrigger) => totals.excluded_retrigger += 1,
         Some(CiRepairExclusion::Rebase) => totals.excluded_rebase += 1,
+        Some(CiRepairExclusion::NoPush) => totals.excluded_no_push += 1,
         None => {
             totals.countable += 1;
             match outcome.ci_result {
@@ -878,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_without_push_does_not_record_failing_head_as_repair() {
+    fn completion_without_push_records_no_push_exclusion() {
         let (_dir, db) = open_db();
         let (chore, _, attempt) = fixture(&db);
         let (exec, _) = live_ci_execution(&db, &chore);
@@ -897,8 +1055,37 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        assert_eq!(db.ci_repair_outcome(&attempt.id).unwrap(), None);
-        assert!(db.ci_repair_outcome_totals_for_roots(&[&chore]).unwrap().is_empty());
+        let outcome = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
+        assert_eq!(outcome.exclusion, Some(CiRepairExclusion::NoPush));
+        assert_eq!(outcome.repair_head.as_deref(), Some("orig"));
+        let totals = db.ci_repair_outcome_totals_for_roots(&[&chore]).unwrap();
+        let row = totals.get(&chore).unwrap();
+        assert_eq!(row.countable, 0);
+        assert_eq!(row.excluded_no_push, 1);
+    }
+
+    #[test]
+    fn observations_are_not_recorded_without_a_remediation() {
+        let (_dir, db) = open_db();
+        let product = create_test_product_with_repo(&db, "NoRemediation", Some("git@github.com:foo/bar.git"));
+        let chore = create_test_chore_manual(&db, product.id, "plain");
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(PR.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        poll(&db, &chore.id, "some-head", "success");
+        let count: i64 = db
+            .connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM ci_head_first_observations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        assert!(db.ci_repair_outcome_totals_for_roots(&[&chore.id]).unwrap().is_empty());
     }
 
     #[test]
@@ -1335,5 +1522,35 @@ mod tests {
         assert_eq!(row.countable, 1);
         assert_eq!(row.next_ci_unobserved, 1);
         assert_eq!(row.next_ci_observed(), 0);
+    }
+
+    #[test]
+    fn cancel_after_green_observation_keeps_attempt_and_first_result() {
+        let (_dir, db) = open_db();
+        let (chore, _, attempt) = fixture(&db);
+        let (exec, _) = live_ci_execution(&db, &chore);
+        db.mark_ci_remediation_running(&attempt.id, "lease-1", "ws-1", &exec.id)
+            .unwrap();
+
+        poll(&db, &chore, "repair", "success");
+        let before_cancel = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
+        assert_eq!(before_cancel.ci_result, Some(CiRepairCiResult::Success));
+
+        db.cancel_execution(&exec.id).unwrap();
+        let after_cancel = db
+            .record_worker_pr_completion(
+                &exec.id,
+                PR,
+                Some("repair"),
+                None,
+                WorkerPrCompletionTarget::InReview,
+                None,
+            )
+            .unwrap();
+        assert!(after_cancel.is_none());
+
+        let kept = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
+        assert_eq!(kept.repair_head.as_deref(), Some("repair"));
+        assert_eq!(kept.ci_result, Some(CiRepairCiResult::Success));
     }
 }

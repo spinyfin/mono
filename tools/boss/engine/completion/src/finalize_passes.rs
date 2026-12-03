@@ -2321,7 +2321,7 @@ pub(super) async fn pure_rebase_skip_gate(
     // freshest row overall can belong to a different (possibly later,
     // possibly non-pushing) attempt.
     let root = cycle_root_id;
-    let (pre_head, base_ref, ci_attempt_id) = if created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX) {
+    let (pre_head, base_ref, _ci_attempt_id) = if created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX) {
         let cr = match work_db.list_conflict_resolutions(None, &[], Some(root), None) {
             Ok(rows) => rows
                 .into_iter()
@@ -2457,21 +2457,6 @@ pub(super) async fn pure_rebase_skip_gate(
 
     if diff_before != diff_after {
         return PureRebaseGateOutcome::no_skip_with_head(post_head);
-    }
-
-    if let Some(attempt_id) = ci_attempt_id
-        && let Err(err) = work_db.mark_ci_repair_outcome_excluded(
-            &attempt_id,
-            crate::work::CiRepairExclusion::Rebase,
-            Some(&post_head),
-        )
-    {
-        tracing::warn!(
-            attempt_id,
-            work_item_id = %root,
-            ?err,
-            "pure-rebase skip: failed to record rebase exclusion on ci_repair_outcomes (non-fatal)",
-        );
     }
 
     // Recorded on `root` (the parent chore / chain root), not

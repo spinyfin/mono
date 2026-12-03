@@ -217,80 +217,215 @@ async fn bandaid_classification_runs_through_declared_delivery_and_stop_routes()
 }
 
 #[tokio::test]
-async fn pure_rebase_detected_at_completion_excludes_outcome_for_green_and_red_ci() {
+async fn pure_rebase_exclusion_is_independent_of_reviewer_enqueue() {
+    #[derive(Clone, Copy)]
+    enum Gate {
+        ReviewsOff,
+        Parked,
+        Merged,
+    }
     for declared in [true, false] {
         for ci_state in ["success", "fail"] {
-            let workspace = tempdir().unwrap();
-            let (_dir, db, root_id, _rev_id, exec_id, attempt_id) =
-                ci_fix_fixture(workspace.path(), "orig-sha", "orig-sha");
+            for gate in [Gate::ReviewsOff, Gate::Parked, Gate::Merged] {
+                let workspace = tempdir().unwrap();
+                let (_dir, db, root_id, _rev_id, exec_id, attempt_id) =
+                    ci_fix_fixture(workspace.path(), "orig-sha", "orig-sha");
+                match gate {
+                    Gate::Parked => {
+                        // Revisions follow the parent PR; park the chain root.
+                        db.park_work_item_as_actor(&root_id, true, Some("parked during repair"), "human")
+                            .unwrap();
+                    }
+                    Gate::ReviewsOff | Gate::Merged => {}
+                }
 
-            let verifier = StubBranchVerifier::ok("feature");
-            verifier.set_head_oid(Ok("rebased-sha".into())).await;
-            verifier.set_fresh_head_oid(Ok("rebased-sha".into())).await;
-            verifier.set_base_ref(Ok("main".into())).await;
-            // Identical diff signature before and after -> pure rebase!
-            verifier
-                .diff_signature_results
-                .lock()
-                .await
-                .insert(("main".into(), "orig-sha".into()), Ok("same-sig".into()));
-            verifier
-                .diff_signature_results
-                .lock()
-                .await
-                .insert(("main".into(), "rebased-sha".into()), Ok("same-sig".into()));
-
-            let handler = TestHarness::new(db.clone(), StubPrDetector::ok(Some(PR_URL)))
-                .handler
-                .with_branch_verifier(verifier)
-                .with_enable_revision_triggered_reviews(true);
-
-            let outcome = if declared {
-                handler
-                    .finalize_declared_delivery(&db.get_execution(&exec_id).unwrap())
+                let verifier = StubBranchVerifier::ok("feature");
+                verifier.set_head_oid(Ok("rebased-sha".into())).await;
+                verifier.set_fresh_head_oid(Ok("rebased-sha".into())).await;
+                verifier.set_base_ref(Ok("main".into())).await;
+                verifier
+                    .diff_signature_results
+                    .lock()
                     .await
-            } else {
-                handler
-                    .finalize_pr_transition(&exec_id, PR_URL.into(), WorkerPrCompletionTarget::InReview, "stop")
+                    .insert(("main".into(), "orig-sha".into()), Ok("same-sig".into()));
+                verifier
+                    .diff_signature_results
+                    .lock()
                     .await
-            };
-            assert!(
-                matches!(outcome, StopOutcome::PrDetected { .. }),
-                "declared={declared} ci={ci_state}: unexpected {outcome:?}"
-            );
+                    .insert(("main".into(), "rebased-sha".into()), Ok("same-sig".into()));
 
-            let stored = wait_for_outcome(&db, &attempt_id, |o| o.exclusion == Some(CiRepairExclusion::Rebase)).await;
-            assert_eq!(
-                stored.exclusion,
-                Some(CiRepairExclusion::Rebase),
-                "declared={declared} ci={ci_state}: pure rebase must be excluded without explicit marker"
-            );
+                // Reviewer enqueue is off: this is the production kill-switch /
+                // parked / already-merged case the measurement step must cover.
+                let handler = TestHarness::new(db.clone(), StubPrDetector::ok(Some(PR_URL)))
+                    .handler
+                    .with_branch_verifier(verifier)
+                    .with_enable_revision_triggered_reviews(false);
 
-            // Observe green or red CI on the rebased head; totals must keep it
-            // excluded from countable rates in both cases.
-            db.update_task_pr_poll_state(
-                &root_id,
-                PrPollStateInput {
-                    pr_head_sha: Some("rebased-sha"),
-                    ci_required_state: ci_state,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            let after_poll = db.ci_repair_outcome(&attempt_id).unwrap().unwrap();
-            let expected_ci = if ci_state == "success" {
-                Some(CiRepairCiResult::Success)
-            } else {
-                Some(CiRepairCiResult::Fail)
-            };
-            assert_eq!(after_poll.ci_result, expected_ci);
+                let target = match gate {
+                    Gate::Merged => WorkerPrCompletionTarget::Done,
+                    Gate::ReviewsOff | Gate::Parked => WorkerPrCompletionTarget::InReview,
+                };
+                let outcome = if declared {
+                    handler
+                        .finalize_declared_delivery(&db.get_execution(&exec_id).unwrap())
+                        .await
+                } else {
+                    handler
+                        .finalize_pr_transition(&exec_id, PR_URL.into(), target, "stop")
+                        .await
+                };
+                match gate {
+                    Gate::Merged => assert!(
+                        matches!(outcome, StopOutcome::PrMerged { .. } | StopOutcome::PrDetected { .. }),
+                        "declared={declared} ci={ci_state} merged: unexpected {outcome:?}"
+                    ),
+                    Gate::ReviewsOff | Gate::Parked => assert!(
+                        matches!(outcome, StopOutcome::PrDetected { .. }),
+                        "declared={declared} ci={ci_state}: unexpected {outcome:?}"
+                    ),
+                }
 
-            let totals = db.ci_repair_outcome_totals_for_roots(&[&root_id]).unwrap();
-            let row = totals.get(&root_id).unwrap();
-            assert_eq!(row.countable, 0, "declared={declared} ci={ci_state}");
-            assert_eq!(row.excluded_rebase, 1, "declared={declared} ci={ci_state}");
+                let stored =
+                    wait_for_outcome(&db, &attempt_id, |o| o.exclusion == Some(CiRepairExclusion::Rebase)).await;
+                assert_eq!(
+                    stored.exclusion,
+                    Some(CiRepairExclusion::Rebase),
+                    "declared={declared} ci={ci_state}: rebase exclusion must not depend on reviewer enqueue"
+                );
+
+                db.update_task_pr_poll_state(
+                    &root_id,
+                    PrPollStateInput {
+                        pr_head_sha: Some("rebased-sha"),
+                        ci_required_state: ci_state,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let after_poll = db.ci_repair_outcome(&attempt_id).unwrap().unwrap();
+                let expected_ci = if ci_state == "success" {
+                    Some(CiRepairCiResult::Success)
+                } else {
+                    Some(CiRepairCiResult::Fail)
+                };
+                assert_eq!(after_poll.ci_result, expected_ci);
+                assert_eq!(after_poll.exclusion, Some(CiRepairExclusion::Rebase));
+
+                let totals = db.ci_repair_outcome_totals_for_roots(&[&root_id]).unwrap();
+                let row = totals.get(&root_id).unwrap();
+                assert_eq!(row.countable, 0, "declared={declared} ci={ci_state}");
+                assert_eq!(row.excluded_rebase, 1, "declared={declared} ci={ci_state}");
+            }
         }
     }
+}
+
+#[tokio::test]
+async fn pure_rebase_exclusion_applies_to_ci_remediation_executions() {
+    let workspace = tempdir().unwrap();
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let product = db
+        .create_product(
+            CreateProductInput::builder()
+                .name("RepairProd")
+                .repo_remote_url("git@github.com:spinyfin/mono.git")
+                .build(),
+        )
+        .unwrap();
+    let chore = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product.id.clone())
+                .name("parent-pr")
+                .description("parent")
+                .build(),
+        )
+        .unwrap();
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(PR_URL.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let attempt = db
+        .insert_ci_remediation(CiRemediationInsertInput {
+            product_id: product.id,
+            work_item_id: chore.id.clone(),
+            pr_url: PR_URL.into(),
+            pr_number: 4126,
+            head_branch: "feature".into(),
+            head_sha_at_trigger: "orig-sha".into(),
+            attempt_kind: "fix".into(),
+            consumes_budget: 1,
+            failed_checks: "[]".into(),
+            failure_kind: "pr_branch_ci".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .unwrap();
+    let exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::CiRemediation)
+                .status(ExecutionStatus::Ready)
+                .repo_remote_url("git@github.com:spinyfin/mono.git")
+                .build(),
+        )
+        .unwrap();
+    let (exec, run) = db
+        .start_execution_run(
+            &exec.id,
+            "agent-1",
+            "repo-1",
+            "lease-1",
+            "ws-1",
+            &workspace.path().display().to_string(),
+        )
+        .unwrap();
+    db.set_execution_pr_head_before(&exec.id, "orig-sha").unwrap();
+    db.finish_execution_run(
+        FinishExecutionRunInput::builder()
+            .execution_id(&exec.id)
+            .run_id(&run.id)
+            .execution_status(ExecutionStatus::WaitingHuman)
+            .run_status("completed")
+            .build(),
+    )
+    .unwrap();
+    db.mark_ci_remediation_running(&attempt.id, "lease-1", "ws-1", &exec.id)
+        .unwrap();
+
+    let verifier = StubBranchVerifier::ok("feature");
+    verifier.set_head_oid(Ok("rebased-sha".into())).await;
+    verifier.set_fresh_head_oid(Ok("rebased-sha".into())).await;
+    verifier.set_base_ref(Ok("main".into())).await;
+    verifier
+        .diff_signature_results
+        .lock()
+        .await
+        .insert(("main".into(), "orig-sha".into()), Ok("same-sig".into()));
+    verifier
+        .diff_signature_results
+        .lock()
+        .await
+        .insert(("main".into(), "rebased-sha".into()), Ok("same-sig".into()));
+
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(Some(PR_URL)))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_enable_revision_triggered_reviews(false);
+    let outcome = handler
+        .finalize_pr_transition(&exec.id, PR_URL.into(), WorkerPrCompletionTarget::InReview, "stop")
+        .await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+
+    let stored = wait_for_outcome(&db, &attempt.id, |o| o.exclusion == Some(CiRepairExclusion::Rebase)).await;
+    assert_eq!(stored.exclusion, Some(CiRepairExclusion::Rebase));
 }
 
 #[tokio::test]

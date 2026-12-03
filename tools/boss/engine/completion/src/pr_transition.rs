@@ -245,6 +245,12 @@ impl ReviewBatchEnqueuer for GhReviewBatchEnqueuer {
 /// Fail-open: any missing outcome, unknown original head, ancestry/compare
 /// error, or truncated/incomplete diff leaves the stored band-aid as
 /// `unavailable` without overwriting an existing measured value.
+///
+/// Pure-rebase classification for `ci_repair_outcomes.exclusion` also lives
+/// here (not in the reviewer-enqueue gate): identical three-dot signatures of
+/// `base...original_head` and `base...repair_head` mark `exclusion = rebase`
+/// for both green and red CI, ci-fix revisions, and `CiRemediation`
+/// executions, independent of whether a reviewer pass is scheduled.
 pub(super) async fn fill_ci_repair_bandaid_for_execution(
     work_db: &crate::work::WorkDb,
     branch_verifier: &dyn BranchVerifier,
@@ -298,6 +304,10 @@ pub(super) async fn fill_ci_repair_bandaid_for_execution(
             return;
         }
     };
+
+    if maybe_mark_pure_rebase_exclusion(work_db, branch_verifier, execution, pr_url, &outcome, &repo_slug).await {
+        return;
+    }
 
     let detection = match branch_verifier
         .fetch_is_ancestor(&repo_slug, original_head, repair_head)
@@ -401,6 +411,103 @@ pub(super) async fn fill_ci_repair_bandaid_for_execution(
             "ci repair outcome: failed to store band-aid classification",
         );
     }
+}
+
+/// Same predicate as [`super::finalize_passes::pure_rebase_skip_gate`]: the
+/// three-dot diff against the live PR base is byte-identical before and after
+/// the worker ran. Writes `exclusion = rebase` and returns `true` so band-aid
+/// classification is skipped. GitHub errors fail open (do not exclude).
+async fn maybe_mark_pure_rebase_exclusion(
+    work_db: &crate::work::WorkDb,
+    branch_verifier: &dyn BranchVerifier,
+    execution: &crate::work::WorkExecution,
+    pr_url: &str,
+    outcome: &crate::work::CiRepairOutcome,
+    repo_slug: &str,
+) -> bool {
+    let Some(original_head) = outcome
+        .original_head
+        .as_deref()
+        .map(str::trim)
+        .filter(|head| !head.is_empty())
+    else {
+        return false;
+    };
+    let Some(repair_head) = outcome
+        .repair_head
+        .as_deref()
+        .map(str::trim)
+        .filter(|head| !head.is_empty())
+    else {
+        return false;
+    };
+    let effective_pr_url = if !pr_url.is_empty() {
+        Some(pr_url)
+    } else {
+        execution.pr_url.as_deref()
+    };
+    let Some(pr_number) = effective_pr_url.and_then(pr_number_from_url) else {
+        return false;
+    };
+    let base_ref = match branch_verifier.fetch_pr_base_ref(repo_slug, pr_number).await {
+        Ok(base_ref) => base_ref,
+        Err(err) => {
+            tracing::info!(
+                execution_id = %execution.id,
+                attempt_id = %outcome.attempt_id,
+                ?err,
+                "ci repair outcome: base ref unavailable for rebase exclusion",
+            );
+            return false;
+        }
+    };
+    let before = match branch_verifier
+        .fetch_diff_signature(repo_slug, &base_ref, original_head)
+        .await
+    {
+        Ok(sig) => sig,
+        Err(err) => {
+            tracing::info!(
+                execution_id = %execution.id,
+                attempt_id = %outcome.attempt_id,
+                ?err,
+                "ci repair outcome: pre-head diff signature unavailable for rebase exclusion",
+            );
+            return false;
+        }
+    };
+    let after = match branch_verifier
+        .fetch_diff_signature(repo_slug, &base_ref, repair_head)
+        .await
+    {
+        Ok(sig) => sig,
+        Err(err) => {
+            tracing::info!(
+                execution_id = %execution.id,
+                attempt_id = %outcome.attempt_id,
+                ?err,
+                "ci repair outcome: post-head diff signature unavailable for rebase exclusion",
+            );
+            return false;
+        }
+    };
+    if before != after {
+        return false;
+    }
+    if let Err(err) = work_db.mark_ci_repair_outcome_excluded(
+        &outcome.attempt_id,
+        crate::work::CiRepairExclusion::Rebase,
+        Some(repair_head),
+    ) {
+        tracing::warn!(
+            execution_id = %execution.id,
+            attempt_id = %outcome.attempt_id,
+            ?err,
+            "ci repair outcome: failed to record rebase exclusion",
+        );
+        return false;
+    }
+    true
 }
 
 impl WorkerCompletionHandler {

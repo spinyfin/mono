@@ -6,26 +6,26 @@ Durable measurements of what happened after a CI-fix attempt pushed, independent
 
 `ci_repair_outcomes` records the facts an experiment needs without using those proxies, keyed on the family root (`chain_root(work_item_id)`):
 
-| Field           | Meaning                                                                                                                                           |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `attempt_id`    | `ci_remediations.id`. The row is not deleted when the attempt is abandoned or superseded.                                                         |
-| `work_item_id`  | Family root task ID (normalised through `chain_root`).                                                                                            |
-| `original_head` | Original failing PR commit SHA (`mq:` queue keys decoded; Trunk attempts use launch-time `work_executions.pr_head_before`, or `NULL` if unknown). |
-| `repair_head`   | Head SHA the worker pushed (completions that do not advance past `original_head` / `pr_head_before` are not recorded as countable repairs).       |
-| `ci_result`     | First terminal PR-head CI result (`success` / `fail`) observed on `repair_head`. Later polls do not overwrite it.                                 |
-| `ci_in_flight`  | The post-fix head has been seen in progress before a terminal result.                                                                             |
-| `exclusion`     | `retrigger` or `rebase` when the attempt was not a code fix. Countable rates omit these rows.                                                     |
-| `bandaid`       | `detected` / `not_detected` / `unavailable`. Unavailable, truncated, or incomplete diffs are never treated as "not a band-aid".                   |
-| `elapsed_ms`    | `(COALESCE(work_executions.finished_at, now) - COALESCE(work_executions.started_at, MIN(work_runs.started_at))) * 1000` (spans resumed runs).     |
+| Field           | Meaning                                                                                                                                                                     |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `attempt_id`    | `ci_remediations.id`. The row is not deleted when the attempt is abandoned or superseded.                                                                                   |
+| `work_item_id`  | Family root task ID (normalised through `chain_root`).                                                                                                                      |
+| `original_head` | Original failing PR commit SHA (`mq:` queue keys decoded; Trunk attempts use launch-time `work_executions.pr_head_before`, or `NULL` if unknown).                           |
+| `repair_head`   | Head SHA the worker pushed. Completions that do not advance past `original_head` / `pr_head_before` are stored with `exclusion = no_push` and omitted from countable rates. |
+| `ci_result`     | First terminal PR-head CI result (`success` / `fail`) observed on `repair_head`. Later polls do not overwrite it.                                                           |
+| `ci_in_flight`  | The post-fix head has been seen in progress before a terminal result.                                                                                                       |
+| `exclusion`     | `retrigger`, `rebase`, or `no_push` when the attempt was not a countable code fix. Countable rates omit these rows.                                                         |
+| `bandaid`       | `detected` / `not_detected` / `unavailable`. Unavailable, truncated, or incomplete diffs are never treated as "not a band-aid".                                             |
+| `elapsed_ms`    | `(COALESCE(work_executions.finished_at, now) - COALESCE(work_executions.started_at, MIN(work_runs.started_at))) * 1000` (spans resumed runs).                               |
 
 ## Writers
 
 Production paths, not a side-channel gatherer:
 
-1. **Push.** `WorkDb::record_worker_pr_completion` inserts a row when the completing execution is a CI-fix revision (`created_via = ci-fix:<id>`) or a `ci_remediation` execution and the PR head advanced beyond `original_head` / `pr_head_before`, with `bandaid = unavailable` until a diff is classified. Any first terminal CI observation already recorded in `ci_head_first_observations` for `(family_root, repair_head)` before completion is attached automatically.
-2. **Band-aid fill.** Both the declared-delivery route (`run_done_declaration` post-effects) and the Stop-hook route (`finalize_pr_transition` post-effect) run the shared post-effect off the teardown path. When `original_head` is an ancestor of `repair_head`, it compares `original_head...repair_head` via `gh api compare` (`[.files[] | {filename, status, patch}]`). When the worker rebased (`original_head` is not an ancestor of `repair_head`), it compares `base_ref...original_head` against `base_ref...repair_head` to isolate the worker's delta from intervening base commits. Any fetch/parse error, truncation (>= 300 files), or missing per-file `patch` leaves `unavailable` without overwriting an existing measured value.
-3. **CI observation.** `WorkDb::update_task_pr_poll_state` (the merge poller's green/red/in-flight write) passes the raw PR-head rollup (`raw_pr_head_ci_state`, before any synthetic `merge_queue_rebounce` fail override) into `ci_repair_outcomes::observe_ci`. It records first-write-wins in `ci_head_first_observations` keyed by `(family_root, head_sha)` and updates matching `ci_repair_outcomes` rows, so terminal polls observed before worker completion (including before a merge) are never lost.
-4. **Exclusions.** `mark_ci_remediation_retriggered`, `mark_ci_remediation_succeeded_via_rebase`, and completion's shared `pure_rebase_skip_gate` (for both green and red CI, independent of remediation status) set `exclusion` so those attempts stay out of green and band-aid denominators.
+1. **Push.** `WorkDb::record_worker_pr_completion` inserts a row when the completing execution is a CI-fix revision (`created_via = ci-fix:<id>`) or a `ci_remediation` execution. A head that advanced beyond `original_head` / `pr_head_before` is a countable repair (`bandaid = unavailable` until a diff is classified). A completion that did not push is stored with `exclusion = no_push`. The merge poller's `observe_ci` and execution-cancel paths also bind a live attempt to an observed new head so a merge that force-cancels the worker cannot drop the row. Any first terminal CI observation already recorded in `ci_head_first_observations` for `(family_root, repair_head)` is attached automatically.
+2. **Band-aid fill.** Both the declared-delivery route (`run_done_declaration` post-effects) and the Stop-hook route (`finalize_pr_transition` post-effect) run the shared post-effect off the teardown path. That post-effect also classifies a pure rebase (`exclusion = rebase`) from the original and repair heads' three-dot signatures against the live PR base — independent of reviewer-enqueue, parked state, or merge — then classifies band-aid. When `original_head` is an ancestor of `repair_head`, band-aid compares `original_head...repair_head` via `gh api compare` (`[.files[] | {filename, status, patch}]`). When the worker rebased, it compares `base_ref...original_head` against `base_ref...repair_head` and isolates a trustworthy worker delta (identical or purely additive patches); mixed extras and missings from overlapping base settings are `unavailable`. Any fetch/parse error, truncation (>= 300 files), or missing per-file `patch` leaves `unavailable` without overwriting an existing measured value.
+3. **CI observation.** `WorkDb::update_task_pr_poll_state` (the merge poller's green/red/in-flight write) passes the raw PR-head rollup (`raw_pr_head_ci_state`, before any synthetic `merge_queue_rebounce` fail override) into `ci_repair_outcomes::observe_ci`. Observations are recorded only for families that have a `ci_remediations` row. First-write-wins rows in `ci_head_first_observations` are keyed by `(family_root, head_sha)` and attach to matching `ci_repair_outcomes`; a live CI-fix / `CiRemediation` execution is bound to that head so the attempt exists before merge cancellation. Observations whose outcome already has a terminal `ci_result` are pruned, and rows for roots with no remediation are deleted.
+4. **Exclusions.** `mark_ci_remediation_retriggered`, `mark_ci_remediation_succeeded_via_rebase`, the shared band-aid/rebase post-effect (`exclusion = rebase` for green and red CI, independent of remediation status and reviewer-enqueue), and no-push completions set `exclusion` so those attempts stay out of green and band-aid denominators.
 
 ## Aggregation for experiment arms
 
@@ -34,7 +34,7 @@ Production paths, not a side-channel gatherer:
 - Next-CI green rate denominator = `next_ci_green + next_ci_red`. `next_ci_unobserved` is reported separately.
 - Band-aid rate denominator = `bandaid_detected + bandaid_not_detected`. `bandaid_unavailable` is reported separately.
 - Elapsed samples are the countable rows that have `elapsed_ms`.
-- `countable` is attempts with `exclusion IS NULL`. Retrigger and rebase counts are separate.
+- `countable` is attempts with `exclusion IS NULL`. Retrigger, rebase, and no-push counts are separate.
 
 Do not read `ci_remediations.status IN ('succeeded','failed','retriggered')` as the next-CI result, and do not use `agent_active_ms` or `work_runs.finished_at` as wall time.
 
