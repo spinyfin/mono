@@ -552,20 +552,46 @@ test_runtime_repository(
 # Rebuild procedure: tools/boss/docs/runbooks/update-ghostty-prebuilt.md
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
-# Claude ACP standalone adapter validated by the coordinator spike. Only the
-# adapter executable is packaged; CLAUDE_CODE_EXECUTABLE selects installed Claude.
-http_archive(
-    name = "claude_agent_acp_darwin_arm64",
-    build_file = "//tools/boss/claude-agent-acp:archive.BUILD",
-    sha256 = "9b6e176ea52947442b0f995c7cd8a1718fd806fc8563bf92d81fb9dfd7010877",
-    urls = ["https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.110.0/claude-agent-acp-darwin-arm64.zip"],
+# Maintained native-launch extension, built from pinned upstream source.
+acp_source = use_repo_rule("//tools/boss/claude-agent-acp:repositories.bzl", "acp_source")
+
+acp_source(
+    name = "claude_agent_acp_source",
+    build_file = "//tools/boss/claude-agent-acp:source.BUILD",
+    launch = "//tools/boss/claude-agent-acp:native-launch.ts",
+    patch = "//tools/boss/claude-agent-acp:native-launch.patch",
 )
 
 http_archive(
-    name = "claude_agent_acp_darwin_x64",
-    build_file = "//tools/boss/claude-agent-acp:archive.BUILD",
-    sha256 = "bde50c8616718a0a2657486fc2c635e21d58744a6bfbb847ff374145f4649c67",
-    urls = ["https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.110.0/claude-agent-acp-darwin-x64.zip"],
+    name = "acp_bun_darwin_aarch64",
+    build_file_content = 'exports_files(["bun"], visibility = ["@@//tools/boss/claude-agent-acp:__pkg__"])',
+    sha256 = "b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10",
+    strip_prefix = "bun-darwin-aarch64",
+    urls = ["https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-darwin-aarch64.zip"],
+)
+
+http_archive(
+    name = "acp_bun_darwin_x64",
+    build_file_content = 'exports_files(["bun"], visibility = ["@@//tools/boss/claude-agent-acp:__pkg__"])',
+    sha256 = "a4972e778cce4b6a194d7d289f326aa61576d71d80b7a53e9da2f3739566e5fd",
+    strip_prefix = "bun-darwin-x64",
+    urls = ["https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-darwin-x64.zip"],
+)
+
+http_archive(
+    name = "acp_bun_linux_aarch64",
+    build_file_content = 'exports_files(["bun"], visibility = ["@@//tools/boss/claude-agent-acp:__pkg__"])',
+    sha256 = "18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84",
+    strip_prefix = "bun-linux-aarch64",
+    urls = ["https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-aarch64.zip"],
+)
+
+http_archive(
+    name = "acp_bun_linux_x64",
+    build_file_content = 'exports_files(["bun"], visibility = ["@@//tools/boss/claude-agent-acp:__pkg__"])',
+    sha256 = "dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463",
+    strip_prefix = "bun-linux-x64-baseline",
+    urls = ["https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64-baseline.zip"],
 )
 
 gc_store_repositories = use_extension("//tools/cube:testdata/gc_store_repository.bzl", "gc_store_repositories")
