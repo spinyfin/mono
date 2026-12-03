@@ -5,6 +5,29 @@ use crate::prerequisite_question::RestartOptions;
 use boss_protocol::{ChoiceDisposition, OperatorAnswerType, OperatorQuestion, OperatorQuestionView};
 use rusqlite::Transaction;
 
+/// Whether this work item can park on a question or an auto-applied split.
+///
+/// Active and Todo can. A task already blocked awaiting an operator answer
+/// or the gatekeeper can too: the engine may re-raise a replacement
+/// question while the task is still waiting on the human or on an in-flight
+/// evaluation. A progression run is sent to an item that is already stuck,
+/// so any non-terminal open item can park on its question; `progression_done`
+/// moves the item when the run ends. Terminal rows, deleted rows, and domain
+/// holds (`ci_failure`, `merge_conflict`, …) stay as they are.
+pub(super) fn question_parkable(task: &Task, execution_kind: ExecutionKind) -> bool {
+    if task.deleted_at.is_some() {
+        return false;
+    }
+    let progression_ask = execution_kind == ExecutionKind::Progression && !task.status.is_terminal();
+    progression_ask
+        || matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
+        || (task.status == TaskStatus::Blocked
+            && matches!(
+                task.blocked_reason.as_deref(),
+                Some("awaiting_operator_answer" | boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
+            ))
+}
+
 /// Validate a decision card at creation time so a stored card can never offer
 /// an option whose disposition is missing or cannot be executed by the engine.
 pub(crate) fn validate_question_for_creation(
