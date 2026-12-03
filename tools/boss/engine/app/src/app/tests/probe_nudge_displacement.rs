@@ -211,6 +211,8 @@ enum InterruptedStop {
     /// arrived. This is the order the incident ran in, and the one in which
     /// that `Stop` can be mistaken for the end of the probe's own turn.
     AfterProbeWrite,
+    /// No interrupt Stop; submission arrives after the six-second write verification.
+    NoBoundaryLatePrompt,
 }
 
 /// Spawn a task that plays the worker's side of one interrupting probe through
@@ -248,7 +250,7 @@ fn drive_interrupt_and_prompt_through_fanout(
             }
             // Only the live state learns the turn ended, which is all the
             // interrupting delivery waits for before it writes.
-            InterruptedStop::AfterProbeWrite => {
+            InterruptedStop::AfterProbeWrite | InterruptedStop::NoBoundaryLatePrompt => {
                 server_state.live_worker_states.apply_event(SLOT, &stop_event.event);
             }
         }
@@ -257,6 +259,9 @@ fn drive_interrupt_and_prompt_through_fanout(
             if runner.text_writes().len() >= expected_writes {
                 if matches!(stop, InterruptedStop::AfterProbeWrite) {
                     dispatch_worker_event_fanout(&server_state, &stop_event).await;
+                }
+                if matches!(stop, InterruptedStop::NoBoundaryLatePrompt) {
+                    tokio::time::sleep(Duration::from_secs(7)).await;
                 }
                 let prompt = runner.text_writes()[expected_writes - 1].clone();
                 dispatch_worker_event_fanout(&server_state, &prompt_submit(&run_id, prompt)).await;
@@ -277,7 +282,8 @@ fn drive_interrupt_and_prompt_through_fanout(
 ///    `UpdateWorkItem` description edits — buffered without pressing `Escape`.
 /// 2. Worker stops without a PR yet, receives an auto-nudge, and then 4
 ///    successive interrupting probes cut short the nudge-carrying reply turns
-///    with every `Stop(Interrupted)` routed through `dispatch_worker_event_fanout`.
+///    with interrupted Stops routed through `dispatch_worker_event_fanout`,
+///    including a driver that emits no interrupt Stop and confirms its write late.
 /// 3. Asserts zero spurious auto-nudges on engine interrupt `Stop`s, zero
 ///    delivery-failure strikes, no execution failure, all 10 uncommitted files
 ///    preserved in place, and the displaced auto-nudge re-delivered after the
@@ -328,6 +334,7 @@ async fn task_update_edits_and_interrupting_probes_reproduce_incident_without_fa
         .work_db
         .record_execution_launch_config(&run_id, "codex", "gpt-5-codex", None)
         .unwrap();
+    let (_transcript_dir, transcript) = super::probe_delivery::attach_transcript(&server_state, &run_id, "");
     register_building_worker(&server_state, &run_id, SLOT, &chore.id, "Build macOS view");
     let runner = install_live_tmux_delivery(&server_state, &run_id, SLOT, "boss-4");
     server_state.set_tmux_override_for_test(tmux_stub::tmux_with_runner(runner.clone()));
@@ -404,10 +411,19 @@ async fn task_update_edits_and_interrupting_probes_reproduce_incident_without_fa
     // turns, with every `Stop(Interrupted)` routed through `dispatch_worker_event_fanout`
     // on one side or the other of the probe's own write.
     for round in 1..=4usize {
+        // A real partial answer exists before Escape; the interrupted Stop
+        // must not commit it as a completed nudge reply.
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+            writeln!(file, "{}", serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Still building the change."}]}})).unwrap();
+        }
         let writes_before = runner.text_writes().len();
         let escapes_before = runner.escape_presses();
-        // The incident's order first, then the other one, alternating.
-        let stop = if round % 2 == 1 {
+        // Exercise both Stop orderings, then no Stop and late submission.
+        let stop = if round == 4 {
+            InterruptedStop::NoBoundaryLatePrompt
+        } else if round % 2 == 1 {
             InterruptedStop::AfterProbeWrite
         } else {
             InterruptedStop::BeforeProbeWrite
@@ -768,6 +784,10 @@ async fn out_of_order_boundary_is_pre_probe_only_for_an_interrupting_claim() {
     state.mark_in_flight_probe_interrupting(&run, &probe);
     state.begin_post_interrupt_probe_write(&run, &probe);
     state.clear_interrupt_boundary_on_prompt_submit(&run, Some(10));
+    assert!(
+        !state.consume_pre_probe_interrupt_boundary(&run, state.next_fanout_seq(), false, Some(12)),
+        "the own-turn Stop must pass even while writing_after_interrupt is true"
+    );
     state.finish_post_interrupt_probe_write(&run, &probe, false);
     assert!(
         state.consume_pre_probe_interrupt_boundary(&run, state.next_fanout_seq(), true, Some(9)),
@@ -786,4 +806,55 @@ async fn out_of_order_boundary_is_pre_probe_only_for_an_interrupting_claim() {
         "the probe's own in-order boundary is its reply boundary",
     );
     assert_eq!(state.in_flight_probe_id(&run), Some(probe));
+}
+
+#[tokio::test(start_paused = true)]
+async fn transcript_confirmed_short_reply_finishes_during_interrupt_verification_timeout() {
+    let (state, _dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, SLOT, Some("codex"));
+    let (_transcript_dir, transcript) = super::probe_delivery::attach_transcript(&state, &run, "");
+    let runner = install_live_tmux_delivery(&state, &run, SLOT, "boss-4");
+    let driver = {
+        let state = state.clone();
+        let run = run.clone();
+        let runner = runner.clone();
+        tokio::spawn(async move {
+            while runner.escape_presses() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // The driver ends the interrupt without emitting a Stop hook.
+            state
+                .live_worker_states
+                .apply_event(SLOT, &interrupted_stop(&run).event);
+            wait_for_pane_writes(&runner, 1, "short reply").await;
+            let text = runner.text_writes()[0].clone();
+            dispatch_worker_event_fanout(&state, &prompt_submit(&run, String::new())).await;
+            std::fs::write(&transcript, format!("{}\n{}\n",
+                serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":text}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}}))).unwrap();
+            dispatch_worker_event_fanout(&state, &completed_stop(&run)).await;
+            assert!(
+                state.has_in_flight_probe(&run),
+                "write verification still owns the reply"
+            );
+        })
+    };
+    let sink = make_session_sink();
+    executions::handle_probe_run(
+        dispatch_for(&state, &sink),
+        FrontendRequest::ProbeRun {
+            run_id: run.clone(),
+            text: "report status".into(),
+            urgent: false,
+            interrupt: true,
+        },
+    )
+    .await;
+    driver.await.unwrap();
+    let probe = match sole_response(&sink).await {
+        FrontendEvent::ProbeDelivered { probe_id, .. } => probe_id,
+        other => panic!("expected probe delivery, got {other:?}"),
+    };
+    assert_eq!(state.probe_lifecycle_state(&probe), Some(ProbeDeliveryState::Replied));
+    assert_ne!(state.in_flight_probe_id(&run).as_deref(), Some(probe.as_str()));
 }

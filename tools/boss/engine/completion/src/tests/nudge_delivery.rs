@@ -535,6 +535,7 @@ async fn displaced_nudges_do_not_accumulate_delivery_failures_and_redeliver_afte
         probes.set_delivery(NudgeDelivery::Displaced {
             nudge_id: format!("nudge-{round}"),
             by_probe_id: format!("task-update-{round}"),
+            was_submitted: true,
         });
         let outcome = handler.on_stop(&execution_id).await;
         assert!(
@@ -628,4 +629,43 @@ async fn live_productive_worker_is_never_failed_or_reaped_on_delivery_failures()
         ExecutionStatus::Running
     );
     assert!(cube.release_calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn submitted_displacement_breaks_consecutive_delivery_failures() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let breaker = Arc::new(crate::nudge_breaker::NudgeBreaker::new());
+    let clock = HandClock::new();
+    let handler = handler.with_nudge_breaker(breaker.clone()).with_now_fn(clock.now_fn());
+    assert!(matches!(
+        handler.on_stop(&execution_id).await,
+        StopOutcome::AwaitingInput
+    ));
+    for (index, delivery) in [
+        failed("failed-1"),
+        failed("failed-2"),
+        NudgeDelivery::Displaced {
+            nudge_id: "submitted".into(),
+            by_probe_id: "probe".into(),
+            was_submitted: true,
+        },
+        failed("failed-3"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        clock.advance(std::time::Duration::from_secs(60));
+        probes.set_delivery(delivery);
+        assert!(matches!(
+            handler.on_stop(&execution_id).await,
+            StopOutcome::AwaitingInput
+        ));
+        assert_eq!(breaker.delivery_failures(&execution_id), [1, 2, 0, 1][index]);
+    }
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Running
+    );
 }

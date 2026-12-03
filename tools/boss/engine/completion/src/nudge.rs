@@ -396,7 +396,14 @@ impl WorkerCompletionHandler {
             NudgeDelivery::Withdrawn { nudge_id } => {
                 self.nudge_breaker.settle_undelivered(&execution.id, &nudge_id, false);
             }
-            NudgeDelivery::Displaced { nudge_id, by_probe_id } => {
+            NudgeDelivery::Displaced {
+                nudge_id,
+                by_probe_id,
+                was_submitted,
+            } => {
+                if was_submitted {
+                    self.nudge_breaker.delivery_confirmed(&execution.id);
+                }
                 let failures = self.nudge_breaker.settle_undelivered(&execution.id, &nudge_id, false);
                 tracing::info!(
                     execution_id = %execution.id,

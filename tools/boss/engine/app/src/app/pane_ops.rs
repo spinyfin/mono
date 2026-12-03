@@ -218,19 +218,6 @@ impl SlotOccupancy {
     }
 }
 
-impl SendInputError {
-    #[cfg(test)]
-    pub(super) fn safe_to_retry_at_boundary(&self) -> bool {
-        match self {
-            Self::NotAcceptingInput { .. } => true,
-            // `Abandoned`/`Dropped` mean the run is gone or the engine deliberately
-            // discarded the probe; requeueing would strand or resurrect it.
-            Self::NudgeDelivery { state, .. } => *state == boss_protocol::ProbeDeliveryState::InterruptFailed,
-            _ => false,
-        }
-    }
-}
-
 /// Pane `send-keys` adapter for [`boss_engine_driver::send_interrupt_gesture`].
 struct PaneInterruptSink<'a> {
     state: &'a ServerState,

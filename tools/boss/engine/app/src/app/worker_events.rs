@@ -879,7 +879,7 @@ async fn dispatch_live_worker_state_outcome(
             boss_protocol::WorkerEvent::UserPromptSubmit { prompt, .. } => Some(prompt.as_str()),
             _ => None,
         };
-        Box::pin(server_state.confirm_parked_write_turn_started(run_id, prompt)).await;
+        Box::pin(server_state.confirm_parked_write_turn_started(run_id, prompt, incoming.connection.ingress_seq)).await;
     }
     let changed = applied.repaired || matches!(applied.outcome, ApplyEventOutcome::Applied { changed: true });
     let new_state = server_state.live_worker_states.get(slot_id);
@@ -2605,26 +2605,20 @@ async fn dispatch_probe_reply_on_stop_for_boundary(
     let Some(run_id) = incoming.run_id.as_deref() else {
         return;
     };
-    if !pre_probe_interrupt_boundary {
-        // A boundary that precedes a parked write's confirmation cannot extract
-        // its reply yet; remember it so the confirmation finishes the job.
-        server_state.note_boundary_for_awaiting_probe(run_id);
+    if pre_probe_interrupt_boundary {
+        // Retain predecessors until the interrupt outcome settles displacement.
+        return;
     }
+    // Remember a genuine boundary until write verification can extract its reply.
+    server_state.note_boundary_for_awaiting_probe(run_id);
     let mut previous_replies = Vec::new();
     while let Some(previous) = server_state.take_previous_probe_reply(run_id) {
         previous_replies.push(previous);
     }
     // Compare both identity and lifecycle while holding the ownership lock.
-    // Never consume the current claim on the engine's own pre-probe interrupt
-    // boundary: that `Stop` belongs to the turn just cut short, not the probe
-    // being injected right now.
-    let current = if pre_probe_interrupt_boundary {
-        None
-    } else {
-        server_state
-            .in_flight_probe_id(run_id)
-            .and_then(|probe_id| server_state.take_submitted_probe_reply(run_id, &probe_id))
-    };
+    let current = server_state
+        .in_flight_probe_id(run_id)
+        .and_then(|probe_id| server_state.take_submitted_probe_reply(run_id, &probe_id));
     // Decide which claim this boundary can consume before awaiting transcript
     // reads: the replacement may be submitted while an older reply is read.
     for previous in previous_replies {

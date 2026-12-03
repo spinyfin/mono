@@ -281,20 +281,22 @@ impl NudgeBreaker {
     }
 
     /// Hand back the nudge `nudge_id`, which was charged by [`Self::record`]
-    /// and never reached the worker. Returns the number of consecutive
+    /// but was undelivered, withdrawn, or displaced before its reply completed.
+    /// Returns the number of consecutive
     /// delivery failures now on record.
     ///
     /// Always takes the nudge off `count` and `total_count`: a worker cannot
-    /// have ignored a message it was not shown. `delivery_failed` says
+    /// have ignored an undelivered message or a reply the engine cut short. `delivery_failed` says
     /// whether that was a failure to deliver (the write could not be made, or
     /// was made and started no turn) or a deliberate withdrawal (the engine
     /// discarded the nudge before writing it); only a failure is added to the
     /// consecutive-failure run that [`Self::delivery_failures`] reports.
     ///
     /// Idempotent per `nudge_id`, so a caller that reads the same nudge's
-    /// fate on every evaluation settles it once. `last_nudge_at` is left in
-    /// place. A no-op, returning zero, for an execution with no tracked
-    /// state.
+    /// fate on every evaluation settles it once. A withdrawal or displacement
+    /// restores `last_nudge_at` to the prior timestamp for prompt re-delivery;
+    /// a delivery failure retains the attempted timestamp to debounce retries.
+    /// A no-op, returning zero, for an execution with no tracked state.
     pub fn settle_undelivered(&self, execution_id: &str, nudge_id: &str, delivery_failed: bool) -> u32 {
         let mut guard = self.inner.lock().expect("NudgeBreaker mutex poisoned");
         let Some(entry) = guard.get_mut(execution_id) else {
@@ -306,7 +308,9 @@ impl NudgeBreaker {
         entry.delivery.settled = Some(nudge_id.to_owned());
         entry.count = entry.count.saturating_sub(1);
         entry.total_count = entry.total_count.saturating_sub(1);
-        if let Some(prior) = entry.prior_nudge_at.take() {
+        if let Some(prior) = entry.prior_nudge_at.take()
+            && !delivery_failed
+        {
             entry.last_nudge_at = prior;
         }
         if delivery_failed {
@@ -751,5 +755,20 @@ mod tests {
             NudgeDecision::Proceed { count: 2 },
         );
         assert_eq!(breaker.delivery_failures("exec_d"), 0);
+    }
+    #[test]
+    fn failed_delivery_retains_retry_debounce() {
+        let breaker = NudgeBreaker::new();
+        let t0 = Instant::now();
+        breaker.record("exec_failed", "no_pr", 3, t0);
+        let t1 = t0 + MIN_RENUDGE_INTERVAL;
+        breaker.record("exec_failed", "no_pr", 3, t1);
+        assert_eq!(breaker.settle_undelivered("exec_failed", "failed", true), 1);
+        assert_eq!(
+            breaker.record("exec_failed", "no_pr", 3, t1 + Duration::from_secs(1)),
+            NudgeDecision::TooSoon {
+                since_last: Duration::from_secs(1)
+            }
+        );
     }
 }

@@ -246,6 +246,7 @@ impl ProbeQueuer for ServerStateProbeQueuer {
             ProbeDeliveryState::Dropped | ProbeDeliveryState::InterruptFailed => NudgeDelivery::Withdrawn { nudge_id },
             ProbeDeliveryState::Orphaned if record.displaced_by_probe.is_some() => NudgeDelivery::Displaced {
                 nudge_id,
+                was_submitted: record.submitted == Some(true) && record.resumed == Some(ProbeResumeEvidence::Confirmed),
                 by_probe_id: record.displaced_by_probe.unwrap_or_default(),
             },
             ProbeDeliveryState::Unconfirmed | ProbeDeliveryState::Abandoned | ProbeDeliveryState::Orphaned => {
@@ -530,7 +531,7 @@ impl ServerState {
             .lock()
             .expect("in_flight_probes mutex poisoned")
             .get_mut(run_id)
-            .filter(|claim| claim.awaiting_turn_start)
+            .filter(|claim| claim.awaiting_turn_start || claim.writing_after_interrupt)
         {
             claim.stop_seen_while_awaiting = true;
         }
@@ -565,7 +566,10 @@ impl ServerState {
                 )
             })?;
             claim.awaiting_turn_start = false;
-            let stop_seen = std::mem::take(&mut claim.stop_seen_while_awaiting);
+            if confirmed {
+                claim.interrupt_boundary_pending = false;
+            }
+            let stop_seen = !claim.writing_after_interrupt && std::mem::take(&mut claim.stop_seen_while_awaiting);
             record.state = if confirmed {
                 ProbeDeliveryState::Consumed
             } else {
@@ -718,7 +722,12 @@ impl ServerState {
         self.after_probe_lifecycle_change(probe_id, ProbeDeliveryState::Injected);
     }
 
-    pub(super) fn finish_post_interrupt_probe_write(&self, run_id: &str, probe_id: &str, clear_boundary_pending: bool) {
+    pub(super) fn finish_post_interrupt_probe_write(
+        &self,
+        run_id: &str,
+        probe_id: &str,
+        clear_boundary_pending: bool,
+    ) -> bool {
         if let Some(claim) = self
             .in_flight_probes
             .lock()
@@ -729,8 +738,11 @@ impl ServerState {
             claim.writing_after_interrupt = false;
             if clear_boundary_pending {
                 claim.interrupt_boundary_pending = false;
+                claim.awaiting_turn_start = false;
             }
+            return !claim.awaiting_turn_start && std::mem::take(&mut claim.stop_seen_while_awaiting);
         }
+        false
     }
 
     /// Whether a turn-boundary fan-out (`fanout_seq`) belongs to the turn
@@ -757,6 +769,9 @@ impl ServerState {
         };
         let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
         let state = records.get(&claim.probe_id).map(|record| record.state);
+        let confirmed = records
+            .get(&claim.probe_id)
+            .is_some_and(|record| record.resumed == Some(ProbeResumeEvidence::Confirmed));
         drop(records);
         if state == Some(ProbeDeliveryState::Queued) {
             claim.interrupt_boundary_pending = false;
@@ -770,7 +785,15 @@ impl ServerState {
                 (claim.turn_started_ingress_seq, boundary_ingress_seq),
                 (Some(started), Some(boundary)) if boundary > started
             );
-            let late_interrupted_boundary = stale_boundary && !emitted_after_probe_turn_started;
+            if emitted_after_probe_turn_started
+                || (!stale_boundary
+                    && confirmed
+                    && !claim.interrupt_boundary_pending
+                    && (boundary_ingress_seq.is_none() || claim.turn_started_ingress_seq.is_none()))
+            {
+                return false;
+            }
+            let late_interrupted_boundary = stale_boundary;
             if started_before_write
                 || claim.writing_after_interrupt
                 || claim.interrupt_boundary_pending

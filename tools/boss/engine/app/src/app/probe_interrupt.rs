@@ -566,6 +566,7 @@ async fn inject_after_interrupt(
     }
 
     server_state.begin_post_interrupt_probe_write(run_id, &probe_id);
+    server_state.mark_in_flight_probe_awaiting_turn_start(run_id, &probe_id, &probe.text);
     let outcome = server_state
         .inject_pane_text_verified(
             PaneInjectRequest::builder()
@@ -579,11 +580,18 @@ async fn inject_after_interrupt(
                 .build(),
         )
         .await;
+    let outcome = if server_state
+        .probe_record(&probe_id)
+        .is_some_and(|record| record.resumed == Some(ProbeResumeEvidence::Confirmed))
+    {
+        PaneInjectOutcome::Confirmed
+    } else {
+        outcome
+    };
     let clear_boundary_pending = matches!(outcome, PaneInjectOutcome::Confirmed | PaneInjectOutcome::Buffered);
-    server_state.finish_post_interrupt_probe_write(run_id, &probe_id, clear_boundary_pending);
-
-    match outcome {
+    let delivery = match outcome {
         PaneInjectOutcome::Confirmed => {
+            server_state.settle_awaiting_probe(run_id, &probe_id, true, DETAIL_SUBMITTED_RESUMED_CONFIRMED.to_owned());
             tracing::info!(
                 run_id,
                 slot_id,
@@ -713,7 +721,12 @@ async fn inject_after_interrupt(
             )
             .await
         }
+    };
+    let stop_seen = server_state.finish_post_interrupt_probe_write(run_id, &probe_id, clear_boundary_pending);
+    if stop_seen && let Some(server) = server_state._self_weak.upgrade() {
+        Box::pin(server.replay_confirmed_probe_boundary(run_id, &probe_id)).await;
     }
+    delivery
 }
 
 /// Settle a post-interrupt write that was issued but not positively confirmed

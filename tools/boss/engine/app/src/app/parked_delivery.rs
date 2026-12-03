@@ -270,7 +270,12 @@ fn unconfirmed_attention_body(write: &ParkedWrite, detail: &str, diagnostics: &P
 impl ServerState {
     /// A main-session turn confirms only the text carried by this probe.
     /// Empty prompts and tool-only events need transcript evidence.
-    pub(super) async fn confirm_parked_write_turn_started(self: &Arc<Self>, run_id: &str, prompt: Option<&str>) {
+    pub(super) async fn confirm_parked_write_turn_started(
+        self: &Arc<Self>,
+        run_id: &str,
+        prompt: Option<&str>,
+        ingress_seq: Option<u64>,
+    ) {
         let Some(claim) = self.parked_probe_snapshot(run_id) else {
             return;
         };
@@ -289,6 +294,10 @@ impl ServerState {
                 false
             };
         if matches_prompt || matches_transcript {
+            // Only a prompt hook supplies the prompt's emission sequence.
+            // Transcript-only confirmation still retires an unowed interrupt Stop.
+            let started_seq = prompt.and(ingress_seq);
+            self.clear_interrupt_boundary_on_prompt_submit(run_id, started_seq);
             self.settle_confirmed_parked_write(
                 run_id,
                 &claim.probe_id,
@@ -319,6 +328,10 @@ impl ServerState {
         if !stop_seen {
             return;
         }
+        self.replay_confirmed_probe_boundary(run_id, probe_id).await;
+    }
+
+    pub(super) async fn replay_confirmed_probe_boundary(self: &Arc<Self>, run_id: &str, probe_id: &str) {
         // A pane that is working again is in a newer turn; its own boundary
         // will extract the reply.
         let slot = self.worker_registry.slot_for_run(run_id);

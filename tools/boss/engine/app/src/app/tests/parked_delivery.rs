@@ -768,7 +768,7 @@ async fn a_confirmation_after_the_turns_stop_releases_the_claim() {
 
     // Evidence lands afterwards.
     std::fs::write(&rollout, rollout_user_message("push your branch")).unwrap();
-    server.confirm_parked_write_turn_started(&run, None).await;
+    server.confirm_parked_write_turn_started(&run, None, None).await;
 
     assert_eq!(
         server.probe_record(&first).unwrap().resumed,
@@ -840,4 +840,79 @@ async fn an_unconfirmed_interrupt_write_replays_the_deferred_stop() {
 #[tokio::test(start_paused = true)]
 async fn a_declined_interrupt_write_replays_the_deferred_stop() {
     failed_interrupt_replays_stop(true).await;
+}
+
+/// A short reply can finish before the post-interrupt verification await does.
+#[tokio::test(start_paused = true)]
+async fn completed_reply_during_interrupt_write_is_replayed_after_verification() {
+    for transcript_only in [false, true] {
+        let (server, _dir) = test_server_state();
+        let (run, _) = parked_codex_worker(&server);
+        let dir = tempfile::tempdir().unwrap();
+        let rollout = dir.path().join("rollout.jsonl");
+        std::fs::write(&rollout, "").unwrap();
+        let probe = written_parked_probe(&server, &run, "report status", &rollout);
+        server.mark_in_flight_probe_interrupting(&run, &probe);
+        server.begin_post_interrupt_probe_write(&run, &probe);
+        let mut prompt = codex_turn_started(&run);
+        prompt.connection.ingress_seq = Some(10);
+        if let WorkerEvent::UserPromptSubmit { prompt, .. } = &mut prompt.event
+            && !transcript_only
+        {
+            *prompt = "report status".into();
+        }
+        dispatch_worker_event_fanout(&server, &prompt).await;
+        std::fs::write(
+            &rollout,
+            format!(
+                "{}{}\n",
+                rollout_user_message("report status"),
+                serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}})
+            ),
+        )
+        .unwrap();
+        let mut boundary = stop(&run);
+        boundary.connection.ingress_seq = Some(12);
+        dispatch_worker_event_fanout(&server, &boundary).await;
+        assert_eq!(server.in_flight_probe_id(&run).as_deref(), Some(probe.as_str()));
+        assert!(server.finish_post_interrupt_probe_write(&run, &probe, true));
+        server.replay_confirmed_probe_boundary(&run, &probe).await;
+        assert_ne!(server.in_flight_probe_id(&run).as_deref(), Some(probe.as_str()));
+        assert_eq!(server.probe_lifecycle_state(&probe), Some(ProbeDeliveryState::Replied));
+    }
+}
+
+/// No Stop is owed for this interrupt; late prompt evidence must retire it.
+#[tokio::test(start_paused = true)]
+async fn late_prompt_after_unconfirmed_interrupt_write_releases_reply_and_queue() {
+    let (server, _dir) = test_server_state();
+    let (run, _) = parked_codex_worker(&server);
+    let dir = tempfile::tempdir().unwrap();
+    let rollout = dir.path().join("rollout.jsonl");
+    std::fs::write(&rollout, "").unwrap();
+    let probe = written_parked_probe(&server, &run, "report status", &rollout);
+    server.mark_in_flight_probe_interrupting(&run, &probe);
+    server.begin_post_interrupt_probe_write(&run, &probe);
+    assert!(!server.finish_post_interrupt_probe_write(&run, &probe, false));
+    let queued = server.queue_probe(run.clone(), "next instruction".into(), false);
+    let mut prompt = codex_turn_started(&run);
+    prompt.connection.ingress_seq = Some(10);
+    if let WorkerEvent::UserPromptSubmit { prompt, .. } = &mut prompt.event {
+        *prompt = "report status".into();
+    }
+    dispatch_worker_event_fanout(&server, &prompt).await;
+    std::fs::write(
+        &rollout,
+        format!(
+            "{}{}\n",
+            rollout_user_message("report status"),
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}})
+        ),
+    )
+    .unwrap();
+    let mut boundary = stop(&run);
+    boundary.connection.ingress_seq = Some(12);
+    dispatch_worker_event_fanout(&server, &boundary).await;
+    assert_eq!(server.probe_lifecycle_state(&probe), Some(ProbeDeliveryState::Replied));
+    assert_eq!(server.in_flight_probe_id(&run).as_deref(), Some(queued.as_str()));
 }
