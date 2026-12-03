@@ -344,7 +344,7 @@ _CARGO_MEMBERS = re.compile(r'^\s*members\s*=\s*\[(.*?)\]', re.M | re.S)
 def _add_extension_files(workspace, inputs):
     """The files module extensions read that MODULE.bazel does not name.
 
-    crate_universe reads the Cargo.toml of every workspace member, not only the
+    rules_rs reads the Cargo.toml of every workspace member, not only the
     root one `crate.from_cargo` names, and those manifests decide the features
     and versions of the crates.io dependencies every Rust target is built with.
     Bazel records every file an extension read in MODULE.bazel.lock, so the

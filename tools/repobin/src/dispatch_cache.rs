@@ -644,7 +644,7 @@ pub(crate) fn collect_witnesses_and_globs(
     }
 
     // Also witness `<pkg>/Cargo.toml` for every package whose BUILD file is in
-    // the closure (`crate_universe` resolves `all_crate_deps` from member
+    // the closure (`rules_rs` resolves `all_crate_deps` from member
     // Cargo.toml files), and detect packages whose BUILD file uses `glob(`
     // directly or loads a first-party `.bzl` macro that calls `glob(` /
     // `native.glob(`.

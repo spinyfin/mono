@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # Guard test for the `rust_test` execution wrapper installed by
-# third_party/patches/rules_rust-0.70.0-test-wrapper.patch.
+# third_party/patches/rules_rs-rules_rust-test-wrapper.patch.
 #
 # Bazel communicates two things to a test binary purely through the
 # environment, and a libtest binary can read neither on its own:
@@ -9,7 +9,7 @@
 #   TESTBRIDGE_TEST_ONLY                      <- `bazel test --test_filter=...`
 #   TEST_SHARD_INDEX / TEST_TOTAL_SHARDS      <- `shard_count = N`
 #
-# Stock rules_rust 0.70.0 ignores both, so `--test_filter` is accepted and then
+# Stock rules_rust ignores both, so `--test_filter` is accepted and then
 # silently runs the entire suite and reports PASSED. This test drives the
 # generated wrapper for :test_filter_fixture directly with those variables set
 # and asserts the wrapper honours them -- and, just as importantly, that it

@@ -679,7 +679,7 @@ fn bazel_no_shell_timeout_clause(run_done_seam_enabled: bool) -> &'static str {
 /// Pre-push build gate for Bazel workspaces (issue #804). Workers were
 /// pushing code-touching chores to PR branches without a local build,
 /// and CI repeatedly caught errors a local `bazel build`/`bazel test` of
-/// the touched targets would have surfaced (stale crate_universe
+/// the touched targets would have surfaced (stale Rust dependency
 /// lockfiles, gazelle validation, clippy `await_holding_lock`). The
 /// loose "please verify" prose in chore descriptions did not hold, so
 /// this states the requirement as a hard gate in the worker prompt.

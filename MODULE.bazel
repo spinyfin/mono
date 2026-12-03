@@ -204,8 +204,8 @@ register_toolchains(
     "@zig_sdk//libc_aware/toolchain:linux_arm64_musl",
 )
 
-# mono's own Rust toolchain declaration, unchanged. The extension is the one
-# from rules_rs's rules_rust, re-exported so the root module can reach it.
+# mono's Rust toolchain declaration. The extension is the one from rules_rs's
+# rules_rust, re-exported so the root module can reach it.
 rust = use_extension("@rules_rs//rs:rules_rust_reexported_extensions.bzl", "rust")
 rust.toolchain(
     edition = "2024",
@@ -428,7 +428,7 @@ crate.annotation(
 
 # The pinned rules_rust fails a Rust compile whose output contains the absolute
 # path of the action's working directory (on the remote workers that path
-# differs for every action, so such an output is never reproducible). Three
+# differs for every action, so such an output is never reproducible). Four
 # more crates behind wasmtime bake one in, like libsqlite3-sys above.
 #
 # witx falls back to `env!("CARGO_MANIFEST_DIR")` in a helper nothing here

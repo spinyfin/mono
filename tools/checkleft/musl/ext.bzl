@@ -24,10 +24,10 @@ load(
     "triple_to_constraint_set",
 )
 
-# The rules_rust that rules_rs pins has no public `//rust:repositories.bzl`.
-# `rust_toolchain_tools_repository` is only reachable through a private path,
-# and `toolchain_repository_proxy` is gone, so a local stand-in for it is
-# declared below.
+# The rules_rust that rules_rs pins has no public `//rust:repositories.bzl`
+# and does not export `toolchain_repository_proxy`, so
+# `rust_toolchain_tools_repository` is loaded from its private path and a local
+# stand-in for `toolchain_repository_proxy` is declared below.
 load(
     "@rules_rust//rust/private:repositories.bzl",  # buildifier: disable=bzl-visibility
     "rust_toolchain_tools_repository",

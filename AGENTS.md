@@ -50,9 +50,12 @@ Precedent: the `claude_client` extraction (PR #1702) pulled the Claude API trans
 
 Third-party crates are resolved by [rules_rs](https://github.com/hermeticbuild/rules_rs) from the workspace `Cargo.toml` / `Cargo.lock`. `MODULE.bazel.lock` records only per-crate registry metadata, so editing a member manifest (adding `{ workspace = true }`, changing a description) does not rewrite it. A third-party version or crate change does, typically by one facts line.
 
-- Add or bump a third-party crate in the root `[workspace.dependencies]` (and in the member that uses it). Keep `Cargo.lock` in step: rules_rs never writes it, and a member dependency missing from that member's lockfile entry is silently omitted from the generated graph until compile time. Use the hermetic Cargo, not a PATH `cargo`: `bazel run @rules_rust//tools/upstream_wrapper:cargo -- generate-lockfile`.
+- Add or bump a third-party crate in the root `[workspace.dependencies]` (and in the member that uses it). Keep `Cargo.lock` in step: rules_rs never writes it, and a member dependency missing from that member's lockfile entry is silently omitted from the generated graph until compile time. Use the hermetic Cargo, not a PATH `cargo`, with minimal-update commands:
+  - After editing member or workspace manifests: `bazel run @rules_rust//tools/upstream_wrapper:cargo -- update --workspace` (re-resolves only what changed).
+  - For a targeted third-party version bump: `bazel run @rules_rust//tools/upstream_wrapper:cargo -- update -p <crate> --precise <version>`.
+  - Reserve `generate-lockfile` for deliberate full dependency refreshes: when `Cargo.lock` already exists, `generate-lockfile` re-resolves every crate in the graph to its latest compatible version and rewrites the matching `MODULE.bazel.lock` facts lines.
 - Then run `bazel mod deps --lockfile_mode=update`. For a first-party-only manifest edit this should leave `MODULE.bazel.lock` byte-identical; include the lockfile only when the facts actually change.
-- BUILD files load `@mono_crates//:defs.bzl` (`all_crate_deps`) and `@mono_crates//:<crate>` aliases. Do not hard-code canonical crate-universe repository names.
+- BUILD files currently load `@mono_crates//:defs.bzl` (`all_crate_deps`) and `@mono_crates//:<crate>` aliases via the compatibility hub in `third_party/rules_rs_compat/repo.bzl`. Do not hard-code canonical crate-universe repository names. **Deadline (March 1, 2027):** `rules_rs` schedules both hub-wide `defs.bzl`/`data.bzl` and root alias targets (`@<hub>//:<crate>`) for removal after March 1, 2027. The pinned `rules_rs` 0.2.5 continues to work, but before bumping `rules_rs` past that date, BUILD files must migrate to per-crate labels and enable `incompatible_no_root_alias_targets` and `incompatible_no_root_crate_data` on `crate.from_cargo` (see `third_party/rules_rs_compat/repo.bzl`).
 
 ## Hard constraint: fix failing checks at the root cause; never bypass them
 
