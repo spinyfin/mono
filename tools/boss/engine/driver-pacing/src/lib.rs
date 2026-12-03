@@ -17,7 +17,7 @@
 //! usable_bps         = max(0, 9500 - estimated_used_bps)     (95% ceiling, 5% in-flight reserve)
 //! available_wh       = usable_bps / burn_bps_per_worker_hour
 //! horizon_hours      = max(remaining_secs, min_horizon_secs) / 3600
-//! cap                = floor(available_wh / horizon_hours)
+//! cap                = min(floor(available_wh / horizon_hours), full_window_sustainable_cap)
 //! ```
 //!
 //! All percentages use integer basis points (`100 bps = 1.00%`, `10_000 bps = 100.00%`).
@@ -50,10 +50,16 @@ pub const FULL_WINDOW_BPS: u32 = 10_000;
 /// workers until in-window usage calibrates the driver's actual rate).
 pub const PRIOR_FIVE_HOUR_BURN_BPS_PER_WORKER_HOUR: u32 = 815;
 
-/// Minimum remaining-time denominator (`30` minutes) so surplus allowance in
-/// the final minutes before reset cannot launch a burst of workers that carry
-/// over into the next window.
+/// Minimum remaining-time denominator (`30` minutes) to avoid abrupt admission
+/// changes near reset; the full-window sustainable cap bounds carryover separately.
 pub const MIN_HORIZON_SECS: i64 = 30 * 60;
+
+// Six worker-minutes provide a minimum interval for calibrating quantized readings.
+const MIN_CALIBRATION_WORKER_SECONDS: u64 = 360;
+// Keep 40% of the previous estimate while adapting 60% to measured consumption.
+const EWMA_PREVIOUS_WEIGHT: u64 = 4;
+const EWMA_SAMPLE_WEIGHT: u64 = 6;
+const EWMA_TOTAL_WEIGHT: u64 = EWMA_PREVIOUS_WEIGHT + EWMA_SAMPLE_WEIGHT;
 
 const MIN_CALIBRATED_BURN_BPS: u32 = 5;
 const MAX_CALIBRATED_BURN_BPS: u32 = 10_000;
@@ -159,8 +165,11 @@ pub fn observations_in_same_window(
 fn smooth_bps(previous: Option<u32>, sample: u32) -> u32 {
     let clamped = sample.clamp(MIN_CALIBRATED_BURN_BPS, MAX_CALIBRATED_BURN_BPS);
     match previous {
-        Some(old) => ((u64::from(old) * 4 + u64::from(clamped) * 6 + 5) / 10)
-            .clamp(u64::from(MIN_CALIBRATED_BURN_BPS), u64::from(MAX_CALIBRATED_BURN_BPS)) as u32,
+        Some(old) => {
+            ((u64::from(old) * EWMA_PREVIOUS_WEIGHT + u64::from(clamped) * EWMA_SAMPLE_WEIGHT + EWMA_TOTAL_WEIGHT / 2)
+                / EWMA_TOTAL_WEIGHT)
+                .clamp(u64::from(MIN_CALIBRATED_BURN_BPS), u64::from(MAX_CALIBRATED_BURN_BPS)) as u32
+        }
         None => clamped,
     }
 }
@@ -179,6 +188,11 @@ pub fn update_stored_short_window(
     window_sample: IntervalWorkSample,
 ) -> Option<StoredShortWindow> {
     let window_minutes = short_window_minutes(limit)?;
+    if let Some(prev) = previous
+        && observed_at_epoch_s <= prev.observed_at_epoch_s
+    {
+        return Some(prev.clone());
+    }
     let new_used_bps = percent_to_bps(limit.used_percent);
     let mut burn_bps_per_wh = previous.and_then(|p| p.calibrated_burn_bps_per_wh);
     let mut bps_per_mtok = previous.and_then(|p| p.calibrated_bps_per_million_tokens);
@@ -188,7 +202,7 @@ pub fn update_stored_short_window(
     {
         let delta_bps = new_used_bps.saturating_sub(prev.used_bps);
         // Require at least 6 worker-minutes (0.1 worker-hours) to avoid noisy spikes.
-        if delta_sample.worker_seconds >= 360 {
+        if delta_sample.worker_seconds >= MIN_CALIBRATION_WORKER_SECONDS {
             let wh = delta_sample.worker_seconds as f64 / 3600.0;
             if delta_bps > 0 {
                 let sample = ((f64::from(delta_bps)) / wh).round() as u32;
@@ -199,17 +213,23 @@ pub fn update_stored_short_window(
                     let mtok = tokens as f64 / 1_000_000.0;
                     let tok_sample = ((f64::from(delta_bps) / mtok).round() as u32).clamp(1, MAX_CALIBRATED_BURN_BPS);
                     bps_per_mtok = Some(match bps_per_mtok {
-                        Some(old) => ((u64::from(old) * 4 + u64::from(tok_sample) * 6 + 5) / 10) as u32,
+                        Some(old) => {
+                            ((u64::from(old) * EWMA_PREVIOUS_WEIGHT
+                                + u64::from(tok_sample) * EWMA_SAMPLE_WEIGHT
+                                + EWMA_TOTAL_WEIGHT / 2)
+                                / EWMA_TOTAL_WEIGHT) as u32
+                        }
                         None => tok_sample,
                     });
                 }
-            } else if delta_sample.worker_seconds >= 1800 {
-                // Quantized 0% step over >= 0.5 worker-hours bounds burn below 1% / wh.
-                let upper_bound = ((100.0 / wh).round() as u32).clamp(MIN_CALIBRATED_BURN_BPS, MAX_CALIBRATED_BURN_BPS);
-                burn_bps_per_wh = Some(burn_bps_per_wh.map_or(upper_bound, |old| old.min(upper_bound)));
             }
+            // Flat percentages can be stale even when the probe timestamp advances.
+            // Retain the estimate until positive measured spend can calibrate it.
         }
-    } else if burn_bps_per_wh.is_none() && new_used_bps > 0 && window_sample.worker_seconds >= 360 {
+    } else if burn_bps_per_wh.is_none()
+        && new_used_bps > 0
+        && window_sample.worker_seconds >= MIN_CALIBRATION_WORKER_SECONDS
+    {
         let wh = window_sample.worker_seconds as f64 / 3600.0;
         let sample = ((f64::from(new_used_bps)) / wh).round() as u32;
         burn_bps_per_wh = Some(sample.clamp(MIN_CALIBRATED_BURN_BPS, MAX_CALIBRATED_BURN_BPS));
@@ -257,6 +277,25 @@ pub fn projection_anchor_epoch_s(window: &StoredShortWindow, now: i64) -> i64 {
     }
 }
 
+const FAMILY_TOKENS: &[&str] = &[
+    "sonnet", "opus", "haiku", "fable", "neon", "carbon", "hydrogen", "argon", "flash", "sol", "astra", "grok",
+];
+fn model_tokens(label: &str) -> impl Iterator<Item = &str> {
+    label
+        .split(|c: char| c == '-' || c.is_whitespace() || c == '/' || c == ',')
+        .filter(|part| !part.is_empty())
+}
+
+fn has_model_token(label: &str, token: &str) -> bool {
+    model_tokens(label).any(|part| part == token)
+}
+
+fn group_has_known_family(group: &str) -> bool {
+    let group = group.to_ascii_lowercase();
+    matches!(group.as_str(), "all models" | "codex" | "codex plan" | "gemini models")
+        || FAMILY_TOKENS.iter().any(|token| has_model_token(&group, token))
+}
+
 /// Whether an execution/run model matches a quota window's `model_group`.
 ///
 /// When `model` is `None` (an execution whose model has not yet been resolved at
@@ -271,31 +310,28 @@ pub fn model_matches_group(driver: &str, model: Option<&str>, model_group: Optio
         return match (driver, model) {
             (DRIVER_SLUG_AGY, Some(m)) if group == "gemini models" => {
                 let m_low = m.to_ascii_lowercase();
-                m_low.starts_with("gemini")
-                    || m_low.contains("neon")
-                    || m_low.contains("carbon")
-                    || m_low.contains("hydrogen")
+                has_model_token(&m_low, "gemini")
+                    || has_model_token(&m_low, "neon")
+                    || has_model_token(&m_low, "carbon")
+                    || has_model_token(&m_low, "hydrogen")
             }
             _ => true,
         };
     }
 
-    const FAMILY_TOKENS: &[&str] = &[
-        "sonnet", "opus", "haiku", "fable", "neon", "carbon", "hydrogen", "argon", "flash", "sol", "astra", "grok",
-    ];
     let group_families: Vec<&str> = FAMILY_TOKENS
         .iter()
         .copied()
-        .filter(|tok| group.contains(tok))
+        .filter(|tok| has_model_token(&group, tok))
         .collect();
 
     match model.map(str::trim).filter(|m| !m.is_empty()) {
         Some(m) => {
             let m_low = m.to_ascii_lowercase();
             if !group_families.is_empty() {
-                group_families.iter().any(|tok| m_low.contains(tok))
+                group_families.iter().any(|tok| has_model_token(&m_low, tok))
             } else {
-                m_low.contains(&group) || group.contains(&m_low)
+                model_tokens(&group).all(|token| has_model_token(&m_low, token))
             }
         }
         None => {
@@ -377,18 +413,12 @@ pub fn evaluate_short_window(
         let available_wh = f64::from(usable_bps) / f64::from(burn_bps_per_wh.max(1));
         let min_horizon = MIN_HORIZON_SECS.min(window_secs).max(60);
         let horizon_hours = (remaining_secs.max(min_horizon) as f64) / 3600.0;
-        let mut computed = (available_wh / horizon_hours).floor().max(0.0) as usize;
-        if remaining_secs < min_horizon {
-            // Workers started inside the final `min_horizon` spill past `resets_at_epoch_s`;
-            // bound their spillover by the next window's sustainable horizon budget.
-            let spill_secs = (min_horizon - remaining_secs).max(1);
-            let full_usable_wh = f64::from(PACING_TARGET_USED_BPS) / f64::from(burn_bps_per_wh.max(1));
-            let sustainable_rate = full_usable_wh / ((window_secs as f64) / 3600.0);
-            let spill_cap = ((sustainable_rate * (min_horizon as f64)) / (spill_secs as f64))
-                .floor()
-                .max(0.0) as usize;
-            computed = computed.min(spill_cap);
-        }
+        // Worker lifetime is unbounded: every admitted worker may span the reset.
+        // Limit total concurrency to what a complete fresh window can sustain.
+        let sustainable_cap = (f64::from(PACING_TARGET_USED_BPS) * 3600.0
+            / (f64::from(burn_bps_per_wh.max(1)) * window_secs as f64))
+            .floor() as usize;
+        let computed = ((available_wh / horizon_hours).floor().max(0.0) as usize).min(sustainable_cap);
         let resume_at = if computed == 0 {
             let secs_for_one = (available_wh * 3600.0).floor() as i64;
             effective_reset.map(|reset| {
@@ -414,7 +444,7 @@ pub fn evaluate_short_window(
         DriverPacingRateSource::NoShortWindow => "unmeasured",
     };
     let rate_detail = format_history_clause(burn_bps_per_wh, rate_tag, &obs.history);
-    let reason = if base_used_bps >= FULL_WINDOW_BPS {
+    let mut reason = if base_used_bps >= FULL_WINDOW_BPS {
         format!(
             "{scope_label} exhausted; resets in {}",
             format_duration_compact(remaining_secs)
@@ -434,6 +464,12 @@ pub fn evaluate_short_window(
         )
     };
 
+    if let Some(group) = window.model_group.as_deref()
+        && !group_has_known_family(group)
+    {
+        reason.push_str("; unrecognized model group label");
+    }
+
     DriverModelGroupPacing::builder()
         .id(window.id.clone())
         .label(window.label.clone())
@@ -451,7 +487,7 @@ pub fn evaluate_short_window(
         .build()
 }
 
-/// Combine per-window evaluations, driver run-history measurements, and operator
+/// Combine per-window evaluations, driver run-history measurements, and manual
 /// override policy into one [`DriverPacingStatus`].
 pub fn build_driver_pacing_status(
     driver: &str,
@@ -711,16 +747,24 @@ mod tests {
 
     #[test]
     fn simulated_five_hour_burst_stays_under_budget_and_cap_rises_on_reset() {
+        simulate_burst(0, 40, 1800);
+    }
+
+    #[test]
+    fn late_burst_of_ninety_minute_workers_preserves_both_windows() {
+        simulate_burst(270, 16, 5400);
+    }
+
+    fn simulate_burst(arrival_minute: i64, jobs: usize, job_duration_secs: i64) {
         // Simulate the 2026-12-01 incident parameters:
         // - 5h (18_000s) rolling window
         // - True provider burn rate: 8.15% per worker-hour (16 workers would exhaust 100% in 46m)
-        // - 40 queued tasks arrive at t = 0, each taking 30 minutes (1800s) of worker time
+        // - A burst arrives at the configured minute, with the configured worker duration
         // - Provider quota probes run every 15 minutes (900s)
         let window_secs: i64 = 5 * 3600;
         let true_burn_pct_per_wh: f64 = 8.15;
         let step_secs: i64 = 60; // 1-minute discrete event steps across 10 hours (2 full windows)
         let probe_interval_secs: i64 = 15 * 60;
-        let job_duration_secs: i64 = 30 * 60;
 
         let t0: i64 = 1_796_000_000;
         let mut window_reset = t0 + window_secs;
@@ -737,7 +781,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut queued_jobs: usize = 40;
+        let mut queued_jobs: usize = 0;
         let mut running_finish_times: Vec<i64> = Vec::new();
         // Track completed + running worker-seconds dynamically by minute.
         let mut work_intervals: Vec<(i64, i64)> = Vec::new();
@@ -753,6 +797,9 @@ mod tests {
 
         for step in 0..=(10 * 60) {
             let now = t0 + step * step_secs;
+            if step == arrival_minute {
+                queued_jobs += jobs;
+            }
 
             // Provider resets the rolling 5-hour window at `window_reset`.
             if now == window_reset {
@@ -858,22 +905,26 @@ mod tests {
             max_used_in_second_window < 100.0,
             "expected second 5h window consumption to stay strictly below 100%, got {max_used_in_second_window:.2}%"
         );
-        // 2. Meaningful steady progress was made across the first window (~20-24 half-hour jobs = 10-12 worker-hours).
-        assert!(
-            completed_first_window >= 18,
-            "expected steady paced throughput across the 5h window, completed {completed_first_window}"
-        );
-        // 3. All 40 queued jobs drained cleanly across the two windows without failure.
-        assert_eq!(
-            queued_jobs, 0,
-            "all 40 burst jobs should complete across two 5h windows"
-        );
+        if arrival_minute == 0 {
+            assert!(
+                completed_first_window >= 18,
+                "expected steady paced throughput, completed {completed_first_window}"
+            );
+            assert_eq!(queued_jobs, 0, "all 40 half-hour jobs should start within two windows");
+        } else {
+            assert!(max_used_in_first_window > 0.0, "late work must start before reset");
+            assert!(
+                max_used_in_second_window > 40.0,
+                "long jobs must make steady progress after reset"
+            );
+            assert!(queued_jobs < jobs, "some late work must be admitted");
+        }
 
         // 4. Verify directly that a drawn-down / exhausted window's cap rises as the window resets
         // (both immediately at `now >= resets_at_epoch_s` and upon receiving the post-reset reading).
         let reset_at = t0 + window_secs;
         let depleted = update_stored_short_window(
-            Some(&stored),
+            None,
             &five_hour_limit("gemini-5h", Some("Gemini Models"), 88.0, reset_at),
             reset_at - 3 * 3600,
             IntervalWorkSample::default(),
@@ -949,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn operator_override_raises_or_disables_cap() {
+    fn manual_override_raises_or_disables_cap() {
         let now = 1_796_000_000;
         let reset = now + 4 * 3600;
         let win = update_stored_short_window(
@@ -1014,7 +1065,42 @@ mod tests {
     }
 
     #[test]
-    fn high_headroom_zero_delta_interval_adapts_cap_upward_from_prior() {
+    fn model_groups_match_whole_family_tokens_and_surface_unknown_labels() {
+        assert!(model_matches_group(
+            DRIVER_SLUG_AGY,
+            Some("gemini-3.1-pro-high"),
+            Some("gemini-pro")
+        ));
+        assert!(model_matches_group(
+            DRIVER_SLUG_AGY,
+            Some("claude-sonnet-4-6"),
+            Some("Claude")
+        ));
+        assert!(!model_matches_group(DRIVER_SLUG_CODEX, Some("console-1"), Some("sol")));
+        assert!(!model_matches_group(
+            DRIVER_SLUG_CODEX,
+            Some("gpt-sol-1"),
+            Some("console")
+        ));
+        assert!(model_matches_group(
+            DRIVER_SLUG_CODEX,
+            Some("gpt-6-sol"),
+            Some("Sol / Astra")
+        ));
+        let window = update_stored_short_window(
+            None,
+            &five_hour_limit("future", Some("Future Family"), 0.0, 18000),
+            0,
+            IntervalWorkSample::default(),
+            IntervalWorkSample::default(),
+        )
+        .unwrap();
+        let evaluated = evaluate_short_window(&window, WindowRuntimeObservation::default(), 0);
+        assert!(evaluated.reason.contains("unrecognized model group label"));
+    }
+
+    #[test]
+    fn flat_readings_retain_burn_estimate() {
         let t0 = 1_796_000_000;
         let reset = t0 + 5 * 3600;
         let initial = update_stored_short_window(
@@ -1029,7 +1115,7 @@ mod tests {
         assert_eq!(before.cap, 2);
         assert_eq!(before.rate_source, DriverPacingRateSource::Prior);
 
-        // 2 workers run for 1 hour (7200 worker-seconds) and reported % stays at 2%.
+        // Flat readings cannot distinguish low consumption from a stale provider value.
         let updated = update_stored_short_window(
             Some(&initial),
             &five_hour_limit("session", None, 2.0, reset),
@@ -1046,11 +1132,23 @@ mod tests {
             },
         )
         .unwrap();
+        let repeated = update_stored_short_window(
+            Some(&initial),
+            &five_hour_limit("session", None, 2.0, reset),
+            t0,
+            IntervalWorkSample {
+                worker_seconds: 7200,
+                ..Default::default()
+            },
+            IntervalWorkSample::default(),
+        )
+        .unwrap();
+        assert_eq!(repeated.calibrated_burn_bps_per_wh, None);
         let after = evaluate_short_window(&updated, WindowRuntimeObservation::default(), t0 + 1800);
-        assert_eq!(after.rate_source, DriverPacingRateSource::Measured);
+        assert_eq!(after.rate_source, DriverPacingRateSource::Prior);
         assert!(
-            after.cap >= 16,
-            "expected high-headroom cap to adapt upward, got {}",
+            after.cap == before.cap,
+            "expected a flat reading to preserve the prior cap, got {}",
             after.cap
         );
     }

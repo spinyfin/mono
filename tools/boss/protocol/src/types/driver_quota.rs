@@ -228,7 +228,7 @@ pub struct DriverQuotaSnapshot {
     pub pacing: Vec<DriverPacingStatus>,
 }
 
-/// Operator policy overriding automatic short-window concurrency pacing for one driver.
+/// Manual policy overriding automatic short-window concurrency pacing for one driver.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum DriverPacingOverride {

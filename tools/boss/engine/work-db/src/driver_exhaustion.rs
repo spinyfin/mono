@@ -408,7 +408,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         };
         if entry.until_epoch_s <= now {
             continue;
-        };
+        }
         let probing = entry.probe_execution_id.is_some();
         blocked.push(ActiveDriverBlock {
             driver: driver.to_owned(),
