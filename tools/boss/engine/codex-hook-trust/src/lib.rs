@@ -1595,15 +1595,21 @@ pub mod app_server {
         }
     }
 
-    struct ChildGroupGuard(Option<std::process::Child>);
+    struct ChildGroupGuard<F: FnOnce()> {
+        child: Option<std::process::Child>,
+        before_reap: Option<F>,
+    }
 
-    impl ChildGroupGuard {
+    impl<F: FnOnce()> ChildGroupGuard<F> {
         fn child_mut(&mut self) -> Option<&mut std::process::Child> {
-            self.0.as_mut()
+            self.child.as_mut()
         }
 
         fn kill_and_reap(&mut self) {
-            if let Some(mut child) = self.0.take() {
+            if let Some(mut child) = self.child.take() {
+                if let Some(before_reap) = self.before_reap.take() {
+                    before_reap();
+                }
                 #[cfg(unix)]
                 process_runner::kill_process_group(child.id());
                 let _ = child.kill();
@@ -1612,7 +1618,7 @@ pub mod app_server {
         }
     }
 
-    impl Drop for ChildGroupGuard {
+    impl<F: FnOnce()> Drop for ChildGroupGuard<F> {
         fn drop(&mut self) {
             self.kill_and_reap();
         }
@@ -1633,7 +1639,20 @@ pub mod app_server {
             params: serde_json::Value,
             on_spawn: impl FnOnce(u32),
         ) -> Result<serde_json::Value, Error> {
-            self.request_session_with_on_spawn(method, params, on_spawn)
+            self.request_with_lifecycle(method, params, on_spawn, || {})
+        }
+
+        /// Like [`Self::request_with_on_spawn`], but invalidates external cancellation
+        /// handles before cleanup can reap the child and release its process-group id.
+        /// `before_reap` runs on every cleanup path after a successful spawn.
+        pub fn request_with_lifecycle(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+            on_spawn: impl FnOnce(u32),
+            before_reap: impl FnOnce(),
+        ) -> Result<serde_json::Value, Error> {
+            self.request_session_with_lifecycle(method, params, on_spawn, before_reap)
                 .map(|session| session.result)
         }
 
@@ -1650,6 +1669,16 @@ pub mod app_server {
             method: &str,
             params: serde_json::Value,
             on_spawn: impl FnOnce(u32),
+        ) -> Result<Session, Error> {
+            self.request_session_with_lifecycle(method, params, on_spawn, || {})
+        }
+
+        fn request_session_with_lifecycle(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+            on_spawn: impl FnOnce(u32),
+            before_reap: impl FnOnce(),
         ) -> Result<Session, Error> {
             let mut command = Command::new(&self.program);
             command.args(APP_SERVER_ARGS);
@@ -1685,7 +1714,10 @@ pub mod app_server {
             };
 
             let child_pid = child.id();
-            let mut guard = ChildGroupGuard(Some(child));
+            let mut guard = ChildGroupGuard {
+                child: Some(child),
+                before_reap: Some(before_reap),
+            };
             on_spawn(child_pid);
 
             let stdin = guard
@@ -1772,6 +1804,36 @@ pub mod app_server {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[cfg(unix)]
+        #[test]
+        fn cancellation_handle_is_invalidated_before_reaping_on_explicit_cleanup_and_drop() {
+            use std::os::unix::process::CommandExt;
+            for explicit in [false, true] {
+                let child = Command::new("/bin/sleep").arg("60").process_group(0).spawn().unwrap();
+                let pid = child.id();
+                let calls = std::cell::Cell::new(0);
+                let mut guard = ChildGroupGuard {
+                    child: Some(child),
+                    before_reap: Some(|| {
+                        assert!(
+                            Command::new("/bin/kill")
+                                .args(["-0", &pid.to_string()])
+                                .status()
+                                .unwrap()
+                                .success()
+                        );
+                        calls.set(calls.get() + 1);
+                    }),
+                };
+                if explicit {
+                    guard.kill_and_reap();
+                    assert_eq!(calls.get(), 1);
+                }
+                drop(guard);
+                assert_eq!(calls.get(), 1);
+            }
+        }
 
         #[test]
         fn listen_args_put_the_server_on_stdio() {

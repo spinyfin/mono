@@ -107,11 +107,27 @@ pub fn codex(value: &Value, model: &str) -> AdmissionOutcome {
                     .is_some_and(|name| name.eq_ignore_ascii_case(model)))
     };
     let mut required = vec!["codex:primary".to_owned(), "codex:secondary".to_owned()];
-    let groups: std::collections::BTreeSet<_> = reading
-        .windows
-        .iter()
-        .filter(relevant)
-        .filter_map(|w| w.id.rsplit_once(':').map(|(id, _)| id))
+    // Discover groups from the response, including groups with no emitted windows.
+    let groups: std::collections::BTreeSet<_> = value
+        .get("rateLimits")
+        .map(|limits| crate::windows::codex_group(limits, None))
+        .into_iter()
+        .chain(
+            value
+                .get("rateLimitsByLimitId")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|groups| {
+                    groups
+                        .iter()
+                        .map(|(id, limits)| crate::windows::codex_group(limits, Some(id)))
+                }),
+        )
+        .filter(|(id, name)| {
+            *id != "codex"
+                && (id.eq_ignore_ascii_case(model) || name.is_some_and(|name| name.eq_ignore_ascii_case(model)))
+        })
+        .map(|(id, _)| id)
         .collect();
     for group in &groups {
         required.extend([format!("{group}:primary"), format!("{group}:secondary")]);

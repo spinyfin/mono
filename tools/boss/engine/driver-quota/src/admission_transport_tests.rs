@@ -378,3 +378,37 @@ async fn grok_rejected_token_refreshes_once_and_counts_both_requests() {
         );
     }
 }
+
+#[tokio::test]
+async fn codex_transport_rejects_matching_groups_without_windows() {
+    use serde_json::json;
+    for (key, group) in [
+        ("test-model", json!({})),
+        ("alias", json!({"limitId":"TEST-MODEL"})),
+        ("alias", json!({"limitId":"test-model","primary":null,"secondary":null})),
+        ("alias", json!({"limitName":"TEST-MODEL"})),
+        (
+            "alias",
+            json!({"limitName":"test-model","primary":null,"secondary":null}),
+        ),
+    ] {
+        let dir = FixtureDir::new();
+        let reply = json!({"id":2,"result":{
+            "rateLimits":{
+                "primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":1800000000},
+                "secondary":{"usedPercent":0,"windowDurationMins":10080,"resetsAt":1800100000}
+            },
+            "rateLimitsByLimitId":{key:group}
+        }});
+        let program = dir.script(&format!("read -r init\nprintf '%s\\n' '{{\"id\":1,\"result\":{{}}}}'\nread -r initialized\nread -r request\nprintf '%s\\n' '{reply}'"));
+        let report = CodexQuotaProbe::with_program(program)
+            .probe_admission("test-model")
+            .await;
+        assert_eq!(
+            report.outcome,
+            AdmissionOutcome::Failed(AdmissionFailure::Unknown),
+            "{reply}"
+        );
+        assert_eq!(report.requests, 1);
+    }
+}

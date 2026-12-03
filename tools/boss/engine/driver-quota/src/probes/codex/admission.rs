@@ -33,7 +33,7 @@ impl CodexQuotaProbe {
         let state = std::sync::Arc::new(std::sync::Mutex::new((false, None)));
         let guard = CancelGroup(state.clone());
         let result = tokio::task::spawn_blocking(move || {
-            let result = AppServer {
+            AppServer {
                 program,
                 extra_env: Vec::new(),
                 cwd: None,
@@ -44,16 +44,21 @@ impl CodexQuotaProbe {
                 },
                 timeout,
             }
-            .request_with_on_spawn(METHOD_RATE_LIMITS, serde_json::json!({}), |pid| {
-                let mut state = state.lock().unwrap();
-                if state.0 {
-                    #[cfg(unix)]
-                    boss_command_runner::kill_process_group(pid);
-                }
-                state.1 = Some(pid);
-            });
-            state.lock().unwrap().1 = None;
-            result
+            .request_with_lifecycle(
+                METHOD_RATE_LIMITS,
+                serde_json::json!({}),
+                |pid| {
+                    let mut state = state.lock().unwrap();
+                    if state.0 {
+                        #[cfg(unix)]
+                        boss_command_runner::kill_process_group(pid);
+                    }
+                    state.1 = Some(pid);
+                },
+                || {
+                    state.lock().unwrap().1 = None;
+                },
+            )
         })
         .await;
         drop(guard);
@@ -66,9 +71,6 @@ impl CodexQuotaProbe {
             }
             Ok(Err(AppServerError::Rpc { message, .. })) if is_network_error(&message) => {
                 AdmissionOutcome::Failed(AdmissionFailure::Network)
-            }
-            Ok(Err(AppServerError::Spawn { .. } | AppServerError::Io { .. } | AppServerError::Closed { .. })) => {
-                admission::unknown()
             }
             _ => admission::unknown(),
         };

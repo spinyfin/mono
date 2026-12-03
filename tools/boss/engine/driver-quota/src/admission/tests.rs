@@ -322,3 +322,22 @@ fn codex_model_group_name_can_map_a_provider_limit_id() {
         }
     );
 }
+
+#[test]
+fn codex_matching_groups_without_windows_are_unknown() {
+    for (key, group) in [
+        ("test-model", json!({})),
+        ("alias", json!({"limitId":"TEST-MODEL"})),
+        ("alias", json!({"limitId":"test-model","primary":null,"secondary":null})),
+        ("alias", json!({"limitName":"TEST-MODEL"})),
+        (
+            "alias",
+            json!({"limitName":"test-model","primary":null,"secondary":null}),
+        ),
+    ] {
+        let mut value = codex_fixture();
+        value["rateLimitsByLimitId"] = json!({key: group});
+        assert_eq!(codex(&value, "test-model"), unknown(), "{value}");
+        assert_eq!(codex(&value, "unrelated-model"), AdmissionOutcome::Verified);
+    }
+}
