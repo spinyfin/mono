@@ -222,6 +222,21 @@ pub mod codex {
     use crate::DriverQuotaProbe;
     use crate::parse::{parse_codex_rate_limits, unavailable};
 
+    fn is_auth_error(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        [
+            "not authenticated",
+            "unauthenticated",
+            "authentication required",
+            "authentication failed",
+            "not logged in",
+            "please log in",
+            "codex login",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    }
+
     /// The app-server method carrying the plan-level rate limit.
     const METHOD_RATE_LIMITS: &str = "account/rateLimits/read";
 
@@ -287,7 +302,7 @@ pub mod codex {
                     format!("`{}` is not installed or not on PATH", program.display()),
                 ),
                 Ok(Err(AppServerError::Rpc { message, .. })) => {
-                    let kind = if message.contains("auth") || message.contains("login") {
+                    let kind = if is_auth_error(&message) {
                         DriverQuotaFailureKind::NotAuthenticated
                     } else {
                         DriverQuotaFailureKind::ProbeFailed

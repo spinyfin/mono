@@ -6,7 +6,12 @@ exports_files(["Cargo.toml"])
 rust_library(
     name = "driver-quota",
     srcs = glob(["src/**/*.rs"]),
-    compile_data = ["src/agy_usage_fixture.json"],
+    compile_data = [
+        "src/agy_usage_fixture.json",
+        "src/claude_admission_auth.jsonl",
+        "src/claude_admission_exhausted.jsonl",
+        "src/claude_admission_throttle.jsonl",
+    ],
     crate_name = "boss_engine_driver_quota",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -17,6 +22,7 @@ rust_library(
         "//tools/boss/engine/spoke-preflight:__pkg__",
     ],
     deps = all_crate_deps(normal = True) + [
+        "//tools/boss/command-runner",
         "//tools/boss/engine/codex-hook-trust",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
@@ -28,7 +34,12 @@ rust_library(
 rust_test(
     name = "driver-quota_test",
     size = "small",
-    compile_data = ["src/agy_usage_fixture.json"],
+    compile_data = [
+        "src/agy_usage_fixture.json",
+        "src/claude_admission_auth.jsonl",
+        "src/claude_admission_exhausted.jsonl",
+        "src/claude_admission_throttle.jsonl",
+    ],
     crate = ":driver-quota",
     edition = "2024",
     proc_macro_deps = all_crate_deps(
@@ -39,6 +50,7 @@ rust_test(
         normal = True,
         normal_dev = True,
     ) + [
+        "//tools/boss/command-runner",
         "//tools/boss/engine/codex-hook-trust",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",

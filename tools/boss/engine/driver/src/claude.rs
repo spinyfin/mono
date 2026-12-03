@@ -897,34 +897,13 @@ pub fn claude_spawn_args(request: SpawnRequest<'_>, options: &LaunchOptions) -> 
 pub struct ClaudeDriver;
 
 fn extract_claude_provider_limit(text: &str, now_epoch_s: i64) -> Option<crate::ProviderLimitSignal> {
-    use crate::provider_limit::{ProviderLimitKind, contains_any, has_status_token, signal_from_text};
-    let lower = text.to_ascii_lowercase();
-    // Claude Code 2.1.333 ships "Usage limit reached", "You've hit your …",
-    // and `"type":"rate_limit_error"`. Account/session usage limits are
-    // quota exhaustion; a bare rate_limit_error / 429 stays a short-window
-    // rate limit.
-    if contains_any(
-        &lower,
-        &[
-            "usage limit",
-            "usage_limit",
-            "you've hit your",
-            "you have hit your",
-            "quota reached",
-            "quota exhausted",
-            "exhausted your quota",
-        ],
-    ) || (lower.contains("quota") && !contains_any(&lower, &["rate_limit_error", "rate_limit", "too many requests"]))
-    {
-        return Some(signal_from_text(ProviderLimitKind::QuotaExhausted, text, now_epoch_s));
-    }
-    if contains_any(&lower, &["rate_limit_error", "rate_limit", "too many requests"])
-        || has_status_token(&lower, "429")
-        || lower.contains("http 429")
-    {
-        return Some(signal_from_text(ProviderLimitKind::RateLimit, text, now_epoch_s));
-    }
-    None
+    use crate::provider_limit::{ProviderLimitKind, signal_from_text};
+    use boss_engine_utils::claude_limit::{LimitKind, classify};
+    let kind = match classify(text)? {
+        LimitKind::QuotaExhausted => ProviderLimitKind::QuotaExhausted,
+        LimitKind::RateLimit => ProviderLimitKind::RateLimit,
+    };
+    Some(signal_from_text(kind, text, now_epoch_s))
 }
 
 #[async_trait]

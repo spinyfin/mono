@@ -10,7 +10,7 @@ use std::sync::{
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub(crate) struct FixtureDir(PathBuf);
+pub(crate) struct FixtureDir(pub(crate) PathBuf);
 impl FixtureDir {
     pub(crate) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -207,4 +207,153 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
         }
     }
     String::from_utf8(bytes).unwrap()
+}
+
+#[tokio::test]
+async fn claude_transport_maps_provider_errors_and_missing_program() {
+    let dir = FixtureDir::new();
+    for (event, expected) in [
+        (
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1800000000}}"#,
+            AdmissionOutcome::Exhausted {
+                resets_at_epoch_s: Some(1800000000),
+            },
+        ),
+        (
+            include_str!("claude_admission_auth.jsonl"),
+            AdmissionOutcome::Failed(AdmissionFailure::Authentication),
+        ),
+        (
+            include_str!("claude_admission_throttle.jsonl"),
+            AdmissionOutcome::Failed(AdmissionFailure::Unknown),
+        ),
+        (
+            r#"{"error":"api_connection_error"}"#,
+            AdmissionOutcome::Failed(AdmissionFailure::Network),
+        ),
+    ] {
+        let program = dir.script(&format!("printf '%s\\n' '{event}'"));
+        assert_eq!(
+            ClaudeQuotaProbe::with_program(program)
+                .probe_admission("test-model")
+                .await
+                .outcome,
+            expected
+        );
+    }
+    assert_eq!(
+        ClaudeQuotaProbe::with_program(dir.0.join("missing"))
+            .probe_admission("test-model")
+            .await
+            .outcome,
+        AdmissionOutcome::Failed(AdmissionFailure::NotInstalled)
+    );
+}
+
+#[tokio::test]
+async fn codex_transport_maps_auth_malformed_exit_missing_and_timeout() {
+    let dir = FixtureDir::new();
+    for (reply, expected) in [
+        (
+            r#"{"id":2,"error":{"code":-32000,"message":"Not Authenticated"}}"#,
+            AdmissionFailure::Authentication,
+        ),
+        (
+            r#"{"id":2,"error":{"code":-32000,"message":"author unavailable"}}"#,
+            AdmissionFailure::Unknown,
+        ),
+        (
+            r#"{"id":2,"result":{"rateLimits":null}}"#,
+            AdmissionFailure::Authentication,
+        ),
+        (r#"{"id":2,"result":{"wrong":true}}"#, AdmissionFailure::Unknown),
+    ] {
+        let program = dir.script(&format!("read -r init\nprintf '%s\\n' '{{\"id\":1,\"result\":{{}}}}'\nread -r initialized\nread -r request\nprintf '%s\\n' '{reply}'"));
+        assert_eq!(
+            CodexQuotaProbe::with_program(program)
+                .probe_admission("test-model")
+                .await
+                .outcome,
+            AdmissionOutcome::Failed(expected)
+        );
+    }
+    let program = dir.script("exit 0");
+    assert_eq!(
+        CodexQuotaProbe::with_program(program)
+            .probe_admission("test-model")
+            .await
+            .outcome,
+        AdmissionOutcome::Failed(AdmissionFailure::Network)
+    );
+    assert_eq!(
+        CodexQuotaProbe::with_program(dir.0.join("missing"))
+            .probe_admission("test-model")
+            .await
+            .outcome,
+        AdmissionOutcome::Failed(AdmissionFailure::NotInstalled)
+    );
+}
+
+struct RefreshToken {
+    path: PathBuf,
+    calls: std::sync::atomic::AtomicUsize,
+}
+#[async_trait::async_trait]
+impl GrokCredentialRefresher for RefreshToken {
+    async fn refresh(&self) -> GrokRefreshOutcome {
+        assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
+        std::fs::write(&self.path, r#"{"fixture":{"key":"renewed","refresh_token":"refresh"}}"#).unwrap();
+        GrokRefreshOutcome::LoggedIn
+    }
+}
+
+#[tokio::test]
+async fn grok_rejected_token_refreshes_once_and_counts_both_requests() {
+    for final_status in [200, 403] {
+        let dir = FixtureDir::new();
+        let auth = dir.0.join("auth.json");
+        std::fs::write(&auth, r#"{"fixture":{"key":"rejected","refresh_token":"refresh"}}"#).unwrap();
+        let refresher = Arc::new(RefreshToken {
+            path: auth.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (status, token) in [(401, "rejected"), (final_status, "renewed")] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut socket).await;
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains(&format!("authorization: bearer {token}"))
+                );
+                let body = r#"{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}"#;
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let report = GrokQuotaProbe::with_base_url(auth, url, refresher.clone())
+            .probe_admission("test-model")
+            .await;
+        server.await.unwrap();
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(report.requests, 2);
+        assert_eq!(
+            report.outcome,
+            if final_status == 200 {
+                AdmissionOutcome::Verified
+            } else {
+                AdmissionOutcome::Failed(AdmissionFailure::Authentication)
+            }
+        );
+    }
 }

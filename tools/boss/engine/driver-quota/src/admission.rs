@@ -12,6 +12,7 @@ pub enum AdmissionFailure {
     Network,
     Timeout,
     NotInstalled,
+    UnsupportedModel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +56,7 @@ fn windows(values: impl IntoIterator<Item = Option<(f64, Option<i64>)>>) -> Admi
     for value in values {
         count += 1;
         match value {
-            Some((used, at)) if used.is_finite() && (0.0..=100.0).contains(&used) => {
+            Some((used, at)) if used.is_finite() && used >= 0.0 => {
                 if used >= 100.0 {
                     exhausted = true;
                     reset = reset.max(at);
@@ -76,36 +77,82 @@ fn windows(values: impl IntoIterator<Item = Option<(f64, Option<i64>)>>) -> Admi
 }
 
 /// Require complete plan evidence, including any individual spending cap.
-pub fn codex(value: &Value) -> AdmissionOutcome {
-    let boss_protocol::DriverQuotaOutcome::Reading(reading) = crate::windows::codex(value) else {
-        return unknown();
+pub fn codex(value: &Value, model: &str) -> AdmissionOutcome {
+    use boss_protocol::{DriverQuotaFailureKind, DriverQuotaOutcome};
+    let reading = match crate::windows::codex(value) {
+        DriverQuotaOutcome::Reading(reading) => reading,
+        DriverQuotaOutcome::Unavailable {
+            kind: DriverQuotaFailureKind::NotAuthenticated,
+            ..
+        } => return AdmissionOutcome::Failed(AdmissionFailure::Authentication),
+        _ => return unknown(),
     };
-    complete(&reading.windows, &["codex:primary", "codex:secondary"])
+    // Only explicit provider model identities are safe to match. Unknown aliases
+    // and absent model tables fail closed instead of guessing a plan mapping.
+    let relevant = |w: &&boss_protocol::DriverQuotaLimit| {
+        w.id.rsplit_once(':').is_some_and(|(id, _)| id == model) || w.model_group.as_deref() == Some(model)
+    };
+    let mut required = vec!["codex:primary".to_owned(), "codex:secondary".to_owned()];
+    let groups: std::collections::BTreeSet<_> = reading
+        .windows
+        .iter()
+        .filter(relevant)
+        .filter_map(|w| w.id.rsplit_once(':').map(|(id, _)| id))
+        .collect();
+    for group in &groups {
+        required.extend([format!("{group}:primary"), format!("{group}:secondary")]);
+    }
+    let selected: Vec<_> = reading
+        .windows
+        .iter()
+        .filter(|w| w.applies_to_dispatch || relevant(w))
+        .cloned()
+        .collect();
+    let mut result = complete(&selected, &required.iter().map(String::as_str).collect::<Vec<_>>());
+    if groups.is_empty() && result == AdmissionOutcome::Verified {
+        result = unknown();
+    }
+    result
 }
 
 /// Gemini admission uses the shared provider window parser.
 pub fn agy(stdout: &str, model: &str) -> AdmissionOutcome {
     if !model.starts_with("gemini-") {
-        return unknown();
+        return AdmissionOutcome::Failed(AdmissionFailure::UnsupportedModel);
     }
     let boss_protocol::DriverQuotaOutcome::Reading(reading) = crate::agy::parse_usage_json(stdout) else {
         return unknown();
     };
-    complete(&reading.windows, &["gemini-weekly", "gemini-5h"])
+    let limits: Vec<_> = reading.windows.into_iter().filter(|w| w.applies_to_dispatch).collect();
+    let expected = [
+        ("gemini-5h", boss_protocol::DriverQuotaWindow::from_minutes(300)),
+        ("gemini-weekly", boss_protocol::DriverQuotaWindow::Weekly),
+    ];
+    let valid = expected.iter().all(|(id, duration)| {
+        let matches: Vec<_> = limits.iter().filter(|w| w.id == *id).collect();
+        matches.len() == 1 && matches[0].window == *duration
+    });
+    let result = complete(&limits, &["gemini-weekly", "gemini-5h"]);
+    if !valid && result == AdmissionOutcome::Verified {
+        unknown()
+    } else {
+        result
+    }
 }
 
 fn complete(limits: &[boss_protocol::DriverQuotaLimit], required: &[&str]) -> AdmissionOutcome {
     let mut readings: Vec<_> = limits
         .iter()
-        .filter(|w| w.applies_to_dispatch)
         .map(|w| {
+            let exhausted = w.used_percent.is_finite() && w.used_percent >= 100.0;
             let valid_window =
                 w.id.ends_with(":individual") || w.window != boss_protocol::DriverQuotaWindow::Other { minutes: 0 };
-            (valid_window && w.resets_at_epoch_s.is_some()).then_some((w.used_percent, w.resets_at_epoch_s))
+            (exhausted || (valid_window && w.resets_at_epoch_s.is_some()))
+                .then_some((w.used_percent, w.resets_at_epoch_s))
         })
         .collect();
     for id in required {
-        if !limits.iter().any(|w| w.id == *id) {
+        if limits.iter().filter(|w| w.id == *id).count() != 1 {
             readings.push(None);
         }
     }
@@ -140,27 +187,70 @@ pub fn claude(stdout: &str) -> AdmissionOutcome {
             Some("authentication_error" | "authentication_failed") => {
                 return AdmissionOutcome::Failed(AdmissionFailure::Authentication);
             }
-            Some("rate_limit_error") => {
+            Some("billing_error") => {
                 return AdmissionOutcome::Exhausted {
-                    resets_at_epoch_s: v["resets_at"].as_i64(),
+                    resets_at_epoch_s: None,
                 };
             }
             Some("api_connection_error") => return AdmissionOutcome::Failed(AdmissionFailure::Network),
             _ => {}
         }
+        // Inspect provider text rather than accepting an API throttle as quota
+        // exhaustion. Both consumers use the same Claude Code vocabulary.
+        let text = v["result"].as_str().map(str::to_owned).unwrap_or_else(|| {
+            v["message"]["content"]
+                .as_array()
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        });
+        if let Some(kind) = boss_engine_utils::claude_limit::classify(&text) {
+            let now = crate::now_epoch_s();
+            let (reset, retry) = boss_engine_utils::reset_time::parse_reset_fields(&text, now);
+            if kind == boss_engine_utils::claude_limit::LimitKind::QuotaExhausted
+                || retry.is_some_and(|s| s > 900)
+                || reset.is_some_and(|s| s.saturating_sub(now) > 900)
+            {
+                return AdmissionOutcome::Exhausted {
+                    resets_at_epoch_s: reset,
+                };
+            }
+            return unknown();
+        }
+        if matches!(v["error"].as_str(), Some("rate_limit" | "rate_limit_error")) {
+            return unknown();
+        }
     }
     result
+}
+
+fn grok_quota_error(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    matches!(
+        value["error"]["code"]
+            .as_str()
+            .or_else(|| value["error"]["type"].as_str()),
+        Some("insufficient_quota" | "quota_exceeded" | "quota_exhausted")
+    )
 }
 
 /// HTTP success alone does not prove an inference completed.
 pub fn grok(status: u16, body: &str, retry_after_epoch_s: Option<i64>) -> AdmissionOutcome {
     match status {
         401 | 403 => return AdmissionOutcome::Failed(AdmissionFailure::Authentication),
-        429 => {
+        429 if retry_after_epoch_s.is_some() || grok_quota_error(body) => {
             return AdmissionOutcome::Exhausted {
                 resets_at_epoch_s: retry_after_epoch_s,
             };
         }
+        429 => return unknown(),
         500..=599 => return AdmissionOutcome::Failed(AdmissionFailure::Network),
         200..=299 => {}
         _ => return unknown(),
