@@ -2,6 +2,7 @@
 //! token spend. See `boss cost --help` and `Commands::Cost`'s doc
 //! comment for the token-vs-USD contract.
 
+use crate::cost_review_yield::CostReviewYieldArgs;
 use crate::*;
 
 #[derive(Debug, Subcommand)]
@@ -288,30 +289,6 @@ pub(crate) struct CostSeriesArgs {
     /// labelled as an estimate; Grok and Antigravity are never priced.
     #[arg(long)]
     pub(crate) usd: bool,
-
-    /// Print report timestamps in UTC instead of this host's local time.
-    #[arg(long)]
-    pub(crate) utc: bool,
-}
-
-#[derive(Debug, Clone, Args)]
-pub(crate) struct CostReviewYieldArgs {
-    /// Start of the window, by when each review batch was created: an RFC3339
-    /// timestamp (e.g. `2026-07-01T00:00:00Z`) or a relative duration ago
-    /// (`24h`, `7d`, `2w`).
-    #[arg(long)]
-    pub(crate) since: String,
-
-    /// End of the window, same accepted formats as `--since`. Defaults
-    /// to now.
-    #[arg(long)]
-    pub(crate) until: Option<String>,
-
-    /// Split the report by the arm this experiment recorded on each review's
-    /// executions (`treatment`, `control`, `stopped`, `mixed`, `not_enrolled`,
-    /// `not_recorded`), e.g. `post_merge_review_slim`.
-    #[arg(long, value_name = "KEY")]
-    pub(crate) experiment: Option<String>,
 
     /// Print report timestamps in UTC instead of this host's local time.
     #[arg(long)]
