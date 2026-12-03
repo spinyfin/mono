@@ -295,7 +295,7 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
                     .iter()
                     .find(|spec| spec.key == key)
             })
-            .map(|spec| spec.primary_stage),
+            .map(|spec| spec.focus.primary_stage),
         &records,
         applicable_drivers,
         since_epoch_s,
@@ -1123,7 +1123,7 @@ mod tests {
     fn the_listing_entry_carries_what_a_waiting_or_held_experiment_needs() {
         use boss_engine_runtime::cost_report::outcomes::experiment_list_entry;
         use boss_feature_flags::{
-            ApplicableDrivers, ExperimentLane, ExperimentListState, ExperimentListing, ExperimentSpec,
+            ApplicableDrivers, ExperimentFocus, ExperimentLane, ExperimentListState, ExperimentListing, ExperimentSpec,
         };
         let listing = |state| ExperimentListing {
             spec: ExperimentSpec {
@@ -1131,7 +1131,10 @@ mod tests {
                 lane: Some(ExperimentLane::PreMergeReview),
                 requires: &["review_batch_fanout"],
                 splits: true,
-                applicable_drivers: ApplicableDrivers::Only(&["claude"]),
+                focus: ExperimentFocus {
+                    primary_stage: "pre_merge_review",
+                    applicable_drivers: ApplicableDrivers::Only(&["claude"]),
+                },
             },
             state,
         };

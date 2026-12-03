@@ -43,6 +43,7 @@ pub fn experiment_list_entry(listing: boss_feature_flags::ExperimentListing) -> 
     };
     let applicable_drivers = listing
         .spec
+        .focus
         .applicable_drivers
         .drivers()
         .map(|drivers| drivers.iter().map(|driver| (*driver).to_owned()).collect())

@@ -413,10 +413,10 @@ fn every_experiments_primary_stage_is_a_known_pipeline_stage() {
     use crate::{PIPELINE_STAGES, pipeline_stage_of};
     for spec in boss_feature_flags::EXPERIMENT_REGISTRY.iter() {
         assert!(
-            PIPELINE_STAGES.contains(&spec.primary_stage),
+            PIPELINE_STAGES.contains(&spec.focus.primary_stage),
             "{} names primary stage {:?}, which is not a pipeline stage",
             spec.key,
-            spec.primary_stage
+            spec.focus.primary_stage
         );
     }
     // The vocabulary is exactly what the classifier can return.
