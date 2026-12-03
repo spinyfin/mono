@@ -403,6 +403,10 @@ impl BranchVerifier for StubBranchVerifier {
         }
     }
 
+    async fn fetch_merge_base(&self, _: &str, _: &str, _: &str) -> Result<String> {
+        Ok("unchanged-base".into())
+    }
+
     async fn fetch_diff_signature(&self, _repo_slug: &str, base: &str, head: &str) -> Result<String> {
         self.diff_signature_calls
             .lock()

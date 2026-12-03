@@ -266,8 +266,7 @@ fn read_outcome(conn: &Connection, attempt_id: &str) -> Result<Option<CiRepairOu
 /// Repair wall time in milliseconds: from execution start (`work_executions.started_at`,
 /// which `start_execution_run` preserves across resumed sessions, falling back to the
 /// earliest `work_runs.started_at`) to the completion boundary
-/// (`work_executions.finished_at`, falling back to `now` when recorded before execution
-/// terminalization). Never uses `work_runs.finished_at`, which `PaneSpawnRunner` stamps
+/// (`work_executions.finished_at`). Live executions have no elapsed measurement. Never uses `work_runs.finished_at`, which `PaneSpawnRunner` stamps
 /// immediately after spawning the pane.
 fn elapsed_ms_for_execution(conn: &Connection, execution_id: &str, now: &str) -> Result<Option<i64>> {
     let elapsed: Option<i64> = conn
@@ -283,6 +282,7 @@ fn elapsed_ms_for_execution(conn: &Connection, execution_id: &str, now: &str) ->
                     ) AS INTEGER)) * 1000 AS INTEGER)
              FROM work_executions we
              WHERE we.id = ?1
+               AND we.finished_at IS NOT NULL
                AND COALESCE(
                      we.started_at,
                      (SELECT MIN(wr.started_at)
@@ -381,16 +381,19 @@ pub(crate) fn record_push_in_tx(conn: &Connection, push: &CiRepairPush) -> Resul
     )?;
     conn.execute(
         "UPDATE ci_repair_outcomes
-            SET original_head = COALESCE(original_head, ?2),
+            SET ci_result = CASE WHEN ?3 IS NOT NULL AND repair_head IS NOT ?3 THEN NULL ELSE ci_result END,
+                ci_in_flight = CASE WHEN ?3 IS NOT NULL AND repair_head IS NOT ?3 THEN 0 ELSE ci_in_flight END,
+                exclusion = CASE WHEN exclusion IN ('no_push', 'rebase') AND ?3 IS NOT NULL AND repair_head IS NOT ?3 THEN NULL ELSE exclusion END,
+                original_head = COALESCE(original_head, ?2),
                 repair_head = COALESCE(?3, repair_head),
                 revision_task_id = COALESCE(?4, revision_task_id),
                 bandaid = CASE
+                    WHEN ?3 IS NOT NULL AND repair_head IS NOT ?3 THEN ?5
                     WHEN bandaid = 'unavailable' AND ?5 != 'unavailable' THEN ?5
                     ELSE bandaid
                 END,
                 updated_at = ?6
-          WHERE attempt_id = ?1
-            AND ci_result IS NULL",
+          WHERE attempt_id = ?1",
         params![
             push.attempt_id,
             push.original_head,
@@ -402,6 +405,9 @@ pub(crate) fn record_push_in_tx(conn: &Connection, push: &CiRepairPush) -> Resul
     )?;
     attach_early_ci_observation(conn, &push.attempt_id, &root, push.repair_head.as_deref(), &now)?;
     fill_elapsed_if_missing(conn, &push.attempt_id, push.execution_id.as_deref(), &now)?;
+    if push.execution_id.is_some() && push.repair_head.is_none() {
+        prune_terminal_family(conn, &root)?;
+    }
     Ok(())
 }
 
@@ -411,7 +417,7 @@ pub(crate) fn maybe_record_push_from_completion(
     task: &Task,
     pr_head_after: Option<&str>,
 ) -> Result<()> {
-    record_push_from_execution(conn, execution, task, pr_head_after, true)
+    record_push_from_execution(conn, execution, task, pr_head_after)
 }
 
 fn record_push_from_execution(
@@ -419,12 +425,8 @@ fn record_push_from_execution(
     execution: &WorkExecution,
     task: &Task,
     pr_head_after: Option<&str>,
-    record_no_push: bool,
 ) -> Result<()> {
     let repair_head = pr_head_after.map(str::trim).filter(|head| !head.is_empty());
-    let Some(repair_head) = repair_head else {
-        return Ok(());
-    };
     let Some(attempt) = crate::queue_ci_evidence::attempt_for_execution(conn, &execution.id)? else {
         return Ok(());
     };
@@ -433,16 +435,14 @@ fn record_push_from_execution(
         return Ok(());
     }
     let original_head = resolve_original_head(&attempt, Some(execution));
-    let no_push = original_head.as_deref() == Some(repair_head)
+    let no_push = repair_head.is_none()
+        || original_head.as_deref() == repair_head
         || execution
             .pr_head_before
             .as_deref()
             .map(str::trim)
             .filter(|head| !head.is_empty())
-            == Some(repair_head);
-    if no_push && !record_no_push {
-        return Ok(());
-    }
+            == repair_head;
     record_push_in_tx(
         conn,
         &CiRepairPush {
@@ -454,19 +454,13 @@ fn record_push_from_execution(
                 .or_else(|| is_ci_fix_revision.then(|| task.id.clone())),
             attempt_kind: attempt.attempt_kind.clone(),
             original_head,
-            repair_head: Some(repair_head.to_owned()),
+            repair_head: repair_head.map(str::to_owned),
             bandaid: CiRepairBandaid::Unavailable,
             execution_id: Some(execution.id.clone()),
         },
     )?;
     if no_push {
-        mark_exclusion_with_head_in_tx(
-            conn,
-            &attempt.id,
-            CiRepairExclusion::NoPush,
-            &attempt,
-            Some(repair_head),
-        )?;
+        mark_exclusion_with_head_in_tx(conn, &attempt.id, CiRepairExclusion::NoPush, &attempt, repair_head)?;
     }
     Ok(())
 }
@@ -489,10 +483,13 @@ fn family_has_ci_remediation(conn: &Connection, root: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
-fn prune_observations_without_remediation(conn: &Connection) -> Result<()> {
+fn prune_observations_without_remediation(conn: &Connection, root: &str) -> Result<()> {
     conn.execute(
         "DELETE FROM ci_head_first_observations
-          WHERE NOT EXISTS (
+          WHERE work_item_id = ?1 AND ((CAST(updated_at AS INTEGER) < CAST(strftime('%s', 'now') AS INTEGER) - 604800
+            AND NOT EXISTS (SELECT 1 FROM work_executions e
+                WHERE (e.work_item_id = ?1 OR e.work_item_id IN (SELECT id FROM tasks WHERE parent_task_id = ?1))
+                  AND e.status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned'))) OR NOT EXISTS (
               SELECT 1 FROM ci_remediations c
                WHERE c.work_item_id = ci_head_first_observations.work_item_id
                   OR EXISTS (
@@ -506,8 +503,22 @@ fn prune_observations_without_remediation(conn: &Connection) -> Result<()> {
                          AND (t.id = ci_head_first_observations.work_item_id
                               OR t.parent_task_id = ci_head_first_observations.work_item_id)
                   )
-          )",
-        [],
+          ))",
+        [root],
+    )?;
+    Ok(())
+}
+
+fn prune_terminal_family(conn: &Connection, root: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM ci_head_first_observations WHERE work_item_id = ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM ci_remediations c JOIN work_executions e
+                 ON e.id = c.worker_id OR e.work_item_id = c.revision_task_id
+               WHERE (c.work_item_id = ?1 OR c.work_item_id IN (SELECT id FROM tasks WHERE parent_task_id = ?1))
+                 AND e.status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+           )",
+        [root],
     )?;
     Ok(())
 }
@@ -528,74 +539,25 @@ fn prune_attached_observation(conn: &Connection, root: &str, head: &str) -> Resu
     Ok(())
 }
 
-fn bind_live_attempts_to_observed_head(conn: &Connection, root: &str, head: &str) -> Result<()> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT e.id FROM work_executions e
-          JOIN ci_remediations c
-            ON c.worker_id = e.id OR c.revision_task_id = e.work_item_id
-         WHERE e.status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
-           AND (
-                c.work_item_id = ?1
-                OR EXISTS (
-                    SELECT 1 FROM tasks t
-                     WHERE t.id = c.work_item_id AND t.parent_task_id = ?1
-                )
-                OR EXISTS (
-                    SELECT 1 FROM tasks t
-                     WHERE t.id = e.work_item_id AND (t.id = ?1 OR t.parent_task_id = ?1)
-                )
-           )",
-    )?;
-    let ids: Vec<String> = stmt
-        .query_map([root], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    drop(stmt);
-    for exec_id in ids {
-        let Some(execution) = query_execution(conn, &exec_id)? else {
-            continue;
-        };
-        let Some(task) = query_task(conn, &execution.work_item_id)? else {
-            continue;
-        };
-        record_push_from_execution(conn, &execution, &task, Some(head), false)?;
-    }
-    Ok(())
-}
-
-/// Bind a CI-repair attempt from a cancelled (or otherwise ending) execution
-/// using the observed PR head, so merge retirement cannot drop the row.
-pub(crate) fn maybe_record_push_from_cancelled_execution(conn: &Connection, execution: &WorkExecution) -> Result<()> {
+/// Terminal binding uses execution evidence only; a family poll is not push attribution.
+pub(crate) fn record_terminal_execution(conn: &Connection, execution: &WorkExecution) -> Result<()> {
     let Some(task) = query_task(conn, &execution.work_item_id)? else {
         return Ok(());
     };
-    let root = chain_helpers::chain_root(conn, &execution.work_item_id)?;
-    let observed: Option<String> = conn
-        .query_row(
-            "SELECT head_sha FROM ci_head_first_observations
-              WHERE work_item_id = ?1
-              ORDER BY updated_at DESC, head_sha DESC
-              LIMIT 1",
-            [&root],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let root_pr_head: Option<String> = conn
-        .query_row(
-            "SELECT NULLIF(pr_head_sha, '') FROM tasks WHERE id = ?1",
-            [&root],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
-    let head = execution
-        .pr_head_after
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(str::to_owned)
-        .or(observed)
-        .or(root_pr_head);
-    record_push_from_execution(conn, execution, &task, head.as_deref(), false)
+    let stop_head: Option<String> = conn.query_row(
+        "SELECT revision_stop_contributed_head FROM work_executions WHERE id = ?1",
+        [&execution.id],
+        |row| row.get(0),
+    )?;
+    let head = execution.pr_head_after.as_deref().or(stop_head.as_deref());
+    if let Some(attempt) = crate::queue_ci_evidence::attempt_for_execution(conn, &execution.id)?
+        && read_outcome(conn, &attempt.id)?.is_some()
+        && head.is_none()
+    {
+        fill_elapsed_if_missing(conn, &attempt.id, Some(&execution.id), &now_string())?;
+        return Ok(());
+    }
+    record_push_from_execution(conn, execution, &task, head)
 }
 
 pub(crate) fn observe_ci(conn: &Connection, work_item_id: &str, head: Option<&str>, state: &str) -> Result<()> {
@@ -604,7 +566,7 @@ pub(crate) fn observe_ci(conn: &Connection, work_item_id: &str, head: Option<&st
     };
     let now = now_string();
     let root = chain_helpers::chain_root(conn, work_item_id)?;
-    prune_observations_without_remediation(conn)?;
+    prune_observations_without_remediation(conn, &root)?;
     if !family_has_ci_remediation(conn, &root)? {
         return Ok(());
     }
@@ -633,7 +595,6 @@ pub(crate) fn observe_ci(conn: &Connection, work_item_id: &str, head: Option<&st
                 AND ci_result IS NULL",
             params![root, head, now],
         )?;
-        bind_live_attempts_to_observed_head(conn, &root, head)?;
         return Ok(());
     }
     if state != "success" && state != "fail" {
@@ -655,7 +616,6 @@ pub(crate) fn observe_ci(conn: &Connection, work_item_id: &str, head: Option<&st
             AND ci_result IS NULL",
         params![root, head, state, now],
     )?;
-    bind_live_attempts_to_observed_head(conn, &root, head)?;
     conn.execute(
         "UPDATE ci_repair_outcomes
             SET ci_result = ?3,
@@ -702,6 +662,11 @@ fn mark_exclusion_with_head_in_tx(
                 .map(str::to_owned)
         })
         .or_else(|| original_head.clone());
+    let repair_head = if exclusion == CiRepairExclusion::NoPush {
+        repair_head_override.map(str::to_owned)
+    } else {
+        repair_head
+    };
     conn.execute(
         "INSERT OR IGNORE INTO ci_repair_outcomes (
             attempt_id, work_item_id, revision_task_id, attempt_kind, exclusion,
@@ -727,6 +692,9 @@ fn mark_exclusion_with_head_in_tx(
           WHERE attempt_id = ?1",
         params![attempt_id, exclusion.as_str(), repair_head, now],
     )?;
+    if exclusion == CiRepairExclusion::NoPush {
+        prune_terminal_family(conn, &root)?;
+    }
     Ok(())
 }
 
@@ -1231,6 +1199,8 @@ mod tests {
             .unwrap()
             .unwrap();
         db.mark_ci_remediation_retriggered(&retrigger.id).unwrap();
+        // A later head snapshot cannot turn an explicit retrigger into a code repair.
+        push(&db, &retrigger, "later-head", None);
         let rebase = db
             .insert_ci_remediation(CiRemediationInsertInput {
                 product_id: fix.product_id.clone(),
@@ -1533,8 +1503,8 @@ mod tests {
             .unwrap();
 
         poll(&db, &chore, "repair", "success");
-        let before_cancel = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
-        assert_eq!(before_cancel.ci_result, Some(CiRepairCiResult::Success));
+        assert!(db.ci_repair_outcome(&attempt.id).unwrap().is_none());
+        db.set_revision_stop_contributed_head(&exec.id, "repair").unwrap();
 
         db.cancel_execution(&exec.id).unwrap();
         let after_cancel = db
@@ -1552,5 +1522,151 @@ mod tests {
         let kept = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
         assert_eq!(kept.repair_head.as_deref(), Some("repair"));
         assert_eq!(kept.ci_result, Some(CiRepairCiResult::Success));
+    }
+    #[test]
+    fn provisional_polls_do_not_assign_foreign_or_intermediate_heads_or_elapsed() {
+        let (_dir, db) = open_db();
+        let (root, _, attempt) = fixture(&db);
+        let (exec, _) = live_ci_execution(&db, &root);
+        db.mark_ci_remediation_running(&attempt.id, "lease-1", "ws-1", &exec.id)
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET started_at = ?2 WHERE id = ?1",
+                params![exec.id, (now_string().parse::<i64>().unwrap() - 120).to_string()],
+            )
+            .unwrap();
+        poll(&db, &root, "human", "success");
+        poll(&db, &root, "partial", "fail");
+        assert!(db.ci_repair_outcome(&attempt.id).unwrap().is_none());
+        poll(&db, &root, "final", "success");
+        db.record_worker_pr_completion(
+            &exec.id,
+            PR,
+            Some("final"),
+            None,
+            WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap();
+        let outcome = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
+        assert_eq!(outcome.repair_head.as_deref(), Some("final"));
+        assert_eq!(outcome.ci_result, Some(CiRepairCiResult::Success));
+        assert!(outcome.elapsed_ms.unwrap() >= 120_000);
+    }
+
+    #[test]
+    fn canonical_no_op_and_blocked_paths_retain_no_push_attempts() {
+        for blocked in [false, true] {
+            let (_dir, db) = open_db();
+            let (root, _, attempt) = fixture(&db);
+            let (exec, _) = live_ci_execution(&db, &root);
+            db.mark_ci_remediation_running(&attempt.id, "lease-1", "ws-1", &exec.id)
+                .unwrap();
+            if blocked {
+                db.record_worker_failure(&exec.id, "credential unavailable").unwrap();
+            } else {
+                db.record_worker_no_op_completion(&exec.id, "no change needed", None)
+                    .unwrap();
+            }
+            let outcome = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
+            assert_eq!(outcome.exclusion, Some(CiRepairExclusion::NoPush));
+            assert_eq!(outcome.repair_head, None);
+            let totals = db.ci_repair_outcome_totals_for_roots(&[&root]).unwrap();
+            assert_eq!(totals[&root].excluded_no_push, 1);
+            assert_eq!(totals[&root].countable, 0);
+        }
+    }
+
+    #[test]
+    fn cancel_without_push_never_borrows_family_heads() {
+        for observation in [None, Some("orig")] {
+            let (_dir, db) = open_db();
+            let (root, _, attempt) = fixture(&db);
+            let (exec, _) = live_ci_execution(&db, &root);
+            db.set_execution_pr_head_before(&exec.id, "previous-repair").unwrap();
+            db.mark_ci_remediation_running(&attempt.id, "lease-1", "ws-1", &exec.id)
+                .unwrap();
+            if let Some(head) = observation {
+                poll(&db, &root, head, "fail");
+            }
+            db.cancel_execution(&exec.id).unwrap();
+            let outcome = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
+            assert_eq!(outcome.exclusion, Some(CiRepairExclusion::NoPush));
+            assert_eq!(outcome.repair_head, None);
+            assert_eq!(outcome.ci_result, None);
+        }
+    }
+    #[test]
+    fn later_attempt_cancel_does_not_reuse_the_previous_attempts_observations() {
+        let (_dir, db) = open_db();
+        let (root, _, first) = fixture(&db);
+        push(&db, &first, "previous-repair", None);
+        poll(&db, &root, "previous-repair", "fail");
+        let second = db
+            .insert_ci_remediation(CiRemediationInsertInput {
+                product_id: first.product_id,
+                work_item_id: root.clone(),
+                pr_url: PR.into(),
+                pr_number: 9,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: "previous-repair".into(),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: "[]".into(),
+                failure_kind: "pr_branch_ci".into(),
+                before_commit_sha: None,
+            })
+            .unwrap()
+            .unwrap();
+        let (exec, _) = live_ci_execution(&db, &root);
+        db.set_execution_pr_head_before(&exec.id, "previous-repair").unwrap();
+        db.mark_ci_remediation_running(&second.id, "lease-1", "ws-1", &exec.id)
+            .unwrap();
+        poll(&db, &root, "orig", "fail");
+        db.cancel_execution(&exec.id).unwrap();
+        let outcome = db.ci_repair_outcome(&second.id).unwrap().unwrap();
+        assert_eq!(outcome.repair_head, None);
+        assert_eq!(outcome.exclusion, Some(CiRepairExclusion::NoPush));
+        assert_eq!(
+            db.ci_repair_outcome(&first.id).unwrap().unwrap().repair_head.as_deref(),
+            Some("previous-repair")
+        );
+    }
+
+    #[test]
+    fn terminal_cleanup_is_scoped_and_preserves_other_live_families() {
+        let (_dir, db) = open_db();
+        let (root, _, attempt) = fixture(&db);
+        let (exec, _) = live_ci_execution(&db, &root);
+        db.mark_ci_remediation_running(&attempt.id, "lease-1", "ws-1", &exec.id)
+            .unwrap();
+        poll(&db, &root, "unattributed", "fail");
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO ci_head_first_observations VALUES ('other-family', 'head', 'success', 0, '0')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        db.cancel_execution(&exec.id).unwrap();
+        let conn = db.connect().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ci_head_first_observations WHERE work_item_id = ?1",
+                [&root],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        let other: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ci_head_first_observations WHERE work_item_id = 'other-family'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(other, 1);
     }
 }

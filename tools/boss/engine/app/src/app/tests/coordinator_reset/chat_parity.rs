@@ -236,6 +236,17 @@ async fn contended_chat_reset(token: &str) {
     );
     drop(guard);
     wait_for_reset_prompt(&f).await;
+    // Prompt delivery precedes the audit write in the reset handler.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !stages(token)
+            .iter()
+            .any(|event| event["event"] == "coordinator_handoff_requested")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the delivered reset request must be audited");
     assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
     assert!(
         !f.runner

@@ -261,6 +261,14 @@ async fn pure_rebase_exclusion_is_independent_of_reviewer_enqueue() {
                     .with_branch_verifier(verifier)
                     .with_enable_revision_triggered_reviews(false);
 
+                let handler = if matches!(gate, Gate::Merged) {
+                    handler.with_merge_probe(Arc::new(FixedStateProbe(
+                        boss_observation_contracts::PrLifecycleState::Merged,
+                    )))
+                } else {
+                    handler
+                };
+
                 let target = match gate {
                     Gate::Merged => WorkerPrCompletionTarget::Done,
                     Gate::ReviewsOff | Gate::Parked => WorkerPrCompletionTarget::InReview,
@@ -473,4 +481,155 @@ async fn rebased_bandaid_compare_isolates_worker_change_via_base_ref() {
 
     let stored = wait_for_outcome(&db, &attempt_id, |o| o.bandaid == CiRepairBandaid::Detected).await;
     assert_eq!(stored.bandaid, CiRepairBandaid::Detected);
+}
+
+#[tokio::test]
+async fn merge_cancellation_classifies_recorded_heads() {
+    for rebase in [false, true] {
+        for (patch, expected) in [
+            ("+#[ignore]", CiRepairBandaid::Detected),
+            ("+fn repair() {}", CiRepairBandaid::NotDetected),
+        ] {
+            let workspace = tempdir().unwrap();
+            let (_dir, db, root, _, exec, attempt) = ci_fix_fixture(workspace.path(), "orig", "orig");
+            db.update_task_pr_poll_state(
+                &root,
+                PrPollStateInput {
+                    pr_head_sha: Some("repair"),
+                    ci_required_state: "success",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db.set_revision_stop_contributed_head(&exec, "repair").unwrap();
+            let verifier = StubBranchVerifier::ok("feature");
+            verifier.set_base_ref(Ok("main".into())).await;
+            if rebase {
+                for head in ["orig", "repair"] {
+                    verifier
+                        .diff_signature_results
+                        .lock()
+                        .await
+                        .insert(("main".into(), head.into()), Ok("identical".into()));
+                }
+            }
+            verifier
+                .is_ancestor_results
+                .lock()
+                .await
+                .insert(("orig".into(), "repair".into()), Ok(true));
+            verifier.compare_files_results.lock().await.insert(
+                ("orig".into(), "repair".into()),
+                Ok(
+                    serde_json::json!([{"filename":"src/lib.rs","status":"modified","patch":format!("@@\n{patch}\n")}])
+                        .to_string(),
+                ),
+            );
+            let handler = TestHarness::new(db.clone(), StubPrDetector::ok(Some(PR_URL)))
+                .handler
+                .with_branch_verifier(verifier);
+            let cancelled = db.cancel_execution(&exec).unwrap();
+            handler
+                .record_parent_pr_merge_cancellation(&cancelled, ExecutionStatus::WaitingHuman, &root)
+                .await;
+            let outcome = db.ci_repair_outcome(&attempt).unwrap().unwrap();
+            assert_eq!(outcome.ci_result, Some(CiRepairCiResult::Success));
+            if rebase {
+                assert_eq!(outcome.exclusion, Some(CiRepairExclusion::Rebase));
+            } else {
+                assert_eq!(outcome.bandaid, expected);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn incomplete_signature_does_not_exclude_a_repair() {
+    for files in [
+        serde_json::json!([{"filename":"model.bin","status":"modified","patch":null}]),
+        serde_json::Value::Array(
+            (0..300)
+                .map(|i| serde_json::json!({"filename":format!("{i}.rs"),"status":"modified","patch":"@@\n+x\n"}))
+                .collect(),
+        ),
+    ] {
+        let signature = crate::diff_signature_from_json(&files.to_string());
+        assert!(signature.is_err());
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _, _, exec, attempt) = ci_fix_fixture(workspace.path(), "orig", "orig");
+        let verifier = StubBranchVerifier::ok("feature");
+        verifier.set_base_ref(Ok("main".into())).await;
+        for head in ["orig", "repair"] {
+            verifier
+                .diff_signature_results
+                .lock()
+                .await
+                .insert(("main".into(), head.into()), Err("incomplete compare".into()));
+        }
+        db.record_worker_pr_completion(
+            &exec,
+            PR_URL,
+            Some("repair"),
+            None,
+            WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap();
+        crate::pr_transition::fill_ci_repair_bandaid_for_execution(
+            &db,
+            verifier.as_ref(),
+            &db.get_execution(&exec).unwrap(),
+            PR_URL,
+        )
+        .await;
+        assert_eq!(db.ci_repair_outcome(&attempt).unwrap().unwrap().exclusion, None);
+    }
+}
+
+#[tokio::test]
+async fn declared_no_push_outcomes_are_retained() {
+    for blocked in [false, true] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, root, _, exec, attempt) = ci_fix_fixture(workspace.path(), "orig", "orig");
+        let verifier = StubBranchVerifier::ok("feature");
+        verifier.set_head_oid(Ok("orig".into())).await;
+        verifier.set_fresh_head_oid(Ok("orig".into())).await;
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_branch_verifier(verifier);
+        let _bookmark = seed_empty_execution_bookmark(&db, &exec).await;
+        db.set_execution_stop_seen(&exec).unwrap();
+        if blocked {
+            let payload =
+                serde_json::json!({"outcome":"blocked","summary":"required credential unavailable"}).to_string();
+            db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+                execution_id: &exec,
+                work_item_id: &db.get_execution(&exec).unwrap().work_item_id,
+                kind: boss_protocol::ProposalKind::RunDone,
+                payload_json: &payload,
+                idempotency_key: "blocked-no-push",
+            })
+            .unwrap()
+            .unwrap();
+            handler
+                .finalize_declared_run_done(&exec, boss_protocol::RunDoneOutcome::Blocked)
+                .await;
+        } else {
+            declare_no_changes_needed(&db, &exec);
+            handler
+                .finalize_declared_run_done(&exec, boss_protocol::RunDoneOutcome::NoChangesNeeded)
+                .await;
+            handler.on_stop(&exec).await;
+        }
+        let outcome = db
+            .ci_repair_outcome(&attempt)
+            .unwrap()
+            .expect("terminal declaration retains attempt");
+        assert_eq!(outcome.exclusion, Some(CiRepairExclusion::NoPush));
+        assert_eq!(outcome.repair_head, None);
+        assert_eq!(
+            db.ci_repair_outcome_totals_for_roots(&[&root]).unwrap()[&root].excluded_no_push,
+            1
+        );
+    }
 }

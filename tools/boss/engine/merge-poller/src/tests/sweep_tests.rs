@@ -2539,12 +2539,8 @@ async fn merged_sweep_after_green_observation_keeps_ci_repair_outcome_through_ca
     let handler = RecordingCompletionHandler::default();
 
     run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, Some(&handler), None).await;
-    let after_open = db
-        .ci_repair_outcome(&attempt.id)
-        .unwrap()
-        .expect("observation binds the attempt");
-    assert_eq!(after_open.repair_head.as_deref(), Some("repair"));
-    assert_eq!(after_open.ci_result, Some(crate::work::CiRepairCiResult::Success));
+    assert!(db.ci_repair_outcome(&attempt.id).unwrap().is_none());
+    db.set_revision_stop_contributed_head(&exec.id, "repair").unwrap();
 
     probe.set(pr, PrLifecycleState::Merged);
     run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, Some(&handler), None).await;

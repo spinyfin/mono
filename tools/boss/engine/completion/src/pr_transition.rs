@@ -385,7 +385,29 @@ pub(super) async fn fill_ci_repair_bandaid_for_execution(
                     return;
                 }
             };
-            boss_ci_log_reader::bandaid::classify_bandaid_from_rebased_compares_json(&before_json, &after_json)
+            let upstream = async {
+                let before_base = branch_verifier
+                    .fetch_merge_base(&repo_slug, &base_ref, original_head)
+                    .await?;
+                let after_base = branch_verifier
+                    .fetch_merge_base(&repo_slug, &base_ref, repair_head)
+                    .await?;
+                if before_base == after_base {
+                    return Ok::<_, anyhow::Error>("[]".to_owned());
+                }
+                branch_verifier
+                    .fetch_compare_files_json(&repo_slug, &before_base, &after_base)
+                    .await
+            }
+            .await;
+            match upstream {
+                Ok(upstream) => boss_ci_log_reader::bandaid::classify_bandaid_from_rebased_compares_with_upstream_json(
+                    &before_json,
+                    &after_json,
+                    &upstream,
+                ),
+                Err(_) => boss_ci_log_reader::bandaid::BandaidDetection::Unavailable,
+            }
         }
         Err(err) => {
             tracing::info!(
@@ -1191,7 +1213,10 @@ impl WorkerCompletionHandler {
             None,
         ) {
             Ok(Some(completion)) => completion,
-            Ok(None) => return StopOutcome::AlreadyTerminal,
+            Ok(None) => {
+                self.spawn_ci_repair_bandaid_fill(&execution, &pr_url);
+                return StopOutcome::AlreadyTerminal;
+            }
             Err(err) => {
                 tracing::error!(execution_id, source, ?err, "pr completion: failed to record");
                 return StopOutcome::DbError;

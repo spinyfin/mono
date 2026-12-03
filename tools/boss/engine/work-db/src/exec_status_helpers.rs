@@ -123,6 +123,9 @@ pub(crate) fn stage_execution_terminal(
     execution_id: &str,
     task_id: &str,
 ) -> Result<()> {
+    if let Some(execution) = query_execution(conn, execution_id)? {
+        crate::ci_repair_outcomes::record_terminal_execution(conn, &execution)?;
+    }
     let host_id: Option<String> = conn
         .query_row(
             "SELECT host_id FROM work_executions WHERE id = ?1",

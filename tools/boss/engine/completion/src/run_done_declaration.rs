@@ -606,7 +606,11 @@ impl WorkerCompletionHandler {
         let holds_revision_for_review = execution.kind == ExecutionKind::RevisionImplementation
             && matches!(target, WorkerPrCompletionTarget::PendingReview)
             && !review_skipped_before_hold(&self.work_db, &execution.work_item_id, self.max_review_cycles);
-        let delivered_head = if execution.kind == ExecutionKind::RevisionImplementation && !merged && !closed_unmerged {
+        let delivered_head = if matches!(
+            execution.kind,
+            ExecutionKind::RevisionImplementation | ExecutionKind::CiRemediation
+        ) && !closed_unmerged
+        {
             self.delivered_revision_head(execution, &pr_url, verified_head).await
         } else {
             None
@@ -658,7 +662,10 @@ impl WorkerCompletionHandler {
         };
         let completion = match completion_result {
             Ok(Some(completion)) => completion,
-            Ok(None) => return StopOutcome::AlreadyTerminal,
+            Ok(None) => {
+                self.spawn_ci_repair_bandaid_fill(execution, &pr_url);
+                return StopOutcome::AlreadyTerminal;
+            }
             Err(err) => {
                 tracing::error!(
                     execution_id = %execution.id,

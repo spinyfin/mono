@@ -700,10 +700,13 @@ pub trait BranchVerifier: Send + Sync {
     /// error), unlike the head-ref fetches.
     async fn fetch_pr_title_and_body(&self, repo_slug: &str, pr_number: u64) -> Result<(String, String)>;
 
-    /// True when `base` is an ancestor of (or identical to) `head`, from
-    /// GitHub's compare status (`ahead` / `identical`). Used by the queue-CI
-    /// evidence audit to confirm a verified tree really contained `main`.
-    /// Unsupported by default so verifiers that cannot answer skip the audit.
+    /// Merge base of a compare, used to check files changed upstream during a repair.
+    async fn fetch_merge_base(&self, _repo_slug: &str, _base: &str, _head: &str) -> Result<String> {
+        Err(anyhow!("merge base lookup unsupported by this verifier"))
+    }
+
+    /// True when `base` is an ancestor of `head`, from GitHub compare status.
+    /// Unsupported verifiers skip the queue-CI ancestry audit.
     async fn fetch_is_ancestor(&self, _repo_slug: &str, _base: &str, _head: &str) -> Result<bool> {
         Err(anyhow!("ancestry lookup unsupported by this verifier"))
     }
@@ -811,6 +814,14 @@ impl BranchVerifier for CommandBranchVerifier {
         .await
     }
 
+    async fn fetch_merge_base(&self, repo_slug: &str, base: &str, head: &str) -> Result<String> {
+        gh_scope(
+            callers::COMPLETION,
+            gh_compare_jq(repo_slug, base, head, ".merge_base_commit.sha"),
+        )
+        .await
+    }
+
     async fn fetch_is_ancestor(&self, repo_slug: &str, base: &str, head: &str) -> Result<bool> {
         let status = gh_scope(callers::COMPLETION, gh_compare_jq(repo_slug, base, head, ".status")).await?;
         Ok(matches!(status.as_str(), "ahead" | "identical"))
@@ -879,9 +890,16 @@ struct DiffSignatureFile {
 /// i.e. nothing changed but the base.
 async fn fetch_diff_signature_cmd(repo_slug: &str, base: &str, head: &str) -> Result<String> {
     let trimmed = fetch_compare_files_json_cmd(repo_slug, base, head).await?;
-    let endpoint = format!("repos/{repo_slug}/compare/{base}...{head}");
-    let mut files: Vec<DiffSignatureFile> = serde_json::from_str(&trimmed)
-        .with_context(|| format!("unexpected output from `gh api {endpoint}`: {trimmed:?}"))?;
+    diff_signature_from_json(&trimmed)
+}
+
+fn diff_signature_from_json(trimmed: &str) -> Result<String> {
+    let mut files: Vec<DiffSignatureFile> =
+        serde_json::from_str(trimmed).with_context(|| format!("unexpected compare files: {trimmed:?}"))?;
+    anyhow::ensure!(
+        files.len() < 300 && files.iter().all(|f| f.patch.as_deref().is_some_and(|p| !p.is_empty())),
+        "incomplete compare cannot establish patch identity"
+    );
     files.sort_by(|a, b| a.filename.cmp(&b.filename));
     Ok(files
         .iter()

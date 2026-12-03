@@ -2360,13 +2360,6 @@ pub(super) fn cancel_execution_in_tx(
     }
     let updated = query_execution(tx, execution_id)?
         .with_context(|| format!("unknown execution after cancel: {execution_id}"))?;
-    if let Err(err) = crate::ci_repair_outcomes::maybe_record_push_from_cancelled_execution(tx, &updated) {
-        tracing::warn!(
-            execution_id,
-            ?err,
-            "cancel: failed to bind CI-repair outcome before execution terminalized",
-        );
-    }
     // Canonical terminalization trace — see `mark_execution_orphaned` for
     // why every terminal-transition site emits this line: a recurrence
     // of the ack-timeout / stale-reap contradiction (a live worker whose

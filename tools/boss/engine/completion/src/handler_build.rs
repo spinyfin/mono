@@ -109,6 +109,18 @@ impl WorkerCompletionHandler {
         prior_status: ExecutionStatus,
         chain_root_id: &str,
     ) {
+        if let Ok(crate::work::WorkItem::Task(task) | crate::work::WorkItem::Chore(task)) =
+            self.work_db.get_work_item(chain_root_id)
+            && let Some(pr_url) = task.pr_url.as_deref()
+        {
+            super::pr_transition::fill_ci_repair_bandaid_for_execution(
+                &self.work_db,
+                self.branch_verifier.as_ref(),
+                execution,
+                pr_url,
+            )
+            .await;
+        }
         self.dispatch_events
             .emit(
                 DispatchEvent::new(Stage::ExecutionCancelled, DispatchOutcome::Ok, &execution.id)

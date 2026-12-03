@@ -2321,7 +2321,7 @@ pub(super) async fn pure_rebase_skip_gate(
     // freshest row overall can belong to a different (possibly later,
     // possibly non-pushing) attempt.
     let root = cycle_root_id;
-    let (pre_head, base_ref, _ci_attempt_id) = if created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX) {
+    let (pre_head, base_ref) = if created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX) {
         let cr = match work_db.list_conflict_resolutions(None, &[], Some(root), None) {
             Ok(rows) => rows
                 .into_iter()
@@ -2333,7 +2333,7 @@ pub(super) async fn pure_rebase_skip_gate(
         };
         let Some(cr) = cr else { return none };
         match cr.head_sha_before.filter(|s| !s.is_empty()) {
-            Some(pre_head) => (pre_head, Some(cr.base_branch), None),
+            Some(pre_head) => (pre_head, Some(cr.base_branch)),
             None => return none,
         }
     } else if created_via.starts_with(CREATED_VIA_CI_FIX_PREFIX) {
@@ -2361,7 +2361,7 @@ pub(super) async fn pure_rebase_skip_gate(
         match resolved_pre_head {
             // `ci_remediations` never stamps a base branch — resolved
             // live below via `fetch_pr_base_ref`.
-            Some(pre_head) => (pre_head, None, Some(attempt.id)),
+            Some(pre_head) => (pre_head, None),
             None => return none,
         }
     } else {
