@@ -47,6 +47,7 @@ use crate::input::{ChangeSet, SourceTree};
 
 use super::sandbox::{
     AccessScope, CopyMode, HostCeiling, SandboxResult, materialize_allowlist, resolve_allowlist, source_file_not_found,
+    sweep_stale_sandbox_cache_once,
 };
 
 mod host;
@@ -84,6 +85,22 @@ pub(super) fn prepare_check_filesystem(
     source_tree: &dyn SourceTree,
     ceiling: &HostCeiling,
 ) -> Result<CheckFilesystem> {
+    prepare_check_filesystem_with_sweep(changeset, scope, source_tree, ceiling, sweep_stale_sandbox_cache_once)
+}
+
+fn prepare_check_filesystem_with_sweep(
+    changeset: &ChangeSet,
+    scope: AccessScope,
+    source_tree: &dyn SourceTree,
+    ceiling: &HostCeiling,
+    sweep: impl FnOnce(),
+) -> Result<CheckFilesystem> {
+    // Read-only runs never materialise, so they would otherwise skip the sweep
+    // inside `materialize_allowlist`. The default sweep is guarded by a
+    // process-wide `Once` so repeated view preparations do not re-scan the
+    // cache directory.
+    sweep();
+
     let scope_label = scope.label();
     let allowlist = resolve_allowlist(changeset, &scope, source_tree)?;
 
@@ -183,6 +200,10 @@ enum FileState {
     /// The source tree has this content but the checkout does not hold it as a
     /// file, so a view cannot serve it.
     NotOnDisk,
+    /// The parallel pass already found a [`Self::NotOnDisk`] file, so this path
+    /// was not classified. Distinct from `NotOnDisk` so the fallback reason
+    /// names a path that was actually checked.
+    Skipped,
 }
 
 impl RepoView {
@@ -199,6 +220,24 @@ impl RepoView {
     /// tree that produces content the checkout does not hold is reported as
     /// [`ViewBuild::NotDiskBacked`].
     pub(super) fn build(allowlist: &[PathBuf], ceiling: &Path, source_tree: &dyn SourceTree) -> Result<ViewBuild> {
+        Self::build_with_classifier(allowlist, ceiling, |root, allowlist, guest_paths, dirs| {
+            // One lstat per file, independent of every other file, so the pass runs
+            // in parallel. Once a single path proves the tree is not disk-backed
+            // the rest of the pass is moot.
+            let not_on_disk = AtomicBool::new(false);
+            allowlist
+                .par_iter()
+                .zip(guest_paths.par_iter())
+                .map(|(path, guest_path)| classify_one(root, path, guest_path, dirs, source_tree, &not_on_disk))
+                .collect()
+        })
+    }
+
+    fn build_with_classifier(
+        allowlist: &[PathBuf],
+        ceiling: &Path,
+        classify: impl FnOnce(&Path, &[PathBuf], &[String], &HashMap<&str, DirState>) -> Vec<Result<FileState>>,
+    ) -> Result<ViewBuild> {
         let root = match ceiling.canonicalize() {
             Ok(root) if root.is_dir() => root,
             _ => {
@@ -221,25 +260,7 @@ impl RepoView {
         }
 
         let dirs = resolve_dirs(&root, &guest_paths);
-
-        // One lstat per file, independent of every other file, so the pass runs
-        // in parallel. Once a single path proves the tree is not disk-backed
-        // the rest of the pass is moot.
-        let not_on_disk = AtomicBool::new(false);
-        let states: Vec<Result<FileState>> = allowlist
-            .par_iter()
-            .zip(guest_paths.par_iter())
-            .map(|(path, guest_path)| {
-                if not_on_disk.load(Ordering::Relaxed) {
-                    return Ok(FileState::NotOnDisk);
-                }
-                let state = classify_file(&root, path, guest_path, &dirs, source_tree);
-                if matches!(state, Ok(FileState::NotOnDisk)) {
-                    not_on_disk.store(true, Ordering::Relaxed);
-                }
-                state
-            })
-            .collect();
+        let states = classify(&root, allowlist, &guest_paths, &dirs);
 
         // A tree that is not disk-backed is handed to sandbox materialisation
         // before any per-file error is reported: materialisation is the
@@ -267,7 +288,7 @@ impl RepoView {
                 FileState::Vanished => {
                     debug!(path = %path.display(), "allowlisted file vanished before it could be exposed");
                 }
-                FileState::NotOnDisk => unreachable!("handled before the index is built"),
+                FileState::NotOnDisk | FileState::Skipped => unreachable!("handled before the index is built"),
             }
         }
         Ok(ViewBuild::Ready(view))
@@ -502,6 +523,24 @@ fn canonical_within(root: &Path, guest_path: &str) -> Option<(String, PathBuf)> 
         wasi_path(relative)?
     };
     Some((host_path, canonical))
+}
+
+fn classify_one(
+    root: &Path,
+    path: &Path,
+    guest_path: &str,
+    dirs: &HashMap<&str, DirState>,
+    source_tree: &dyn SourceTree,
+    not_on_disk: &AtomicBool,
+) -> Result<FileState> {
+    if not_on_disk.load(Ordering::Relaxed) {
+        return Ok(FileState::Skipped);
+    }
+    let state = classify_file(root, path, guest_path, dirs, source_tree);
+    if matches!(state, Ok(FileState::NotOnDisk)) {
+        not_on_disk.store(true, Ordering::Relaxed);
+    }
+    state
 }
 
 fn classify_file(

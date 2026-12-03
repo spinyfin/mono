@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::time::{Duration, Instant, SystemTime};
 
 use tracing::{debug, info};
@@ -47,6 +48,30 @@ fn make_sandbox_dir(base: Option<&Path>) -> Result<TempDir> {
         .prefix(SANDBOX_DIR_PREFIX)
         .tempdir()
         .context("failed to create sandbox temp directory")
+}
+
+/// Remove `clsandbox-*` directories under the platform cache dir whose mtime
+/// is older than [`STALE_SANDBOX_AGE`], at most once per process. Best-effort:
+/// a missing cache dir is a no-op.
+///
+/// Read-only runs go through the checkout view and never call
+/// [`materialize_allowlist`], so they must invoke this themselves or leaked
+/// sandboxes from killed processes stay until someone happens to run
+/// `checkleft fix`.
+pub(super) fn sweep_stale_sandbox_cache_once() {
+    static SWEPT: Once = Once::new();
+    sweep_stale_sandbox_cache_with(&SWEPT, sandbox_base_dir);
+}
+
+/// Inner helper for [`sweep_stale_sandbox_cache_once`] that takes an explicit
+/// `Once` gate and cache-dir lookup so tests can verify once-only semantics
+/// without depending on process-wide initialisation order.
+pub(super) fn sweep_stale_sandbox_cache_with(gate: &Once, base_dir: impl FnOnce() -> Option<PathBuf>) {
+    gate.call_once(|| {
+        if let Some(dir) = base_dir() {
+            sweep_stale_sandboxes(&dir);
+        }
+    });
 }
 
 /// Remove sandbox directories under `base` whose mtime is older than
