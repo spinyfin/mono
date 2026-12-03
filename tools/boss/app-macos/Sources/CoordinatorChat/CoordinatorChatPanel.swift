@@ -16,8 +16,7 @@ import SwiftUI
 struct CoordinatorChatPanel: View {
     @ObservedObject var model: CoordinatorChatModel
 
-    @State private var isFollowing = true
-    @State private var jumpToBottom = false
+    @State private var follow = CoordinatorChatFollowState()
 
     private static let bottomAnchorID = "coordinator-chat-bottom"
 
@@ -113,25 +112,40 @@ struct CoordinatorChatPanel: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .textSelection(.enabled)
-                .onScrollGeometryChange(for: Bool.self) { geo in
-                    geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 20
-                } action: { _, atBottom in
-                    isFollowing = atBottom
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(follow.shouldFollowLayout ? .bottom : nil, for: .sizeChanges)
+                .onScrollGeometryChange(for: CoordinatorChatScrollGeometry.self) {
+                    CoordinatorChatScrollGeometry($0)
+                } action: { previous, geometry in
+                    follow.geometryChanged(geometry)
+                    // Lazy rows and the cleared composer can finish measuring
+                    // after a send's scrollTo. Follow their actual layout too.
+                    if follow.shouldFollowLayout, !geometry.isAtBottom,
+                       previous.contentSize != geometry.contentSize || previous.containerSize != geometry.containerSize {
+                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                    }
+                }
+                .onScrollPhaseChange { _, phase, context in
+                    let geometry = CoordinatorChatScrollGeometry(context.geometry)
+                    follow.phaseChanged(phase, geometry: geometry)
+                    // Content may have grown while a gesture paused following.
+                    if phase == .idle, follow.isFollowing, !geometry.isAtBottom {
+                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                    }
                 }
                 .onChange(of: model.scrollVersion, initial: true) { _, _ in
-                    guard isFollowing else { return }
+                    guard follow.shouldFollowLayout else { return }
                     proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
                 }
-                .onChange(of: jumpToBottom) { _, shouldJump in
-                    guard shouldJump else { return }
+                .onChange(of: model.sendScrollVersion) { _, _ in
+                    follow.pinToBottom()
                     proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                    isFollowing = true
-                    jumpToBottom = false
                 }
 
-                if !isFollowing {
+                if !follow.isFollowing {
                     Button {
-                        jumpToBottom = true
+                        follow.pinToBottom()
+                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
                     } label: {
                         Label("Jump to latest", systemImage: "arrow.down.to.line")
                             .font(.caption.weight(.medium))
