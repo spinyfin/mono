@@ -74,6 +74,9 @@ struct ReviewVerdictCommitExtras<'a> {
     extra_orphan_ids: &'a [String],
     held_back_finding_ids: &'a [String],
     held_back_attention_body: Option<&'a str>,
+    /// The PR head this apply observed live, recorded on the cycle root with the verdict. Set only
+    /// for a pre-merge verdict whose target the live head check confirmed is still current.
+    live_head: Option<&'a str>,
 }
 
 /// Count from one apply pass.
@@ -242,6 +245,11 @@ impl WorkDb {
             None
         };
         let stale_head = superseding_head.is_some();
+        // A pre-merge verdict that passed the live head check above proves its target is the PR's
+        // head right now. That is an observation of the PR, and the card's review state is keyed
+        // on the stored head, so it is recorded with the verdict (see `record_live_pr_head_in_tx`).
+        let live_head = (batch.phase == boss_protocol::ReviewBatchPhase::PreMerge && superseding_head.is_none())
+            .then(|| batch.target_sha.clone());
         // A `PostMerge` batch's created_via carries its own durable
         // `post_merge:` sub-prefix (still matching every
         // `starts_with(CREATED_VIA_PR_REVIEW_PREFIX)` check elsewhere) so
@@ -479,6 +487,7 @@ impl WorkDb {
                 extra_orphan_ids: &extra_orphans,
                 held_back_finding_ids: &held_back_ids,
                 held_back_attention_body: held_back_attention_body.as_deref(),
+                live_head: live_head.as_deref(),
             },
         )?;
 
@@ -694,6 +703,7 @@ impl WorkDb {
             extra_orphan_ids,
             held_back_finding_ids,
             held_back_attention_body,
+            live_head,
         } = extras;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -826,6 +836,9 @@ impl WorkDb {
         // it actually has now (which the deferred-admission sweep's
         // readmission arm creates if the moving push did not).
         if !stale_head {
+            if let Some(live_head) = live_head {
+                record_live_pr_head_in_tx(&tx, batch, live_head)?;
+            }
             advance_cycle_root_to_in_review_in_tx(&mut pending, &tx, &batch.cycle_root_id, &now)?;
         }
 
@@ -1160,6 +1173,61 @@ fn increment_review_cycle_once_in_tx(
            AND (last_reviewed_sha IS NULL OR last_reviewed_sha != ?2)",
         params![task_id, sha, now_string()],
     )?;
+    Ok(())
+}
+
+/// Record `live_head`, the head a verdict apply just confirmed live for `batch`'s PR, as the
+/// cycle root's observed `pr_head_sha`.
+///
+/// The card's review state reads the verdict at the stored head, and until now only the merge
+/// poller's full probe (or an on-demand status refresh) wrote it. A PR outside the poller's full
+/// tier — a product other than the selected one, for example — kept the head from before a
+/// revision's push, so a clean re-review of the new head left the card in AI Review showing the
+/// previous head's findings, and a merge request approved that previous head.
+///
+/// The write never moves the stored head backwards. It replaces only an empty head or one this
+/// cycle reviewed in an earlier pre-merge batch: batches are created from a live head fetch, in
+/// order, so such a head is provably older than this batch's target. A head the poller recorded
+/// after this apply's check is neither, and is left alone.
+///
+/// As with [`WorkDb::set_pr_status_observation`], a passing or pending required-CI snapshot
+/// belongs to the previous head and is dropped until the next poll reports CI for this one, so
+/// the card cannot read as Ready on the previous head's checks. A failing snapshot is kept: it
+/// already holds the card out of Ready, the poller probes a CI-failing row in full every pass,
+/// and that poll's `fail` to `success` transition is what clears a stale CI-failing badge.
+fn record_live_pr_head_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    batch: &boss_protocol::ReviewBatch,
+    live_head: &str,
+) -> Result<()> {
+    if live_head.is_empty() {
+        return Ok(());
+    }
+    let changed = tx.execute(
+        "UPDATE tasks
+         SET ci_required_state = CASE WHEN ci_required_state = 'fail' THEN ci_required_state END,
+             pr_head_sha       = ?2
+         WHERE id = ?1
+           AND deleted_at IS NULL
+           AND COALESCE(pr_head_sha, '') != ?2
+           AND (COALESCE(pr_head_sha, '') = ''
+                OR EXISTS (
+                    SELECT 1 FROM pr_review_batches earlier
+                    WHERE earlier.cycle_root_id = ?1
+                      AND earlier.phase = 'pre_merge'
+                      AND earlier.target_sha = tasks.pr_head_sha
+                      AND (earlier.created_at < ?3 OR (earlier.created_at = ?3 AND earlier.id < ?4))
+                ))",
+        params![batch.cycle_root_id, live_head, batch.created_at, batch.id],
+    )?;
+    if changed > 0 {
+        tracing::info!(
+            cycle_root_id = %batch.cycle_root_id,
+            batch_id = %batch.id,
+            pr_head_sha = %live_head,
+            "review-verdict apply: recorded the live PR head the verdict was confirmed against",
+        );
+    }
     Ok(())
 }
 
