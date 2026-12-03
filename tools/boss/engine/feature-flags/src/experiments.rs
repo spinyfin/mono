@@ -1414,6 +1414,7 @@ mod tests {
                 CI_AS_BUILD_EXPERIMENT,
                 CI_FIX_DETAILED_BRIEF_EXPERIMENT,
                 crate::flags::ci_as_checkleft::KEY,
+                SLIM_WORKER_BRIEF_EXPERIMENT
             ]
         );
         assert!(
@@ -1919,7 +1920,6 @@ mod tests {
         store.set(DELTA_REREVIEW_EXPERIMENT, false).unwrap();
         assert_eq!(store.experiment_state(DELTA_REREVIEW_EXPERIMENT), ExperimentState::Off);
     }
-
     #[test]
     fn review_gate_experiments_are_registered_in_pre_merge_lane_after_delta_rereview() {
         let position = |key: &str| EXPERIMENT_REGISTRY.iter().position(|spec| spec.key == key).unwrap();
@@ -2267,7 +2267,6 @@ mod tests {
         assert_eq!(experiment_run_predicate(DELTA_REREVIEW_EXPERIMENT), None);
         assert_eq!(experiment_run_predicate("unregistered_key"), None);
     }
-
     #[test]
     fn ci_as_checkleft_ships_off_and_queues_behind_every_earlier_worker_prompt_experiment() {
         let key = crate::flags::ci_as_checkleft::KEY;
@@ -2342,5 +2341,75 @@ mod tests {
         );
         store.set(key, false).unwrap();
         assert_eq!(store.experiment_state(key), ExperimentState::Off);
+    }
+    #[test]
+    fn slim_worker_brief_is_registered_in_the_prompt_lane_and_ships_inert() {
+        let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
+        assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(TERSE_WORKER_OUTPUT_EXPERIMENT));
+        assert!(position(TERSE_WORKER_OUTPUT_EXPERIMENT) < position(SLIM_WORKER_BRIEF_EXPERIMENT));
+        assert!(position(CI_AS_BUILD_EXPERIMENT) < position(SLIM_WORKER_BRIEF_EXPERIMENT));
+        let spec = EXPERIMENTS
+            .iter()
+            .find(|spec| spec.key == SLIM_WORKER_BRIEF_EXPERIMENT)
+            .expect("slim_worker_brief must be registered");
+        assert_eq!(spec.lane, Some(ExperimentLane::WorkerPrompt));
+        assert!(spec.splits);
+        assert!(spec.requires.is_empty());
+        assert_eq!(ab_split_flag_name(spec.key), SLIM_WORKER_BRIEF_AB_SPLIT_FLAG);
+
+        let (_tmp, store) = store();
+        assert_eq!(
+            store.experiment_state(SLIM_WORKER_BRIEF_EXPERIMENT),
+            ExperimentState::Off
+        );
+        assert!(store.resolve_experiment_arms(|_| 0).is_empty());
+
+        store.set(SLIM_WORKER_BRIEF_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(SLIM_WORKER_BRIEF_EXPERIMENT),
+            ExperimentState::Split
+        );
+        assert_eq!(
+            store.resolve_experiment_arms(|_| 10).get(SLIM_WORKER_BRIEF_EXPERIMENT),
+            Some(ExperimentArm::Treatment)
+        );
+        assert_eq!(
+            store.resolve_experiment_arms(|_| 90).get(SLIM_WORKER_BRIEF_EXPERIMENT),
+            Some(ExperimentArm::Control)
+        );
+
+        // Sharing the worker_prompt lane: blocking_waits is registered first and holds the lane.
+        store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(SLIM_WORKER_BRIEF_EXPERIMENT),
+            ExperimentState::Held {
+                holder: BLOCKING_WAITS_EXPERIMENT,
+            }
+        );
+        let both = store.resolve_experiment_arms(|_| 10);
+        assert_eq!(both.get(BLOCKING_WAITS_EXPERIMENT), Some(ExperimentArm::Treatment));
+        assert_eq!(both.get(SLIM_WORKER_BRIEF_EXPERIMENT), None);
+        store.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
+
+        // terse_worker_output and ci_as_build are registered before slim_worker_brief, so each holds slim.
+        store.set(TERSE_WORKER_OUTPUT_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(SLIM_WORKER_BRIEF_EXPERIMENT),
+            ExperimentState::Held {
+                holder: TERSE_WORKER_OUTPUT_EXPERIMENT,
+            }
+        );
+        store.set(TERSE_WORKER_OUTPUT_EXPERIMENT, false).unwrap();
+
+        store.set(SLIM_WORKER_BRIEF_AB_SPLIT_FLAG, false).unwrap();
+        assert_eq!(
+            store.experiment_state(SLIM_WORKER_BRIEF_EXPERIMENT),
+            ExperimentState::All
+        );
+        assert!(
+            store
+                .resolve_experiment_arms(|_| 90)
+                .is_treated(SLIM_WORKER_BRIEF_EXPERIMENT)
+        );
     }
 }

@@ -19,6 +19,8 @@ mod ci_as_build;
 mod ci_as_checkleft;
 #[path = "compose_prompt_tests/ci_fix_detailed.rs"]
 mod ci_fix_detailed;
+#[path = "compose_prompt_tests/guide_feedback.rs"]
+mod guide_feedback;
 #[path = "compose_prompt_tests/invocation.rs"]
 mod invocation;
 #[path = "compose_prompt_tests/non_bazel_gate.rs"]
@@ -27,8 +29,11 @@ mod non_bazel_gate;
 mod prepush_rebase;
 #[path = "compose_prompt_tests/revision_rebase.rs"]
 mod revision_rebase;
+#[path = "compose_prompt_tests/slim_worker_brief.rs"]
+mod slim_worker_brief;
 #[path = "compose_prompt_tests/terse_worker_output.rs"]
 mod terse_worker_output;
+
 #[path = "compose_prompt_tests/vocabulary_leakage.rs"]
 mod vocabulary_leakage;
 
@@ -1764,7 +1769,7 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
     attempt.before_commit_sha = Some("queue-commit".into());
     attempt.failed_checks = r#"[{"name":"bazel-build-test","conclusion":"FAILURE","target_url":"https://buildkite.com/flunge/mono/builds/20619","provider":"buildkite"}]"#.into();
     attempt.queue_base_sha = Some("historical-base".into());
-    let prompt = compose_ci_remediation_fragment(&attempt, Some(true), false);
+    let prompt = compose_ci_remediation_fragment(&attempt, Some(true), false, false);
     for required in [
         "Failure source: the failing merge-queue build",
         "builds/20619",
@@ -1785,18 +1790,20 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
     }
     attempt.failed_checks = "[]".into();
     attempt.queue_base_sha = Some("empty-capture-base".into());
-    assert!(compose_ci_remediation_fragment(&attempt, Some(true), false).contains("empty-capture-base"));
+    assert!(compose_ci_remediation_fragment(&attempt, Some(true), false, false).contains("empty-capture-base"));
     attempt.failure_kind = Some("trunk_queue_eviction".into());
     attempt.failed_checks = "{malformed".into();
-    assert!(compose_ci_remediation_fragment(&attempt, Some(true), false).contains("Merge-queue CI verification"));
+    assert!(
+        compose_ci_remediation_fragment(&attempt, Some(true), false, false).contains("Merge-queue CI verification")
+    );
     let legacy = compose_ci_remediation_prompt(
         &ci_remediation_execution(&attempt.pr_url),
         &chore_without_pr(),
         std::path::Path::new("/tmp/workspace"),
         None,
         &attempt,
-        None,
         Some(true),
+        false,
     );
     assert!(legacy.contains("Merge-queue CI verification"));
     assert!(!legacy.contains("Respond with concise markdown"));
@@ -2905,49 +2912,4 @@ fn design_guidance_absent_from_non_design_execution_kind() {
         !prompt.contains("[product-design-guidance]"),
         "a chore_implementation execution must not render the design guidance block:\n{prompt}",
     );
-}
-
-#[test]
-fn revision_directive_injects_guide_fragment_for_guide_created_revision() {
-    let work_item = revision_task_with_created_via(
-        None,
-        &format!("{}series-1", boss_protocol::CREATED_VIA_GUIDE_COMMENT_PREFIX),
-    );
-    let prompt = compose_execution_prompt(
-        ExecutionPromptParams::builder()
-            .review_signal_checks(|_| &[])
-            .execution(&revision_execution("https://github.com/org/repo/pull/77"))
-            .work_item(&work_item)
-            .workspace_path(std::path::Path::new("/tmp/workspace"))
-            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .build(),
-    );
-    assert!(
-        prompt.contains("This revision was dispatched from review-guide feedback."),
-        "guide-created revision must get the guide fragment:\n{prompt}",
-    );
-    assert!(
-        prompt.contains("boss comment guide-outcome"),
-        "guide fragment must teach the guide-outcome command:\n{prompt}",
-    );
-}
-
-#[test]
-fn revision_directive_omits_guide_fragment_for_non_guide_revision() {
-    for created_via in ["operator", "merge-conflict:crz_frag_01", "ci-fix:crm_frag_01"] {
-        let work_item = revision_task_with_created_via(None, created_via);
-        let prompt = compose_execution_prompt(
-            ExecutionPromptParams::builder()
-                .review_signal_checks(|_| &[])
-                .execution(&revision_execution("https://github.com/org/repo/pull/77"))
-                .work_item(&work_item)
-                .workspace_path(std::path::Path::new("/tmp/workspace"))
-                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                .build(),
-        );
-        assert!(
-            !prompt.contains("This revision was dispatched from review-guide feedback."),
-            "non-guide revision ({created_via}) must not get the guide fragment:\n{prompt}",
-        );
-    }
 }

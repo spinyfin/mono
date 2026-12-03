@@ -1866,6 +1866,12 @@ impl ExecutionRunner for PaneSpawnRunner {
             })?;
         pre_pane.permission_config = permission_config_began.elapsed();
 
+        let experiment_arms = spawn_config
+            .experiment_arms
+            .as_deref()
+            .and_then(|text| crate::feature_flags::ExperimentArmSet::decode(text).ok())
+            .unwrap_or_default();
+        let slim_worker_brief = experiment_arms.is_treated(crate::feature_flags::SLIM_WORKER_BRIEF_EXPERIMENT);
         super::worker_spawn::application::decision(
             &mut applications,
             crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
@@ -2106,6 +2112,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                     .is_post_merge_reviewer(is_post_merge_reviewer)
                     .checkout_positioned_on_pr_head(checkout_positioned_on_pr_head)
                     .launch_options(launch_options)
+                    .slim_worker_brief(slim_worker_brief)
                     .build(),
                 StdDuration::from_secs(30),
             )

@@ -1084,6 +1084,7 @@ mod tests {
                 "ci_as_build",
                 "ci_fix_detailed_brief",
                 "ci_as_checkleft",
+                "slim_worker_brief"
             ],
             "batched_search must not hold worker_prompt; only the registered brief experiments should, got {:?}",
             report.experiments
