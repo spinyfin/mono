@@ -54,3 +54,17 @@ env -u BOSS_EVENTS_SOCKET BOSS_SOCKET_PATH=/tmp/boss-card-status.sock BOSS_ENGIN
 ```
 
 The grid covers no PR, CI running, CI failed, AI findings, deferred conflict, conflict needing attention, worker active, revision in flight, in queue, merge requested waiting, and dequeued. The fixture renders actual card views without showing a window or reading production state.
+
+### Repeated live-status updates and pulse regression
+
+Use the same isolated launch with a timed fixture:
+
+```sh
+env -u BOSS_EVENTS_SOCKET BOSS_SOCKET_PATH=/tmp/boss-card-pulse.sock BOSS_ENGINE_AUTOSTART=0 bazel run //tools/boss/app-macos:Boss -- --capture-reveal-state=card-pulse --capture-to /tmp/boss-card-pulse.png
+```
+
+This writes `/tmp/boss-card-pulse-0.png` through `-23.png`, sampling every 250 ms while the actual worker card snapshot is rebuilt with new live-status text every 400 ms. Capture work can delay those intervals. The card retains the same worker and card identity. Compare several frames across multiple subtitle updates: the worker and all five progress icons in the adjacent shared status row must dim and brighten repeatedly. Non-progress icons must remain static. The fixture reports the system Reduce Motion setting; when manually repeating with that setting enabled, the card and adjacent status row must remain static blue. The diagnostic controls deliberately run independently of that setting.
+
+The controls below the cards render `person.crop.circle.fill` and `brain` with default pulse and whole-symbol pulse. On macOS 27.0.1, the default worker stays pixel-identical while the default brain pulses, even outside the card. Whole-symbol pulse animates both. This reproduces the symbol-layer issue independently of worker text updates or button identity. The shared status row therefore uses `.pulse.wholeSymbol` for all progress icons, retaining its tone and Reduce Motion gate.
+
+This is an in-process wire-state fixture, not a dispatched worker: it exercises the real snapshot builder and card views without starting an engine or touching production state. See the app README's isolated-engine recipe when transport-level verification is needed. A single still capture cannot establish animation; inspect the sequence.

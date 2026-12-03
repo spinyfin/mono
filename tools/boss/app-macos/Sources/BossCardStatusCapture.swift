@@ -6,7 +6,7 @@ import SwiftUI
 enum BossCardStatusCapture {
     private static var window: NSWindow?
 
-    static func snapshot(_ index: Int) -> WorkCardSnapshot {
+    static func snapshot(_ index: Int, liveStatus: String = "Running the app tests") -> WorkCardSnapshot {
         let names = ["No PR yet", "CI running", "CI failed", "AI findings",
                      "Conflict deferred", "Conflict needs attention", "Worker active", "Revision in flight", "In merge queue", "Merge requested waiting", "Dequeued"]
         var task = WorkTask(
@@ -60,7 +60,7 @@ enum BossCardStatusCapture {
         let worker: WorkerLiveState? = index == 6 ? WorkerLiveState(
             name: "Spock", slotId: 1, runId: "capture-worker", model: "gpt-6",
             shellPid: 0, lastEventAt: nil, currentTool: "bazel", lastToolEndedAt: nil,
-            activity: .working, liveStatus: "Running the app tests", liveStatusAt: nil,
+            activity: .working, liveStatus: liveStatus, liveStatusAt: nil,
             recoveryStatus: nil, tmuxHosted: true
         ) : nil
         if index == 6 { task.status = "active" }
