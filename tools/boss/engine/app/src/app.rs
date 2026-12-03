@@ -1638,6 +1638,7 @@ impl ServerState {
                 "feature-flags: load failed; falling back to registry defaults",
             );
         }
+        publisher_impl.set_feature_flags(feature_flags.clone());
         let feature_flags_for_handler = feature_flags.clone();
         let feature_flags_for_state = feature_flags.clone();
 
@@ -2473,124 +2474,6 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
     }
 }
 
-#[derive(bon::Builder)]
-struct BrokerExecutionPublisher {
-    work_db: Arc<WorkDb>,
-    topic_broker: Arc<TopicBroker>,
-    work_revision: Arc<AtomicU64>,
-    metrics: Arc<boss_metrics::Registry>,
-    /// Late-bound kick function set after the coordinator is created.
-    /// `None` until [`BrokerExecutionPublisher::set_kick`] is called;
-    /// `kick_scheduler` is a no-op until the coordinator is wired up.
-    #[builder(default)]
-    kick: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
-    /// Late-bound re-push of the queued-card order after a board invalidation:
-    /// the ready queue is reordered by the same writes that invalidate cards.
-    #[builder(default)]
-    queue_changed: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
-}
-
-impl BrokerExecutionPublisher {
-    fn set_kick(&self, f: impl Fn() + Send + Sync + 'static) {
-        let _ = self.kick.set(Arc::new(f));
-    }
-
-    fn set_queue_changed(&self, f: impl Fn() + Send + Sync + 'static) {
-        let _ = self.queue_changed.set(Arc::new(f));
-    }
-
-    async fn publish_classified_work_item_changed(
-        &self,
-        product_id: &str,
-        work_item_id: &str,
-        reason: &str,
-        class: InvalidationClass,
-    ) {
-        self.topic_broker.refresh_decisions(&self.work_db, false).await;
-        tracing::info!(
-            source = "execution",
-            reason,
-            class = class.as_str(),
-            product_id,
-            item_count = 1,
-            topic_count = 1,
-            "work invalidation fanout"
-        );
-        boss_engine_runtime::board_invalidation_metrics::record_push(
-            &self.metrics,
-            boss_engine_runtime::board_invalidation_metrics::SOURCE_EXECUTION,
-            class,
-        );
-        let revision = self.work_revision.fetch_add(1, Ordering::SeqCst) + 1;
-        let topic = work_product_topic(product_id);
-        let event = FrontendEvent::TopicEvent {
-            topic: topic.clone(),
-            revision,
-            origin_session_id: String::new(),
-            origin_request_id: None,
-            event: TopicEventPayload::WorkInvalidated {
-                reason: reason.to_owned(),
-                product_id: Some(product_id.to_owned()),
-                item_ids: vec![work_item_id.to_owned()],
-                class,
-            },
-        };
-        self.topic_broker
-            .publish(&topic, FrontendEventEnvelope::push_with_revision(revision, event))
-            .await;
-        if let Some(queue_changed) = self.queue_changed.get() {
-            queue_changed();
-        }
-    }
-}
-
-#[async_trait]
-impl ExecutionPublisher for BrokerExecutionPublisher {
-    async fn publish(&self, execution_id: &str, work_item_id: &str, status: &str, reason: &str) {
-        let revision = self.work_revision.fetch_add(1, Ordering::SeqCst) + 1;
-        let topic = execution_topic(execution_id);
-        let event = FrontendEvent::TopicEvent {
-            topic: topic.clone(),
-            revision,
-            origin_session_id: String::new(),
-            origin_request_id: None,
-            event: TopicEventPayload::ExecutionInvalidated {
-                reason: reason.to_owned(),
-                execution_id: execution_id.to_owned(),
-                work_item_id: work_item_id.to_owned(),
-                status: status.to_owned(),
-            },
-        };
-        self.topic_broker
-            .publish(&topic, FrontendEventEnvelope::push_with_revision(revision, event))
-            .await;
-    }
-
-    async fn publish_work_item_changed(&self, product_id: &str, work_item_id: &str, reason: &str) {
-        self.publish_classified_work_item_changed(product_id, work_item_id, reason, InvalidationClass::Structural)
-            .await;
-    }
-
-    async fn publish_work_item_runtime_changed(&self, product_id: &str, work_item_id: &str, reason: &str) {
-        self.publish_classified_work_item_changed(product_id, work_item_id, reason, InvalidationClass::Runtime)
-            .await;
-    }
-
-    async fn publish_frontend_event_on_product(&self, product_id: &str, event: FrontendEvent) {
-        let revision = self.work_revision.fetch_add(1, Ordering::SeqCst) + 1;
-        let topic = work_product_topic(product_id);
-        self.topic_broker
-            .publish(&topic, FrontendEventEnvelope::push_with_revision(revision, event))
-            .await;
-    }
-
-    fn kick_scheduler(&self) {
-        if let Some(f) = self.kick.get() {
-            f();
-        }
-    }
-}
-
 #[async_trait::async_trait]
 impl boss_engine_runtime::external_tracker::reconcile::WorkInvalidationPublisher for ServerState {
     async fn publish_work_item_invalidated(&self, product_id: &str, work_item_id: &str, reason: &str) {
@@ -2600,12 +2483,14 @@ impl boss_engine_runtime::external_tracker::reconcile::WorkInvalidationPublisher
     }
 }
 
+mod broker_publisher;
 mod dispatch;
 mod read_admission;
 mod read_freshness;
 mod session_queue;
 mod session_write;
 mod work_tree_loads;
+use broker_publisher::BrokerExecutionPublisher;
 use session_queue::*;
 
 async fn handle_frontend_connection(
