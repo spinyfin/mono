@@ -124,7 +124,7 @@ from the flags above rather than beside them:
   treatment.
 - **A canonical record.** `ExperimentArmSet` is the arm of every experiment
   that was running at a launch, encoded as a sorted JSON object
-  (`{"batched_search":"treatment"}`; `{}` when nothing ran). The engine writes
+  (`{"worker_autocompact":"treatment"}`; `{}` when nothing ran). The engine writes
   it into the execution's launch record and reuses it for later runs of the
   same execution; see
   [`tools/boss/docs/token-experiments.md`](../../docs/token-experiments.md).
@@ -138,7 +138,8 @@ To add an experiment: append an `ExperimentSpec` to `EXPERIMENTS`, register its
 flags in `REGISTRY` with category `experiments` (a test fails if the two
 registries disagree), and add its section to the operator doc. A key names one
 treatment for its whole life: change a threshold under a new key, and never
-reuse a key.
+reuse a key. Dropping an experiment removes its treatment, flags, and registry
+entry, and adds the key to `RETIRED_EXPERIMENTS` so recorded arms still read.
 
 ## File format and race semantics
 

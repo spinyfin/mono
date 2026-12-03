@@ -46,7 +46,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case endReason = "end-reason"
     case captureBoundary = "capture-boundary"
     case inspector
-    /// Breakdown grouped by experiment arm for `batched_search`.
+    /// Breakdown grouped by experiment arm for historical `batched_search` arms.
     case byArm = "by-arm"
     /// Breakdown grouped by experiment arm, then pipeline stage.
     case armThenStage = "arm-then-stage"
@@ -58,15 +58,15 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case overTimeGrouped = "over-time-grouped"
     /// Over time tab grouped by execution kind, showing Coordinator alongside worker kinds.
     case overTimeByKind = "over-time-by-kind"
-    /// Over time tab grouped by experiment arm for `batched_search`, normalized per run.
+    /// Over time tab grouped by experiment arm for historical `batched_search` arms, normalized per run.
     case overTimeByArm = "over-time-by-arm"
     /// Over time tab over all history, showing the shaded pre-capture region.
     case overTimeAll = "over-time-all"
     /// Over time tab with the pointer readout on the normalized card.
     case overTimeHover = "over-time-hover"
-    /// Experiments tab comparing `batched_search` Treatment vs Control.
+    /// Experiments tab comparing historical `batched_search` Treatment vs Control.
     case experiments = "experiments"
-    /// Experiments tab comparing `batched_search` with per-first-driver split open.
+    /// Experiments tab comparing historical `batched_search` with per-first-driver split open.
     case experimentsPerDriver = "experiments-per-driver"
     /// Experiments tab showing the Sol vs Astra Codex comparison adapter.
     case experimentsSol = "experiments-sol"

@@ -133,13 +133,13 @@ fn draw_arms(flags: &FeatureFlagsStore, work_db: &WorkDb, execution: &WorkExecut
 mod tests {
     use super::*;
     use crate::feature_flags::{
-        BATCHED_SEARCH_AB_SPLIT_FLAG, BATCHED_SEARCH_EXPERIMENT, ExperimentArm, TOKEN_EXPERIMENTS_FLAG,
+        ExperimentArm, TOKEN_EXPERIMENTS_FLAG, WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT,
     };
     use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
     use crate::work::ExecutionLaunchRecord;
     use tempfile::TempDir;
 
-    const KEY: &str = BATCHED_SEARCH_EXPERIMENT;
+    const KEY: &str = WORKER_AUTOCOMPACT_EXPERIMENT;
 
     fn flags() -> (TempDir, FeatureFlagsStore) {
         let dir = TempDir::new().unwrap();
@@ -207,7 +207,7 @@ mod tests {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
         flags.set(KEY, true).unwrap();
-        flags.set(BATCHED_SEARCH_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
         for _ in 0..8 {
             let arms = resolve_launch_experiment_arms(&flags, &db, &execution(&db));
             assert_eq!(arms.get(KEY), Some(ExperimentArm::Treatment));
@@ -233,10 +233,10 @@ mod tests {
         launch(&db, &execution, &first);
 
         // Every family treated now, which would flip a control execution.
-        flags.set(BATCHED_SEARCH_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
         assert_eq!(resolve_launch_experiment_arms(&flags, &db, &execution), first);
         // And with the split back on.
-        flags.set(BATCHED_SEARCH_AB_SPLIT_FLAG, true).unwrap();
+        flags.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, true).unwrap();
         assert_eq!(resolve_launch_experiment_arms(&flags, &db, &execution), first);
     }
 
@@ -250,7 +250,7 @@ mod tests {
         launch(&db, &execution, &first);
 
         flags.set(KEY, true).unwrap();
-        flags.set(BATCHED_SEARCH_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
         let later = resolve_launch_experiment_arms(&flags, &db, &execution);
         assert!(later.is_empty());
         assert!(!later.is_treated(KEY));
@@ -261,7 +261,7 @@ mod tests {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
         flags.set(KEY, true).unwrap();
-        flags.set(BATCHED_SEARCH_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
         let execution = execution(&db);
         // Launched before arms existed: the four-argument writer records none.
         db.record_execution_launch_config(&execution.id, "claude", "opus", None)
@@ -320,8 +320,8 @@ mod tests {
             launch(&db, &execution, &first);
             assert_eq!(stored(&db, &execution), first);
 
-            // Both are no longer running: batched_search is off, and the other
-            // is not registered at all.
+            // Both are no longer running: the live experiment is off, and the
+            // other is not registered at all.
             flags.set(KEY, false).unwrap();
             let later = resolve_launch_experiment_arms(&flags, &db, &execution);
             launch(&db, &execution, &later);
@@ -354,7 +354,7 @@ mod tests {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
         flags.set(KEY, true).unwrap();
-        flags.set(BATCHED_SEARCH_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
         let execution = execution(&db);
         launch(&db, &execution, &ExperimentArmSet::new());
         db.connect()
