@@ -399,3 +399,41 @@ fn recorded_adapter_lifecycle_retains_running_state_and_final_sdk_duration() {
     }
 }
 
+#[test]
+fn legacy_lifecycle_diagnostic_only_identifies_new_unresolved_root_launches() {
+    for input in [
+        json!({}),
+        json!({"run_in_background":false}),
+        json!({"run_in_background":true}),
+        json!(null),
+        json!("broken"),
+        json!({"run_in_background":"true"}),
+    ] {
+        for native in [false, true] {
+            let mut reducer = ConversationReducer::new(CredentialRedactor::default());
+            if native {
+                for record in records("completed") {
+                    reducer.apply_record(&record);
+                }
+            }
+            let seq = 100;
+            let record = WireRecord {
+                seq, ts_ms: 1000, dir: Direction::FromAgent, invalid: None,
+                line: update("root", json!({"sessionUpdate":"tool_call", "toolCallId":"legacy", "name":"Agent", "title":"Launch", "rawInput":input})).to_string(),
+            };
+            let delta = reducer.apply_record(&record);
+            let expected = !native
+                && (input.as_object().is_none()
+                    || input
+                        .get("run_in_background")
+                        .is_some_and(|v| v.as_bool() != Some(false)));
+            assert_eq!(
+                reducer.unresolved_legacy_agent_call(seq, &delta),
+                expected.then_some("legacy")
+            );
+            let duplicate = WireRecord { seq: 101, ..record };
+            let delta = reducer.apply_record(&duplicate);
+            assert_eq!(reducer.unresolved_legacy_agent_call(101, &delta), None);
+        }
+    }
+}

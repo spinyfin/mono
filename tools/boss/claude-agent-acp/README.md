@@ -146,5 +146,9 @@ Native lifecycle events require the `nativeSubagentSessions` client handshake.
 Already-running coordinator hosts retain their original handshake and binary:
 Reset Coordinator starts a new host with lifecycle reporting. Old journals that
 only contain an asynchronous launch result cannot establish its final outcome;
-they retain unknown status and produce a diagnostic rather than guessed status.
-The contract test records native event sequences for the engine reducer fixtures.
+they retain unknown status rather than guessed status. Live background or
+unparseable root launches without native spawn events produce one diagnostic
+per tool call; journal replay and foreground calls stay quiet.
+The contract test compares emitted native event sequences with the checked-in
+engine reducer fixture, so changes to event order, state spelling, or duration
+placement require updating both sides together.

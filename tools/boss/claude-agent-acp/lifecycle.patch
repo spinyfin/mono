@@ -14,12 +14,12 @@ diff --git a/src/native-subagents.ts b/src/native-subagents.ts
      if (existing) {
        await existing;
        if (this.form === "rfd") await this.supplyError(child, state, end?.error);
-+      else await finishNativeSubagent(this.session, taskId, state, this.publish, end?.durationMs);
++      else await finishNativeSubagentGeneration(child, state, this.publish, end?.durationMs);
        return;
      }
      if (this.form === "air" ? child.terminalState !== undefined : child.workState === "idle") {
        if (this.form === "rfd") await this.supplyError(child, state, end?.error);
-+      else await finishNativeSubagent(this.session, taskId, state, this.publish, end?.durationMs);
++      else await finishNativeSubagentGeneration(child, state, this.publish, end?.durationMs);
        return;
      }
      const held = this.heldEnds.get(taskId);
@@ -36,11 +36,11 @@ diff --git a/src/native-subagents.ts b/src/native-subagents.ts
            if (child.parentToolUseId) (child.endedRuns ??= new Set()).add(child.parentToolUseId);
          } else {
 -          await finishNativeSubagent(this.session, taskId, state, this.publish);
-+          await finishNativeSubagent(this.session, taskId, state, this.publish, end?.durationMs);
++          await finishNativeSubagentGeneration(child, state, this.publish, end?.durationMs);
            // AIR's draft takes no configuration of an ended child.
            this.configBySession.delete(child.sessionId);
          }
-@@ -2143,10 +2147,27 @@
+@@ -2143,10 +2147,36 @@
    taskId: string,
    state: SubagentState,
    publish: Publish,
@@ -50,6 +50,15 @@ diff --git a/src/native-subagents.ts b/src/native-subagents.ts
 -  if (!child || child.terminalState !== undefined) return;
 -  if (child.terminalPromise) return child.terminalPromise;
 +  if (!child) return;
++  return finishNativeSubagentGeneration(child, state, publish, durationMs);
++}
++
++async function finishNativeSubagentGeneration(
++  child: NativeSubagent,
++  state: SubagentState,
++  publish: Publish,
++  durationMs?: number,
++): Promise<void> {
 +  const duration = typeof durationMs === "number" && Number.isSafeInteger(durationMs) && durationMs >= 0
 +    ? { durationMs } : {};
 +  if (child.terminalPromise) await child.terminalPromise;
@@ -70,7 +79,7 @@ diff --git a/src/native-subagents.ts b/src/native-subagents.ts
    const finish = Promise.resolve().then(async () => {
      await announceNativeSubagent(child, publish, "air");
      await publish({
-@@ -2155,6 +2176,7 @@
+@@ -2155,6 +2185,7 @@
          sessionUpdate: "subagent_state_update",
          subagentSessionId: child.sessionId,
          state,
@@ -97,7 +106,7 @@ diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
                    message.tool_use_id,
                    {
                      reason: message.reason,
-+                    durationMs: message.usage?.duration_ms,
++                    ...taskNotificationDuration(message),
                      foreground:
                        session.liveBackgroundTasks.get(message.task_id)?.backgrounded === false,
                    },
@@ -113,3 +122,14 @@ diff --git a/package.json b/package.json
    "description": "An ACP-compatible coding agent powered by the Claude Agent SDK (TypeScript)",
    "main": "dist/lib.js",
    "types": "dist/lib.d.ts",
+diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
+--- a/src/v1/acp-agent.ts
++++ b/src/v1/acp-agent.ts
+@@ -1,0 +1,7 @@
++/** Preserve the SDK wire spelling at the notification boundary. */
++export function taskNotificationDuration(message: {
++  usage?: { duration_ms?: number };
++}): { durationMs?: number } {
++  return { durationMs: message.usage?.duration_ms };
++}
++
