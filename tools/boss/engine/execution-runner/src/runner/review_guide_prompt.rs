@@ -95,29 +95,7 @@ pub(super) fn compose_review_guide_prompt(
     // Guide executions point to a comparison, not a task. The captured
     // series already carries the canonical root resolved at source capture.
     // Reuse the gallery's chain-wide query so revisions contribute evidence.
-    let attachments = work_db.list_work_attachments_for_chain(&capture.root_task_id)?;
-    let mut screenshots = String::new();
-    if attachments.is_empty() {
-        screenshots.push_str("No screenshots are registered for this task or its revisions.\n");
-    } else {
-        screenshots.push_str("Screenshots registered for this task and its revisions:\n\n");
-        // Serialize only review metadata, never local paths or evidence URLs.
-        // JSON quoting also keeps multiline captions from creating headings.
-        let manifest: Vec<_> = attachments
-            .iter()
-            .map(|attachment| {
-                serde_json::json!({
-                    "id": attachment.id,
-                    "caption": attachment.caption,
-                    "pixel_width": attachment.pixel_width,
-                    "pixel_height": attachment.pixel_height,
-                    "image_available": !attachment.is_reclaimed(),
-                })
-            })
-            .collect();
-        screenshots.push_str(&serde_json::to_string_pretty(&manifest)?);
-        screenshots.push('\n');
-    }
+    let screenshots = work_db.review_guide_screenshot_manifest(&capture.root_task_id)?;
     Ok(boss_review_guide::compose_prompt(
         template,
         &packet,

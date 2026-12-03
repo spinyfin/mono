@@ -21,8 +21,13 @@ use boss_pr_template::{HeadingToken, parse_all_headings};
 mod composition;
 mod context;
 mod reference_links;
+mod single_call;
 
 pub use composition::{compose_prompt, linked_range_ok, valid_linked_path};
+pub use single_call::{
+    SINGLE_CALL_DRIVER, SINGLE_CALL_INSTRUCTIONS, SINGLE_CALL_PROMPT_VERSION, SINGLE_CALL_SOURCE_BUDGET_BYTES,
+    render_single_call_prompt, validate_single_call_output,
+};
 
 pub use context::{
     GuideContext, Project, RelatedWork, Relation, Revision, RevisionOrigin, RootTask, render_guide_context,

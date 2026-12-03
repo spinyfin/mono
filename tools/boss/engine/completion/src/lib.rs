@@ -153,6 +153,7 @@ mod metadata_gate;
 mod no_op;
 mod nudge;
 mod pending_finalize;
+pub mod review_guide_single_call;
 mod review_guide_wait;
 pub use pending_finalize::{PendingFinalizeSweepOutcome, RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND, finalize_resolved};
 mod pr_binding_guard;
@@ -1643,6 +1644,10 @@ pub struct WorkerCompletionHandler {
     metrics: Arc<Registry>,
     #[builder(skip)]
     review_guide_waits: crate::review_guide_wait::ReviewGuideWaits,
+    /// Single-call guide attempts claimed by this process, and the model they
+    /// are sent to (see [`crate::review_guide_single_call`]).
+    #[builder(skip)]
+    single_call_guides: crate::review_guide_single_call::SingleCallGuides,
     /// GitHub probe used for the on-transition CI-status pre-fetch.
     /// When a task moves to Review the handler spawns a background task
     /// that probes the new PR's CI state so the UI card has a real icon

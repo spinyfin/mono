@@ -80,6 +80,14 @@ pub const REVIEW_GUIDE_WHEN_READY_EXPERIMENT: &str = "review_guide_when_ready";
 /// Splits [`REVIEW_GUIDE_WHEN_READY_EXPERIMENT`] between half of families and all.
 pub const REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG: &str = "review_guide_when_ready_ab_split";
 
+/// Key of the experiment that writes a treated family's review guide with one
+/// direct utility-model call fed by the captured source packet, instead of an
+/// agent session. No lane; it composes with `review_guide_when_ready`.
+pub const REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT: &str = "review_guide_single_call";
+
+/// Splits [`REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT`] between half of families and all.
+pub const REVIEW_GUIDE_SINGLE_CALL_AB_SPLIT_FLAG: &str = "review_guide_single_call_ab_split";
+
 /// Key of the experiment that runs a treated family's review supervisor on the
 /// Balanced model tier whatever the batch's review profile.
 pub const SUPERVISOR_STANDARD_TIER_EXPERIMENT: &str = "supervisor_standard_tier";
@@ -351,6 +359,17 @@ macro_rules! central_experiments {
 central_experiments! {
     (30, ExperimentSpec {
         key: REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
+        lane: None,
+        requires: &[],
+        splits: true,
+        focus: ExperimentFocus {
+            primary_stage: "review_guide",
+            applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
+        },
+    }),
+    (35, ExperimentSpec {
+        key: REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT,
         lane: None,
         requires: &[],
         splits: true,
@@ -1893,6 +1912,21 @@ mod tests {
     }
 
     #[test]
+    fn review_guide_single_call_has_no_lane_and_splits() {
+        let spec = EXPERIMENTS
+            .iter()
+            .find(|spec| spec.key == REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT)
+            .expect("review_guide_single_call is registered");
+        assert_eq!(spec.lane, None);
+        assert!(spec.requires.is_empty());
+        assert!(spec.splits);
+        assert_eq!(spec.focus.primary_stage, "review_guide");
+        assert_eq!(spec.focus.applicable_drivers, ApplicableDrivers::All);
+        assert_eq!(spec.focus.run_predicate, None);
+        assert_eq!(ab_split_flag_name(spec.key), REVIEW_GUIDE_SINGLE_CALL_AB_SPLIT_FLAG);
+    }
+
+    #[test]
     fn the_routing_experiments_hold_no_lane_and_split() {
         for key in [
             SUPERVISOR_STANDARD_TIER_EXPERIMENT,
@@ -2112,6 +2146,40 @@ mod tests {
         );
 
         store.set(REVIEW_GUIDE_WHEN_READY_EXPERIMENT, false).unwrap();
+        assert!(store.resolve_experiment_arms(|_| 10).is_empty());
+    }
+
+    #[test]
+    fn review_guide_single_call_honours_split_and_stop_independently() {
+        let (_tmp, store) = store();
+        store.set(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT),
+            ExperimentState::Split
+        );
+        assert_eq!(
+            store.experiment_state(REVIEW_GUIDE_WHEN_READY_EXPERIMENT),
+            ExperimentState::Off,
+            "the once-per-PR experiment is a separate switch"
+        );
+        assert!(
+            store
+                .resolve_experiment_arms(|_| 10)
+                .is_treated(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT)
+        );
+        assert!(
+            !store
+                .resolve_experiment_arms(|_| 90)
+                .is_treated(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT)
+        );
+
+        store.set(REVIEW_GUIDE_SINGLE_CALL_AB_SPLIT_FLAG, false).unwrap();
+        assert_eq!(
+            store.experiment_state(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT),
+            ExperimentState::All
+        );
+
+        store.set(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT, false).unwrap();
         assert!(store.resolve_experiment_arms(|_| 10).is_empty());
     }
 
