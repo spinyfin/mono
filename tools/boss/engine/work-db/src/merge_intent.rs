@@ -395,7 +395,17 @@ fn stays_on_card(status: &str) -> bool {
 
 /// End one intent, if it still stands. Every ending made in Rust goes
 /// through here, addressed by id.
+#[track_caller]
 pub(crate) fn end_by_id(conn: &Connection, intent_id: &str, end: &MergeIntentEnd) -> Result<bool> {
+    end_by_id_at(conn, intent_id, end, std::panic::Location::caller())
+}
+
+fn end_by_id_at(
+    conn: &Connection,
+    intent_id: &str,
+    end: &MergeIntentEnd,
+    caller: &std::panic::Location<'_>,
+) -> Result<bool> {
     let identity: Option<(String, String)> = conn
         .query_row(
             "SELECT work_item_id, pr_url FROM merge_intents WHERE id = ?1 AND status = ?2",
@@ -403,7 +413,11 @@ pub(crate) fn end_by_id(conn: &Connection, intent_id: &str, end: &MergeIntentEnd
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let ended = conn.execute(
+    let basis = format!("merge_intent::end_by_id caller={caller}");
+    let ended = crate::task_status_audit::execute(
+        conn,
+        &basis,
+        "engine",
         &format!(
             "UPDATE merge_intents
              SET status = ?2, reason = ?3, detail = ?4, decided_head_sha = COALESCE(?5, decided_head_sha),
@@ -823,13 +837,6 @@ impl WorkDb {
         Ok(collect_rows(rows)?.into_iter().collect())
     }
 
-    /// End one intent, if it still stands. Addressed by id so a decision
-    /// made about one request can never end the request that replaced it.
-    pub fn end_merge_intent(&self, intent_id: &str, end: &MergeIntentEnd) -> Result<bool> {
-        let conn = self.connect()?;
-        end_by_id(&conn, intent_id, end)
-    }
-
     /// The PR's merge attempt left GitHub's merge queue for `queue_reason`.
     /// Failed checks and a merge conflict are what the engine fixes, so the
     /// request stands through them unless a CI fix will not be minted (see
@@ -1161,6 +1168,19 @@ impl WorkDb {
             ci_fixes,
             conflict_resolutions,
         })
+    }
+}
+
+impl WorkDb {
+    /// End only the addressed request, retaining the external caller before
+    /// entering the returned-error boundary's closure.
+    #[track_caller]
+    pub fn end_merge_intent(&self, intent_id: &str, end: &MergeIntentEnd) -> Result<bool> {
+        let caller = std::panic::Location::caller();
+        crate::lock_stats::returned((|| {
+            let conn = self.connect()?;
+            end_by_id_at(&conn, intent_id, end, caller)
+        })())
     }
 }
 
