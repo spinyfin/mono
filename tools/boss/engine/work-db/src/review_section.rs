@@ -31,8 +31,13 @@ use super::{
 ///    item is blocked (`status = blocked` or a `blocked_reason`), a required
 ///    CI check failed, GitHub reports a non-deferred merge conflict
 ///    (`pr_mergeable_state == "conflicting"` and
-///    `!conflict_resolution_deferred`), or every open revision is itself blocked
-///    (nothing is running).
+///    `!conflict_resolution_deferred`), a merge-queue rejection
+///    (`MergeBlockingState::blocks_review_progress`: `queue_rejected`,
+///    `queue_rejected_ci`, `queue_rejected_conflict`), or every open revision
+///    is itself blocked (nothing is running). A deferred conflict, a
+///    resolving-conflict label, and an ended merge request (`needs_review`,
+///    `lapsed`, `invalidated`) do not land here: those are labels on an
+///    otherwise Ready/In Revision/Pending card.
 /// 2. **In Revision** — a revision is running or queued on the PR
 ///    (`has_in_progress_revision`, the orange "in revision" badge).
 /// 3. **AI Review** — an AI review is queued or running, a review is still
@@ -88,6 +93,10 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
         || task.blocked_reason.is_some()
         || task.ci_required_state.as_deref() == Some("fail")
         || (task.pr_mergeable_state.as_deref() == Some("conflicting") && !task.conflict_resolution_deferred)
+        || task
+            .merge_blocking_state
+            .as_ref()
+            .is_some_and(|s| s.blocks_review_progress())
         || (task.has_in_progress_revision && task.in_revision_blocked_only);
     if blocked {
         return Some(ReviewSection::Blocked);
@@ -110,6 +119,17 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
         return Some(ReviewSection::Ready);
     }
     Some(ReviewSection::Pending)
+}
+
+/// True when the card would sit in Review's Ready section if its
+/// queue-rejection label were absent. Settle uses this so a presentation
+/// badge cannot skip the AI-review and other Ready gates.
+pub fn would_be_ready_without_queue_rejection(task: &Task) -> bool {
+    let mut without_rejection = task.clone();
+    without_rejection.merge_blocking_state = None;
+    without_rejection.ready_for_review = is_ready_ignoring_mergeability(&without_rejection)
+        && without_rejection.pr_mergeable_state.as_deref() == Some("mergeable");
+    classify_review_section(&without_rejection) == Some(ReviewSection::Ready)
 }
 
 /// Shared "otherwise ready" checks that both `ready_for_review` and the
@@ -302,6 +322,108 @@ mod tests {
         t.pr_mergeable_state = Some("conflicting".to_owned());
         t.conflict_resolution_deferred = true;
         assert_eq!(classify_review_section(&t), Some(ReviewSection::InRevision));
+    }
+
+    #[test]
+    fn needs_review_merge_blocked_label_stays_ready() {
+        use boss_protocol::{
+            MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION,
+            MergeBlockingState, MergeIntent,
+        };
+        let mut t = ready_card();
+        t.merge_intent = Some(
+            MergeIntent::builder()
+                .id("mi1")
+                .work_item_id("t1")
+                .pr_url("https://github.com/org/repo/pull/1")
+                .status(MERGE_INTENT_NEEDS_REVIEW)
+                .reason(MERGE_INTENT_REASON_NO_DECISION)
+                .detail("Review the change, then merge again.")
+                .requested_at("1")
+                .build(),
+        );
+        t.merge_blocking_state = Some(MergeBlockingState {
+            kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
+            badge_label: "Merge blocked".to_owned(),
+            status_line: "Review the change, then merge again.".to_owned(),
+            tooltip: "Review the change, then merge again.".to_owned(),
+        });
+        assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
+    }
+
+    fn queue_rejected_conflict_state() -> boss_protocol::MergeBlockingState {
+        use boss_protocol::{MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT, MergeBlockingState};
+        MergeBlockingState {
+            kind: MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT.to_owned(),
+            badge_label: "Queue rejected: conflict".to_owned(),
+            status_line: "Merge queue rejected due to a merge conflict".to_owned(),
+            tooltip: "The merge queue rejected this pull request because of a merge conflict.".to_owned(),
+        }
+    }
+
+    #[test]
+    fn queue_rejection_blocks_review_even_when_mergeable() {
+        let mut t = ready_card();
+        t.merge_blocking_state = Some(queue_rejected_conflict_state());
+        assert_eq!(classify_review_section(&t), Some(ReviewSection::Blocked));
+        assert!(would_be_ready_without_queue_rejection(&t));
+    }
+
+    #[test]
+    fn queue_rejection_would_not_be_ready_while_ai_review_is_due() {
+        for state in ["not_reviewed", "review_queued", "reviewing", "reviewed_with_findings"] {
+            let mut t = with_ai_state(ready_card(), state);
+            t.merge_blocking_state = Some(queue_rejected_conflict_state());
+            t.ready_for_review = false;
+            assert!(
+                !would_be_ready_without_queue_rejection(&t),
+                "ai_review_state={state} must keep settle off"
+            );
+        }
+    }
+
+    #[test]
+    fn lapsed_removed_from_merge_queue_stays_ready() {
+        use boss_protocol::{
+            MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_INTENT_LAPSED, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
+            MergeBlockingState, MergeIntent,
+        };
+        let mut t = ready_card();
+        t.merge_intent = Some(
+            MergeIntent::builder()
+                .id("mi1")
+                .work_item_id("t1")
+                .pr_url("https://github.com/org/repo/pull/1")
+                .status(MERGE_INTENT_LAPSED)
+                .reason(MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE)
+                .detail("Merge again when ready: the PR was removed from the merge queue (manual_removal).")
+                .requested_at("1")
+                .build(),
+        );
+        t.merge_blocking_state = Some(MergeBlockingState {
+            kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
+            badge_label: "Merge blocked".to_owned(),
+            status_line: "Merge again when ready: the PR was removed from the merge queue (manual_removal).".to_owned(),
+            tooltip: "Merge again when ready: the PR was removed from the merge queue (manual_removal).".to_owned(),
+        });
+        assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
+        assert!(t.ready_for_review);
+    }
+
+    #[test]
+    fn deferred_conflict_badge_does_not_leave_ready() {
+        use boss_protocol::{MERGE_BLOCKING_KIND_CONFLICT, MergeBlockingState};
+        let mut t = with_ai_state(ready_card(), "reviewed_clean_pending");
+        t.pr_mergeable_state = Some("conflicting".to_owned());
+        t.conflict_resolution_deferred = true;
+        t.ready_for_review = false;
+        t.merge_blocking_state = Some(MergeBlockingState {
+            kind: MERGE_BLOCKING_KIND_CONFLICT.to_owned(),
+            badge_label: "Conflict".to_owned(),
+            status_line: "Pull request has merge conflicts; resolution waits for a merge request".to_owned(),
+            tooltip: "This pull request has merge conflicts. Resolution waits until someone asks to merge.".to_owned(),
+        });
+        assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
     }
 
     #[test]

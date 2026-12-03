@@ -491,6 +491,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: driver_allocation::traffic_split_migration::migrate,
         },
         Migration {
+            id: merge_blocking::QUEUE_DEPARTURES_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: merge_blocking::migrate_github_queue_departures,
+        },
+        Migration {
             id: review_verdicts::HELD_BACK_FINDING_IDS_MIGRATION_ID.into(),
             legacy_version: None,
             apply: review_verdicts::migrate_held_back_finding_ids,
@@ -514,6 +519,11 @@ pub(super) fn all() -> Vec<Migration> {
             id: legacy_store_cleanup::MIGRATION_ID.into(),
             legacy_version: None,
             apply: legacy_store_cleanup::migrate,
+        },
+        Migration {
+            id: merge_blocking::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: merge_blocking::migrate,
         },
         Migration {
             id: merge_conflict_merging::CONFIRMED_REVISIONS_MIGRATION_ID.into(),

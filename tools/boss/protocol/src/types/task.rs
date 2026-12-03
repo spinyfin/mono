@@ -23,6 +23,52 @@ pub struct AiReviewBadge {
     pub findings_markdown: Option<String>,
 }
 
+/// Boss is resolving a merge conflict (`MergeBlockingState::kind`).
+pub const MERGE_BLOCKING_KIND_RESOLVING_CONFLICT: &str = "resolving_conflict";
+/// The bound PR currently conflicts with its base.
+pub const MERGE_BLOCKING_KIND_CONFLICT: &str = "conflict";
+/// A merge queue (Trunk or GitHub) evicted the PR because of a conflict.
+pub const MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT: &str = "queue_rejected_conflict";
+/// A merge queue evicted the PR because required checks failed.
+pub const MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI: &str = "queue_rejected_ci";
+/// A merge queue rejected the PR for another reason (wrong base, exhausted
+/// retries, submit failure, or a non-fix dequeue).
+pub const MERGE_BLOCKING_KIND_QUEUE_REJECTED: &str = "queue_rejected";
+/// An ended merge request still needs attention (`needs_review`, `lapsed`,
+/// `invalidated`). Informational: does not move the card out of Ready.
+pub const MERGE_BLOCKING_KIND_MERGE_BLOCKED: &str = "merge_blocked";
+
+/// Engine-derived merge-blocking state for a PR card (conflicts, merge-queue
+/// rejection/eviction, or blocked merge intent). Clients render this directly
+/// without re-deriving from raw queue or intent states.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeBlockingState {
+    /// Machine key for styling. One of the `MERGE_BLOCKING_KIND_*` constants.
+    pub kind: String,
+    /// Compact plain-language badge label (e.g. `"Conflict"`,
+    /// `"Queue rejected: conflict"`, `"Queue rejected: CI"`,
+    /// `"Resolving conflict"`).
+    pub badge_label: String,
+    /// Plain-language status line for the card, replacing generic wait text.
+    pub status_line: String,
+    /// Plain-language tooltip explaining the blocking state.
+    pub tooltip: String,
+}
+
+impl MergeBlockingState {
+    /// Queue-rejection kinds that keep a Review card out of Ready and in
+    /// Blocked. Conflict, resolving, and ended-intent labels stay on the
+    /// card without changing section or `ready_for_review`.
+    pub fn blocks_review_progress(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            MERGE_BLOCKING_KIND_QUEUE_REJECTED
+                | MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI
+                | MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT
+        )
+    }
+}
+
 /// Discriminator for the `tasks.status` column. Exhaustive match enforces
 /// that every callsite handles new variants explicitly — adding a new status
 /// here produces a compile error at every status-keyed branch that must
@@ -1290,6 +1336,13 @@ pub struct Task {
     /// `review_blocked_reason`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_blocked_category: Option<String>,
+
+    /// Engine-derived merge-blocking state for a PR card (conflicts, merge-queue
+    /// rejection/eviction, or blocked merge intent). `None` when no
+    /// merge-blocking condition applies. Derived during board/item projection;
+    /// never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_blocking_state: Option<MergeBlockingState>,
 
     /// Resolved doc-link state for this work item, derived from the
     /// task's own `doc_*` columns. Independent of `kind`: any work item

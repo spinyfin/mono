@@ -19,6 +19,7 @@ struct WorkBoardCardFooterSlice: Equatable {
     let ciRequiredDetail: String?
     let prMergeableState: String?
     let conflictResolutionDeferred: Bool
+    let mergeBlockingState: WorkMergeBlockingState?
     let ambiguousRepoNames: Set<String>
     let hasInProgressRevision: Bool
     let inRevisionBlockedOnly: Bool
@@ -41,6 +42,7 @@ struct WorkBoardCardFooterSlice: Equatable {
         self.ciRequiredDetail = snapshot.ciRequiredDetail
         self.prMergeableState = snapshot.prMergeableState
         self.conflictResolutionDeferred = snapshot.conflictResolutionDeferred
+        self.mergeBlockingState = snapshot.mergeBlockingState
         self.ambiguousRepoNames = snapshot.ambiguousRepoNames
         self.hasInProgressRevision = snapshot.hasInProgressRevision
         self.inRevisionBlockedOnly = snapshot.inRevisionBlockedOnly
@@ -55,8 +57,14 @@ struct WorkBoardCardFooterSlice: Equatable {
         self.inReviewRevisions = snapshot.inReviewRevisions
     }
 
+    var showsEngineConflictChip: Bool {
+        mergeBlockingState.map { MergeBlockingKind.conveysConflict($0.kind) } ?? false
+    }
+
     var showsDeferredConflict: Bool {
-        conflictResolutionDeferred && PrMergeability.isConflicting(prMergeableState)
+        conflictResolutionDeferred
+            && PrMergeability.isConflicting(prMergeableState)
+            && !showsEngineConflictChip
     }
 
     /// True when any footer section would render content.
@@ -145,7 +153,7 @@ struct WorkBoardCardFooter: View, @MainActor Equatable {
                                 detail: slice.ciRequiredDetail
                             )
                         }
-                        if !slice.showsDeferredConflict {
+                        if !slice.showsDeferredConflict && !slice.showsEngineConflictChip {
                             PrConflictIndicator(prMergeableState: slice.prMergeableState)
                         }
                     }

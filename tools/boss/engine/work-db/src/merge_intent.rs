@@ -325,7 +325,14 @@ fn stays_on_card(status: &str) -> bool {
 /// End one intent, if it still stands. Every ending made in Rust goes
 /// through here, addressed by id.
 fn end_by_id(conn: &Connection, intent_id: &str, end: &MergeIntentEnd) -> Result<bool> {
-    Ok(conn.execute(
+    let identity: Option<(String, String)> = conn
+        .query_row(
+            "SELECT work_item_id, pr_url FROM merge_intents WHERE id = ?1 AND status = ?2",
+            params![intent_id, MERGE_INTENT_ACTIVE],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let ended = conn.execute(
         &format!(
             "UPDATE merge_intents
              SET status = ?2, reason = ?3, detail = ?4, decided_head_sha = COALESCE(?5, decided_head_sha),
@@ -341,7 +348,11 @@ fn end_by_id(conn: &Connection, intent_id: &str, end: &MergeIntentEnd) -> Result
             stays_on_card(end.status),
             now_string()
         ],
-    )? > 0)
+    )? > 0;
+    if ended && let Some((work_item_id, pr_url)) = identity {
+        crate::merge_blocking::clear_github_queue_departure(conn, &work_item_id, &pr_url)?;
+    }
+    Ok(ended)
 }
 
 pub(crate) fn query_active(conn: &Connection, work_item_id: &str, pr_url: &str) -> Result<Option<MergeIntent>> {
@@ -555,6 +566,7 @@ pub(crate) fn record_merge_intent_in_tx(
         params![id, work_item_id, pr_url, approved_head_sha, now],
     )?;
     let intent = query_intent(tx, "id = ?1", [&id])?.context("merge intent vanished after insert")?;
+    crate::merge_blocking::clear_github_queue_departure(tx, work_item_id, pr_url)?;
     Ok(intent)
 }
 
@@ -702,7 +714,16 @@ impl WorkDb {
     ) -> Result<MergeQueueDeparture> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reason = queue_reason.to_ascii_lowercase();
         let Some(intent) = query_active(&tx, work_item_id, pr_url)? else {
+            crate::merge_blocking::persist_github_queue_departure(
+                &tx,
+                work_item_id,
+                pr_url,
+                &reason,
+                event_created_at,
+            )?;
+            tx.commit()?;
             return Ok(MergeQueueDeparture::NoIntent);
         };
         // Timeline replay must not revive an old obligation or withdraw a newer request.
@@ -710,15 +731,16 @@ impl WorkDb {
         // requests and remediations use local time, but dequeues use GitHub time.
         // Clock skew can reject a fresh dequeue or misattribute a fix.
         let observed = tx.execute(
-            "UPDATE merge_intents SET last_dequeue_at = ?2 WHERE id = ?1
+            "UPDATE merge_intents SET last_dequeue_at = ?2, last_dequeue_reason = ?3 WHERE id = ?1
              AND CAST(created_at AS INTEGER) < ?2
              AND (last_dequeue_at IS NULL OR last_dequeue_at < ?2)",
-            params![intent.id, event_created_at],
+            params![intent.id, event_created_at, reason],
         )?;
         if observed == 0 {
             return Ok(MergeQueueDeparture::Standing);
         }
-        let departure = if queue_reason.eq_ignore_ascii_case("failed_checks") {
+        crate::merge_blocking::persist_github_queue_departure(&tx, work_item_id, pr_url, &reason, event_created_at)?;
+        let departure = if reason.eq_ignore_ascii_case("failed_checks") {
             // The rebounce producer decides whether a fix is minted, through
             // the real maintenance, budget, suppression and episode gates, and
             // ends the request when it declines. Here the engine only records
