@@ -8,6 +8,7 @@ pub(crate) fn initial(arms: &ExperimentArmSet) -> TreatmentApplications {
             let retired = crate::feature_flags::retired_experiment(key).map(|retired| match retired.outcome {
                 crate::feature_flags::RetiredExperimentOutcome::Adopted => "retired_adopted_unconditionally",
                 crate::feature_flags::RetiredExperimentOutcome::Dropped => "retired_dropped",
+                crate::feature_flags::RetiredExperimentOutcome::Restarted => "retired_restarted",
             });
             let reason = retired.unwrap_or(match arm {
                 ExperimentArm::Control => "control",

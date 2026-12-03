@@ -627,7 +627,7 @@ mod tests {
         assert_eq!(
             db.launch_prompt(&execution.id, history[0].launch_id, 1_000_000)
                 .unwrap(),
-            Some(original_prompt)
+            crate::work::LaunchPrompt::Text(original_prompt)
         );
         let empty = tempfile::tempdir().unwrap();
         assert!(
@@ -705,10 +705,8 @@ mod tests {
         assert_eq!(records[0].transport, "spoke");
         assert_eq!(
             db.launch_prompt(&execution.id, records[0].launch_id, 1024 * 1024)
-                .unwrap()
-                .unwrap()
-                .as_bytes(),
-            spawn.prompt_utf8
+                .unwrap(),
+            crate::work::LaunchPrompt::Text(String::from_utf8(spawn.prompt_utf8.clone()).unwrap())
         );
 
         assert_eq!(spawn.lease_id, "lease-1");

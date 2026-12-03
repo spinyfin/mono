@@ -580,9 +580,8 @@ async fn writes_initial_prompt_to_workspace_dot_claude() {
     assert_eq!(records[0].transport, "local");
     assert_eq!(
         db.launch_prompt(&execution_id, records[0].launch_id, 1024 * 1024)
-            .unwrap()
-            .as_deref(),
-        Some(prompt.as_str())
+            .unwrap(),
+        crate::work::LaunchPrompt::Text(prompt.clone())
     );
 
     // Spot-check: the prompt should mention the work item title and

@@ -39,6 +39,22 @@ pub struct LaunchEvidenceSummary {
     pub applications: TreatmentApplications,
 }
 
+/// Result of reading one launch's prompt body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchPrompt {
+    /// No such launch for this execution.
+    NotFound,
+    /// The launch's metadata and outcomes are kept, but its prompt body was
+    /// removed by the retention sweep. `prompt_bytes` in the summary still
+    /// records its original size.
+    Pruned,
+    Text(String),
+}
+
+/// Prompt bodies (which can be multi-MB) are kept this long after the launch;
+/// afterwards only the metadata, byte size and treatment outcomes remain.
+pub const LAUNCH_PROMPT_RETENTION_SECS: i64 = 14 * 24 * 60 * 60;
+
 /// No record means evidence is missing, including launches predating storage.
 /// Never reconstruct application from a sticky execution arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,10 +73,11 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             model TEXT NOT NULL,
             transport TEXT NOT NULL,
             created_at TEXT NOT NULL,
-            prompt TEXT NOT NULL,
+            prompt TEXT,
             prompt_bytes INTEGER NOT NULL,
             arms TEXT,
-            applications TEXT NOT NULL
+            applications TEXT NOT NULL,
+            prompt_pruned_at TEXT
         );
         CREATE INDEX IF NOT EXISTS worker_launch_evidence_execution ON worker_launch_evidence(execution_id, id);",
     )?;
@@ -98,6 +115,19 @@ impl WorkDb {
             ],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// Drop prompt bodies of launches older than `max_age_secs`, keeping every
+    /// other column so history and outcomes stay readable. Idempotent; returns
+    /// the number of bodies removed.
+    pub fn prune_launch_prompts(&self, now_epoch: i64, max_age_secs: i64) -> Result<usize> {
+        let cutoff = now_epoch.saturating_sub(max_age_secs);
+        let conn = self.connect()?;
+        Ok(conn.execute(
+            "UPDATE worker_launch_evidence SET prompt = NULL, prompt_pruned_at = ?2
+             WHERE prompt IS NOT NULL AND CAST(created_at AS INTEGER) < ?1",
+            params![cutoff, now_epoch.to_string()],
+        )?)
     }
 
     /// Newest-first, at most 100 summaries; prompt bodies never enter this read.
@@ -145,23 +175,27 @@ impl WorkDb {
 
     /// Read exactly one prompt, with an explicit byte bound (maximum 16 MiB).
     /// Oversized prompts are errors, never silently truncated history.
-    pub fn launch_prompt(&self, execution_id: &str, launch_id: i64, max_bytes: u32) -> Result<Option<String>> {
+    pub fn launch_prompt(&self, execution_id: &str, launch_id: i64, max_bytes: u32) -> Result<LaunchPrompt> {
         anyhow::ensure!(max_bytes <= 16 * 1024 * 1024, "prompt read bound exceeds 16 MiB");
         let conn = self.connect()?;
-        let row: Option<(u64, Option<String>)> = conn
+        let row: Option<(u64, Option<String>, bool)> = conn
             .query_row(
                 "SELECT prompt_bytes,
-                    CASE WHEN prompt_bytes <= ?3 THEN prompt END
+                    CASE WHEN prompt_bytes <= ?3 THEN prompt END,
+                    prompt IS NULL
              FROM worker_launch_evidence WHERE execution_id = ?1 AND id = ?2",
                 params![execution_id, launch_id, max_bytes],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
         match row {
-            None => Ok(None),
-            Some((bytes, prompt)) => {
-                anyhow::ensure!(bytes <= u64::from(max_bytes), "prompt exceeds requested byte bound");
-                Ok(prompt)
+            None => Ok(LaunchPrompt::NotFound),
+            Some((bytes, prompt, pruned)) => {
+                anyhow::ensure!(
+                    pruned || bytes <= u64::from(max_bytes),
+                    "prompt exceeds requested byte bound"
+                );
+                Ok(prompt.map_or(LaunchPrompt::Pruned, LaunchPrompt::Text))
             }
         }
     }

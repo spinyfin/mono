@@ -83,15 +83,37 @@ fn evidence_preserves_each_launch_and_bounds_prompt_reads() {
     // Legacy-ledger bootstrap can encounter already materialized tables.
     migrate(&db.connect().unwrap()).unwrap();
     assert_eq!(
-        db.launch_prompt(&execution.id, first, 1024).unwrap().as_deref(),
-        Some("first prompt\nλ")
+        db.launch_prompt(&execution.id, first, 1024).unwrap(),
+        LaunchPrompt::Text("first prompt\nλ".into())
     );
     assert_eq!(
-        db.launch_prompt(&execution.id, second, 1024).unwrap().as_deref(),
-        Some("second prompt")
+        db.launch_prompt(&execution.id, second, 1024).unwrap(),
+        LaunchPrompt::Text("second prompt".into())
     );
     assert!(db.launch_prompt(&execution.id, first, 1).is_err());
-    assert_eq!(db.launch_prompt("another-execution", first, 1024).unwrap(), None);
+    assert_eq!(
+        db.launch_prompt("another-execution", first, 1024).unwrap(),
+        LaunchPrompt::NotFound
+    );
+    // Retention drops only prompt bodies, only past the age bound, and is idempotent.
+    let created: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT CAST(created_at AS INTEGER) FROM worker_launch_evidence WHERE id = ?1",
+            [first],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(db.prune_launch_prompts(created, 10).unwrap(), 0);
+    assert_eq!(db.prune_launch_prompts(created + 100, 10).unwrap(), 2);
+    assert_eq!(db.prune_launch_prompts(created + 100, 10).unwrap(), 0);
+    assert_eq!(db.launch_prompt(&execution.id, first, 1).unwrap(), LaunchPrompt::Pruned);
+    let StoredLaunchEvidence::Recorded(kept) = db.launch_evidence(&execution.id, None, 10).unwrap() else {
+        panic!("pruning must keep launch history")
+    };
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[1].prompt_bytes, "first prompt\nλ".len() as u64);
     let StoredLaunchEvidence::Recorded(latest) = db.launch_evidence(&execution.id, None, 1).unwrap() else {
         panic!("missing launch")
     };
