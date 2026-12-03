@@ -62,7 +62,7 @@ A deferred, conflicted PR that nobody asks to merge stays `deferred`. It costs n
 
 ## Turning it on
 
-Two flags in `tools/boss/engine/feature-flags/src/lib.rs`, both in the `conflict` section of Debug → Feature Flags:
+Two flags in `tools/boss/engine/feature-flags/src/flags/conflict_resolution_deferral.rs`, both in the `conflict` section of Debug → Feature Flags:
 
 | Flag                                    | Default | Effect                                                                                                       |
 | --------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------ |
@@ -85,5 +85,5 @@ Every `conflict_resolutions` row written while deferral is on records its arm in
 
 - Decision (when to hold, when to release): `tools/boss/engine/core/src/conflict_deferral.rs`, called at the front of `conflict_watch::on_conflict_detected_with`.
 - Ledger rows and their invariants: `tools/boss/engine/work-db/src/conflict_deferral.rs`.
-- Arm assignment: `ConflictDeferralArm` in `tools/boss/engine/feature-flags/src/lib.rs`.
+- Arm assignment: `ConflictDeferralArm` in `tools/boss/engine/feature-flags/src/lib.rs`, using the flags declared in `tools/boss/engine/feature-flags/src/flags/conflict_resolution_deferral.rs`.
 - Card wait reason: `conflict_deferred` in `tools/boss/engine/storage-values/src/dispatch_wait.rs`, named in `tools/boss/engine/work-db/src/unscheduled_wait.rs`.

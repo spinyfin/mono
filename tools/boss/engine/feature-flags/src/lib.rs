@@ -120,12 +120,11 @@ fn rank_flags(
 /// (`pub const EXPERIMENT` and `EXPERIMENT_PRIORITY` in a `src/flags/` file);
 /// ties break by key.
 pub static EXPERIMENT_REGISTRY: std::sync::LazyLock<Vec<ExperimentSpec>> =
-    std::sync::LazyLock::new(|| rank_experiments(flags::GENERATED_EXPERIMENTS, &[]));
+    std::sync::LazyLock::new(|| rank_experiments(flags::GENERATED_EXPERIMENTS));
 
 /// Orders experiments by explicit priority, ties by key.
-fn rank_experiments(generated: &[(u32, ExperimentSpec)], entries: &[(u32, ExperimentSpec)]) -> Vec<ExperimentSpec> {
-    let mut ranked = generated.to_vec();
-    ranked.extend_from_slice(entries);
+fn rank_experiments(entries: &[(u32, ExperimentSpec)]) -> Vec<ExperimentSpec> {
+    let mut ranked = entries.to_vec();
     ranked.sort_by(|(a, spec_a), (b, spec_b)| a.cmp(b).then_with(|| spec_a.key.cmp(spec_b.key)));
     ranked.into_iter().map(|(_, spec)| spec).collect()
 }
@@ -491,8 +490,8 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// First 20 flags, in the order they held in the original entries list.
-    const MIGRATED_ORDER: [&str; 20] = [
+    /// Debug-pane order of flags with ranks 10–200; their relative order must stay fixed.
+    const BASELINE_ORDER_HEAD: [&str; 20] = [
         "review_batch_fanout",
         "detect_pr_cold_fallback",
         "run_budget_alarm",
@@ -532,7 +531,7 @@ mod tests {
 
     #[test]
     fn registry_baseline_order_is_pinned() {
-        let expected: Vec<&str> = MIGRATED_ORDER
+        let expected: Vec<&str> = BASELINE_ORDER_HEAD
             .iter()
             .copied()
             .chain([
@@ -609,25 +608,18 @@ mod tests {
     }
 
     #[test]
-    fn public_experiment_alias_includes_every_entry() {
-        let ranked = rank_experiments(&[], flags::GENERATED_EXPERIMENTS);
-        assert_eq!(ranked, *EXPERIMENTS);
-    }
-
-    #[test]
     fn experiment_priority_decides_lane_precedence() {
-        let entries = [
-            (10, experiment("first", Some(ExperimentLane::WorkerPrompt))),
-            (20, experiment("second", Some(ExperimentLane::WorkerPrompt))),
-        ];
         let ahead = experiment("ahead", Some(ExperimentLane::WorkerPrompt));
         let between = experiment("between", Some(ExperimentLane::WorkerPrompt));
         let behind = experiment("behind", Some(ExperimentLane::WorkerPrompt));
-        let generated = [(15, between), (1, ahead), (1000, behind)];
-        let keys: Vec<&str> = rank_experiments(&generated, &entries)
-            .iter()
-            .map(|spec| spec.key)
-            .collect();
+        let entries = [
+            (15, between),
+            (1, ahead),
+            (1000, behind),
+            (10, experiment("first", Some(ExperimentLane::WorkerPrompt))),
+            (20, experiment("second", Some(ExperimentLane::WorkerPrompt))),
+        ];
+        let keys: Vec<&str> = rank_experiments(&entries).iter().map(|spec| spec.key).collect();
         assert_eq!(keys, ["ahead", "first", "between", "second", "behind"]);
     }
 
@@ -654,31 +646,8 @@ mod tests {
     }
 
     #[test]
-    fn partitioning_entries_preserves_order_and_lane_winners() {
-        let entries = flags::GENERATED_EXPERIMENTS;
-        let before = rank_experiments(&[], entries);
-        let enabled = |name: &str| !name.ends_with("_ab_split") && name != DELTA_REREVIEW_EXPERIMENT;
-        for migrated in entries {
-            let remaining: Vec<_> = entries
-                .iter()
-                .copied()
-                .filter(|(_, spec)| spec.key != migrated.1.key)
-                .collect();
-            let generated = [*migrated];
-            let after = rank_experiments(&generated, &remaining);
-            assert_eq!(before, after, "partition changed order: {}", migrated.1.key);
-            for spec in &before {
-                assert_eq!(
-                    experiment_state(&before, spec.key, &enabled),
-                    experiment_state(&after, spec.key, &enabled)
-                );
-            }
-        }
-    }
-
-    #[test]
     fn pre_merge_review_lane_is_won_by_revision_gate_bar() {
-        let ranked = rank_experiments(&[], flags::GENERATED_EXPERIMENTS);
+        let ranked = rank_experiments(flags::GENERATED_EXPERIMENTS);
         let enabled = |name: &str| {
             matches!(
                 name,
@@ -698,11 +667,11 @@ mod tests {
     }
 
     #[test]
-    fn partitioning_with_earlier_lane_winner_preserves_order_and_holder() {
+    fn earlier_priority_holds_other_pre_merge_review_experiments() {
         let early = experiment("early_review", Some(ExperimentLane::PreMergeReview));
-        let generated = [(15, early)];
-        let entries = flags::GENERATED_EXPERIMENTS;
-        let before = rank_experiments(&generated, entries);
+        let mut entries = flags::GENERATED_EXPERIMENTS.to_vec();
+        entries.push((15, early));
+        let before = rank_experiments(&entries);
         let enabled = |name: &str| !name.ends_with("_ab_split") && name != DELTA_REREVIEW_EXPERIMENT;
         assert_eq!(
             experiment_state(&before, "early_review", &enabled),
@@ -716,34 +685,12 @@ mod tests {
             experiment_state(&before, MIN_REVIEW_CHANGED_LINES_EXPERIMENT, &enabled),
             ExperimentState::Held { holder: "early_review" }
         );
-        for migrated in entries {
-            let remaining: Vec<_> = entries
-                .iter()
-                .copied()
-                .filter(|(_, spec)| spec.key != migrated.1.key)
-                .collect();
-            let mut after_generated = generated.to_vec();
-            after_generated.push(*migrated);
-            let after = rank_experiments(&after_generated, &remaining);
-            assert_eq!(before, after, "partition changed order: {}", migrated.1.key);
-            for spec in &before {
-                assert_eq!(
-                    experiment_state(&before, spec.key, &enabled),
-                    experiment_state(&after, spec.key, &enabled)
-                );
-            }
-            assert_eq!(experiment_state(&after, "early_review", &enabled), ExperimentState::All);
-            assert_eq!(
-                experiment_state(&after, REVISION_GATE_BAR_EXPERIMENT, &enabled),
-                ExperimentState::Held { holder: "early_review" }
-            );
-        }
     }
 
     #[test]
     fn experiment_priority_ties_break_by_key() {
         let generated = [(7, experiment("zeta", None)), (7, experiment("alpha", None))];
-        let keys: Vec<&str> = rank_experiments(&generated, &[]).iter().map(|spec| spec.key).collect();
+        let keys: Vec<&str> = rank_experiments(&generated).iter().map(|spec| spec.key).collect();
         assert_eq!(keys, ["alpha", "zeta"]);
     }
 
