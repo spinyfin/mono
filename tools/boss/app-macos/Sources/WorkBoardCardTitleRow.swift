@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 // ===========================================================================
-// Card title cluster — activity dot, trek portrait, name, blocked-by line,
+// Card title cluster — name, blocked-by line,
 // and free-form tag chips.
 //
 // Equatable over its own slice of [[WorkCardSnapshot]] so a live-status
@@ -11,9 +11,6 @@ import SwiftUI
 
 /// Inputs the title row (and its tag chips) actually paint.
 struct WorkBoardCardTitleRowSlice: Equatable {
-    let activityState: AgentActivityState?
-    let assignedSlotId: Int?
-    let assignedWorkerName: String?
     let showsBlockedLock: Bool
     let name: String
     /// Used only for the revision 2-line name cap.
@@ -30,9 +27,6 @@ struct WorkBoardCardTitleRowSlice: Equatable {
     let tags: [String]
 
     init(snapshot: WorkCardSnapshot) {
-        self.activityState = snapshot.activityState
-        self.assignedSlotId = snapshot.assignedSlotId
-        self.assignedWorkerName = snapshot.assignedWorkerName
         self.showsBlockedLock = snapshot.showsBlockedLock
         self.name = snapshot.name
         self.kind = snapshot.kind
@@ -54,48 +48,17 @@ struct WorkBoardCardTitleRowSlice: Equatable {
     }
 }
 
-/// Activity / trek / title / blocked-by / tags.
+/// Full-width title / blocked-by / tags.
 struct WorkBoardCardTitleRow: View, @MainActor Equatable {
     let slice: WorkBoardCardTitleRowSlice
-    var onFocusAgent: (() -> Void)? = nil
-    @State private var isAvatarHovered = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slice == rhs.slice && (lhs.onFocusAgent == nil) == (rhs.onFocusAgent == nil)
+        lhs.slice == rhs.slice
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 6) {
-                if let activityState = slice.activityState {
-                    AgentActivityDot(state: activityState)
-                        .padding(.top, 5)
-                }
-                if let slotId = slice.assignedSlotId, let name = slice.assignedWorkerName {
-                    if let onFocusAgent {
-                        Button(action: onFocusAgent) {
-                            avatar(name: name)
-                        }
-                        .buttonStyle(.plain)
-                        .help("View agent")
-                        .accessibilityLabel("View agent")
-                        .accessibilityValue("\(name) (slot \(slotId))")
-                        .onHover { hovering in
-                            guard hovering != isAvatarHovered else { return }
-                            isAvatarHovered = hovering
-                            if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
-                        }
-                        .onDisappear {
-                            if isAvatarHovered {
-                                NSCursor.pop()
-                                isAvatarHovered = false
-                            }
-                        }
-                    } else {
-                        avatar(name: name)
-                            .help("\(name) (slot \(slotId))")
-                    }
-                }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         if slice.showsBlockedLock {
@@ -148,19 +111,4 @@ struct WorkBoardCardTitleRow: View, @MainActor Equatable {
         }
     }
 
-    private func avatar(name: String) -> some View {
-        Group {
-            if let nsImage = TrekIconAssets.portrait(forPersona: name) {
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .interpolation(.none)
-                    .aspectRatio(contentMode: .fit)
-            } else {
-                Image(systemName: "person.crop.square")
-            }
-        }
-        .frame(width: 24, height: 24)
-        .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-        .contentShape(Rectangle())
-    }
 }

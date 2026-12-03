@@ -510,6 +510,7 @@ extension ChatViewModel {
                 showsConflictClearedBadge: showsConflictClearedBadge(forPR: task.prURL),
                 showsCIAutoFixedBadge: showsCIAutoFixedBadge(forPR: task.prURL),
                 ciFailureBadge: ciFailureBadge(forPR: task.prURL),
+                ciRepairStatus: ciRemediations.first { $0.prURL == (task.prURL ?? task.revisionParentPrUrl) }?.status,
                 isFrontierHighlighted: isFrontierHighlighted,
                 designDocPresentation: docPresentation,
                 externalRefLink: ExternalRefLinkPresentation.forTask(task),

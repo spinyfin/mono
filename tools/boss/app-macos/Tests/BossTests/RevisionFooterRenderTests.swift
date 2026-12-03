@@ -15,9 +15,12 @@ final class RevisionFooterRenderTests: XCTestCase {
         var ownPR = true
         var conflictDeferred = false
         var mergeArmed = false
+        var allActions = false
+        var requestingMerge = false
+        var guideLifecycle = "generating"
     }
 
-    private func render(_ fixture: Fixture) throws -> (height: CGFloat, idFrames: [CGRect], png: Data) {
+    private func render(_ fixture: Fixture) throws -> (height: CGFloat, idFrames: [CGRect], prFrames: [CGRect], overflowFrames: [CGRect], png: Data) {
         var task = WorkTask(
             id: "footer-fixture", productID: "fixture", projectID: nil,
             kind: fixture.parentPR ? "revision" : "chore",
@@ -48,13 +51,50 @@ final class RevisionFooterRenderTests: XCTestCase {
                 ),
             ]
         }
+        if fixture.allActions {
+            task.hasAttachments = true
+            task.reviewGuideLifecycle = fixture.guideLifecycle
+            task.reviewGuideReadableVersionId = "previous-guide"
+            context.designDocPresentation = ProjectDesignDocAffordancePresentation(
+                systemImage: "doc.text", tooltip: "Design doc",
+                accessibilityLabel: "Open design doc", kind: .resolved
+            )
+            context.showsTerminalButton = true
+            context.showsMergeWhenReady = true
+            context.deferredScopeItems = [DeferredScopeAttention(
+                item: WorkAttentionItem(
+                    id: "attention", executionID: "fixture", workItemID: nil,
+                    kind: "deferred_scope", status: "open", title: "Scope decision",
+                    bodyMarkdown: "", createdAt: "", resolvedAt: nil, convertedTaskID: nil
+                ), sourceWorkItemID: task.id
+            )]
+        }
         let snapshot = WorkCardSnapshot.build(task: task, context: context)
+        if fixture.allActions {
+            XCTAssertTrue(snapshot.showsDesignDocAffordance)
+            XCTAssertTrue(snapshot.showsAttachmentsAffordance)
+            XCTAssertTrue(snapshot.showsTerminalButton)
+            XCTAssertTrue(snapshot.showsMergeWhenReady)
+            XCTAssertTrue(snapshot.showsDeferredScopeBadge)
+            XCTAssertEqual(snapshot.reviewGuidePresentation?.kind,
+                           fixture.guideLifecycle == "failed" ? .refreshFailed : .refreshing)
+        }
         var idFrames: [CGRect] = []
-        let card = WorkBoardCardView(snapshot: snapshot, onRevisionBadgeTap: {})
+        var prFrames: [CGRect] = []
+        var overflowFrames: [CGRect] = []
+        let card = WorkBoardCardView(
+            snapshot: snapshot, onOpenDesignDoc: {}, onRevisionBadgeTap: {},
+            onOpenTerminal: {}, onMergeWhenReady: {},
+            isRequestingMerge: fixture.requestingMerge,
+            onOpenReviewGuide: {}, onRetryReviewGuide: {}, onOpenAttachments: {},
+            onAcceptDeferredScope: { _ in }, onCreateTaskFromDeferredScope: { _ in }
+        )
             .frame(width: 252)
             .padding(14)
             .background(Color(nsColor: .windowBackgroundColor))
             .onPreferenceChange(ShortIDFramePreferenceKey.self) { idFrames = $0 }
+            .onPreferenceChange(FooterPRFramePreferenceKey.self) { prFrames = $0 }
+            .onPreferenceChange(FooterOverflowFramePreferenceKey.self) { overflowFrames = $0 }
         let host = NSHostingView(rootView: card)
         host.appearance = NSAppearance(named: .aqua)
         host.frame = NSRect(origin: .zero, size: host.fittingSize)
@@ -66,7 +106,41 @@ final class RevisionFooterRenderTests: XCTestCase {
         if let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
             try data.write(to: URL(fileURLWithPath: output).appendingPathComponent(fixture.name + ".png"))
         }
-        return (host.bounds.height, idFrames, data)
+        return (host.bounds.height, idFrames, prFrames, overflowFrames, data)
+    }
+
+    func testAllActionsStayWithinSingleFooterRow() throws {
+        let plain = try render(Fixture(name: "no-actions", inRevision: false, review: false, rollups: false))
+        let plainPR = try XCTUnwrap(plain.prFrames.first)
+        for lifecycle in ["generating", "failed"] {
+            for requesting in [false, true] {
+                var fixture = Fixture(name: "all-actions-\(lifecycle)-\(requesting)",
+                                      inRevision: false, review: false, rollups: false)
+                fixture.allActions = true
+                fixture.guideLifecycle = lifecycle
+                fixture.requestingMerge = requesting
+                let result = try render(fixture)
+                XCTAssertEqual(result.height, plain.height, accuracy: 0.5)
+                let pr = try XCTUnwrap(result.prFrames.first)
+                let id = try XCTUnwrap(result.idFrames.first)
+                XCTAssertEqual(pr.width, plainPR.width, accuracy: 0.5, "PR link remains fully visible")
+                XCTAssertEqual(pr.minX, plainPR.minX, accuracy: 0.5)
+                XCTAssertGreaterThan(pr.width, 20)
+                XCTAssertLessThan(pr.maxX, id.minX)
+                let overflow = try XCTUnwrap(result.overflowFrames.first, "All actions must use overflow")
+                XCTAssertGreaterThanOrEqual(overflow.minX, pr.maxX)
+                XCTAssertLessThanOrEqual(overflow.maxX, id.minX)
+                XCTAssertEqual(id.maxX, 254, accuracy: 1)
+                XCTAssertEqual(id.maxY, try XCTUnwrap(plain.idFrames.first).maxY, accuracy: 0.5)
+            }
+        }
+    }
+
+    func testCompactMergeRequestKeepsIconDimensions() {
+        func size(requesting: Bool) -> NSSize {
+            NSHostingView(rootView: MergeWhenReadyControl(isRequesting: requesting, onConfirm: {})).fittingSize
+        }
+        XCTAssertEqual(size(requesting: false), size(requesting: true))
     }
 
     func testDeferredConflictRendersAtColumnWidth() throws {
@@ -83,11 +157,13 @@ final class RevisionFooterRenderTests: XCTestCase {
         }
     }
 
-    func testReviewCardsRender() throws {
+    func testRevisionActivityKeepsCardHeightStable() throws {
         let plain = try render(Fixture(name: "without-revision", inRevision: false, review: false, rollups: false))
         let badge = try render(Fixture(name: "with-revision", inRevision: true, review: false, rollups: false))
-        XCTAssertGreaterThan(badge.height - plain.height, 20,
-                             "The revision badge must occupy its own row below the footer")
+        XCTAssertEqual(badge.height, plain.height, accuracy: 0.5,
+                       "Revision activity changes a fixed status icon, not card height")
+        XCTAssertNotEqual(badge.png, plain.png, "The active revision icon must visibly change")
+        XCTAssertEqual(badge.idFrames, plain.idFrames, "The footer must not move")
     }
 
     func testShortIDStaysBottomRight() throws {

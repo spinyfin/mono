@@ -142,28 +142,26 @@ final class AIReviewStateBadgeTests: XCTestCase {
         }
     }
 
-    func testEnginePresentationVisibleOnlyInReviewForEveryCardKind() {
+    func testEnginePresentationAvailableInEveryLaneForCardsWithPRs() {
         for kind in ["task", "chore", "project_task", "revision"] {
             var task = makeTask(kind: kind)
+            task.prURL = "https://github.com/example/repo/pull/42"
             task.aiReviewState = "reviewed_all_clear"
             task.aiReviewBadge = presentation
             task.aiReviewFindingsRevisionId = "revision"
             for lane in [WorkBoardColumnKey.backlog, .doing, .review, .done] {
                 let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: lane))
-                let strip = WorkBoardCardBadgeStripSlice(snapshot: snapshot)
-                if lane == .review {
-                    XCTAssertEqual(strip.aiReviewBadge, presentation, kind)
-                } else {
-                    XCTAssertNil(strip.aiReviewBadge, "\(kind) in \(lane)")
-                    XCTAssertNil(strip.aiReviewState)
-                    XCTAssertNil(strip.aiReviewFindingsRevisionId)
-                }
+                XCTAssertEqual(snapshot.aiReviewBadge, presentation, "\(kind) in \(lane)")
+                XCTAssertEqual(snapshot.aiReviewState, "reviewed_all_clear")
+                XCTAssertEqual(snapshot.aiReviewFindingsRevisionId, "revision")
+                XCTAssertEqual(snapshot.statuses.first { $0.id == .aiReview }?.tone, .good)
             }
         }
     }
 
     func testBadgeCopyParticipatesInSnapshotEquality() {
         var task = makeTask(kind: "chore")
+        task.prURL = "https://github.com/example/repo/pull/42"
         task.aiReviewBadge = AIReviewBadgePresentation.parse([
             "label": "AI review: clean", "system_image": "checkmark.seal.fill", "tooltip": "Earlier review"
         ])
@@ -173,7 +171,8 @@ final class AIReviewStateBadgeTests: XCTestCase {
         task.aiReviewBadge = presentation
         let after = WorkCardSnapshot.build(task: task, context: context)
         XCTAssertNotEqual(before, after)
-        XCTAssertNotEqual(WorkBoardCardBadgeStripSlice(snapshot: before), WorkBoardCardBadgeStripSlice(snapshot: after))
+        XCTAssertNotEqual(before.statuses, after.statuses)
+        XCTAssertEqual(WorkBoardCardBadgeStripSlice(snapshot: before), WorkBoardCardBadgeStripSlice(snapshot: after))
     }
 
     func testParserPreservesEngineCopyAndAllowsOlderPayloads() throws {

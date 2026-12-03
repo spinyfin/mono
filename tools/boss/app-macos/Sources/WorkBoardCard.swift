@@ -521,6 +521,21 @@ struct WorkBoardCardView: View, @MainActor Equatable {
             && lhs.aiReviewFindingsTooltipNote == rhs.aiReviewFindingsTooltipNote
     }
 
+    private var footerActions: WorkBoardCardFooterActions {
+        WorkBoardCardFooterActions(
+                slice: WorkBoardCardBadgeStripSlice(snapshot: snapshot),
+                onOpenDesignDoc: onOpenDesignDoc,
+                onOpenAttachments: onOpenAttachments,
+                onOpenTerminal: onOpenTerminal,
+                onMergeWhenReady: onMergeWhenReady,
+                isRequestingMerge: isRequestingMerge,
+                onOpenReviewGuide: onOpenReviewGuide,
+                onRetryReviewGuide: onRetryReviewGuide,
+                onAcceptDeferredScope: onAcceptDeferredScope,
+                onCreateTaskFromDeferredScope: onCreateTaskFromDeferredScope
+            )
+    }
+
     var body: some View {
         // Fan-out regression counter (design entry 2): each body evaluation
         // is the fan-out signal Phase 1 work is meant to narrow. Side-effect
@@ -531,12 +546,12 @@ struct WorkBoardCardView: View, @MainActor Equatable {
         // ViewBuilder, and so an empty footer never inserts a trailing
         // VStack spacing gap after the badge strip.
         let footerSlice = WorkBoardCardFooterSlice(snapshot: snap)
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             if let revision = WorkBoardCardRevisionHeaderSlice(snapshot: snap) {
                 WorkBoardCardRevisionHeader(slice: revision)
                     .equatable()
             }
-            WorkBoardCardTitleRow(slice: WorkBoardCardTitleRowSlice(snapshot: snap), onFocusAgent: onFocusAgent)
+            WorkBoardCardTitleRow(slice: WorkBoardCardTitleRowSlice(snapshot: snap))
                 .equatable()
             if let liveStatus = WorkBoardCardLiveStatusRowSlice(snapshot: snap) {
                 WorkBoardCardLiveStatusRow(slice: liveStatus, onRevealBlocker: onRevealQueueBlocker)
@@ -558,26 +573,19 @@ struct WorkBoardCardView: View, @MainActor Equatable {
             }
             WorkBoardCardBadgeStrip(
                 slice: WorkBoardCardBadgeStripSlice(snapshot: snap),
-                onOpenDesignDoc: onOpenDesignDoc,
-                onOpenAttachments: onOpenAttachments,
-                onDepBadgeHover: onDepBadgeHover,
-                onOpenTerminal: onOpenTerminal,
-                onMergeWhenReady: onMergeWhenReady,
-                isRequestingMerge: isRequestingMerge,
-                onOpenReviewGuide: onOpenReviewGuide,
-                onRetryReviewGuide: onRetryReviewGuide,
-                onRevealAIReviewFindings: onRevealAIReviewFindings,
-                aiReviewFindingsTooltipNote: aiReviewFindingsTooltipNote,
-                onAcceptDeferredScope: onAcceptDeferredScope,
-                onCreateTaskFromDeferredScope: onCreateTaskFromDeferredScope
+                onDepBadgeHover: onDepBadgeHover
             )
             .equatable()
-            if !footerSlice.isEmpty {
-                WorkBoardCardFooter(
-                    slice: footerSlice,
-                    onRevisionBadgeHover: onRevisionBadgeHover,
-                    onRevisionBadgeTap: onRevisionBadgeTap
-                )
+            WorkBoardCardStatusRow(
+                statuses: snap.statuses,
+                onFocusAgent: onFocusAgent,
+                onRevealFindings: onRevealAIReviewFindings,
+                onRevealRevision: onRevisionBadgeTap,
+                onRevisionHover: onRevisionBadgeHover
+            )
+            .equatable()
+            if !footerSlice.isEmpty || footerActions.hasActions {
+                WorkBoardCardFooter(slice: footerSlice, actions: footerActions)
                 .equatable()
             }
         }

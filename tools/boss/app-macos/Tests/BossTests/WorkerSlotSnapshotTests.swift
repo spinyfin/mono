@@ -142,7 +142,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
                 task: task,
                 context: WorkCardSnapshotContext(column: .doing, liveState: current)
             )
-            let title = WorkBoardCardTitleRowSlice(snapshot: card)
+            let title = card
             XCTAssertEqual(pane.displayName, expected)
             XCTAssertEqual(title.assignedWorkerName, expected)
             XCTAssertEqual(title.assignedSlotId, 1)

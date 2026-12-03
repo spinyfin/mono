@@ -73,6 +73,7 @@ struct WorkCardSnapshotContext: Equatable {
     var showsConflictClearedBadge: Bool = false
     var showsCIAutoFixedBadge: Bool = false
     var ciFailureBadge: CiFailureBadge? = nil
+    var ciRepairStatus: String? = nil
     var isFrontierHighlighted: Bool = false
     var designDocPresentation: ProjectDesignDocAffordancePresentation? = nil
     var externalRefLink: ExternalRefLinkPresentation? = nil
@@ -105,6 +106,7 @@ struct WorkCardSnapshotContext: Equatable {
 /// Equatable value type holding exactly the fields `WorkBoardCardView`
 /// renders, plus the booleans recomputed today inside body / item.
 struct WorkCardSnapshot: Equatable {
+    let statuses: [WorkCardStatus]
     // MARK: - Identity / drag
 
     let id: String
@@ -221,9 +223,6 @@ struct WorkCardSnapshot: Equatable {
     /// True when the blocked chip is the Dependency variant (hover → frontier).
     let isDependencyBlockedBadge: Bool
     let showsAutoBlockedChain: Bool
-    /// Mutual-exclusion result for the "conflict cleared" chip.
-    let conflictClearedBadgeVisible: Bool
-    let showsCIAutoFixedBadge: Bool
     let showsCIFailureChip: Bool
     let showsRepoChip: Bool
     let showsAutomationBadge: Bool
@@ -297,49 +296,9 @@ struct WorkCardSnapshot: Equatable {
         // time-relative phrasing). Activity / last-event fall back to the
         // live worker state when the caller left them nil — matching the
         // non-pending path in `WorkBoardCardItem`.
-        // The engine's merge explanation only describes a card that is under
-        // review or merging; in Doing the worker's live status is what matters.
-        // A merge request that ended explains why the card is back in
-        // Review. A live worker or dispatch status (including a queued
-        // revision's "Next up") is newer, so it outranks that sentence and
-        // the merge-blocking line. The blocking line only replaces merge-handoff
-        // waits (`review_complete`, `conflict_deferred`, `awaiting_merge`) and
-        // shares the ended-merge-request slot. A disarm failure outranks both
-        // the live status and ended
-        // sentence: GitHub may still merge, so keep the engine's warning
-        // visible. The sentence still outranks a leftover "Merge paused"
-        // label. A request that still stands is only a fallback line. In
-        // Merging the merge's own progress is the line.
-        let endedMergeRequest = (column == .doing || task.isInMergingSection) ? nil : task.mergeIntent?.endedDetail
-        let queueLabel: String? = column == .doing
-            ? nil
-            : MergeQueueDetail.parse(task.mergeQueueDetail)?.statusLabel
-        let standingMergeRequest = column == .doing
-            ? nil
-            : task.mergeIntent?.standingLabel(inMergingSection: task.isInMergingSection)
-        let mergeBlockingLine = task.mergeBlockingState?.statusLine
-        let liveStatus: String? = {
-            if column == .doing {
-                return context.liveStatus
-            }
-            if task.isInMergingSection {
-                return queueLabel
-                    ?? mergeBlockingLine
-                    ?? context.liveStatus
-                    ?? standingMergeRequest
-            }
-            if MergeQueueDetail.parse(task.mergeQueueDetail)?.disarmError != nil {
-                return queueLabel ?? mergeBlockingLine ?? context.liveStatus ?? endedMergeRequest
-            }
-            if let live = context.liveStatus, !Self.isMergeHandoffWait(context.runtime?.dispatchWaitReason) {
-                return live
-            }
-            return mergeBlockingLine
-                ?? context.liveStatus
-                ?? endedMergeRequest
-                ?? queueLabel
-                ?? standingMergeRequest
-        }()
+        // Merge progress and ended requests live in the Merge status popover.
+        let liveStatus = Self.isMergeHandoffWait(context.runtime?.dispatchWaitReason)
+            ? nil : context.liveStatus
         let liveStatusActivity: WorkerActivity? = {
             if isDispatchPending { return nil }
             if let explicit = context.liveStatusActivity { return explicit }
@@ -390,12 +349,6 @@ struct WorkCardSnapshot: Equatable {
             == WorkBlockedBadge.label(forReason: "dependency")
             || WorkBlockedBadge.isAnsweredAndWaiting(task)
 
-        let conflictClearedBadgeVisible = WorkBlockedBadge.conflictClearedVisible(
-            forTask: task,
-            cleared: context.showsConflictClearedBadge,
-            isResolvingConflicts: isResolvingConflicts
-        )
-
         let autoBlockTooltip: String = {
             guard !context.gatingPrereqs.isEmpty else {
                 return "Auto-blocked by dependencies"
@@ -444,6 +397,7 @@ struct WorkCardSnapshot: Equatable {
             && !(engineConflictChip && task.blockedReason == "merge_conflict")
 
         return WorkCardSnapshot(
+            statuses: WorkCardStatus.build(task: task, context: context),
             id: task.id,
             kind: task.kind,
             name: task.name,
@@ -522,9 +476,9 @@ struct WorkCardSnapshot: Equatable {
             parked: context.parked,
             showsHumanDrivenBadge: task.humanDriven,
             showsProjectBadge: projectNameNonEmpty,
-            aiReviewState: column == .review ? task.aiReviewState : nil,
-            aiReviewBadge: column == .review ? task.aiReviewBadge : nil,
-            aiReviewFindingsRevisionId: column == .review ? task.aiReviewFindingsRevisionId : nil,
+            aiReviewState: prURLNonEmpty || hasRevisionParentPRRow ? task.aiReviewState : nil,
+            aiReviewBadge: prURLNonEmpty || hasRevisionParentPRRow ? task.aiReviewBadge : nil,
+            aiReviewFindingsRevisionId: prURLNonEmpty || hasRevisionParentPRRow ? task.aiReviewFindingsRevisionId : nil,
             showsResolvingConflictsBadge: showsResolvingConflicts,
             showsResolvingCIBadge: showsResolvingCI,
             blockedBadgeText: showsBlockedBadge ? blockedBadgeText : nil,
@@ -532,8 +486,6 @@ struct WorkCardSnapshot: Equatable {
             blockedBadgeHasMoreInfo: showsBlockedBadge && blockedBadgeHasMoreInfo,
             isDependencyBlockedBadge: showsBlockedBadge && isDependencyBlockedBadge,
             showsAutoBlockedChain: context.isAutoBlocked,
-            conflictClearedBadgeVisible: conflictClearedBadgeVisible,
-            showsCIAutoFixedBadge: context.showsCIAutoFixedBadge && context.ciFailureBadge == nil,
             showsCIFailureChip: context.ciFailureBadge != nil && !isRemediatingCI,
             showsRepoChip: context.repoChip != nil,
             showsAutomationBadge: task.sourceAutomationId != nil,

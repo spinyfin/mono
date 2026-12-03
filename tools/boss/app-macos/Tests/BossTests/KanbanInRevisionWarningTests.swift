@@ -368,13 +368,8 @@ final class KanbanInRevisionWarningTests: XCTestCase {
         )
     }
 
-    private func footerSlice(for task: WorkTask) -> WorkBoardCardFooterSlice {
-        WorkBoardCardFooterSlice(
-            snapshot: WorkCardSnapshot.build(
-                task: task,
-                context: WorkCardSnapshotContext(column: .review)
-            )
-        )
+    private func footerSlice(for task: WorkTask) -> WorkCardSnapshot {
+        WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
     }
 
     private func makeWorkTreeEvent(chores: [WorkTask]) -> EngineEvent {
