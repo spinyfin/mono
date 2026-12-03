@@ -230,7 +230,13 @@ impl ProbeQueuer for ServerStateProbeQueuer {
             ProbeDeliveryState::Consumed if record.resumed != Some(ProbeResumeEvidence::Confirmed) => {
                 NudgeDelivery::Pending { nudge_id }
             }
-            ProbeDeliveryState::Consumed | ProbeDeliveryState::Buffered | ProbeDeliveryState::Replied => {
+            // Keep `nudges` populated while the worker is still inside the
+            // nudge's reply turn (`Consumed` / `Buffered`): if a subsequent
+            // engine probe interrupts that turn before `Replied`, the next
+            // evaluation must observe `Displaced` rather than mistaking the
+            // interrupted nudge for an answered one.
+            ProbeDeliveryState::Consumed | ProbeDeliveryState::Buffered => NudgeDelivery::Settled,
+            ProbeDeliveryState::Replied => {
                 guard.remove(run_id);
                 NudgeDelivery::Settled
             }
@@ -238,6 +244,10 @@ impl ProbeQueuer for ServerStateProbeQueuer {
             // short, which says nothing against its pane: a boundary is
             // coming, and failing a working worker for it would be wrong.
             ProbeDeliveryState::Dropped | ProbeDeliveryState::InterruptFailed => NudgeDelivery::Withdrawn { nudge_id },
+            ProbeDeliveryState::Orphaned if record.displaced_by_probe.is_some() => NudgeDelivery::Displaced {
+                nudge_id,
+                by_probe_id: record.displaced_by_probe.unwrap_or_default(),
+            },
             ProbeDeliveryState::Unconfirmed | ProbeDeliveryState::Abandoned | ProbeDeliveryState::Orphaned => {
                 NudgeDelivery::Failed {
                     detail: record.detail.unwrap_or_else(|| {
@@ -381,6 +391,28 @@ pub(super) struct InFlightProbe {
     /// A Stop decision is waiting for this write to settle.
     #[builder(default)]
     pub(super) deferred_completion: bool,
+    /// Claimed by [`super::probe_interrupt::deliver_probe_interrupting`].
+    #[builder(default)]
+    pub(super) interrupt_delivery: bool,
+    /// An `Escape` interrupt was issued while the worker was `Working` and its
+    /// turn-ending boundary has not yet been accounted for.
+    #[builder(default)]
+    pub(super) interrupt_boundary_pending: bool,
+    /// Set while `inject_after_interrupt` is actively writing and verifying the
+    /// post-interrupt prompt, before it settles to `Consumed` / `Buffered` /
+    /// `awaiting_turn_start`.
+    #[builder(default)]
+    pub(super) writing_after_interrupt: bool,
+    /// `ServerState::current_fanout_seq` captured immediately before the
+    /// post-interrupt write begins; any `Stop` fan-out with `fanout_seq <=`
+    /// this value started before the probe was written and belongs to the
+    /// interrupted turn, not this probe's reply turn.
+    pub(super) submitted_after_fanout_seq: Option<u64>,
+    /// Ingress sequence of the `UserPromptSubmit` that confirmed this
+    /// interrupting probe's write, when the event carried one. A turn boundary
+    /// the worker emitted after it ends the probe's own reply turn, however
+    /// late the engine applies it.
+    pub(super) turn_started_ingress_seq: Option<u64>,
 }
 
 /// Everything the engine knows about one probe id after it was accepted:
@@ -402,6 +434,10 @@ pub(super) struct ProbeRecord {
     pub(super) submitted: Option<bool>,
     /// Whether the worker was seen resuming on the submitted text.
     pub(super) resumed: Option<ProbeResumeEvidence>,
+    /// When this probe's reply turn was cut short by a later interrupting
+    /// probe, the displacing probe id. Distinguishes engine-initiated
+    /// displacement from an unreachable pane in [`ServerStateProbeQueuer::nudge_delivery`].
+    pub(super) displaced_by_probe: Option<String>,
 }
 
 /// States of a probe whose text was written into the pane and which only
@@ -603,13 +639,148 @@ impl ServerState {
     }
 
     /// True while an interrupting delivery holds `run_id`'s slot for a probe
-    /// it has claimed and not yet written: the window in which it is cutting
-    /// the worker's turn short. A probe claimed by any other path is marked
-    /// `Injected` in the same step, so `Queued` under a claim is that window
-    /// and nothing else.
+    /// it has claimed and not yet finished submitting: either before the write
+    /// starts (`Queued`) or while `inject_after_interrupt` is writing into the
+    /// newly parked pane (`writing_after_interrupt`).
     pub(super) fn probe_claimed_ahead_of_its_write(&self, run_id: &str) -> bool {
-        self.in_flight_probe_id(run_id)
-            .is_some_and(|probe_id| self.probe_lifecycle_state(&probe_id) == Some(ProbeDeliveryState::Queued))
+        let claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let Some(claim) = claims.get(run_id) else {
+            return false;
+        };
+        if claim.writing_after_interrupt {
+            return true;
+        }
+        let probe_id = claim.probe_id.clone();
+        drop(claims);
+        self.probe_lifecycle_state(&probe_id) == Some(ProbeDeliveryState::Queued)
+    }
+
+    pub(super) fn mark_in_flight_probe_interrupting(&self, run_id: &str, probe_id: &str) {
+        if let Some(claim) = self
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned")
+            .get_mut(run_id)
+            .filter(|claim| claim.probe_id == probe_id)
+        {
+            claim.interrupt_delivery = true;
+            claim.interrupt_boundary_pending = true;
+        }
+    }
+
+    pub(super) fn clear_in_flight_probe_interrupt_boundary_pending(&self, run_id: &str, probe_id: &str) {
+        if let Some(claim) = self
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned")
+            .get_mut(run_id)
+            .filter(|claim| claim.probe_id == probe_id)
+        {
+            claim.interrupt_boundary_pending = false;
+        }
+    }
+
+    /// The worker accepted an engine-written prompt (`ingress_seq` is that
+    /// `UserPromptSubmit`'s place in its emission order). A driver that emits
+    /// no boundary for an interrupted turn owes none from here on, so the next
+    /// in-order boundary ends the probe's own turn.
+    pub(super) fn clear_interrupt_boundary_on_prompt_submit(&self, run_id: &str, ingress_seq: Option<u64>) {
+        if let Some(claim) = self
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned")
+            .get_mut(run_id)
+        {
+            claim.interrupt_boundary_pending = false;
+            if claim.interrupt_delivery && claim.turn_started_ingress_seq.is_none() {
+                claim.turn_started_ingress_seq = ingress_seq;
+            }
+        }
+    }
+
+    /// Atomically stamp the post-interrupt write window and advance lifecycle
+    /// to `Injected` before keys are sent, so an already-draining `Stop` from
+    /// the interrupted turn cannot mistake `Injected` for a completed probe
+    /// reply turn.
+    pub(super) fn begin_post_interrupt_probe_write(&self, run_id: &str, probe_id: &str) {
+        let seq = self.current_fanout_seq();
+        {
+            let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+            if let Some(claim) = claims.get_mut(run_id).filter(|claim| claim.probe_id == probe_id) {
+                claim.writing_after_interrupt = true;
+                claim.submitted_after_fanout_seq = Some(seq);
+            }
+            let mut records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+            if let Some(record) = records.get_mut(probe_id) {
+                record.state = ProbeDeliveryState::Injected;
+            }
+        }
+        self.after_probe_lifecycle_change(probe_id, ProbeDeliveryState::Injected);
+    }
+
+    pub(super) fn finish_post_interrupt_probe_write(&self, run_id: &str, probe_id: &str, clear_boundary_pending: bool) {
+        if let Some(claim) = self
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned")
+            .get_mut(run_id)
+            .filter(|claim| claim.probe_id == probe_id)
+        {
+            claim.writing_after_interrupt = false;
+            if clear_boundary_pending {
+                claim.interrupt_boundary_pending = false;
+            }
+        }
+    }
+
+    /// Whether a turn-boundary fan-out (`fanout_seq`) belongs to the turn
+    /// preceding an in-flight interrupting probe rather than the probe's own
+    /// reply turn. Consumes `interrupt_boundary_pending` when matched.
+    ///
+    /// `stale_boundary` says the live-state reducer refused the boundary as
+    /// out of order: the worker emitted it (at `boundary_ingress_seq`) before
+    /// an event the engine has already applied. That only makes it the
+    /// interrupted turn's late `Stop` for a run holding an interrupting claim;
+    /// with no such claim an out-of-order boundary is handled like any other,
+    /// so its completion decision and any probe reply it carries are not
+    /// withheld with nothing scheduled to revisit them.
+    pub(super) fn consume_pre_probe_interrupt_boundary(
+        &self,
+        run_id: &str,
+        fanout_seq: u64,
+        stale_boundary: bool,
+        boundary_ingress_seq: Option<u64>,
+    ) -> bool {
+        let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let Some(claim) = claims.get_mut(run_id) else {
+            return false;
+        };
+        let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let state = records.get(&claim.probe_id).map(|record| record.state);
+        drop(records);
+        if state == Some(ProbeDeliveryState::Queued) {
+            claim.interrupt_boundary_pending = false;
+            return true;
+        }
+        if claim.interrupt_delivery {
+            let started_before_write = claim.submitted_after_fanout_seq.is_none_or(|seq| fanout_seq <= seq);
+            // A refused boundary predates the probe's turn unless the worker
+            // demonstrably emitted it after accepting the probe's prompt.
+            let emitted_after_probe_turn_started = matches!(
+                (claim.turn_started_ingress_seq, boundary_ingress_seq),
+                (Some(started), Some(boundary)) if boundary > started
+            );
+            let late_interrupted_boundary = stale_boundary && !emitted_after_probe_turn_started;
+            if started_before_write
+                || claim.writing_after_interrupt
+                || claim.interrupt_boundary_pending
+                || late_interrupted_boundary
+            {
+                claim.interrupt_boundary_pending = false;
+                return true;
+            }
+        }
+        false
     }
 
     /// Move `probe_id` from `from` to `to`, and only from `from`. Returns the
@@ -893,6 +1064,7 @@ impl ServerState {
             let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
             let record = records.get(&held.probe_id)?;
             if held.awaiting_turn_start
+                || held.writing_after_interrupt
                 || !awaits_reply_after_submission(record.state)
                 || record.submitted == Some(false)
             {
@@ -1420,6 +1592,7 @@ impl ServerState {
     pub(super) fn take_submitted_probe_reply(&self, run_id: &str, probe_id: &str) -> Option<InFlightProbe> {
         self.take_in_flight_probe_where(run_id, probe_id, |claim, state| {
             !claim.awaiting_turn_start
+                && !claim.writing_after_interrupt
                 && matches!(
                     state,
                     ProbeDeliveryState::Injected
@@ -1467,6 +1640,7 @@ impl ServerState {
             {
                 record.state = ProbeDeliveryState::Orphaned;
                 record.detail = Some(format!("reply turn interrupted by probe {probe_id}"));
+                record.displaced_by_probe = Some(probe_id.to_owned());
                 ids.push(reply.probe_id);
             }
             previous = reply.previous_reply.take();

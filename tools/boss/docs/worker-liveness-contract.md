@@ -319,6 +319,16 @@ Three things close the ordering hole:
   engine logs; the historical transcript alone cannot establish which guard
   or sweep delay accounted for that interval.
 
+## Delivery bookkeeping never fails a live, productive worker
+
+The engine reaches a running worker by typing into its pane, and it counts what became of each auto-nudge ([worker prompt delivery](worker-prompt-delivery.md)). That count is bookkeeping about the engine's own writes. It is not evidence about the worker, so it obeys these rules:
+
+- **A turn the engine cut short is not the worker stopping.** The boundary an interrupting probe produces (the `Escape` that ends the in-flight turn) belongs to the interrupted turn, whenever the engine gets to apply it. It does not run the "idle without a PR" decision, does not take the incoming probe's reply claim, and so cannot queue a nudge. A boundary the reducer refused as out of order is read this way only for a run that holds an interrupting delivery claim and only when the worker emitted it before accepting the probe's prompt (`ingress_seq`); without such a claim it is handled like any other boundary.
+- **An engine probe displacing a nudge is not a delivery failure.** A nudge whose reply turn was interrupted by another engine probe (`NudgeDelivery::Displaced`) comes off the count with no failure strike and is issued again once the interrupting probe's turn ends. No number of description edits or coordinator probes can add up to a failed execution.
+- **Brief edits do not interrupt.** A `[task-update]` notice is delivered at the next point the driver takes input (parked prompt, tool boundary, or turn boundary). It never sends `Escape` into a running build or tool call.
+- **A worker that is mid-turn, or has run tools since the nudge, is not failed for delivery.** When deliveries keep failing for such a worker the engine files an attention item and leaves the execution, its pane and its workspace alone.
+- **A delivery failure that does end the attempt keeps the work.** Only a worker showing no sign of life is failed for undeliverable nudges, and that teardown preserves the workspace's uncommitted changes under `preserved/<execution>`. The next attempt for the work item restages them rather than starting from the base.
+
 ## Rules of thumb for future work here
 
 - **A dead pane is terminal evidence.** `remain-on-exit` keeps a tmux session listed after its worker command has exited. `#{pane_dead}=1` must not be treated as a live worker, and it must not disprove an inferred death.

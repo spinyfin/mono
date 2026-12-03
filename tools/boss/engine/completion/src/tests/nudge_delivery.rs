@@ -507,3 +507,125 @@ async fn reviewer_reprompts_wait_for_delivery_and_refund_failed_attempts() {
     assert_eq!(breaker.counts(&run), Some((1, 1)), "the undelivered prompt is refunded");
     assert_eq!(breaker.delivery_failures(&run), 1);
 }
+
+#[tokio::test]
+async fn displaced_nudges_do_not_accumulate_delivery_failures_and_redeliver_after_probe_turn() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
+    let TestHarness {
+        handler, probes, cube, ..
+    } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let breaker = Arc::new(crate::nudge_breaker::NudgeBreaker::new());
+    let clock = HandClock::new();
+    let handler = handler.with_nudge_breaker(breaker.clone()).with_now_fn(clock.now_fn());
+
+    assert!(matches!(
+        handler.on_stop(&execution_id).await,
+        StopOutcome::AwaitingInput
+    ));
+    assert_eq!(breaker.counts(&execution_id), Some((1, 1)));
+
+    // Four consecutive rounds (past `DEFAULT_MAX_UNPRODUCTIVE_NUDGES = 3`) in
+    // which an engine probe interrupts the nudge-carrying turn, then finishes
+    // its own turn within 10s (inside `MIN_RENUDGE_INTERVAL`). None may count
+    // as a delivery failure, and each completed probe turn must re-deliver the
+    // displaced nudge without debouncing.
+    for round in 1..=4 {
+        clock.advance(std::time::Duration::from_secs(10));
+        probes.set_delivery(NudgeDelivery::Displaced {
+            nudge_id: format!("nudge-{round}"),
+            by_probe_id: format!("task-update-{round}"),
+        });
+        let outcome = handler.on_stop(&execution_id).await;
+        assert!(
+            matches!(outcome, StopOutcome::AwaitingInput),
+            "round {round}: displaced nudge must re-deliver after probe turn, got {outcome:?}",
+        );
+        assert_eq!(
+            breaker.delivery_failures(&execution_id),
+            0,
+            "round {round}: engine-initiated probe displacement must never increment delivery failures",
+        );
+        assert_eq!(
+            breaker.counts(&execution_id),
+            Some((1, 1)),
+            "round {round}: displaced nudge is refunded before its re-delivery is charged",
+        );
+    }
+
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Running
+    );
+    assert!(cube.release_calls.lock().await.is_empty());
+    assert_eq!(probes.snapshot().len(), 5);
+}
+
+#[tokio::test]
+async fn live_productive_worker_is_never_failed_or_reaped_on_delivery_failures() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
+    let TestHarness {
+        handler, probes, cube, ..
+    } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let breaker = Arc::new(crate::nudge_breaker::NudgeBreaker::new());
+    let activity_probe = ToggleWatermarkProbe::new(0, Some("wm-1"));
+    let live_states = Arc::new(crate::live_worker_state::LiveWorkerStateRegistry::new());
+    live_states.register_spawn(1, &execution_id, "codex", std::process::id() as i32, None);
+    let handler = handler
+        .with_nudge_breaker(breaker.clone())
+        .with_background_activity_probe(activity_probe.clone())
+        .with_live_worker_states(live_states.clone());
+
+    assert!(matches!(
+        handler.on_stop(&execution_id).await,
+        StopOutcome::AwaitingInput
+    ));
+
+    // Failures 1 and 2 happen while parked with frozen watermark.
+    for attempt in 1..crate::nudge_breaker::DEFAULT_MAX_UNPRODUCTIVE_NUDGES {
+        probes.set_delivery(failed(&format!("probe-{attempt}")));
+        assert!(matches!(
+            handler.on_stop(&execution_id).await,
+            StopOutcome::AwaitingInput
+        ));
+        assert_eq!(breaker.delivery_failures(&execution_id), attempt);
+    }
+
+    // Worker has run tools since the last nudge was queued (`wm-1` -> `wm-2`):
+    // reaching `max_unproductive_nudges` must surface an attention item without
+    // failing the execution or releasing its workspace lease.
+    activity_probe.set_watermark(Some("wm-2"));
+    probes.set_delivery(failed("probe-3"));
+    let outcome = handler.on_stop(&execution_id).await;
+    assert_eq!(outcome, StopOutcome::NudgeDebounced);
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Running
+    );
+    assert!(cube.release_calls.lock().await.is_empty());
+    let items = db.list_attention_items(&execution_id).unwrap();
+    let item = items
+        .iter()
+        .find(|item| item.kind == NUDGE_BREAKER_ATTENTION_KIND)
+        .expect("delivery failure on productive worker must still surface an attention item");
+    assert_eq!(item.title, "Auto-nudges could not be delivered to live worker");
+
+    // Same guarantee when `observed_mid_turn` is `Working` even with unchanged watermark.
+    live_states.apply_event(
+        1,
+        &boss_protocol::WorkerEvent::PreToolUse {
+            session_id: "sess".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({"command": "bazel build //..."}),
+        },
+    );
+    probes.set_delivery(failed("probe-4"));
+    let outcome_mid_turn = handler.on_stop(&execution_id).await;
+    assert_eq!(outcome_mid_turn, StopOutcome::NudgeDebounced);
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Running
+    );
+    assert!(cube.release_calls.lock().await.is_empty());
+}

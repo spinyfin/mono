@@ -277,6 +277,33 @@ impl RecordingPaneRunner {
         self.calls().iter().any(|call| Self::call_is_text_write(call))
     }
 
+    /// Every prompt text written into the pane, oldest first, by either route
+    /// `Tmux::send_keys` uses. Multi-line text is one `load-buffer`. Single-line
+    /// text arrives as literal `send-keys -l` chunks with dialog checks between
+    /// them, so its chunks are joined and reported once the Return that ends
+    /// the write is pressed: a reader never sees half a prompt.
+    pub(crate) fn text_writes(&self) -> Vec<String> {
+        let mut pasted = self.stdin().into_iter();
+        let mut writes = Vec::new();
+        let mut literal = String::new();
+        for call in self.calls() {
+            let sends_keys = call.iter().any(|arg| arg == "send-keys");
+            if call.iter().any(|arg| arg == "load-buffer") {
+                let bytes = pasted.next().expect("every load-buffer call records its stdin");
+                writes.push(String::from_utf8(bytes).expect("paste is utf-8"));
+            } else if sends_keys && call.iter().any(|arg| arg == "-l") {
+                let text = call
+                    .iter()
+                    .position(|arg| arg == "--")
+                    .and_then(|idx| call.get(idx + 1));
+                literal.push_str(text.expect("a literal send-keys call carries its text after `--`"));
+            } else if sends_keys && call.last().map(String::as_str) == Some("Enter") && !literal.is_empty() {
+                writes.push(std::mem::take(&mut literal));
+            }
+        }
+        writes
+    }
+
     /// Last prompt text written into the pane: prefer non-empty recorded
     /// stdin, otherwise the most recent `send-keys -l -- <text>` argument.
     pub(crate) fn try_last_paste(&self) -> Option<String> {

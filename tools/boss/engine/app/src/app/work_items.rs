@@ -1522,16 +1522,13 @@ pub(super) async fn apply_work_item_patch_from(
                 // in sequence — that's acceptable per the acceptance
                 // criteria.
                 //
-                // A mid-turn worker whose driver buffers pane input is
-                // interrupted and the notice submitted at its prompt.
-                // When there is no injectable posture
-                // — no live state, a pre-session/terminal worker, or a
-                // driver that does not read mid-turn stdin —
-                // `send_input_to_worker` refuses for safety, and the notice
-                // must not be dropped. Re-queue as a non-urgent probe so
-                // `dispatch_probe_on_stop` delivers it at the next
-                // Idle/Stop boundary (same durability as deferred
-                // urgent probes).
+                // A mid-turn worker is notified without sending `Escape`, so
+                // description/title edits never abort in-flight builds or tool
+                // calls: buffering drivers enqueue the notice in their composer
+                // (folded at the next tool boundary on Codex, or delivered at
+                // the next turn boundary on deferring drivers), parked workers
+                // receive it immediately, and drivers that reject mid-turn
+                // input keep it durably queued for `dispatch_probe_on_stop`.
                 if let Some((old_name, old_description)) = previous_spec
                     && let Some(run_id) = active_chore_run_id(&server_state, &item)
                 {
@@ -1544,32 +1541,7 @@ pub(super) async fn apply_work_item_patch_from(
                     {
                         let server_for_notify = server_state.clone();
                         boss_task_scope::spawn(async move {
-                            match server_for_notify.send_input_to_worker(&run_id, msg.clone()).await {
-                                Ok(_) => {}
-                                Err(err)
-                                    if err.safe_to_retry_at_boundary()
-                                        && server_for_notify.worker_registry.slot_for_run(&run_id).is_some() =>
-                                {
-                                    // Durable deferral: same probe queue
-                                    // Stop/idle paths already drain.
-                                    let probe_id =
-                                        server_for_notify.queue_probe(run_id.clone(), msg, /*urgent=*/ false);
-                                    tracing::info!(
-                                        %run_id,
-                                        %probe_id,
-                                        ?err,
-                                        "chore-update: notice was not written; \
-                                         re-queued notice for Stop/idle delivery",
-                                    );
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        ?err,
-                                        %run_id,
-                                        "chore-update: failed to notify live worker",
-                                    );
-                                }
-                            }
+                            let _ = server_for_notify.notify_chore_update(&run_id, msg).await;
                         });
                     }
                 }

@@ -227,6 +227,7 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
 ) {
+    let fanout_seq = server_state.next_fanout_seq();
     // Audit *before* the live-state fan-out
     // so an engine-side mismatch in the
     // dispatch path can't drop the audit line
@@ -240,7 +241,7 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
         &incoming.event,
     );
     on_heap(|| server_state.publish_hook_derived_events(incoming)).await;
-    on_heap(|| dispatch_live_worker_state(server_state, incoming)).await;
+    let stale_boundary = on_heap(|| dispatch_live_worker_state_outcome(server_state, incoming)).await;
     server_state.watch_approval_prompt(incoming);
     // Codex guard-trace observation: record whether this turn's PreToolUse
     // guards ran and what they decided — and, when tool calls ran with no
@@ -278,7 +279,12 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
     // survives a completion handler that errors, an engine restart, or the
     // pane going away milliseconds later.
     record_turn_boundary_on_stop(server_state, incoming);
-    on_heap(|| dispatch_probe_reply_on_stop(server_state, incoming)).await;
+    let boundary_seq = incoming.connection.ingress_seq;
+    let pre_probe_interrupt_boundary = incoming.is_turn_boundary()
+        && incoming.run_id.as_deref().is_some_and(|run_id| {
+            server_state.consume_pre_probe_interrupt_boundary(run_id, fanout_seq, stale_boundary, boundary_seq)
+        });
+    on_heap(|| dispatch_probe_reply_on_stop_for_boundary(server_state, incoming, pre_probe_interrupt_boundary)).await;
     // **Probe dispatch runs on both sides of completion, and that is
     // load-bearing in each direction.**
     //
@@ -331,6 +337,7 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
     // not the worker stopping, and the probe is about to be written. The
     // worker is owed the same turn, for the same reason.
     let defer_finalization = pre_pass_delivered_a_probe(pre_pass)
+        || pre_probe_interrupt_boundary
         || (incoming.is_turn_boundary()
             && incoming
                 .run_id
@@ -612,10 +619,20 @@ pub(super) fn persist_applied_semantic_progress(
     finish_semantic_progress(run_id, pending);
 }
 
+#[cfg(test)]
 pub(super) async fn dispatch_live_worker_state(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
 ) {
+    let _ = dispatch_live_worker_state_outcome(server_state, incoming).await;
+}
+
+/// Returns `true` when `live_worker_states` classified this event as a stale
+/// out-of-order hook (`ApplyEventOutcome::Stale`).
+async fn dispatch_live_worker_state_outcome(
+    server_state: &Arc<ServerState>,
+    incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
+) -> bool {
     let event_kind = worker_event_kind(&incoming.event);
     server_state.dispatcher_stats.inc_hook_events_total();
     let origin = HookOrigin {
@@ -637,7 +654,7 @@ pub(super) async fn dispatch_live_worker_state(
             peer_pid = ?incoming.connection.peer_pid,
             "live_status: dropping hook — neither _boss_run_id payload nor peer-pid ancestor walk produced a run_id",
         );
-        return;
+        return false;
     };
     server_state.dispatcher_stats.record_last_hook(run_id, event_kind);
     // **Driver-start verification.** A hook is the earliest
@@ -673,7 +690,7 @@ pub(super) async fn dispatch_live_worker_state(
     // no-op when nothing is waiting, which is the ordinary case for
     // the worker's own prompts.
     if let boss_protocol::WorkerEvent::UserPromptSubmit { prompt, .. } = &incoming.event {
-        server_state.resolve_delivery_waiter(run_id, prompt);
+        server_state.resolve_delivery_waiter(run_id, prompt, incoming.connection.ingress_seq);
     }
     // Persist the transcript path the moment we see it on a hook
     // payload. `start_execution_run` inserts the work_runs row with
@@ -784,7 +801,7 @@ pub(super) async fn dispatch_live_worker_state(
                             run_id,
                             "session_end during engine-owned teardown is a process boundary, not liveness evidence",
                         );
-                        return;
+                        return false;
                     }
                     if !converge_terminal_execution_contradiction(server_state, run_id, event_kind).await {
                         tracing::warn!(
@@ -793,7 +810,7 @@ pub(super) async fn dispatch_live_worker_state(
                             "live_status: dropping hook fan-out — run_id is not registered against a slot (event ahead of register_run_slot or after take_slot_for_run, or a non-remote run); transcript_path already persisted",
                         );
                     }
-                    return;
+                    return false;
                 }
             }
         }
@@ -852,7 +869,7 @@ pub(super) async fn dispatch_live_worker_state(
     );
     persist_applied_semantic_progress(server_state, run_id, slot_id, incoming, &applied.outcome);
     if applied.outcome == ApplyEventOutcome::ObservedDead {
-        return;
+        return false;
     }
     let stale_event = matches!(applied.outcome, ApplyEventOutcome::Stale { .. });
     // Codex announces task_started before its user message reaches the rollout.
@@ -1132,6 +1149,7 @@ pub(super) async fn dispatch_live_worker_state(
                 .notify(slot_id, Trigger::ActivityChanged(new));
         }
     }
+    stale_event
 }
 
 /// Assign a virtual live-status slot to a slotless run when it is a
@@ -2568,9 +2586,18 @@ pub(super) async fn dispatch_probe_now(server_state: &Arc<ServerState>, run_id: 
 /// delivered, answered, and still never produce a `ProbeReplied`. Reaching a
 /// folding driver's reply at the right boundary is worth nothing if the
 /// reader cannot read the dialect it is written in.
+#[cfg(test)]
 pub(super) async fn dispatch_probe_reply_on_stop(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
+) {
+    dispatch_probe_reply_on_stop_for_boundary(server_state, incoming, false).await;
+}
+
+async fn dispatch_probe_reply_on_stop_for_boundary(
+    server_state: &Arc<ServerState>,
+    incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
+    pre_probe_interrupt_boundary: bool,
 ) {
     if !incoming.is_turn_boundary() {
         return;
@@ -2578,17 +2605,26 @@ pub(super) async fn dispatch_probe_reply_on_stop(
     let Some(run_id) = incoming.run_id.as_deref() else {
         return;
     };
-    // A boundary that precedes a parked write's confirmation cannot extract
-    // its reply yet; remember it so the confirmation finishes the job.
-    server_state.note_boundary_for_awaiting_probe(run_id);
+    if !pre_probe_interrupt_boundary {
+        // A boundary that precedes a parked write's confirmation cannot extract
+        // its reply yet; remember it so the confirmation finishes the job.
+        server_state.note_boundary_for_awaiting_probe(run_id);
+    }
     let mut previous_replies = Vec::new();
     while let Some(previous) = server_state.take_previous_probe_reply(run_id) {
         previous_replies.push(previous);
     }
     // Compare both identity and lifecycle while holding the ownership lock.
-    let current = server_state
-        .in_flight_probe_id(run_id)
-        .and_then(|probe_id| server_state.take_submitted_probe_reply(run_id, &probe_id));
+    // Never consume the current claim on the engine's own pre-probe interrupt
+    // boundary: that `Stop` belongs to the turn just cut short, not the probe
+    // being injected right now.
+    let current = if pre_probe_interrupt_boundary {
+        None
+    } else {
+        server_state
+            .in_flight_probe_id(run_id)
+            .and_then(|probe_id| server_state.take_submitted_probe_reply(run_id, &probe_id))
+    };
     // Decide which claim this boundary can consume before awaiting transcript
     // reads: the replacement may be submitted while an older reply is read.
     for previous in previous_replies {

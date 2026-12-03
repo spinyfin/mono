@@ -118,24 +118,38 @@ pub enum NudgeDecision {
     TooSoon { since_last: Duration },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
 struct NudgeRecord {
     /// Fingerprint of the work state at the most recent nudge. A nudge
     /// whose fingerprint differs from this means the worker made
     /// progress, so the counter resets.
     fingerprint: String,
     /// Number of consecutive nudges already sent at `fingerprint`.
+    #[builder(default)]
     count: u32,
     /// Total nudges ever sent for this execution id, across every
     /// fingerprint seen. Never reset by a fingerprint change — only
     /// `forget` clears it. Compared against [`ABSOLUTE_MAX_NUDGES`].
+    #[builder(default)]
     total_count: u32,
     /// When the most recent nudge at `fingerprint` was actually sent
     /// (i.e. the last time `record` returned `Proceed`). Compared
     /// against [`MIN_RENUDGE_INTERVAL`] to debounce rapid identical
     /// Stop→probe→reply→Stop cycles.
     last_nudge_at: Instant,
+    /// Timestamp of the earlier delivered nudge at `fingerprint`, if any,
+    /// before the most recent `Proceed` overwrote `last_nudge_at`. Restored
+    /// when a withdrawn or displaced nudge is handed back so the debounce
+    /// window measures from the last nudge that actually stood, rather than
+    /// blocking immediate re-delivery after a brief probe turn.
+    prior_nudge_at: Option<Instant>,
+    /// Hook activity watermark observed when the most recent nudge was issued.
+    /// Comparing against the current watermark distinguishes a wedged pane
+    /// from a worker that has actively run tools since the nudge was queued.
+    activity_watermark_at_nudge: Option<String>,
     /// What became of the nudges that were issued but never arrived.
+    #[builder(default)]
     delivery: DeliveryLedger,
 }
 
@@ -197,12 +211,11 @@ impl NudgeBreaker {
     /// advancing the sequence at all.
     pub fn record(&self, execution_id: &str, fingerprint: &str, max: u32, now: Instant) -> NudgeDecision {
         let mut guard = self.inner.lock().expect("NudgeBreaker mutex poisoned");
-        let entry = guard.entry(execution_id.to_owned()).or_insert_with(|| NudgeRecord {
-            fingerprint: fingerprint.to_owned(),
-            count: 0,
-            total_count: 0,
-            last_nudge_at: now,
-            delivery: DeliveryLedger::default(),
+        let entry = guard.entry(execution_id.to_owned()).or_insert_with(|| {
+            NudgeRecord::builder()
+                .fingerprint(fingerprint)
+                .last_nudge_at(now)
+                .build()
         });
         if entry.fingerprint != fingerprint {
             // Progress since the last nudge — reset the consecutive-run
@@ -214,6 +227,7 @@ impl NudgeBreaker {
             // interval.
             entry.fingerprint = fingerprint.to_owned();
             entry.count = 0;
+            entry.prior_nudge_at = None;
         } else if entry.count > 0 {
             let since_last = now.saturating_duration_since(entry.last_nudge_at);
             if since_last < MIN_RENUDGE_INTERVAL {
@@ -223,6 +237,7 @@ impl NudgeBreaker {
         if entry.total_count >= ABSOLUTE_MAX_NUDGES || entry.count >= max {
             NudgeDecision::Trip { count: entry.count }
         } else {
+            entry.prior_nudge_at = (entry.count > 0).then_some(entry.last_nudge_at);
             entry.count += 1;
             entry.total_count += 1;
             entry.last_nudge_at = now;
@@ -291,10 +306,36 @@ impl NudgeBreaker {
         entry.delivery.settled = Some(nudge_id.to_owned());
         entry.count = entry.count.saturating_sub(1);
         entry.total_count = entry.total_count.saturating_sub(1);
+        if let Some(prior) = entry.prior_nudge_at.take() {
+            entry.last_nudge_at = prior;
+        }
         if delivery_failed {
             entry.delivery.failures += 1;
         }
         entry.delivery.failures
+    }
+
+    /// Record the hook activity watermark observed when the current nudge was
+    /// issued for `execution_id`.
+    pub fn note_nudge_activity_watermark(&self, execution_id: &str, watermark: Option<String>) {
+        if let Some(entry) = self
+            .inner
+            .lock()
+            .expect("NudgeBreaker mutex poisoned")
+            .get_mut(execution_id)
+        {
+            entry.activity_watermark_at_nudge = watermark;
+        }
+    }
+
+    /// Hook activity watermark recorded when the most recent nudge was issued
+    /// for `execution_id`, if any.
+    pub fn activity_watermark_at_nudge(&self, execution_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("NudgeBreaker mutex poisoned")
+            .get(execution_id)
+            .and_then(|entry| entry.activity_watermark_at_nudge.clone())
     }
 
     /// The most recent nudge reached the worker: end any run of consecutive
@@ -689,5 +730,26 @@ mod tests {
             "the debounce clock must still be measured from the original nudge at t0, not from \
              the intervening TooSoon calls",
         );
+    }
+
+    #[test]
+    fn displaced_nudge_restores_prior_timestamp_so_renudge_is_not_debounced() {
+        let breaker = NudgeBreaker::new();
+        let fp = "no_pr";
+        let t0 = Instant::now();
+        assert_eq!(breaker.record("exec_d", fp, 3, t0), NudgeDecision::Proceed { count: 1 });
+        let t1 = t0 + MIN_RENUDGE_INTERVAL;
+        assert_eq!(breaker.record("exec_d", fp, 3, t1), NudgeDecision::Proceed { count: 2 });
+        // Second nudge's reply turn is interrupted by an engine probe 5s later.
+        assert_eq!(breaker.settle_undelivered("exec_d", "probe-2", false), 0);
+        assert_eq!(breaker.counts("exec_d"), Some((1, 1)));
+        // Interrupting probe turn finishes 5s after that — still 10s past `t1`,
+        // well past `t0 + MIN_RENUDGE_INTERVAL`. Re-delivery must proceed right
+        // away rather than debouncing against the displaced nudge's timestamp.
+        assert_eq!(
+            breaker.record("exec_d", fp, 3, t1 + Duration::from_secs(10)),
+            NudgeDecision::Proceed { count: 2 },
+        );
+        assert_eq!(breaker.delivery_failures("exec_d"), 0);
     }
 }

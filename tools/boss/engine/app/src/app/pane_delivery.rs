@@ -484,7 +484,7 @@ impl ServerState {
     /// Matching on content (rather than "the first waiter for this
     /// run") means an unrelated prompt arriving while a wait is
     /// outstanding cannot steal the waiter for different injected text.
-    pub(super) fn resolve_delivery_waiter(&self, run_id: &str, prompt: &str) {
+    pub(super) fn resolve_delivery_waiter(&self, run_id: &str, prompt: &str, ingress_seq: Option<u64>) {
         let mut guard = self.delivery_waiters.lock().expect("delivery_waiters mutex poisoned");
         let Some(waiters) = guard.get_mut(run_id) else {
             return;
@@ -501,6 +501,7 @@ impl ServerState {
             guard.remove(run_id);
         }
         drop(guard);
+        self.clear_interrupt_boundary_on_prompt_submit(run_id, ingress_seq);
         let _ = waiter.tx.send(prompt.to_owned());
     }
 
@@ -1348,7 +1349,7 @@ mod tests {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         loop {
-            server_state.resolve_delivery_waiter(&run_id, "injected text");
+            server_state.resolve_delivery_waiter(&run_id, "injected text", None);
             if inject.is_finished() {
                 break;
             }
