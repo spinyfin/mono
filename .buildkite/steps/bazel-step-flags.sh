@@ -22,7 +22,7 @@
 #                             stay on one configuration; //tools/checkleft:checkleft_opt
 #                             keeps checkleft's Wasmtime runtime in opt via a
 #                             target-level transition)
-#   CI_BAZEL_VERIFY_ONLY=1  → --config=ci-strip --compilation_mode=fastbuild
+#   CI_BAZEL_VERIFY_ONLY=1  → --config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true
 #                             (matches bazel_verify_only)
 #   unset                   → --compilation_mode=fastbuild
 #                             (fallback for a step that sets neither variable)
@@ -41,7 +41,7 @@ ci_resolve_bazel_step_flags() {
     return 0
   fi
   if [[ "${CI_BAZEL_VERIFY_ONLY:-}" == "1" ]]; then
-    printf '%s\n' "--config=ci-strip --compilation_mode=fastbuild"
+    printf '%s\n' "--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true"
     return 0
   fi
   printf '%s\n' "--compilation_mode=fastbuild"

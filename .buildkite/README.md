@@ -139,14 +139,37 @@ Runs `bazel build` with the rules_rust Clippy aspect, then `bazel test`, in one 
 
 The shared `.bazelrc` policy sets `clippy_flags=-Dwarnings`, disables both diagnostic capture modes, and selects human-readable output. Capture mode caps lints at warnings and would make Bazel succeed on violations. With capture disabled, a lint fails the build action and prints the file, line, lint name and suggested fix directly in the Buildkite log, including under remote execution with minimal downloads. Build and Clippy failures expand the `[bazel-build]` log group; tests use `[bazel-test]`. The GitHub status remains `buildkite/mono/bazel-build-test` — see `REQUIRED_CHECKS.md`.
 
-Clippy shares the build's analysis settings and dependency compilation, and runs as cacheable remote actions alongside ordinary build actions. The following local command matches the PR target set (omit the exclusions on macOS to cover the integrity target set):
+Clippy shares the build's analysis settings and dependency compilation, and runs as cacheable remote actions alongside ordinary build actions. Verification steps also enable `--@rules_rust//rust/settings:pipelined_compilation=true` for both tool bootstrap and the main build. With the metadata patch guarded by `//third_party/patches/tests/clippy_metadata/...`, Clippy can consume dependency metadata instead of waiting for complete dependency rlibs. The ordinary build still produces its normal outputs; this shortens the dependency chain into Clippy rather than removing checks or changing cache policy. Wasmtime 42.0.2 needs the component-macro relative-include patch in `MODULE.bazel`: absolute worker paths in generated dependency-tracking tokens made metadata and full-library crate hashes disagree, causing `E0463` in checkleft consumers. `//third_party/patches/tests/wasmtime_metadata:metadata_hash_test` compares the two naturally produced artifacts without rebuilding uncached. The following local command matches the PR target set (omit the exclusions on macOS to cover the integrity target set):
 
 ```sh
 bazel build --remote_download_outputs=minimal \
+  --config=ci-strip --compilation_mode=fastbuild \
+  --@rules_rust//rust/settings:pipelined_compilation=true \
   --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect \
   --output_groups=+clippy_checks -- \
   //... -//tools/boss/app-macos/... -//tools/boss/installer/...
 ```
+
+#### Measuring incremental Clippy overhead
+
+Compare changed-code builds, rather than repeated builds of an unchanged target. Warm the full target set above with the aspect first, so both ordinary dependency outputs and unchanged lint actions are available. Keep the normal workspace disk/remote caches enabled throughout; do not clean caches, override their configuration, or change compiler settings between samples.
+
+Use two equivalent temporary source edits in the same shared crate to give each variant fresh compilation work from that warmed baseline. For example, change `REMOTE_SLOT_BASE` in `tools/boss/protocol/src/worker_names.rs` from `200` to `201`, then run the command above **without** `--aspects` and `--output_groups`. Restore `200` and run the full command above to restore the baseline before changing the same constant to `202` and running **with** the aspect. Restore the original source afterward; the alternate slot values are measurement inputs and must not ship. Both samples change the same one-byte literal and invalidate the same dependency graph. The second sample cannot reuse the first sample's changed protocol artifacts because their contents differ, while unchanged dependencies remain warm for both.
+
+Add `--profile=/absolute/path/sample.profile.gz --execution_log_json_file=/absolute/path/sample.execution.json --build_event_json_file=/absolute/path/sample.events.json` to each measured build, using distinct paths. Record Bazel's elapsed time, critical path and process summary, then inspect the gzip JSON profiles in a trace viewer or parse their `traceEvents` entries with `cat == "critical path component"` (Bazel 9 no longer provides `analyze-profile`). The execution log distinguishes executed spawns from cache hits, including Rustc, RustcMetadata and Clippy actions. Compare those counts before attributing elapsed-time differences to the aspect; profiles also show whether Clippy actually extended the critical path or overlapped compilation and linking. Record machine/platform, commands, edit values, cache conditions and results in the PR evidence so the measurement can be reviewed alongside the change.
+
+A changed-protocol sample on macOS arm64 with Bazel 9.3.3 produced the following results using this procedure and the full PR target pattern above:
+
+| Variant                      | Executed remote spawns | Spawn cache hits | Elapsed seconds | Critical-path seconds |
+| ---------------------------- | ---------------------- | ---------------- | --------------- | --------------------- |
+| Build only (`200 → 201`)     | 248                    | 0                | 943.752         | 942.30                |
+| Build + Clippy (`200 → 202`) | 447                    | 0                | 1234.698        | 1233.71               |
+
+Both samples executed 187 Rustc actions and one provenance-generation action. Metadata actions increased from 60 to 72, and the aspect added 187 Clippy actions. Each also ran 47 internal actions. Unchanged graph nodes stayed up-to-date and have no spawn-log entry; zero spawn cache hits describes the newly invalidated work, not a cold dependency cache. The baseline restoration before the second sample recorded 243 disk-cache hits and 194 action-cache hits.
+
+Neither recorded critical path contained a Clippy action: both followed dependency metadata through engine-core into CLI compilation/linking. Critical-chain remote queue time increased from 685.904s to 946.066s, while compiler execution increased from 234.433s to 270.277s. The observed 290.946s elapsed increase therefore includes substantial additional queuing; a single pair cannot separate contention caused by extra actions from other fleet load. This measures the pipelined aspect's incremental workload, not the speedup versus an unpipelined build. See [the protocol-change measurement evidence](https://github.com/spinyfin/mono/pull/4156) for full commands and conditions.
+
+This pairs equal source-change footprints with warmed baseline dependencies while preserving normal cache settings. Remote scheduling, concurrent workload and content-addressed output reuse can still differ. A paired incremental sample describes that workload; it does not establish a cold-build or merge-queue latency bound. Pipelining makes dependency metadata available to Clippy earlier, while normal compilation and linking still gate completion.
 
 `integrity-bazel.sh` uses the same aspect and output group over its full macOS `//...` build, including app and installer targets. Both PR/queue `checks` and scheduled `integrity-checkleft` read mono's root `CHECKS.yaml`, where `lint/rust` is disabled. The bundled check remains available unchanged to other repositories. Other checkleft checks retain their existing scopes, including the scheduled `--all` run.
 

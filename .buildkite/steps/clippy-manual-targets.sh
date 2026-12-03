@@ -77,5 +77,5 @@ clippy_manual_targets() {
   fi
   # Word splitting of the label list is intended; labels contain no spaces.
   # shellcheck disable=SC2086
-  bazel_verify_only build --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=clippy_checks --verbose_failures --keep_going -- $labels
+  bazel_verify_only build --skip_incompatible_explicit_targets --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=clippy_checks --verbose_failures --keep_going -- $labels
 }

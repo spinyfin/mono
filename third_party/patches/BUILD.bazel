@@ -4,12 +4,16 @@ exports_files(glob(
     ["*.patch"],
     exclude = [
         "rustix-1.1.4-clean-probe.patch",
+        "wasmtime-component-macro-42.0.2-relative-includes.patch",
+        "wit-parser-0.244.0-sorted-sources.patch",
     ],
 ))
 
 exports_files(
     [
         "rustix-1.1.4-clean-probe.patch",
+        "wasmtime-component-macro-42.0.2-relative-includes.patch",
+        "wit-parser-0.244.0-sorted-sources.patch",
     ],
     visibility = ["//:__pkg__"],
 )

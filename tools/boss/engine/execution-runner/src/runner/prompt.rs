@@ -746,9 +746,9 @@ pub(super) fn prepush_blocked_action(worker_signal_seam_enabled: bool) -> &'stat
 pub(crate) fn bazel_prepush_gate_text(worker_signal_seam_enabled: bool, run_done_seam_enabled: bool) -> String {
     let blocked_action = prepush_blocked_action(worker_signal_seam_enabled);
     let clean_bullet = if run_done_seam_enabled {
-        "- Both `bazel build` and `bazel test` must finish clean — exit 0, no build errors, no failing tests — before you push, unless a still-red target is evidence-backed as pre-existing or environmental (see the validation-failure exception in \"Declaring your run finished\"). Clippy/lint is not reported by bazel; it runs at push time via the checkleft guard (and in CI).\n"
+        "- Both `bazel build` and `bazel test` must finish clean — exit 0, no build errors, no failing tests — before you push, unless a still-red target is evidence-backed as pre-existing or environmental (see the validation-failure exception in \"Declaring your run finished\"). A plain `bazel build` may not run lint checks such as Clippy; run them as the repository's AGENTS.md describes before pushing (they also gate CI).\n"
     } else {
-        "- Both `bazel build` and `bazel test` must finish clean — exit 0, no build errors, no failing tests — before you push. Clippy/lint is not reported by bazel; it runs at push time via the checkleft guard (and in CI).\n"
+        "- Both `bazel build` and `bazel test` must finish clean — exit 0, no build errors, no failing tests — before you push. A plain `bazel build` may not run lint checks such as Clippy; run them as the repository's AGENTS.md describes before pushing (they also gate CI).\n"
     };
     let timeout_clause = bazel_no_shell_timeout_clause(run_done_seam_enabled);
     let background_wait = crate::prompt_fragments::background_wait_declaration("\"$BOSS_BIN\"");

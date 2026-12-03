@@ -1317,6 +1317,7 @@ pub(super) fn workspace_push_at(
     // real description itself via its branch/PR-number lookup — see
     // `cube pr update`'s equivalent call for the full rationale.
     run_checkleft_gate(&cwd, None)?;
+    crate::app::resolution_build_gate::run_resolution_build_gate(runner, &cwd)?;
 
     // jj's own tracked remote-bookmark state (refreshed by callers via `cube
     // workspace goto`/`rebase`'s fetch) is the compare-and-swap token here —

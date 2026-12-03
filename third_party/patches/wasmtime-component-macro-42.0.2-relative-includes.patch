@@ -1,0 +1,35 @@
+--- a/src/bindgen.rs
++++ b/src/bindgen.rs
+@@ -60,7 +60,32 @@
+ 
+     // Include a dummy `include_str!` for any files we read so rustc knows that
+     // we depend on the contents of those files.
++    let source = proc_macro::Span::call_site().local_file().and_then(|path| {
++        if path.is_absolute() {
++            Some(path)
++        } else {
++            std::env::current_dir().ok().map(|cwd| cwd.join(path))
++        }
++    });
+     for file in input.files.iter() {
++        // An absolute include path embeds the action's working directory in
++        // macro tokens, changing crate hashes between metadata and codegen.
++        // Keep rustc's dependency tracking using a path relative to the source.
++        let relative = source.as_deref().and_then(|source| {
++            let parent = source.parent()?;
++            for (depth, ancestor) in parent.ancestors().enumerate() {
++                if let Ok(suffix) = file.strip_prefix(ancestor) {
++                    let mut path = PathBuf::new();
++                    for _ in 0..depth {
++                        path.push("..");
++                    }
++                    path.push(suffix);
++                    return Some(path);
++                }
++            }
++            None
++        });
++        let file = relative.as_ref().unwrap_or(file);
+         contents.extend(
+             format!("const _: &str = include_str!(r#\"{}\"#);\n", file.display())
+                 .parse::<TokenStream>()

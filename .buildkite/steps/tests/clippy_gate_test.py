@@ -53,6 +53,7 @@ if [[ "$cmd" == cquery ]]; then
   fi
 fi
 echo //tools/boss/engine/core:tmux_recovery_integration_test
+echo //fixture:incompatible_manual_test
 echo 'not-a-label progress line'
 '''
 
@@ -82,6 +83,10 @@ class ClippyGateTest(unittest.TestCase):
 bazel_verify_only() {
   printf '%s\\n' "$*" >> "$CALLS"
   if [[ "$1" == build ]]; then
+    if [[ "$*" == *"//fixture:incompatible_manual_test"* && "$*" != *"--skip_incompatible_explicit_targets"* ]]; then
+      echo 'ERROR: explicitly requested target is incompatible' >&2
+      return 1
+    fi
     if ((BUILD_STATUS != 0)); then
       echo 'src/lib.rs:12:5: error: clippy::large_enum_variant' >&2
     fi
@@ -168,7 +173,8 @@ bazel_verify_only() {
                             self.assertNotIn('not-a-label', ' '.join(manual[0]))
                             self.assertEqual(
                                 [arg for arg in manual[0] if arg.startswith(('//', '-//'))],
-                                ['//tools/boss/engine/core:tmux_recovery_integration_test'])
+                                ['//tools/boss/engine/core:tmux_recovery_integration_test',
+                                 '//fixture:incompatible_manual_test'])
                             if name == 'bazel-build-test.sh':
                                 self.assertIn('except //tools/boss/app-macos/...', query)
                                 self.assertIn('except //tools/boss/installer/...', query)

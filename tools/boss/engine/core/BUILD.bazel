@@ -216,8 +216,8 @@ twin_test(
 
 # Reuses :engine_lib_test's compiled binary (no extra rustc or Clippy action).
 # Keep this a twin_test: a separate `rust_test(crate = ":runtime")` would
-# compile the whole engine crate a second time, and checkleft's lint/rust
-# Clippy expansion would compile it again whenever engine sources change, for
+# compile the whole engine crate a second time, and the Clippy aspect in
+# bazel-build-test and integrity-bazel would lint it again whenever engine sources change, for
 # a probe that needs only different env, data, and a test-name filter.
 network_enabled_twin_test(
     name = "codex_guard_live_test",
