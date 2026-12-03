@@ -150,71 +150,79 @@ struct WorkBoardCardItem: View {
             return { model.focusAgentFromWorkCard(runId) }
         }()
 
+        let selectCard = { model.selectWorkCard(snapshot.isSelected ? nil : task.id) }
         VStack(alignment: .leading, spacing: 6) {
-            Button {
-                model.selectWorkCard(snapshot.isSelected ? nil : task.id)
-            } label: {
-                WorkBoardCardView(
-                    snapshot: snapshot,
-                    onFocusAgent: onFocusAgent,
-                    onCheckWorker: { model.recheckWorker($0) },
-                    onRevealQueueBlocker: { blocker in
-                        if case .unreachable(let reason) = model.revealWorkCard(blocker.workItemID, productID: blocker.productID) {
-                            model.workErrorMessage = "Couldn't reveal \(blocker.label): \(reason)"
-                        }
-                    },
-                    isRevisionHighlighted: revisionHighlight.isHighlighted,
-                    onOpenDesignDoc: onOpenDesignDoc,
-                    onDepBadgeHover: { hovering in
-                        model.setDepBadgeHover(hovering ? task.id : nil)
-                    },
-                    onRevisionBadgeHover: { hovering in
-                        model.setRevisionBadgeHover(hovering ? task.id : nil)
-                    },
-                    onRevisionBadgeTap: {
-                        guard let revision = model.mostRecentActiveRevision(forParentID: task.id) else {
-                            model.workErrorMessage = "Couldn't find the in-progress revision for \(task.name) — it may have just finished or been deleted."
-                            return
-                        }
-                        switch model.revealWorkCard(revision.id, productID: revision.productID) {
-                        case .revealed, .deferred:
-                            break
-                        case .unreachable(let reason):
-                            model.workErrorMessage = "Couldn't reveal the in-progress revision for \(task.name): \(reason)"
-                        }
-                    },
-                    onOpenTerminal: onOpenTerminal,
-                    onMergeWhenReady: onMergeWhenReady,
-                    isRequestingMerge: isRequestingMerge,
-                    onOpenReviewGuide: onOpenReviewGuide,
-                    onRetryReviewGuide: onRetryReviewGuide,
-                    onOpenAttachments: onOpenAttachments,
-                    onRevealAIReviewFindings: onRevealAIReviewFindings,
-                    aiReviewFindingsTooltipNote: snapshot.aiReviewState == "reviewed_with_findings"
-                        ? model.aiReviewFindingsTooltipNote(revisionID: snapshot.aiReviewFindingsRevisionId)
-                        : nil,
-                    onAcceptDeferredScope: { id in model.acceptDeferredScopeAttention(id: id) },
-                    onCreateTaskFromDeferredScope: { id in
-                        model.createTaskFromDeferredScopeAttention(attentionID: id)
-                    },
-                    onAnswerOperatorQuestion: { answer in
-                        model.answerOperatorQuestion(for: task, answer: answer)
-                    },
-                    onDismissOperatorQuestion: { model.dismissOperatorQuestion(for: task) },
-                    onOpenOperatorQuestionWorkItem: { id in
-                        if case .unreachable(let reason) = model.revealWorkCard(id, productID: task.productID) {
-                            model.workErrorMessage = "Couldn't open the work item: \(reason)"
-                        }
-                    },
-                    onOperatorQuestionCleared: { model.recordOperatorQuestionCardCleared(taskID: task.id) }
-                )
-                // `WorkBoardCardView` is `Equatable` over its snapshot and
-                // keyed revision-hover boolean: without `.equatable()`, every
-                // column render rebuilds every card body. Closures stay
-                // intentionally outside `==`.
-                .equatable()
-            }
+            WorkBoardCardView(
+                snapshot: snapshot,
+                onFocusAgent: onFocusAgent,
+                onCheckWorker: { model.recheckWorker($0) },
+                onRevealQueueBlocker: { blocker in
+                    if case .unreachable(let reason) = model.revealWorkCard(blocker.workItemID, productID: blocker.productID) {
+                        model.workErrorMessage = "Couldn't reveal \(blocker.label): \(reason)"
+                    }
+                },
+                isRevisionHighlighted: revisionHighlight.isHighlighted,
+                onOpenDesignDoc: onOpenDesignDoc,
+                onDepBadgeHover: { hovering in
+                    model.setDepBadgeHover(hovering ? task.id : nil)
+                },
+                onRevisionBadgeHover: { hovering in
+                    model.setRevisionBadgeHover(hovering ? task.id : nil)
+                },
+                onRevisionBadgeTap: {
+                    guard let revision = model.mostRecentActiveRevision(forParentID: task.id) else {
+                        model.workErrorMessage = "Couldn't find the in-progress revision for \(task.name) — it may have just finished or been deleted."
+                        return
+                    }
+                    switch model.revealWorkCard(revision.id, productID: revision.productID) {
+                    case .revealed, .deferred:
+                        break
+                    case .unreachable(let reason):
+                        model.workErrorMessage = "Couldn't reveal the in-progress revision for \(task.name): \(reason)"
+                    }
+                },
+                onOpenTerminal: onOpenTerminal,
+                onPresentMergeConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
+                onMergeWhenReady: onMergeWhenReady,
+                isRequestingMerge: isRequestingMerge,
+                onOpenReviewGuide: onOpenReviewGuide,
+                onRetryReviewGuide: onRetryReviewGuide,
+                onOpenAttachments: onOpenAttachments,
+                onRevealAIReviewFindings: onRevealAIReviewFindings,
+                aiReviewFindingsTooltipNote: snapshot.aiReviewState == "reviewed_with_findings"
+                    ? model.aiReviewFindingsTooltipNote(revisionID: snapshot.aiReviewFindingsRevisionId)
+                    : nil,
+                onAcceptDeferredScope: { id in model.acceptDeferredScopeAttention(id: id) },
+                onCreateTaskFromDeferredScope: { id in
+                    model.createTaskFromDeferredScopeAttention(attentionID: id)
+                },
+                onAnswerOperatorQuestion: { answer in
+                    model.answerOperatorQuestion(for: task, answer: answer)
+                },
+                onDismissOperatorQuestion: { model.dismissOperatorQuestion(for: task) },
+                onOpenOperatorQuestionWorkItem: { id in
+                    if case .unreachable(let reason) = model.revealWorkCard(id, productID: task.productID) {
+                        model.workErrorMessage = "Couldn't open the work item: \(reason)"
+                    }
+                },
+                onOperatorQuestionCleared: { model.recordOperatorQuestionCardCleared(taskID: task.id) }
+            )
+            // `WorkBoardCardView` is `Equatable` over its snapshot and
+            // keyed revision-hover boolean: without `.equatable()`, every
+            // column render rebuilds every card body. Closures stay
+            // intentionally outside `==`.
+            .equatable()
+            // A containing Button flattens its label, hiding the card's nested
+            // merge, terminal and review controls from accessibility clients.
+            .contentShape(Rectangle())
+            .onTapGesture(perform: selectCard)
+            .focusable()
+            .onKeyPress(.space) { selectCard(); return .handled }
+            .onKeyPress(.return) { selectCard(); return .handled }
             .buttonStyle(.plain)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(task.name)
+            .accessibilityAction(named: Text("Select card"), selectCard)
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(
@@ -482,8 +490,9 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     /// Invoked when the user taps the terminal icon. `nil` hides the
     /// button (also gated by `snapshot.showsTerminalButton`).
     var onOpenTerminal: (() -> Void)? = nil
-    /// Invoked after the user confirms "Merge When Ready". `nil` hides
-    /// the button (also gated by `snapshot.showsMergeWhenReady`).
+    /// Records the click before the initial consent dialog is answered.
+    var onPresentMergeConfirmation: (() -> Void)? = nil
+    /// Invoked after the user confirms "Merge When Ready".
     var onMergeWhenReady: (() -> Void)? = nil
     var isRequestingMerge = false
     /// Invoked when the user taps the review-guide document button. `nil`
@@ -535,6 +544,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onOpenAttachments: onOpenAttachments,
                 onOpenTerminal: onOpenTerminal,
                 mergeWorkItemID: snapshot.id,
+                onPresentMergeConfirmation: onPresentMergeConfirmation,
                 onMergeWhenReady: onMergeWhenReady,
                 isRequestingMerge: isRequestingMerge,
                 onOpenReviewGuide: onOpenReviewGuide,

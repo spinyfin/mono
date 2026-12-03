@@ -1683,7 +1683,7 @@ final class EngineClient: @unchecked Sendable {
                 emit(.workError(message: "Invalid merge confirmation response", requestId: envelopeRequestId))
                 break
             }
-            emit(.mergeConfirmationRequired(workItemID: workItemID, revisions: revisions))
+            emit(.mergeConfirmationRequired(workItemID: workItemID, requestID: envelopeRequestId, revisions: revisions))
         case "merge_when_ready_accepted":
             Self.log.info("merge RPC acknowledgement received: request=\(envelopeRequestId ?? "unknown", privacy: .public)")
             let workItemID = payload["work_item_id"] as? String ?? ""
@@ -1692,6 +1692,7 @@ final class EngineClient: @unchecked Sendable {
             if !workItemID.isEmpty {
                 emit(.mergeWhenReadyAccepted(
                     workItemID: workItemID,
+                    requestID: envelopeRequestId,
                     prURL: prURL,
                     action: action
                 ))

@@ -47,21 +47,32 @@ extension ChatViewModel {
         MergeRequestDiagnostics.record("request_started", body: ["work_item_id": task.id, "origin": String(describing: origin)])
         guard let prURL = task.prURL, !prURL.isEmpty else {
             MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": task.id, "reason": "no_pr"])
+            recordMergeClick(for: task.id, outcome: "no pull request")
             mergeErrorNoticesByTaskID[task.id] = "This card has no pull request to merge."
             return
         }
         _ = prURL  // consumed by the engine; kept here for the guard above
         guard !mergingWhenReadyIDs.contains(task.id) else {
             MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": task.id, "reason": "request_in_flight"])
+            recordMergeClick(for: task.id, outcome: "waiting for reply")
             mergeErrorNoticesByTaskID[task.id] = "A merge request is still waiting for a reply. Boss will restore the control if it times out."
             return
         }
-        // A confirmation is a decision, not an outstanding RPC. A repeat
-        // click replaces it with a fresh, unconfirmed request even if its
-        // window never presented it. It never grants consent to open revisions.
+        // Consent outlives the RPC guard. Repeated attempts must not discard it.
         if pendingMergeRevisionConfirmation?.workItemID == task.id
             || queuedMergeRevisionConfirmations.contains(where: { $0.workItemID == task.id }) {
-            clearMergeRevisionConfirmation(for: task.id)
+            recordMergeClick(for: task.id, outcome: "awaiting revision decision")
+            mergeErrorNoticesByTaskID[task.id] = "Merge needs confirmation because revisions are open. Answer the pending confirmation to continue."
+            if let pending = pendingMergeRevisionConfirmation, pending.workItemID == task.id {
+                // Force a new presentation transition without changing the consent
+                // payload or sending an RPC. Old window callbacks stay invalid.
+                pendingMergeRevisionConfirmation = nil
+                queuedMergeRevisionConfirmations.insert(MergeRevisionConfirmation(
+                    workItemID: pending.workItemID, revisions: pending.revisions, origin: pending.origin
+                ), at: 0)
+                presentNextQueuedMergeRevisionConfirmationIfNeeded()
+            }
+            return
         }
         // A prior failure banner must not survive a fresh attempt — otherwise
         // a later accept shows the green notice for five seconds and then
@@ -86,12 +97,12 @@ extension ChatViewModel {
 
     /// Queue decisions independently of outstanding requests. The reply
     /// releases the RPC guard even when no window can present its dialog.
-    func handleMergeConfirmation(workItemID: String, revisions: [OpenMergeRevision]) {
-        guard mergingWhenReadyIDs.contains(workItemID) else { return }
+    func handleMergeConfirmation(workItemID: String, requestID: String?, revisions: [OpenMergeRevision]) {
+        guard let requestID, mergeRequestIDsByTaskID[workItemID] == requestID else { return }
         mergingWhenReadyIDs.remove(workItemID)
         mergeRequestStartedAt.removeValue(forKey: workItemID)
         mergeRequestIDsByTaskID.removeValue(forKey: workItemID)
-        mergeErrorNoticesByTaskID[workItemID] = "Merge needs confirmation because revisions are open. Answer the confirmation, or retry Merge to request it again."
+        mergeErrorNoticesByTaskID[workItemID] = "Merge needs confirmation because revisions are open. Answer the pending confirmation to continue."
         let origin = mergeRevisionConfirmationOrigins[workItemID] ?? .board
         let confirmation = MergeRevisionConfirmation(
             workItemID: workItemID, revisions: revisions, origin: origin

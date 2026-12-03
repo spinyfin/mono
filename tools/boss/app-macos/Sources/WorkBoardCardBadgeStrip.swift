@@ -147,7 +147,6 @@ struct WorkBoardCardBadgeStrip: View, @MainActor Equatable {
             if slice.showsExternalRefLink, let extRef = slice.externalRefLink {
                 ExternalRefLinkView(presentation: extRef)
             }
-
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

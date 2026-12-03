@@ -14,6 +14,7 @@ struct WorkBoardCardFooterActions: View, @MainActor Equatable {
     var onOpenAttachments: (() -> Void)? = nil
     var onOpenTerminal: (() -> Void)? = nil
     var mergeWorkItemID: String? = nil
+    var onPresentMergeConfirmation: (() -> Void)? = nil
     var onMergeWhenReady: (() -> Void)? = nil
     var isRequestingMerge = false
     var onOpenReviewGuide: (() -> Void)? = nil
@@ -57,6 +58,7 @@ struct WorkBoardCardFooterActions: View, @MainActor Equatable {
                         isRequesting: isRequestingMerge,
                         workItemID: mergeWorkItemID,
                         surface: "board_card",
+                        onPresentConfirmation: { onPresentMergeConfirmation?() },
                         onConfirm: { onMergeWhenReady?() }
                     )
                     .footerActionFrame("merge")

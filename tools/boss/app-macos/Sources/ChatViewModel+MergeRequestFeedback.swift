@@ -40,10 +40,23 @@ extension ChatViewModel {
         return true
     }
 
+    func recordMergeClick(for taskID: String, outcome: String) {
+        mergeRequestLog.info("merge click: task=\(taskID, privacy: .public) outcome=\(outcome, privacy: .public)")
+    }
+
+    func presentInitialMergeConfirmation(for taskID: String) {
+        recordMergeClick(for: taskID, outcome: "showing confirmation")
+        mergeFeedbackNotice = MergeFeedbackNotice(
+            taskID: taskID, message: "Confirm Merge When Ready to queue this PR. This action cannot be undone."
+        )
+        scheduleMergeFeedbackDismiss(for: taskID)
+    }
+
     func beginMergeRequestFeedback(for taskID: String) {
         let started = ContinuousClock.now
         mergeRequestStartedAt[taskID] = started
         MergeRequestDiagnostics.record("awaiting_reply", body: ["work_item_id": taskID])
+        recordMergeClick(for: taskID, outcome: "sending request")
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(60))
             self?.expireMergeRequest(for: taskID, startedAt: started)

@@ -141,8 +141,9 @@ final class NavigatorReviewTests: XCTestCase {
         let model = NavigatorTestFixture.model([task])
         model.isReviewGuideViewerWindowOpen = true
         model.mergingWhenReadyIDs.insert(task.id)
+        model.mergeRequestIDsByTaskID[task.id] = "request-" + task.id
         model.mergeRevisionConfirmationOrigins[task.id] = .board
-        model.handleMergeConfirmation(workItemID: task.id, revisions: [OpenMergeRevision(id: "revision", label: "Revision", status: "active")])
+        model.handleMergeConfirmation(workItemID: task.id, requestID: model.mergeRequestIDsByTaskID[task.id], revisions: [OpenMergeRevision(id: "revision", label: "Revision", status: "active")])
         XCTAssertTrue(model.shouldPresentMergeRevisionConfirmation(on: .board))
         XCTAssertFalse(model.shouldPresentMergeRevisionConfirmation(on: .reviewGuideViewer))
     }

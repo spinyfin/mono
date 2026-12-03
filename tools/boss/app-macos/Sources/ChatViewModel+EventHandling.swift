@@ -729,9 +729,10 @@ extension ChatViewModel {
             if reviewTerminalVM.windowIsOpen {
                 reviewTerminalVM.state = .ready(content)
             }
-        case .mergeConfirmationRequired(let workItemID, let revisions):
-            handleMergeConfirmation(workItemID: workItemID, revisions: revisions)
-        case .mergeWhenReadyAccepted(let workItemID, _, let action):
+        case .mergeConfirmationRequired(let workItemID, let requestID, let revisions):
+            handleMergeConfirmation(workItemID: workItemID, requestID: requestID, revisions: revisions)
+        case .mergeWhenReadyAccepted(let workItemID, let requestID, _, let action):
+            guard let requestID, mergeRequestIDsByTaskID[workItemID] == requestID else { break }
             recordMergeAcknowledgement(for: workItemID)
             clearMergeRevisionConfirmation(for: workItemID)
             // Engine successfully initiated the merge. Clear the in-flight
@@ -1041,11 +1042,12 @@ extension ChatViewModel {
     /// Clear `mergeFeedbackNotice` 5s after it was set, unless a newer
     /// notice (for the same or a different task) has already replaced it.
     /// Mirrors `scheduleDragRefusalDismiss`.
-    private func scheduleMergeFeedbackDismiss(for taskID: String) {
+    func scheduleMergeFeedbackDismiss(for taskID: String) {
+        guard let notice = mergeFeedbackNotice, notice.taskID == taskID else { return }
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             await MainActor.run { [weak self] in
-                guard let self, self.mergeFeedbackNotice?.taskID == taskID else { return }
+                guard let self, self.mergeFeedbackNotice == notice else { return }
                 self.mergeFeedbackNotice = nil
             }
         }

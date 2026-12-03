@@ -93,6 +93,7 @@ struct ReviewGuideViewerHeader: View {
                             style: .regular,
                             workItemID: task.id,
                             surface: inlineGuide == nil ? "review_guide_viewer" : "board_inline_guide",
+                            onPresentConfirmation: { chatModel.presentInitialMergeConfirmation(for: task.id) },
                             onConfirm: {
                                 chatModel.mergeWhenReady(for: task, origin: inlineGuide == nil ? .reviewGuideViewer : .board)
                             }

@@ -18,8 +18,6 @@ enum BossMergeRecoveryCapture {
         model.choresByProductID = ["product": [task]]
         model.mergeWhenReady(for: task) // Disconnected send exercises the real error path.
         let view = VStack(alignment: .leading, spacing: 20) {
-            Text("Merge confirmation").font(.headline)
-            MergeWhenReadyControl(onConfirm: {}, showConfirmation: true)
             Text("Ready review card after a failed send").font(.headline)
             WorkBoardObservedCard(id: task.id, column: .review, style: .classic, model: model)
         }.padding(24).frame(width: 420)
