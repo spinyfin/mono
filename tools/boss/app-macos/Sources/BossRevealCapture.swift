@@ -143,6 +143,10 @@ enum BossRevealCapture {
             BossMarkdownListCapture.start(path: path)
             return
         }
+        if state == "coordinator-chat-follow" || state == "coordinator-chat-scrolled-up" {
+            BossCoordinatorChatFollowCapture.start(path: path, scrollUp: state == "coordinator-chat-scrolled-up")
+            return
+        }
         if state == BossCoordinatorChatCapture.conversationStateName {
             BossCoordinatorChatCapture.start(path: path, scenario: .conversation)
             return

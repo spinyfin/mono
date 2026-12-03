@@ -532,6 +532,10 @@ final class CoordinatorChatModel: ObservableObject {
     /// the scroll view can follow the tail cleanly without comparing full arrays.
     @Published private(set) var scrollVersion: UInt64 = 0
 
+    /// Explicit sends re-pin the transcript even while reading older replies.
+    /// Echoes, reconnect retries and ordinary content updates must not do so.
+    @Published private(set) var sendScrollVersion: UInt64 = 0
+
     /// Coordinator message item ids belonging to an agent-initiated turn whose
     /// `TurnBoundary` has reported `origin == .peer`. Computed as items arrive
     /// so a peer turn's label appears once its origin lands at turn end (the origin
@@ -842,6 +846,7 @@ final class CoordinatorChatModel: ObservableObject {
             return false
         }
         sendLedger.bind(requestId: requestId, to: clientMessageId)
+        sendScrollVersion &+= 1
         publishOutgoing()
         return true
     }
@@ -859,6 +864,7 @@ final class CoordinatorChatModel: ObservableObject {
             publishOutgoing()
             return
         }
+        sendScrollVersion &+= 1
         transmit(message)
     }
 
