@@ -466,18 +466,12 @@ impl WorkerCompletionHandler {
     }
 
     /// The merge poller has seen `pr_url` open at `head_sha` with green
-    /// required checks and nothing in flight on it. For a family treated in
-    /// `review_guide_when_ready`, that is the moment its guide is generated;
-    /// anything else is a no-op (see
+    /// required checks and nothing in flight on it: the moment the PR's guide
+    /// is generated (see
     /// [`crate::review_guide_capture::enqueue_review_guide_when_ready`]).
     pub(crate) fn review_guide_ready_from_probe(&self, root_task_id: &str, pr_url: &str, head_sha: &str) {
-        if !crate::review_guide_capture::enqueue_review_guide_when_ready(
-            &self.work_db,
-            &self.feature_flags,
-            root_task_id,
-            pr_url,
-            head_sha,
-        ) {
+        if !crate::review_guide_capture::enqueue_review_guide_when_ready(&self.work_db, root_task_id, pr_url, head_sha)
+        {
             return;
         }
         let db = self.work_db.clone();

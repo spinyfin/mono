@@ -139,7 +139,7 @@ async fn review_guide_prompt_falls_back_when_comparison_is_missing() {
     );
     assert_eq!(composed.spawn_config.driver, REVIEW_GUIDE_DRIVER);
     assert_eq!(composed.spawn_config.model, "gpt-6-astra");
-    assert_eq!(composed.spawn_config.effort_value, Some("high"));
+    assert_eq!(composed.spawn_config.effort_value, Some("medium"));
     assert_eq!(
         worker_kind_for_execution(&ExecutionKind::PrReviewGuide),
         crate::worker_setup::WorkerKind::ReviewGuide
@@ -261,7 +261,7 @@ mod reviewer_pool_policy_tests {
             .execution_id("execution")
             .build();
 
-        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, false, false, None).unwrap();
+        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, false, None).unwrap();
         assert_eq!(config.driver, "codex");
         assert_eq!(config.model, "gpt-5.6-terra");
         assert_eq!(config.effort_level, Some(boss_protocol::EffortLevel::Medium));
@@ -306,7 +306,7 @@ mod supervisor_tier_tests {
 
     fn resolve(member: &ReviewBatchMember, treated: bool) -> crate::effort::SpawnConfig {
         let registry = crate::driver::DriverRegistry::default();
-        super::super::resolve_batch_reviewer_spawn(&registry, member, None, treated, false, None).unwrap()
+        super::super::resolve_batch_reviewer_spawn(&registry, member, None, treated, None).unwrap()
     }
 
     #[test]

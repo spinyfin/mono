@@ -253,9 +253,4 @@ impl ActiveProducts for EveryProductActive {
 pub trait SweepHost: ConflictHandling + DesignDetection + PopulationRequests + LoopPasses {
     /// Copy committed lifecycle observations into the host forensic log.
     fn emit_merge_intent_audit(&self, _work_db: &WorkDb) {}
-
-    /// Resolve the family's current treatment for post-merge admission.
-    fn slim_post_merge_review(&self, _cycle_root_id: &str) -> bool {
-        false
-    }
 }

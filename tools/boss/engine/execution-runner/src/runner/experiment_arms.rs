@@ -710,7 +710,7 @@ mod tests {
         flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
         flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         flags
-            .set(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT, true)
+            .set(crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT, true)
             .unwrap();
 
         let product = create_product(&db);
@@ -718,14 +718,14 @@ mod tests {
         let first = create_ready_chore_execution(&db, &root.id);
 
         // First launch on grok: claude_lean_environment records not_applicable,
-        // review_guide_when_ready (all drivers) still draws an arm.
+        // supervisor_standard_tier (all drivers) still draws an arm.
         let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "grok");
         assert_eq!(
             first_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
             Some(ExperimentArm::NotApplicable)
         );
         assert!(matches!(
-            first_arms.get(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT),
+            first_arms.get(crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT),
             Some(ExperimentArm::Treatment | ExperimentArm::Control)
         ));
         launch_on(&db, &first, "grok", &first_arms);
@@ -748,8 +748,8 @@ mod tests {
             Some(ExperimentArm::NotApplicable)
         );
         assert_eq!(
-            later_arms.get(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT),
-            first_arms.get(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT)
+            later_arms.get(crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT),
+            first_arms.get(crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT)
         );
 
         // Turning the experiment off and retrying keeps not_applicable.

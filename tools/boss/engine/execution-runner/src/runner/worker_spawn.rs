@@ -272,12 +272,8 @@ struct ReviewDiffFetchPlan {
     embed_in_post_merge_prompt: bool,
 }
 
-fn review_diff_fetch_plan(
-    pr_url: &str,
-    member_role: Option<ReviewBatchMemberRole>,
-    slim_post_merge: bool,
-) -> ReviewDiffFetchPlan {
-    let treated_post_merge = slim_post_merge && member_role == Some(ReviewBatchMemberRole::PostMergeReviewer);
+fn review_diff_fetch_plan(pr_url: &str, member_role: Option<ReviewBatchMemberRole>) -> ReviewDiffFetchPlan {
+    let is_post_merge = member_role == Some(ReviewBatchMemberRole::PostMergeReviewer);
     ReviewDiffFetchPlan {
         // Always fetch the PR diff rather than a single commit via
         // `repos/{repo}/commits/{sha}`. After merge, `gh pr diff` is stable and
@@ -285,8 +281,8 @@ fn review_diff_fetch_plan(
         // multi-commit rebase merges (whereas `commits/{merge_commit_oid}`
         // returns only the final rebased commit for a rebase merge).
         gh_args: vec!["pr".to_owned(), "diff".to_owned(), pr_url.to_owned()],
-        exclude_lockfiles: treated_post_merge,
-        embed_in_post_merge_prompt: treated_post_merge,
+        exclude_lockfiles: is_post_merge,
+        embed_in_post_merge_prompt: is_post_merge,
     }
 }
 
@@ -634,9 +630,8 @@ fn load_batch_leaf_reports(
 /// member row keeps the profile's model; the launch record carries the one that
 /// ran. This supervisor treatment never changes leaf reviewers.
 ///
-/// `slim_post_merge` is the `post_merge_review_slim` treatment, read from the
-/// same launch arm: a post-merge reviewer then runs at `medium` effort rather
-/// than the batch's persisted ordinary policy.
+/// Post-merge reviewers always run at `medium` effort rather than the batch's
+/// persisted ordinary policy.
 ///
 /// `codex_review_model` is present only for a treated Codex Light/Standard
 /// pre-merge leaf. It overrides the model without changing persisted effort.
@@ -645,7 +640,6 @@ fn resolve_batch_reviewer_spawn(
     member: &ReviewBatchMember,
     work_item_kind: Option<&TaskKind>,
     supervisor_standard_tier: bool,
-    slim_post_merge: bool,
     codex_review_model: Option<&str>,
 ) -> anyhow::Result<SpawnConfig> {
     let effort = member.provider_effort.parse::<EffortLevel>().map_err(|error| {
@@ -654,9 +648,7 @@ fn resolve_batch_reviewer_spawn(
             member.provider_effort
         )
     })?;
-    // Use the launch arm, including sticky retries and stopped experiments,
-    // rather than changing the batch's persisted ordinary policy.
-    let effort = if slim_post_merge && member.role == ReviewBatchMemberRole::PostMergeReviewer {
+    let effort = if member.role == ReviewBatchMemberRole::PostMergeReviewer {
         EffortLevel::Medium
     } else {
         effort
@@ -825,11 +817,6 @@ fn resolve_main_pool_spawn_config(
 /// configuration must fail the spawn (a retryable pre-start failure through
 /// the normal execution retry path) rather than quietly run at a different
 /// model/effort. See design "Generation and read-only enforcement".
-///
-/// Only the effort differs between the two profiles: a family treated in
-/// `review_guide_when_ready` runs at `EffortLevel::Small` (provider
-/// `"medium"`), because it is generated once, when the PR is ready, rather
-/// than on every new comparison.
 const REVIEW_GUIDE_MODEL: &str = "gpt-6-astra";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -839,24 +826,9 @@ struct ReviewGuideProfile {
 }
 
 const REVIEW_GUIDE_PROFILE: ReviewGuideProfile = ReviewGuideProfile {
-    effort: EffortLevel::Medium,
-    effort_value: "high",
-};
-
-const REVIEW_GUIDE_WHEN_READY_PROFILE: ReviewGuideProfile = ReviewGuideProfile {
     effort: EffortLevel::Small,
     effort_value: "medium",
 };
-
-/// The guide profile a launch runs under: the treated profile only when the
-/// execution's recorded arm set says its family is treated.
-fn review_guide_profile(experiment_arms: &crate::feature_flags::ExperimentArmSet) -> ReviewGuideProfile {
-    if experiment_arms.is_treated(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT) {
-        REVIEW_GUIDE_WHEN_READY_PROFILE
-    } else {
-        REVIEW_GUIDE_PROFILE
-    }
-}
 
 fn resolve_review_guide_spawn_config(
     registry: &crate::driver::DriverRegistry,
@@ -1200,7 +1172,6 @@ pub async fn compose_worker_spawn(
     } else {
         experiment_arms
     };
-    let slim_post_merge = experiment_arms.is_treated(crate::feature_flags::POST_MERGE_REVIEW_SLIM_EXPERIMENT);
     let blocking_waits = experiment_arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT);
     let terse_worker_output =
         experiment_arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT);
@@ -1450,8 +1421,7 @@ pub async fn compose_worker_spawn(
                     "pr_review execution: PR metadata fetch failed; reviewer will use URL-only prompt",
                 );
             }
-            let diff_plan =
-                review_diff_fetch_plan(pr_url, batch_member.as_ref().map(|member| member.role), slim_post_merge);
+            let diff_plan = review_diff_fetch_plan(pr_url, batch_member.as_ref().map(|member| member.role));
             let diff_args: Vec<&str> = diff_plan.gh_args.iter().map(String::as_str).collect();
             // For a single-reviewer delta re-review round, fetch only the
             // compare diff since `last_reviewed_sha` instead of the full PR
@@ -1792,7 +1762,7 @@ pub async fn compose_worker_spawn(
         None => prompt_text,
     };
     let mut spawn_config = if execution.kind == ExecutionKind::PrReviewGuide {
-        let config = resolve_review_guide_spawn_config(&registry, review_guide_profile(&experiment_arms))?;
+        let config = resolve_review_guide_spawn_config(&registry, REVIEW_GUIDE_PROFILE)?;
         if let Ok(Some(attempt)) = work_db.pr_review_guide_attempt_for_execution(&execution.id)
             && let Err(error) = work_db.record_pr_review_guide_attempt_spawn_config(
                 &attempt.id,
@@ -1816,7 +1786,6 @@ pub async fn compose_worker_spawn(
                 member,
                 work_item_kind,
                 supervisor_standard_tier,
-                slim_post_merge,
                 codex_review_sol::model_override(work_db, member, &experiment_arms)?,
             )?,
             None => match preliminary_main_pool_spawn {
@@ -1971,40 +1940,17 @@ fn prompt_with_boss_invocation(prompt: String, driver: &str, kind: &ExecutionKin
 
 #[cfg(test)]
 mod review_guide_profile_tests {
-    //! Review-guide spawn profile tests: the fixed Astra profile and the
-    //! `review_guide_when_ready` treated profile.
+    //! Review-guide spawn profile tests: the fixed Astra profile.
 
     use super::*;
 
     #[test]
-    fn resolve_review_guide_spawn_config_pins_codex_astra_high() {
-        let config = resolve_review_guide_spawn_config(
-            &crate::driver::DriverRegistry::default(),
-            review_guide_profile(&crate::feature_flags::ExperimentArmSet::new()),
-        )
-        .unwrap();
+    fn resolve_review_guide_spawn_config_pins_codex_astra_medium() {
+        let config =
+            resolve_review_guide_spawn_config(&crate::driver::DriverRegistry::default(), REVIEW_GUIDE_PROFILE).unwrap();
         assert_eq!(config.driver, REVIEW_GUIDE_DRIVER);
         assert_eq!(config.model, "gpt-6-astra");
-        assert_eq!(config.effort_value, Some("high"));
-    }
-
-    #[test]
-    fn a_family_treated_in_review_guide_when_ready_runs_its_guide_at_codex_medium() {
-        use crate::feature_flags::{ExperimentArm, ExperimentArmSet, REVIEW_GUIDE_WHEN_READY_EXPERIMENT};
-        let registry = crate::driver::DriverRegistry::default();
-        let arms = |arm| -> ExperimentArmSet { [(REVIEW_GUIDE_WHEN_READY_EXPERIMENT, arm)].into_iter().collect() };
-
-        let treated =
-            resolve_review_guide_spawn_config(&registry, review_guide_profile(&arms(ExperimentArm::Treatment)))
-                .unwrap();
-        assert_eq!(treated.driver, REVIEW_GUIDE_DRIVER);
-        assert_eq!(treated.model, "gpt-6-astra");
-        assert_eq!(treated.effort_value, Some("medium"));
-
-        for untreated in [ExperimentArm::Control, ExperimentArm::Stopped] {
-            let config = resolve_review_guide_spawn_config(&registry, review_guide_profile(&arms(untreated))).unwrap();
-            assert_eq!(config.effort_value, Some("high"), "{untreated:?} keeps today's effort");
-        }
+        assert_eq!(config.effort_value, Some("medium"));
     }
 
     #[test]
@@ -2030,14 +1976,8 @@ mod review_guide_profile_tests {
         assert!(error.contains("gpt-5.1"), "{error}");
 
         let mut wrong_effort = ok.clone();
-        wrong_effort.effort_value = Some("medium");
+        wrong_effort.effort_value = Some("high");
         let error = ensure_review_guide_profile(&wrong_effort, REVIEW_GUIDE_PROFILE)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("effort value"), "{error}");
-
-        // The treated profile refuses today's effort the same way.
-        let error = ensure_review_guide_profile(&ok, REVIEW_GUIDE_WHEN_READY_PROFILE)
             .unwrap_err()
             .to_string();
         assert!(error.contains("effort value"), "{error}");

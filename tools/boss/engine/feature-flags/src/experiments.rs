@@ -73,12 +73,11 @@ pub const CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT: &str = "claude_lean_environment_v2
 /// Splits [`CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT`] between half of families and all.
 pub const CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG: &str = "claude_lean_environment_v2_ab_split";
 
-/// Key of the review-guide experiment: generate one guide per PR when the PR
-/// is ready for a person or first opened, instead of on every new comparison.
+/// Historical key of the review-guide experiment. Adopted on 2026-12-03 as the
+/// unconditional default (one guide when the PR is ready or opened, at `small`
+/// effort). The key is never reused; launch records still carry it for
+/// historical reads.
 pub const REVIEW_GUIDE_WHEN_READY_EXPERIMENT: &str = "review_guide_when_ready";
-
-/// Splits [`REVIEW_GUIDE_WHEN_READY_EXPERIMENT`] between half of families and all.
-pub const REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG: &str = "review_guide_when_ready_ab_split";
 
 /// Key of the experiment that runs a treated family's review supervisor on the
 /// Balanced model tier whatever the batch's review profile.
@@ -114,10 +113,11 @@ pub const INVESTIGATION_ROUTING_EXPERIMENT: &str = "investigation_routing";
 /// Splits [`INVESTIGATION_ROUTING_EXPERIMENT`] between half of families and all.
 pub const INVESTIGATION_ROUTING_AB_SPLIT_FLAG: &str = "investigation_routing_ab_split";
 
-/// Slim the post-merge review and prevent recursive follow-up reviews.
+/// Historical key of the slim post-merge review experiment. Adopted on
+/// 2026-12-03 as the unconditional default (medium effort, embedded diff without
+/// lockfiles, and no recursive post-merge review of review-minted follow-ups).
+/// The key is never reused; launch records still carry it for historical reads.
 pub const POST_MERGE_REVIEW_SLIM_EXPERIMENT: &str = "post_merge_review_slim";
-/// Split slim post-merge reviews between half of families and all.
-pub const POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG: &str = "post_merge_review_slim_ab_split";
 
 /// Key of the revision severity bar experiment: a finding in one of the four
 /// always-on categories (regression, duplication, deferred scope, agent-isms)
@@ -349,17 +349,6 @@ macro_rules! central_experiments {
 }
 
 central_experiments! {
-    (30, ExperimentSpec {
-        key: REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
-        lane: None,
-        requires: &[],
-        splits: true,
-        focus: ExperimentFocus {
-            primary_stage: "review_guide",
-            applicable_drivers: ApplicableDrivers::All,
-            run_predicate: None,
-        },
-    }),
     (40, ExperimentSpec {
         key: DELTA_REREVIEW_EXPERIMENT,
         lane: Some(ExperimentLane::PreMergeReview),
@@ -425,17 +414,6 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "filed_work",
             applicable_drivers: ApplicableDrivers::Only(&["claude"]),
-            run_predicate: None,
-        },
-    }),
-    (90, ExperimentSpec {
-        key: POST_MERGE_REVIEW_SLIM_EXPERIMENT,
-        lane: Some(ExperimentLane::PostMergeReview),
-        requires: &["review_batch_fanout"],
-        splits: true,
-        focus: ExperimentFocus {
-            primary_stage: "post_merge_review",
-            applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
         },
     }),
@@ -561,6 +539,18 @@ pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
         on: "2026-12-03",
         outcome: RetiredExperimentOutcome::Restarted,
         successor: Some(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+    },
+    RetiredExperiment {
+        key: REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
+        on: "2026-12-03",
+        outcome: RetiredExperimentOutcome::Adopted,
+        successor: None,
+    },
+    RetiredExperiment {
+        key: POST_MERGE_REVIEW_SLIM_EXPERIMENT,
+        on: "2026-12-03",
+        outcome: RetiredExperimentOutcome::Adopted,
+        successor: None,
     },
 ];
 
@@ -1862,11 +1852,11 @@ mod tests {
     fn claude_lean_environment_runs_alongside_other_experiments() {
         let on = [
             TOKEN_EXPERIMENTS_FLAG,
-            REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
+            SUPERVISOR_STANDARD_TIER_EXPERIMENT,
             CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         ];
         let flag = |name: &str| on.contains(&name);
-        for key in [REVIEW_GUIDE_WHEN_READY_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT] {
+        for key in [SUPERVISOR_STANDARD_TIER_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT] {
             assert_eq!(
                 experiment_state(&EXPERIMENT_REGISTRY, key, &flag),
                 ExperimentState::All,
@@ -1874,22 +1864,28 @@ mod tests {
             );
         }
         let resolved = resolve_arms(&EXPERIMENT_REGISTRY, &flag, &|_| 0);
-        assert!(resolved.is_treated(REVIEW_GUIDE_WHEN_READY_EXPERIMENT));
+        assert!(resolved.is_treated(SUPERVISOR_STANDARD_TIER_EXPERIMENT));
         assert!(resolved.is_treated(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT));
         assert!(!resolved.is_treated(BATCHED_SEARCH_EXPERIMENT));
         assert!(!resolved.is_treated(WORKER_AUTOCOMPACT_EXPERIMENT));
+        assert!(!resolved.is_treated(REVIEW_GUIDE_WHEN_READY_EXPERIMENT));
+        assert!(!resolved.is_treated(POST_MERGE_REVIEW_SLIM_EXPERIMENT));
     }
 
     #[test]
-    fn review_guide_when_ready_has_no_lane_and_splits() {
-        let spec = EXPERIMENT_REGISTRY
-            .iter()
-            .find(|spec| spec.key == REVIEW_GUIDE_WHEN_READY_EXPERIMENT)
-            .expect("review_guide_when_ready is registered");
-        assert_eq!(spec.lane, None);
-        assert!(spec.requires.is_empty());
-        assert!(spec.splits);
-        assert_eq!(ab_split_flag_name(spec.key), REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG);
+    fn review_guide_when_ready_and_post_merge_review_slim_are_retired_as_adopted() {
+        for key in [REVIEW_GUIDE_WHEN_READY_EXPERIMENT, POST_MERGE_REVIEW_SLIM_EXPERIMENT] {
+            assert!(is_retired_experiment(key), "{key}");
+            let retired = retired_experiment(key).expect("retired");
+            assert_eq!(retired.on, "2026-12-03", "{key}");
+            assert_eq!(retired.outcome, RetiredExperimentOutcome::Adopted, "{key}");
+        }
+        assert!(
+            EXPERIMENT_REGISTRY
+                .iter()
+                .all(|spec| spec.lane != Some(ExperimentLane::PostMergeReview)),
+            "post_merge_review lane must be free after retiring post_merge_review_slim"
+        );
     }
 
     #[test]
@@ -1992,29 +1988,6 @@ mod tests {
     }
 
     #[test]
-    fn slim_post_merge_requires_fanout_and_honours_split_and_stop() {
-        let (_tmp, store) = store();
-        let key = POST_MERGE_REVIEW_SLIM_EXPERIMENT;
-        let spec = EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).unwrap();
-        assert_eq!(spec.lane, Some(ExperimentLane::PostMergeReview));
-        store.set(key, true).unwrap();
-        assert_eq!(store.experiment_state(key), ExperimentState::Off);
-        store.set("review_batch_fanout", true).unwrap();
-        assert_eq!(
-            store.resolve_experiment_arms(|_| 0).get(key),
-            Some(ExperimentArm::Treatment)
-        );
-        assert_eq!(
-            store.resolve_experiment_arms(|_| 99).get(key),
-            Some(ExperimentArm::Control)
-        );
-        store.set(POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG, false).unwrap();
-        assert!(store.resolve_experiment_arms(|_| 99).is_treated(key));
-        store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
-        assert_eq!(store.experiment_state(key), ExperimentState::Off);
-    }
-
-    #[test]
     fn the_store_ships_every_experiment_inert() {
         let (_tmp, store) = store();
         assert_eq!(
@@ -2084,35 +2057,6 @@ mod tests {
             "laneless experiments do not appear on the coordinator arm set"
         );
         assert_eq!(store.resolve_coordinator_experiment_arms().encode(), "{}");
-    }
-
-    #[test]
-    fn review_guide_when_ready_honours_split_and_stop() {
-        let (_tmp, store) = store();
-        store.set(REVIEW_GUIDE_WHEN_READY_EXPERIMENT, true).unwrap();
-        assert_eq!(
-            store.experiment_state(REVIEW_GUIDE_WHEN_READY_EXPERIMENT),
-            ExperimentState::Split
-        );
-        assert!(
-            store
-                .resolve_experiment_arms(|_| 10)
-                .is_treated(REVIEW_GUIDE_WHEN_READY_EXPERIMENT)
-        );
-        assert!(
-            !store
-                .resolve_experiment_arms(|_| 90)
-                .is_treated(REVIEW_GUIDE_WHEN_READY_EXPERIMENT)
-        );
-
-        store.set(REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, false).unwrap();
-        assert_eq!(
-            store.experiment_state(REVIEW_GUIDE_WHEN_READY_EXPERIMENT),
-            ExperimentState::All
-        );
-
-        store.set(REVIEW_GUIDE_WHEN_READY_EXPERIMENT, false).unwrap();
-        assert!(store.resolve_experiment_arms(|_| 10).is_empty());
     }
 
     #[test]
@@ -2357,14 +2301,12 @@ mod tests {
     #[test]
     fn every_registered_experiment_declares_expected_applicable_drivers() {
         let expected: &[(&str, ApplicableDrivers)] = &[
-            (REVIEW_GUIDE_WHEN_READY_EXPERIMENT, ApplicableDrivers::All),
             (DELTA_REREVIEW_EXPERIMENT, ApplicableDrivers::All),
             (CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ApplicableDrivers::Only(&["claude"])),
             (SUPERVISOR_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
             (CODEX_REVIEW_SOL_EXPERIMENT, ApplicableDrivers::All),
             (CI_FIX_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
             (INVESTIGATION_ROUTING_EXPERIMENT, ApplicableDrivers::Only(&["claude"])),
-            (POST_MERGE_REVIEW_SLIM_EXPERIMENT, ApplicableDrivers::All),
             (REVISION_GATE_BAR_EXPERIMENT, ApplicableDrivers::All),
             (MIN_REVIEW_CHANGED_LINES_EXPERIMENT, ApplicableDrivers::All),
             (BLOCKING_WAITS_EXPERIMENT, ApplicableDrivers::Only(&["claude", "codex"])),
@@ -2415,7 +2357,7 @@ mod tests {
     fn driver_scoped_resolution_records_not_applicable_without_drawing_an_arm() {
         let (_tmp, store) = store();
         store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-        store.set(REVIEW_GUIDE_WHEN_READY_EXPERIMENT, true).unwrap();
+        store.set(SUPERVISOR_STANDARD_TIER_EXPERIMENT, true).unwrap();
         store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
         // Also test a split-off (All) driver-scoped experiment on an inapplicable driver.
         store.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
@@ -2443,7 +2385,7 @@ mod tests {
         );
         assert!(!grok_arms.is_treated(INVESTIGATION_ROUTING_EXPERIMENT));
         assert_eq!(
-            grok_arms.get(REVIEW_GUIDE_WHEN_READY_EXPERIMENT),
+            grok_arms.get(SUPERVISOR_STANDARD_TIER_EXPERIMENT),
             Some(ExperimentArm::Treatment),
             "all-driver experiment still enrols grok"
         );

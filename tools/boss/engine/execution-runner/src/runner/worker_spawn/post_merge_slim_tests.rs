@@ -1,8 +1,7 @@
-//! Tests for the slim post-merge review experiment: reviewer effort and the
-//! diff fetch plan.
+//! Tests for post-merge review reviewer effort and diff fetch plan.
 
 #[test]
-fn slim_effort_changes_only_the_post_merge_reviewer() {
+fn post_merge_effort_changes_only_the_post_merge_reviewer() {
     use boss_protocol::{EffortLevel, ReviewBatchMemberRole};
     let registry = crate::driver::DriverRegistry::default();
     for role in [
@@ -23,21 +22,23 @@ fn slim_effort_changes_only_the_post_merge_reviewer() {
             .updated_at("1")
             .execution_id("execution")
             .build();
-        for treated in [false, true] {
-            let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, false, treated, None).unwrap();
-            let slim = treated && role == ReviewBatchMemberRole::PostMergeReviewer;
-            assert_eq!(
-                config.effort_level,
-                Some(if slim { EffortLevel::Medium } else { EffortLevel::Large })
-            );
-            assert_eq!(config.effort_value, Some(if slim { "high" } else { "xhigh" }));
-            assert_eq!(config.model, "opus");
-        }
+        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, false, None).unwrap();
+        let post_merge = role == ReviewBatchMemberRole::PostMergeReviewer;
+        assert_eq!(
+            config.effort_level,
+            Some(if post_merge {
+                EffortLevel::Medium
+            } else {
+                EffortLevel::Large
+            })
+        );
+        assert_eq!(config.effort_value, Some(if post_merge { "high" } else { "xhigh" }));
+        assert_eq!(config.model, "opus");
     }
 }
 
 #[test]
-fn review_diff_fetch_plan_enables_lockfile_filter_and_embed_only_for_treated_post_merge() {
+fn review_diff_fetch_plan_enables_lockfile_filter_and_embed_only_for_post_merge() {
     use boss_protocol::ReviewBatchMemberRole;
     let pr_url = "https://github.com/org/repo/pull/99";
     for role in [
@@ -47,28 +48,16 @@ fn review_diff_fetch_plan_enables_lockfile_filter_and_embed_only_for_treated_pos
         Some(ReviewBatchMemberRole::Supervisor),
         Some(ReviewBatchMemberRole::PostMergeReviewer),
     ] {
-        for treated in [false, true] {
-            let plan = super::review_diff_fetch_plan(pr_url, role, treated);
-            let expected_treated_post_merge = treated && role == Some(ReviewBatchMemberRole::PostMergeReviewer);
-            assert_eq!(
-                plan.gh_args,
-                vec!["pr", "diff", pr_url],
-                "role={role:?}, treated={treated}"
-            );
-            assert_eq!(
-                plan.exclude_lockfiles, expected_treated_post_merge,
-                "role={role:?}, treated={treated}"
-            );
-            assert_eq!(
-                plan.embed_in_post_merge_prompt, expected_treated_post_merge,
-                "role={role:?}, treated={treated}"
-            );
-        }
+        let plan = super::review_diff_fetch_plan(pr_url, role);
+        let expected_post_merge = role == Some(ReviewBatchMemberRole::PostMergeReviewer);
+        assert_eq!(plan.gh_args, vec!["pr", "diff", pr_url], "role={role:?}");
+        assert_eq!(plan.exclude_lockfiles, expected_post_merge, "role={role:?}");
+        assert_eq!(plan.embed_in_post_merge_prompt, expected_post_merge, "role={role:?}");
     }
 }
 
 #[test]
-fn treated_post_merge_diff_embedding_covers_rebase_squash_and_merge_commit_pr_diffs() {
+fn post_merge_diff_embedding_covers_rebase_squash_and_merge_commit_pr_diffs() {
     use boss_protocol::{ReviewBatchMemberRole, ReviewBatchPhase};
     let pr_url = "https://github.com/org/repo/pull/101";
     let destination = crate::pr_review::ReviewerReportDestination::builder()
@@ -84,13 +73,10 @@ fn treated_post_merge_diff_embedding_covers_rebase_squash_and_merge_commit_pr_di
         .build();
     let lock = "diff --git a/Cargo.lock b/Cargo.lock\n-old\n+new\n";
 
-    let treated_plan = super::review_diff_fetch_plan(pr_url, Some(ReviewBatchMemberRole::PostMergeReviewer), true);
-    let control_plan = super::review_diff_fetch_plan(pr_url, Some(ReviewBatchMemberRole::PostMergeReviewer), false);
-    assert_eq!(treated_plan.gh_args, vec!["pr", "diff", pr_url]);
-    assert!(treated_plan.exclude_lockfiles);
-    assert!(treated_plan.embed_in_post_merge_prompt);
-    assert!(!control_plan.exclude_lockfiles);
-    assert!(!control_plan.embed_in_post_merge_prompt);
+    let plan = super::review_diff_fetch_plan(pr_url, Some(ReviewBatchMemberRole::PostMergeReviewer));
+    assert_eq!(plan.gh_args, vec!["pr", "diff", pr_url]);
+    assert!(plan.exclude_lockfiles);
+    assert!(plan.embed_in_post_merge_prompt);
 
     // Two-commit rebase merge touching different files: `gh pr diff`
     // returns both commits' files, unlike `repos/{repo}/commits/{sha}`
@@ -100,31 +86,26 @@ fn treated_post_merge_diff_embedding_covers_rebase_squash_and_merge_commit_pr_di
     let two_commit_rebase_diff = format!("{commit_1_diff}{commit_2_diff}{lock}");
 
     // Under the cap: both files are embedded and the lockfile is stripped.
-    let embedded_rebase =
-        crate::pr_review::bounded_review_diff(&two_commit_rebase_diff, 4, treated_plan.exclude_lockfiles)
-            .expect("combined two-commit rebase diff without lockfile fits cap of 4 lines");
+    let embedded_rebase = crate::pr_review::bounded_review_diff(&two_commit_rebase_diff, 4, plan.exclude_lockfiles)
+        .expect("combined two-commit rebase diff without lockfile fits cap of 4 lines");
     assert!(embedded_rebase.contains("src/first.rs"));
     assert!(embedded_rebase.contains("src/second.rs"));
     assert!(!embedded_rebase.contains("Cargo.lock"));
-    let treated_prompt = crate::pr_review::render_post_merge_reviewer_initial_prompt(
+    let prompt = crate::pr_review::render_post_merge_reviewer_initial_prompt(
         &brief,
         &destination,
         crate::pr_review::ReviewScope::Code,
         "org/repo",
-        treated_plan
-            .embed_in_post_merge_prompt
-            .then_some(embedded_rebase.as_str()),
+        plan.embed_in_post_merge_prompt.then_some(embedded_rebase.as_str()),
     );
-    assert!(treated_prompt.contains("## Embedded diff"));
-    assert!(treated_prompt.contains("src/first.rs"));
-    assert!(treated_prompt.contains("src/second.rs"));
+    assert!(prompt.contains("## Embedded diff"));
+    assert!(prompt.contains("src/first.rs"));
+    assert!(prompt.contains("src/second.rs"));
 
     // Over the cap (cap=2 would fit commit 2 alone, but NOT the full
     // two-commit rebase PR): must fall back to reviewer fetch instead of
     // embedding an incomplete diff.
-    assert!(
-        crate::pr_review::bounded_review_diff(&two_commit_rebase_diff, 2, treated_plan.exclude_lockfiles).is_none()
-    );
+    assert!(crate::pr_review::bounded_review_diff(&two_commit_rebase_diff, 2, plan.exclude_lockfiles).is_none());
     let fallback_prompt = crate::pr_review::render_post_merge_reviewer_initial_prompt(
         &brief,
         &destination,
@@ -149,24 +130,11 @@ fn treated_post_merge_diff_embedding_covers_rebase_squash_and_merge_commit_pr_di
             vec!["src/left.rs", "src/right.rs"],
         ),
     ] {
-        let embedded = crate::pr_review::bounded_review_diff(diff, 10, treated_plan.exclude_lockfiles)
+        let embedded = crate::pr_review::bounded_review_diff(diff, 10, plan.exclude_lockfiles)
             .unwrap_or_else(|| panic!("{label} diff should embed"));
         for file in expected_files {
             assert!(embedded.contains(file), "{label}: missing {file}");
         }
         assert!(!embedded.contains("Cargo.lock"), "{label}: lockfile must be excluded");
     }
-
-    // Control post-merge never embeds into the post-merge prompt.
-    let control_prompt = crate::pr_review::render_post_merge_reviewer_initial_prompt(
-        &brief,
-        &destination,
-        crate::pr_review::ReviewScope::Code,
-        "org/repo",
-        control_plan
-            .embed_in_post_merge_prompt
-            .then_some(embedded_rebase.as_str()),
-    );
-    assert!(control_prompt.contains("1. Get the PR description and diff"));
-    assert!(!control_prompt.contains("## Embedded diff"));
 }

@@ -21,10 +21,10 @@ use boss_pr_review_sources::{
 };
 use boss_protocol::{ExecutionKind, ExecutionStatus};
 
-use crate::feature_flags::{ExperimentArm, FeatureFlagsStore, REVIEW_GUIDE_WHEN_READY_EXPERIMENT, assign_arm};
-use crate::work::{
-    PrReviewGuideSourceCapture, PrSourceCapturePersistOutcome, PrSourceCaptureTrigger, WorkDb, experiment_bucket,
-};
+use crate::feature_flags::FeatureFlagsStore;
+#[cfg(test)]
+use crate::work::PrReviewGuideSourceCapture;
+use crate::work::{PrSourceCapturePersistOutcome, PrSourceCaptureTrigger, WorkDb};
 
 type SourcePacketFuture = Pin<Box<dyn Future<Output = Result<SourcePacket>> + Send>>;
 pub type PacketCollectFn = Arc<
@@ -323,7 +323,7 @@ pub fn reconcile_review_guide_source_for_execution_with_collector(
 
 pub fn reconcile_review_guide_source_with_collector(
     work_db: Arc<WorkDb>,
-    feature_flags: Arc<FeatureFlagsStore>,
+    _feature_flags: Arc<FeatureFlagsStore>,
     request: SourceCaptureRequest,
     collector: SourcePacketCollector,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -570,27 +570,6 @@ pub fn reconcile_review_guide_source_with_collector(
                     ) {
                         Ok(Some(guard)) => guard,
                         Ok(None) => {
-                            // A poll can capture this head before completion. Recover a
-                            // missing enqueue without retrying a failed or completed job.
-                            match work_db.get_latest_pr_review_guide_source_capture(&root_task_id) {
-                                Ok(Some(capture))
-                                    if capture.packet.canonical_pr_url == pr_url
-                                        && capture.packet.head_sha == rest_identity.head_sha =>
-                                {
-                                    enqueue_review_guide_generation(&work_db, &feature_flags, &capture);
-                                }
-                                Ok(_) => {}
-                                Err(error) => {
-                                    record_capture_failure(
-                                        &work_db,
-                                        &root_task_id,
-                                        &pr_url,
-                                        observation_sequence,
-                                        error,
-                                    );
-                                    return;
-                                }
-                            }
                             if let Some(probe) = &observed
                                 && let Err(error) = work_db.remember_pr_review_guide_probe(
                                     &pr_url,
@@ -617,7 +596,6 @@ pub fn reconcile_review_guide_source_with_collector(
                 apply_capture_result(
                     CapturePersistContext {
                         work_db: &work_db,
-                        feature_flags: &feature_flags,
                         root_task_id: &root_task_id,
                         pr_url: &pr_url,
                     },
@@ -633,7 +611,6 @@ pub fn reconcile_review_guide_source_with_collector(
                         apply_capture_result(
                             CapturePersistContext {
                                 work_db: &work_db,
-                                feature_flags: &feature_flags,
                                 root_task_id: &root_task_id,
                                 pr_url: &pr_url,
                             },
@@ -657,84 +634,14 @@ pub fn reconcile_review_guide_source_with_collector(
 /// and dropped rather than propagated, matching every other outcome in this
 /// reconciler. An explicit retry can recover a missed enqueue;
 /// reconcile recovers only attempts that were durably created.
+/// Generate the guide for a PR the merge poller has just observed ready for a
+/// person: required checks green on `head_sha`, and no live review batch,
+/// review or revision in the family. Returns whether an attempt was admitted.
 ///
-/// Admission is series-scoped: at most one non-terminal attempt is allowed
-/// per series. A duplicate observation of the same comparison is a no-op;
-/// a newer comparison cancels the obsolete attempt (and its execution)
-/// before the replacement is created.
-fn enqueue_review_guide_generation(
-    work_db: &WorkDb,
-    feature_flags: &FeatureFlagsStore,
-    capture: &PrReviewGuideSourceCapture,
-) {
-    // A treated family gets its guide when the PR is ready for a person or
-    // when someone opens it, not on every new comparison.
-    if review_guide_when_ready_arm(work_db, feature_flags, &capture.root_task_id) == Some(ExperimentArm::Treatment) {
-        tracing::debug!(
-            root_task_id = %capture.root_task_id,
-            comparison_id = %capture.comparison_id,
-            "review-guide generation: not enqueued on capture; the family generates when its PR is ready or opened",
-        );
-        return;
-    }
-    admit_review_guide_generation(work_db, capture);
-}
-
-/// The arm `root_task_id`'s PR family draws in `review_guide_when_ready` right
-/// now, or `None` when the experiment is not running or the family cannot be
-/// resolved (which leaves today's behaviour in force).
-///
-/// The same family id and key the launch record uses
-/// (`experiment_family_root`), so this decision and the arm recorded on the
-/// guide's execution agree for as long as the flags stay put.
-pub fn review_guide_when_ready_arm(
-    work_db: &WorkDb,
-    feature_flags: &FeatureFlagsStore,
-    root_task_id: &str,
-) -> Option<ExperimentArm> {
-    let state = feature_flags.experiment_state(REVIEW_GUIDE_WHEN_READY_EXPERIMENT);
-    if !state.is_running() {
-        return None;
-    }
-    let family = match work_db
-        .connect()
-        .and_then(|conn| crate::work::chain_root(&conn, root_task_id))
-    {
-        Ok(family) => family,
-        Err(error) => {
-            tracing::warn!(
-                root_task_id,
-                ?error,
-                "review_guide_when_ready: could not resolve the PR family; treating it as untouched",
-            );
-            return None;
-        }
-    };
-    assign_arm(state, experiment_bucket(&family, REVIEW_GUIDE_WHEN_READY_EXPERIMENT))
-}
-
-/// Generate the guide for a treated family whose PR the merge poller has just
-/// observed ready for a person: required checks green on `head_sha`, and no
-/// live review batch, review or revision in the family. Returns whether an
-/// attempt was admitted.
-///
-/// Cheap while the experiment is off (flags only) and in steady state (one
-/// indexed read once the head has been tried), because the poller asks on every
-/// pass. A comparison that already has any attempt is left alone, so a failed
-/// guide is not relaunched each pass.
-pub fn enqueue_review_guide_when_ready(
-    work_db: &WorkDb,
-    feature_flags: &FeatureFlagsStore,
-    root_task_id: &str,
-    pr_url: &str,
-    head_sha: &str,
-) -> bool {
-    if !feature_flags
-        .experiment_state(REVIEW_GUIDE_WHEN_READY_EXPERIMENT)
-        .is_running()
-    {
-        return false;
-    }
+/// Cheap in steady state (one indexed read once the head has been tried),
+/// because the poller asks on every pass. A comparison that already has any
+/// attempt is left alone, so a failed guide is not relaunched each pass.
+pub fn enqueue_review_guide_when_ready(work_db: &WorkDb, root_task_id: &str, pr_url: &str, head_sha: &str) -> bool {
     let (series_id, comparison_id) =
         match work_db.review_guide_untried_comparison_at_head(root_task_id, pr_url, head_sha) {
             Ok(Some(untried)) => untried,
@@ -749,9 +656,6 @@ pub fn enqueue_review_guide_when_ready(
                 return false;
             }
         };
-    if review_guide_when_ready_arm(work_db, feature_flags, root_task_id) != Some(ExperimentArm::Treatment) {
-        return false;
-    }
     match work_db.review_guide_family_is_quiet(root_task_id) {
         Ok(true) => {}
         Ok(false) => return false,
@@ -774,6 +678,7 @@ pub fn enqueue_review_guide_when_ready(
     admit_review_guide_generation_for(work_db, root_task_id, &series_id, &comparison_id)
 }
 
+#[cfg(test)]
 fn admit_review_guide_generation(work_db: &WorkDb, capture: &PrReviewGuideSourceCapture) {
     admit_review_guide_generation_for(
         work_db,
@@ -847,7 +752,6 @@ fn admit_review_guide_generation_for(
 
 struct CapturePersistContext<'a> {
     work_db: &'a WorkDb,
-    feature_flags: &'a FeatureFlagsStore,
     root_task_id: &'a str,
     pr_url: &'a str,
 }
@@ -861,7 +765,6 @@ fn apply_capture_result(
 ) {
     let CapturePersistContext {
         work_db,
-        feature_flags,
         root_task_id,
         pr_url,
     } = ctx;
@@ -877,7 +780,6 @@ fn apply_capture_result(
                         complete = capture.complete,
                         "review-guide source capture: stored immutable comparison packet",
                     );
-                    enqueue_review_guide_generation(work_db, feature_flags, &capture);
                 }
                 Ok(PrSourceCapturePersistOutcome::Existing(capture)) => tracing::debug!(
                     root_task_id,

@@ -1,7 +1,6 @@
 //! Open-to-publication guardrail. Pending opens live only until their attempt
 //! terminates; attempt and comparison identity prevent later guides satisfying
 //! an open for a different source comparison.
-use boss_feature_flags::ExperimentArm;
 use boss_work_db::PrReviewGuideAttempt;
 use std::{
     collections::HashMap,
@@ -9,26 +8,21 @@ use std::{
     time::Instant,
 };
 
-type PendingOpens = HashMap<(String, String), Vec<(Instant, Option<ExperimentArm>)>>;
+type PendingOpens = HashMap<(String, String), Vec<Instant>>;
 
 #[derive(Clone, Default)]
 pub(crate) struct ReviewGuideWaits(Arc<Mutex<PendingOpens>>);
 
 impl crate::WorkerCompletionHandler {
     /// Register each person-open separately, including coalesced requests.
-    pub fn record_review_guide_wait(
-        &self,
-        attempt: &PrReviewGuideAttempt,
-        opened_at: Instant,
-        arm: Option<ExperimentArm>,
-    ) {
+    pub fn record_review_guide_wait(&self, attempt: &PrReviewGuideAttempt, opened_at: Instant) {
         self.review_guide_waits
             .0
             .lock()
             .unwrap()
             .entry((attempt.id.clone(), attempt.comparison_id.clone()))
             .or_default()
-            .push((opened_at, arm));
+            .push(opened_at);
         // Publication can race admission on another runtime thread. Recheck
         // after insertion so a finalizer that already ran cannot strand a wait.
         if let Ok(Some(stored)) = self.work_db.get_pr_review_guide_attempt(&attempt.id) {
@@ -52,16 +46,9 @@ impl crate::WorkerCompletionHandler {
         if !published {
             return;
         }
-        for (opened_at, arm) in opens {
+        for opened_at in opens {
             let elapsed = opened_at.elapsed();
             observe(&self.metrics, "review_guide.open_to_guide", elapsed);
-            if let Some(arm) = arm {
-                observe(
-                    &self.metrics,
-                    &format!("review_guide.open_to_guide.{}", arm.as_str()),
-                    elapsed,
-                );
-            }
         }
     }
 }
