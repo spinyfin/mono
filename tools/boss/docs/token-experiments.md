@@ -378,8 +378,8 @@ To run it: switch `min_review_changed_lines` on (a half-and-half split starts), 
 
 ## Adding an experiment
 
-1. Add a registry entry to `EXPERIMENTS` in `tools/boss/engine/feature-flags/src/experiments.rs`: key, lane, required flags, whether it splits, and its `primary_stage` (the pipeline stage it is expected to move; a test checks the name is a real stage). Registration order is lane priority.
-2. Register its flags in `REGISTRY` in `tools/boss/engine/feature-flags/src/lib.rs`, category `experiments`: `<key>` off by default and, when it splits, `<key>_ab_split` on by default. A test fails if the two registries disagree.
+1. Create `tools/boss/engine/feature-flags/src/flags/<key>.rs` following the [per-file experiment procedure](../engine/feature-flags/README.md#adding-a-flag). Declare `EXPERIMENT` and `EXPERIMENT_PRIORITY`, including the key, lane, required flags, whether it splits, and `primary_stage` (a known pipeline stage checked by usage-report tests). Explicit priority determines lane precedence, with ties broken by key; source position does not.
+2. Declare its `SPEC` and/or `COMPANIONS` in that same file, category `experiments`: `<key>` off by default and, when it splits, `<key>_ab_split` on by default. The build merges these into the registries automatically, and a test fails if the two registries disagree. Publish key constants in the same file for consumers to import through `boss_feature_flags::flags::<key>`.
 3. Read the arm where the behaviour is decided. A prompt or launch change reads it from the arm set the runner resolved before composing, and turns it into a plain option, so the composer and the drivers never see an experiment key. A policy decision (skip a review, admit a post-merge review) resolves the family's arm with the same function and the same family id.
 4. Add a section to this page: what it changes, how its effect is read, its guardrail, and when to stop it early. Say in the pull request that it ships inert and which flag makes it live.
 

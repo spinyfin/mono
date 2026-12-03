@@ -1288,7 +1288,7 @@ mod tests {
         assert_eq!(retired_keys.len(), retired_before);
         for retired in RETIRED_EXPERIMENTS {
             assert!(
-                EXPERIMENTS.iter().all(|spec| spec.key != retired.key),
+                EXPERIMENT_REGISTRY.iter().all(|spec| spec.key != retired.key),
                 "retired key {} must not remain registered",
                 retired.key
             );
@@ -1298,14 +1298,16 @@ mod tests {
     #[test]
     fn batched_search_is_retired_and_does_not_hold_worker_prompt() {
         assert_eq!(ExperimentLane::WorkerPrompt.as_str(), "worker_prompt");
-        let holders: Vec<&str> = EXPERIMENTS
+        let holders: Vec<&str> = EXPERIMENT_REGISTRY
             .iter()
             .filter(|spec| spec.lane == Some(ExperimentLane::WorkerPrompt))
             .map(|spec| spec.key)
             .collect();
         assert_eq!(holders, [BLOCKING_WAITS_EXPERIMENT, TERSE_WORKER_OUTPUT_EXPERIMENT]);
         assert!(
-            !EXPERIMENTS.iter().any(|spec| spec.key == BATCHED_SEARCH_EXPERIMENT),
+            !EXPERIMENT_REGISTRY
+                .iter()
+                .any(|spec| spec.key == BATCHED_SEARCH_EXPERIMENT),
             "batched_search must not remain registered"
         );
         assert!(is_retired_experiment(BATCHED_SEARCH_EXPERIMENT));
@@ -1313,11 +1315,11 @@ mod tests {
         assert_eq!(retired.on, "2026-12-01");
         assert_eq!(retired.outcome, RetiredExperimentOutcome::Dropped);
         assert_eq!(
-            experiment_state(EXPERIMENTS, BATCHED_SEARCH_EXPERIMENT, &|_| true),
+            experiment_state(&EXPERIMENT_REGISTRY, BATCHED_SEARCH_EXPERIMENT, &|_| true),
             ExperimentState::Off
         );
         assert!(
-            list_experiments(EXPERIMENTS, &|_| true)
+            list_experiments(&EXPERIMENT_REGISTRY, &|_| true)
                 .iter()
                 .all(|listing| listing.key != BATCHED_SEARCH_EXPERIMENT)
         );
