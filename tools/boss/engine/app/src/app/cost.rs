@@ -1117,11 +1117,9 @@ mod tests {
             "new-placement families are not enrolled in the old key"
         );
         assert!(
-            old.outcomes
-                .notes
-                .iter()
-                .any(|note| note.contains("`terse_worker_output` was dropped on 2026-12-02")
-                    && note.contains("`terse_worker_output_instructions`")),
+            old.outcomes.notes.iter().any(|note| note
+                .contains("`terse_worker_output` was closed on 2026-12-02 and restarted under a new key")
+                && note.contains("`terse_worker_output_instructions`")),
             "{:?}",
             old.outcomes.notes
         );
@@ -1140,7 +1138,10 @@ mod tests {
             "old-placement families are not enrolled in the new key"
         );
         assert!(
-            new.outcomes.notes.iter().all(|note| !note.contains("was dropped")),
+            new.outcomes
+                .notes
+                .iter()
+                .all(|note| !note.contains("was closed") && !note.contains("was dropped")),
             "{:?}",
             new.outcomes.notes
         );
