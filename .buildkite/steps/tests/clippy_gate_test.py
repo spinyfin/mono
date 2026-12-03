@@ -9,19 +9,29 @@ import unittest
 
 
 REAL_BAZEL_STUB = r'''#!/bin/bash
-# Models the real binary: query-safe flags only, labels on stdout, noise on stderr.
+# Models the real binary: query rejects build-only configs; cquery accepts them.
+# Labels on stdout, progress/warning noise on stderr (and a decoy stdout line).
 printf '%s\n' "$*" >> "$QUERIES"
 echo 'Loading: 0 packages loaded' >&2
 echo '//stderr-noise-target' >&2
 echo 'INFO: Empty results, so nothing will be built.' >&2
+cmd=""
 for arg in "$@"; do
   case "$arg" in
-    --compilation_mode=*|--config=ci-strip)
-      echo "ERROR: unrecognized option: $arg" >&2
-      exit 2
-      ;;
+    query|cquery|build|test|info) cmd="$arg" ;;
   esac
 done
+if [[ "$cmd" == query ]]; then
+  for arg in "$@"; do
+    case "$arg" in
+      --compilation_mode=*|--config=ci-strip|--config=ci-remote)
+        echo "ERROR: Config value '${arg#--config=}' is not defined in any .rc file" >&2
+        echo "ERROR: unrecognized option: $arg" >&2
+        exit 2
+        ;;
+    esac
+  done
+fi
 echo //tools/boss/engine/core:tmux_recovery_integration_test
 echo 'not-a-label progress line'
 '''
@@ -73,10 +83,11 @@ bazel_verify_only() {
                             TEST_STATUS=str(test_status),
                             CI_REAL_BAZEL=str(real_bazel),
                             CI_BAZEL_STARTUP_FLAGS='--max_idle_secs=1',
-                            # Query-safe set. CI_BAZEL_FLAGS below includes the
-                            # build-only flags the wrapper would have appended.
-                            REPOBIN_BAZEL_FLAGS='--config=ci-linux',
-                            CI_BAZEL_FLAGS='--config=ci-linux --config=ci-strip --compilation_mode=fastbuild',
+                            # REPOBIN_BAZEL_FLAGS is query-oriented but still
+                            # carries --config=ci-remote when the step executes
+                            # remotely; query rejects that build config.
+                            REPOBIN_BAZEL_FLAGS='--config=ci-linux --config=ci-remote',
+                            CI_BAZEL_FLAGS='--config=ci-linux --config=ci-remote --config=ci-strip --compilation_mode=fastbuild',
                         )
                         result = subprocess.run(['bash', str(root / name)], cwd=root,
                                                 env=env, capture_output=True, text=True)
@@ -107,11 +118,14 @@ bazel_verify_only() {
                             # Manual-tagged Rust targets are linted, not built by default.
                             query = queries.read_text()
                             self.assertNotIn('WRAPPER', query)
+                            self.assertIn('cquery', query)
+                            self.assertNotIn(' query ', f' {query} ')
                             self.assertIn('--max_idle_secs=1', query)
                             self.assertIn('--config=ci-linux', query)
-                            self.assertIn('--output=label', query)
-                            self.assertNotIn('--compilation_mode', query)
-                            self.assertNotIn('--config=ci-strip', query)
+                            self.assertIn('--config=ci-remote', query)
+                            self.assertIn('--config=ci-strip', query)
+                            self.assertIn('--compilation_mode=fastbuild', query)
+                            self.assertIn('--output=starlark', query)
                             self.assertIn("attr(tags, '\\bmanual\\b'", query)
                             self.assertIn('rust_', query)
                             self.assertIn('Loading: 0 packages loaded', result.stderr)

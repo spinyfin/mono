@@ -19,12 +19,14 @@ clippy_manual_targets() {
     scope+=" except ${pattern#-}"
   done
 
-  # `query` does not register --compilation_mode or build-only configs such as
-  # --config=ci-strip. Those live in CI_BAZEL_FLAGS after ci-env.sh appends
-  # step flags (CI_BAZEL_VERIFY_ONLY=1). The bazel() wrapper also merges
-  # stderr into stdout, so a captured query would treat progress/warning text
-  # as labels. Call the real binary with query-safe flags (REPOBIN_BAZEL_FLAGS)
-  # and keep stderr on the step log.
+  # `query` does not register --compilation_mode or build-only configs
+  # (--config=ci-strip, --config=ci-remote). CI_BAZEL_FLAGS carries those after
+  # ci-env.sh appends step flags, and REPOBIN_BAZEL_FLAGS still includes
+  # --config=ci-remote when the step executes remotely. Use `cquery` with the
+  # step's own flags so the config is valid and the just-finished Clippy build's
+  # analysis cache is reused. The bazel() wrapper merges stderr into stdout, so
+  # a captured invocation would treat progress/warning text as labels: call the
+  # real binary and keep stderr on the step log.
   local bazel_bin="${CI_REAL_BAZEL:-}"
   if [[ -z "$bazel_bin" ]]; then
     bazel_bin="$(type -P bazel || true)"
@@ -36,13 +38,13 @@ clippy_manual_targets() {
 
   local query_status=0
   local targets
-  # shellcheck disable=SC2086 # startup and REPOBIN flags are word lists.
+  # shellcheck disable=SC2086 # startup and CI_BAZEL_FLAGS are word lists.
   targets=$("$bazel_bin" \
     ${CI_BAZEL_STARTUP_FLAGS:-} \
-    query \
-    ${REPOBIN_BAZEL_FLAGS:-} \
+    cquery \
+    ${CI_BAZEL_FLAGS:-} \
     --keep_going --noshow_progress --color=no --curses=no \
-    --output=label \
+    --output=starlark --starlark:expr='str(target.label)' \
     "attr(tags, '\\bmanual\\b', kind('rust_.* rule', ${scope}))") || query_status=$?
   if ((query_status != 0)); then
     echo "[clippy-manual] manual-target query FAILED (exit ${query_status})" >&2
@@ -55,7 +57,12 @@ clippy_manual_targets() {
 
   local labels="" line
   while IFS= read -r line; do
+    case "$line" in
+      @@//*) line="${line#@@}" ;;
+      @//*) line="${line#@}" ;;
+    esac
     [[ "$line" == //* ]] || continue
+    line="${line%% *}"
     labels+="${labels:+ }${line}"
   done <<< "$targets"
   if [[ -z "$labels" ]]; then
