@@ -710,10 +710,10 @@ impl WorkDb {
         // requests and remediations use local time, but dequeues use GitHub time.
         // Clock skew can reject a fresh dequeue or misattribute a fix.
         let observed = tx.execute(
-            "UPDATE merge_intents SET last_dequeue_at = ?2 WHERE id = ?1
+            "UPDATE merge_intents SET last_dequeue_at = ?2, last_dequeue_reason = ?3 WHERE id = ?1
              AND CAST(created_at AS INTEGER) < ?2
              AND (last_dequeue_at IS NULL OR last_dequeue_at < ?2)",
-            params![intent.id, event_created_at],
+            params![intent.id, event_created_at, queue_reason],
         )?;
         if observed == 0 {
             return Ok(MergeQueueDeparture::Standing);

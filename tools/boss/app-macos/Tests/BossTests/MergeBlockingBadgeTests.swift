@@ -52,12 +52,12 @@ final class MergeBlockingBadgeTests: XCTestCase {
 
     func testBadgeViewPropertiesAndHostingForEachKind() {
         let cases: [(kind: String, label: String, expectedResolving: Bool, expectedIcon: String, expectedTint: Color)] = [
-            ("resolving_conflict", "Resolving conflict", true, "arrow.triangle.2.circlepath", .orange),
-            ("conflict", "Conflict", false, "exclamationmark.triangle.fill", .red),
-            ("queue_rejected_conflict", "Queue rejected: conflict", false, "exclamationmark.triangle.fill", .red),
-            ("queue_rejected_ci", "Queue rejected: CI", false, "exclamationmark.triangle.fill", .red),
-            ("queue_rejected", "Queue rejected", false, "exclamationmark.triangle.fill", .red),
-            ("merge_blocked", "Merge blocked", false, "exclamationmark.triangle.fill", .red),
+            (MergeBlockingKind.resolvingConflict, "Resolving conflict", true, "arrow.triangle.2.circlepath", .orange),
+            (MergeBlockingKind.conflict, "Conflict", false, "exclamationmark.triangle.fill", .red),
+            (MergeBlockingKind.queueRejectedConflict, "Queue rejected: conflict", false, "exclamationmark.triangle.fill", .red),
+            (MergeBlockingKind.queueRejectedCi, "Queue rejected: CI", false, "exclamationmark.triangle.fill", .red),
+            (MergeBlockingKind.queueRejected, "Queue rejected", false, "exclamationmark.triangle.fill", .red),
+            (MergeBlockingKind.mergeBlocked, "Merge blocked", false, "exclamationmark.triangle.fill", .red),
         ]
 
         for entry in cases {
@@ -92,5 +92,85 @@ final class MergeBlockingBadgeTests: XCTestCase {
         let strip = WorkBoardCardBadgeStrip(slice: slice)
         let host = NSHostingView(rootView: strip)
         XCTAssertGreaterThan(host.fittingSize.width, 0)
+    }
+
+    func testLiveWorkerStatusOutranksMergeBlockingLine() throws {
+        let task = try makeReviewTask(mergeBlockingPayload: [
+            "kind": MergeBlockingKind.conflict,
+            "badge_label": "Conflict",
+            "status_line": "Pull request has merge conflicts",
+            "tooltip": "This pull request has merge conflicts with its base branch.",
+        ])
+        var context = WorkCardSnapshotContext(column: .review)
+        context.liveStatus = "Next up"
+        let snapshot = WorkCardSnapshot.build(task: task, context: context)
+        XCTAssertEqual(snapshot.liveStatus, "Next up")
+    }
+
+    func testGenericWaitingYieldsToMergeBlockingLine() throws {
+        let task = try makeReviewTask(mergeBlockingPayload: [
+            "kind": MergeBlockingKind.conflict,
+            "badge_label": "Conflict",
+            "status_line": "Pull request has merge conflicts; resolution waits for a merge request",
+            "tooltip": "This pull request has merge conflicts with its base branch. Resolution waits until someone asks to merge.",
+        ])
+        var context = WorkCardSnapshotContext(column: .review)
+        context.liveStatus = "Waiting — review complete; waiting for checks and merge handling"
+        let snapshot = WorkCardSnapshot.build(task: task, context: context)
+        XCTAssertEqual(
+            snapshot.liveStatus,
+            "Pull request has merge conflicts; resolution waits for a merge request"
+        )
+    }
+
+    func testDoingResolvingShowsASingleChip() throws {
+        let payload: [String: Any] = [
+            "id": "task_mb_doing",
+            "product_id": "prod_test",
+            "kind": "chore",
+            "name": "Ship PR",
+            "description": "",
+            "status": "blocked",
+            "blocked_reason": "merge_conflict",
+            "pr_url": "https://github.com/brianduff/flunge/pull/2143",
+            "created_at": "2026-12-02T00:00:00Z",
+            "updated_at": "2026-12-02T00:00:00Z",
+            "merge_blocking_state": [
+                "kind": MergeBlockingKind.resolvingConflict,
+                "badge_label": "Resolving conflict",
+                "status_line": "Resolving merge conflict",
+                "tooltip": "Boss is resolving a merge conflict on this pull request.",
+            ] as [String: Any],
+        ]
+        let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        let doingTask = try XCTUnwrap(client.parseTask(payload))
+        let snapshot = WorkCardSnapshot.build(task: doingTask, context: WorkCardSnapshotContext(column: .doing))
+        XCTAssertTrue(snapshot.isResolvingConflicts)
+        XCTAssertFalse(snapshot.showsResolvingConflictsBadge)
+        XCTAssertEqual(snapshot.mergeBlockingState?.kind, MergeBlockingKind.resolvingConflict)
+        let slice = WorkBoardCardBadgeStripSlice(snapshot: snapshot)
+        XCTAssertFalse(slice.showsResolvingConflictsBadge)
+        XCTAssertEqual(slice.mergeBlockingState?.kind, MergeBlockingKind.resolvingConflict)
+    }
+
+    func testDeferredConflictSnapshotShowsBadgeAndWaitingLine() throws {
+        let task = try makeReviewTask(mergeBlockingPayload: [
+            "kind": MergeBlockingKind.conflict,
+            "badge_label": "Conflict",
+            "status_line": "Pull request has merge conflicts; resolution waits for a merge request",
+            "tooltip": "This pull request has merge conflicts with its base branch. Resolution waits until someone asks to merge.",
+        ])
+        var parsed = task
+        parsed.prMergeableState = "conflicting"
+        parsed.conflictResolutionDeferred = true
+        let snapshot = WorkCardSnapshot.build(task: parsed, context: WorkCardSnapshotContext(column: .review))
+        XCTAssertEqual(snapshot.mergeBlockingState?.kind, MergeBlockingKind.conflict)
+        XCTAssertEqual(
+            snapshot.liveStatus,
+            "Pull request has merge conflicts; resolution waits for a merge request"
+        )
+        let footer = WorkBoardCardFooterSlice(snapshot: snapshot)
+        XCTAssertTrue(footer.showsEngineConflictChip)
+        XCTAssertFalse(footer.showsDeferredConflict)
     }
 }

@@ -912,6 +912,21 @@ struct WorkMergeIntent: Hashable {
     private static func short(_ sha: String) -> String { String(sha.prefix(7)) }
 }
 
+/// Wire `kind` values for `WorkMergeBlockingState`, matching
+/// `MERGE_BLOCKING_KIND_*` in boss-protocol.
+enum MergeBlockingKind {
+    static let resolvingConflict = "resolving_conflict"
+    static let conflict = "conflict"
+    static let queueRejectedConflict = "queue_rejected_conflict"
+    static let queueRejectedCi = "queue_rejected_ci"
+    static let queueRejected = "queue_rejected"
+    static let mergeBlocked = "merge_blocked"
+
+    static func conveysConflict(_ kind: String) -> Bool {
+        kind == resolvingConflict || kind == conflict || kind == queueRejectedConflict
+    }
+}
+
 /// Engine-derived merge-blocking state for a PR card (`Task.merge_blocking_state`).
 struct WorkMergeBlockingState: Hashable {
     var kind: String

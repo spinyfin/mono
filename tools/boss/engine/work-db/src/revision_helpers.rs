@@ -545,8 +545,11 @@ pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut 
 /// Set `ready_for_review = true` on every Review-lane task that is waiting
 /// on the operator and nothing else: an open PR (`status = "in_review"`,
 /// `pr_url` set) with no active block, no in-progress descendant revision,
-/// every required CI check green, and no merge conflict with the base
-/// branch.
+/// every required CI check green, no merge conflict with the base
+/// branch, and no merge-queue rejection (`MergeBlockingState` kinds that
+/// [`MergeBlockingState::blocks_review_progress`]). Ended merge-request
+/// labels (`needs_review` / `lapsed` / `invalidated`) do not clear this
+/// flag.
 ///
 /// Called by `get_work_tree` after [`attach_in_progress_revision_flag`], so
 /// `has_in_progress_revision` is already populated. Reads only fields
@@ -567,7 +570,10 @@ pub(crate) fn attach_ready_for_review_flag(tasks: &mut [Task], chores: &mut [Tas
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         task.ready_for_review = super::review_section::is_ready_ignoring_mergeability(task)
             && task.pr_mergeable_state.as_deref() == Some("mergeable")
-            && task.merge_blocking_state.is_none();
+            && !task
+                .merge_blocking_state
+                .as_ref()
+                .is_some_and(|s| s.blocks_review_progress());
     }
 }
 

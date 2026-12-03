@@ -1028,6 +1028,10 @@ mod floor_tests {
                 Box::new(|c| legacy_store_cleanup::migrate(c).unwrap()),
             ),
             (
+                super::super::merge_blocking::MIGRATION_ID,
+                Box::new(|c| super::super::merge_blocking::migrate(c).unwrap()),
+            ),
+            (
                 merge_evidence::MIGRATION_ID,
                 Box::new(|c| merge_evidence::migrate(c).unwrap()),
             ),

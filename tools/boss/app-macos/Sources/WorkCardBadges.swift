@@ -772,7 +772,7 @@ struct ResolvingConflictsBadge: View {
 struct MergeBlockingBadge: View {
     let state: WorkMergeBlockingState
 
-    var isResolving: Bool { state.kind == "resolving_conflict" }
+    var isResolving: Bool { state.kind == MergeBlockingKind.resolvingConflict }
 
     var systemImage: String {
         isResolving ? "arrow.triangle.2.circlepath" : "exclamationmark.triangle.fill"

@@ -17,8 +17,8 @@
 use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::{
     MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
-    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_NO_DECISION, MergeIntent, ReviewSection,
-    WorkItem,
+    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_NO_DECISION, MergeIntent, ReviewSection, Task,
+    TaskStatus, WorkItem,
 };
 
 use crate::work::{MergeIntentEnd, MergeIntentRemediation, PendingMergeCheck, WorkDb};
@@ -124,6 +124,33 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, remediation: MergeIn
 /// still due for the current head, required CI green. Ready can also hold
 /// a deferred-conflict card that is otherwise reviewable; settling still
 /// requires `pr_mergeable_state == mergeable`, so those cards wait.
+///
+/// A GitHub merge-queue eviction keeps a `queue_rejected_*` badge on the
+/// standing request, which `classify_review_section` places in Blocked even
+/// after the PR is mergeable and green again. Settling still has to run in
+/// that window or the request never ends as `needs_review`. Other Blocked
+/// reasons (failed CI, a live conflict, a blocked item, a stuck revision)
+/// still skip settle.
+fn review_section_allows_settle(task: &Task) -> bool {
+    match task.review_section {
+        Some(ReviewSection::Ready) => true,
+        Some(ReviewSection::Blocked)
+            if task
+                .merge_blocking_state
+                .as_ref()
+                .is_some_and(|state| state.blocks_review_progress())
+                && task.pr_mergeable_state.as_deref() == Some("mergeable")
+                && task.ci_required_state.as_deref() == Some("success")
+                && task.blocked_reason.is_none()
+                && task.status != TaskStatus::Blocked
+                && !task.has_in_progress_revision =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 pub async fn settle_after_clean_probe(db: &WorkDb, publisher: &dyn ExecutionPublisher, candidate: &PendingMergeCheck) {
     match settle(db, candidate) {
         Ok(Some(end)) => {
@@ -160,7 +187,7 @@ fn settle(db: &WorkDb, candidate: &PendingMergeCheck) -> anyhow::Result<Option<M
     let (WorkItem::Task(task) | WorkItem::Chore(task)) = db.get_work_item(&candidate.work_item_id)? else {
         return Ok(None);
     };
-    if task.review_section != Some(ReviewSection::Ready) {
+    if !review_section_allows_settle(&task) {
         return Ok(None);
     }
     // Ready also holds deferred-conflict cards that are otherwise reviewable.
@@ -205,7 +232,10 @@ mod tests {
         REVIEW_GATE_OUTCOME_SKIPPED_NOOP, ReviewVerdictInput, WorkItemPatch,
     };
     use boss_execution_contracts::NoopExecutionPublisher;
-    use boss_protocol::{ExecutionKind, MERGE_INTENT_ACTIVE, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE};
+    use boss_protocol::{
+        ExecutionKind, MERGE_BLOCKING_KIND_CONFLICT, MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_INTENT_ACTIVE,
+        MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
+    };
 
     const PR: &str = "https://github.com/example/repo/pull/42";
     const APPROVED: &str = "aaaaaaa1111111111111111111111111111111aa";
@@ -464,6 +494,11 @@ mod tests {
                 assert_eq!(task.review_section, Some(ReviewSection::Ready));
                 assert!(task.conflict_resolution_deferred);
                 assert!(!task.ready_for_review);
+                let blocking = task
+                    .merge_blocking_state
+                    .as_ref()
+                    .expect("deferred conflict still shows a conflict badge");
+                assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_CONFLICT);
             }
             other => panic!("expected a chore, got {other:?}"),
         }
@@ -472,6 +507,83 @@ mod tests {
             f.standing().is_some(),
             "a deferred conflict in Ready is not mergeable, so the request stays standing"
         );
+    }
+
+    #[tokio::test]
+    async fn a_deferred_conflict_without_a_merge_request_labels_the_card_and_stays_ready() {
+        let f = fixture(APPROVED);
+        let id = &f.candidate.work_item_id;
+        f.db.update_task_pr_poll_state(
+            id,
+            PrPollStateInput {
+                caller: "merge_intent_test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "conflicting",
+                pr_head_sha: Some(APPROVED),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        f.db.record_conflict_deferral(
+            ConflictResolutionInsertInput::builder()
+                .product_id(&f.candidate.product_id)
+                .work_item_id(id)
+                .pr_url(PR)
+                .pr_number(42)
+                .head_branch("feature")
+                .base_branch("main")
+                .head_sha_before(APPROVED)
+                .build(),
+        )
+        .unwrap();
+        match f.db.get_work_item(id).unwrap() {
+            WorkItem::Task(task) | WorkItem::Chore(task) => {
+                assert_eq!(task.review_section, Some(ReviewSection::Ready));
+                assert!(task.conflict_resolution_deferred);
+                assert!(!task.ready_for_review);
+                let blocking = task
+                    .merge_blocking_state
+                    .as_ref()
+                    .expect("deferred conflict without a merge request still has a badge");
+                assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_CONFLICT);
+                assert!(
+                    blocking.status_line.contains("resolution waits for a merge request"),
+                    "{}",
+                    blocking.status_line
+                );
+            }
+            other => panic!("expected a chore, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_needs_review_card_stays_ready_with_an_informational_label() {
+        let f = fixture(APPROVED);
+        let id = &f.candidate.work_item_id;
+        let intent = f.db.record_merge_intent(id, PR, Some(APPROVED)).unwrap();
+        f.db.end_merge_intent(
+            &intent.id,
+            &MergeIntentEnd {
+                status: MERGE_INTENT_NEEDS_REVIEW,
+                reason: MERGE_INTENT_REASON_NO_DECISION,
+                detail: Some("Review the change, then merge again.".to_owned()),
+                decided_head_sha: Some(APPROVED.to_owned()),
+            },
+        )
+        .unwrap();
+        match f.db.get_work_item(id).unwrap() {
+            WorkItem::Task(task) | WorkItem::Chore(task) => {
+                assert_eq!(task.review_section, Some(ReviewSection::Ready));
+                assert!(task.ready_for_review);
+                let blocking = task
+                    .merge_blocking_state
+                    .as_ref()
+                    .expect("needs_review still labels the card");
+                assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+            }
+            other => panic!("expected a chore, got {other:?}"),
+        }
     }
 
     #[tokio::test]

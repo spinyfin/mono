@@ -252,6 +252,13 @@ struct WorkCardSnapshot: Equatable {
 
     // MARK: - Builder
 
+    /// Engine wait phrases on Review cards (`Waiting — review complete; …`).
+    /// Live worker/dispatch lines (including a queued revision's "Next up")
+    /// do not use this prefix.
+    static func isGenericWaitingStatus(_ status: String) -> Bool {
+        status.hasPrefix("Waiting —")
+    }
+
     /// Build a snapshot from a `WorkTask` plus the already-resolved
     /// per-card context the card's render state holds.
     static func build(task: WorkTask, context: WorkCardSnapshotContext) -> WorkCardSnapshot {
@@ -289,12 +296,14 @@ struct WorkCardSnapshot: Equatable {
         // review or merging; in Doing the worker's live status is what matters.
         // A merge request that ended explains why the card is back in
         // Review. A live worker or dispatch status (including a queued
-        // revision's "Next up") is newer, so it outranks that sentence.
-        // A disarm failure outranks both the live status and ended sentence:
-        // GitHub may still merge, so keep the engine's warning visible.
-        // The sentence still outranks a leftover "Merge paused" label.
-        // A request that still stands is only a fallback line. In Merging
-        // the merge's own progress is the line.
+        // revision's "Next up") is newer, so it outranks that sentence and
+        // the merge-blocking line. The blocking line only replaces generic
+        // waiting text (`Waiting — …`) and shares the ended-merge-request
+        // slot. A disarm failure outranks both the live status and ended
+        // sentence: GitHub may still merge, so keep the engine's warning
+        // visible. The sentence still outranks a leftover "Merge paused"
+        // label. A request that still stands is only a fallback line. In
+        // Merging the merge's own progress is the line.
         let endedMergeRequest = (column == .doing || task.isInMergingSection) ? nil : task.mergeIntent?.endedDetail
         let queueLabel: String? = column == .doing
             ? nil
@@ -302,20 +311,24 @@ struct WorkCardSnapshot: Equatable {
         let standingMergeRequest = column == .doing
             ? nil
             : task.mergeIntent?.standingLabel(inMergingSection: task.isInMergingSection)
+        let mergeBlockingLine = task.mergeBlockingState?.statusLine
         let liveStatus: String? = {
             if column == .doing {
                 return context.liveStatus
             }
             if task.isInMergingSection {
                 return queueLabel
-                    ?? task.mergeBlockingState?.statusLine
+                    ?? mergeBlockingLine
                     ?? context.liveStatus
                     ?? standingMergeRequest
             }
             if MergeQueueDetail.parse(task.mergeQueueDetail)?.disarmError != nil {
-                return queueLabel ?? task.mergeBlockingState?.statusLine ?? context.liveStatus ?? endedMergeRequest
+                return queueLabel ?? mergeBlockingLine ?? context.liveStatus ?? endedMergeRequest
             }
-            return task.mergeBlockingState?.statusLine
+            if let live = context.liveStatus, !Self.isGenericWaitingStatus(live) {
+                return live
+            }
+            return mergeBlockingLine
                 ?? context.liveStatus
                 ?? endedMergeRequest
                 ?? queueLabel
@@ -412,12 +425,17 @@ struct WorkCardSnapshot: Equatable {
             return true
         }()
 
-        let showsResolvingConflicts = isResolvingConflicts
+        let engineConflictChip = task.mergeBlockingState.map { MergeBlockingKind.conveysConflict($0.kind) } ?? false
+        // Engine merge-blocking chips replace the legacy resolving/conflict
+        // chips that would say the same thing.
+        let showsResolvingConflicts = isResolvingConflicts && !engineConflictChip
         let showsResolvingCI = !isResolvingConflicts && isRemediatingCI
-        // Blocked badge is mutually exclusive with the resolving chips.
+        // Blocked badge is mutually exclusive with the resolving chips and
+        // with an engine conflict chip that already names the same state.
         let showsBlockedBadge = !isResolvingConflicts
             && !isRemediatingCI
             && blockedBadgeText != nil
+            && !(engineConflictChip && task.blockedReason == "merge_conflict")
 
         return WorkCardSnapshot(
             id: task.id,
