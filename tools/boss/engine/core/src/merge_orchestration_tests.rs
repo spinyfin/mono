@@ -122,7 +122,12 @@ async fn checks_restarting_during_final_direct_attempt_are_verified() {
 #[test]
 fn absent_required_checks_are_distinct_from_unreadable_checks() {
     assert!(parse_required_checks(b"", b"no checks reported").unwrap().is_empty());
-    assert!(parse_required_checks(b"", b"HTTP 502").is_err());
+    assert_eq!(
+        parse_required_checks(b"", b"HTTP 502")
+            .unwrap_err()
+            .downcast_ref::<MergeFailure>(),
+        Some(&MergeFailure::RequiredChecksUnconfirmed)
+    );
 }
 
 #[tokio::test]

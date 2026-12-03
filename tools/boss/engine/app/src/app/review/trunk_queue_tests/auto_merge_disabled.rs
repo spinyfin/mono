@@ -143,11 +143,19 @@ async fn typed_push_restriction_creates_attention_item() {
         .iter()
         .find(|item| item.kind == boss_engine_runtime::merge_mechanism::PUSH_RESTRICTION_ATTENTION_KIND)
         .expect("push restriction attention");
-    assert_eq!(item.title, "Repository rules are blocking this PR from merging");
+    assert_eq!(
+        item.title,
+        boss_engine_runtime::merge_mechanism::PUSH_RESTRICTION_ATTENTION_TITLE
+    );
     assert_eq!(
         item.body_markdown,
-        "This PR needs to merge through a queue; check the product’s merge settings before trying again."
+        boss_engine_runtime::merge_mechanism::render_push_restriction_attention_body(
+            &product.name,
+            &product.slug,
+            "GH013: repository rule violations",
+        )
     );
+    assert!(item.body_markdown.contains("GH013"));
+    assert!(item.body_markdown.contains("merge_mechanism=trunk_queue"));
     assert_plain_merge_message(&message);
-    assert_plain_merge_message(&item.body_markdown);
 }

@@ -482,7 +482,7 @@ async fn probe_merge_state(pr_url: &str) -> Result<MergeProbe> {
     .await
     .map_err(|err| {
         tracing::warn!(?err, "could not read PR before merge");
-        anyhow!("Could not read the PR from GitHub. Check your connection and sign-in, then try again.")
+        MergeFailure::ProbeUnavailable
     })?;
     if !output.status.success() {
         tracing::warn!(stderr = %String::from_utf8_lossy(&output.stderr), "could not read PR before merge");
@@ -493,14 +493,11 @@ async fn probe_merge_state(pr_url: &str) -> Result<MergeProbe> {
         ) {
             return Err(failure.into());
         }
-        return Err(anyhow!(
-            "Could not read the PR from GitHub. Check your connection and repository access, then try again."
-        ));
+        return Err(MergeFailure::ProbeAccessDenied.into());
     }
-    let probe: MergeProbe = serde_json::from_slice(&output.stdout)
-        .map_err(|_| anyhow!("GitHub returned incomplete PR information. Try again shortly."))?;
+    let probe: MergeProbe = serde_json::from_slice(&output.stdout).map_err(|_| MergeFailure::IncompletePr)?;
     if probe.head_ref_oid.is_empty() {
-        return Err(anyhow!("GitHub has not reported the PR head yet. Try again shortly."));
+        return Err(MergeFailure::MissingHead.into());
     }
     Ok(probe)
 }
@@ -521,7 +518,7 @@ async fn required_check_buckets(pr_url: &str) -> Result<Vec<serde_json::Value>> 
         gh_output(&["pr", "checks", pr_url, "--required", "--json", "bucket"]),
     )
     .await
-    .map_err(|_| anyhow!("Could not read required checks. Try merging again shortly."))?;
+    .map_err(|_| MergeFailure::RequiredChecksUnreadable)?;
     // gh exits 8 for pending checks and 1 for failed checks. Parse its typed
     // buckets even on those exits; an unparseable response is never approval.
     parse_required_checks(&output.stdout, &output.stderr)
@@ -534,8 +531,7 @@ fn parse_required_checks(stdout: &[u8], stderr: &[u8]) -> Result<Vec<serde_json:
     {
         return Ok(vec![]);
     }
-    serde_json::from_slice(stdout)
-        .map_err(|_| anyhow!("Could not confirm the required checks. Check the PR on GitHub and try again."))
+    serde_json::from_slice(stdout).map_err(|_| MergeFailure::RequiredChecksUnconfirmed.into())
 }
 
 #[cfg(test)]

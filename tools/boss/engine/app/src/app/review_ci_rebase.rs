@@ -137,7 +137,12 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                     &sink,
                     &request_id,
                     &work_item_id,
-                    merge_error("This PR could not be checked before updating it; try again.", &err),
+                    merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "This PR could not be checked before updating it; try again.",
+                        &err,
+                    ),
                 );
                 return;
             }
@@ -148,6 +153,8 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 &request_id,
                 &work_item_id,
                 merge_error(
+                    &work_item_id,
+                    Some(&pr_url),
                     "This PR is no longer open, so it cannot be merged.",
                     format!("{:?}", probe.state),
                 ),
@@ -161,7 +168,12 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                     &sink,
                     &request_id,
                     &work_item_id,
-                    merge_error("This PR could not be checked for updates; try again.", &err),
+                    merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "This PR could not be checked for updates; try again.",
+                        &err,
+                    ),
                 );
                 return;
             }
@@ -213,6 +225,8 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 &request_id,
                 &work_item_id,
                 merge_error(
+                    &work_item_id,
+                    Some(&pr_url),
                     "This PR is up to date but its checks are failing; fix them before merging.",
                     &blocked_reason,
                 ),
@@ -272,20 +286,31 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             .filter(|s| !s.is_empty())
             .unwrap_or("main")
             .to_owned();
-        if let Some(reason) = boss_engine_runtime::conflict_watch::ci_merge_rebase_busy_reason(
-            &work_db,
-            &work_item_id,
-            &pr_url,
-            &base_branch,
-        ) {
-            tracing::info!(%work_item_id, %reason, "Merge preparation already in progress");
-            merge_status(
-                &sink,
-                &request_id,
-                work_item_id,
-                pr_url,
-                merge_when_ready::MergeAction::InProgress.as_str(),
-            );
+        if let Some(busy) =
+            boss_engine_runtime::conflict_watch::ci_merge_rebase_busy_reason(&work_db, &work_item_id, &pr_url)
+        {
+            let reason = busy.log_reason(&base_branch);
+            match busy {
+                boss_engine_runtime::conflict_watch::CiMergeRebaseBusy::MergeInProgress => {
+                    tracing::info!(%work_item_id, %reason, "Merge preparation already in progress");
+                    merge_status(
+                        &sink,
+                        &request_id,
+                        work_item_id,
+                        pr_url,
+                        merge_when_ready::MergeAction::InProgress.as_str(),
+                    );
+                }
+                boss_engine_runtime::conflict_watch::CiMergeRebaseBusy::UnrelatedConflictResolution => {
+                    tracing::info!(%work_item_id, %reason, "Merge click refused; unrelated conflict resolution is active");
+                    refuse_merge_when_ready(
+                        &sink,
+                        &request_id,
+                        &work_item_id,
+                        "Boss is resolving conflicts on this PR; click Merge again once it finishes.".to_owned(),
+                    );
+                }
+            }
             return;
         }
         let candidate = boss_work_db::PendingMergeCheck {
@@ -381,6 +406,8 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                                 &work_item_id,
                                 &pr_url,
                                 &merge_error(
+                                    &work_item_id,
+                                    Some(&pr_url),
                                     "GitHub has not picked up the updated PR yet; try merging again shortly.",
                                     &message,
                                 ),
@@ -478,15 +505,10 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             }
             boss_engine_runtime::conflict_watch::CiMergeRebaseOutcome::LockfileRegenerationFailed => {
                 // Card already moved to `blocked: merge_conflict` by
-                // `rebase_for_ci_failure_merge`. Stamp the regeneration
-                // failure onto `blocked_detail` so the card does not keep
-                // the in-progress rebase text.
-                tracing::info!(
-                    %work_item_id,
-                    %pr_url,
-                    "merge_when_ready: CI-merge rebase hit a lockfile conflict whose regeneration failed",
-                );
-                let detail = work_db
+                // `rebase_for_ci_failure_merge`. Stamp a fixed recovery
+                // sentence onto `blocked_detail` so the card does not keep
+                // the in-progress rebase text or leak resolver diagnostics.
+                let diagnostic = work_db
                     .list_conflict_resolutions(None, &[], Some(&work_item_id), None)
                     .ok()
                     .into_iter()
@@ -495,16 +517,13 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                         row.failure_reason
                             .filter(|reason| reason.contains("lockfile_regeneration_failed"))
                     })
-                    .map(|reason| {
-                        // Human wording first, then the specific path and
-                        // reason the machine code carried.
-                        let human = boss_work_db::human_conflict_stop_reason(&reason);
-                        match reason.split_once(':').map(|(_, rest)| rest.trim()) {
-                            Some(specifics) if !specifics.is_empty() => format!("{human}: {specifics}"),
-                            _ => human,
-                        }
-                    })
-                    .unwrap_or_else(|| "couldn't regenerate the lockfile".to_owned());
+                    .unwrap_or_else(|| "lockfile regeneration failed with no stored reason".to_owned());
+                let detail = merge_error(
+                    &work_item_id,
+                    Some(&pr_url),
+                    "This PR's lockfile could not be updated; resolve it manually and try merging again.",
+                    &diagnostic,
+                );
                 if work_db
                     .set_blocked_detail(&work_item_id, &pr_url, &detail)
                     .unwrap_or(false)
@@ -562,7 +581,12 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                     &product_id,
                     &work_item_id,
                     &pr_url,
-                    &merge_error("This PR could not be updated; check its branch and try again.", &reason),
+                    &merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "This PR could not be updated; check its branch and try again.",
+                        &reason,
+                    ),
                     "ci_merge_rebase_failed",
                 )
                 .await;

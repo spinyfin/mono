@@ -1,15 +1,4 @@
-fn assert_plain_merge_message(message: &str) {
-    for token in [
-        "last_trunk_state=",
-        "merge_when_ready:",
-        "boss:",
-        "https://",
-        "intent_id",
-        "head_sha",
-    ] {
-        assert!(!message.contains(token), "{message}");
-    }
-}
+use super::assert_plain_merge_message;
 
 #[tokio::test]
 async fn duplicate_merge_status_preserves_intent_without_warning_or_submission() {
@@ -19,7 +8,6 @@ async fn duplicate_merge_status_preserves_intent_without_warning_or_submission()
         "pending_failure",
         boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
         boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_AWAITING_RESUBMIT,
-        boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_WITHDRAW,
     ] {
         let (state, _temp) = test_server_state(trunk_client_for("http://unused.invalid".to_owned()));
         let pr_url = "https://github.com/brianduff/flunge/pull/2143";
@@ -47,6 +35,44 @@ async fn duplicate_merge_status_preserves_intent_without_warning_or_submission()
         assert_eq!(retained.last_trunk_state.as_deref(), Some(stored_state));
         assert_eq!(retained.submit_count, 1);
     }
+}
+
+#[tokio::test]
+async fn duplicate_click_on_withdraw_intent_refuses_without_claiming_request_recorded() {
+    let (state, _temp) = test_server_state(trunk_client_for("http://unused.invalid".to_owned()));
+    let pr_url = "https://github.com/brianduff/flunge/pull/2143";
+    let (_, work_item_id) = seed_trunk_queue_chore(&state.work_db, "duplicate-withdraw", pr_url);
+    seed_active_trunk_intent(
+        &state.work_db,
+        &work_item_id,
+        pr_url,
+        Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_WITHDRAW),
+    );
+    let active = state
+        .work_db
+        .get_active_trunk_merge_intent(&work_item_id)
+        .unwrap()
+        .unwrap();
+    let sink = make_session_sink();
+    reply_duplicate_trunk_merge_click(&sink, "request", work_item_id.clone(), pr_url.to_owned(), active);
+    let reply = sink.next().await.unwrap();
+    match reply.payload {
+        FrontendEvent::WorkError { message } => {
+            assert_eq!(message, "This PR is still leaving the merge queue; try again shortly.");
+            assert_plain_merge_message(&message);
+        }
+        other => panic!("expected a withdraw refusal, got {other:?}"),
+    }
+    let retained = state
+        .work_db
+        .get_active_trunk_merge_intent(&work_item_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        retained.last_trunk_state.as_deref(),
+        Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_WITHDRAW)
+    );
+    assert_eq!(retained.submit_count, 1);
 }
 
 #[tokio::test]

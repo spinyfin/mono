@@ -264,11 +264,11 @@ struct WorkDragRefusalBanner: View {
 
 /// Inline confirmation banner shown on the card whose
 /// `merge_when_ready_accepted` reply just arrived (`ChatViewModel.mergeFeedbackNotice`),
-/// e.g. "Submitted to Trunk merge queue" — typically already routed into the
-/// Merging section by the engine's optimistic queue-state write rather than
-/// still sitting in Review (see `mergeFeedbackNotice`'s doc comment). Auto-
-/// dismissed after 5s; the close button lets the user clear it early. Uses a neutral
-/// information notice for merge progress and duplicate requests.
+/// e.g. "The merge request for this PR is already recorded." — typically already
+/// routed into the Merging section by the engine's optimistic queue-state write
+/// rather than still sitting in Review (see `mergeFeedbackNotice`'s doc comment).
+/// Auto-dismissed after 5s; the close button lets the user clear it early. Uses a
+/// neutral information notice for merge progress and duplicate requests.
 
 struct WorkMergeFeedbackBanner: View {
     let message: String

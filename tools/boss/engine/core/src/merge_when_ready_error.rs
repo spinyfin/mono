@@ -18,6 +18,12 @@ pub enum MergeFailure {
     ReviewRequired,
     ChangesRequested,
     FailedChecks,
+    ProbeUnavailable,
+    ProbeAccessDenied,
+    IncompletePr,
+    MissingHead,
+    RequiredChecksUnreadable,
+    RequiredChecksUnconfirmed,
 }
 
 fn is_transport_failure(text: &str) -> bool {
@@ -133,6 +139,18 @@ impl std::fmt::Display for MergeFailure {
             Self::ChangesRequested => "Address the requested review changes before merging again.",
             Self::FailedChecks => "This PR’s required checks failed; fix them before merging again.",
             Self::HeadChanged => "This PR changed since the merge was requested; review it and merge again.",
+            Self::ProbeUnavailable => {
+                "Could not read the PR from GitHub; check your connection and sign-in, then try again."
+            }
+            Self::ProbeAccessDenied => {
+                "Could not read the PR from GitHub; check your connection and repository access, then try again."
+            }
+            Self::IncompletePr => "GitHub returned incomplete PR information; try again shortly.",
+            Self::MissingHead => "GitHub has not reported the PR head yet; try again shortly.",
+            Self::RequiredChecksUnreadable => "Required checks could not be read; try merging again shortly.",
+            Self::RequiredChecksUnconfirmed => {
+                "Required checks could not be confirmed; check the PR on GitHub and try again."
+            }
         })
     }
 }
@@ -160,6 +178,12 @@ fn every_merge_failure_has_plain_language_display() {
         MergeFailure::ReviewRequired,
         MergeFailure::ChangesRequested,
         MergeFailure::FailedChecks,
+        MergeFailure::ProbeUnavailable,
+        MergeFailure::ProbeAccessDenied,
+        MergeFailure::IncompletePr,
+        MergeFailure::MissingHead,
+        MergeFailure::RequiredChecksUnreadable,
+        MergeFailure::RequiredChecksUnconfirmed,
     ] {
         let message = failure.to_string();
         for token in [

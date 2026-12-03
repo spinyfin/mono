@@ -190,6 +190,12 @@ async fn resume(
                         | MergeFailure::ReviewRequired
                         | MergeFailure::ChangesRequested
                         | MergeFailure::FailedChecks
+                        | MergeFailure::ProbeUnavailable
+                        | MergeFailure::ProbeAccessDenied
+                        | MergeFailure::IncompletePr
+                        | MergeFailure::MissingHead
+                        | MergeFailure::RequiredChecksUnreadable
+                        | MergeFailure::RequiredChecksUnconfirmed
                 )
             ) =>
         {

@@ -11,9 +11,28 @@ use super::*;
 mod waiting;
 
 /// Keep diagnostic context in the engine log, never in a Merge banner.
-pub(super) fn merge_error(message: &str, diagnostic: impl std::fmt::Display) -> String {
-    tracing::warn!(%diagnostic, "Merge request could not be completed");
+pub(super) fn merge_error(
+    work_item_id: &str,
+    pr_url: Option<&str>,
+    message: &str,
+    diagnostic: impl std::fmt::Display,
+) -> String {
+    tracing::warn!(%work_item_id, pr_url, %diagnostic, "Merge request could not be completed");
     message.to_owned()
+}
+
+#[cfg(test)]
+pub(crate) fn assert_plain_merge_message(message: &str) {
+    for token in [
+        "last_trunk_state=",
+        "merge_when_ready:",
+        "boss:",
+        "https://",
+        "intent_id",
+        "head_sha",
+    ] {
+        assert!(!message.contains(token), "{message}");
+    }
 }
 
 pub(super) fn merge_status(
@@ -58,7 +77,12 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                 &sink,
                 &request_id,
                 FrontendEvent::WorkError {
-                    message: merge_error("This card could not be loaded; refresh the board and try again.", &err),
+                    message: merge_error(
+                        &work_item_id,
+                        None,
+                        "This card could not be loaded; refresh the board and try again.",
+                        &err,
+                    ),
                 },
             );
             return;
@@ -73,7 +97,12 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     &sink,
                     &request_id,
                     &work_item_id,
-                    merge_error("This card could not be loaded; refresh the board and try again.", &err),
+                    merge_error(
+                        &work_item_id,
+                        None,
+                        "This card could not be loaded; refresh the board and try again.",
+                        &err,
+                    ),
                 );
                 return;
             }
@@ -118,6 +147,8 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                 &request_id,
                 &work_item_id,
                 merge_error(
+                    &work_item_id,
+                    pr_url.as_deref(),
                     "This PR is not ready for review; wait until it returns to Review before merging.",
                     &task_status,
                 ),
@@ -157,7 +188,12 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     &sink,
                     &request_id,
                     &work_item_id,
-                    merge_error("This merge request could not be saved; try again.", &err),
+                    merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "This merge request could not be saved; try again.",
+                        &err,
+                    ),
                 );
                 return;
             }
@@ -170,6 +206,8 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     &request_id,
                     &work_item_id,
                     merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
                         "The product for this PR could not be loaded; refresh the board and try again.",
                         &product_id,
                     ),
@@ -181,7 +219,12 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     &sink,
                     &request_id,
                     &work_item_id,
-                    merge_error("The product for this PR could not be loaded; try again.", &err),
+                    merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "The product for this PR could not be loaded; try again.",
+                        &err,
+                    ),
                 );
                 return;
             }
@@ -195,6 +238,8 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                         &request_id,
                         &work_item_id,
                         merge_error(
+                            &work_item_id,
+                            Some(&pr_url),
                             "This PR could not be prepared for merging; check the product’s merge settings.",
                             &err,
                         ),
@@ -365,7 +410,12 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                     &product_id,
                     &work_item_id,
                     &pr_url,
-                    &merge_error("This merge request could not be saved; try again.", &err),
+                    &merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "This merge request could not be saved; try again.",
+                        &err,
+                    ),
                     "ci_merge_rebase_arm_failed",
                 )
                 .await;
@@ -374,7 +424,12 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                     &sink,
                     &request_id,
                     &work_item_id,
-                    merge_error("This merge request could not be saved; try again.", &err),
+                    merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "This merge request could not be saved; try again.",
+                        &err,
+                    ),
                 );
             }
             return;
@@ -587,8 +642,12 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 let _ = work_db.create_attention_item(boss_work_db::CreateAttentionItemInput {
                     work_item_id: Some(work_item_id.clone()),
                     kind: boss_engine_runtime::merge_mechanism::PUSH_RESTRICTION_ATTENTION_KIND.to_owned(),
-                    title: "Repository rules are blocking this PR from merging".to_owned(),
-                    body_markdown: "This PR needs to merge through a queue; check the product’s merge settings before trying again.".to_owned(),
+                    title: boss_engine_runtime::merge_mechanism::PUSH_RESTRICTION_ATTENTION_TITLE.to_owned(),
+                    body_markdown: boss_engine_runtime::merge_mechanism::render_push_restriction_attention_body(
+                        &product_name,
+                        &product_slug,
+                        github_output,
+                    ),
                     execution_id: None,
                     status: None,
                     resolved_at: None,
@@ -769,6 +828,8 @@ pub(super) async fn handle_trunk_queue_merge(
                 "merge_when_ready: PR URL is not a canonical GitHub PR URL",
             );
             reply_or_surface_error(merge_error(
+                &work_item_id,
+                Some(&pr_url),
                 "This card has an invalid PR link; correct it before merging.",
                 &err,
             ))
@@ -797,6 +858,8 @@ pub(super) async fn handle_trunk_queue_merge(
                         "merge_when_ready: failed to load active trunk merge intent after duplicate insert",
                     );
                     reply_or_surface_error(merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
                         "The merge request for this PR could not be loaded; try again.",
                         &err,
                     ))
@@ -894,12 +957,14 @@ pub(super) async fn handle_trunk_queue_merge(
                     // Duplicate click: an intent is already active for this
                     // work item. Never re-submit — repeatedly POSTing the same
                     // PR to Trunk is the hazard the guard exists to prevent.
-                    // The reply must still be honest: "already in the queue"
-                    // only when the intent is still live there; a
-                    // terminal/non-advancing state (e.g. `failed`) is a
-                    // refusal, not a success toast. Design: "a second merge
-                    // click on an already-active intent is a no-op that
-                    // re-reports current queue state".
+                    // Live-in-queue reports already enqueued; `merged` reports
+                    // already merged; standing-request states (`failed`,
+                    // `pending_failure`, superseded-by-conflict, awaiting
+                    // resubmit) re-report merge_request_recorded; withdraw
+                    // is a refusal because the poller is cancelling the
+                    // queue entry. Design: "a second merge click on an
+                    // already-active intent is a no-op that re-reports
+                    // current queue state".
                     reply_duplicate_trunk_merge_click(&sink, &request_id, work_item_id, pr_url, active);
                     return;
                 }
@@ -934,6 +999,8 @@ pub(super) async fn handle_trunk_queue_merge(
                 "merge_when_ready: failed to record trunk merge intent",
             );
             reply_or_surface_error(merge_error(
+                &work_item_id,
+                Some(&pr_url),
                 "The merge request for this PR could not be saved; try again.",
                 &err,
             ))
@@ -1084,7 +1151,7 @@ pub(super) async fn handle_trunk_queue_merge(
                 } else {
                     "This PR could not be added to the merge queue; try again shortly."
                 };
-                let error_message = merge_error(user_message, &err);
+                let error_message = merge_error(&work_item_id, Some(&pr_url), user_message, &err);
                 if reply_already_sent {
                     surface_ci_rebase_card_detail(
                         &work_db,
@@ -1206,13 +1273,20 @@ fn reply_duplicate_trunk_merge_click(
             pr_url,
             merge_when_ready::MergeAction::AlreadyMerged.as_str(),
         );
+    } else if state == boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_WITHDRAW {
+        send_response(
+            sink,
+            request_id,
+            FrontendEvent::WorkError {
+                message: "This PR is still leaving the merge queue; try again shortly.".to_owned(),
+            },
+        );
     } else if matches!(
         state,
         "failed"
             | "pending_failure"
             | boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT
             | boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_AWAITING_RESUBMIT
-            | boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_WITHDRAW
     ) {
         // A standing request is status, not a fresh queue submission.
         merge_status(
