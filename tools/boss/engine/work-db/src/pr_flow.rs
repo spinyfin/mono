@@ -28,10 +28,11 @@ pub const DELETION_SIGNOFF_BLOCKED_REASON: &str = "deletion_signoff";
 
 pub use boss_protocol::WorkerFailureBasis;
 
-/// Park a work item for a worker failure, or an awaiting-operator-answer hold
-/// when `question` is set, using the same status-audit writes as runtime
-/// `record_worker_failure_or_question`. Spawn-time dialog refusals share this
-/// write via `finish_execution_run` instead of terminalizing first.
+/// Park a work item for a worker failure (or, when `question` is set, for an
+/// awaiting-operator-answer hold) using the same status-audit writes as
+/// runtime `record_worker_failure_or_question`. Spawn-time dialog refusals
+/// go through `finish_execution_run` so this write shares that transaction
+/// instead of terminalizing the execution first.
 pub(crate) fn park_task_for_worker_failure_basis(
     tx: &rusqlite::Transaction<'_>,
     work_item_id: &str,
@@ -2575,7 +2576,24 @@ pub fn insert_question(
     Ok(())
 }
 
-pub(super) use crate::operator_disposition::question_parkable;
+/// Whether this work item can park on a question or an auto-applied split.
+///
+/// Active and Todo can. A task already blocked awaiting an operator answer
+/// can too: the engine may re-raise after a withdrawal while the task is
+/// still waiting on the human. A progression run is sent to an item that is
+/// already stuck, so any non-terminal open item can park on its question;
+/// `progression_done` moves the item when the run ends. Terminal rows,
+/// deleted rows, and domain holds (`ci_failure`, `merge_conflict`, …) stay
+/// as they are.
+pub(super) fn question_parkable(task: &Task, execution_kind: ExecutionKind) -> bool {
+    if task.deleted_at.is_some() {
+        return false;
+    }
+    let progression_ask = execution_kind == ExecutionKind::Progression && !task.status.is_terminal();
+    progression_ask
+        || matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
+        || (task.status == TaskStatus::Blocked && task.blocked_reason.as_deref() == Some("awaiting_operator_answer"))
+}
 
 /// Outcome of [`insert_question_with_liveness`].
 pub(super) enum QuestionInsertOutcome {
@@ -2934,6 +2952,7 @@ pub use crate::operator_answer_outcome::OperatorAnswerOutcome;
 pub(super) use crate::proposals::{
     authorization_block, choice_block, declined_block, file_count_bypass_authorization_block,
 };
+
 #[cfg(test)]
 #[path = "pr_flow_tests.rs"]
 mod tests;
