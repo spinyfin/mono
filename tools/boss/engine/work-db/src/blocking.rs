@@ -1136,10 +1136,11 @@ impl WorkDb {
                 (id, product_id, work_item_id, pr_url, pr_number,
                  head_branch, head_sha_at_trigger, attempt_kind,
                  consumes_budget, failed_checks, status, created_at,
-                 failure_kind, before_commit_sha, queue_base_sha, failure_check)
+                 failure_kind, before_commit_sha, queue_base_sha, failure_check, failure_detail)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14,
                 CASE WHEN ?12 = 'pr_branch_ci' AND ?8 = 'fix' AND json_valid(?10)
-                     THEN COALESCE(json_extract(?10, '$[0].name'), '') ELSE '' END)",
+                     THEN COALESCE(json_extract(?10, '$[0].name'), '') ELSE '' END,
+                '{\"ok\":false,\"reason\":\"not_gathered_on_path\"}')",
             params![
                 id,
                 input.product_id,
@@ -2246,30 +2247,6 @@ impl WorkDb {
             params![attempt_id, failure_detail],
         )?;
         finish_attempt_update(tx, rows, attempt_id, query_ci_remediation)
-    }
-
-    /// Recent `failed_checks` JSON blobs on other `ci_remediations` rows,
-    /// newest first, used as a cheap same-check flakiness signal. Caps the
-    /// scan so mint never issues a heavy query.
-    pub fn recent_ci_remediation_failed_checks(
-        &self,
-        exclude_id: &str,
-        since_epoch: i64,
-        limit: u32,
-    ) -> Result<Vec<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT failed_checks FROM ci_remediations
-             WHERE id != ?1 AND CAST(created_at AS INTEGER) >= ?2
-             ORDER BY CAST(created_at AS INTEGER) DESC, id DESC
-             LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params![exclude_id, since_epoch, limit], |row| row.get(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
     }
 
     /// Record the worker's post-log triage decision on a `running`

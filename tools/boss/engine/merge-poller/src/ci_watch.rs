@@ -1155,10 +1155,9 @@ pub(crate) mod ci_log_reader_hooks {
     }
 }
 
-/// Best-effort: fetch failing-job logs, store the first job's 100-line tail
-/// as `log_excerpt` (today's control brief), and store a parsed JSON
-/// snapshot as `failure_detail` for the `ci_fix_detailed_brief` treatment.
-/// A fetch miss records a fallback JSON and never blocks the revision.
+/// Fetch only the first failing job's control tail before scheduling.
+/// Detailed gathering happens at treated-worker launch, so flag-off mints
+/// retain their original API cost and log selection.
 ///
 /// `make_reader` is the injectable factory (production:
 /// [`crate::ci_log_reader::reader_for`]; tests: no-op or a recording fake).
@@ -1168,39 +1167,16 @@ async fn fetch_and_store_log_excerpt(
     failures: &[RequiredCheckFailure],
     make_reader: crate::ci_log_reader::CiLogReaderFactory,
 ) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let since = now.saturating_sub(7 * 24 * 3600);
-    let recent_json = work_db
-        .recent_ci_remediation_failed_checks(&attempt.id, since, 50)
-        .unwrap_or_default();
-    let names: Vec<&str> = failures
-        .iter()
-        .map(|f| f.name.as_str())
-        .filter(|n| !n.is_empty())
-        .collect();
-    let recent = crate::ci_log_reader::count_recent_same_checks(&names, &recent_json);
-    let collected = crate::ci_log_reader::collect_failure_detail(failures, make_reader, recent).await;
-    if let Some(full) = collected.first_full_log.as_deref() {
-        let excerpt = crate::ci_log_reader::control_excerpt(full);
-        if !excerpt.is_empty()
+    if let Some(failure) = failures.iter().find(|f| f.provider_job_id.is_some()) {
+        let reader = make_reader(failure.provider, &failure.target_url);
+        if let Ok(excerpt) = reader
+            .read_log_tail(failure.provider_job_id.as_deref().unwrap_or_default(), 100)
+            .await
+            && !excerpt.is_empty()
             && let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, &excerpt)
         {
-            tracing::debug!(
-                attempt_id = %attempt.id,
-                ?err,
-                "ci_watch: failed to store pre-spawn log excerpt",
-            );
+            tracing::debug!(?err, "ci_watch: failed to store pre-spawn log excerpt");
         }
-    }
-    if let Err(err) = work_db.set_ci_remediation_failure_detail(&attempt.id, &collected.json) {
-        tracing::debug!(
-            attempt_id = %attempt.id,
-            ?err,
-            "ci_watch: failed to store failure detail; treatment will fall back",
-        );
     }
 }
 

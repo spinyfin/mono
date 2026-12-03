@@ -304,16 +304,31 @@ pub struct FamilyOutcomeRecord {
     /// executions up to the merge (or to now for an open PR).
     #[builder(default)]
     pub ci_fix_run_tokens: Vec<i64>,
-    /// Wall-clock milliseconds of those CI-fix runs that recorded
-    /// `agent_active_ms`.
+    /// Elapsed milliseconds of countable completed CI repairs.
     #[builder(default)]
     pub ci_fix_run_wall_ms: Vec<i64>,
-    /// Terminal CI-fix remediations whose status is `succeeded`.
+    /// Pushed code repairs whose first terminal CI result was green.
     #[builder(default)]
     pub ci_fix_succeeded: u64,
-    /// Terminal CI-fix remediations (`succeeded` / `failed` / `retriggered`).
+    /// Pushed code repairs with an observed first terminal CI result.
     #[builder(default)]
     pub ci_fix_attempts: u64,
+    #[builder(default)]
+    pub ci_fix_bandaid_detected: u64,
+    #[builder(default)]
+    pub ci_fix_bandaid_measured: u64,
+    #[builder(default)]
+    pub ci_fix_bandaid_unavailable: u64,
+    #[builder(default)]
+    pub ci_fix_unobserved: u64,
+    #[builder(default)]
+    pub ci_fix_retriggers: u64,
+    #[builder(default)]
+    pub ci_fix_rebases: u64,
+    #[builder(default)]
+    pub ci_fix_no_push: u64,
+    #[builder(default)]
+    pub ci_fix_fallbacks: u64,
 }
 
 #[derive(Debug, Clone, bon::Builder)]

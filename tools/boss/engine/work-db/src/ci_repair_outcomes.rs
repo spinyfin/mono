@@ -808,35 +808,43 @@ impl WorkDb {
         &self,
         root_ids: &[impl AsRef<str>],
     ) -> Result<HashMap<String, CiRepairOutcomeTotals>> {
-        if root_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
         let conn = self.connect()?;
-        let root_map = chain_helpers::chain_roots(&conn, root_ids)?;
-        let mut normalized: Vec<String> = root_ids
-            .iter()
-            .map(|id| {
-                root_map
-                    .get(id.as_ref())
-                    .cloned()
-                    .unwrap_or_else(|| id.as_ref().to_owned())
-            })
-            .collect();
-        normalized.sort();
-        normalized.dedup();
-        let ids = serde_json::to_string(&normalized)?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {OUTCOME_COLUMNS} FROM ci_repair_outcomes
-              WHERE work_item_id IN (SELECT value FROM json_each(?1))"
-        ))?;
-        let rows = stmt.query_map([&ids], map_outcome)?;
-        let mut totals: HashMap<String, CiRepairOutcomeTotals> = HashMap::new();
-        for row in rows {
-            let outcome = row?;
-            add_to_totals(totals.entry(outcome.work_item_id.clone()).or_default(), &outcome);
-        }
-        Ok(totals)
+        read_totals_for_roots(&conn, root_ids)
     }
+}
+
+/// Read repair totals inside the caller's report snapshot.
+pub(crate) fn read_totals_for_roots(
+    conn: &Connection,
+    root_ids: &[impl AsRef<str>],
+) -> Result<HashMap<String, CiRepairOutcomeTotals>> {
+    if root_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let root_map = chain_helpers::chain_roots(conn, root_ids)?;
+    let mut normalized: Vec<String> = root_ids
+        .iter()
+        .map(|id| {
+            root_map
+                .get(id.as_ref())
+                .cloned()
+                .unwrap_or_else(|| id.as_ref().to_owned())
+        })
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    let ids = serde_json::to_string(&normalized)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {OUTCOME_COLUMNS} FROM ci_repair_outcomes
+              WHERE work_item_id IN (SELECT value FROM json_each(?1))"
+    ))?;
+    let rows = stmt.query_map([&ids], map_outcome)?;
+    let mut totals: HashMap<String, CiRepairOutcomeTotals> = HashMap::new();
+    for row in rows {
+        let outcome = row?;
+        add_to_totals(totals.entry(outcome.work_item_id.clone()).or_default(), &outcome);
+    }
+    Ok(totals)
 }
 
 #[cfg(test)]

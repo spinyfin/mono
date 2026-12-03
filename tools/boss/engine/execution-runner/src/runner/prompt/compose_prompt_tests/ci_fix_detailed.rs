@@ -58,11 +58,10 @@ fn treated_ci_fix_brief_renders_jobs_targets_and_guardrails() {
         "OS: `macos`",
         "`//tools/boss/engine/core:memory_budget_test` **FAIL**",
         "assertion failed: rss < budget",
-        "failed 2 time(s) recently",
         "### Guardrails",
         "Do not raise budgets, thresholds or timeouts",
         "stop and report the evidence",
-        "The mint-time failure detail is in **Detailed failure** above",
+        "The gathered failure detail is in **Detailed failure** above",
     ] {
         assert!(prompt.contains(required), "missing {required}:\n{prompt}");
     }
@@ -71,8 +70,8 @@ fn treated_ci_fix_brief_renders_jobs_targets_and_guardrails() {
         "treated brief must not dump the control 100-line tail:\n{prompt}",
     );
     assert!(
-        !prompt.contains("### Failing required checks"),
-        "treated brief replaces the check list:\n{prompt}",
+        prompt.contains("### Failing required checks"),
+        "treated brief retains the complete check list:\n{prompt}",
     );
     assert!(
         prompt.contains("A revision never opens a new PR."),
@@ -122,4 +121,54 @@ fn untreated_ci_fix_brief_keeps_control_even_when_detail_json_is_present() {
     assert!(prompt.contains("ERROR: test failed at line 42"));
     assert!(!prompt.contains("### Detailed failure"));
     assert!(!prompt.contains("### Guardrails"));
+}
+
+#[test]
+fn revision_directive_with_ci_fix_provenance_injects_ci_fragment() {
+    let work_item = revision_task_with_created_via(None, "ci-fix:crm_frag_01");
+    let attempt = sample_ci_attempt();
+    let prompt = compose_execution_prompt(
+        ExecutionPromptParams::builder()
+            .review_signal_checks(|_| &[])
+            .execution(&revision_execution("https://github.com/org/repo/pull/77"))
+            .work_item(&work_item)
+            .workspace_path(std::path::Path::new("/tmp/workspace"))
+            .ci_attempt(&attempt)
+            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+            .build(),
+    );
+    // Must contain the CI remediation section header.
+    assert!(
+        prompt.contains("## CI remediation context"),
+        "CI fragment must be injected into revision directive:\n{prompt}",
+    );
+    // Must embed the attempt id.
+    assert!(
+        prompt.contains("`crm_frag_01`"),
+        "CI fragment must include the attempt id:\n{prompt}",
+    );
+    // Must embed the failing check name.
+    assert!(
+        prompt.contains("`ci/test`"),
+        "CI fragment must render the failing check list:\n{prompt}",
+    );
+    // Must embed the log excerpt.
+    assert!(
+        prompt.contains("ERROR: test failed at line 42"),
+        "CI fragment must include the log excerpt:\n{prompt}",
+    );
+    // Must contain the pre-filled bk commands block.
+    assert!(
+        prompt.contains("bk build view 1329 --pipeline mypipeline"),
+        "CI fragment must include pre-filled bk build view command:\n{prompt}",
+    );
+    assert!(
+        prompt.contains("bk job log --pipeline mypipeline --build-number 1329 job-uuid-456"),
+        "CI fragment must include pre-filled bk job log command:\n{prompt}",
+    );
+    // Must still contain the base revision directive spine.
+    assert!(
+        prompt.contains("A revision never opens a new PR."),
+        "base revision directive must still be present:\n{prompt}",
+    );
 }

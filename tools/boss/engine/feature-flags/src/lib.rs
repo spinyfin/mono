@@ -56,22 +56,21 @@ use serde::{Deserialize, Serialize};
 mod experiments;
 pub use experiments::{
     ApplicableDrivers, BATCHED_SEARCH_EXPERIMENT, BLOCKING_WAITS_AB_SPLIT_FLAG, BLOCKING_WAITS_EXPERIMENT,
-    CI_AS_BUILD_AB_SPLIT_FLAG, CI_AS_BUILD_EXPERIMENT, CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG,
-    CI_FIX_STANDARD_TIER_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-    CODEX_REVIEW_SOL_AB_SPLIT_FLAG, CODEX_REVIEW_SOL_EXPERIMENT, DELTA_REREVIEW_AB_SPLIT_FLAG,
-    DELTA_REREVIEW_EXPERIMENT, EXPERIMENT_FLAG_CATEGORY, EXPERIMENTS, ExperimentArm, ExperimentArmSet, ExperimentFocus,
-    ExperimentLane, ExperimentListState, ExperimentListing, ExperimentRunPredicate, ExperimentSpec, ExperimentState,
-    INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
-    MIN_REVIEW_CHANGED_LINES_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_TREATMENT, POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG,
-    POST_MERGE_REVIEW_SLIM_EXPERIMENT, RETIRED_EXPERIMENTS, REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG,
-    REVIEW_GUIDE_WHEN_READY_EXPERIMENT, REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT,
-    RetiredExperiment, RetiredExperimentOutcome, SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG,
-    SUPERVISOR_STANDARD_TIER_EXPERIMENT, TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG, TERSE_WORKER_OUTPUT_EXPERIMENT,
-    TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_EXPERIMENT, ab_split_flag_name, assign_arm,
-    experiment_applicable_drivers, experiment_run_predicate, experiment_spec, experiment_state, is_retired_experiment,
-    is_valid_key, list_experiments, resolve_arms, resolve_arms_for_driver, resolve_coordinator_arms,
-    retired_experiment,
-    CI_FIX_DETAILED_BRIEF_AB_SPLIT_FLAG, CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+    CI_AS_BUILD_AB_SPLIT_FLAG, CI_AS_BUILD_EXPERIMENT, CI_FIX_DETAILED_BRIEF_AB_SPLIT_FLAG,
+    CI_FIX_DETAILED_BRIEF_EXPERIMENT, CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_EXPERIMENT,
+    CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, CODEX_REVIEW_SOL_AB_SPLIT_FLAG,
+    CODEX_REVIEW_SOL_EXPERIMENT, DELTA_REREVIEW_AB_SPLIT_FLAG, DELTA_REREVIEW_EXPERIMENT, EXPERIMENT_FLAG_CATEGORY,
+    EXPERIMENTS, ExperimentArm, ExperimentArmSet, ExperimentFocus, ExperimentLane, ExperimentListState,
+    ExperimentListing, ExperimentRunPredicate, ExperimentSpec, ExperimentState, INVESTIGATION_ROUTING_AB_SPLIT_FLAG,
+    INVESTIGATION_ROUTING_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG, MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
+    MIN_REVIEW_CHANGED_LINES_TREATMENT, POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG, POST_MERGE_REVIEW_SLIM_EXPERIMENT,
+    RETIRED_EXPERIMENTS, REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
+    REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT, RetiredExperiment, RetiredExperimentOutcome,
+    SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG, SUPERVISOR_STANDARD_TIER_EXPERIMENT, TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG,
+    TERSE_WORKER_OUTPUT_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_EXPERIMENT,
+    ab_split_flag_name, assign_arm, experiment_applicable_drivers, experiment_run_predicate, experiment_spec,
+    experiment_state, is_retired_experiment, is_valid_key, list_experiments, resolve_arms, resolve_arms_for_driver,
+    resolve_coordinator_arms, retired_experiment,
 };
 
 /// One feature flag entry in the registry. The registry is the
@@ -497,20 +496,26 @@ const LEGACY_REGISTRY: &[(u32, FeatureFlagSpec)] = &[
             capability_id: None,
         },
     ),
-    (435, FeatureFlagSpec {
-        name: CI_FIX_DETAILED_BRIEF_EXPERIMENT,
-        description: "Experiment `ci_fix_detailed_brief` (token-consumption investigation; no lane). A CI-fix revision for a treated PR family launches with a detailed failure brief built at mint from Buildkite and GitHub (failing jobs with URL, host/agent and OS; Bazel target labels and FAIL/TIMEOUT/build-error/flaky status; a capped decisive-error excerpt; a cheap local flakiness signal) plus guardrails against raising budgets, timeouts, retries, skips or cache bypasses. Control keeps today's short CI-fix brief. If gathering detail fails, that run falls back to the control brief and records the fallback; the revision still mints. Which families are treated is decided by `ci_fix_detailed_brief_ab_split`, and every launch records its family's arm so the arms can be compared in the Token Usage window. Has no effect while `token_experiments` is off. DEFAULT OFF: ships inert. Kill switch: set false and the next launch (including a retry) gets today's brief; a worker already running keeps the brief it started with.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: false,
-        capability_id: None,
-    }),
-    (436, FeatureFlagSpec {
-        name: CI_FIX_DETAILED_BRIEF_AB_SPLIT_FLAG,
-        description: "Run `ci_fix_detailed_brief` as an A/B experiment on half of PR families, chosen by a stable hash of the PR family and the experiment key. A work item and all of its revisions, reviews and guides share one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has no effect while `ci_fix_detailed_brief` is off. DEFAULT ON, so switching `ci_fix_detailed_brief` on starts the split; turn this off to treat every family.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    }),
+    (
+        435,
+        FeatureFlagSpec {
+            name: CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+            description: "Experiment `ci_fix_detailed_brief` (token-consumption investigation; no lane). A CI-fix revision for a treated PR family launches with a detailed failure brief built at mint from Buildkite and GitHub (failing jobs with URL, host/agent and OS; Bazel target labels and FAIL/TIMEOUT/build-error/flaky status; a capped decisive-error excerpt; a cheap local flakiness signal) plus guardrails against raising budgets, timeouts, retries, skips or cache bypasses. Control keeps today's short CI-fix brief. If gathering detail fails, that run falls back to the control brief and records the fallback; the revision still mints. Which families are treated is decided by `ci_fix_detailed_brief_ab_split`, and every launch records its family's arm so the arms can be compared in the Token Usage window. Has no effect while `token_experiments` is off. DEFAULT OFF: ships inert. Kill switch: set false and the next launch (including a retry) gets today's brief; a worker already running keeps the brief it started with.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        436,
+        FeatureFlagSpec {
+            name: CI_FIX_DETAILED_BRIEF_AB_SPLIT_FLAG,
+            description: "Run `ci_fix_detailed_brief` as an A/B experiment on half of PR families, chosen by a stable hash of the PR family and the experiment key. A work item and all of its revisions, reviews and guides share one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has no effect while `ci_fix_detailed_brief` is off. DEFAULT ON, so switching `ci_fix_detailed_brief` on starts the split; turn this off to treat every family.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
     (
         440,
         FeatureFlagSpec {

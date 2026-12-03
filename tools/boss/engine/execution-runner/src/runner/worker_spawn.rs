@@ -1058,7 +1058,7 @@ pub async fn compose_worker_spawn(
     // look up the linked attempt by the id embedded in created_via
     // (format: "ci-fix:<crm_id>") so compose_revision_directive can
     // inject the CI remediation fragment.
-    let ci_attempt = if execution.kind == ExecutionKind::CiRemediation {
+    let mut ci_attempt = if execution.kind == ExecutionKind::CiRemediation {
         work_db
             .active_ci_remediation_for_work_item(&execution.work_item_id)
             .ok()
@@ -1070,6 +1070,22 @@ pub async fn compose_worker_spawn(
     } else {
         None
     };
+    if ci_fix_detailed_brief && let Some(attempt) = ci_attempt.as_mut() {
+        let detail = if execution.kind == ExecutionKind::RevisionImplementation
+            && attempt.failure_kind.as_deref().unwrap_or("pr_branch_ci") == "pr_branch_ci"
+            && attempt.attempt_kind == "fix"
+        {
+            crate::ci_log_reader::failure_detail::collect_snapshot(
+                &attempt.failed_checks,
+                crate::ci_log_reader::reader_for,
+            )
+            .await
+        } else {
+            crate::ci_log_reader::FailureDetail::fallback("unsupported_brief_path").to_json()
+        };
+        work_db.set_ci_remediation_failure_detail(&attempt.id, &detail)?;
+        attempt.failure_detail = Some(detail);
+    }
     // Fetch the product before composing the prompt so we can pass
     // editorial_rules, dispatch_preamble, and design_guidance into
     // compose_execution_prompt. Derived via `WorkItem::product_id()` — which

@@ -287,6 +287,37 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
         let mut records = read_family_outcomes(&tx, experiment, since_epoch_s, until_epoch_s)?;
+        let roots: Vec<_> = records.iter().map(|f| f.family_root.as_str()).collect();
+        let mut repair_totals = crate::ci_repair_outcomes::read_totals_for_roots(&tx, &roots)?;
+        let ids = query_ensure::id_array(&roots);
+        let mut fallbacks: HashMap<String, u64> = tx
+            .prepare(&format!(
+                "{} SELECT roots.cycle_root_id, COUNT(DISTINCT r.id)
+             FROM roots JOIN ci_remediations r ON r.work_item_id = roots.task_id
+             WHERE EXISTS (SELECT 1 FROM work_executions e JOIN tasks t ON t.id = e.work_item_id
+                 WHERE (t.id = r.revision_task_id OR (e.work_item_id = r.work_item_id AND e.kind = 'ci_remediation'))
+                 AND json_valid(e.experiment_arms)
+                 AND json_extract(e.experiment_arms, '$.ci_fix_detailed_brief') = 'treatment')
+             AND CASE WHEN json_valid(r.failure_detail) THEN COALESCE(json_extract(r.failure_detail, '$.ok'), 0) ELSE 0 END != 1
+             GROUP BY roots.cycle_root_id",
+                family_cte_of_bound_roots()
+            ))?
+            .query_map([ids], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for family in &mut records {
+            let totals = repair_totals.remove(&family.family_root).unwrap_or_default();
+            family.ci_fix_succeeded = totals.next_ci_green;
+            family.ci_fix_attempts = totals.next_ci_green + totals.next_ci_red;
+            family.ci_fix_run_wall_ms = totals.elapsed_ms;
+            family.ci_fix_bandaid_detected = totals.bandaid_detected;
+            family.ci_fix_bandaid_measured = totals.bandaid_detected + totals.bandaid_not_detected;
+            family.ci_fix_bandaid_unavailable = totals.bandaid_unavailable;
+            family.ci_fix_unobserved = totals.next_ci_unobserved;
+            family.ci_fix_retriggers = totals.excluded_retrigger;
+            family.ci_fix_rebases = totals.excluded_rebase;
+            family.ci_fix_no_push = totals.excluded_no_push;
+            family.ci_fix_fallbacks = fallbacks.remove(&family.family_root).unwrap_or(0);
+        }
         tx.commit()?;
         drop(conn);
         let counts: Vec<_> = records
@@ -410,9 +441,7 @@ fn read_family_outcomes_for_ledger(
         mut post_merge_runs,
         mut run_experiment_matches,
         mut ci_fix_run_metrics,
-        mut ci_fix_terminals,
     ) = (
-        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
@@ -519,7 +548,6 @@ fn read_family_outcomes_for_ledger(
             run_experiment_matches = loaded.run_experiment_matches;
         }
         ci_fix_run_metrics = read_ci_fix_run_metrics(conn, &ids, &ci_fix_pattern)?;
-        ci_fix_terminals = read_ci_fix_terminals(conn, &ids)?;
     }
 
     Ok(families
@@ -531,7 +559,6 @@ fn read_family_outcomes_for_ledger(
             let ci_fix_loops =
                 ci_fix_revisions.remove(&root).unwrap_or(0) + ci_remediation_execs.remove(&root).unwrap_or(0);
             let (ci_fix_run_tokens, ci_fix_run_wall_ms) = ci_fix_run_metrics.remove(&root).unwrap_or_default();
-            let (ci_fix_succeeded, ci_fix_attempts) = ci_fix_terminals.remove(&root).unwrap_or((0, 0));
             FamilyOutcomeRecord::builder()
                 .family_root(&root)
                 .maybe_opened_at_epoch_s(family.opened_at_epoch_s)
@@ -551,8 +578,6 @@ fn read_family_outcomes_for_ledger(
                 .run_experiment_matches(run_experiment_matches.remove(&root).unwrap_or_default())
                 .ci_fix_run_tokens(ci_fix_run_tokens)
                 .ci_fix_run_wall_ms(ci_fix_run_wall_ms)
-                .ci_fix_succeeded(ci_fix_succeeded)
-                .ci_fix_attempts(ci_fix_attempts)
                 .build()
         })
         .collect())
@@ -750,7 +775,7 @@ fn read_ci_fix_run_metrics(conn: &Connection, ids: &str, ci_fix_pattern: &str) -
     let queries = [
         format!(
             "{} SELECT roots.cycle_root_id, wr.input_tokens, wr.output_tokens,
-                    wr.cache_creation_tokens, wr.cache_read_tokens, wr.agent_active_ms
+                    wr.cache_creation_tokens, wr.cache_read_tokens, NULL
              FROM roots
              JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
              JOIN tasks t ON t.id = roots.task_id AND t.kind = 'revision' AND t.created_via LIKE ?2
@@ -761,7 +786,7 @@ fn read_ci_fix_run_metrics(conn: &Connection, ids: &str, ci_fix_pattern: &str) -
         ),
         format!(
             "{} SELECT roots.cycle_root_id, wr.input_tokens, wr.output_tokens,
-                    wr.cache_creation_tokens, wr.cache_read_tokens, wr.agent_active_ms
+                    wr.cache_creation_tokens, wr.cache_read_tokens, NULL
              FROM roots
              JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
              JOIN tasks t ON t.id = roots.task_id
@@ -799,25 +824,6 @@ fn read_ci_fix_run_metrics(conn: &Connection, ids: &str, ci_fix_pattern: &str) -
         }
     }
     Ok(metrics)
-}
-
-/// Terminal CI-fix remediations (`succeeded` / `failed` / `retriggered`) and
-/// how many of those succeeded, up to merge (or now for an open PR).
-fn read_ci_fix_terminals(conn: &Connection, ids: &str) -> Result<HashMap<String, (u64, u64)>> {
-    Ok(conn
-        .prepare(&format!(
-            "{} SELECT roots.cycle_root_id,
-                    COUNT(DISTINCT CASE WHEN r.status = 'succeeded' THEN r.id END),
-                    COUNT(DISTINCT CASE WHEN r.status IN ('succeeded', 'failed', 'retriggered') THEN r.id END)
-             FROM roots
-             JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
-             JOIN ci_remediations r ON r.work_item_id = roots.task_id
-             WHERE (o.merged_at IS NULL OR CAST(r.created_at AS INTEGER) <= CAST(o.merged_at AS INTEGER))
-             GROUP BY roots.cycle_root_id",
-            family_cte_of_bound_roots()
-        ))?
-        .query_map([ids], |row| Ok((row.get::<_, String>(0)?, (row.get(1)?, row.get(2)?))))?
-        .collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(test)]

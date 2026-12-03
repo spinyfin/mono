@@ -5,8 +5,6 @@
 //! `{"ok":false,"reason":...}` rather than an error, so minting a revision
 //! never blocks on this path.
 
-use std::collections::BTreeMap;
-
 use boss_github::RequiredCheckFailure;
 use serde::{Deserialize, Serialize};
 
@@ -14,11 +12,11 @@ use super::{CiLogReaderFactory, tail_lines};
 
 /// Jobs parsed into one brief. Extra jobs beyond this are omitted.
 pub const MAX_JOBS: usize = 4;
-/// Bazel (or other) targets quoted per brief.
+/// Maximum targets parsed per job and rendered globally per brief.
 pub const MAX_TARGETS: usize = 8;
 /// Lines of decisive error kept per target.
 pub const MAX_ERROR_LINES: usize = 24;
-/// Characters of decisive error kept per target.
+/// Maximum UTF-8 bytes of decisive error kept per target.
 pub const MAX_ERROR_CHARS: usize = 1500;
 /// Hard cap on the rendered detailed-failure markdown section.
 pub const MAX_BRIEF_CHARS: usize = 8192;
@@ -37,7 +35,7 @@ pub struct FailureDetail {
     pub recent_same_check: Vec<RecentCheckFailure>,
 }
 
-/// One failing check/job the engine could name at mint.
+/// One failing check/job the engine could name at launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct JobDetail {
@@ -66,9 +64,8 @@ pub struct TargetDetail {
     pub error: Option<String>,
 }
 
-/// How often the same check name failed recently in this engine's own
-/// `ci_remediations` rows — a cheap local flakiness signal, not a
-/// Buildkite history query.
+/// Legacy snapshot field retained for deserialization; never rendered or
+/// used to infer flakiness because check-name matches do not identify a failure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentCheckFailure {
     pub name: String,
@@ -94,91 +91,79 @@ impl FailureDetail {
     }
 }
 
-/// Result of collecting logs at mint: the first job's full log (for the
+/// Result of collecting logs at launch: the first job's full log (for the
 /// control 100-line tail) and the JSON snapshot for the treatment brief.
 pub struct CollectedFailureDetail {
     pub first_full_log: Option<String>,
     pub json: String,
 }
 
-/// Fetch up to [`MAX_JOBS`] failing-job logs, parse them, and return both
-/// the first full log (so the caller can store today's control excerpt)
-/// and the JSON snapshot. Never errors: a total miss is a fallback JSON.
+/// Fetch up to [`MAX_JOBS`] failing-job logs. Any incomplete or unparseable
+/// gather records a fallback instead of replacing the control brief.
 pub async fn collect_failure_detail(
     failures: &[RequiredCheckFailure],
     make_reader: CiLogReaderFactory,
     recent_same_check: Vec<RecentCheckFailure>,
 ) -> CollectedFailureDetail {
-    let with_jobs: Vec<&RequiredCheckFailure> = failures
-        .iter()
-        .filter(|f| f.provider_job_id.as_deref().is_some_and(|id| !id.is_empty()))
-        .take(MAX_JOBS)
-        .collect();
-    if with_jobs.is_empty() {
-        if failures.is_empty() {
-            return CollectedFailureDetail {
-                first_full_log: None,
-                json: FailureDetail::fallback("no_job_id").to_json(),
-            };
-        }
-        // Checks exist but none carried a job id. Still record the names
-        // so a treated brief can name the checks even without a log.
-        let jobs = failures.iter().take(MAX_JOBS).map(job_from_check).collect::<Vec<_>>();
-        return CollectedFailureDetail {
-            first_full_log: None,
-            json: FailureDetail {
-                ok: true,
-                reason: None,
-                jobs,
-                recent_same_check,
-            }
-            .to_json(),
-        };
-    }
-
     let mut jobs = Vec::new();
     let mut first_full_log = None;
-    for failure in with_jobs {
-        let job_id = failure.provider_job_id.as_deref().unwrap_or("");
+    let mut reason = (failures.len() > MAX_JOBS).then_some("job_limit_exceeded");
+    for (index, failure) in failures.iter().take(MAX_JOBS).enumerate() {
+        let Some(job_id) = failure.provider_job_id.as_deref().filter(|id| !id.is_empty()) else {
+            reason = Some("no_job_id");
+            continue;
+        };
         let reader = make_reader(failure.provider, &failure.target_url);
         match reader.read_log_full(job_id).await {
             Ok(log) if !log.is_empty() => {
-                if first_full_log.is_none() {
+                if index == 0 {
                     first_full_log = Some(log.clone());
                 }
-                jobs.push(parse_job(failure, &log));
+                let mut job = parse_job(failure, &log);
+                if let Ok((agent, os)) = reader.read_host(job_id).await {
+                    job.agent = agent.or(job.agent);
+                    job.os = os.or(job.os);
+                }
+                if job.targets.is_empty() {
+                    reason = Some("no_targets_parsed");
+                }
+                jobs.push(job);
             }
-            Ok(_) | Err(_) => {
-                jobs.push(job_from_check(failure));
-            }
+            _ => reason = Some("partial_fetch_failed"),
         }
     }
-
-    let json = if first_full_log.is_none() && jobs.iter().all(|j| j.targets.is_empty() && j.agent.is_none()) {
-        FailureDetail::fallback("log_fetch_failed").to_json()
-    } else {
-        FailureDetail {
-            ok: true,
-            reason: None,
-            jobs,
-            recent_same_check,
-        }
-        .to_json()
-    };
+    if failures.is_empty() {
+        reason = Some("no_job_id");
+    }
+    let json = FailureDetail {
+        ok: reason.is_none(),
+        reason: reason.map(str::to_owned),
+        jobs,
+        recent_same_check,
+    }
+    .to_json();
     CollectedFailureDetail { first_full_log, json }
 }
 
-fn job_from_check(failure: &RequiredCheckFailure) -> JobDetail {
-    JobDetail {
-        name: failure.name.clone(),
-        conclusion: failure.conclusion.clone(),
-        url: failure.target_url.clone(),
-        job_id: failure.provider_job_id.clone(),
-        provider: provider_name(failure.provider),
-        agent: None,
-        os: None,
-        targets: Vec::new(),
-    }
+/// Gather a persisted check snapshot at treated-worker launch; malformed snapshots fall back.
+pub async fn collect_snapshot(raw: &str, make_reader: CiLogReaderFactory) -> String {
+    let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
+        return FailureDetail::fallback("invalid_checks").to_json();
+    };
+    let failures: Vec<_> = entries
+        .iter()
+        .map(|v| {
+            let url = v["target_url"].as_str().unwrap_or_default();
+            RequiredCheckFailure::builder()
+                .name(v["name"].as_str().unwrap_or_default())
+                .conclusion(v["conclusion"].as_str().unwrap_or_default())
+                .target_url(url)
+                .provider(boss_github::provider_for_url(url))
+                .maybe_provider_job_id(v["provider_job_id"].as_str().map(str::to_owned))
+                .build()
+        })
+        .collect();
+    collect_failure_detail(&failures, make_reader, Vec::new()).await.json
 }
 
 fn provider_name(provider: boss_github::CiProvider) -> String {
@@ -210,21 +195,15 @@ fn parse_agent_os(log: &str) -> (Option<String>, Option<String>) {
     let mut agent = None;
     let mut os = None;
     for line in &head {
-        let lower = line.to_ascii_lowercase();
+        let lower = line.trim().to_ascii_lowercase();
         if agent.is_none()
-            && let Some(value) = capture_after(&lower, line, &["runner name:", "agent:", "running on "])
+            && let Some(value) = capture_after(&lower, line.trim(), &["runner name:", "agent:", "running on "])
         {
             agent = Some(trim_token(&value));
         }
         if os.is_none() {
-            if let Some(value) = capture_after(&lower, line, &["runner os:", "operating system:", "os:"]) {
-                os = Some(trim_token(&value));
-            } else if lower.contains("darwin") || lower.contains("macos") {
-                os = Some("macos".into());
-            } else if lower.contains("linux") {
-                os = Some("linux".into());
-            } else if lower.contains("windows") {
-                os = Some("windows".into());
+            if let Some(value) = capture_after(&lower, line.trim(), &["runner os:", "operating system:", "os:"]) {
+                os = Some(trim_token(&value).to_ascii_lowercase());
             }
         }
         if agent.is_some() && os.is_some() {
@@ -236,7 +215,8 @@ fn parse_agent_os(log: &str) -> (Option<String>, Option<String>) {
 
 fn capture_after(lower: &str, original: &str, keys: &[&str]) -> Option<String> {
     for key in keys {
-        if let Some(idx) = lower.find(key) {
+        if lower.starts_with(key) {
+            let idx = 0;
             let rest = original.get(idx + key.len()..)?.trim();
             if !rest.is_empty() {
                 return Some(rest.to_owned());
@@ -260,19 +240,32 @@ fn parse_targets(log: &str) -> Vec<TargetDetail> {
     let lines: Vec<&str> = log.lines().collect();
     let mut found: Vec<(usize, String, String)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        if let Some((status, label)) = target_from_line(line)
-            && !found.iter().any(|(_, existing, _)| existing == &label)
-        {
-            found.push((i, label, status));
-            if found.len() >= MAX_TARGETS {
-                break;
+        if let Some((status, label)) = target_from_line(line) {
+            if let Some((_, _, previous)) = found.iter_mut().find(|(_, existing, _)| existing == &label) {
+                if matches!(status.as_str(), "FLAKY" | "TIMEOUT") {
+                    *previous = status;
+                }
+            } else if found.len() < MAX_TARGETS {
+                found.push((i, label, status));
             }
         }
     }
+
     found
         .into_iter()
         .map(|(i, label, status)| TargetDetail {
-            error: excerpt_around(&lines, i),
+            error: {
+                let start = lines[..i]
+                    .iter()
+                    .rposition(|line| target_from_line(line).is_some())
+                    .map_or(0, |n| n + 1);
+                let end = lines[i + 1..]
+                    .iter()
+                    .position(|line| target_from_line(line).is_some())
+                    .map_or(lines.len(), |n| i + 1 + n);
+                let diagnostic = (i..end).chain(start..i).find(|&n| decisive(lines[n])).unwrap_or(i);
+                excerpt_around(&lines[..end], diagnostic.saturating_sub(2).max(start))
+            },
             label,
             status,
         })
@@ -334,7 +327,7 @@ fn excerpt_around(lines: &[&str], start: usize) -> Option<String> {
             break;
         }
         if line.len() > remaining {
-            body.push(format!("{}…", &line[..remaining]));
+            body.push(clip(line, remaining));
             break;
         }
         chars += line.len() + 1;
@@ -345,158 +338,82 @@ fn excerpt_around(lines: &[&str], start: usize) -> Option<String> {
     if text.is_empty() { None } else { Some(text.to_owned()) }
 }
 
-/// Render the treatment brief section. Returns `None` when the snapshot is
-/// missing, malformed, or a recorded fallback — the caller then keeps today's
-/// control checks + excerpt.
+fn decisive(line: &str) -> bool {
+    line.contains("panicked at")
+        || line.contains("assertion")
+        || line.contains("error[")
+        || line.starts_with("error:")
+        || line.starts_with("ERROR:")
+        || line.contains("TIMEOUT")
+}
+
+fn clip(text: &str, bytes: usize) -> String {
+    if text.len() <= bytes {
+        return text.to_owned();
+    }
+    let mut end = bytes.saturating_sub("…".len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if bytes < "…".len() {
+        return String::new();
+    }
+    format!("{}…", &text[..end])
+}
+
+/// Render complete bounded evidence sections, reserving guardrails and the omission notice.
 pub fn format_detailed_brief(json: &str) -> Option<String> {
     let detail = FailureDetail::from_json(json)?;
     if !detail.ok {
         return None;
     }
-    let mut out = String::from("### Detailed failure\n\n");
-    if detail.jobs.is_empty() {
-        out.push_str("_No failing job could be named. Use `gh pr checks` to enumerate required checks._\n\n");
-    }
-    for job in &detail.jobs {
-        out.push_str(&format!(
-            "- `{name}` — {conclusion} ({provider}): {url}",
-            name = job.name,
-            conclusion = job.conclusion,
-            provider = job.provider,
-            url = job.url,
-        ));
-        if let Some(job_id) = job.job_id.as_deref() {
-            out.push_str(&format!(" (job `{job_id}`)"));
-        }
-        out.push('\n');
-        match (&job.agent, &job.os) {
-            (Some(agent), Some(os)) => out.push_str(&format!("  host/agent: `{agent}`; OS: `{os}`\n")),
-            (Some(agent), None) => out.push_str(&format!("  host/agent: `{agent}`\n")),
-            (None, Some(os)) => out.push_str(&format!("  OS: `{os}`\n")),
-            (None, None) => {}
-        }
-        for target in &job.targets {
-            out.push_str(&format!("  - `{}` **{}**\n", target.label, target.status));
-            if let Some(error) = target.error.as_deref() {
-                out.push_str("    ```\n");
-                for line in error.lines() {
-                    out.push_str("    ");
-                    out.push_str(line);
-                    out.push('\n');
-                }
-                out.push_str("    ```\n");
-            }
-        }
-    }
-    if !detail.recent_same_check.is_empty() {
-        out.push('\n');
-        out.push_str("Recent same-check failures on this engine (other PRs or earlier heads):\n");
-        for recent in &detail.recent_same_check {
-            out.push_str(&format!(
-                "- `{}` failed {} time(s) recently. Treat as a flakiness signal, not proof.\n",
-                recent.name, recent.prior_failures
-            ));
-        }
-    }
-    out.push('\n');
-    out.push_str("### Guardrails\n\n");
-    out.push_str(
-        "- Fix the root cause of the failing check. Do not raise budgets, thresholds or timeouts; \
-         do not add retries; do not skip or tag out tests; do not bypass caches.\n\
-         - If the failure looks pre-existing on main or flaky rather than caused by this PR, \
-         stop and report the evidence. Do not change unrelated code.\n\n",
+    let mut out = String::from(
+        "### Detailed failure\n\n### Guardrails\n\n\
+        - Fix the root cause of the failing check. Do not raise budgets, thresholds or timeouts; \
+        do not add retries; do not skip or tag out tests; do not bypass caches.\n\
+        - If the failure looks pre-existing on main or flaky rather than caused by this PR, \
+        stop and report the evidence. Do not change unrelated code.\n\n",
     );
-    if out.len() > MAX_BRIEF_CHARS {
-        out.truncate(MAX_BRIEF_CHARS);
-        out.push_str("\n…\n");
+    out.push_str(&format!(
+        "Detail gathered for {} of {} checks.\n\n",
+        detail.jobs.len(),
+        detail.jobs.len()
+    ));
+    let total: usize = detail.jobs.iter().map(|j| j.targets.len()).sum();
+    let mut shown = 0;
+    for job in &detail.jobs {
+        for target in &job.targets {
+            let mut section = format!(
+                "- `{}` — {} ({}): {} (job `{}`)\n  host/agent: `{}`; OS: `{}`\n  - `{}` **{}**\n",
+                clip(&job.name, 160),
+                clip(&job.conclusion, 40),
+                clip(&job.provider, 40),
+                clip(&job.url, 512),
+                clip(job.job_id.as_deref().unwrap_or("unknown"), 100),
+                clip(job.agent.as_deref().unwrap_or("unknown"), 100),
+                clip(job.os.as_deref().unwrap_or("unknown"), 100),
+                clip(&target.label, 256),
+                clip(&target.status, 40)
+            );
+            if let Some(error) = &target.error {
+                // Indented code cannot swallow the surrounding prompt, even if the log contains fences.
+                section.push('\n');
+                for line in clip(error, MAX_ERROR_CHARS).lines() {
+                    section.push_str("        ");
+                    section.push_str(line);
+                    section.push('\n');
+                }
+                section.push('\n');
+            }
+            if shown == MAX_TARGETS || out.len() + section.len() + 80 > MAX_BRIEF_CHARS {
+                out.push_str(&format!("\n({} more targets omitted)\n", total - shown));
+                return Some(out);
+            }
+            out.push_str(&section);
+            shown += 1;
+        }
     }
     Some(out)
-}
-
-/// Cheap band-aid detector: a change whose paths and patch only touch
-/// timeouts, budgets, test skip/ignore tags, check thresholds, or cache
-/// bypass flags. Used when a completion records the revision's diff.
-pub fn is_bandaid_change(paths: &[&str], patch: &str) -> bool {
-    if paths.is_empty() && patch.trim().is_empty() {
-        return false;
-    }
-    if !patch.trim().is_empty() {
-        return patch_looks_like_bandaid(&patch.to_ascii_lowercase());
-    }
-    paths.iter().all(|path| path_looks_like_budget_or_check(path))
-}
-
-fn path_looks_like_budget_or_check(path: &str) -> bool {
-    let n = path.to_ascii_lowercase();
-    n.ends_with("checks.yaml")
-        || n.contains("timeout")
-        || n.contains("budget")
-        || n.contains("memory")
-        || n.contains(".bazelrc")
-}
-
-fn patch_looks_like_bandaid(patch_l: &str) -> bool {
-    let added: Vec<&str> = patch_l
-        .lines()
-        .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
-        .map(|line| line[1..].trim())
-        .filter(|line| !line.is_empty())
-        .collect();
-    if added.is_empty() {
-        return false;
-    }
-    added.iter().all(|line| line_is_bandaid(line))
-}
-
-/// A raised limit, skip/ignore tag, or cache-bypass flag — not a mention of
-/// `rss()` / `budget()` inside a real fix.
-fn line_is_bandaid(line: &str) -> bool {
-    let t = line.trim();
-    if t.contains("#[ignore")
-        || t.contains("#[cfg(not")
-        || t.contains("nouse_action_cache")
-        || t.contains("remote_accept_cached=false")
-        || t.contains("noremote")
-        || t.contains("bazel clean")
-        || t.contains("disk_cache=")
-        || t.contains("xfail")
-        || t.contains(".skip(")
-        || t.contains("skip =")
-        || t.contains("skip=")
-    {
-        return true;
-    }
-    assigned_limit_key(t)
-}
-
-fn assigned_limit_key(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    for (i, &c) in bytes.iter().enumerate() {
-        if c != b':' && c != b'=' {
-            continue;
-        }
-        if c == b'=' && bytes.get(i + 1) == Some(&b'=') {
-            continue;
-        }
-        if c == b'=' && i > 0 && bytes[i - 1] == b'=' {
-            continue;
-        }
-        let prefix = lower[..i].trim_end();
-        let ident = prefix
-            .rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-            .next()
-            .unwrap_or("");
-        if ident.contains("timeout")
-            || ident.contains("budget")
-            || ident.contains("rss")
-            || ident == "max_lines"
-            || ident == "max_files"
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// Control excerpt: last [`CONTROL_EXCERPT_LINES`] of `full`.
@@ -504,38 +421,12 @@ pub fn control_excerpt(full: &str) -> String {
     tail_lines(full, CONTROL_EXCERPT_LINES)
 }
 
-/// Count prior failures of each check name from recent `failed_checks` JSON
-/// blobs. `current_names` are the names on this attempt, excluded from the
-/// count of the current row by the caller omitting it.
-pub fn count_recent_same_checks(
-    current_names: &[&str],
-    recent_failed_checks_json: &[String],
-) -> Vec<RecentCheckFailure> {
-    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-    for raw in recent_failed_checks_json {
-        let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
-            continue;
-        };
-        let mut seen = std::collections::HashSet::new();
-        for entry in entries {
-            let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if current_names.contains(&name) && seen.insert(name.to_owned()) {
-                *counts.entry(name.to_owned()).or_default() += 1;
-            }
-        }
-    }
-    counts
-        .into_iter()
-        .filter(|(_, n)| *n > 0)
-        .map(|(name, prior_failures)| RecentCheckFailure { name, prior_failures })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn is_bandaid_change(paths: &[&str], patch: &str) -> bool {
+        crate::bandaid::classify_bandaid_change(paths, patch) == crate::bandaid::BandaidDetection::Detected
+    }
     use boss_github::{CiProvider, RequiredCheckFailure};
 
     fn check(name: &str) -> RequiredCheckFailure {
@@ -625,7 +516,6 @@ ERROR: //foo:lib: building failed
             "//foo:bar",
             "**FAIL**",
             "assertion failed",
-            "failed 2 time(s) recently",
             "Do not raise budgets",
             "pre-existing",
         ] {
@@ -654,16 +544,110 @@ ERROR: //foo:lib: building failed
     }
 
     #[test]
-    fn count_recent_same_checks_counts_matching_names() {
-        let recent = vec![
-            r#"[{"name":"ci/test"}]"#.into(),
-            r#"[{"name":"ci/test"},{"name":"ci/lint"}]"#.into(),
-            r#"[{"name":"other"}]"#.into(),
-        ];
-        let counts = count_recent_same_checks(&["ci/test"], &recent);
-        assert_eq!(counts.len(), 1);
-        assert_eq!(counts[0].name, "ci/test");
-        assert_eq!(counts[0].prior_failures, 2);
+    fn unicode_cuts_and_maximum_brief_preserve_guardrails() {
+        let text = format!("{}✓終", "x".repeat(MAX_ERROR_CHARS - 1));
+        let excerpt = excerpt_around(&[&text], 0).unwrap();
+        assert!(excerpt.len() <= MAX_ERROR_CHARS);
+        assert!(excerpt.ends_with('…'));
+        let mut job = parse_job(&check("ci"), "FAIL: //foo:bar\nassertion failed");
+        job.targets = (0..MAX_TARGETS)
+            .map(|n| TargetDetail {
+                label: format!("//foo:test{n}"),
+                status: "FAIL".into(),
+                error: Some("✓".repeat(1500)),
+            })
+            .collect();
+        let detail = FailureDetail {
+            ok: true,
+            reason: None,
+            jobs: vec![job; MAX_JOBS],
+            recent_same_check: vec![],
+        };
+        let brief = format_detailed_brief(&detail.to_json()).unwrap();
+        assert!(brief.len() <= MAX_BRIEF_CHARS);
+        assert!(brief.contains("Do not raise budgets, thresholds or timeouts"));
+        assert!(brief.contains("do not add retries; do not skip or tag out tests; do not bypass caches"));
+        assert!(brief.contains("stop and report the evidence"));
+        assert!(brief.contains("more targets omitted"));
+        assert_eq!(brief.matches("```").count() % 2, 0);
+    }
+
+    #[test]
+    fn diagnostics_are_found_beyond_preamble_and_before_summary() {
+        let log = format!(
+            "FAIL: //foo:bar\n{}\nthread 'test' panicked at file.rs:2\nassertion failed\n//foo:bar FLAKY",
+            "setup\n".repeat(80)
+        );
+        let job = parse_job(&check("ci"), &log);
+        assert_eq!(job.targets[0].status, "FLAKY");
+        assert!(job.targets[0].error.as_ref().unwrap().contains("panicked"));
+        let job = parse_job(&check("ci"), "error[E0308]: mismatched types\n//foo:bar FAILED");
+        assert!(job.targets[0].error.as_ref().unwrap().contains("error[E0308]"));
+        let job = parse_job(&check("ci"), "repos: linux\nuser-agent: bogus\nFAIL: //foo:bar");
+        assert_eq!((job.agent, job.os), (None, None));
+    }
+
+    #[tokio::test]
+    async fn incomplete_gathers_fall_back_without_changing_first_log() {
+        fn reader(_: boss_github::CiProvider, url: &str) -> Box<dyn crate::CiLogReader> {
+            if url == "missing" {
+                crate::noop_reader_for(boss_github::CiProvider::Other, "")
+            } else {
+                Box::new(crate::FixedContentLogReader::new("FAIL: //foo:bar\nassertion failed"))
+            }
+        }
+        let mut first = check("first");
+        first.target_url = "missing".into();
+        let result = collect_failure_detail(&[first, check("second")], reader, vec![]).await;
+        assert!(result.first_full_log.is_none());
+        assert!(result.json.contains("partial_fetch_failed"));
+        let mut no_id = check("build-only");
+        no_id.provider_job_id = None;
+        no_id.target_url = "https://buildkite.com/org/pipe/builds/9".into();
+        for checks in [
+            vec![check("ci"), no_id.clone()],
+            vec![no_id],
+            vec![check("ci"); MAX_JOBS + 1],
+        ] {
+            let detail = collect_failure_detail(&checks, reader, vec![]).await;
+            assert!(!FailureDetail::from_json(&detail.json).unwrap().ok);
+        }
+        fn parse_miss(_: boss_github::CiProvider, _: &str) -> Box<dyn crate::CiLogReader> {
+            Box::new(crate::FixedContentLogReader::new("lint failed"))
+        }
+        assert!(
+            collect_failure_detail(&[check("lint")], parse_miss, vec![])
+                .await
+                .json
+                .contains("no_targets_parsed")
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn provider_metadata_uses_structured_host_fields() {
+        use crate::CiLogReader;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("provider");
+        std::fs::write(&script, r#"#!/bin/sh
+case "$2" in
+/pipelines/pipe/builds/7) echo '{"jobs":[{"id":"j","agent":{"name":"structured-agent","meta_data":["queue=ci","os=macos"]}}]}' ;;
+repos/org/repo/actions/jobs/j) echo '{"runner_name":"structured-runner","labels":["self-hosted","Linux"]}' ;;
+*) exit 1 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bk = crate::BuildkiteLogReader::with_binary(script.to_str().unwrap(), "pipe", "7");
+        assert_eq!(
+            bk.read_host("j").await.unwrap(),
+            (Some("structured-agent".into()), Some("macos".into()))
+        );
+        let gh = crate::GithubActionsLogReader::with_binary(script.to_str().unwrap()).with_repository("org/repo");
+        assert_eq!(
+            gh.read_host("j").await.unwrap(),
+            (Some("structured-runner".into()), Some("Linux".into()))
+        );
     }
 
     #[test]

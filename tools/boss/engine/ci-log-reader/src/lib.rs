@@ -38,7 +38,7 @@ pub mod transient;
 pub use boss_github::CiProvider;
 pub use failure_detail::{
     CONTROL_EXCERPT_LINES, CollectedFailureDetail, FailureDetail, JobDetail, RecentCheckFailure, TargetDetail,
-    collect_failure_detail, control_excerpt, count_recent_same_checks, format_detailed_brief, is_bandaid_change,
+    collect_failure_detail, control_excerpt, format_detailed_brief,
 };
 
 /// Reader + retrigger surface for one CI provider's failing-job
@@ -55,6 +55,11 @@ pub trait CiLogReader: Send + Sync {
 
     /// Read the full job log (for the worker's deeper dive).
     async fn read_log_full(&self, job_id: &str) -> Result<String>;
+
+    /// Structured provider host metadata; unavailable fields stay unknown.
+    async fn read_host(&self, _job_id: &str) -> Result<(Option<String>, Option<String>)> {
+        Ok((None, None))
+    }
 
     /// Re-trigger a failed job. The `id` argument is the
     /// provider-appropriate parent identifier — the **build id** for
@@ -140,6 +145,30 @@ impl CiLogReader for BuildkiteLogReader {
         .await
     }
 
+    async fn read_host(&self, job_id: &str) -> Result<(Option<String>, Option<String>)> {
+        let path = format!("/pipelines/{}/builds/{}", self.pipeline_slug, self.build_number);
+        let raw = run_capture(&self.binary, &["api", &path]).await?;
+        let build: serde_json::Value = serde_json::from_str(&raw)?;
+        let job = build["jobs"]
+            .as_array()
+            .and_then(|jobs| jobs.iter().find(|j| j["id"] == job_id));
+        Ok(job
+            .map(|j| {
+                (
+                    j["agent"]["name"].as_str().map(str::to_owned),
+                    j["agent"]["meta_data"]
+                        .as_array()
+                        .and_then(|tags| {
+                            tags.iter()
+                                .filter_map(|t| t.as_str())
+                                .find_map(|t| t.strip_prefix("os="))
+                        })
+                        .map(str::to_owned),
+                )
+            })
+            .unwrap_or_default())
+    }
+
     async fn retrigger(&self, id: &str) -> Result<String> {
         let out = run_capture(&self.binary, &["build", "retry", id]).await?;
         Ok(out.trim().to_owned())
@@ -208,6 +237,28 @@ impl CiLogReader for GithubActionsLogReader {
 
     async fn read_log_full(&self, job_id: &str) -> Result<String> {
         self.run(&["run", "view", "--log-failed", "--job", job_id]).await
+    }
+
+    async fn read_host(&self, job_id: &str) -> Result<(Option<String>, Option<String>)> {
+        let repo = self
+            .repository
+            .as_deref()
+            .context("missing GitHub repository for runner metadata")?;
+        let path = format!("repos/{repo}/actions/jobs/{job_id}");
+        let raw = run_capture(&self.binary, &["api", &path]).await?;
+        let job: serde_json::Value = serde_json::from_str(&raw)?;
+        Ok((
+            job["runner_name"].as_str().map(str::to_owned),
+            job["labels"]
+                .as_array()
+                .and_then(|labels| {
+                    labels
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .find(|s| matches!(*s, "Linux" | "Windows" | "macOS"))
+                })
+                .map(str::to_owned),
+        ))
     }
 
     async fn retrigger(&self, id: &str) -> Result<String> {

@@ -333,6 +333,7 @@ macro_rules! central_experiments {
         /// revision with no failure evidence, a Claude design or investigation run,
         /// or a Codex leaf reviewer), so no run can receive two of them and
         /// independent assignment is enough.
+        /// CI detailed briefs share the worker-prompt lane.
         pub const EXPERIMENTS: &[ExperimentSpec] = &[$($spec),*];
     };
 }
@@ -405,13 +406,6 @@ central_experiments! {
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: Some(ExperimentRunPredicate::CiFixNoFailingCheck),
         },
-    }),
-    (75, ExperimentSpec {
-        key: CI_FIX_DETAILED_BRIEF_EXPERIMENT,
-        lane: None,
-        requires: &[],
-        splits: true,
-        primary_stage: "ci_fix_revision",
     }),
     (80, ExperimentSpec {
         key: INVESTIGATION_ROUTING_EXPERIMENT,
@@ -489,6 +483,13 @@ central_experiments! {
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
         },
+    }),
+    (140, ExperimentSpec {
+        key: CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+        lane: Some(ExperimentLane::WorkerPrompt),
+        requires: &[],
+        splits: true,
+        primary_stage: "ci_fix_revision",
     }),
 }
 
@@ -1582,7 +1583,8 @@ mod tests {
             [
                 BLOCKING_WAITS_EXPERIMENT,
                 TERSE_WORKER_OUTPUT_EXPERIMENT,
-                CI_AS_BUILD_EXPERIMENT
+                CI_AS_BUILD_EXPERIMENT,
+                CI_FIX_DETAILED_BRIEF_EXPERIMENT
             ]
         );
         assert!(
@@ -1821,7 +1823,6 @@ mod tests {
         for key in [
             SUPERVISOR_STANDARD_TIER_EXPERIMENT,
             CI_FIX_STANDARD_TIER_EXPERIMENT,
-            CI_FIX_DETAILED_BRIEF_EXPERIMENT,
             INVESTIGATION_ROUTING_EXPERIMENT,
         ] {
             let spec = EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).expect(key);
@@ -1881,12 +1882,12 @@ mod tests {
     }
 
     #[test]
-    fn ci_fix_detailed_brief_holds_no_lane_and_splits() {
+    fn ci_fix_detailed_brief_holds_worker_prompt_lane_and_splits() {
         let spec = EXPERIMENTS
             .iter()
             .find(|spec| spec.key == CI_FIX_DETAILED_BRIEF_EXPERIMENT)
             .expect("ci_fix_detailed_brief is registered");
-        assert_eq!(spec.lane, None);
+        assert_eq!(spec.lane, Some(ExperimentLane::WorkerPrompt));
         assert!(spec.splits);
         assert!(spec.requires.is_empty());
         let (_tmp, store) = store();
@@ -1898,11 +1899,12 @@ mod tests {
         );
         assert!(store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 49));
         assert!(!store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 50));
-        store.set(BATCHED_SEARCH_EXPERIMENT, true).unwrap();
+        store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
         assert_eq!(
             store.experiment_state(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-            ExperimentState::Split,
-            "no lane, so it still runs while a prompt-lane experiment is on"
+            ExperimentState::Held {
+                holder: BLOCKING_WAITS_EXPERIMENT
+            }
         );
         store.set(CI_FIX_DETAILED_BRIEF_EXPERIMENT, false).unwrap();
         assert!(!store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 0));

@@ -1649,7 +1649,7 @@ fn family_outcome_line(
         _ => format!("{} families", metrics.families),
     };
     format!(
-        "{label}: {family_counts}, {} merged ({}); first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens} (median {}, trimmed mean {}); output tokens/merged family {output_tokens}; cache-read tokens/merged family {cache_read_tokens}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}",
+        "{label}: {family_counts}, {} merged ({}); first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens} (median {}, trimmed mean {}); output tokens/merged family {output_tokens}; cache-read tokens/merged family {cache_read_tokens}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}",
         metrics.merged_families,
         format_optional_share(metrics.merge_rate),
         metrics.first_attempt_ci_passes,
@@ -1670,6 +1670,14 @@ fn family_outcome_line(
         format_optional_duration_secs(metrics.median_ci_fix_wall_secs),
         format_optional_share(metrics.next_ci_green_rate),
         format_optional_share(metrics.ci_fix_bandaid_rate),
+        metrics.ci_fix_attempts,
+        metrics.ci_fix_unobserved,
+        metrics.ci_fix_bandaid_measured,
+        metrics.ci_fix_bandaid_unavailable,
+        metrics.ci_fix_retriggers,
+        metrics.ci_fix_rebases,
+        metrics.ci_fix_no_push,
+        metrics.ci_fix_fallbacks,
     )
 }
 
@@ -1937,6 +1945,7 @@ fn print_usage_series_report(report: &boss_protocol::TokenUsageSeriesReport, usd
         tz.label,
         format_bucket_width(report.bucket_width),
     );
+
     if !tz.utc {
         println!("  Bucket starts are UTC-aligned (week = Monday, month = calendar month).");
     }

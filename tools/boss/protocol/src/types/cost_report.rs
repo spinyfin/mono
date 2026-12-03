@@ -601,18 +601,42 @@ pub struct FamilyOutcomeMetrics {
     /// `ci_remediation` executions); `None` when no such run is measured.
     #[serde(default)]
     pub tokens_per_ci_fix_run: Option<f64>,
-    /// Median wall-clock seconds of those CI-fix runs (`agent_active_ms`);
+    /// Median elapsed seconds of completed pushed code repairs;
     /// `None` when none recorded a duration.
     #[serde(default)]
     pub median_ci_fix_wall_secs: Option<f64>,
-    /// Share of terminal CI-fix remediations whose next CI went green
-    /// (`succeeded` / terminal attempts); `None` when none finished.
+    /// Share of pushed code repairs whose first terminal CI result was green;
+    /// `None` when no result was observed.
     #[serde(default)]
     pub next_ci_green_rate: Option<f64>,
     /// Share of completed CI-fix diffs that only touched timeouts, budgets,
-    /// or test tags. `None` until a completion hook records the rate.
+    /// or test tags. `None` when no complete diff was classified.
     #[serde(default)]
     pub ci_fix_bandaid_rate: Option<f64>,
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_attempts: u64,
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_bandaid_measured: u64,
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_bandaid_unavailable: u64,
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_unobserved: u64,
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_retriggers: u64,
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_rebases: u64,
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_no_push: u64,
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_fallbacks: u64,
 }
 
 /// Treatment-minus-control deltas for each metric on [`FamilyOutcomeMetrics`].

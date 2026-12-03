@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
+use crate::{CiRepairBandaid, CiRepairPush};
 
 const PR: &str = "https://github.com/org/repo/pull/1";
 
@@ -849,14 +850,73 @@ fn ci_fix_run_metrics_and_next_ci_green_are_read_up_to_merge() {
         [&late.id],
     );
 
+    for (attempt, head, result, bandaid) in [
+        (&attempt, "repair-green", "success", CiRepairBandaid::Detected),
+        (&failed, "repair-red", "fail", CiRepairBandaid::NotDetected),
+    ] {
+        db.record_ci_repair_push(
+            CiRepairPush::builder()
+                .attempt_id(&attempt.id)
+                .work_item_id(&root.id)
+                .attempt_kind("fix")
+                .original_head(&attempt.head_sha_at_trigger)
+                .repair_head(head)
+                .bandaid(bandaid)
+                .build(),
+        )
+        .unwrap();
+        crate::ci_repair_outcomes::observe_ci(&db.connect().unwrap(), &root.id, Some(head), "in_flight").unwrap();
+        crate::ci_repair_outcomes::observe_ci(&db.connect().unwrap(), &root.id, Some(head), result).unwrap();
+        sql(
+            &db,
+            "UPDATE ci_repair_outcomes SET elapsed_ms = 17000 WHERE attempt_id = ?1",
+            [&attempt.id],
+        );
+    }
     merge(&db, &root.id, 50);
 
     let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].ci_fix_run_tokens, vec![100]);
-    assert_eq!(records[0].ci_fix_run_wall_ms, vec![5000]);
-    assert_eq!(records[0].ci_fix_succeeded, 1, "the post-merge success is excluded");
-    assert_eq!(records[0].ci_fix_attempts, 2, "succeeded + failed before merge");
+    assert_eq!(records[0].ci_fix_run_wall_ms, vec![17000, 17000]);
+    assert_eq!(records[0].ci_fix_bandaid_detected, 1);
+    assert_eq!(records[0].ci_fix_bandaid_measured, 2);
+    assert_eq!(records[0].ci_fix_succeeded, 1, "only the observed repair head counts");
+    assert_eq!(records[0].ci_fix_attempts, 2, "two pushed fixes with terminal CI");
+}
+
+#[test]
+fn treated_fallbacks_are_counted_from_launched_revision_attempts() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, _) = family(&db, &product, "fallback root", Some(ALPHA_TREATED));
+    let rev = make_revision(&db, &product, &root.id, "fallback revision");
+    let exec = create_ready_chore_execution(&db, &rev.id);
+    launch(&db, &exec, "claude", Some(r#"{"ci_fix_detailed_brief":"treatment"}"#));
+    let attempt = db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(&product)
+                .work_item_id(&root.id)
+                .pr_url(PR)
+                .pr_number(1)
+                .head_branch("feature")
+                .head_sha_at_trigger("failing-head")
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    db.set_ci_remediation_revision_task_id(&attempt.id, &rev.id).unwrap();
+    let records = db.family_outcome_records(None, None, None).unwrap();
+    assert_eq!(records[0].ci_fix_fallbacks, 1);
+    db.set_ci_remediation_failure_detail(&attempt.id, r#"{"ok":true}"#)
+        .unwrap();
+    let records = db.family_outcome_records(None, None, None).unwrap();
+    assert_eq!(records[0].ci_fix_fallbacks, 0);
 }
 
 #[test]

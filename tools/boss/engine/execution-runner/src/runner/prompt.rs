@@ -148,8 +148,8 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// that runs Buildkite CI; anywhere else it is ignored.
     #[builder(default)]
     ci_as_build: bool,
-    /// When true, a CI-fix revision prompt uses the mint-time detailed
-    /// failure brief instead of today's check list and log tail. Set from
+    /// When true, a CI-fix revision prompt uses the launch-time detailed
+    /// failure brief alongside the complete check list. Set from
     /// the `ci_fix_detailed_brief` arm recorded at launch.
     #[builder(default)]
     ci_fix_detailed_brief: bool,
@@ -2529,7 +2529,8 @@ fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Opt
     let trunk_eviction_without_evidence = is_trunk_eviction && captured_checks.is_none();
     if let Some(md) = detailed_section.as_deref() {
         out.push_str(md);
-    } else {
+    }
+    {
         out.push_str("### Failing required checks\n\n");
         match captured_checks {
             Some(md) => out.push_str(&md),
@@ -2709,7 +2710,7 @@ fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Opt
         out.push_str("**Step 2 — Read the log, classify, fix, push.**\n\n");
         if detailed_section.is_some() {
             out.push_str(
-                "The mint-time failure detail is in **Detailed failure** above. Classify from that \
+                "The gathered failure detail is in **Detailed failure** above. Classify from that \
                  evidence; fetch a fuller log only if the excerpt is not decisive.\n\n",
             );
         } else {

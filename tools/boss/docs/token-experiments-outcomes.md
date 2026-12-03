@@ -205,10 +205,9 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 ### `ci_fix_detailed_brief`
 
-- **Lane:** none.
-- **What it is:** a CI-fix revision for a treated family launches with a detailed failure brief built at mint from Buildkite and GitHub (failing jobs, Bazel targets, a capped error excerpt, a cheap flakiness signal) instead of today's short check list and log tail. Gathering failure falls back to the control brief for that run. See [`token-experiments.md`](token-experiments.md#ci_fix_detailed_brief).
-- **Status:** `off`. Ships inert; no family has recorded either arm.
-- **Outcome so far:** none.
+- **Status:** registered, disabled by default, in the worker-prompt lane.
+- **Measures:** tokens per CI-fix run, elapsed repair time, first terminal CI on the pushed repair head, and suppression-only diff rate from durable repair outcomes. The CLI reports denominators and missing observations; treated fallback families are excluded from CI repair metrics and counted separately.
+- **Outcome so far:** no rollout measurement yet.
 - **Decision:** none.
 
 ### `investigation_routing`

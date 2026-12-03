@@ -394,28 +394,16 @@ fn set_ci_remediation_failure_detail_no_ops_on_unknown_id() {
 }
 
 #[test]
-fn recent_ci_remediation_failed_checks_skips_self_and_caps() {
+fn every_mint_starts_with_an_explicit_detail_fallback() {
     let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
-    let product = make_product(&db, "cir-recent");
-    let chore = create_test_chore(&db, product.clone(), "recent").id;
-    let older = seed_pending_remediation(&db, &product, &chore, "sha-recent-1");
-    let newer = seed_pending_remediation(&db, &product, &chore, "sha-recent-2");
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE ci_remediations SET failed_checks = ?2, created_at = ?3 WHERE id = ?1",
-            params![older, r#"[{"name":"ci/old"}]"#, "100"],
-        )
-        .unwrap();
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE ci_remediations SET failed_checks = ?2, created_at = ?3 WHERE id = ?1",
-            params![newer, r#"[{"name":"ci/new"}]"#, "200"],
-        )
-        .unwrap();
-    let recent = db.recent_ci_remediation_failed_checks(&newer, 50, 10).unwrap();
-    assert_eq!(recent, vec![r#"[{"name":"ci/old"}]"#]);
+    let product = make_product(&db, "cir-fallback");
+    let chore = create_test_chore(&db, product.clone(), "fallback").id;
+    let id = seed_pending_remediation(&db, &product, &chore, "head");
+    let attempt = db.get_ci_remediation(&id).unwrap().unwrap();
+    assert_eq!(
+        attempt.failure_detail.as_deref(),
+        Some(r#"{"ok":false,"reason":"not_gathered_on_path"}"#)
+    );
 }
 
 // ── set_ci_remediation_triage_class ────────────────────────────────────────
