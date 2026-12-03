@@ -34,9 +34,9 @@ pub(crate) fn refresh_execution_driver_decision_conn(
     let Some(execution) = query_execution(conn, execution_id)? else {
         return Ok(previous);
     };
-    let decision =
+    let routing =
         match decide_execution_driver_for_probe(conn, &execution.work_item_id, execution.kind, Some(execution_id)) {
-            Ok(decision) => decision,
+            Ok(routing) => routing,
             Err(err) => {
                 if let Some(wait) = err.downcast_ref::<DriverAllocationWait>() {
                     crate::driver_exhaustion::park_allocation(conn, execution_id, wait)?;
@@ -46,6 +46,7 @@ pub(crate) fn refresh_execution_driver_decision_conn(
                         &execution.work_item_id,
                         &DriverDecision::allocation_wait(wait.split),
                         &now_string(),
+                        &wait.drivers,
                     )?;
                 }
                 if let Some(refused) = err.downcast_ref::<DriverAllocationRefused>() {
@@ -57,6 +58,7 @@ pub(crate) fn refresh_execution_driver_decision_conn(
                             &execution.work_item_id,
                             &failed,
                             &now_string(),
+                            &[],
                         )?;
                         tracing::info!(
                             execution_id,
@@ -69,9 +71,11 @@ pub(crate) fn refresh_execution_driver_decision_conn(
                 return Err(err);
             }
         };
-    if previous.as_ref() == Some(&decision) && decision.reason != REASON_ALLOCATION_WAIT {
-        return Ok(Some(decision));
-    }
+    let decision = routing.decision;
+    // Launch deferral parks with source `driver_quota` while keeping the
+    // previous Allocation/pin decision. When the driver returns, refresh
+    // produces the same decision; clear the stale wait label before the
+    // equality early return so the card is no longer "Waiting for quota".
     conn.execute(
         "UPDATE work_executions SET dispatch_not_before=NULL, dispatch_not_before_source=NULL, dispatch_wait_reason=NULL
          WHERE id=?1 AND dispatch_not_before_source=?2",
@@ -80,7 +84,17 @@ pub(crate) fn refresh_execution_driver_decision_conn(
             boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA
         ],
     )?;
-    record_execution_driver_decision(conn, execution_id, &execution.work_item_id, &decision, &now_string())?;
+    if previous.as_ref() == Some(&decision) {
+        return Ok(Some(decision));
+    }
+    record_execution_driver_decision(
+        conn,
+        execution_id,
+        &execution.work_item_id,
+        &decision,
+        &now_string(),
+        &routing.exhausted_drivers,
+    )?;
     tracing::info!(
         execution_id,
         ?previous,

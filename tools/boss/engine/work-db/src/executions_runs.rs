@@ -27,6 +27,30 @@ pub struct CancelExecutionOpts {
     pub record_failure_reason: bool,
 }
 
+/// Outcome of [`WorkDb::requeue_provider_limit`]. Distinguishes a
+/// successor row from a batch member that was orphaned for role-scoped
+/// recovery, so callers can tear the worker down in both live cases.
+#[derive(Debug, Clone)]
+pub enum ProviderLimitRequeue {
+    /// A ready successor (new or already linked) will retry the work.
+    Requeued(Box<WorkExecution>),
+    /// This still-live execution was orphaned so review-batch recovery
+    /// can retry the same role. No successor is inserted here.
+    OrphanedForRoleRecovery,
+    /// The row was already settled; the transaction did not persist.
+    AlreadySettled,
+}
+
+impl ProviderLimitRequeue {
+    /// The successor when this requeue created or adopted one.
+    pub fn successor(self) -> Option<WorkExecution> {
+        match self {
+            Self::Requeued(execution) => Some(*execution),
+            Self::OrphanedForRoleRecovery | Self::AlreadySettled => None,
+        }
+    }
+}
+
 /// Column list `map_execution` reads, qualified with the `we` alias.
 pub(super) const EXECUTION_COLUMNS: &str = "we.id, we.work_item_id, we.kind, we.status, we.repo_remote_url, we.cube_repo_id, we.cube_lease_id, we.cube_workspace_id, we.workspace_path, we.priority, we.preferred_workspace_id, we.created_at, we.started_at, we.finished_at, we.pre_start_failure_count, we.dispatch_not_before, we.pr_url, we.pr_head_before, we.prefer_is_soft, we.worker_branch_prefix, we.transient_failure_count, we.allow_dirty, we.branch_naming, we.dispatch_wait_reason, we.dispatch_wait_since, we.driver_runtime_state, we.driver, we.model, we.effort_level, we.pr_head_after, we.last_error, we.superseded_by_pr, we.host_id, we.dispatch_wait_blocker_id, we.created_via, we.launch_failed, we.force_launched, we.operator_forced_admission, we.progression_disposition";
 
@@ -494,7 +518,9 @@ impl WorkDb {
         dispatch_not_before_epoch: i64,
         reason: &str,
     ) -> Result<Option<WorkExecution>> {
-        self.resume_execution_with_limit(dead_execution_id, new_count, dispatch_not_before_epoch, reason, None)
+        Ok(self
+            .resume_execution_with_limit(dead_execution_id, new_count, dispatch_not_before_epoch, reason, None)?
+            .successor())
     }
 
     /// Requeue a provider-limited attempt without charging either retry budget.
@@ -505,7 +531,7 @@ impl WorkDb {
         signal: &boss_engine_driver::ProviderLimitSignal,
         now: i64,
         reason: &str,
-    ) -> Result<Option<WorkExecution>> {
+    ) -> Result<ProviderLimitRequeue> {
         self.resume_execution_with_limit(execution_id, 0, now, reason, Some((driver, signal, now)))
     }
 
@@ -516,7 +542,7 @@ impl WorkDb {
         dispatch_not_before_epoch: i64,
         reason: &str,
         provider: Option<(&str, &boss_engine_driver::ProviderLimitSignal, i64)>,
-    ) -> Result<Option<WorkExecution>> {
+    ) -> Result<ProviderLimitRequeue> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let dead = query_execution(&tx, dead_execution_id).require("execution", dead_execution_id)?;
@@ -530,7 +556,10 @@ impl WorkDb {
                 |row| row.get(0),
             )?;
             if let Some(id) = existing {
-                return query_execution(&tx, &id);
+                return Ok(match query_execution(&tx, &id)? {
+                    Some(execution) => ProviderLimitRequeue::Requeued(Box::new(execution)),
+                    None => ProviderLimitRequeue::AlreadySettled,
+                });
             }
             new_count = dead.transient_failure_count;
             if signal.worker_error_class(now) == boss_engine_driver::WorkerErrorClass::QuotaExhausted {
@@ -554,7 +583,7 @@ impl WorkDb {
         }
 
         if dead.status.is_terminal() && dead.status != ExecutionStatus::Orphaned {
-            return Ok(None);
+            return Ok(ProviderLimitRequeue::AlreadySettled);
         }
 
         let now = now_string();
@@ -606,7 +635,7 @@ impl WorkDb {
                 || super::review_batches::has_live_pre_merge_review_batch_in(&tx, &cycle_root)?
             {
                 tx.commit()?;
-                return Ok(None);
+                return Ok(ProviderLimitRequeue::OrphanedForRoleRecovery);
             }
         }
 
@@ -658,7 +687,7 @@ impl WorkDb {
                     }
                     let successor = query_execution(&tx, &id)?.context("resume successor disappeared")?;
                     tx.commit()?;
-                    return Ok(Some(successor));
+                    return Ok(ProviderLimitRequeue::Requeued(Box::new(successor)));
                 }
             }
         }
@@ -708,7 +737,7 @@ impl WorkDb {
         let new_execution = query_execution(&tx, &new_id)?
             .with_context(|| format!("missing execution after resume insert: {new_id}"))?;
         tx.commit()?;
-        Ok(Some(new_execution))
+        Ok(ProviderLimitRequeue::Requeued(Box::new(new_execution)))
     }
 
     /// Path of the most recent run's transcript for `execution_id`, or

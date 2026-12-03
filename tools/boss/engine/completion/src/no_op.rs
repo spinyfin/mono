@@ -449,8 +449,9 @@ impl WorkerCompletionHandler {
             .work_db
             .requeue_provider_limit(&execution.id, driver, signal, recovered.now_epoch_s, &detail)
         {
-            Ok(Some(_)) => {}
-            Ok(None) => return StopOutcome::AlreadyTerminal,
+            Ok(crate::work::ProviderLimitRequeue::Requeued(_))
+            | Ok(crate::work::ProviderLimitRequeue::OrphanedForRoleRecovery) => {}
+            Ok(crate::work::ProviderLimitRequeue::AlreadySettled) => return StopOutcome::AlreadyTerminal,
             Err(err) => {
                 tracing::error!(execution_id = %execution.id, ?err, "could not requeue provider-limited worker");
                 return StopOutcome::DbError;

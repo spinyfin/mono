@@ -44,13 +44,15 @@
 //! This is deliberately expressed at the gate, not as a second hardcoded
 //! kind list here.
 //!
-//! **An execution whose driver is pinned by the pool it will run on** is
-//! decided before allocation ever runs (`pr_review` and `automation_triage`):
-//! unbound reviewers and automation triage dispatch on
+//! **Review-batch members and pool-pinned kinds are decided first.** A bound
+//! review-batch member (when the probe names that execution) records that
+//! member's `requested_driver` with reason `pool`. Unbound reviewers and
+//! automation triage then dispatch on
 //! [`boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id`]'s fixed
-//! driver, while a bound review-batch member records that member's
-//! `requested_driver` with reason `pool`. See [`decide_execution_driver`]
-//! for the full reasoning.
+//! driver. Both checks run before the tasks-row lookup, so a pool-routed
+//! kind that previously reached the row path (and could record
+//! `default_no_override`) now records `pool`. See [`decide_execution_driver`]
+//! for the full order.
 //!
 //! One thing allocation itself still declines, and it is not a claim about
 //! capability:
@@ -242,6 +244,24 @@ impl DriverDecision {
             driver: Some(driver.to_owned()),
             reason: REASON_ALLOCATION,
             split_at_decision: Some(split),
+        }
+    }
+}
+
+/// Routing plus the drivers this probe skipped as exhausted.
+///
+/// The list is audit-only: persisted reads reconstruct [`DriverDecision`]
+/// without it. Recording uses this set instead of re-deriving eligibility.
+pub(crate) struct ProbeDriverRouting {
+    pub decision: DriverDecision,
+    pub exhausted_drivers: Vec<String>,
+}
+
+impl ProbeDriverRouting {
+    pub(crate) fn new(decision: DriverDecision, exhausted_drivers: Vec<String>) -> Self {
+        Self {
+            decision,
+            exhausted_drivers,
         }
     }
 }
@@ -515,16 +535,19 @@ pub fn pin_is_honourable(
 /// Called from insertion and dispatch revalidation, using the open `Connection`
 /// (never `WorkDb::connect()` — see `load_driver_traffic_split_conn`).
 ///
-/// Precedence:
-/// 1. If the execution dispatches on a pool with a fixed driver, record that
-///    pool driver. It overrides all row/product pins, matching dispatch.
-///    Pool-bound executions take precedence because recording a row pin
-///    would name a driver the worker never ran on:
-///    [`boss_engine_storage_values::pool_policy::kind_always_dispatches_on_pool_driver`] covers
-///    `pr_review` and `automation_triage`. Their `pool` decision names the
-///    driver the worker actually ran on, matching what the events-socket resolver
+/// Precedence (this is also the order of the checks below):
+/// 1. A bound review-batch member, when `probe` names that execution,
+///    records the member's `requested_driver` with reason `pool`.
+/// 2. If the execution kind dispatches on a pool with a fixed driver
+///    (`pr_review`, `automation_triage`), record that pool driver. This
+///    check runs before the tasks-row lookup, so a pool-routed kind that
+///    previously fell through to `default_no_override` (for example
+///    automation triage on a tasks row) now records `pool`.
+///    [`boss_engine_storage_values::pool_policy::kind_always_dispatches_on_pool_driver`]
+///    covers those kinds. Their `pool` decision names the driver the
+///    worker actually runs on, matching what the events-socket resolver
 ///    ([`crate::driver_lookup::WorkDb::get_execution_driver_slug`])
-///    independently returns for these kinds — see that function's doc.
+///    independently returns — see that function's doc.
 ///
 ///    **This is why PR review does not participate in the split.** It is a
 ///    decision, not an omission: reviews dispatch on the review pool's fixed
@@ -536,9 +559,9 @@ pub fn pin_is_honourable(
 ///    and the reviewer-model choice with it. Reviews participating is a
 ///    change to reviewer dispatch policy — one function, deliberately — not
 ///    a change to allocation.
-/// 2. Otherwise the work item's own explicit `driver` column wins **when
+/// 3. Otherwise the work item's own explicit `driver` column wins **when
 ///    that driver clears the capability gate for this execution kind**.
-/// 3. Otherwise the product's `default_driver` wins under the same gate
+/// 4. Otherwise the product's `default_driver` wins under the same gate
 ///    check. Both of these are an operator saying "this work goes there";
 ///    allocation only decides rows that expressed no honourable preference.
 ///    A pin the gate refuses for this execution (e.g. `tasks.driver =
@@ -547,10 +570,10 @@ pub fn pin_is_honourable(
 ///    instead of stalling at the spawn-time gate. Respecting a pin that
 ///    *does* clear the gate is also what makes the shipped default split
 ///    byte-for-byte behaviour-preserving for ordinary kinds.
-/// 4. Otherwise, place the work item's own id on the split's bucket line,
+/// 5. Otherwise, place the work item's own id on the split's bucket line,
 ///    renormalised over exactly the drivers eligible for the row's
 ///    [`TaskKind`] ([`eligible_drivers_for`]).
-/// 5. Not a `tasks` row at all — no override.
+/// 6. Not a `tasks` row at all — no override.
 ///
 /// Errors when the kind is unrecognised, no driver is eligible, or eligible
 /// drivers hold no share. Model, reasoning, and `launch_implemented()`
@@ -558,23 +581,27 @@ pub fn pin_is_honourable(
 /// zero means zero. The refusal carries the split that produced it so an
 /// `allocation_failed` decision can persist the 0% exclusions.
 pub fn decide_execution_driver(conn: &Connection, work_item_id: &str, kind: ExecutionKind) -> Result<DriverDecision> {
-    decide_execution_driver_for_probe(conn, work_item_id, kind, None)
+    Ok(decide_execution_driver_for_probe(conn, work_item_id, kind, None)?.decision)
 }
 pub(crate) fn decide_execution_driver_for_probe(
     conn: &Connection,
     work_item_id: &str,
     kind: ExecutionKind,
     probe: Option<&str>,
-) -> Result<DriverDecision> {
+) -> Result<ProbeDriverRouting> {
     if let Some(execution_id) = probe
         && let Some(member) = crate::review_batches::member_for_execution_in(conn, execution_id)?
     {
-        super::driver_exhaustion::available_drivers(conn, &[member.requested_driver.as_str()], probe)?;
-        return Ok(DriverDecision::pool(member.requested_driver));
+        let requested = member.requested_driver;
+        let exhausted = super::driver_exhaustion::available_drivers(conn, &[requested.as_str()], probe)?.exhausted;
+        return Ok(ProbeDriverRouting::new(DriverDecision::pool(requested), exhausted));
     }
     if let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind) {
-        super::driver_exhaustion::available_drivers(conn, &[pool_driver], probe)?;
-        return Ok(DriverDecision::pool(pool_driver));
+        let available = super::driver_exhaustion::available_drivers(conn, &[pool_driver], probe)?;
+        return Ok(ProbeDriverRouting::new(
+            DriverDecision::pool(pool_driver),
+            available.exhausted,
+        ));
     }
     let row = conn
         .query_row(
@@ -597,7 +624,10 @@ pub(crate) fn decide_execution_driver_for_probe(
     let Some(row) = row else {
         // Not a `tasks` row at all (e.g. an `answer_agent` execution bound
         // to a comment id) — nothing to route.
-        return Ok(DriverDecision::default_no_override());
+        return Ok(ProbeDriverRouting::new(
+            DriverDecision::default_no_override(),
+            Vec::new(),
+        ));
     };
     let task_kind_raw = row.task_kind;
     let task_kind: Result<TaskKind, _> = task_kind_raw.parse();
@@ -614,12 +644,6 @@ pub(crate) fn decide_execution_driver_for_probe(
         })?;
     let design_or_investigation_tier =
         boss_engine_effort::is_design_or_investigation_tier(task_kind.as_ref().ok(), reasoning);
-    // Pool dispatch overrides row/product pins. Persist its fixed driver
-    // rather than the pin, so this durable record always names the driver
-    // the worker actually runs on. Routed through the same named accessors
-    // `crate::driver_lookup`'s events-socket resolver uses, so there is
-    // one resolution point per pool-bound shape rather than a re-derived
-    // constant here.
     let explicit_driver = row.explicit_driver.filter(|s| !s.trim().is_empty());
     let from_task_pin = explicit_driver.is_some();
     let pinned = explicit_driver.or_else(|| row.product_default_driver.filter(|s| !s.trim().is_empty()));
@@ -638,8 +662,8 @@ pub(crate) fn decide_execution_driver_for_probe(
             from_task_pin,
         );
         if pin_honourable {
-            super::driver_exhaustion::available_drivers(conn, &[driver.as_str()], probe)?;
-            return Ok(DriverDecision::explicit(driver));
+            let exhausted = super::driver_exhaustion::available_drivers(conn, &[driver.as_str()], probe)?.exhausted;
+            return Ok(ProbeDriverRouting::new(DriverDecision::explicit(driver), exhausted));
         }
         tracing::info!(
             work_item_id = %work_item_id,
@@ -667,10 +691,10 @@ pub(crate) fn decide_execution_driver_for_probe(
         .copied()
         .filter(|driver| split.driver_for_bucket_among(0, &[*driver]).is_ok())
         .collect();
-    let eligible = if funded.is_empty() {
-        eligible
+    let (eligible, exhausted_drivers): (Vec<&'static str>, Vec<String>) = if funded.is_empty() {
+        (eligible, Vec::new())
     } else {
-        super::driver_exhaustion::available_drivers(conn, &funded, probe).map_err(|err| {
+        let filtered = super::driver_exhaustion::available_drivers(conn, &funded, probe).map_err(|err| {
             if let Some(wait) = err.downcast_ref::<DriverAllocationWait>() {
                 let mut wait = wait.clone();
                 wait.split = Some(split);
@@ -678,7 +702,8 @@ pub(crate) fn decide_execution_driver_for_probe(
             } else {
                 err
             }
-        })?
+        })?;
+        (filtered.available, filtered.exhausted)
     };
     let exclusions = split.zero_share_exclusions_among(&eligible);
     let driver = allocate_among(split, work_item_id, &task_kind, &eligible).map_err(|err| {
@@ -689,7 +714,10 @@ pub(crate) fn decide_execution_driver_for_probe(
         };
         allocation_refused_with_split(message, split)
     })?;
-    Ok(DriverDecision::allocated(driver, split))
+    Ok(ProbeDriverRouting::new(
+        DriverDecision::allocated(driver, split),
+        exhausted_drivers,
+    ))
 }
 
 /// Place `work_item_id` on `split`'s bucket line restricted to `eligible`,
@@ -730,72 +758,19 @@ fn allocate_among(
         })
 }
 
-fn exhaustion_exclusion_drivers(
-    conn: &Connection,
-    work_item_id: &str,
-    execution_id: &str,
-    decision: &DriverDecision,
-    split: &DriverTrafficSplit,
-) -> Vec<String> {
-    if let Some(driver) = decision
-        .driver
-        .as_ref()
-        .filter(|_| decision.reason != REASON_ALLOCATION)
-    {
-        return vec![driver.clone()];
-    }
-    let Ok(Some(execution)) = query_execution(conn, execution_id) else {
-        return split_funded_drivers(split);
-    };
-    let row = conn.query_row(
-        "SELECT t.kind, t.model_override, t.reasoning FROM tasks t WHERE t.id = ?1",
-        [work_item_id],
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        },
-    );
-    let Ok((task_kind_raw, model_override, reasoning)) = row else {
-        return split_funded_drivers(split);
-    };
-    let Ok(task_kind) = task_kind_raw.parse::<TaskKind>() else {
-        return split_funded_drivers(split);
-    };
-    let reasoning: Option<ReasoningMode> = reasoning
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .and_then(|value| value.parse().ok());
-    let design_or_investigation_tier = boss_engine_effort::is_design_or_investigation_tier(Some(&task_kind), reasoning);
-    let model = model_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|model| !model.is_empty());
-    eligible_drivers_for(&task_kind, &execution.kind, model, design_or_investigation_tier)
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-}
-
-fn split_funded_drivers(split: &DriverTrafficSplit) -> Vec<String> {
-    DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
-        .into_iter()
-        .filter(|driver| split.share_for(driver).is_some_and(|share| share > 0))
-        .map(str::to_owned)
-        .collect()
-}
-
 /// Persist `decision` in the transaction that inserts or claims the
 /// execution, and refresh it if launch composition finds changed inputs.
 /// This durable record also routes subsequent worker hook events.
+///
+/// `exhausted_drivers` is the set this decision actually skipped, so the
+/// audit row names the same exclusions the routing used.
 pub(crate) fn record_execution_driver_decision(
     conn: &Connection,
     execution_id: &str,
     work_item_id: &str,
     decision: &DriverDecision,
     now: &str,
+    exhausted_drivers: &[String],
 ) -> Result<()> {
     let split_json = decision
         .split_at_decision
@@ -803,9 +778,11 @@ pub(crate) fn record_execution_driver_decision(
             let mut snapshot = serde_json::to_value(split)?;
             let mut exclusions = split.zero_share_exclusions();
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
-            let eligible = exhaustion_exclusion_drivers(conn, work_item_id, execution_id, decision, &split);
-            for (driver, entry) in super::driver_exhaustion::load_exhaustion(conn)? {
-                if entry.until_epoch_s > now && eligible.iter().any(|slug| slug == &driver) {
+            let entries = super::driver_exhaustion::load_exhaustion(conn)?;
+            for driver in exhausted_drivers {
+                if let Some(entry) = entries.get(driver)
+                    && entry.until_epoch_s > now
+                {
                     exclusions.push(format!(
                         "{driver}: quota exhausted until {}",
                         boss_engine_utils::iso8601::format_epoch_iso8601(entry.until_epoch_s)

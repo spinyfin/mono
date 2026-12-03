@@ -2011,12 +2011,12 @@ pub fn insert_execution(conn: &Connection, input: CreateExecutionInput) -> Resul
     // roll back execution creation for every other item reconciled in the
     // same product transaction. Claim-time revalidation refuses the row and
     // fails it visibly. Any other error (database access) still propagates.
-    let decision = match decide_execution_driver_for_probe(conn, &input.work_item_id, input.kind, Some(&id)) {
-        Ok(decision) => decision,
+    let routing = match decide_execution_driver_for_probe(conn, &input.work_item_id, input.kind, Some(&id)) {
+        Ok(routing) => routing,
         Err(err) if err.is::<DriverAllocationWait>() => {
             let wait = err.downcast_ref::<DriverAllocationWait>().unwrap();
             super::driver_exhaustion::park_allocation(conn, &id, wait)?;
-            DriverDecision::allocation_wait(wait.split)
+            ProbeDriverRouting::new(DriverDecision::allocation_wait(wait.split), wait.drivers.clone())
         }
         Err(err) if err.downcast_ref::<DriverAllocationRefused>().is_some() => {
             tracing::warn!(
@@ -2025,14 +2025,24 @@ pub fn insert_execution(conn: &Connection, input: CreateExecutionInput) -> Resul
                 error = %format!("{err:#}"),
                 "driver allocation refused at insert; recording the refusal so dispatch fails this execution visibly",
             );
-            DriverDecision::allocation_failed(
-                err.downcast_ref::<DriverAllocationRefused>()
-                    .and_then(|refused| refused.split_at_decision),
+            ProbeDriverRouting::new(
+                DriverDecision::allocation_failed(
+                    err.downcast_ref::<DriverAllocationRefused>()
+                        .and_then(|refused| refused.split_at_decision),
+                ),
+                Vec::new(),
             )
         }
         Err(err) => return Err(err),
     };
-    record_execution_driver_decision(conn, &id, &input.work_item_id, &decision, &now)?;
+    record_execution_driver_decision(
+        conn,
+        &id,
+        &input.work_item_id,
+        &routing.decision,
+        &now,
+        &routing.exhausted_drivers,
+    )?;
 
     query_execution(conn, &id)?.with_context(|| format!("missing execution after insert: {id}"))
 }

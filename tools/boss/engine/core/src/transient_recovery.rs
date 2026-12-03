@@ -137,7 +137,7 @@ use crate::live_worker_state::LiveWorkerStateRegistry;
 use crate::transient_error::{
     ErrorClass, EscalateReason, RecoveryDecision, RecoveryPolicy, extract_worker_error, transcript_shows_no_activity,
 };
-use crate::work::{ATTENTION_KIND_RECOVERY_EXHAUSTED, ATTENTION_KIND_RECOVERY_PERMANENT, WorkDb};
+use crate::work::{ATTENTION_KIND_RECOVERY_EXHAUSTED, ATTENTION_KIND_RECOVERY_PERMANENT, ProviderLimitRequeue, WorkDb};
 use crate::workspace_lease_release::{
     LeaseReleaseOutcome, PaneStatus, WorkspaceOccupancy, release_lease_after_inferred_death_with,
 };
@@ -548,20 +548,22 @@ async fn process_state(
         && signal.worker_error_class(now_epoch_secs) == WorkerErrorClass::QuotaExhausted
     {
         let driver_name = driver.descriptor().name;
-        if release_slot(reaper, &execution_id).await != PaneReleaseOutcome::Reaped {
+        let pane_outcome = release_slot(reaper, &execution_id).await;
+        if pane_outcome != PaneReleaseOutcome::Reaped {
+            tracing::info!(
+                execution_id,
+                ?pane_outcome,
+                "quota-hit worker was not requeued this tick: pane release did not reap"
+            );
             return;
         }
         release_predecessor_lease(work_db, cube_client, host_adapters, &execution, occupancy).await;
         let reason = format!(
             "Requeued after {driver_name} provider limit: {}",
-            if signal.worker_error_class(now_epoch_secs) == WorkerErrorClass::QuotaExhausted {
-                crate::driver::format_quota_terminal_detail(driver_name, &signal)
-            } else {
-                signal.provider_message.clone()
-            }
+            crate::driver::format_quota_terminal_detail(driver_name, &signal)
         );
         match work_db.requeue_provider_limit(&execution_id, driver_name, &signal, now_epoch_secs, &reason) {
-            Ok(Some(_)) => {
+            Ok(ProviderLimitRequeue::Requeued(_) | ProviderLimitRequeue::OrphanedForRoleRecovery) => {
                 outcome.resumed += 1;
                 dispatch_events
                     .emit(
@@ -573,7 +575,7 @@ async fn process_state(
                     .await;
                 coordinator.kick();
             }
-            Ok(None) => {}
+            Ok(ProviderLimitRequeue::AlreadySettled) => {}
             Err(err) => tracing::warn!(execution_id, ?err, "could not requeue provider-limited worker"),
         }
         return;
