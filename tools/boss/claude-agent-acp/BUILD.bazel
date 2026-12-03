@@ -42,6 +42,34 @@ genrule(
     ],
 )
 
+# Adapter for the opt-in live coordinator chat tests. It is the pinned
+# standalone executable wherever one is published; elsewhere it is a stand-in
+# that fails the test run with the reason. Resolving it here, as an ordinary
+# build output, keeps the choice out of the loading phase: nothing about
+# `bazel query` or analysis depends on what the host has installed.
+genrule(
+    name = "live_test_adapter",
+    testonly = True,
+    srcs = select({
+        "@platforms//os:osx": [":adapter"],
+        "//conditions:default": ["live_test_adapter_unavailable.sh"],
+    }),
+    outs = ["live-test/claude-agent-acp"],
+    cmd = "cp $(SRCS) $@ && chmod 755 $@",
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+)
+
+# The live tests cannot run without a Claude login, so prove separately that
+# the executable they are handed starts and speaks ACP.
+sh_test(
+    name = "live_test_adapter_test",
+    size = "small",
+    srcs = ["adapter_test.sh"],
+    args = ["$(location :live_test_adapter)"],
+    data = [":live_test_adapter"],
+    target_compatible_with = ["@platforms//os:osx"],
+)
+
 sh_test(
     name = "adapter_test",
     size = "small",

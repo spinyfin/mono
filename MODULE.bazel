@@ -632,7 +632,3 @@ http_archive(
     sha256 = "cdab2165aa9c4a157401c4c6fa494d3a1fc02633a2b5ea6d923ab9f9c696816e",
     urls = ["https://github.com/spinyfin/ghostty-prebuilts/releases/download/ghosttykit-71c2d68e/GhosttyKit-71c2d68e.tar.gz"],
 )
-
-chat_live_tools = use_repo_rule("//tools/boss/engine/core:tests/chat_live_tools.bzl", "chat_live_tools")
-
-chat_live_tools(name = "coordinator_chat_live_tools")

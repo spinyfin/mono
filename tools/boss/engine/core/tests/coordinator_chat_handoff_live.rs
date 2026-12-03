@@ -67,11 +67,7 @@ struct Engine(std::process::Child);
 
 impl Engine {
     fn start(root: &Path, tmux: &Path, boss_bin_dir: &Path) -> Self {
-        let adapter = [runfile("BOSS_CHAT_TEST_NODE"), runfile("BOSS_CHAT_TEST_ADAPTER")]
-            .iter()
-            .map(|path| boss_tmux::quote_for_shell(path.to_str().unwrap()))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let adapter = boss_tmux::quote_for_shell(runfile("BOSS_CHAT_TEST_ADAPTER").to_str().unwrap());
         let path = std::env::join_paths(
             [boss_bin_dir.to_path_buf(), tmux.parent().unwrap().to_path_buf()]
                 .into_iter()
