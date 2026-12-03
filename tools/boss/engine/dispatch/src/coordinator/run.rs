@@ -429,7 +429,11 @@ impl ExecutionCoordinator {
                         );
                     }
                     if let Some(matched) = spawn.matched_experiments.as_deref()
-                        && let Err(err) = self.work_db.record_run_experiment_matches(&run.id, matched)
+                        && let Err(err) = self.work_db.record_run_experiment_matches(
+                            &run.id,
+                            matched,
+                            spawn.investigation_routing_qualifies,
+                        )
                     {
                         tracing::error!(
                             ?err,

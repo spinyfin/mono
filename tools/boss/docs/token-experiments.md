@@ -441,6 +441,16 @@ To run it: switch `revision_gate_bar` on (a half-and-half split starts), switch 
 
 To run it: switch `min_review_changed_lines` on (a half-and-half split starts), switch `min_review_changed_lines_ab_split` off to treat every family, switch `min_review_changed_lines` off to stop. To read it, `boss cost rows --experiment min_review_changed_lines --group-by experiment_arm,pipeline_stage` and `boss cost experiment min_review_changed_lines`. It ships inert. The experiment key shares its name with the operator setting on purpose: the setting is the control arm's value and keeps working unchanged. The same lane hold as `revision_gate_bar` applies, and this one is registered last.
 
+## Readout health
+
+`boss cost experiment <key>` and Token Usage → Experiments show sample health overall and by first-launched driver. The JSON `health` object contains `overall` and `by_driver` cohorts. `sample_ratio` tests enrolled treatment/control family counts against the current configured split with an exact, probability-ordering, two-sided binomial test; `warning` is true below 0.01. Historical changes from split to all-treatment can explain a warning. Excluded families are listed beside the test, attributed to their unique recorded arm when possible; conflicting or absent assignments stay `unassigned`.
+
+Each health arm reports `qualifying_events` (runs matching the registered primary stage or launch-time predicate), `unknown_qualification_runs`, and `qualifying_events_per_day`. Counts with missing predicate records are lower bounds; rates and forecasts stay unknown. Run timestamps must fall within the requested window, capped at the observation time. Without a lower bound, the rate window starts at the first enrolled family's recorded launch. This is a rate for the selected family cohort, not all runs from families opened outside that cohort.
+
+For `investigation_routing`, health uses the launch resolver's recorded, arm-independent check that routing would change the model or effort. Ordinary implementation runs, pins, other drivers and unaffected effort levels do not qualify. This measurement starts with the updated engine; older runs without it stay unknown, even when their broad `filed_work` stage is known. The existing affected-stage outcome figures retain their original stage scope.
+
+`comparison_projection` estimates the existing 15-family gate; `guardrail_projection` estimates the documented 40-unit rate guardrail where its sample can be counted from families or affected runs. Family gates use the distinct qualifying-family rate, so repeated runs in one family cannot make a family gate appear closer. Each projection includes its sample unit, observed count, `days_remaining`, and `projected_epoch_s`, or a `not_projected_reason` such as `0 qualifying events in window`. These are approximate forecasts at the current rate, not evidence that a treatment is safe to adopt. Existing outcome counts, denominators and comparability gates are unchanged.
+
 ## Rules for every experiment
 
 - **A hard failure stops an experiment at once.** A treated run that cannot start, loses its hooks, or ends in a state the engine cannot classify is a reason to turn the key off without waiting for a count.

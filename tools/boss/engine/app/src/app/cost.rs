@@ -302,9 +302,22 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
     };
     let applicable_drivers = spec.and_then(|s| s.focus.applicable_drivers.drivers());
     let run_predicate = spec.and_then(|s| s.focus.run_predicate);
+    let listing = server_state.feature_flags.list_experiments();
+    let expected_treatment_share = listing
+        .iter()
+        .find(|entry| Some(entry.spec.key) == experiment.as_deref())
+        .map(|entry| {
+            if matches!(entry.state, boss_feature_flags::ExperimentListState::All) {
+                1.0
+            } else {
+                f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0
+            }
+        });
     let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_with_options(
         &records,
         &boss_engine_runtime::cost_report::outcomes::ExperimentOutcomesOptions {
+            expected_treatment_share,
+            observed_at_epoch_s: Some(boss_engine_utils::epoch_time::now_epoch_secs()),
             experiment: experiment.as_deref(),
             primary_stage: spec.map(|s| s.focus.primary_stage),
             run_predicate_label: run_predicate.map(|p| p.label()),
@@ -315,7 +328,6 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             until_epoch_s,
         },
     );
-    let listing = server_state.feature_flags.list_experiments();
     if let Some(key) = experiment.as_deref()
         && !listing.iter().any(|entry| entry.spec.key == key)
     {

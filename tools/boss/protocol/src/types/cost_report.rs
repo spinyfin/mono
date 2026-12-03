@@ -765,6 +765,8 @@ pub struct ArmOutcomes {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ExperimentOutcomes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<super::ExperimentHealth>,
     /// The experiment read, or `None` for the all-families figure.
     pub experiment: Option<String>,
     /// The pipeline stage the experiment is expected to move, from the

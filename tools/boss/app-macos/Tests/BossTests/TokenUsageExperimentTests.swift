@@ -6,6 +6,26 @@ import XCTest
 /// transitions to Breakdown and Over time.
 final class TokenUsageExperimentTests: XCTestCase {
 
+    func testHealthSnakeCaseDecodingAndUnknownProjection() throws {
+        let health = try XCTUnwrap(ExperimentComparisonBuilder.previewSnapshotForHealth().health)
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let data = try encoder.encode(health)
+        XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("two_sided_p_value"))
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoded = try decoder.decode(ExperimentHealth.self, from: data)
+        XCTAssertEqual(decoded, health)
+        XCTAssertTrue(decoded.overall.sampleRatio.warning)
+        XCTAssertTrue(decoded.overall.arms[1].comparisonProjection.summary.contains("not projected: 0 qualifying events"))
+        XCTAssertTrue(decoded.overall.arms[0].guardrailProjection!.summary.contains("~78.0 days"))
+        var outcomes = ExperimentOutcomes(experiment: "alpha")
+        outcomes.health = decoded
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(key: "alpha", usageReport: nil,
+            outcomesReport: ExperimentOutcomesReport(masterSwitchOn: true, experiments: [], outcomes: outcomes), estimateUsd: false)
+        XCTAssertEqual(snapshot.health, decoded)
+    }
+
     func testComparisonDoesNotReuseRepliesAcrossSelectionsOrWindows() {
         var usage = UsageRequestState<String>()
         var outcomes = UsageRequestState<String>()

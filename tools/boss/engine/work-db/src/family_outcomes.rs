@@ -462,7 +462,9 @@ fn read_family_outcomes_for_ledger(
         mut runs,
         mut post_merge_runs,
         mut run_experiment_matches,
+        mut run_investigation_routing_qualification,
     ) = (
+        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
@@ -568,6 +570,7 @@ fn read_family_outcomes_for_ledger(
             runs = loaded.runs;
             post_merge_runs = loaded.post_merge_runs;
             run_experiment_matches = loaded.run_experiment_matches;
+            run_investigation_routing_qualification = loaded.run_investigation_routing_qualification;
         }
         *ci_runs = read_ci_fix_run_metrics(conn, &ids, &ci_fix_pattern)?;
     }
@@ -597,6 +600,11 @@ fn read_family_outcomes_for_ledger(
                 .runs(runs.remove(&root).unwrap_or_default())
                 .post_merge_runs(post_merge_runs.remove(&root).unwrap_or_default())
                 .run_experiment_matches(run_experiment_matches.remove(&root).unwrap_or_default())
+                .run_investigation_routing_qualification(
+                    run_investigation_routing_qualification
+                        .remove(&root)
+                        .unwrap_or_default(),
+                )
                 .build()
         })
         .collect())
@@ -704,6 +712,7 @@ struct LoadedFamilyRuns {
     runs: HashMap<String, Vec<CostRunRecord>>,
     post_merge_runs: HashMap<String, Vec<CostRunRecord>>,
     run_experiment_matches: HashMap<String, BTreeMap<String, Vec<String>>>,
+    run_investigation_routing_qualification: HashMap<String, BTreeMap<String, bool>>,
 }
 
 /// Every run of each family among `ids`, by family.
@@ -719,6 +728,7 @@ fn read_family_runs(conn: &Connection, ids: &str, include_open_and_post_merge: b
     let mut runs: HashMap<String, Vec<CostRunRecord>> = HashMap::new();
     let mut post_merge_runs: HashMap<String, Vec<CostRunRecord>> = HashMap::new();
     let mut run_experiment_matches: HashMap<String, BTreeMap<String, Vec<String>>> = HashMap::new();
+    let mut run_investigation_routing_qualification: HashMap<String, BTreeMap<String, bool>> = HashMap::new();
     let (ledger_filter, run_filter) = if include_open_and_post_merge {
         (
             "",
@@ -757,6 +767,15 @@ fn read_family_runs(conn: &Connection, ids: &str, include_open_and_post_merge: b
         })?;
         for row in rows {
             let (run, matches_text, merged_at, root) = row?;
+            if let Some(qualifies) = matches_text
+                .as_deref()
+                .and_then(execution_launch_config::parse_investigation_routing_qualification)
+            {
+                run_investigation_routing_qualification
+                    .entry(root.clone())
+                    .or_default()
+                    .insert(run.run_id.clone(), qualifies);
+            }
             if let Some(matched) = matches_text
                 .as_deref()
                 .and_then(execution_launch_config::parse_experiment_matches)
@@ -781,6 +800,7 @@ fn read_family_runs(conn: &Connection, ids: &str, include_open_and_post_merge: b
         runs,
         post_merge_runs,
         run_experiment_matches,
+        run_investigation_routing_qualification,
     })
 }
 

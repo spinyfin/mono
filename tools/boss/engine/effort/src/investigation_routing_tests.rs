@@ -25,6 +25,61 @@ fn tiered_runs() -> [(TaskKind, ReasoningMode); 2] {
 }
 
 #[test]
+fn qualification_is_arm_independent_and_excludes_unaffected_launches() {
+    for treated in [false, true] {
+        for (kind, reasoning) in tiered_runs() {
+            for level in [
+                EffortLevel::Trivial,
+                EffortLevel::Small,
+                EffortLevel::Medium,
+                EffortLevel::Large,
+                EffortLevel::Max,
+            ] {
+                let config = resolve(&kind, reasoning, Some(level), treated);
+                assert_eq!(
+                    config.investigation_routing_qualifies,
+                    Some(matches!(
+                        level,
+                        EffortLevel::Small | EffortLevel::Medium | EffortLevel::Large
+                    ))
+                );
+            }
+        }
+        for input in [
+            SpawnResolutionInput::builder()
+                .kind(&TaskKind::Chore)
+                .reasoning(ReasoningMode::Standard)
+                .effort_level(EffortLevel::Medium)
+                .investigation_routing(treated)
+                .build(),
+            SpawnResolutionInput::builder()
+                .kind(&TaskKind::Design)
+                .effort_level(EffortLevel::Large)
+                .design_reasoning_effort_xhigh(true)
+                .investigation_routing(treated)
+                .build(),
+            SpawnResolutionInput::builder()
+                .kind(&TaskKind::Design)
+                .effort_level(EffortLevel::Medium)
+                .model_override("opus")
+                .investigation_routing(treated)
+                .build(),
+            SpawnResolutionInput::builder()
+                .kind(&TaskKind::Design)
+                .effort_level(EffortLevel::Medium)
+                .task_driver("codex")
+                .investigation_routing(treated)
+                .build(),
+        ] {
+            assert_eq!(
+                resolve_spawn_config(&input).unwrap().investigation_routing_qualifies,
+                Some(false)
+            );
+        }
+    }
+}
+
+#[test]
 fn control_launches_on_the_design_model_at_the_levels_own_effort() {
     for (kind, reasoning) in tiered_runs() {
         for (level, effort) in [

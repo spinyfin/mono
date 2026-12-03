@@ -212,7 +212,11 @@ impl ExecutionCoordinator {
                         tracing::error!(?err, execution_id = %execution.id, "failed to persist progression launch configuration");
                     }
                     if let Some(matched) = spawn.matched_experiments.as_deref()
-                        && let Err(err) = self.work_db.record_run_experiment_matches(&run.id, matched)
+                        && let Err(err) = self.work_db.record_run_experiment_matches(
+                            &run.id,
+                            matched,
+                            spawn.investigation_routing_qualifies,
+                        )
                     {
                         tracing::error!(?err, execution_id = %execution.id, run_id = %run.id, "failed to persist progression run experiment predicate matches");
                     }

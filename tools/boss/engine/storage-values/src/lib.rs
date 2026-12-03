@@ -338,6 +338,10 @@ pub struct FamilyOutcomeRecord {
     /// Attempts launched in treatment with an immutable fallback snapshot.
     #[builder(default)]
     pub ci_fix_fallbacks: u64,
+    /// Launch-time counterfactual eligibility, independent of arm. Missing
+    /// entries predate this measurement and must remain unknown.
+    #[builder(default)]
+    pub run_investigation_routing_qualification: std::collections::BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, bon::Builder)]

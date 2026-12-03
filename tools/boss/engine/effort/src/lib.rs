@@ -352,6 +352,9 @@ pub struct SpawnConfig {
     /// unrecorded, or a non-Standard worker). Carried to the `pane_spawned`
     /// dispatch event so each run records the placement it ran under.
     pub worker_output_channel: Option<&'static str>,
+    /// Whether enabling investigation routing changes this launch's model or
+    /// effort, independent of its arm. Absent for older/custom launchers.
+    pub investigation_routing_qualifies: Option<bool>,
 }
 
 /// [`SpawnConfig::worker_output_channel`] value: the directive rode the
@@ -723,11 +726,21 @@ pub fn resolve_spawn_config_in(
     let is_ci_fix = input
         .created_via
         .is_some_and(|cv| cv.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX));
-    let routing =
-        (input.investigation_routing && !is_ci_fix && model_source == ModelResolutionSource::DesignInvestigationTier)
-            .then_some(menu.investigation_routing)
-            .flatten()
-            .map(|route| route(effort_level));
+    let potential_routing = (!is_ci_fix && model_source == ModelResolutionSource::DesignInvestigationTier)
+        .then_some(menu.investigation_routing)
+        .flatten()
+        .map(|route| route(effort_level));
+    let explicit_xhigh = input.design_reasoning_effort_xhigh
+        && matches!(input.kind, Some(TaskKind::Design))
+        && input.pool_model_override.is_none();
+    let investigation_routing_qualifies = potential_routing.is_some_and(|route| {
+        route.model.is_some_and(|routed| routed != model)
+            || (!explicit_xhigh
+                && route
+                    .effort_value
+                    .is_some_and(|routed| Some(routed) != effort_level.and_then(|l| (menu.effort_value_for_level)(l))))
+    });
+    let routing = potential_routing.filter(|_| input.investigation_routing);
     if let Some(routed_model) = routing.and_then(|routing| routing.model) {
         model = routed_model.to_owned();
         model_source = ModelResolutionSource::InvestigationRouting;
@@ -801,6 +814,7 @@ pub fn resolve_spawn_config_in(
         experiment_arms: None,
         matched_experiments: None,
         worker_output_channel: None,
+        investigation_routing_qualifies: Some(investigation_routing_qualifies),
     })
 }
 
@@ -1572,6 +1586,7 @@ mod tests {
                     experiment_arms: None,
                     matched_experiments: None,
                     worker_output_channel: None,
+                    investigation_routing_qualifies: None,
                 };
                 let inv = cfg.claude_invocation(non_opus_auto_mode, None);
                 assert!(
@@ -1602,6 +1617,7 @@ mod tests {
                 experiment_arms: None,
                 matched_experiments: None,
                 worker_output_channel: None,
+                investigation_routing_qualifies: None,
             };
             let inv = cfg.claude_invocation(false, None);
             assert!(
@@ -1631,6 +1647,7 @@ mod tests {
                 experiment_arms: None,
                 matched_experiments: None,
                 worker_output_channel: None,
+                investigation_routing_qualifies: None,
             };
             let inv = cfg.claude_invocation(true, None);
             assert!(
@@ -1694,6 +1711,7 @@ mod tests {
                     experiment_arms: None,
                     matched_experiments: None,
                     worker_output_channel: None,
+                    investigation_routing_qualifies: None,
                 };
                 let inv = cfg.claude_invocation(non_opus_auto_mode, None);
                 assert!(

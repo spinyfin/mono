@@ -1178,7 +1178,7 @@ fn experiment_read_loads_open_family_runs_and_recorded_experiment_matches() {
         "UPDATE work_runs SET model='model', input_tokens=500, output_tokens=0, created_at='20' WHERE id=?1",
         [&open_run.id],
     );
-    db.record_run_experiment_matches(&open_run.id, &["alpha".to_owned(), "alpha".to_owned()])
+    db.record_run_experiment_matches(&open_run.id, &["alpha".to_owned(), "alpha".to_owned()], Some(true))
         .unwrap();
 
     let (merged, merged_exec) = family(&db, &product, "merged", Some(ALPHA_TREATED));
@@ -1197,12 +1197,17 @@ fn experiment_read_loads_open_family_runs_and_recorded_experiment_matches() {
         "UPDATE work_runs SET model='model', input_tokens=300, output_tokens=0, created_at='25' WHERE id=?1",
         [&merged_run.id],
     );
-    db.record_run_experiment_matches(&merged_run.id, &[]).unwrap();
+    db.record_run_experiment_matches(&merged_run.id, &[], Some(false))
+        .unwrap();
     merge(&db, &merged.id, 50);
 
     let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
     let open_rec = records.iter().find(|r| r.family_root == open.id).unwrap();
     assert_eq!(open_rec.runs.len(), 1);
+    assert_eq!(
+        open_rec.run_investigation_routing_qualification.get(&open_run.id),
+        Some(&true)
+    );
     assert_eq!(
         open_rec.run_experiment_matches.get(&open_run.id),
         Some(&vec!["alpha".to_owned()])
@@ -1210,7 +1215,24 @@ fn experiment_read_loads_open_family_runs_and_recorded_experiment_matches() {
     let merged_rec = records.iter().find(|r| r.family_root == merged.id).unwrap();
     assert_eq!(merged_rec.runs.len(), 1);
     assert_eq!(
+        merged_rec.run_investigation_routing_qualification.get(&merged_run.id),
+        Some(&false)
+    );
+    assert_eq!(
         merged_rec.run_experiment_matches.get(&merged_run.id),
         Some(&Vec::<String>::new())
+    );
+    sql(
+        &db,
+        "UPDATE work_runs SET experiment_matches='[]' WHERE id=?1",
+        [&merged_run.id],
+    );
+    let legacy = db.family_outcome_records(Some("alpha"), None, None).unwrap();
+    let legacy = legacy.iter().find(|r| r.family_root == merged.id).unwrap();
+    assert_eq!(legacy.run_experiment_matches.get(&merged_run.id), Some(&vec![]));
+    assert!(
+        !legacy
+            .run_investigation_routing_qualification
+            .contains_key(&merged_run.id)
     );
 }
