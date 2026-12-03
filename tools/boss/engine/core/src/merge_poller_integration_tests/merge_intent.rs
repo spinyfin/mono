@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::merge_when_ready::{DirectMergeExecutor, DirectMergeSuccess};
-use crate::work::{CreateExecutionInput, GithubMergeIntentInsertInput, ReviewVerdictInput};
+use crate::work::{CreateExecutionInput, GithubMergeIntentInsertInput, ReviewVerdictInput, WorkerPrCompletionTarget};
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -80,15 +80,15 @@ fn reviewed(db: &WorkDb, id: &str, head: &str) {
 
 #[tokio::test]
 async fn one_request_survives_revision_handoff_and_repeated_conflict_ejections_until_merge() {
-    run_repair_sequence(4093, false).await;
+    run_repair_sequence(4093, false, false).await;
 }
 
 #[tokio::test]
 async fn experiment_focus_and_following_ci_repair_keep_the_original_request() {
-    run_repair_sequence(4125, true).await;
+    run_repair_sequence(4125, true, true).await;
 }
 
-async fn run_repair_sequence(number: i64, ci_fix: bool) {
+async fn run_repair_sequence(number: i64, ci_fix: bool, ai_review: bool) {
     let db = WorkDb::open(":memory:".into()).unwrap();
     let pr_url = format!("https://github.com/foo/bar/pull/{number}");
     let pr = pr_url.as_str();
@@ -115,7 +115,7 @@ async fn run_repair_sequence(number: i64, ci_fix: bool) {
         "{}",
     )
     .unwrap();
-    let epoch_base = boss_engine_utils::epoch_time::now_epoch_secs() - 300;
+    let epoch_base = boss_engine_utils::epoch_time::now_epoch_secs() - 600;
     // Give timeline events a deterministic ordering without sleeps.
     db.connect()
         .unwrap()
@@ -125,7 +125,10 @@ async fn run_repair_sequence(number: i64, ci_fix: bool) {
         )
         .unwrap();
 
-    for (round, before, after) in [(0, "original", "fixed-once"), (1, "fixed-once", "fixed-twice")] {
+    let heads = ["original", "fixed-once", "fixed-twice", "fixed-three", "fixed-four"];
+    for (round, pair) in heads.windows(2).enumerate() {
+        let round = round as i64;
+        let [before, after] = *pair else { unreachable!() };
         db.connect()
             .unwrap()
             .execute(
@@ -165,7 +168,9 @@ async fn run_repair_sequence(number: i64, ci_fix: bool) {
 
             // An old successful repair is not permission to undo a new ejection.
             // Even a stale clean observation must wait for this round's repair.
-            reviewed(&db, &id, before);
+            if ai_review {
+                reviewed(&db, &id, before);
+            }
             probe.set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "base", before);
             run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
             assert_eq!(queue.submitted.lock().unwrap().len(), round as usize);
@@ -205,27 +210,46 @@ async fn run_repair_sequence(number: i64, ci_fix: bool) {
             assert_eq!(*queue.disarmed.lock().unwrap(), 1);
             assert_eq!(db.active_merge_intent(&id, pr).unwrap().unwrap().id, request.id);
         }
-        // The worker's publication receipt, including the race where the
-        // attempt is retired without copying its produced head (mono#4093).
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE work_executions SET status = 'completed', pr_head_after = ?2 WHERE work_item_id = ?1",
-                [
-                    revision.id.as_str(),
-                    if ci_fix && round == 1 {
-                        "focus-reconciliation"
-                    } else {
-                        after
-                    },
-                ],
+        // Retire before publication: production completion must copy the receipt back.
+        db.mark_conflict_resolution_succeeded(&attempt.id, None).unwrap();
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&revision.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .build(),
             )
             .unwrap();
+        let produced = if ci_fix && round == 1 {
+            "focus-reconciliation"
+        } else {
+            after
+        };
+        db.record_worker_pr_completion(
+            &execution.id,
+            pr,
+            Some(produced),
+            None,
+            WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap()
+        .expect("publication recorded");
+        let receipt: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT head_sha_after FROM conflict_resolutions WHERE id = ?1",
+                [&attempt.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipt, produced);
         db.connect()
             .unwrap()
             .execute("UPDATE tasks SET status = 'archived' WHERE id = ?1", [&revision.id])
             .unwrap();
-        db.mark_conflict_resolution_succeeded(&attempt.id, None).unwrap();
         if ci_fix && round == 1 {
             let ci = db
                 .insert_ci_remediation(
@@ -273,14 +297,16 @@ async fn run_repair_sequence(number: i64, ci_fix: bool) {
             .unwrap();
         db.clear_chore_blocked_merge_conflict(&id, pr).unwrap();
         db.clear_merge_conflict_signal_only(&id).unwrap();
-        reviewed(&db, &id, after);
+        if ai_review {
+            reviewed(&db, &id, after);
+        }
         probe.set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "new-base", after);
         run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
         let held = db.active_merge_intent(&id, pr).unwrap().unwrap();
         assert_eq!(held.id, request.id);
         assert_eq!(held.requested_at, (epoch_base + 100).to_string());
         assert_eq!(held.approved_head_sha.as_deref(), Some("original"));
-        assert_eq!(held.automatic_merges, round + 1);
+        assert_eq!(held.automatic_merges, 1);
         assert_eq!(
             db.get_active_github_merge_intent(&id, pr).unwrap().unwrap().head_sha,
             after
@@ -288,13 +314,13 @@ async fn run_repair_sequence(number: i64, ci_fix: bool) {
         run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
         assert_eq!(queue.submitted.lock().unwrap().len(), (round + 1) as usize);
     }
-    assert_eq!(*queue.submitted.lock().unwrap(), ["fixed-once", "fixed-twice"]);
+    assert_eq!(*queue.submitted.lock().unwrap(), heads[1..]);
     assert_eq!(
         *review.heads.lock().unwrap(),
-        [
-            ("original".into(), "fixed-once".into()),
-            ("original".into(), "fixed-twice".into())
-        ],
+        heads[1..]
+            .iter()
+            .map(|head| ("original".to_owned(), (*head).to_owned()))
+            .collect::<Vec<_>>(),
         "each round judges the PR against the original approval, never an accumulating series of fixes"
     );
     probe.set(pr, PrLifecycleState::Merged);

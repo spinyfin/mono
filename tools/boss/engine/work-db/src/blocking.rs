@@ -794,7 +794,7 @@ impl WorkDb {
             return Ok(None);
         }
         upsert_task_blocked_signal(&tx, work_item_id, "ci_failure_exhausted", None, &now)?;
-        crate::merge_intent_continuation::pause_for_owner(
+        crate::merge_intent_continuation::pause_for_review(
             &tx,
             work_item_id,
             "Merge paused: the CI-fix budget is spent and required checks still fail. Review the failing checks before merging again.",
