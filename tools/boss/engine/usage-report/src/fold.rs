@@ -306,6 +306,8 @@ pub struct ToolCallFold {
     poll_requested_yield_ms: i64,
     runs_with_poll_wall_gap: u32,
     poll_wall_gap_ms: i64,
+    runs_with_wait_wall_gap: u32,
+    wait_wall_gap_ms: i64,
 }
 
 impl ToolCallFold {
@@ -323,6 +325,10 @@ impl ToolCallFold {
         if let Some(yield_ms) = run.poll_requested_yield_ms {
             self.runs_with_poll_yield += 1;
             self.poll_requested_yield_ms = self.poll_requested_yield_ms.saturating_add(yield_ms);
+        }
+        if let Some(wall_gap_ms) = run.wait_wall_gap_ms {
+            self.runs_with_wait_wall_gap += 1;
+            self.wait_wall_gap_ms = self.wait_wall_gap_ms.saturating_add(wall_gap_ms);
         }
         if let Some(wall_gap_ms) = run.poll_wall_gap_ms {
             self.runs_with_poll_wall_gap += 1;
@@ -370,6 +376,12 @@ impl ToolCallFold {
             .maybe_result_bytes_per_run(result_bytes_per_run)
             .maybe_poll_requested_yield_ms_per_run(poll_requested_yield_ms_per_run)
             .maybe_poll_wall_gap_ms_per_run(poll_wall_gap_ms_per_run)
+            .runs_with_wait_wall_gap(self.runs_with_wait_wall_gap)
+            .wait_wall_gap_ms(self.wait_wall_gap_ms)
+            .maybe_wait_wall_gap_ms_per_run(
+                (self.runs_with_wait_wall_gap > 0)
+                    .then(|| self.wait_wall_gap_ms as f64 / f64::from(self.runs_with_wait_wall_gap)),
+            )
             .build()
     }
 }

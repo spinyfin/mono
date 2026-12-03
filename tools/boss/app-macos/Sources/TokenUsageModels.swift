@@ -299,6 +299,8 @@ struct RunUsageRow: Codable, Equatable, Hashable, Sendable, Identifiable {
     var peakContextTokens: Int64? = nil
     /// Context compactions recorded; nil is "not recorded", never zero.
     var compactions: Int64? = nil
+    /// Captured tool classes; nil means this run has no capture.
+    var toolCalls: RunToolCalls? = nil
     /// Coordinator slices only: turns an inbound message started.
     var inboundTurns: Int64? = nil
 
@@ -345,6 +347,7 @@ struct ExecutionUsageNode: Codable, Equatable, Hashable, Sendable, Identifiable 
     var startedAtEpochS: Int64?
     /// Engine-supplied name for a non-worker execution (a coordinator session).
     var displayLabel: String? = nil
+    var toolCalls: ToolCallStats? = nil
     var calls: CallStats? = nil
     var experimentArms: String? = nil
     /// A coordinator session's per-day context shape; absent for other executions.
@@ -375,6 +378,7 @@ struct TaskUsageNode: Codable, Equatable, Hashable, Sendable, Identifiable {
     var projectId: String?
     var reasoningCurrent: String?
     var shortId: Int64?
+    var toolCalls: ToolCallStats? = nil
     var calls: CallStats? = nil
 
     var id: String { taskId }
@@ -393,6 +397,7 @@ struct UsageGroup: Codable, Equatable, Hashable, Sendable {
     var tasks: [TaskUsageNode]
     var taskless: [ExecutionUsageNode]
     var coordinatorMeasurement: CostMeasurement? = nil
+    var toolCalls: ToolCallStats? = nil
     var calls: CallStats = .empty
     var coordinatorContext: CoordinatorContextSummary? = nil
 }
@@ -468,6 +473,7 @@ struct TokenUsageRowsReport: Codable, Equatable, Hashable, Sendable {
     var tasks: [TaskUsageNode]
     var coordinatorMeasurement: CostMeasurement? = nil
     var observedExperiments: [UsageObservedExperiment] = []
+    var overallToolCalls: ToolCallStats? = nil
     var overallCalls: CallStats = .empty
     var coordinatorContext: CoordinatorContextSummary? = nil
 
@@ -633,6 +639,7 @@ extension TokenUsageRowsReport {
         taskless = try c.decode([ExecutionUsageNode].self, forKey: .taskless)
         tasks = try c.decode([TaskUsageNode].self, forKey: .tasks)
         observedExperiments = try c.decodeIfPresent([UsageObservedExperiment].self, forKey: .observedExperiments) ?? []
+        overallToolCalls = try c.decodeIfPresent(ToolCallStats.self, forKey: .overallToolCalls)
         overallCalls = try c.decodeIfPresent(CallStats.self, forKey: .overallCalls) ?? .empty
     }
 }
@@ -645,6 +652,7 @@ extension UsageGroup {
         subgroups = try c.decode([UsageGroup].self, forKey: .subgroups)
         tasks = try c.decode([TaskUsageNode].self, forKey: .tasks)
         taskless = try c.decode([ExecutionUsageNode].self, forKey: .taskless)
+        toolCalls = try c.decodeIfPresent(ToolCallStats.self, forKey: .toolCalls)
         calls = try c.decodeIfPresent(CallStats.self, forKey: .calls) ?? .empty
     }
 }

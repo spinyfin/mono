@@ -115,6 +115,7 @@ impl ToolCallAccumulator {
         let mut summary = RunToolCalls::default();
         let mut poll_yield_sum: Option<i64> = None;
         let mut poll_wall_gap_sum: Option<i64> = None;
+        let mut wait_wall_gap_sum: Option<i64> = None;
 
         for (id, call) in &self.calls {
             if call.shell_approximate {
@@ -124,13 +125,18 @@ impl ToolCallAccumulator {
             bucket.calls = bucket.calls.saturating_add(1);
             if let Some(result) = self.results.get(id) {
                 bucket.result_bytes = bucket.result_bytes.saturating_add(result.bytes);
-                if call.class == ToolCallClass::Poll {
+                if matches!(call.class, ToolCallClass::Poll | ToolCallClass::Wait) {
                     let gap_ms = match (call.timestamp_ms, result.timestamp_ms) {
                         (Some(start), Some(end)) if end >= start => Some(end.saturating_sub(start)),
                         _ => result.harness_wall_time_ms,
                     };
                     if let Some(gap) = gap_ms {
-                        poll_wall_gap_sum = Some(poll_wall_gap_sum.unwrap_or(0).saturating_add(gap));
+                        let sum = if call.class == ToolCallClass::Poll {
+                            &mut poll_wall_gap_sum
+                        } else {
+                            &mut wait_wall_gap_sum
+                        };
+                        *sum = Some(sum.unwrap_or(0).saturating_add(gap));
                     }
                 }
             }
@@ -142,6 +148,7 @@ impl ToolCallAccumulator {
         }
         summary.poll_requested_yield_ms = poll_yield_sum;
         summary.poll_wall_gap_ms = poll_wall_gap_sum;
+        summary.wait_wall_gap_ms = wait_wall_gap_sum;
         Some(summary)
     }
 

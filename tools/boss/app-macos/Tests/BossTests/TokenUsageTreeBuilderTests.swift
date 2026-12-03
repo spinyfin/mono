@@ -2,6 +2,53 @@ import XCTest
 @testable import Boss
 
 final class TokenUsageTreeBuilderTests: XCTestCase {
+
+    func testToolCallMeasurementsDecodeAndReachEveryTreeLevel() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let averages = try decoder.decode(ToolCallStats.self, from: Data(#"{"file_read":{"calls":100,"calls_per_run":2.5,"result_bytes_per_run":720.25},"wait":{"calls_per_run":0},"shell_classes_approximate":true,"poll_requested_yield_ms_per_run":1500,"poll_wall_gap_ms_per_run":1250,"wait_wall_gap_ms_per_run":0}"#.utf8))
+        let captured = try decoder.decode(RunToolCalls.self, from: Data(#"{"file_read":{"calls":7,"result_bytes":2048},"search":{"calls":0,"result_bytes":0},"shell_classes_approximate":true,"poll_requested_yield_ms":30000,"poll_wall_gap_ms":12400,"wait_wall_gap_ms":5000}"#.utf8))
+        var task = sampleChainRoot()
+        task.toolCalls = averages
+        task.executions[0].toolCalls = averages
+        task.executions[0].runs[0].toolCalls = captured
+        var group = sampleGroup(dimension: .driver, value: "codex", label: "Codex", tasks: [task])
+        group.toolCalls = averages
+        var report = sampleReport(tasks: [], groups: [group])
+        report.overallToolCalls = averages
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let decoded = try XCTUnwrap(TokenUsageRowsReport.parse(data: encoder.encode(report)))
+        XCTAssertEqual(decoded.overallToolCalls, averages)
+        var unknown = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(report)) as? [String: Any])
+        unknown["overall_tool_calls"] = NSNull()
+        XCTAssertNil(try XCTUnwrap(TokenUsageRowsReport.parse(unknown)).overallToolCalls)
+        let roots = TokenUsageTree.build(decoded)
+        for kind in [TokenUsageTableNode.Kind.group, .task, .execution] {
+            let node = try XCTUnwrap(TokenUsageTree.firstNode(in: roots, where: { $0.kind == kind }))
+            XCTAssertEqual(node.toolValue(.fileRead, bytes: false), 2.5)
+            XCTAssertEqual(node.toolValue(.fileRead, bytes: true), 720.25)
+            XCTAssertEqual(node.toolValue(.wait, bytes: false), 0)
+            XCTAssertNil(node.toolValue(.search, bytes: false))
+            XCTAssertEqual(node.toolPollYield, 1500)
+            XCTAssertEqual(node.toolPollGap, 1250)
+            XCTAssertEqual(node.toolWaitGap, 0)
+            XCTAssertTrue(node.toolClassesApproximate)
+        }
+        let run = try XCTUnwrap(TokenUsageTree.firstNode(in: roots, where: { $0.kind == .run }))
+        XCTAssertEqual(run.runToolCalls, captured)
+        XCTAssertEqual(run.toolValue(.fileRead, bytes: false), 7)
+        XCTAssertEqual(run.toolValue(.fileRead, bytes: true), 2048)
+        XCTAssertEqual(run.toolValue(.search, bytes: false), 0)
+        XCTAssertEqual(run.toolPollYield, 30000)
+        XCTAssertEqual(run.toolPollGap, 12400)
+        XCTAssertEqual(run.toolWaitGap, 5000)
+        let missing = try XCTUnwrap(TokenUsageTree.firstNode(in: TokenUsageTree.build(sampleReport(tasks: [sampleChainRoot()])), where: { $0.kind == .run }))
+        XCTAssertNil(missing.runToolCalls)
+        XCTAssertNil(missing.toolValue(.fileRead, bytes: false))
+        XCTAssertNil(missing.toolWaitGap)
+    }
+
     func testCacheDurationClassesDecodeFromEngineWireKeys() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase

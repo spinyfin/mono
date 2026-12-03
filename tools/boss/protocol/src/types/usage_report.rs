@@ -450,6 +450,9 @@ pub struct RunToolCalls {
     /// between call and result was observable. `None` when none was observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll_wall_gap_ms: Option<i64>,
+    /// Sum of observed call-to-result durations for wait calls; absent when unmeasured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_wall_gap_ms: Option<i64>,
 }
 
 impl RunToolCalls {
@@ -591,6 +594,17 @@ pub struct ToolCallStats {
     /// `poll_wall_gap_ms / runs_with_poll_wall_gap`; `None` when none recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll_wall_gap_ms_per_run: Option<f64>,
+    /// Runs with an observed wait duration, excluding missing measurements.
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_with_wait_wall_gap: u32,
+    /// Sum of recorded wait call-to-result durations.
+    #[serde(default)]
+    #[builder(default)]
+    pub wait_wall_gap_ms: i64,
+    /// Mean recorded wait duration per contributing run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_wall_gap_ms_per_run: Option<f64>,
     /// `total_result_bytes / runs_with_tool_calls`; `None` when no run recorded tool calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_bytes_per_run: Option<f64>,

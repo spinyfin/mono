@@ -110,7 +110,9 @@ enum TokenUsageCapture {
                     }
                     if ready {
                         try? await Task.sleep(nanoseconds: 250_000_000)
-                        expandOutlines(in: captureWindow.contentView)
+                        if ![.toolCounts, .toolBytes, .toolTime].contains(captureScene) {
+                            expandOutlines(in: captureWindow.contentView)
+                        }
                         // Charts lay out a beat after the data arrives.
                         try? await Task.sleep(nanoseconds: captureScene.isOverTime ? 1_000_000_000 : 150_000_000)
                         do {
