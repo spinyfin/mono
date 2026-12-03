@@ -668,6 +668,8 @@ async fn readiness_alone_never_creates_or_ends_a_request() {
 }
 
 fn park_trunk_intent_for_conflict(f: &Fixture) {
+    f.db.set_product_merge_mechanism(&f.candidate.product_id, Some("trunk_queue"))
+        .unwrap();
     f.db.insert_trunk_merge_intent(
         crate::work::TrunkMergeIntentInsertInput::builder()
             .work_item_id(f.candidate.work_item_id.clone())
@@ -1326,6 +1328,7 @@ async fn a_merge_request_survives_a_conflict_revision_and_a_ci_fix_and_is_merged
         Some(FIXED),
         "retiring the CI fix records the head its fix pushed"
     );
+    crate::merge_when_ready::resume_after_conflict(&f.db, &NoopExecutionPublisher, &f.candidate, &f.github).await;
     f.settle().await;
 
     assert_eq!(
@@ -2398,7 +2401,14 @@ async fn claimed_parked_trunk_request_recovers_after_db_reopen_on_clean_probe() 
     drop(db);
     let reopened = WorkDb::open(db_path).unwrap();
 
-    settle_after_clean_probe(&reopened, &NoopExecutionPublisher, &candidate).await;
+    settle_after_clean_probe(
+        &reopened,
+        &NoopExecutionPublisher,
+        &candidate,
+        &FakeGitHub::default(),
+        &EquivalentReview,
+    )
+    .await;
 
     let trunk = reopened
         .get_active_trunk_merge_intent(&task.id)
@@ -2441,7 +2451,13 @@ fn recovery_cannot_enter_between_claim_commit_and_live_registration() {
             scope.spawn(move || {
                 entered_tx.send(()).unwrap();
                 result_tx
-                    .send(matches!(settle(&f.db, &f.candidate).unwrap(), SettleAction::None))
+                    .send(
+                        tokio::runtime::Runtime::new()
+                            .unwrap()
+                            .block_on(settle(&f.db, &f.candidate, &f.github, &EquivalentReview))
+                            .unwrap()
+                            .is_none(),
+                    )
                     .unwrap();
             });
             entered_rx.recv().unwrap();
@@ -2452,7 +2468,13 @@ fn recovery_cannot_enter_between_claim_commit_and_live_registration() {
         })
         .unwrap();
         assert!(result_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
-        assert!(matches!(settle(&f.db, &f.candidate).unwrap(), SettleAction::None));
+        assert!(
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(settle(&f.db, &f.candidate, &f.github, &EquivalentReview))
+                .unwrap()
+                .is_none()
+        );
         drop(guard);
     });
 }

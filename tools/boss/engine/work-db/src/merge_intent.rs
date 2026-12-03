@@ -1005,12 +1005,23 @@ impl WorkDb {
                 MergeIntentRearm::Ended
             });
         }
+        let confirmation: Option<String> = tx
+            .query_row(
+                "SELECT json_extract(merge_queue_detail, '$.confirmation_request_id')
+                 FROM tasks WHERE id = ?1 AND pr_url = ?2
+                   AND merge_queue_state = 'resolving_conflicts' AND json_valid(merge_queue_detail)",
+                params![intent.work_item_id, intent.pr_url],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
         crate::github_merge_intents::record_github_merge_intent_in_tx(
             &tx,
             &GithubMergeIntentInsertInput::builder()
                 .work_item_id(&intent.work_item_id)
                 .pr_url(&intent.pr_url)
                 .head_sha(head_sha)
+                .maybe_confirmation_request_id(confirmation)
                 .build(),
             &boss_engine_storage_values::merge_queue_section::queued_no_position_detail(),
         )?;
@@ -1240,8 +1251,27 @@ impl WorkDb {
     pub fn end_merge_intent(&self, intent_id: &str, end: &MergeIntentEnd) -> Result<bool> {
         let caller = std::panic::Location::caller();
         crate::lock_stats::returned((|| {
-            let conn = self.connect()?;
-            end_by_id_at(&conn, intent_id, end, caller)
+            let mut conn = self.connect()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let intent = query_intent(&tx, "id = ?1", [intent_id])?;
+            let ended = end_by_id_at(&tx, intent_id, end, caller)?;
+            if ended && let Some(intent) = intent {
+                let resolving: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND pr_url = ?2
+                     AND merge_queue_state = 'resolving_conflicts')",
+                    params![intent.work_item_id, intent.pr_url],
+                    |row| row.get(0),
+                )?;
+                if resolving {
+                    crate::merge_conflict_merging::stop(
+                        &tx,
+                        &intent.work_item_id,
+                        end.detail.as_deref().unwrap_or(end.reason),
+                    )?;
+                }
+            }
+            tx.commit()?;
+            Ok(ended)
         })())
     }
 }

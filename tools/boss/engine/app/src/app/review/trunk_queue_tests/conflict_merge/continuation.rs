@@ -145,9 +145,13 @@ async fn blocked_conflict_press_requires_open_revision_confirmation_and_preserve
         executor.as_ref(),
     )
     .await;
+    assert!(
+        state.work_db.active_merge_intent(&id, pr).unwrap().is_some(),
+        "confirmed open revision must not stop resume_after_conflict"
+    );
     assert_eq!(
-        executor.calls.lock().unwrap().len(),
-        1,
+        state.work_db.merge_stopped_reason(&id).unwrap(),
+        None,
         "confirmed open revision must not stop resume_after_conflict"
     );
 }
@@ -472,7 +476,7 @@ async fn confirmed_revision_survives_unknown_acceptance_and_conflict_resolution(
     );
     let pr = "https://github.com/brianduff/flunge/pull/2165";
     let id = in_review_chore(&state.work_db, &product.id, "confirmed-wait", pr);
-    state
+    let existing_rev = state
         .work_db
         .create_revision(
             boss_protocol::CreateRevisionInput::builder()
@@ -535,12 +539,63 @@ async fn confirmed_revision_survives_unknown_acceptance_and_conflict_resolution(
     let revision = attempt.revision_task_id.unwrap();
     state
         .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE conflict_resolutions SET head_sha_after = 'resolved-head' WHERE id = ?1",
+            [&attempt.id],
+        )
+        .unwrap();
+    state
+        .work_db
         .update_work_item(
             &revision,
             WorkItemPatch {
                 status: Some("done".into()),
                 ..Default::default()
             },
+        )
+        .unwrap();
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &id,
+            boss_work_db::PrPollStateInput {
+                caller: "confirmed_revision_test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("resolved-head"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let review_exec = state
+        .work_db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&id)
+                .kind(boss_protocol::ExecutionKind::PrReview)
+                .status(boss_work_db::ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&review_exec.id],
+        )
+        .unwrap();
+    state
+        .work_db
+        .record_skip_review_verdict(
+            &review_exec.id,
+            &id,
+            Some("resolved-head"),
+            boss_work_db::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
         )
         .unwrap();
     assert!(
@@ -556,11 +611,49 @@ async fn confirmed_revision_survives_unknown_acceptance_and_conflict_resolution(
         .await
     );
     assert!(state.work_db.unconfirmed_merge_revisions(&id).unwrap().is_empty());
+    struct EquivalentReview;
+
+    #[async_trait::async_trait]
+    impl boss_engine_runtime::merge_intent_review::RepairReview for EquivalentReview {
+        async fn assess(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<
+            boss_engine_runtime::merge_intent_review::Decision,
+            boss_engine_runtime::merge_intent_review::TransientFailure,
+        > {
+            Ok(boss_engine_runtime::merge_intent_review::Decision::Equivalent(
+                "Same behavior".into(),
+            ))
+        }
+    }
+
     boss_engine_runtime::merge_when_ready::resume_after_conflict(
         &state.work_db,
         state.publisher.as_ref(),
         &candidate,
         executor.as_ref(),
+    )
+    .await;
+    assert_eq!(state.work_db.merge_stopped_reason(&id).unwrap(), None);
+    state
+        .work_db
+        .update_work_item(
+            &existing_rev.id,
+            WorkItemPatch {
+                status: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    boss_engine_runtime::merge_intent::settle_after_clean_probe(
+        &state.work_db,
+        state.publisher.as_ref(),
+        &candidate,
+        executor.as_ref(),
+        &EquivalentReview,
     )
     .await;
     assert_eq!(executor.0.load(std::sync::atomic::Ordering::SeqCst), 2);

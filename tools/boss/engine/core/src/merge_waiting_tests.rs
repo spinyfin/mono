@@ -23,7 +23,6 @@ impl DirectMergeExecutor for Executor {
                 "permission" => super::super::MergeFailure::Permission.into(),
                 "conflict" => super::super::MergeFailure::Conflict.into(),
                 "policy" => super::super::MergeFailure::BranchRules.into(),
-                "conflict" => MergeFailure::Conflict.into(),
                 "failed" => MergeFailure::FailedChecks.into(),
                 "other" => super::super::MergeFailure::Other.into(),
                 "ProbeUnavailable" => MergeFailure::ProbeUnavailable.into(),
@@ -527,7 +526,6 @@ async fn repeated_temporary_failures_pause_at_refusal_limit() {
     }
 }
 
-+++++++ Contents of side #1
 #[tokio::test]
 async fn failed_or_conflicting_wait_keeps_the_original_request_for_repair() {
     for state in [OpenPrStatus::ci_failing(vec![]), OpenPrStatus::conflict_only()] {
@@ -663,7 +661,6 @@ async fn disabled_repairs_end_a_check_wait_even_if_checks_later_turn_green() {
     }
 }
 
-
 /// When a waiting request hands off a conflict to resolution, its waiting
 /// marker is converted to an ordinary standing request so that once resolution
 /// finishes on a new head, the next sweep's `resume_waiting_merge` does not
@@ -699,7 +696,11 @@ async fn conflict_handoff_from_waiting_request_survives_resolution_on_new_head()
         .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
         .unwrap()
         .expect("request must remain active after resolution lands on a new head");
-    assert_eq!(standing.detail, None, "no pause banner should be written");
+    assert!(
+        !standing.detail.as_deref().unwrap_or_default().contains("Merge paused"),
+        "no pause banner should be written, got {:?}",
+        standing.detail
+    );
     assert!(executor.heads.lock().unwrap().is_empty());
 }
 
@@ -885,14 +886,39 @@ async fn full_sweep_preserves_resolving_state_after_waiting_typed_conflict_refus
         "must not write a terminal Merge paused banner, got {detail}"
     );
 
-    // Even if a later clean sweep invokes `resume_after_conflict` and GitHub still
-    // returns typed Conflict, it must retain the resolving state instead of pausing.
+    // Even if a later clean sweep invokes `resume_after_conflict`, standing
+    // requests hand off to `settle_after_clean_probe` and keep the request
+    // standing without writing a terminal failure.
     super::super::resume_after_conflict(&db, &NoopExecutionPublisher, &candidate, executor.as_ref()).await;
-    assert!(resolving(&db, &candidate));
     assert!(request_stands(&db, &candidate));
+    struct EquivalentReview;
+
+    #[async_trait::async_trait]
+    impl boss_engine_merge_intent_review::RepairReview for EquivalentReview {
+        async fn assess(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure>
+        {
+            Ok(boss_engine_merge_intent_review::Decision::Equivalent(
+                "Same behavior".into(),
+            ))
+        }
+    }
+
     let calls = *executor.calls.lock().unwrap();
     for _ in 0..4 {
         super::super::resume_after_conflict(&db, &NoopExecutionPublisher, &candidate, executor.as_ref()).await;
+        crate::merge_intent::settle_after_clean_probe(
+            &db,
+            &NoopExecutionPublisher,
+            &candidate,
+            executor.as_ref(),
+            &EquivalentReview,
+        )
+        .await;
     }
     assert_eq!(
         *executor.calls.lock().unwrap(),

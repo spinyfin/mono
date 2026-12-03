@@ -364,6 +364,32 @@ type ConflictGeneration = (Option<String>, Option<String>);
 static CONFLICT_REFUSALS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, ConflictGeneration>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Settlement must not retry a typed conflict refused by the preceding continuation.
+pub(crate) fn conflict_continuation_refused(
+    db: &crate::work::WorkDb,
+    candidate: &crate::work::PendingMergeCheck,
+) -> Result<bool> {
+    let standing = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)?;
+    let attempt = db.latest_conflict_attempt_for_work_item(&candidate.work_item_id)?;
+    let generation = (standing.map(|i| i.id), attempt.map(|a| a.id));
+    Ok(CONFLICT_REFUSALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&candidate.work_item_id)
+        == Some(&generation))
+}
+
+pub(crate) fn note_conflict_continuation_refusal(
+    work_item_id: &str,
+    request_id: Option<String>,
+    attempt_id: Option<String>,
+) {
+    CONFLICT_REFUSALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(work_item_id.to_owned(), (request_id, attempt_id));
+}
+
 /// Continue the user's standing request, never a merge inferred from readiness.
 /// Called only after a definitive clean probe. Keeping the request in the DB
 /// also recovers the gap between a successful rebase and an engine restart.
@@ -498,10 +524,7 @@ pub async fn resume_after_conflict(
                 }
             }
             Err(err) if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) => {
-                CONFLICT_REFUSALS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(candidate.work_item_id.clone(), generation);
+                note_conflict_continuation_refusal(&candidate.work_item_id, generation.0, generation.1);
                 // GitHub still reports a conflict on this head: keep the card
                 // in `resolving_conflicts` so the conflict watcher resolves it
                 // rather than formatting the conflict as a terminal failure.
@@ -511,7 +534,6 @@ pub async fn resume_after_conflict(
                     "merge_when_ready: conflict persists when resuming merge; keeping resolving state",
                 );
                 return Ok(false);
-            }
             }
             Err(err) => {
                 db.stop_merge_conflict_resolution(

@@ -25,7 +25,9 @@ use boss_protocol::{
 };
 
 use crate::merge_mechanism::MergeMechanism;
-use crate::merge_when_ready::{DirectMergeExecutor, MergeNotAnswered};
+use crate::merge_when_ready::{
+    DirectMergeExecutor, MergeFailure, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks,
+};
 use crate::work::{MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, PendingMergeCheck, WorkDb};
 
 /// How many times the engine resubmits the same head before asking for review.
@@ -324,6 +326,13 @@ enum Settled {
 /// A queue-rejection badge can outlive its cause. Settle once the card
 /// would otherwise be Ready, preserving every CI, revision and AI-review gate.
 fn review_section_allows_settle(task: &Task) -> bool {
+    if task.merge_queue_state.as_deref() == Some("resolving_conflicts") {
+        // The standing request keeps the card in Merging while fixes run.
+        // Apply the ordinary Ready gates without that presentation marker.
+        let mut review = task.clone();
+        review.merge_queue_state = None;
+        return crate::work::would_be_ready_without_queue_rejection(&review);
+    }
     match task.review_section {
         Some(ReviewSection::Ready) => true,
         Some(ReviewSection::Blocked)
@@ -339,7 +348,6 @@ fn review_section_allows_settle(task: &Task) -> bool {
     }
 }
 
-///
 /// `executor` requests the merge again when the request still stands. It is
 /// the executor the Merge button uses, so a re-request is the same GitHub
 /// call a person's click makes, pinned to the head that was checked here.
@@ -487,6 +495,12 @@ async fn settle(
         let _ = db.release_merge_intent_claim(&intent.id)?;
         return Ok(None);
     }
+    if task.merge_queue_state.as_deref() == Some("resolving_conflicts")
+        && (crate::merge_when_ready::conflict_continuation_refused(db, candidate)?
+            || !db.unconfirmed_merge_revisions(&candidate.work_item_id)?.is_empty())
+    {
+        return Ok(None);
+    }
     if !review_section_allows_settle(&task) {
         let reason = match task.blocked_reason.as_deref() {
             Some("merge_conflict") => "waiting_for_conflict_resolution",
@@ -621,6 +635,13 @@ async fn remerge(
     head: String,
     basis: RemergeBasis,
 ) -> anyhow::Result<Option<Settled>> {
+    let resolving = db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)?;
+    let attempt_id = if resolving {
+        db.latest_conflict_attempt_for_work_item(&candidate.work_item_id)?
+            .map(|attempt| attempt.id)
+    } else {
+        None
+    };
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", basis.as_str());
     let result = executor.execute_matching_head(&candidate.pr_url, Some(&head)).await;
     if let Err(err) = &result {
@@ -633,6 +654,19 @@ async fn remerge(
     }
     let accepted = match result {
         Ok(accepted) => accepted,
+        Err(err) if resolving && matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) => {
+            forget_unanswered_remerges(&intent.id);
+            crate::merge_when_ready::note_conflict_continuation_refusal(
+                &candidate.work_item_id,
+                Some(intent.id.clone()),
+                attempt_id,
+            );
+            return Ok(None);
+        }
+        Err(err) if resolving && (err.is::<WaitingForChecks>() || err.is::<MergeabilityUnsettled>()) => {
+            forget_unanswered_remerges(&intent.id);
+            return Ok(None);
+        }
         Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() => {
             // No answer is not a refusal: the request stands and the next
             // settle asks again, until the outage has outlasted the bound.

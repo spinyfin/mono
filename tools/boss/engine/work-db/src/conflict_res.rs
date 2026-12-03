@@ -596,7 +596,28 @@ impl WorkDb {
             )?;
             // A standing request includes the automatic conflict fix. Preserve
             // its progress and confirmed revisions when that fix needs a worker.
-            if !standing {
+            if standing {
+                let reason = "Conflict resolution needs a revision";
+                let disarm_queued = tx.execute(
+                    "UPDATE github_merge_intents SET status = ?3
+                     WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
+                    params![
+                        attempt.work_item_id,
+                        attempt.pr_url,
+                        crate::merge_conflict_merging::DISARM_PENDING
+                    ],
+                )? > 0;
+                if disarm_queued {
+                    // Stop the armed attempt without clearing the live request's
+                    // resolving projection or its confirmation snapshot.
+                    tx.execute(
+                        "UPDATE tasks SET merge_queue_detail = json_set(merge_queue_detail, '$.disarm_reason', ?2)
+                         WHERE id = ?1 AND json_valid(merge_queue_detail)",
+                        params![attempt.work_item_id, reason],
+                    )?;
+                    crate::merge_conflict_merging::trace_attempt_stopped(&tx, &attempt.work_item_id, reason, true)?;
+                }
+            } else {
                 crate::merge_conflict_merging::stop(
                     &tx,
                     &attempt.work_item_id,

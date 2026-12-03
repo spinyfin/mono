@@ -408,7 +408,8 @@ fn stopped_reason(conn: &Connection, id: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT CASE WHEN json_valid(merge_queue_detail)
-                    THEN COALESCE(json_extract(merge_queue_detail, '$.paused_label'),
+                    THEN COALESCE(json_extract(merge_queue_detail, '$.disarm_reason'),
+                                  json_extract(merge_queue_detail, '$.paused_label'),
                                   json_extract(merge_queue_detail, '$.status_label')) END
              FROM tasks WHERE id = ?1
                AND CASE WHEN json_valid(merge_queue_detail)
@@ -1418,6 +1419,64 @@ mod tests {
             "{}",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_conflict_revision_disarms_the_attempt_and_keeps_the_confirmed_request() {
+        let (db, product, id, attempt) = fixture(true);
+        let (_, request) = confirmed_open_revision(&db, &product, &id);
+        accept_request(&db, &id, "old-head", &request);
+        let standing = db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
+        db.start_merge_conflict_resolution(&id, PR, "main").unwrap();
+        assert!(db.unconfirmed_merge_revisions(&id).unwrap().is_empty());
+
+        db.set_conflict_resolution_revision_task_id(&attempt, "revision")
+            .unwrap();
+
+        assert!(db.merge_disarm_pending(&id, PR).unwrap());
+        assert_eq!(db.active_merge_intent(&id, PR).unwrap().unwrap().id, standing.id);
+        assert_eq!(
+            card(&db, &product, &id).merge_queue_state.as_deref(),
+            Some(RESOLVING_MERGE_CONFLICT)
+        );
+        assert!(db.unconfirmed_merge_revisions(&id).unwrap().is_empty());
+        assert_eq!(
+            db.merge_stopped_reason(&id).unwrap().as_deref(),
+            Some("Conflict resolution needs a revision")
+        );
+
+        db.complete_merge_disarm(&id, PR).unwrap();
+
+        assert!(!db.merge_disarm_pending(&id, PR).unwrap());
+        assert!(db.unconfirmed_merge_revisions(&id).unwrap().is_empty());
+        assert_eq!(
+            card(&db, &product, &id).merge_queue_state.as_deref(),
+            Some(RESOLVING_MERGE_CONFLICT)
+        );
+
+        assert!(matches!(
+            db.record_merge_intent_rearm(&standing.id, "repaired").unwrap(),
+            crate::MergeIntentRearm::Recorded { automatic_merges: 1 }
+        ));
+        db.start_merge_conflict_resolution(&id, PR, "main").unwrap();
+        assert!(
+            db.unconfirmed_merge_revisions(&id).unwrap().is_empty(),
+            "the confirmation follows the rearmed submission into another conflict"
+        );
+        assert!(
+            db.end_merge_intent(
+                &standing.id,
+                &crate::MergeIntentEnd {
+                    status: boss_protocol::MERGE_INTENT_LAPSED,
+                    reason: boss_protocol::MERGE_INTENT_REASON_ATTEMPT_ENDED,
+                    detail: Some("The request ended".into()),
+                    decided_head_sha: None,
+                },
+            )
+            .unwrap()
+        );
+        assert!(!db.merge_conflict_resolution_requested(&id, PR).unwrap());
+        assert!(db.merge_disarm_pending(&id, PR).unwrap());
     }
 
     #[test]

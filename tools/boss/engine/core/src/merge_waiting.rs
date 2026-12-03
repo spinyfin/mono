@@ -128,12 +128,12 @@ async fn resume(
         let held = db.hold_merge_intent_for_repair(&intent.id)?;
         if open.mergeability == OpenPrMergeability::Conflict {
             return match hand_conflict_to_resolution(db, candidate, probe.base_ref_name.as_deref())? {
-                ResumeOutcome::Unchanged if held => Ok(ResumeOutcome::Changed),
+                ResumeOutcome::Unchanged if held => Ok(ResumeOutcome::Progressed),
                 outcome => Ok(outcome),
             };
         }
         return Ok(if held {
-            ResumeOutcome::Changed
+            ResumeOutcome::Progressed
         } else {
             ResumeOutcome::Unchanged
         });
@@ -161,7 +161,7 @@ async fn resume(
             // Its publication receipt and PR diff belong to the repair gate.
             forget_streaks(&intent.id);
             return Ok(if db.hold_merge_intent_for_repair(&intent.id)? {
-                ResumeOutcome::Changed
+                ResumeOutcome::Progressed
             } else {
                 ResumeOutcome::Unchanged
             });
@@ -273,12 +273,12 @@ async fn resume(
             let held = db.hold_merge_intent_for_repair(&intent.id)?;
             if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) {
                 match hand_conflict_to_resolution(db, candidate, probe.base_ref_name.as_deref())? {
-                    ResumeOutcome::Unchanged if held => Ok(ResumeOutcome::Changed),
+                    ResumeOutcome::Unchanged if held => Ok(ResumeOutcome::Progressed),
                     outcome => Ok(outcome),
                 }
             } else {
                 Ok(if held {
-                    ResumeOutcome::Changed
+                    ResumeOutcome::Progressed
                 } else {
                     ResumeOutcome::Unchanged
                 })
@@ -359,7 +359,7 @@ fn hand_conflict_to_resolution(
     if db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)? {
         return Ok(ResumeOutcome::Unchanged);
     }
-    let handoff = crate::merge_conflict_handoff::start_resolution_with_intent(
+    let handoff = crate::merge_conflict_handoff::start_resolution(
         db,
         &candidate.work_item_id,
         &candidate.pr_url,
