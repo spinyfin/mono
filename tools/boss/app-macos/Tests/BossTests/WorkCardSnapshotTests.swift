@@ -2051,12 +2051,12 @@ final class WorkCardSnapshotTests: XCTestCase {
             )
         )
         let slice = WorkBoardCardBadgeStripSlice(snapshot: snap)
-        let a = WorkBoardCardActionRow(
+        let a = WorkBoardCardFooterActions(
             slice: slice,
             onOpenTerminal: { /* a */ },
             onMergeWhenReady: { /* a */ }
         )
-        let b = WorkBoardCardActionRow(
+        let b = WorkBoardCardFooterActions(
             slice: slice,
             onOpenTerminal: { /* b */ },
             onMergeWhenReady: { /* b */ }

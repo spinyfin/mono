@@ -1,7 +1,7 @@
 import SwiftUI
 
 // ===========================================================================
-// Card footer — revision rollups followed by PR links and the short id.
+// Card footer — revision rollups followed by PR links, actions and the short id.
 //
 // Equatable over its own slice of [[WorkCardSnapshot]] so title / badge /
 // live-status churn does not re-lay-out the footer (design entry 9).
@@ -43,10 +43,10 @@ struct ShortIDFramePreferenceKey: PreferenceKey {
     }
 }
 
-/// Revision rows followed by PR links at bottom-left and the id at bottom-right.
+/// Revision rows followed by PR links on the left and actions before the id on the right.
 struct WorkBoardCardFooter: View, @MainActor Equatable {
     let slice: WorkBoardCardFooterSlice
-    var actions: WorkBoardCardActionRow? = nil
+    var actions: WorkBoardCardFooterActions? = nil
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.slice == rhs.slice && lhs.actions == rhs.actions
     }

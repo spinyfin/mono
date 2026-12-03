@@ -1,21 +1,20 @@
 import SwiftUI
 
-/// Commands occupy a separate, consistently placed row beneath the status icons.
-struct WorkBoardCardActionRow: View, @MainActor Equatable {
+/// Commands share the footer between the PR links and the short id.
+struct WorkBoardCardFooterActions: View, @MainActor Equatable {
     let slice: WorkBoardCardBadgeStripSlice
     var onOpenDesignDoc: (() -> Void)? = nil
     var onOpenAttachments: (() -> Void)? = nil
     var onOpenTerminal: (() -> Void)? = nil
     var onMergeWhenReady: (() -> Void)? = nil
     var isRequestingMerge = false
-    var compact = false
     var onOpenReviewGuide: (() -> Void)? = nil
     var onRetryReviewGuide: (() -> Void)? = nil
     var onAcceptDeferredScope: ((String) -> Void)? = nil
     var onCreateTaskFromDeferredScope: ((String) -> Void)? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slice == rhs.slice && lhs.isRequestingMerge == rhs.isRequestingMerge && lhs.compact == rhs.compact
+        lhs.slice == rhs.slice && lhs.isRequestingMerge == rhs.isRequestingMerge
     }
 
     var hasActions: Bool {
@@ -85,9 +84,6 @@ struct WorkBoardCardActionRow: View, @MainActor Equatable {
                     )
                 }
             }
-            .frame(maxWidth: compact ? nil : .infinity, alignment: .leading)
-            .padding(.top, compact ? 0 : 4)
-            .overlay(alignment: .top) { if !compact { Divider() } }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Card actions")
         }

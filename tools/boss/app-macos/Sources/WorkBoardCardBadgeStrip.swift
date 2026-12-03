@@ -78,7 +78,7 @@ struct WorkBoardCardBadgeStripSlice: Equatable {
     }
 }
 
-/// Metadata above the separate status and action rows.
+/// Metadata above the status icons and footer.
 struct WorkBoardCardBadgeStrip: View, @MainActor Equatable {
     let slice: WorkBoardCardBadgeStripSlice
     var onDepBadgeHover: ((Bool) -> Void)? = nil

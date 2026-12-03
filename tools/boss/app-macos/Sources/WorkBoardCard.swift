@@ -453,7 +453,6 @@ struct ReviewWorkerLink: View {
 /// on selection, blocked, deferred, and board-style fields that cross
 /// every sub-region.
 struct WorkBoardCardView: View, @MainActor Equatable {
-    var actionsInFooter = false
     let snapshot: WorkCardSnapshot
     /// Shows the run in the Agents view; outside `==` like other handlers.
     var onFocusAgent: (() -> Void)? = nil
@@ -517,21 +516,19 @@ struct WorkBoardCardView: View, @MainActor Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.snapshot == rhs.snapshot
-            && lhs.actionsInFooter == rhs.actionsInFooter
             && lhs.isRequestingMerge == rhs.isRequestingMerge
             && lhs.isRevisionHighlighted == rhs.isRevisionHighlighted
             && lhs.aiReviewFindingsTooltipNote == rhs.aiReviewFindingsTooltipNote
     }
 
-    private var actionRow: WorkBoardCardActionRow {
-        WorkBoardCardActionRow(
+    private var footerActions: WorkBoardCardFooterActions {
+        WorkBoardCardFooterActions(
                 slice: WorkBoardCardBadgeStripSlice(snapshot: snapshot),
                 onOpenDesignDoc: onOpenDesignDoc,
                 onOpenAttachments: onOpenAttachments,
                 onOpenTerminal: onOpenTerminal,
                 onMergeWhenReady: onMergeWhenReady,
                 isRequestingMerge: isRequestingMerge,
-                compact: actionsInFooter,
                 onOpenReviewGuide: onOpenReviewGuide,
                 onRetryReviewGuide: onRetryReviewGuide,
                 onAcceptDeferredScope: onAcceptDeferredScope,
@@ -587,9 +584,8 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onRevisionHover: onRevisionBadgeHover
             )
             .equatable()
-            if !actionsInFooter { actionRow.equatable() }
-            if !footerSlice.isEmpty {
-                WorkBoardCardFooter(slice: footerSlice, actions: actionsInFooter ? actionRow : nil)
+            if !footerSlice.isEmpty || footerActions.hasActions {
+                WorkBoardCardFooter(slice: footerSlice, actions: footerActions)
                 .equatable()
             }
         }

@@ -79,8 +79,7 @@ enum BossCardStatusCapture {
                 HStack(alignment: .top, spacing: 16) {
                     ForEach(0..<4) { column in
                         if row * 4 + column < 11 {
-                        WorkBoardCardView(actionsInFooter: ProcessInfo.processInfo.environment["BOSS_CAPTURE_FOOTER_ACTIONS"] == "1",
-                                          snapshot: snapshot(row * 4 + column), onFocusAgent: {}, onOpenTerminal: {})
+                        WorkBoardCardView(snapshot: snapshot(row * 4 + column), onFocusAgent: {}, onOpenTerminal: {})
                             .frame(width: 280)
                         }
                     }

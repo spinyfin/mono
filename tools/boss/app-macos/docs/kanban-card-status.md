@@ -2,7 +2,7 @@
 
 Five status buttons stay in a fixed order: CI, AI review, merge, worker, revision. Missing concepts stay grey, including cards without a PR. Native macOS help gives the summary; clicking opens details and links. Titles have no portrait or activity dot. The project chip has a visible background. Revision rollups remain above the footer, with the PR link left and short id right.
 
-Green means good. Pulsing blue means queued or running (static blue with Reduce Motion). Amber means automatic repair or attention soon. Red strictly means human action. Grey means not started, not applicable, or insufficient structured evidence. The separate action row remains the default; the capture fixture also demonstrates actions in the footer. Merge status uses a branching arrow; the merge action retains its merging arrow.
+Green means good. Pulsing blue means queued or running (static blue with Reduce Motion). Amber means automatic repair or attention soon. Red strictly means human action. Grey means not started, not applicable, or insufficient structured evidence. Actions share a single footer row with the PR link on the left and action icons immediately before the short id on the right. Merge status uses a branching arrow; the merge action retains its merging arrow.
 
 | Icon / state                                                | Colour                                   | Glyph                                  | Tooltip summary                               |
 | ----------------------------------------------------------- | ---------------------------------------- | -------------------------------------- | --------------------------------------------- |
@@ -53,4 +53,4 @@ Use the isolated fixture, without launching the installed app:
 env -u BOSS_EVENTS_SOCKET BOSS_SOCKET_PATH=/tmp/boss-card-status.sock BOSS_ENGINE_AUTOSTART=0 bazel run //tools/boss/app-macos:Boss -- --capture-reveal-state=card-status --capture-to /tmp/boss-card-status.png
 ```
 
-Set `BOSS_CAPTURE_FOOTER_ACTIONS=1` for the footer alternative. Both grids cover no PR, CI running, CI failed, AI findings, deferred conflict, conflict needing attention, worker active, revision in flight, in queue, merge requested waiting, and dequeued. The fixture renders actual card views without showing a window or reading production state.
+The grid covers no PR, CI running, CI failed, AI findings, deferred conflict, conflict needing attention, worker active, revision in flight, in queue, merge requested waiting, and dequeued. The fixture renders actual card views without showing a window or reading production state.

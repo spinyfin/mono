@@ -300,7 +300,7 @@ final class WorkCardStatusTests: XCTestCase {
 
     func testFooterEqualityIncludesActions() {
         let snapshot = WorkCardSnapshot.build(task: task(), context: .init(column: .review))
-        let action = WorkBoardCardActionRow(slice: .init(snapshot: snapshot))
+        let action = WorkBoardCardFooterActions(slice: .init(snapshot: snapshot))
         var changed = action
         changed.isRequestingMerge = true
         let slice = WorkBoardCardFooterSlice(snapshot: snapshot)
