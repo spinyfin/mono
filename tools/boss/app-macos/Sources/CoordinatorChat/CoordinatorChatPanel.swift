@@ -28,7 +28,7 @@ struct CoordinatorChatPanel: View {
                 Divider()
             }
 
-            if model.items.isEmpty && model.streamingDisplay == nil && model.outgoing.isEmpty {
+            if model.transcriptItems.isEmpty && model.streamingDisplay == nil && model.outgoing.isEmpty {
                 if let failureReason = model.failureReason {
                     ScrollView {
                         failureStateCard(reason: failureReason)
@@ -69,7 +69,7 @@ struct CoordinatorChatPanel: View {
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(model.items) { item in
+                        ForEach(model.transcriptItems) { item in
                             CoordinatorChatItemRow(
                                 item: item,
                                 generation: model.generation,
