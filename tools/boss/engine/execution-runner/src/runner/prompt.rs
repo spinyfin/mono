@@ -16,6 +16,8 @@ use super::work_item::{project_details, work_item_details, work_item_name, work_
 
 #[path = "prompt/block_boundary.rs"]
 mod block_boundary;
+#[path = "prompt/ci_as_build.rs"]
+mod ci_as_build;
 #[path = "prompt/ci_monitoring.rs"]
 mod ci_monitoring;
 #[path = "prompt/conflict_ground_truth.rs"]
@@ -137,6 +139,13 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// outputs intact. Applies to Standard workers only.
     #[builder(default)]
     terse_worker_output: bool,
+    /// Whether this run is in the `ci_as_build` treatment arm: instead of a
+    /// full local build and test before pushing, push and wait for the PR's
+    /// CI as the build. Applies to Standard implementation and revision runs
+    /// (conflict resolutions included) in a locally composed Bazel workspace
+    /// that runs Buildkite CI; anywhere else it is ignored.
+    #[builder(default)]
+    ci_as_build: bool,
 }
 
 /// The structured-output payload this execution's prompt is built around —
@@ -260,12 +269,16 @@ fn compose_execution_prompt_body(params: ExecutionPromptParams<'_>) -> String {
         bazel_workspace,
         remote_workspace,
         terse_worker_output: _,
+        ci_as_build,
     } = params;
     let bazel_workspace = if remote_workspace {
         bazel_workspace
     } else {
         resolved_bazel_workspace(workspace_path, bazel_workspace)
     };
+    let ci_as_build = ci_as_build
+        && worker_kind_for_execution(&execution.kind) == WorkerKind::Standard
+        && ci_as_build::eligible(workspace_path, bazel_workspace, remote_workspace);
     // Phase 9 #29: ci_remediation has its own templated prompt — embed
     // the engine-collected log excerpt, the failing-check set, and the
     // attempt-kind-specific playbook (rebase-first for `fix`, just the
@@ -406,6 +419,7 @@ fn compose_execution_prompt_body(params: ExecutionPromptParams<'_>) -> String {
                     run_done_proposals_seam_enabled,
                     bazel_workspace,
                     remote_workspace,
+                    ci_as_build,
                 ),
             ));
         }
@@ -463,7 +477,16 @@ fn compose_execution_prompt_body(params: ExecutionPromptParams<'_>) -> String {
             | ExecutionKind::ProjectDesign
             | ExecutionKind::InvestigationImplementation
     ) {
-        prompt.push_str(&crate::prompt_fragments::prepush_rebase_fragment());
+        // Only the kinds that receive the "CI is your build" section may be
+        // pointed at it from the rebase sentence.
+        let rebase_ci_as_build = ci_as_build
+            && matches!(
+                execution.kind,
+                ExecutionKind::TaskImplementation | ExecutionKind::ChoreImplementation
+            );
+        prompt.push_str(&crate::prompt_fragments::prepush_rebase_fragment_for(
+            rebase_ci_as_build,
+        ));
     }
     // Issue #804: code-touching implementation chores were pushing to PR
     // branches without a local build, and CI repeatedly caught errors a
@@ -483,6 +506,7 @@ fn compose_execution_prompt_body(params: ExecutionPromptParams<'_>) -> String {
             bazel_workspace,
             (!remote_workspace).then_some(workspace_path),
             false,
+            ci_as_build,
             worker_signal_proposals_seam_enabled,
             run_done_proposals_seam_enabled,
         ));
@@ -647,13 +671,20 @@ fn resolved_bazel_workspace(workspace_path: &Path, bazel_workspace: Option<bool>
 /// Pre-push gate matching the detected build system. `None` (unresolved)
 /// emits a discovery gate: identify markers on the execution host, then
 /// apply the matching policy; if nothing is discoverable, stop as blocked.
+///
+/// `ci_as_build` (already checked for eligibility by the caller) swaps the
+/// whole gate for the "CI is your build" section.
 fn prepush_gate_text(
     bazel_workspace: Option<bool>,
     workspace_path: Option<&Path>,
     conflict_resolution: bool,
+    ci_as_build: bool,
     worker_signal_seam_enabled: bool,
     run_done_seam_enabled: bool,
 ) -> String {
+    if ci_as_build {
+        return ci_as_build::gate_text(conflict_resolution, worker_signal_seam_enabled);
+    }
     match bazel_workspace {
         Some(true) if conflict_resolution => bazel_conflict_resolution_gate_text(worker_signal_seam_enabled),
         Some(true) => bazel_prepush_gate_text(worker_signal_seam_enabled, run_done_seam_enabled),
@@ -671,6 +702,17 @@ fn bazel_no_shell_timeout_clause(run_done_seam_enabled: bool) -> &'static str {
         "Do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run` in a shell `timeout`. Bazel's own per-test timeouts (test size and timeout attributes) are what bound tests. A build that is still compiling with no errors is making progress, even when it is slow because other builds share the machine. If a wait bound is needed (for example a polling yield), keep polling the running command instead of killing it. If a hard cap is ever unavoidable, it must be at least two hours, and a timeout must never be treated as a reason to rerun the same command under the same cap. On a timeout of some other command, follow the failure paragraph below (retry the specific target; a timeout is not by itself a reason to stop), do not idle."
     } else {
         "Do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run` in a shell `timeout`. Bazel's own per-test timeouts (test size and timeout attributes) are what bound tests. A build that is still compiling with no errors is making progress, even when it is slow because other builds share the machine. If a wait bound is needed (for example a polling yield), keep polling the running command instead of killing it. If a hard cap is ever unavoidable, it must be at least two hours, and a timeout must never be treated as a reason to rerun the same command under the same cap. On a timeout of some other command, treat it as a blocker (below), do not retry-and-idle."
+    }
+}
+
+/// The escalation sentence a gate gives a worker whose build or CI failure it
+/// cannot fix. Shared by the control gate and the `ci_as_build` treatment so
+/// both name the same exit.
+pub(super) fn prepush_blocked_action(worker_signal_seam_enabled: bool) -> &'static str {
+    if worker_signal_seam_enabled {
+        "Call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming the failing/timed-out command and its output, and stop (see \"If you are blocked or the work is bigger than estimated\" below for the exact syntax)"
+    } else {
+        "Emit a `[blocked] reason=\"...\"` marker in your final response naming the failing/timed-out command and its output, and stop (see \"If you are blocked or the work is bigger than estimated\" below for the exact syntax)"
     }
 }
 
@@ -702,11 +744,7 @@ fn bazel_no_shell_timeout_clause(run_done_seam_enabled: bool) -> &'static str {
 /// The two flags are independently toggleable; this function must not
 /// teach `propose blocked` unless `worker_signal_seam_enabled` is on.
 pub(crate) fn bazel_prepush_gate_text(worker_signal_seam_enabled: bool, run_done_seam_enabled: bool) -> String {
-    let blocked_action = if worker_signal_seam_enabled {
-        "Call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming the failing/timed-out command and its output, and stop (see \"If you are blocked or the work is bigger than estimated\" below for the exact syntax)"
-    } else {
-        "Emit a `[blocked] reason=\"...\"` marker in your final response naming the failing/timed-out command and its output, and stop (see \"If you are blocked or the work is bigger than estimated\" below for the exact syntax)"
-    };
+    let blocked_action = prepush_blocked_action(worker_signal_seam_enabled);
     let clean_bullet = if run_done_seam_enabled {
         "- Both `bazel build` and `bazel test` must finish clean — exit 0, no build errors, no failing tests — before you push, unless a still-red target is evidence-backed as pre-existing or environmental (see the validation-failure exception in \"Declaring your run finished\"). Clippy/lint is not reported by bazel; it runs at push time via the checkleft guard (and in CI).\n"
     } else {
@@ -1725,9 +1763,9 @@ fn compose_revision_directive(
     merge_order_preservation: &[String],
     // (recovered_work, worker_signal_proposals_seam_enabled,
     //  deferred_scope_proposals_seam_enabled, run_done_proposals_seam_enabled,
-    //  bazel_workspace)
+    //  bazel_workspace, remote_workspace, ci_as_build)
     // — bundled to keep the parameter count under clippy::too_many_arguments.
-    recovery_and_proposals: (bool, bool, bool, bool, Option<bool>, bool),
+    recovery_and_proposals: (bool, bool, bool, bool, Option<bool>, bool, bool),
 ) -> String {
     let (
         recovered_work,
@@ -1736,6 +1774,7 @@ fn compose_revision_directive(
         run_done_proposals_seam_enabled,
         bazel_workspace,
         remote_workspace,
+        ci_as_build,
     ) = recovery_and_proposals;
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let parent_pr_url = execution.pr_url.as_deref().unwrap_or("(unknown)");
@@ -1789,6 +1828,7 @@ fn compose_revision_directive(
         bazel_workspace,
         (!remote_workspace).then_some(workspace_path),
         is_conflict_resolution,
+        ci_as_build,
         worker_signal_proposals_seam_enabled,
         run_done_proposals_seam_enabled,
     ));
@@ -1972,7 +2012,11 @@ fn compose_revision_directive(
     ));
     out.push_str("The revision's post-push steps remain your responsibility: finish them before your final response; a push or staged PR URL alone does not mean the revision is done. The driver-resolved boundary after that response is the completion handshake.\n");
     if let Some(attempt) = conflict_attempt {
-        out.push_str(&compose_conflict_resolution_fragment(attempt, bazel_workspace));
+        out.push_str(&compose_conflict_resolution_fragment(
+            attempt,
+            bazel_workspace,
+            ci_as_build,
+        ));
         out.push_str(&compose_merge_order_preservation_fragment(merge_order_preservation));
     }
     if let Some(attempt) = ci_attempt {
@@ -2208,8 +2252,24 @@ fn conflict_porting_and_stop_conditions(attempt: &ConflictResolution) -> String 
 /// is already covered by the shared revision directive, so this fragment
 /// covers only the signal-specific parts: the diagnosis block, rebase
 /// instructions, stop conditions, and post-resolution PR comment template.
-fn compose_conflict_resolution_fragment(attempt: &ConflictResolution, bazel_workspace: Option<bool>) -> String {
+fn compose_conflict_resolution_fragment(
+    attempt: &ConflictResolution,
+    bazel_workspace: Option<bool>,
+    ci_as_build: bool,
+) -> String {
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
+    let step_c_publish = if ci_as_build {
+        format!(
+            "Return to the tip bookmark, advance the publication branch, and push with \
+             `{cube} pr update --branch <branch>`; the PR's CI run is the build, as the \
+             \"CI is your build\" section describes."
+        )
+    } else {
+        format!(
+            "Return to the tip bookmark, advance the publication branch, \
+             and run the full build and test gate before `{cube} pr update --branch <branch>`."
+        )
+    };
     let mut out = String::new();
     out.push_str("\n---\n\n");
     out.push_str(&format!(
@@ -2308,8 +2368,7 @@ fn compose_conflict_resolution_fragment(attempt: &ConflictResolution, bazel_work
          ```\n\
          jj log -r '<destination>..<rebased-tip-bookmark>' -T 'conflict ++ \"\\n\"'\n\
          ```\n\
-         Output must contain no `true`. Return to the tip bookmark, advance the publication branch, \
-         and run the full build and test gate before `{cube} pr update --branch <branch>`.\n\n\
+         Output must contain no `true`. {step_c_publish}\n\n\
          **Do NOT** squash or resolve only at the working-copy tip — it cannot clear an \
          ancestor's conflict.\n\n\
          **Non-interactive env:** ALWAYS pass `-m \"…\"` to `jj describe`, `jj squash`, \

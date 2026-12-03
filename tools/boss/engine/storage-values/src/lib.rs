@@ -266,6 +266,12 @@ pub struct FamilyOutcomeRecord {
     /// The family's first published head passed (`true`) or failed (`false`)
     /// CI; `None` while that has not been observed.
     pub first_ci: Option<bool>,
+    /// Epoch seconds of the first PR poll that saw the family ready for review
+    /// (`pr_family_outcomes.first_green_at`): green CI on a head the family
+    /// published after its first launch, root in review, no open revision, no
+    /// block, mergeable PR. `None` until then, and for a family opened before
+    /// the column existed.
+    pub first_green_at_epoch_s: Option<i64>,
     /// Launched CI-fix loops (CI-fix revisions and `ci_remediation`
     /// executions) up to the merge (or to now, for an open PR).
     #[builder(default)]

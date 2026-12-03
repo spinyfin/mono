@@ -476,6 +476,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: explicit_start_queue::migrate,
         },
         Migration {
+            id: family_outcomes::FIRST_GREEN_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: family_outcomes::migrate_first_green_at,
+        },
+        Migration {
             id: finding_confirmation::MIGRATION_ID.into(),
             legacy_version: None,
             apply: finding_confirmation::migrate,

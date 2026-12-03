@@ -1984,6 +1984,17 @@ impl WorkDb {
                 input.ci_required_state,
             )?;
             family_outcomes::observe_ci(&tx, work_item_id, input.pr_head_sha, input.ci_required_state)?;
+            family_outcomes::observe_green(
+                &tx,
+                work_item_id,
+                input.pr_head_sha,
+                input.ci_required_state,
+                retain_known_poll_value(
+                    before.as_ref().and_then(|row| row.pr_mergeable_state.as_deref()),
+                    input.pr_mergeable_state,
+                ),
+                &now,
+            )?;
             let observed_pr_head_ci = raw_pr_head_ci_state.unwrap_or(input.ci_required_state);
             ci_repair_outcomes::observe_ci(&tx, work_item_id, input.pr_head_sha, observed_pr_head_ci)?;
         }

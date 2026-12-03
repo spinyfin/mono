@@ -800,3 +800,166 @@ fn window_bounds_filter_families_by_half_open_opened_at() {
     );
     assert_eq!(roots(None, None).len(), 4, "omitting both bounds reads all-time");
 }
+
+fn first_green_at(db: &WorkDb, root: &str) -> Option<String> {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT first_green_at FROM pr_family_outcomes WHERE work_item_id = ?1",
+            [root],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// A launched family whose root is in review with a published PR: the shape a
+/// family has once its worker run has ended.
+fn ready_family(db: &WorkDb, baseline: &str) -> (Task, Task) {
+    let product = create_product(db);
+    let root = create_test_chore(db, &product, "root");
+    sql(
+        db,
+        "UPDATE tasks SET pr_head_sha=?2, pr_url=?3 WHERE id=?1",
+        params![root.id, baseline, PR],
+    );
+    let execution = create_ready_chore_execution(db, &root.id);
+    launch(db, &execution, "claude", None);
+    sql(db, "UPDATE tasks SET status='in_review' WHERE id=?1", [&root.id]);
+    let revision = make_revision(db, &product, &root.id, "revision");
+    sql(db, "UPDATE tasks SET status='done' WHERE id=?1", [&revision.id]);
+    (root, revision)
+}
+
+fn observe(db: &WorkDb, item: &str, head: Option<&str>, state: &str, mergeable: &str, now: &str) {
+    let conn = db.connect().unwrap();
+    observe_green(&conn, item, head, state, mergeable, now).unwrap();
+}
+
+#[test]
+fn first_green_is_the_first_ready_success_on_any_head_the_family_published() {
+    let (_dir, db) = open_db();
+    let (root, _) = ready_family(&db, "before");
+    let seen = |head: Option<&str>, state: &str, now: &str| {
+        observe(&db, &root.id, head, state, "mergeable", now);
+        first_green_at(&db, &root.id)
+    };
+    // The head that existed at the first launch, a missing head and a non-green result never count.
+    assert_eq!(seen(Some("before"), "success", "100"), None);
+    assert_eq!(seen(None, "success", "100"), None);
+    assert_eq!(seen(Some("first"), "fail", "110"), None);
+    assert_eq!(seen(Some("first"), "in_progress", "120"), None);
+    // A failed first head does not stop a later green head from counting: the worker fixed it.
+    assert_eq!(seen(Some("fix"), "success", "130").as_deref(), Some("130"));
+    // The stamp is the first ready moment and never moves.
+    assert_eq!(seen(Some("fix2"), "success", "140").as_deref(), Some("130"));
+}
+
+#[test]
+fn green_ci_is_not_ready_while_the_worker_is_running_or_a_revision_is_open() {
+    let (_dir, db) = open_db();
+    let (root, revision) = ready_family(&db, "before");
+    let stamp = |now: &str| {
+        observe(&db, &root.id, Some("head"), "success", "mergeable", now);
+        first_green_at(&db, &root.id)
+    };
+    // The worker's run has not ended: the root is still active, so green CI is not readiness.
+    sql(&db, "UPDATE tasks SET status='active' WHERE id=?1", [&root.id]);
+    assert_eq!(stamp("10"), None);
+    sql(&db, "UPDATE tasks SET status='in_review' WHERE id=?1", [&root.id]);
+    // An open revision (running or blocked) can still change the PR.
+    for status in ["todo", "active", "blocked"] {
+        sql(
+            &db,
+            "UPDATE tasks SET status=?2 WHERE id=?1",
+            params![revision.id, status],
+        );
+        assert_eq!(stamp("20"), None, "revision {status}");
+    }
+    sql(&db, "UPDATE tasks SET status='done' WHERE id=?1", [&revision.id]);
+    // A blocked family or a PR that is not mergeable is not ready either.
+    sql(&db, "UPDATE tasks SET blocked_reason='waiting' WHERE id=?1", [&root.id]);
+    assert_eq!(stamp("30"), None);
+    sql(&db, "UPDATE tasks SET blocked_reason=NULL WHERE id=?1", [&root.id]);
+    observe(&db, &root.id, Some("head"), "success", "conflicting", "40");
+    assert_eq!(first_green_at(&db, &root.id), None);
+    // The first poll that sees every condition holding stamps it.
+    assert_eq!(stamp("50").as_deref(), Some("50"));
+}
+
+#[test]
+fn first_green_is_observed_through_a_revision_and_ignored_for_unknown_families() {
+    let (_dir, db) = open_db();
+    let (root, revision) = ready_family(&db, "before");
+    let product = create_product(&db);
+    let stranger = create_test_chore(&db, &product, "never launched");
+    observe(&db, &stranger.id, Some("head"), "success", "mergeable", "50");
+    observe(&db, &revision.id, Some("head"), "success", "mergeable", "60");
+    assert_eq!(first_green_at(&db, &root.id).as_deref(), Some("60"));
+    assert_eq!(ledger_rows(&db), 1, "a family that never launched records nothing");
+}
+
+#[test]
+fn a_family_opened_before_first_green_existed_is_never_stamped() {
+    let (_dir, db) = open_db();
+    let (root, _) = ready_family(&db, "before");
+    // The state of a row that predates the column: tracked flag at its migration default.
+    sql(
+        &db,
+        "UPDATE pr_family_outcomes SET green_tracked=0 WHERE work_item_id=?1",
+        [&root.id],
+    );
+    observe(&db, &root.id, Some("head"), "success", "mergeable", "70");
+    assert_eq!(first_green_at(&db, &root.id), None);
+}
+
+#[test]
+fn first_green_reaches_the_family_outcome_record() {
+    let (_dir, db) = open_db();
+    let (root, _) = ready_family(&db, "before");
+
+    let records = db.family_outcome_records(None, None, None).unwrap();
+    assert_eq!(records[0].first_green_at_epoch_s, None);
+
+    observe(&db, &root.id, Some("head"), "success", "mergeable", "4242");
+    let records = db.family_outcome_records(None, None, None).unwrap();
+    assert_eq!(records[0].first_green_at_epoch_s, Some(4242));
+}
+
+#[test]
+fn the_first_green_migration_is_idempotent_and_keeps_existing_rows() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let root = create_test_chore(&db, &product, "root");
+    let execution = create_ready_chore_execution(&db, &root.id);
+    launch(&db, &execution, "claude", None);
+    let conn = db.connect().unwrap();
+    migrate_first_green_at(&conn).unwrap();
+    migrate_first_green_at(&conn).unwrap();
+    assert!(table_has_column(&conn, "pr_family_outcomes", "first_green_at").unwrap());
+    drop(conn);
+    assert!(ledger(&db, &root.id).is_some());
+}
+
+#[test]
+fn the_first_green_migration_leaves_a_pre_column_row_untracked() {
+    let conn = Connection::open_in_memory().unwrap();
+    migrate(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO pr_family_outcomes (work_item_id, opened_at, baseline_head) VALUES ('old', '1', 'h0')",
+        [],
+    )
+    .unwrap();
+    migrate_first_green_at(&conn).unwrap();
+    let (green, tracked): (Option<String>, i64) = conn
+        .query_row(
+            "SELECT first_green_at, green_tracked FROM pr_family_outcomes WHERE work_item_id = 'old'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (green, tracked),
+        (None, 0),
+        "a family opened before the column is left unmeasured"
+    );
+}

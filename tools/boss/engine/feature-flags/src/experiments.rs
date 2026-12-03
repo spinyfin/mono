@@ -150,6 +150,17 @@ pub const TERSE_WORKER_OUTPUT_EXPERIMENT: &str = "terse_worker_output";
 /// Splits [`TERSE_WORKER_OUTPUT_EXPERIMENT`] between half of families and all.
 pub const TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG: &str = "terse_worker_output_ab_split";
 
+/// Key of the CI-as-build experiment: a treated Standard worker in a Bazel
+/// repository that runs Buildkite CI on its PRs does not run a full local
+/// build and test pass before pushing. It pushes, then monitors the PR's CI the
+/// way it would a local build, fixes failures in-session and pushes again until
+/// CI is green. The same applies to the post-rebase verification of a
+/// conflict-resolution run. Shares the `worker_prompt` lane with
+/// `blocking_waits` and `terse_worker_output` (registered after both).
+pub const CI_AS_BUILD_EXPERIMENT: &str = "ci_as_build";
+/// Splits [`CI_AS_BUILD_EXPERIMENT`] between half of families and all.
+pub const CI_AS_BUILD_AB_SPLIT_FLAG: &str = "ci_as_build_ab_split";
+
 /// A surface on which at most one experiment may be assigned at a time.
 ///
 /// Two experiments that rewrite the same instructions, or reshape the same
@@ -400,6 +411,16 @@ central_experiments! {
     }),
     (130, ExperimentSpec {
         key: TERSE_WORKER_OUTPUT_EXPERIMENT,
+        lane: Some(ExperimentLane::WorkerPrompt),
+        requires: &[],
+        splits: true,
+        focus: ExperimentFocus {
+            primary_stage: "filed_work",
+            applicable_drivers: ApplicableDrivers::All,
+        },
+    }),
+    (140, ExperimentSpec {
+        key: CI_AS_BUILD_EXPERIMENT,
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
         splits: true,
@@ -1487,7 +1508,14 @@ mod tests {
             .filter(|spec| spec.lane == Some(ExperimentLane::WorkerPrompt))
             .map(|spec| spec.key)
             .collect();
-        assert_eq!(holders, [BLOCKING_WAITS_EXPERIMENT, TERSE_WORKER_OUTPUT_EXPERIMENT]);
+        assert_eq!(
+            holders,
+            [
+                BLOCKING_WAITS_EXPERIMENT,
+                TERSE_WORKER_OUTPUT_EXPERIMENT,
+                CI_AS_BUILD_EXPERIMENT
+            ]
+        );
         assert!(
             !EXPERIMENTS.iter().any(|spec| spec.key == BATCHED_SEARCH_EXPERIMENT),
             "batched_search must not remain registered"
@@ -2153,6 +2181,7 @@ mod tests {
             (MIN_REVIEW_CHANGED_LINES_EXPERIMENT, ApplicableDrivers::All),
             (BLOCKING_WAITS_EXPERIMENT, ApplicableDrivers::Only(&["claude", "codex"])),
             (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
+            (CI_AS_BUILD_EXPERIMENT, ApplicableDrivers::All),
         ];
         assert_eq!(EXPERIMENTS.len(), expected.len());
         for (key, drivers) in expected {
@@ -2258,5 +2287,52 @@ mod tests {
             "a family that was never applicable must not turn into a stopped family"
         );
         assert_eq!(arms.get(BATCHED_SEARCH_EXPERIMENT), Some(ExperimentArm::Stopped));
+    }
+
+    #[test]
+    fn ci_as_build_ships_off_and_queues_behind_every_other_worker_prompt_experiment() {
+        let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
+        assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(CI_AS_BUILD_EXPERIMENT));
+        assert!(position(TERSE_WORKER_OUTPUT_EXPERIMENT) < position(CI_AS_BUILD_EXPERIMENT));
+        let spec = EXPERIMENTS
+            .iter()
+            .find(|spec| spec.key == CI_AS_BUILD_EXPERIMENT)
+            .expect("ci_as_build is registered");
+        assert_eq!(spec.lane, Some(ExperimentLane::WorkerPrompt));
+        assert!(spec.requires.is_empty());
+        assert!(spec.splits);
+        assert_eq!(ab_split_flag_name(spec.key), CI_AS_BUILD_AB_SPLIT_FLAG);
+
+        // Default off: nothing is assigned until the repo owner switches it on.
+        let (_tmp, store) = store();
+        assert_eq!(store.experiment_state(CI_AS_BUILD_EXPERIMENT), ExperimentState::Off);
+        assert!(!store.resolve_experiment_arms(|_| 10).is_treated(CI_AS_BUILD_EXPERIMENT));
+
+        // Alone in the lane it runs its split.
+        store.set(CI_AS_BUILD_EXPERIMENT, true).unwrap();
+        assert_eq!(store.experiment_state(CI_AS_BUILD_EXPERIMENT), ExperimentState::Split);
+
+        // Each earlier worker-prompt experiment holds the lane against it, and a
+        // held experiment resolves to no arm at all.
+        for holder in [TERSE_WORKER_OUTPUT_EXPERIMENT, BLOCKING_WAITS_EXPERIMENT] {
+            store.set(holder, true).unwrap();
+            assert_eq!(
+                store.experiment_state(CI_AS_BUILD_EXPERIMENT),
+                ExperimentState::Held { holder }
+            );
+            assert_eq!(store.resolve_experiment_arms(|_| 10).get(CI_AS_BUILD_EXPERIMENT), None);
+        }
+        store.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
+        store.set(TERSE_WORKER_OUTPUT_EXPERIMENT, false).unwrap();
+
+        // The split flag defaults on; turning it off treats every family.
+        assert_eq!(
+            store.resolve_experiment_arms(|_| 90).get(CI_AS_BUILD_EXPERIMENT),
+            Some(ExperimentArm::Control)
+        );
+        store.set(CI_AS_BUILD_AB_SPLIT_FLAG, false).unwrap();
+        assert_eq!(store.experiment_state(CI_AS_BUILD_EXPERIMENT), ExperimentState::All);
+        store.set(CI_AS_BUILD_EXPERIMENT, false).unwrap();
+        assert_eq!(store.experiment_state(CI_AS_BUILD_EXPERIMENT), ExperimentState::Off);
     }
 }

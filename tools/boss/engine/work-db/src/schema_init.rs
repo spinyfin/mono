@@ -1089,6 +1089,10 @@ mod floor_tests {
                 Box::new(|c| family_outcomes::migrate(c).unwrap()),
             ),
             (
+                family_outcomes::FIRST_GREEN_MIGRATION_ID,
+                Box::new(|c| family_outcomes::migrate_first_green_at(c).unwrap()),
+            ),
+            (
                 "20261109_1930_preserved_archive_cleanup",
                 Box::new(|c| preserved_cleanup::migrate_archive_cleanup(c).unwrap()),
             ),
