@@ -36,10 +36,7 @@ fn ok_detail_json() -> String {
                     "FAIL: //tools/boss/engine/core:memory_budget_test (Exit 1)\nassertion failed: rss < budget".into(),
                 ),
             }],
-        }],
-        recent_same_check: vec![crate::ci_log_reader::RecentCheckFailure {
-            name: "buildkite/flunge-ci".into(),
-            prior_failures: 2,
+            log_tail: None,
         }],
         recent_same_target: vec![crate::ci_log_reader::RecentTargetFailure {
             label: "//tools/boss/engine/core:memory_budget_test".into(),

@@ -382,3 +382,45 @@ fn cost_experiment_args_parse_optional_key_window_and_reached_stage_flags() {
     assert!(full.utc);
     assert!(full.reached_stage);
 }
+
+#[test]
+fn family_outcome_line_labels_ci_fix_rates_and_counters_distinctly() {
+    let mut metrics = outcome_metrics(10, 4, Some(1_234_567.0));
+    metrics.tokens_per_ci_fix_run = Some(412_345.4);
+    metrics.median_ci_fix_wall_secs = Some(245.0);
+    metrics.next_ci_green_rate = Some(0.75);
+    metrics.ci_fix_bandaid_rate = Some(0.125);
+    metrics.ci_fix_attempts = 12;
+    metrics.ci_fix_unobserved = 2;
+    metrics.ci_fix_bandaid_measured = 8;
+    metrics.ci_fix_bandaid_unavailable = 1;
+    metrics.ci_fix_retriggers = 3;
+    metrics.ci_fix_rebases = 4;
+    metrics.ci_fix_no_push = 5;
+    metrics.ci_fix_fallbacks = 6;
+
+    let line = family_outcome_line("treatment", &metrics, false, None);
+    let expected_suffix = concat!(
+        "tokens/CI-fix run 412,345; ",
+        "median CI-fix wall 4m 5s; ",
+        "next-CI green 75.0%; ",
+        "band-aid 12.5%; ",
+        "CI-fix attempts 12; ",
+        "CI-fix unobserved 2; ",
+        "band-aid measured 8; ",
+        "band-aid unavailable 1; ",
+        "CI-fix retriggers 3; ",
+        "CI-fix rebases 4; ",
+        "CI-fix no-push 5; ",
+        "CI-fix fallbacks 6",
+    );
+    assert!(
+        line.ends_with(expected_suffix),
+        "expected line to end with:\n  {expected_suffix}\ngot:\n  {line}"
+    );
+    assert_eq!(
+        line.matches("tokens/CI-fix run ").count(),
+        1,
+        "label must not repeat: {line}"
+    );
+}
