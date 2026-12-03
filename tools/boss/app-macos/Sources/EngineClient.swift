@@ -1145,23 +1145,23 @@ final class EngineClient: @unchecked Sendable {
             }
         case "worker_live_states_list":
             guard let raw = payload["states"] as? [[String: Any]] else {
-                emit(.error(message: "worker_live_states_list missing states"))
+                emit(.error(message: "worker_live_states_list missing states", requestId: envelopeRequestId))
                 return true
             }
             let states = raw.compactMap(parseWorkerLiveState)
             guard states.count == raw.count else {
-                emit(.error(message: "worker_live_states_list contains invalid state"))
+                emit(.error(message: "worker_live_states_list contains invalid state", requestId: envelopeRequestId))
                 return true
             }
             guard WorkerLiveState.hasUniqueIds(states) else {
-                emit(.error(message: "worker_live_states_list contains duplicate ids"))
+                emit(.error(message: "worker_live_states_list contains duplicate ids", requestId: envelopeRequestId))
                 return true
             }
             let rawSections = payload["doing_sections"] as? [String: String] ?? [:]
             let sections = rawSections.compactMapValues(DoingSection.init(rawValue:))
             let rawDispatch = payload["queued_dispatch"] as? [String: [String: Any]] ?? [:]
             let queuedDispatch = rawDispatch.compactMapValues(QueuedDispatch.init(payload:))
-            emit(.workerLiveStatesList(states: states, doingSections: sections, queuedDispatch: queuedDispatch))
+            emit(.workerLiveStatesList(states: states, doingSections: sections, queuedDispatch: queuedDispatch, requestID: envelopeRequestId))
         default:
             return false
         }

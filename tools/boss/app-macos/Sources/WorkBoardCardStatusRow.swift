@@ -13,9 +13,10 @@ extension WorkCardStatus.Tone {
 }
 
 /// Status is always in CI / AI review / merge / worker / revision order.
-/// Native help leaves tooltip timing to macOS; clicks reveal detail, not actions.
+/// Attention-state workers re-check engine liveness when their details open.
 struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     let statuses: [WorkCardStatus]
+    var onCheckWorker: ((WorkCardStatus) -> Void)? = nil
     var onFocusAgent: (() -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
@@ -31,7 +32,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
             ForEach(statuses) { status in
                 WorkBoardCardStatusButton(
                     status: status, isPresented: presented == status.id, presented: $presented,
-                    onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
+                    onCheckWorker: onCheckWorker, onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
                     onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
                     didEvaluateStatus: didEvaluateStatus
                 )
@@ -50,6 +51,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let status: WorkCardStatus
     let isPresented: Bool
     @Binding var presented: WorkCardStatus.Kind?
+    let onCheckWorker: ((WorkCardStatus) -> Void)?
     let onFocusAgent: (() -> Void)?
     let onRevealFindings: (() -> Void)?
     let onRevealRevision: (() -> Void)?
@@ -63,7 +65,10 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
 
     var body: some View {
         let _ = didEvaluateStatus?(status.id)
-        Button { presented = status.id } label: {
+        Button {
+            presented = status.id
+            if status.id == .worker { onCheckWorker?(status) }
+        } label: {
             Image(systemName: status.symbol)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(status.tone.color)
@@ -108,12 +113,7 @@ struct WorkCardStatusPopoverContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(status.summary, systemImage: status.symbol)
-                .font(.headline)
-                .foregroundStyle(status.tone.color)
-            if !status.detail.isEmpty && status.detail != status.summary {
-                Text(status.detail).font(.caption).textSelection(.enabled)
-            }
+            WorkCardStatusDetail(status: status)
             ForEach(status.builds, id: \.url) { build in
                 Link(build.name, destination: build.url)
             }
@@ -132,5 +132,26 @@ struct WorkCardStatusPopoverContent: View {
         }
         .padding(14)
         .frame(width: 320, alignment: .leading)
+    }
+}
+
+/// Shared with the isolated capture fixture so it renders the actual popover content.
+struct WorkCardStatusDetail: View {
+    let status: WorkCardStatus
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(status.workerCheck == .checking ? "Worker" : status.popoverTitle ?? status.summary, systemImage: status.symbol)
+                .font(.headline)
+                .foregroundStyle(status.tone.color)
+            if status.workerCheck == .checking {
+                HStack { ProgressView().controlSize(.small); Text("Checking…") }
+            } else if case .failed(let message) = status.workerCheck {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
+            if status.workerCheck != .checking && !status.detail.isEmpty && status.detail != status.summary {
+                Text(status.detail).font(.caption).textSelection(.enabled)
+            }
+        }
     }
 }

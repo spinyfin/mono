@@ -264,6 +264,7 @@ macro_rules! live_runtime_denied {
             ListHostedPaneStatuses,
             ListTmuxWorkerStatuses,
             ListWorkerLiveStates,
+            RecheckWorkerLiveness { .. },
             MetricsListLive,
             MetricsShowLive { .. },
             ProbeStatus { .. },

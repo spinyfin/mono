@@ -156,6 +156,7 @@ struct WorkBoardCardItem: View {
                 WorkBoardCardView(
                     snapshot: snapshot,
                     onFocusAgent: onFocusAgent,
+                    onCheckWorker: { model.recheckWorker($0) },
                     onRevealQueueBlocker: { blocker in
                         if case .unreachable(let reason) = model.revealWorkCard(blocker.workItemID, productID: blocker.productID) {
                             model.workErrorMessage = "Couldn't reveal \(blocker.label): \(reason)"
@@ -456,6 +457,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     let snapshot: WorkCardSnapshot
     /// Shows the run in the Agents view; outside `==` like other handlers.
     var onFocusAgent: (() -> Void)? = nil
+    var onCheckWorker: ((WorkCardStatus) -> Void)? = nil
     var onRevealQueueBlocker: ((DispatchWaitBlocker) -> Void)? = nil
     /// Keyed revision-hover input, kept outside the snapshot so changing it
     /// does not require rebuilding every card snapshot in the column.
@@ -579,6 +581,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
             .equatable()
             WorkBoardCardStatusRow(
                 statuses: snap.statuses,
+                onCheckWorker: onCheckWorker,
                 onFocusAgent: onFocusAgent,
                 onRevealFindings: onRevealAIReviewFindings,
                 onRevealRevision: onRevisionBadgeTap,

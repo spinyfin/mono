@@ -57,6 +57,7 @@ fn audited_live_requests() -> Vec<FrontendRequest> {
         R::ListHostedPaneStatuses,
         R::ListTmuxWorkerStatuses,
         R::ListWorkerLiveStates,
+        R::RecheckWorkerLiveness { run_id: "run".into() },
         R::MetricsListLive,
         R::MetricsShowLive { name: "n".into() },
         R::ProbeStatus { probe_id: "p".into() },

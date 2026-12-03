@@ -173,3 +173,49 @@ async fn model_output_publishes_recovery_without_changing_activity() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn recheck_rpc_keeps_a_silent_warning_and_clears_it_after_progress() {
+    let (state, _dir) = test_server_state();
+    let execution = spawned_worker(&state);
+    state
+        .live_worker_states
+        .set_progress_fidelity(SLOT, ProgressFidelity::Rich);
+    state.live_worker_states.seed_semantic_progress(
+        SLOT,
+        &boss_engine_live_worker_state::semantic_progress::SemanticProgressCheckpoint {
+            progress_at: boss_engine_live_worker_state::iso8601_utc(1000),
+            tool_condition: SemanticToolCondition::Idle,
+            turn_condition: SemanticTurnCondition::InTurn,
+        },
+    );
+    for recovered in [false, true] {
+        if recovered {
+            // Recheck reads current driver evidence even before a broadcast.
+            state
+                .live_worker_states
+                .apply_event(SLOT, &WorkerEvent::ModelProgress { session_id: "s".into() });
+        }
+        let sink = make_session_sink();
+        let ctx = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(Arc::new(state.work_db.query_connection().unwrap()))
+            .sink(sink.clone())
+            .session_id("recheck-test")
+            .request_id("recheck")
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        dispatch::dispatch_request(
+            ctx,
+            FrontendRequest::RecheckWorkerLiveness {
+                run_id: execution.clone(),
+            },
+            false,
+        )
+        .await;
+        let fresh = next_worker(&sink).await;
+        assert_eq!(fresh.hung_since.is_none(), recovered);
+        assert_eq!(fresh.activity, boss_protocol::WorkerActivity::Working);
+    }
+}

@@ -186,7 +186,7 @@ impl ServerState {
     /// Recompute which runs have a live `agy` background task and publish the
     /// verdicts for [`Self::live_worker_states_snapshot`]. Blocking: it reads
     /// SQLite and transcript files, so callers run it off the async runtime.
-    fn refresh_background_task_verdicts(&self) -> Vec<boss_protocol::LiveWorkerState> {
+    pub(super) fn refresh_background_task_verdicts(&self) -> Vec<boss_protocol::LiveWorkerState> {
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let mut live = std::collections::HashSet::new();
         let states = self.build_live_worker_states(|run_id| {

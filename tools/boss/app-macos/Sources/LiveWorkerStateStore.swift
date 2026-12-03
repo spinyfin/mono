@@ -10,6 +10,38 @@ import Foundation
 @MainActor
 final class LiveWorkerStateStore: ObservableObject {
     @Published private(set) var byRunID: [String: WorkerLiveState] = [:]
+    enum CheckState: Equatable {
+        case checking
+        case failed(String)
+    }
+    @Published private(set) var checksByRunID: [String: CheckState] = [:]
+    private var checkRequests: [String: String] = [:]
+
+    @discardableResult
+    func recheck(_ status: WorkCardStatus, send: (String, String) -> Bool) -> String? {
+        guard status.id == .worker, status.tone == .attention || status.tone == .pending,
+              let runID = status.workerRunID, checksByRunID[runID] != .checking else { return nil }
+        let requestID = UUID().uuidString
+        checkRequests[requestID] = runID
+        checksByRunID[runID] = .checking
+        guard send(runID, requestID) else {
+            finishCheck(requestID: requestID, error: "Engine unavailable. Click to try again.")
+            return nil
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(20))
+            self?.finishCheck(requestID: requestID, error: "Worker check did not respond. Click to try again.")
+        }
+        return requestID
+    }
+
+    @discardableResult
+    func finishCheck(requestID: String?, error: String? = nil) -> Bool {
+        guard let requestID, let runID = checkRequests.removeValue(forKey: requestID) else { return false }
+        checksByRunID[runID] = error.map(CheckState.failed)
+        return true
+    }
+
     @Published private(set) var bySlot: [Int: WorkerLiveState] = [:]
 
     /// Workers in a non-terminal "alive" state. Only `errored` and
@@ -61,8 +93,22 @@ final class LiveWorkerStateStore: ObservableObject {
     /// Mark the live-state feed unavailable without touching membership.
     /// Call on engine disconnect; the next accepted `update` clears it.
     func markFeedUnavailable() {
+        for requestID in Array(checkRequests.keys) {
+            finishCheck(requestID: requestID, error: "Engine disconnected. Click to try again.")
+        }
         if !feedUnavailable {
             feedUnavailable = true
+        }
+    }
+}
+
+@MainActor
+extension ChatViewModel {
+    @discardableResult
+    func recheckWorker(_ status: WorkCardStatus) -> String? {
+        liveWorkerStates.recheck(status) { runID, requestID in
+            engine.sendLine(["type": "recheck_worker_liveness", "run_id": runID],
+                            reportIfDisconnected: false, envelopeRequestId: requestID) != nil
         }
     }
 }

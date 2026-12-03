@@ -496,6 +496,7 @@ extension ChatViewModel {
                 isSelected: isSelected,
                 runtime: runtime,
                 liveState: liveState,
+                workerCheck: liveState.flatMap { liveWorkerStates.checksByRunID[$0.runId] },
                 dispatchWaitBlocker: WorkCardLiveStatus.isQueued(task: task, runtime: runtime)
                     && WorkCardLiveStatus.isPendingExecution(runtime)
                     ? runtime?.dispatchWaitBlocker : nil,

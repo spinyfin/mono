@@ -117,7 +117,8 @@ enum EngineEvent {
     case workerLiveStatesList(
         states: [WorkerLiveState],
         doingSections: [String: DoingSection] = [:],
-        queuedDispatch: [String: QueuedDispatch] = [:]
+        queuedDispatch: [String: QueuedDispatch] = [:],
+        requestID: String? = nil
     )
     /// Engine reply to a `ResolveProjectDesignDoc` RPC. Carries the
     /// per-project `ProjectDesignDocState` the kanban consumes to

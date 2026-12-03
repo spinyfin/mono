@@ -90,6 +90,17 @@ enum BossCardStatusCapture {
         return WorkCardSnapshot.build(task: task, context: context)
     }
 
+    static func workerCheckStatus(_ phase: Int) -> WorkCardStatus {
+        var status = snapshot(6, liveStatus: "Exploring codebase with grep and read").statuses.first { $0.id == .worker }!
+        if phase < 2 {
+            status.tone = .attention
+            status.popoverTitle = "Worker hung"
+            status.detail = "Spock · gpt-6\nHung — driver has stopped responding\nExploring codebase with grep and read"
+        }
+        if phase == 1 { status.workerCheck = .checking }
+        return status
+    }
+
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let view = VStack(alignment: .leading, spacing: 20) {
@@ -102,6 +113,14 @@ enum BossCardStatusCapture {
                             .frame(width: 280)
                         }
                     }
+                }
+            }
+            HStack(alignment: .top, spacing: 20) {
+                ForEach(0..<3) { phase in
+                    WorkCardStatusDetail(status: workerCheckStatus(phase))
+                        .padding(14)
+                        .frame(width: 320, alignment: .leading)
+                        .background(.background, in: RoundedRectangle(cornerRadius: 8))
                 }
             }
             Spacer(minLength: 0)
