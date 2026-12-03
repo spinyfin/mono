@@ -28,7 +28,7 @@
 //! The merge poller ends it as `merged` when it observes the merge, before
 //! the card moves to `done` (see `retire_github_merge_intent`); a newer
 //! request supersedes it; and a repaired, ready head continues the same
-//! request. A decision requiring the owner ends it with [`WorkDb::end_merge_intent`].
+//! request. A decision requiring review ends it with [`WorkDb::end_merge_intent`].
 //! A failed-checks dequeue that will not mint a CI fix (maintenance off,
 //! budget spent or zero, a human suppression, or an existing attempt for
 //! the same merge-queue episode) ends the intent immediately rather than
@@ -637,7 +637,7 @@ fn end_owed_ci_fix(conn: &Connection, work_item_id: &str, pr_url: &str, why: Mer
 }
 
 /// [`WorkDb::record_merge_intent`] inside the caller's transaction, for a
-/// change that must stand or fall with other writes (an owner's answer).
+/// change that must stand or fall with other writes (a person's answer).
 pub(crate) fn record_merge_intent_in_tx(
     tx: &Connection,
     work_item_id: &str,
@@ -945,11 +945,20 @@ impl WorkDb {
                 .build(),
             &boss_engine_storage_values::merge_queue_section::queued_no_position_detail(),
         )?;
+        let automatic_merges = if intent
+            .decided_head_sha
+            .as_deref()
+            .or(intent.approved_head_sha.as_deref())
+            == Some(head_sha)
+        {
+            intent.automatic_merges + 1
+        } else {
+            1
+        };
         tx.execute(
-            "UPDATE merge_intents SET automatic_merges = automatic_merges + 1, decided_head_sha = ?2 WHERE id = ?1",
-            params![intent_id, head_sha],
+            "UPDATE merge_intents SET automatic_merges = ?3, decided_head_sha = ?2 WHERE id = ?1",
+            params![intent_id, head_sha, automatic_merges],
         )?;
-        let automatic_merges = intent.automatic_merges + 1;
         tx.commit()?;
         Ok(MergeIntentRearm::Recorded { automatic_merges })
     }
@@ -1329,7 +1338,7 @@ mod tests {
         assert_eq!(f.db.task_blocked_reason(&f.task).unwrap(), None);
         assert!(f.stored(&intent.id).is_active());
         assert_eq!(f.on_card().unwrap().id, intent.id);
-        // Exhaustion is an owner stop, unlike a repair still in progress.
+        // Exhaustion ends the merge request, unlike a repair still in progress.
         f.db.mark_chore_blocked_ci_failure_exhausted(&f.task, PR).unwrap();
         assert_eq!(
             f.db.task_blocked_reason(&f.task).unwrap().as_deref(),

@@ -23,7 +23,6 @@ use crate::work::{
     REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP, ReviewVerdictInput, WorkItemPatch,
     WorkerPrCompletionTarget,
 };
-use MergeIntentReviewClearance::{NotCleared, NothingToReview, ReviewedClean};
 use async_trait::async_trait;
 use boss_execution_contracts::NoopExecutionPublisher;
 use boss_protocol::{
@@ -116,23 +115,19 @@ fn fixes(ci_fixes: usize, conflict_resolutions: usize) -> MergeIntentRemediation
     }
 }
 
-/// A GitHub-native product whose current head the review did or did not
-/// clear.
-fn direct(remediation: MergeIntentRemediation, review: MergeIntentReviewClearance) -> Facts {
+/// A GitHub-native product with a verified repair receipt.
+fn direct(remediation: MergeIntentRemediation) -> Facts {
     Facts {
         remediation,
-        review,
         head_accounted_for: true,
         can_remerge: true,
     }
 }
 
-/// A product the engine cannot re-request a merge for, with the review
-/// as favourable as it can be.
+/// A product the engine cannot re-request a merge for.
 fn trunk(remediation: MergeIntentRemediation) -> Facts {
     Facts {
         remediation,
-        review: MergeIntentReviewClearance::ReviewedClean,
         head_accounted_for: true,
         can_remerge: false,
     }
@@ -158,7 +153,7 @@ fn an_owed_fix_is_waited_for_whatever_the_heads_say() {
         fix_owed: true,
         ..Default::default()
     };
-    for facts in [direct(owed, ReviewedClean), trunk(owed)] {
+    for facts in [direct(owed), trunk(owed)] {
         assert_eq!(decide(&intent(Some(APPROVED)), Some(APPROVED), facts), Outcome::Wait);
         assert_eq!(decide(&intent(Some(APPROVED)), Some(FIXED), facts), Outcome::Wait);
     }
@@ -168,11 +163,7 @@ fn an_owed_fix_is_waited_for_whatever_the_heads_say() {
         ..Default::default()
     };
     assert_eq!(
-        decide(
-            &intent(Some(APPROVED)),
-            Some(APPROVED),
-            direct(still_fresh, ReviewedClean)
-        ),
+        decide(&intent(Some(APPROVED)), Some(APPROVED), direct(still_fresh)),
         Outcome::Wait
     );
 }
@@ -184,11 +175,7 @@ fn an_owed_fix_that_is_never_started_returns_to_review() {
         fix_owed_age_secs: Some(FIX_OWED_GIVE_UP_AFTER_SECS),
         ..Default::default()
     };
-    let end = returned(decide(
-        &intent(Some(APPROVED)),
-        Some(APPROVED),
-        direct(stale, ReviewedClean),
-    ));
+    let end = returned(decide(&intent(Some(APPROVED)), Some(APPROVED), direct(stale)));
     assert_eq!(end.status, MERGE_INTENT_NEEDS_REVIEW);
     assert_eq!(end.reason, MERGE_INTENT_REASON_NO_DECISION);
     assert!(end.detail.unwrap().contains("no CI fix was started"));
@@ -198,11 +185,7 @@ fn an_owed_fix_that_is_never_started_returns_to_review() {
         ci_fixes: 1,
         conflict_resolutions: 0,
     };
-    let end = returned(decide(
-        &intent(Some(APPROVED)),
-        Some(APPROVED),
-        direct(earlier_attempt, ReviewedClean),
-    ));
+    let end = returned(decide(&intent(Some(APPROVED)), Some(APPROVED), direct(earlier_attempt)));
     assert_eq!(
         end.status, MERGE_INTENT_NEEDS_REVIEW,
         "an earlier attempt does not satisfy the obligation"
@@ -210,69 +193,21 @@ fn an_owed_fix_that_is_never_started_returns_to_review() {
 }
 
 #[test]
-fn an_unchanged_repaired_pr_is_merged_again_without_asking() {
-    // A completed repair receipt allows continuation even without a new SHA.
-    for remediation in [fixes(1, 0), fixes(1, 1)] {
-        for review in [ReviewedClean, NothingToReview, NotCleared] {
-            let (head, basis) = remerged(decide(
-                &intent(Some(APPROVED)),
-                Some(APPROVED),
-                direct(remediation, review),
-            ));
-            assert_eq!(head, APPROVED);
-            assert_eq!(basis, RemergeBasis::Unchanged);
-        }
-    }
-}
-
-#[test]
-fn a_pr_changed_only_by_automatic_fixes_the_review_cleared_is_merged_again() {
-    for (review, basis) in [
-        (ReviewedClean, RemergeBasis::FixReviewedClean),
-        (NothingToReview, RemergeBasis::FixBelowReviewThreshold),
-    ] {
-        for remediation in [fixes(1, 0), fixes(0, 2), fixes(1, 1)] {
-            let outcome = decide(&intent(Some(APPROVED)), Some(FIXED), direct(remediation, review));
+fn verified_repairs_reach_continuation_with_the_checked_head() {
+    for remediation in [fixes(1, 0), fixes(0, 2), fixes(1, 1)] {
+        for (head, basis) in [(APPROVED, RemergeBasis::Unchanged), (FIXED, RemergeBasis::Repair)] {
             assert_eq!(
-                remerged(outcome),
-                (FIXED.to_owned(), basis),
-                "pinned to the checked head"
+                remerged(decide(&intent(Some(APPROVED)), Some(head), direct(remediation))),
+                (head.to_owned(), basis)
             );
         }
     }
 }
 
 #[test]
-fn fixes_the_review_did_not_clear_need_review_and_say_which_fix() {
-    for (remediation, what) in [
-        (fixes(1, 0), "an automatic CI fix changed the PR"),
-        (fixes(0, 2), "an automatic conflict fix changed the PR"),
-        (fixes(1, 1), "automatic CI and conflict fixes changed the PR"),
-    ] {
-        let end = returned(decide(
-            &intent(Some(APPROVED)),
-            Some(FIXED),
-            direct(remediation, NotCleared),
-        ));
-        assert_eq!(end.status, MERGE_INTENT_NEEDS_REVIEW);
-        assert_eq!(end.reason, MERGE_INTENT_REASON_NO_DECISION);
-        assert_eq!(end.decided_head_sha.as_deref(), Some(FIXED));
-        let detail = end.detail.unwrap();
-        assert!(detail.contains(what), "{detail}");
-        assert!(detail.starts_with("Review before merging again: "), "{detail}");
-        assert!(detail.contains("(aaaaaaa → bbbbbbb)"), "{detail}");
-        assert!(
-            detail.ends_with("the automatic review has not cleared the result."),
-            "{detail}"
-        );
-        assert!(!detail.contains(APPROVED), "heads are abbreviated: {detail}");
-    }
-}
-
-#[test]
 fn a_pr_changed_with_no_fix_to_account_for_it_needs_review() {
     // A clean review does not make someone else's push the engine's fix.
-    for facts in [direct(fixes(0, 0), ReviewedClean), trunk(fixes(0, 0))] {
+    for facts in [direct(fixes(0, 0)), trunk(fixes(0, 0))] {
         let end = returned(decide(&intent(Some(APPROVED)), Some(FIXED), facts));
         assert_eq!(end.status, MERGE_INTENT_NEEDS_REVIEW);
         assert_eq!(end.reason, MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION);
@@ -283,18 +218,18 @@ fn a_pr_changed_with_no_fix_to_account_for_it_needs_review() {
 fn a_request_is_merged_again_only_so_many_times() {
     let mut spent = intent(Some(APPROVED));
     spent.automatic_merges = MAX_AUTOMATIC_MERGES;
-    for (head, facts) in [
-        (APPROVED, direct(fixes(1, 0), NotCleared)),
-        (FIXED, direct(fixes(1, 0), ReviewedClean)),
-    ] {
+    for (head, facts) in [(APPROVED, direct(fixes(1, 0))), (FIXED, direct(fixes(1, 0)))] {
+        spent.decided_head_sha = Some(head.to_owned());
         let end = returned(decide(&spent, Some(head), facts));
         assert_eq!(end.status, MERGE_INTENT_NEEDS_REVIEW);
         assert_eq!(end.reason, MERGE_INTENT_REASON_REMERGE_LIMIT);
         assert!(end.detail.unwrap().contains("3 times"));
     }
+    // New verified repairs may reach semantic review even after the old head hit its cap.
+    remerged(decide(&spent, Some(RESOLVED), direct(fixes(1, 0))));
     let mut one_left = intent(Some(APPROVED));
     one_left.automatic_merges = MAX_AUTOMATIC_MERGES - 1;
-    remerged(decide(&one_left, Some(FIXED), direct(fixes(1, 0), ReviewedClean)));
+    remerged(decide(&one_left, Some(FIXED), direct(fixes(1, 0))));
 }
 
 #[test]
@@ -316,7 +251,7 @@ fn a_product_the_engine_cannot_merge_for_returns_to_review_as_before() {
 #[test]
 fn a_head_that_cannot_be_compared_is_never_treated_as_unchanged() {
     for (approved, current) in [(None, Some(FIXED)), (Some(APPROVED), None), (None, None)] {
-        let end = returned(decide(&intent(approved), current, direct(fixes(1, 0), ReviewedClean)));
+        let end = returned(decide(&intent(approved), current, direct(fixes(1, 0))));
         assert_eq!(end.status, MERGE_INTENT_NEEDS_REVIEW);
         assert_eq!(end.reason, MERGE_INTENT_REASON_NO_DECISION);
     }
@@ -1284,7 +1219,7 @@ async fn a_merge_request_survives_a_conflict_revision_and_a_ci_fix_and_is_merged
     assert!(
         log.has(&[
             "merge intent: item is mergeable again; request kept and merge requested again",
-            "fix_reviewed_clean",
+            "repair",
             FIXED,
         ]),
         "the re-request is logged with its reason"
@@ -1622,7 +1557,7 @@ async fn review_findings_on_a_fix_end_the_request_and_the_card_keeps_saying_why(
 }
 
 #[tokio::test]
-async fn fixes_the_review_never_cleared_return_the_card_with_the_reason() {
+async fn skipped_ai_review_defers_to_the_semantic_review_decision() {
     let f = fixture(APPROVED);
     let id = &f.candidate.work_item_id;
     let requested = f.request_accepted(APPROVED);
@@ -1648,19 +1583,35 @@ async fn fixes_the_review_never_cleared_return_the_card_with_the_reason() {
     // The review-cycle cap stopped the review: the fixed head was never judged.
     f.skip_review(FIXED, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP);
     assert_eq!(f.task().review_section, Some(ReviewSection::Ready));
-    f.settle().await;
-
-    assert!(f.github.merges().is_empty(), "a missing judgement is not approval");
+    let review = VerdictReview {
+        repaired: FIXED,
+        verdict: boss_engine_merge_intent_review::Decision::NeedsReview("src/feature.rs: changes enrollment".into()),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+    assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(f.github.merges().is_empty());
     let shown = f.on_card().unwrap();
     assert_eq!(shown.id, requested.id);
     assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
-    assert_eq!(shown.reason.as_deref(), Some(MERGE_INTENT_REASON_NO_DECISION));
-    let sentence = shown.detail.unwrap();
-    assert!(
-        sentence.contains("an automatic conflict fix changed the PR"),
-        "{sentence}"
+    assert_eq!(shown.decided_head_sha.as_deref(), Some(FIXED));
+    assert_eq!(
+        shown.detail.as_deref(),
+        Some("Review before merging: src/feature.rs: changes enrollment")
     );
-    assert!(sentence.contains("has not cleared the result"), "{sentence}");
+    let (class, detail): (Option<String>, String) =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT error_class, detail FROM merge_intent_review_attempts WHERE intent_id = ?1",
+                [&requested.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+    assert_eq!(class, None);
+    assert_eq!(detail, "src/feature.rs: changes enrollment");
+    settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+    assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1785,7 +1736,7 @@ async fn a_repair_receipt_does_not_authorize_an_unrelated_push() {
 }
 
 #[tokio::test]
-async fn a_no_op_skip_does_not_clear_an_earlier_fix_nobody_reviewed() {
+async fn semantic_review_judges_the_whole_patch_after_cycle_cap_and_noop_skips() {
     let f = fixture(APPROVED);
     f.request_accepted(APPROVED);
     f.attempt_ended();
@@ -1799,12 +1750,15 @@ async fn a_no_op_skip_does_not_clear_an_earlier_fix_nobody_reviewed() {
     f.db.mark_ci_remediation_succeeded(&ci, Some(RESOLVED)).unwrap();
     f.observe(RESOLVED, "success");
     f.skip_review(RESOLVED, REVIEW_GATE_OUTCOME_SKIPPED_NOOP);
-    f.settle().await;
-
-    assert!(f.github.merges().is_empty(), "the unreviewed change is not laundered");
-    let shown = f.on_card().unwrap();
-    assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
-    assert_eq!(shown.reason.as_deref(), Some(MERGE_INTENT_REASON_NO_DECISION));
+    let review = VerdictReview {
+        repaired: RESOLVED,
+        verdict: boss_engine_merge_intent_review::Decision::Equivalent("Same approved behavior".into()),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+    assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(f.github.merges(), [RESOLVED]);
+    assert!(f.standing().is_some());
 }
 
 #[tokio::test]
@@ -2118,6 +2072,7 @@ async fn withdrawn_queue_repair_delivers_changed_or_unchanged_head_without_reque
 }
 
 struct VerdictReview {
+    repaired: &'static str,
     verdict: boss_engine_merge_intent_review::Decision,
     calls: std::sync::atomic::AtomicUsize,
 }
@@ -2129,7 +2084,7 @@ impl boss_engine_merge_intent_review::RepairReview for VerdictReview {
         approved: &str,
         repaired: &str,
     ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
-        assert_eq!((approved, repaired), (APPROVED, FIXED));
+        assert_eq!((approved, repaired), (APPROVED, self.repaired));
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.verdict.clone())
     }
@@ -2150,6 +2105,7 @@ async fn semantic_review_ends_definitive_failures_and_remembers_exact_head_appro
         f.db.mark_conflict_resolution_succeeded(&repair, Some(FIXED)).unwrap();
         f.probe(FIXED, "success");
         let review = VerdictReview {
+            repaired: FIXED,
             verdict: verdict.clone(),
             calls: std::sync::atomic::AtomicUsize::new(0),
         };
@@ -2157,9 +2113,19 @@ async fn semantic_review_ends_definitive_failures_and_remembers_exact_head_appro
         match verdict {
             Decision::Equivalent(_) => {
                 assert_eq!(f.github.merges(), [FIXED]);
+                for count in 2..=MAX_AUTOMATIC_MERGES {
+                    f.attempt_ended();
+                    settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+                    assert_eq!(f.github.merges(), vec![FIXED; count as usize]);
+                    assert_eq!(f.standing().unwrap().automatic_merges, count);
+                }
                 f.attempt_ended();
                 settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
-                assert_eq!(f.github.merges(), [FIXED, FIXED]);
+                assert_eq!(f.github.merges(), vec![FIXED; MAX_AUTOMATIC_MERGES as usize]);
+                assert_eq!(
+                    f.on_card().unwrap().reason.as_deref(),
+                    Some(MERGE_INTENT_REASON_REMERGE_LIMIT)
+                );
             }
             Decision::NeedsReview(detail) => {
                 assert!(f.github.merges().is_empty());
@@ -2170,4 +2136,36 @@ async fn semantic_review_ends_definitive_failures_and_remembers_exact_head_appro
         }
         assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
+}
+
+#[tokio::test]
+async fn definitive_repair_review_rolls_back_if_ending_the_request_fails() {
+    let f = fixture(APPROVED);
+    let request = f.request_accepted(APPROVED);
+    f.db.claim_merge_repair_review(&request.id, FIXED).unwrap();
+    f.db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_review_end BEFORE UPDATE ON merge_intents
+         WHEN NEW.status = 'needs_review' BEGIN SELECT RAISE(ABORT, 'end failed'); END;",
+        )
+        .unwrap();
+    let err =
+        f.db.end_merge_intent_after_review(&request.id, FIXED, "src/feature.rs: behavior changed")
+            .unwrap_err();
+    assert!(err.to_string().contains("end failed"));
+    assert_eq!(f.standing().unwrap().detail, request.detail);
+    let detail: Option<String> =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT detail FROM merge_intent_review_attempts WHERE intent_id = ?1",
+                [&request.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(
+        detail, None,
+        "the review decision must roll back with the failed ending"
+    );
 }

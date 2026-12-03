@@ -7,15 +7,11 @@
 //! Review's Ready section, [`settle_after_clean_probe`] decides what the
 //! request is now worth.
 //!
-//! The request sticks. If the PR is still the one that was approved, or the
-//! engine's own conflict and CI fixes are all that changed it and the
-//! automatic review cleared the result, the merge is requested again on the
-//! head that was checked ([`Outcome::Remerge`]). Otherwise the request ends
-//! with a sentence the card shows ([`Outcome::Return`]). A judgement that is
-//! missing, failed or unsure is not approval: it returns the card to Review
-//! with the reason. Nothing here requests a merge without a standing
-//! request, and one request is re-requested at most [`MAX_AUTOMATIC_MERGES`]
-//! times.
+//! The request sticks through verified conflict and CI repairs. Changed heads
+//! must pass semantic comparison against the originally approved patch before
+//! resubmission. Ready-section gates still block unaddressed review findings.
+//! Repeated submissions without a new repair are bounded by
+//! [`MAX_AUTOMATIC_MERGES`]; new equivalent repairs get a fresh allowance.
 
 use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::{
@@ -27,14 +23,12 @@ use boss_protocol::{
 
 use crate::merge_mechanism::MergeMechanism;
 use crate::merge_when_ready::{DirectMergeExecutor, MergeNotAnswered};
-use crate::work::{
-    MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, MergeIntentReviewClearance, PendingMergeCheck, WorkDb,
-};
+use crate::work::{MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, PendingMergeCheck, WorkDb};
 
-/// How many times the engine requests the merge again under one request
-/// before it stops and asks a person to look. Each automatic fix is already
-/// bounded by its own budget; this bounds a merge that keeps being accepted
-/// and keeps not completing.
+/// How many times the engine resubmits the same head before asking for review.
+/// A newly verified, semantically equivalent repair resets this count.
+/// Each automatic fix is already bounded by its own budget; this bounds a
+/// merge that keeps being accepted and keeps not completing.
 pub(crate) const MAX_AUTOMATIC_MERGES: i64 = 3;
 
 /// How many settles in a row may find GitHub unreachable before the request
@@ -89,21 +83,15 @@ fn forget_unanswered_remerges(intent_id: &str) {
 enum RemergeBasis {
     /// The PR head is the one the person approved.
     Unchanged,
-    /// Automatic fixes moved the head, and what they changed was below the
-    /// review gate's threshold for reviewing a push at all: a pure rebase, or
-    /// an empty or trivial diff.
-    FixBelowReviewThreshold,
-    /// Automatic fixes changed the PR, and the automatic review of the
-    /// resulting head finished with no findings.
-    FixReviewedClean,
+    /// A verified repair must pass the semantic comparison before submission.
+    Repair,
 }
 
 impl RemergeBasis {
     fn as_str(self) -> &'static str {
         match self {
             Self::Unchanged => "pr_unchanged",
-            Self::FixBelowReviewThreshold => "fix_below_review_threshold",
-            Self::FixReviewedClean => "fix_reviewed_clean",
+            Self::Repair => "repair",
         }
     }
 }
@@ -124,12 +112,9 @@ enum Outcome {
 struct Facts {
     /// The fixes it started since the merge was requested.
     remediation: MergeIntentRemediation,
-    /// What the automatic review concluded about the current head.
-    review: MergeIntentReviewClearance,
-    /// The fixes that succeeded account for every step from the approved
-    /// head to the current one, so the head moved by the engine's own hand.
-    /// A fix that was started is not enough: a failed attempt, or a push
-    /// beside a successful one, leaves a step nothing accounts for.
+    /// A finished repair records the current head. A started or failed
+    /// attempt alone cannot account for it. Semantic review compares the
+    /// whole repaired patch with the original approval before submission.
     head_accounted_for: bool,
     /// The product merges through GitHub directly, so the engine can request
     /// the merge again. A Trunk product is resubmitted by its own standing
@@ -147,9 +132,8 @@ fn short(sha: &str) -> &str {
 /// covers a deferred mint while a rebase or conflict resolution finishes.
 pub(crate) const FIX_OWED_GIVE_UP_AFTER_SECS: i64 = 10 * 60;
 
-/// Decide from what the engine holds: the approved head, the head it last
-/// probed, the fixes it started in between, and what the automatic review
-/// made of the result.
+/// Decide from the approved head, the last probed head and verified repairs.
+/// Changed repaired heads then pass semantic review before submission.
 fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Outcome {
     let remediation = facts.remediation;
     if remediation.fix_owed {
@@ -192,26 +176,24 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
     };
     let fixes = started.filter(|_| facts.head_accounted_for);
     // The request sticks when the PR is what was approved, or when only the
-    // engine's own fixes changed it and the automatic review cleared the
+    // engine's own fixes changed it and semantic review can judge the
     // result. A head that moved with no fix to account for it never does.
     let basis = if unchanged && fixes.is_some() {
         Some(RemergeBasis::Unchanged)
     } else if fixes.is_some() {
-        match facts.review {
-            MergeIntentReviewClearance::ReviewedClean => Some(RemergeBasis::FixReviewedClean),
-            MergeIntentReviewClearance::NothingToReview => Some(RemergeBasis::FixBelowReviewThreshold),
-            MergeIntentReviewClearance::NotCleared => None,
-        }
+        Some(RemergeBasis::Repair)
     } else {
         None
     };
     if let Some(basis) = basis.filter(|_| facts.can_remerge) {
-        if intent.automatic_merges >= MAX_AUTOMATIC_MERGES {
+        if intent.automatic_merges >= MAX_AUTOMATIC_MERGES
+            && intent.decided_head_sha.as_deref().unwrap_or(approved) == current
+        {
             return Outcome::Return(MergeIntentEnd {
                 status: MERGE_INTENT_NEEDS_REVIEW,
                 reason: MERGE_INTENT_REASON_REMERGE_LIMIT,
                 detail: Some(format!(
-                    "Review before merging again: the merge was requested again automatically {MAX_AUTOMATIC_MERGES} times and has not completed."
+                    "Review before merging again: the merge was requested again automatically {MAX_AUTOMATIC_MERGES} times on the same head and has not completed."
                 )),
                 decided_head_sha: Some(current.to_owned()),
             });
@@ -242,11 +224,6 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
         None => (
             MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
             format!("Review before merging again: the PR changed without an automatic fix {heads}."),
-        ),
-        // Only an uncleared review stops a product that could be re-merged.
-        Some(what) if facts.can_remerge => (
-            MERGE_INTENT_REASON_NO_DECISION,
-            format!("Review before merging again: {what} {heads} and the automatic review has not cleared the result."),
         ),
         Some(what) => (
             MERGE_INTENT_REASON_NO_DECISION,
@@ -420,10 +397,8 @@ async fn settle(
     if db.merge_intent_repair_pending(&intent)? {
         return Ok(None);
     }
-    let chain = db.merge_intent_head_chain(&intent, current_head.as_deref())?;
     let facts = Facts {
         remediation: db.merge_intent_remediation(&intent)?,
-        review: db.merge_intent_review_clearance(&candidate.work_item_id, chain.as_deref())?,
         head_accounted_for: match current_head.as_deref() {
             Some(head) => db.merge_intent_repaired_head(&intent, head)?,
             None => false,

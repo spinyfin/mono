@@ -1,4 +1,4 @@
-//! Continue a merge request without manufacturing another owner approval.
+//! Continue a merge request without manufacturing another approval.
 
 use super::*;
 use boss_protocol::MergeIntent;
@@ -26,8 +26,8 @@ pub(crate) fn adopt_queue_request(conn: &Connection, id: &str, pr: &str, head: &
     Ok(())
 }
 
-/// End the owner request in the same transaction as a definitive repair stop.
-pub(crate) fn pause_for_owner(conn: &Connection, id: &str, detail: &str) -> Result<()> {
+/// End the merge request in the same transaction as a definitive repair stop.
+pub(crate) fn pause_for_review(conn: &Connection, id: &str, detail: &str) -> Result<()> {
     let intent: Option<String> = conn
         .query_row(
             "SELECT id FROM merge_intents WHERE work_item_id = ?1 AND status = 'active'",
@@ -93,6 +93,29 @@ impl WorkDb {
         )?;
         Ok(())
     }
+    /// Persist a definitive review decision and end its request atomically.
+    pub fn end_merge_intent_after_review(&self, intent_id: &str, head: &str, detail: &str) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE merge_intent_review_attempts SET error_class = NULL, detail = ?3
+             WHERE intent_id = ?1 AND head_sha = ?2",
+            params![intent_id, head, detail],
+        )?;
+        crate::merge_intent::end_by_id(
+            &tx,
+            intent_id,
+            &MergeIntentEnd {
+                status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
+                reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
+                detail: Some(format!("Review before merging: {detail}")),
+                decided_head_sha: Some(head.to_owned()),
+            },
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Hand a completed mechanical repair back to its original merge request
     /// while checks settle, instead of recording a new approval of its head.
     pub fn hold_merge_intent_after_conflict(&self, intent: &MergeIntent) -> Result<bool> {
@@ -121,7 +144,7 @@ impl WorkDb {
         )? > 0)
     }
 
-    /// Legacy conflict continuations must also honor a withdrawn owner request.
+    /// Legacy conflict continuations must also honor a withdrawn merge request.
     pub fn merge_intent_ended(&self, id: &str, pr_url: &str) -> Result<bool> {
         let conn = self.connect()?;
         Ok(conn.query_row(
@@ -171,8 +194,8 @@ impl WorkDb {
     }
 
     /// A repair must name the current commit, not merely have run sometime
-    /// since approval. The execution receipt covers the race where the poller
-    /// retired an attempt before its revision recorded the produced commit.
+    /// since approval. Publication completion copies the confirmed commit onto
+    /// an attempt even when the poller retired it before the revision finished.
     pub fn merge_intent_repaired_head(&self, intent: &MergeIntent, head: &str) -> Result<bool> {
         let conn = self.connect()?;
         let mut repaired = false;
@@ -187,10 +210,7 @@ impl WorkDb {
                            AND mi.last_dequeue_at IS NOT NULL
                            AND (a.finished_at IS NULL OR CAST(a.finished_at AS INTEGER) < mi.last_dequeue_at))
                        AND ((a.status = 'succeeded' AND ?4 = ?5)
-                           OR NULLIF(a.head_sha_after, '') = ?4 OR EXISTS (
-                           SELECT 1 FROM work_executions e
-                           WHERE e.work_item_id = a.revision_task_id
-                             AND e.status = 'completed' AND e.pr_head_after = ?4)))"
+                           OR NULLIF(a.head_sha_after, '') = ?4))"
                 ),
                 params![
                     intent.work_item_id,
@@ -211,7 +231,8 @@ impl WorkDb {
     /// against the original approval again, so small changes cannot accumulate.
     pub fn record_merge_intent_review(&self, intent_id: &str, head: &str, detail: &str) -> Result<bool> {
         Ok(self.connect()?.execute(
-            "UPDATE merge_intents SET decided_head_sha = ?2, detail = ?3
+            "UPDATE merge_intents SET automatic_merges = CASE WHEN decided_head_sha = ?2
+                THEN automatic_merges ELSE 0 END, decided_head_sha = ?2, detail = ?3
              WHERE id = ?1 AND status = 'active'",
             params![intent_id, head, format!("Merge requested: {detail}")],
         )? > 0)

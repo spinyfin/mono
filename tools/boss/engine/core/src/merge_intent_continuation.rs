@@ -29,8 +29,8 @@ pub(super) async fn assess(
     let detail = match review.assess(&intent.pr_url, approved, head).await {
         Ok(Decision::Equivalent(detail)) => return db.record_merge_intent_review(&intent.id, head, &detail),
         Ok(Decision::NeedsReview(detail)) => {
-            db.record_merge_repair_review_failure(&intent.id, head, "needs_review", &detail)?;
-            detail
+            db.end_merge_intent_after_review(&intent.id, head, &detail)?;
+            return Ok(false);
         }
         Err(err) => {
             db.record_merge_repair_review_failure(&intent.id, head, "transient", &err.to_string())?;
