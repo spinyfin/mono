@@ -116,6 +116,7 @@ extension PlannerRun {
         case "no_breakdown": return "No task breakdown found in the design doc"
         case "rejected_too_many": return "Rejected: too many proposed tasks"
         case "rejected_cycle": return "Rejected: proposed a cyclic dependency graph"
+        case "rejected_invalid_breakdown": return "Rejected: design breakdown failed validation"
         case "fetch_failed": return "Failed to fetch the design doc"
         case "doc_missing": return "Design doc not found at the recorded path"
         case "planner_failed": return "Planner call failed"

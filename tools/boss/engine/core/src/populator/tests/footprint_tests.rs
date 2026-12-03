@@ -55,7 +55,7 @@ async fn rejects_bad_footprints_before_planning_and_sends_specific_corrections()
             &publisher,
         )
         .await;
-        assert_eq!(outcome, PopulateOutcome::RejectedBadGraph);
+        assert_eq!(outcome, PopulateOutcome::RejectedInvalidBreakdown);
         assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
         let attention = populate_attention_member(&db, &product_id, &design_id);
         let body = attention.proposed_description.unwrap();
@@ -97,6 +97,38 @@ async fn task_brief_preserves_author_files_and_estimate() {
     assert!(
         task.description
             .contains("Estimated size: ~1 files / ~100 changed lines")
+    );
+}
+
+#[tokio::test]
+async fn star_glob_with_approximate_count_stages() {
+    let db = open();
+    let (product_id, project_id, design_id) = seed(&db);
+    let output = plan_output(vec![ptask("handler", "Handler")], vec![], Confidence::High, true);
+    let fields = "Major deliverables:
+1. Implement the capability and its regression tests.
+Likely changed files:
+- `tools/boss/docs/investigations/kiro-driver-artifacts/*` (~6 new evidence files)
+- `tools/boss/engine/driver/src/kiro/testdata/*.jsonl` (~3 new files)
+- `tools/boss/engine/driver/src/kiro/testdata/acceptance-*.jsonl` (~3 new files)
+Estimated size: ~12 files / ~100 changed lines";
+    let steps = steps_with(
+        DocFetchOutcomeKind::Content(format!(
+            "## Proposed implementation task breakdown\n### Handler\n{fields}"
+        )),
+        PlannerOutcomeKind::Success(output),
+    );
+    let outcome = Populator::run(
+        &db,
+        &steps,
+        &ctx(&product_id, &project_id, &design_id),
+        DEFAULT_MAX_TASKS,
+        &RecordingPublisher::default(),
+    )
+    .await;
+    assert!(
+        matches!(outcome, PopulateOutcome::Staged { created: 1, .. }),
+        "{outcome:?}"
     );
 }
 

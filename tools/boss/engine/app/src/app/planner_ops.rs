@@ -429,6 +429,11 @@ fn describe_populate_outcome(outcome: &PopulateOutcome) -> (String, String) {
             "The planner's proposed task graph was malformed (cycle, duplicate, or unknown handle). Rejected whole."
                 .to_owned(),
         ),
+        PopulateOutcome::RejectedInvalidBreakdown => (
+            outcome.tag().to_owned(),
+            "The design breakdown failed validation (missing or unparseable footprint fields, or tasks that do not match design entries). No tasks were created."
+                .to_owned(),
+        ),
         PopulateOutcome::DocMissing => (
             outcome.tag().to_owned(),
             "The design doc could not be found (no pointer set, no repo resolvable, or 404 at the merged ref)."
@@ -614,6 +619,7 @@ mod tests {
             PopulateOutcome::EmptyBreakdown,
             PopulateOutcome::RejectedTooMany { count: 40, max: 25 },
             PopulateOutcome::RejectedBadGraph,
+            PopulateOutcome::RejectedInvalidBreakdown,
             PopulateOutcome::DocMissing,
             PopulateOutcome::FetchFailed,
             PopulateOutcome::PlannerFailed,

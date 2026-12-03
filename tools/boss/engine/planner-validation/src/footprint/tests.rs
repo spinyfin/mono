@@ -87,3 +87,41 @@ fn prose_between_deliverables_cannot_hide_an_oversized_list() {
     );
     assert!(parse_task_footprint(&doc).unwrap_err().contains("4 major deliverables"));
 }
+
+#[test]
+fn star_glob_with_approximate_count_uses_that_count() {
+    for (glob, phrase, count) in [
+        (
+            "tools/boss/docs/investigations/kiro-driver-artifacts/*",
+            "(~6 new evidence files)",
+            6usize,
+        ),
+        (
+            "tools/boss/engine/driver/src/kiro/testdata/*.jsonl",
+            "(~3 new files)",
+            3,
+        ),
+        (
+            "tools/boss/engine/driver/src/kiro/testdata/acceptance-*.jsonl",
+            "(~3 new files)",
+            3,
+        ),
+    ] {
+        let doc = format!(
+            "Major deliverables:\n1. Do the work.\nLikely changed files:\n- `{glob}` {phrase}\nEstimated size: ~{count} files / ~100 changed lines"
+        );
+        let footprint = parse_task_footprint(&doc).unwrap();
+        assert_eq!(footprint.files, count, "{glob}");
+        assert_eq!(footprint.likely_changed_files, [format!("`{glob}` {phrase}")], "{glob}");
+    }
+}
+
+#[test]
+fn glob_parse_error_names_the_unparsed_line() {
+    let error = parse_task_footprint(&ENTRY.replace("(~2 files)", "(~0 files)")).unwrap_err();
+    assert!(
+        error.contains("`tests/handler_*.rs` (~0 files)"),
+        "error must name the glob line: {error}"
+    );
+    assert!(error.contains("positive integers"), "{error}");
+}

@@ -1067,7 +1067,7 @@ pub enum FrontendEvent {
     },
     /// Response to [`FrontendRequest::PlanProject`]. `outcome` is one of
     /// the `PLANNER_OUTCOME_*` tags (e.g. `"staged"`, `"no_breakdown"`,
-    /// `"rejected_cycle"`) for a real run, or a `"preview_"`-prefixed
+    /// `"rejected_cycle"`, `"rejected_invalid_breakdown"`) for a real run, or a `"preview_"`-prefixed
     /// variant for a `dry_run` preview (see the CLI's rendering of this
     /// event). `message` is a human-readable summary. `proposal` carries
     /// the full task-graph proposal only when the plan produced a valid

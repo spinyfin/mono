@@ -1127,7 +1127,7 @@ async fn historical_unestimated_breakdown_is_sent_back_before_planning() {
         &NoopExecutionPublisher,
     )
     .await;
-    assert_eq!(outcome, PopulateOutcome::RejectedBadGraph);
+    assert_eq!(outcome, PopulateOutcome::RejectedInvalidBreakdown);
     assert!(materialized_tasks(&db, &product_id, &project_id).is_empty());
     assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
 }
