@@ -163,6 +163,7 @@ mod automation_cmds;
 mod commands;
 mod comment_commands;
 mod cost_cmds;
+mod cost_review_yield;
 mod data;
 mod decision_commands;
 mod dependency_filter_args;

@@ -6,7 +6,7 @@
 /// spreads concurrent additions across the file and cuts merge conflicts.
 #[test]
 fn frontend_request_variants_are_alphabetically_sorted() {
-    let src = include_str!("../wire.rs");
+    let src = include_str!("frontend_request.rs");
     let variants: Vec<&str> = src
         .lines()
         .skip_while(|l| !l.contains("pub enum FrontendRequest {"))

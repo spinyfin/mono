@@ -2,6 +2,7 @@
 //! token spend. See `boss cost --help` and `Commands::Cost`'s doc
 //! comment for the token-vs-USD contract.
 
+use crate::cost_review_yield::CostReviewYieldArgs;
 use crate::*;
 
 #[derive(Debug, Subcommand)]
@@ -35,6 +36,15 @@ pub(crate) enum CostCommand {
     /// (tokens per run, per completed execution, per active hour, per
     /// completed task, per distinct PR) and range coverage notes.
     Series(CostSeriesArgs),
+    /// What automated reviews found in a time window and what came of it:
+    /// per review round and reviewer role, the findings by severity and
+    /// category, the verdicts that passed the revision gate (and those that
+    /// passed only on a low or medium finding in an always-on category), the
+    /// revisions and follow-ups minted and how many changed code and merged.
+    /// For Deep reviews, which criteria fired and, after merge, what each
+    /// yielded. Read-only; no tokens are involved. With `--experiment`, the
+    /// report is split by the arm recorded on each review's executions.
+    ReviewYield(CostReviewYieldArgs),
 }
 
 /// How deep `boss cost rows` prints the tree in text mode (`--json` is always
@@ -458,6 +468,30 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
             let tz = resolve_display_tz(args.utc);
             print_entity(ctx, &serde_json::json!({ "report": report }), || {
                 print_usage_series_report(&report, args.usd, &tz)
+            })
+        }
+        CostCommand::ReviewYield(args) => {
+            let (since_epoch_s, until_epoch_s) = resolve_window(&args.since, args.until.as_deref())?;
+            let response = client
+                .send_request(&FrontendRequest::GetReviewYieldReport(
+                    boss_protocol::ReviewYieldRequest {
+                        since_epoch_s,
+                        until_epoch_s,
+                        experiment: args.experiment.clone(),
+                    },
+                ))
+                .await
+                .map_err(CliError::internal)?;
+            let report = match response {
+                FrontendEvent::ReviewYieldReport { report } => report,
+                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
+                    return Err(CliError::application(message));
+                }
+                other => return Err(unexpected_event("cost review-yield", &other)),
+            };
+            let tz = resolve_display_tz(args.utc);
+            print_entity(ctx, &serde_json::json!({ "report": report }), || {
+                crate::cost_review_yield::print_review_yield_report(&report, &tz)
             })
         }
         CostCommand::Top(args) => {
@@ -2743,5 +2777,34 @@ mod coordinator_tests {
         let json = serde_json::to_value(&without_reason).unwrap();
         assert!(json["unmeasured_coordinator"][0]["reason"].is_null());
         assert!(json["unmeasured_coordinator"][0].get("total_tokens").is_none());
+    }
+
+    // ── `boss cost review-yield` ──
+
+    #[test]
+    fn review_yield_takes_a_window_and_an_optional_experiment() {
+        let cli = Cli::try_parse_from([
+            "boss",
+            "cost",
+            "review-yield",
+            "--since",
+            "7d",
+            "--experiment",
+            "post_merge_review_slim",
+        ])
+        .unwrap();
+        let Commands::Cost {
+            command: CostCommand::ReviewYield(args),
+        } = cli.command
+        else {
+            panic!("expected cost review-yield");
+        };
+        assert_eq!(args.since, "7d");
+        assert_eq!(args.experiment.as_deref(), Some("post_merge_review_slim"));
+        assert_eq!(args.until, None);
+        assert!(
+            Cli::try_parse_from(["boss", "cost", "review-yield"]).is_err(),
+            "--since is required"
+        );
     }
 }
