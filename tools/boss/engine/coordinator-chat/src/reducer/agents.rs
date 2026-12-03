@@ -4,6 +4,42 @@ use super::*;
 use boss_protocol::{CoordinatorChatAgentItem, CoordinatorChatAgentLaunchMode, CoordinatorChatAgentStatus};
 
 impl ConversationReducer {
+    /// Only newly inserted root launches without usable lifecycle facts need a
+    /// diagnostic. Call this on live traffic, never during journal recovery.
+    pub(crate) fn unresolved_legacy_agent_call(&self, seq: u64, delta: &ReduceDelta) -> Option<&str> {
+        if self
+            .items
+            .items
+            .iter()
+            .any(|item| matches!(item.kind, CoordinatorChatItemKind::Agent(_)))
+        {
+            return None;
+        }
+        delta.upserted_item_ids.iter().find_map(|id| {
+            let item = self.item_by_id(id)?;
+            let CoordinatorChatItemKind::ToolCall(tool) = &item.kind else {
+                return None;
+            };
+            if item.seq != seq
+                || tool.parent_tool_call_id.is_some()
+                || tool.agent_session_id.is_some()
+                || !matches!(tool.tool_name.as_deref(), Some("Agent" | "Task"))
+            {
+                return None;
+            }
+            let input = tool
+                .input
+                .as_deref()
+                .and_then(|input| serde_json::from_str::<Value>(input).ok());
+            let foreground = input.as_ref().and_then(Value::as_object).is_some_and(|input| {
+                input
+                    .get("run_in_background")
+                    .is_none_or(|value| value.as_bool() == Some(false))
+            });
+            (!foreground).then_some(tool.tool_call_id.as_str())
+        })
+    }
+
     pub(super) fn is_child_session(&self, session_id: &str) -> bool {
         self.agent_index(session_id).is_some()
             || self.state.session_id.as_deref().is_some_and(|root| root != session_id)
