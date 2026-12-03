@@ -411,8 +411,8 @@ impl ExecutionCoordinator {
                 } else {
                     run
                 };
-                if let Some(spawn) = spawn_config_for_event.as_ref()
-                    && let Err(err) = self
+                if let Some(spawn) = spawn_config_for_event.as_ref() {
+                    if let Err(err) = self
                         .work_db
                         .record_execution_launch(&crate::work::ExecutionLaunchRecord {
                             execution_id: &execution.id,
@@ -421,12 +421,23 @@ impl ExecutionCoordinator {
                             effort_level: spawn.effort_level,
                             experiment_arms: spawn.experiment_arms.as_deref(),
                         })
-                {
-                    tracing::error!(
-                        ?err,
-                        execution_id = %execution.id,
-                        "failed to persist resolved worker launch configuration"
-                    );
+                    {
+                        tracing::error!(
+                            ?err,
+                            execution_id = %execution.id,
+                            "failed to persist resolved worker launch configuration"
+                        );
+                    }
+                    if let Some(matched) = spawn.matched_experiments.as_deref()
+                        && let Err(err) = self.work_db.record_run_experiment_matches(&run.id, matched)
+                    {
+                        tracing::error!(
+                            ?err,
+                            execution_id = %execution.id,
+                            run_id = %run.id,
+                            "failed to persist run experiment predicate matches"
+                        );
+                    }
                 }
                 if let Err(err) = self
                     .record_run_completion(&execution, &run, &lease, &worker_id, outcome, &adapter)

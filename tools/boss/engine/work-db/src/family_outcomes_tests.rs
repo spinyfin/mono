@@ -795,7 +795,7 @@ fn window_bounds_filter_families_by_half_open_opened_at() {
     );
     assert_eq!(
         roots(None, Some(150)),
-        vec![early.id.clone(), at_since.id.clone()],
+        vec![early.id, at_since.id],
         "until-only has no lower bound"
     );
     assert_eq!(roots(None, None).len(), 4, "omitting both bounds reads all-time");
@@ -961,5 +961,61 @@ fn the_first_green_migration_leaves_a_pre_column_row_untracked() {
         (green, tracked),
         (None, 0),
         "a family opened before the column is left unmeasured"
+    );
+}
+
+#[test]
+fn experiment_read_loads_open_family_runs_and_recorded_experiment_matches() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (open, open_exec) = family(&db, &product, "open", Some(ALPHA_CONTROL));
+    let open_run = db
+        .create_run(
+            boss_protocol::CreateRunInput::builder()
+                .execution_id(&open_exec.id)
+                .agent_id("worker")
+                .status("completed")
+                .build(),
+        )
+        .unwrap();
+    sql(
+        &db,
+        "UPDATE work_runs SET model='model', input_tokens=500, output_tokens=0, created_at='20' WHERE id=?1",
+        [&open_run.id],
+    );
+    db.record_run_experiment_matches(&open_run.id, &["alpha".to_owned(), "alpha".to_owned()])
+        .unwrap();
+
+    let (merged, merged_exec) = family(&db, &product, "merged", Some(ALPHA_TREATED));
+    set_times(&db, &merged_exec.id, 10);
+    let merged_run = db
+        .create_run(
+            boss_protocol::CreateRunInput::builder()
+                .execution_id(&merged_exec.id)
+                .agent_id("worker")
+                .status("completed")
+                .build(),
+        )
+        .unwrap();
+    sql(
+        &db,
+        "UPDATE work_runs SET model='model', input_tokens=300, output_tokens=0, created_at='25' WHERE id=?1",
+        [&merged_run.id],
+    );
+    db.record_run_experiment_matches(&merged_run.id, &[]).unwrap();
+    merge(&db, &merged.id, 50);
+
+    let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
+    let open_rec = records.iter().find(|r| r.family_root == open.id).unwrap();
+    assert_eq!(open_rec.runs.len(), 1);
+    assert_eq!(
+        open_rec.run_experiment_matches.get(&open_run.id),
+        Some(&vec!["alpha".to_owned()])
+    );
+    let merged_rec = records.iter().find(|r| r.family_root == merged.id).unwrap();
+    assert_eq!(merged_rec.runs.len(), 1);
+    assert_eq!(
+        merged_rec.run_experiment_matches.get(&merged_run.id),
+        Some(&Vec::<String>::new())
     );
 }

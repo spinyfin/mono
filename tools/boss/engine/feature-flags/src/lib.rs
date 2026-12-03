@@ -60,7 +60,7 @@ pub use experiments::{
     CI_FIX_STANDARD_TIER_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
     CODEX_REVIEW_SOL_AB_SPLIT_FLAG, CODEX_REVIEW_SOL_EXPERIMENT, DELTA_REREVIEW_AB_SPLIT_FLAG,
     DELTA_REREVIEW_EXPERIMENT, EXPERIMENT_FLAG_CATEGORY, EXPERIMENTS, ExperimentArm, ExperimentArmSet, ExperimentFocus,
-    ExperimentLane, ExperimentListState, ExperimentListing, ExperimentSpec, ExperimentState,
+    ExperimentLane, ExperimentListState, ExperimentListing, ExperimentRunPredicate, ExperimentSpec, ExperimentState,
     INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
     MIN_REVIEW_CHANGED_LINES_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_TREATMENT, POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG,
     POST_MERGE_REVIEW_SLIM_EXPERIMENT, RETIRED_EXPERIMENTS, REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG,
@@ -68,8 +68,9 @@ pub use experiments::{
     RetiredExperiment, RetiredExperimentOutcome, SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG,
     SUPERVISOR_STANDARD_TIER_EXPERIMENT, TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG, TERSE_WORKER_OUTPUT_EXPERIMENT,
     TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_EXPERIMENT, ab_split_flag_name, assign_arm,
-    experiment_applicable_drivers, experiment_state, is_retired_experiment, is_valid_key, list_experiments,
-    resolve_arms, resolve_arms_for_driver, resolve_coordinator_arms, retired_experiment,
+    experiment_applicable_drivers, experiment_run_predicate, experiment_spec, experiment_state, is_retired_experiment,
+    is_valid_key, list_experiments, resolve_arms, resolve_arms_for_driver, resolve_coordinator_arms,
+    retired_experiment,
 };
 
 /// One feature flag entry in the registry. The registry is the
@@ -1160,6 +1161,7 @@ mod tests {
             focus: ExperimentFocus {
                 primary_stage: "filed_work",
                 applicable_drivers: ApplicableDrivers::All,
+                run_predicate: None,
             },
         }
     }

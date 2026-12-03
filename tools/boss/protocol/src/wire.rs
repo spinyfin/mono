@@ -826,6 +826,9 @@ pub enum FrontendRequest {
         /// in Unix epoch seconds. Omitted: no upper bound (all-time).
         #[serde(default)]
         until_epoch_s: Option<i64>,
+        /// Restrict both arms to families that reached the experiment's affected stage/predicate.
+        #[serde(default)]
+        reached_stage: bool,
     },
 
     /// Recorded review-finding dispositions and the rejection statistics over

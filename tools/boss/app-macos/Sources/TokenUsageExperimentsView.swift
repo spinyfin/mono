@@ -85,14 +85,28 @@ struct TokenUsageExperimentsView: View {
                 }
 
                 HStack(spacing: 16) {
-                    familyCountPill(title: snapshot.treatmentColumnTitle, count: snapshot.treatmentFamilies)
-                    familyCountPill(title: snapshot.controlColumnTitle, count: snapshot.controlFamilies)
+                    familyCountPill(
+                        title: snapshot.treatmentColumnTitle,
+                        count: snapshot.treatmentFamilies,
+                        enrolled: snapshot.treatmentEnrolledFamilies,
+                        qualifying: snapshot.treatmentQualifyingFamilies,
+                        reachedStage: snapshot.reachedStage,
+                        primaryStage: snapshot.primaryStage
+                    )
+                    familyCountPill(
+                        title: snapshot.controlColumnTitle,
+                        count: snapshot.controlFamilies,
+                        enrolled: snapshot.controlEnrolledFamilies,
+                        qualifying: snapshot.controlQualifyingFamilies,
+                        reachedStage: snapshot.reachedStage,
+                        primaryStage: snapshot.primaryStage
+                    )
                     Spacer()
                 }
 
                 if let excluded = snapshot.excluded {
                     HStack(spacing: 10) {
-                        Text("Excluded:")
+                        Text(snapshot.selectedDriverFilter == nil ? "Excluded:" : "Excluded (all drivers):")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         excludedChip("stopped", count: excluded.stopped)
@@ -130,12 +144,32 @@ struct TokenUsageExperimentsView: View {
             .background(color.opacity(0.14), in: Capsule())
     }
 
-    private func familyCountPill(title: String, count: UInt64?) -> some View {
-        HStack(spacing: 5) {
+    private func familyCountPill(
+        title: String,
+        count: UInt64?,
+        enrolled: UInt64? = nil,
+        qualifying: UInt64? = nil,
+        reachedStage: Bool = false,
+        primaryStage: String? = nil
+    ) -> some View {
+        let countText: String
+        if let count {
+            if reachedStage, let enrolled {
+                countText = "\(TokenUsageFormatter.grouped(Int64(count))) of \(TokenUsageFormatter.grouped(Int64(enrolled))) enrolled \(enrolled == 1 ? "family" : "families")"
+            } else if !reachedStage, let qualifying {
+                let stageSuffix = primaryStage.map { "reached \($0)" } ?? "qualifying"
+                countText = "\(TokenUsageFormatter.grouped(Int64(count))) \(count == 1 ? "family" : "families") (\(TokenUsageFormatter.grouped(Int64(qualifying))) \(stageSuffix))"
+            } else {
+                countText = "\(TokenUsageFormatter.grouped(Int64(count))) \(count == 1 ? "family" : "families")"
+            }
+        } else {
+            countText = "families unknown"
+        }
+        return HStack(spacing: 5) {
             Text(title)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            Text(count.map { "\(TokenUsageFormatter.grouped(Int64($0))) \($0 == 1 ? "family" : "families")" } ?? "families unknown")
+            Text(countText)
                 .font(.callout.monospacedDigit().weight(.medium))
         }
     }
@@ -223,6 +257,25 @@ struct TokenUsageExperimentsView: View {
                     .padding(10)
                     .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 6))
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.orange.opacity(0.3)))
+                }
+
+                if !snapshot.affectedStageRunRows.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Affected stage per-run figures")
+                            .font(.subheadline.weight(.semibold))
+                        if let subtitle = snapshot.affectedStageRunSubtitle {
+                            Text(subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        comparisonTable(
+                            rows: snapshot.affectedStageRunRows,
+                            treatmentTitle: snapshot.treatmentColumnTitle,
+                            controlTitle: snapshot.controlColumnTitle,
+                            showDelta: snapshot.showDeltaColumn,
+                            experimentKey: nil
+                        )
+                    }
                 }
 
                 comparisonTable(

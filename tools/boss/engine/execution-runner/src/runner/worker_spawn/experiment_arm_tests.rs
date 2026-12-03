@@ -535,6 +535,7 @@ async fn ci_fix_standard_tier_leaves_evidence_ci_fix_and_non_ci_fix_revisions_un
     assert_eq!(with_evidence.model, "sonnet");
     assert_eq!(with_evidence.effort_level, Some(EffortLevel::Small));
     assert_eq!(with_evidence.effort_value, Some("medium"));
+    assert_eq!(with_evidence.matched_experiments, Some(vec![]));
 
     // Non-CI-fix revision with Investigation reasoning is untouched.
     let review_rev = compose_ci_fix_revision(
@@ -547,6 +548,28 @@ async fn ci_fix_standard_tier_leaves_evidence_ci_fix_and_non_ci_fix_revisions_un
     .await;
     assert_eq!(review_rev.model, "fable");
     assert_eq!(review_rev.reasoning, Some(ReasoningMode::Investigation));
+    assert_eq!(review_rev.matched_experiments, Some(vec![]));
+
+    // Both treatment and control no-evidence CI-fix revisions record the
+    // predicate match at launch so control runs that would have been treated
+    // are identifiable at readout time.
+    for arm in [ExperimentArm::Treatment, ExperimentArm::Control] {
+        let mut arms = ExperimentArmSet::new();
+        arms.insert(CI_FIX_STANDARD_TIER_EXPERIMENT, arm);
+        let composed = compose_ci_fix_revision(
+            &format!("{CREATED_VIA_CI_FIX_PREFIX}no-evidence"),
+            ReasoningMode::Investigation,
+            EffortLevel::Large,
+            arms,
+            workspace.path(),
+        )
+        .await;
+        assert_eq!(
+            composed.matched_experiments,
+            Some(vec![CI_FIX_STANDARD_TIER_EXPERIMENT.to_owned()]),
+            "arm {arm:?} must record predicate match for no-evidence CI-fix revision"
+        );
+    }
 }
 
 /// End-to-end check that `SUPERVISOR_STANDARD_TIER_EXPERIMENT` reaches the

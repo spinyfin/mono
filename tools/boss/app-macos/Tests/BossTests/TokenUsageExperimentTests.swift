@@ -1188,4 +1188,289 @@ final class TokenUsageExperimentTests: XCTestCase {
             overallCalls: .empty
         )
     }
+
+    func testReachedStageWireDecodeAndAffectedStageRunRowsAndDriverFilter() throws {
+        let json = """
+        {
+          "master_switch_on": true,
+          "experiments": [
+            {
+              "key": "ci_fix_standard_tier",
+              "state": "split",
+              "lane": null,
+              "splits": true,
+              "requires": [],
+              "waiting_on": [],
+              "held_by": null,
+              "applicable_drivers": [],
+              "primary_stage": "ci_fix_revision",
+              "run_predicate_label": "CI-fix revision with no failing check attached"
+            }
+          ],
+          "outcomes": {
+            "experiment": "ci_fix_standard_tier",
+            "primary_stage": "ci_fix_revision",
+            "run_predicate_label": "CI-fix revision with no failing check attached",
+            "reached_stage": true,
+            "applicable_drivers": [],
+            "arms": [
+              {
+                "arm": "treatment",
+                "outcomes": {
+                  "families": 16,
+                  "enrolled_families": 40,
+                  "qualifying_families": 16,
+                  "affected_stage_runs": {
+                    "stage": "ci_fix_revision",
+                    "predicate_label": "CI-fix revision with no failing check attached",
+                    "runs": 24,
+                    "runs_measured": 22,
+                    "runs_unmeasured": 2,
+                    "mean_tokens_per_run": 400000.0,
+                    "median_tokens_per_run": 350000.0,
+                    "runs_per_qualifying_family": 1.5
+                  },
+                  "merged_families": 12,
+                  "merge_rate": 0.75,
+                  "ci_observed_families": 16,
+                  "first_attempt_ci_passes": 4,
+                  "revisions_before_merge": 12,
+                  "review_batches": 16,
+                  "review_findings": 8,
+                  "post_merge_followups": 0,
+                  "merged_cost": {
+                    "agent_active_ms": 0,
+                    "estimated_usd_partial": false,
+                    "runs_measured": 0,
+                    "runs_total": 0,
+                    "runs_unmeasured": 0,
+                    "runs_zero": 0,
+                    "total_tokens": 0
+                  }
+                },
+                "by_driver": [
+                  {
+                    "driver": "claude",
+                    "outcomes": {
+                      "families": 10,
+                      "enrolled_families": 25,
+                      "qualifying_families": 10,
+                      "affected_stage_runs": {
+                        "stage": "ci_fix_revision",
+                        "predicate_label": "CI-fix revision with no failing check attached",
+                        "runs": 15,
+                        "runs_measured": 15,
+                        "runs_unmeasured": 0,
+                        "mean_tokens_per_run": 320000.0,
+                        "median_tokens_per_run": 300000.0,
+                        "runs_per_qualifying_family": 1.5
+                      },
+                      "merged_families": 8,
+                      "merge_rate": 0.8,
+                      "ci_observed_families": 10,
+                      "first_attempt_ci_passes": 3,
+                      "revisions_before_merge": 8,
+                      "review_batches": 10,
+                      "review_findings": 5,
+                      "post_merge_followups": 0,
+                      "merged_cost": {
+                        "agent_active_ms": 0,
+                        "estimated_usd_partial": false,
+                        "runs_measured": 0,
+                        "runs_total": 0,
+                        "runs_unmeasured": 0,
+                        "runs_zero": 0,
+                        "total_tokens": 0
+                      }
+                    }
+                  },
+                  {
+                    "driver": "codex",
+                    "outcomes": {
+                      "families": 6,
+                      "enrolled_families": 15,
+                      "qualifying_families": 6,
+                      "merged_families": 4,
+                      "merge_rate": 0.6667,
+                      "ci_observed_families": 6,
+                      "first_attempt_ci_passes": 1,
+                      "revisions_before_merge": 4,
+                      "review_batches": 6,
+                      "review_findings": 3,
+                      "post_merge_followups": 0,
+                      "merged_cost": {
+                        "agent_active_ms": 0,
+                        "estimated_usd_partial": false,
+                        "runs_measured": 0,
+                        "runs_total": 0,
+                        "runs_unmeasured": 0,
+                        "runs_zero": 0,
+                        "total_tokens": 0
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "arm": "control",
+                "outcomes": {
+                  "families": 18,
+                  "enrolled_families": 45,
+                  "qualifying_families": 18,
+                  "affected_stage_runs": {
+                    "stage": "ci_fix_revision",
+                    "predicate_label": "CI-fix revision with no failing check attached",
+                    "runs": 36,
+                    "runs_measured": 36,
+                    "runs_unmeasured": 0,
+                    "mean_tokens_per_run": 600000.0,
+                    "median_tokens_per_run": 550000.0,
+                    "runs_per_qualifying_family": 2.0
+                  },
+                  "merged_families": 12,
+                  "merge_rate": 0.6667,
+                  "ci_observed_families": 18,
+                  "first_attempt_ci_passes": 4,
+                  "revisions_before_merge": 12,
+                  "review_batches": 18,
+                  "review_findings": 9,
+                  "post_merge_followups": 0,
+                  "merged_cost": {
+                    "agent_active_ms": 0,
+                    "estimated_usd_partial": false,
+                    "runs_measured": 0,
+                    "runs_total": 0,
+                    "runs_unmeasured": 0,
+                    "runs_zero": 0,
+                    "total_tokens": 0
+                  }
+                },
+                "by_driver": [
+                  {
+                    "driver": "claude",
+                    "outcomes": {
+                      "families": 12,
+                      "enrolled_families": 30,
+                      "qualifying_families": 12,
+                      "affected_stage_runs": {
+                        "stage": "ci_fix_revision",
+                        "predicate_label": "CI-fix revision with no failing check attached",
+                        "runs": 24,
+                        "runs_measured": 24,
+                        "runs_unmeasured": 0,
+                        "mean_tokens_per_run": 580000.0,
+                        "median_tokens_per_run": 520000.0,
+                        "runs_per_qualifying_family": 2.0
+                      },
+                      "merged_families": 9,
+                      "merge_rate": 0.75,
+                      "ci_observed_families": 12,
+                      "first_attempt_ci_passes": 3,
+                      "revisions_before_merge": 9,
+                      "review_batches": 12,
+                      "review_findings": 6,
+                      "post_merge_followups": 0,
+                      "merged_cost": {
+                        "agent_active_ms": 0,
+                        "estimated_usd_partial": false,
+                        "runs_measured": 0,
+                        "runs_total": 0,
+                        "runs_unmeasured": 0,
+                        "runs_zero": 0,
+                        "total_tokens": 0
+                      }
+                    }
+                  }
+                ]
+              }
+            ],
+            "mixed_families": 0,
+            "stopped_families": 0,
+            "not_enrolled_families": 0,
+            "not_applicable_families": 0,
+            "not_recorded_families": 0,
+            "comparable": true,
+            "min_comparable_families": 15,
+            "deltas": {
+              "merge_rate": 0.0833,
+              "affected_stage_runs": {
+                "mean_tokens_per_run": -200000.0,
+                "median_tokens_per_run": -200000.0,
+                "runs_per_qualifying_family": -0.5
+              }
+            },
+            "by_driver": [
+              {
+                "driver": "claude",
+                "comparable": false,
+                "not_comparable_reason": "treatment has 10 qualifying families and control has 12 qualifying families; need 15 per arm"
+              },
+              {
+                "driver": "codex",
+                "comparable": false,
+                "not_comparable_reason": "treatment has 6 qualifying families and control has 0 qualifying families; need 15 per arm"
+              }
+            ],
+            "notes": []
+          }
+        }
+        """
+
+        let report = try XCTUnwrap(ExperimentOutcomesReport.parse(data: Data(json.utf8)))
+        XCTAssertEqual(report.experiments.first?.primaryStage, "ci_fix_revision")
+        XCTAssertEqual(report.experiments.first?.runPredicateLabel, "CI-fix revision with no failing check attached")
+        XCTAssertTrue(report.outcomes.reachedStage)
+
+        let overall = ExperimentComparisonBuilder.buildExperiment(
+            key: "ci_fix_standard_tier",
+            usageReport: nil,
+            outcomesReport: report,
+            estimateUsd: false
+        )
+        XCTAssertTrue(overall.reachedStage)
+        XCTAssertEqual(overall.primaryStage, "ci_fix_revision")
+        XCTAssertEqual(overall.treatmentFamilies, 16)
+        XCTAssertEqual(overall.treatmentEnrolledFamilies, 40)
+        XCTAssertEqual(overall.treatmentQualifyingFamilies, 16)
+        XCTAssertEqual(overall.controlFamilies, 18)
+        XCTAssertEqual(overall.controlEnrolledFamilies, 45)
+        XCTAssertEqual(overall.availableDrivers, ["claude", "codex"])
+        XCTAssertTrue(overall.comparable)
+        XCTAssertTrue(overall.supportsDriverSplit)
+        XCTAssertEqual(overall.affectedStageRunRows.map(\.id), [
+            "stage-runs-count",
+            "stage-runs-mean-tokens",
+            "stage-runs-median-tokens",
+            "stage-runs-per-qualifying-family",
+        ])
+        XCTAssertEqual(overall.affectedStageRunRows[0].treatment.text, "24")
+        XCTAssertEqual(overall.affectedStageRunRows[0].treatment.annotation, "(22/24 measured)")
+        XCTAssertEqual(overall.affectedStageRunRows[1].delta?.text, "-200,000")
+        XCTAssertEqual(overall.affectedStageRunRows[1].displayedDeltaTone, .better)
+        XCTAssertEqual(overall.affectedStageRunRows[3].delta?.text, "-0.50")
+
+        // Selecting driver filter "claude" switches to engine-computed claude cohort & gate.
+        let claude = ExperimentComparisonBuilder.buildExperiment(
+            key: "ci_fix_standard_tier",
+            usageReport: nil,
+            outcomesReport: report,
+            estimateUsd: false,
+            driverFilter: "claude"
+        )
+        XCTAssertEqual(claude.selectedDriverFilter, "claude")
+        XCTAssertEqual(claude.treatmentFamilies, 10)
+        XCTAssertEqual(claude.treatmentEnrolledFamilies, 25)
+        XCTAssertEqual(claude.controlFamilies, 12)
+        XCTAssertEqual(claude.controlEnrolledFamilies, 30)
+        XCTAssertFalse(claude.comparable)
+        XCTAssertFalse(claude.showDeltaColumn)
+        XCTAssertFalse(claude.supportsDriverSplit)
+        XCTAssertEqual(
+            claude.notComparableReason,
+            "treatment has 10 qualifying families and control has 12 qualifying families; need 15 per arm"
+        )
+        XCTAssertEqual(claude.affectedStageRunRows[0].treatment.text, "15")
+        XCTAssertEqual(claude.affectedStageRunRows[0].control.text, "24")
+        XCTAssertTrue(claude.outcomeSubtitle.contains("first driver: Claude"))
+    }
 }

@@ -24,8 +24,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use boss_protocol::{
-    ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentListEntry, ExperimentOutcomeDeltas, ExperimentOutcomes,
-    FamilyOutcomeMetrics, StageTokens, StageTokensDelta,
+    AffectedStageRunDeltas, AffectedStageRunStats, ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentListEntry,
+    ExperimentOutcomeDeltas, ExperimentOutcomes, FamilyOutcomeMetrics, StageTokens, StageTokensDelta,
 };
 use boss_usage_report::{PIPELINE_STAGES, RunFold, median, pipeline_stage_of, trimmed_mean};
 
@@ -57,6 +57,8 @@ pub fn experiment_list_entry(listing: boss_feature_flags::ExperimentListing) -> 
         .waiting_on(waiting_on)
         .maybe_held_by(held_by)
         .applicable_drivers(applicable_drivers)
+        .primary_stage(listing.spec.focus.primary_stage)
+        .maybe_run_predicate_label(listing.spec.focus.run_predicate.map(|pred| pred.label().to_owned()))
         .build()
 }
 
@@ -184,6 +186,57 @@ pub fn build_experiment_outcomes_in_window(
     build_experiment_outcomes_for_drivers(experiment, primary_stage, families, None, since_epoch_s, until_epoch_s)
 }
 
+/// Options controlling how [`build_experiment_outcomes_with_options`] scopes
+/// arms, qualifying families, and per-run stage statistics.
+#[derive(Debug, Clone, Default, bon::Builder)]
+pub struct ExperimentOutcomesOptions<'a> {
+    pub experiment: Option<&'a str>,
+    pub primary_stage: Option<&'a str>,
+    pub run_predicate_label: Option<&'a str>,
+    #[builder(default)]
+    pub has_run_predicate: bool,
+    #[builder(default)]
+    pub reached_stage: bool,
+    pub applicable_drivers: Option<&'a [&'a str]>,
+    pub since_epoch_s: Option<i64>,
+    pub until_epoch_s: Option<i64>,
+}
+
+/// Active stage/predicate scope for an experiment with a registered
+/// `primary_stage`.
+#[derive(Debug, Clone, Copy)]
+struct StageScope<'a> {
+    experiment: &'a str,
+    primary_stage: &'a str,
+    predicate_label: Option<&'a str>,
+    use_run_predicate: bool,
+}
+
+impl<'a> StageScope<'a> {
+    fn matching_runs<'f>(&self, family: &'f FamilyOutcomeRecord) -> Vec<&'f CostRunRecord> {
+        let post_merge = (self.primary_stage == "post_merge_review").then_some(family.post_merge_runs.as_slice());
+        family
+            .runs
+            .iter()
+            .chain(post_merge.into_iter().flatten())
+            .filter(|run| {
+                if self.use_run_predicate {
+                    family
+                        .run_experiment_matches
+                        .get(&run.run_id)
+                        .is_some_and(|keys| keys.iter().any(|key| key == self.experiment))
+                } else {
+                    run_stage(run) == self.primary_stage
+                }
+            })
+            .collect()
+    }
+
+    fn family_qualifies(&self, family: &FamilyOutcomeRecord) -> bool {
+        !self.matching_runs(family).is_empty()
+    }
+}
+
 /// Fold the families of `experiment` (or every family, when `None`) into
 /// per-arm outcomes, scoping headline arms, comparability and deltas to
 /// `applicable_drivers` when set (`None` means all drivers).
@@ -204,7 +257,39 @@ pub fn build_experiment_outcomes_for_drivers(
     since_epoch_s: Option<i64>,
     until_epoch_s: Option<i64>,
 ) -> ExperimentOutcomes {
-    let scoped_drivers = experiment.and(applicable_drivers);
+    build_experiment_outcomes_with_options(
+        families,
+        &ExperimentOutcomesOptions {
+            experiment,
+            primary_stage,
+            applicable_drivers,
+            since_epoch_s,
+            until_epoch_s,
+            ..Default::default()
+        },
+    )
+}
+
+/// Full outcomes builder supporting stage/predicate cohort restriction
+/// (`reached_stage`), qualifying-family counts alongside totals, and per-run
+/// figures for the affected stage.
+pub fn build_experiment_outcomes_with_options(
+    families: &[FamilyOutcomeRecord],
+    options: &ExperimentOutcomesOptions<'_>,
+) -> ExperimentOutcomes {
+    let experiment = options.experiment;
+    let primary_stage = experiment.and(options.primary_stage);
+    let stage_scope = match (experiment, primary_stage) {
+        (Some(exp), Some(stage)) => Some(StageScope {
+            experiment: exp,
+            primary_stage: stage,
+            predicate_label: options.run_predicate_label,
+            use_run_predicate: options.has_run_predicate,
+        }),
+        _ => None,
+    };
+    let reached_stage = options.reached_stage && stage_scope.is_some();
+    let scoped_drivers = experiment.and(options.applicable_drivers);
     let (mut mixed, mut stopped, mut not_enrolled, mut not_applicable, mut not_recorded) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
     let arm_labels: &[&str] = if experiment.is_some() {
@@ -233,11 +318,14 @@ pub fn build_experiment_outcomes_for_drivers(
             },
         }
     }
-    let arms: Vec<ArmOutcomes> = arm_labels.iter().map(|arm| arm_outcomes(arm, &cohorts[arm])).collect();
+    let arms: Vec<ArmOutcomes> = arm_labels
+        .iter()
+        .map(|arm| arm_outcomes(arm, &cohorts[arm], stage_scope, reached_stage))
+        .collect();
     let (comparable, not_comparable_reason, deltas) = if experiment.is_some() {
         let treatment = &arms[0].outcomes;
         let control = &arms[1].outcomes;
-        match comparability_shortfall(treatment.families, control.families) {
+        match comparability_shortfall(treatment.families, control.families, reached_stage) {
             None => (true, None, Some(compute_deltas(treatment, control, primary_stage))),
             Some(reason) => (false, Some(reason), None),
         }
@@ -245,7 +333,7 @@ pub fn build_experiment_outcomes_for_drivers(
         (false, None, None)
     };
     let by_driver = if experiment.is_some() {
-        driver_comparisons(&arms[0].by_driver, &arms[1].by_driver, primary_stage)
+        driver_comparisons(&arms[0].by_driver, &arms[1].by_driver, primary_stage, reached_stage)
     } else {
         Vec::new()
     };
@@ -254,10 +342,12 @@ pub fn build_experiment_outcomes_for_drivers(
         .unwrap_or_default();
     ExperimentOutcomes::builder()
         .maybe_experiment(experiment.map(str::to_owned))
-        .maybe_primary_stage(experiment.and(primary_stage).map(str::to_owned))
+        .maybe_primary_stage(primary_stage.map(str::to_owned))
+        .maybe_run_predicate_label(stage_scope.and_then(|s| s.predicate_label).map(str::to_owned))
+        .reached_stage(reached_stage)
         .applicable_drivers(applicable_driver_list)
-        .maybe_since_epoch_s(since_epoch_s)
-        .maybe_until_epoch_s(until_epoch_s)
+        .maybe_since_epoch_s(options.since_epoch_s)
+        .maybe_until_epoch_s(options.until_epoch_s)
         .arms(arms)
         .mixed_families(mixed)
         .stopped_families(stopped)
@@ -271,31 +361,40 @@ pub fn build_experiment_outcomes_for_drivers(
         .by_driver(by_driver)
         .notes(notes(
             experiment,
-            primary_stage,
+            stage_scope,
+            reached_stage,
             scoped_drivers,
-            since_epoch_s.is_some() || until_epoch_s.is_some(),
+            options.since_epoch_s.is_some() || options.until_epoch_s.is_some(),
         ))
         .build()
 }
 
-fn plural_families(count: u64) -> String {
+fn plural_families(count: u64, qualifying: bool) -> String {
+    let noun_sg = if qualifying { "qualifying family" } else { "family" };
+    let noun_pl = if qualifying { "qualifying families" } else { "families" };
     if count == 1 {
-        "1 family".to_owned()
+        format!("1 {noun_sg}")
     } else {
-        format!("{count} families")
+        format!("{count} {noun_pl}")
     }
 }
 
-fn comparability_shortfall(treatment: u64, control: u64) -> Option<String> {
+fn comparability_shortfall(treatment: u64, control: u64, qualifying: bool) -> Option<String> {
     let min = MIN_COMPARABLE_FAMILIES_PER_ARM;
     match (treatment < min, control < min) {
         (false, false) => None,
-        (true, false) => Some(format!("treatment has {}; need {min}", plural_families(treatment))),
-        (false, true) => Some(format!("control has {}; need {min}", plural_families(control))),
+        (true, false) => Some(format!(
+            "treatment has {}; need {min}",
+            plural_families(treatment, qualifying)
+        )),
+        (false, true) => Some(format!(
+            "control has {}; need {min}",
+            plural_families(control, qualifying)
+        )),
         (true, true) => Some(format!(
             "treatment has {} and control has {}; need {min} per arm",
-            plural_families(treatment),
-            plural_families(control),
+            plural_families(treatment, qualifying),
+            plural_families(control, qualifying),
         )),
     }
 }
@@ -317,6 +416,16 @@ fn compute_deltas(
     control: &FamilyOutcomeMetrics,
     primary_stage: Option<&str>,
 ) -> ExperimentOutcomeDeltas {
+    let affected_stage_runs = match (&treatment.affected_stage_runs, &control.affected_stage_runs) {
+        (Some(t), Some(c)) => Some(
+            AffectedStageRunDeltas::builder()
+                .maybe_mean_tokens_per_run(delta(t.mean_tokens_per_run, c.mean_tokens_per_run))
+                .maybe_median_tokens_per_run(delta(t.median_tokens_per_run, c.median_tokens_per_run))
+                .maybe_runs_per_qualifying_family(delta(t.runs_per_qualifying_family, c.runs_per_qualifying_family))
+                .build(),
+        ),
+        _ => None,
+    };
     ExperimentOutcomeDeltas::builder()
         .maybe_median_tokens_per_merged_family(delta(
             treatment.median_tokens_per_merged_family,
@@ -327,6 +436,7 @@ fn compute_deltas(
             control.trimmed_mean_tokens_per_merged_family,
         ))
         .stage_tokens(stage_deltas(treatment, control, primary_stage))
+        .maybe_affected_stage_runs(affected_stage_runs)
         .maybe_merge_rate(delta(treatment.merge_rate, control.merge_rate))
         .maybe_first_attempt_ci_pass_rate(delta(
             treatment.first_attempt_ci_pass_rate,
@@ -381,6 +491,7 @@ fn driver_comparisons(
     treatment: &[DriverOutcomes],
     control: &[DriverOutcomes],
     primary_stage: Option<&str>,
+    reached_stage: bool,
 ) -> Vec<DriverComparison> {
     let treatment: BTreeMap<&str, &FamilyOutcomeMetrics> =
         treatment.iter().map(|d| (d.driver.as_str(), &d.outcomes)).collect();
@@ -392,7 +503,8 @@ fn driver_comparisons(
         .map(|driver| {
             let t = treatment.get(driver).copied();
             let c = control.get(driver).copied();
-            let shortfall = comparability_shortfall(t.map_or(0, |m| m.families), c.map_or(0, |m| m.families));
+            let shortfall =
+                comparability_shortfall(t.map_or(0, |m| m.families), c.map_or(0, |m| m.families), reached_stage);
             let deltas = match (shortfall.as_ref(), t, c) {
                 (None, Some(t), Some(c)) => Some(compute_deltas(t, c, primary_stage)),
                 _ => None,
@@ -455,15 +567,28 @@ fn stage_deltas(
         .collect()
 }
 
-fn arm_outcomes(arm: &str, cohort: &[&FamilyOutcomeRecord]) -> ArmOutcomes {
+fn arm_outcomes(
+    arm: &str,
+    cohort: &[&FamilyOutcomeRecord],
+    stage_scope: Option<StageScope<'_>>,
+    reached_stage: bool,
+) -> ArmOutcomes {
     ArmOutcomes {
         arm: arm.to_owned(),
-        outcomes: metrics(cohort),
-        by_driver: by_driver(cohort),
+        outcomes: metrics_scoped(cohort, stage_scope, reached_stage),
+        by_driver: by_driver_scoped(cohort, stage_scope, reached_stage),
     }
 }
 
 pub(super) fn by_driver(cohort: &[&FamilyOutcomeRecord]) -> Vec<DriverOutcomes> {
+    by_driver_scoped(cohort, None, false)
+}
+
+fn by_driver_scoped(
+    cohort: &[&FamilyOutcomeRecord],
+    stage_scope: Option<StageScope<'_>>,
+    reached_stage: bool,
+) -> Vec<DriverOutcomes> {
     let mut grouped: BTreeMap<&str, Vec<&FamilyOutcomeRecord>> = BTreeMap::new();
     for family in cohort {
         grouped
@@ -475,12 +600,39 @@ pub(super) fn by_driver(cohort: &[&FamilyOutcomeRecord]) -> Vec<DriverOutcomes> 
         .into_iter()
         .map(|(driver, families)| DriverOutcomes {
             driver: driver.to_owned(),
-            outcomes: metrics(&families),
+            outcomes: metrics_scoped(&families, stage_scope, reached_stage),
         })
         .collect()
 }
 
 pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
+    metrics_scoped(cohort, None, false)
+}
+
+fn metrics_scoped(
+    enrolled: &[&FamilyOutcomeRecord],
+    stage_scope: Option<StageScope<'_>>,
+    reached_stage: bool,
+) -> FamilyOutcomeMetrics {
+    let (enrolled_families, qualifying_families, affected_stage_runs, qualifying_storage);
+    let cohort: &[&FamilyOutcomeRecord] = if let Some(scope) = stage_scope {
+        let qualifying: Vec<&FamilyOutcomeRecord> = enrolled
+            .iter()
+            .copied()
+            .filter(|family| scope.family_qualifies(family))
+            .collect();
+        enrolled_families = Some(enrolled.len() as u64);
+        qualifying_families = Some(qualifying.len() as u64);
+        affected_stage_runs = Some(affected_stage_run_stats(&qualifying, scope));
+        qualifying_storage = qualifying;
+        if reached_stage { &qualifying_storage } else { enrolled }
+    } else {
+        enrolled_families = None;
+        qualifying_families = None;
+        affected_stage_runs = None;
+        enrolled
+    };
+
     let families = cohort.len() as u64;
     let observed = cohort.iter().filter(|family| family.first_ci.is_some()).count() as u64;
     let passes = cohort.iter().filter(|family| family.first_ci == Some(true)).count() as u64;
@@ -553,6 +705,9 @@ pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
     let stage_tokens = stage_token_rows(&family_stage_tokens);
     FamilyOutcomeMetrics::builder()
         .families(families)
+        .maybe_enrolled_families(enrolled_families)
+        .maybe_qualifying_families(qualifying_families)
+        .maybe_affected_stage_runs(affected_stage_runs)
         .merged_families(merged_families)
         .maybe_merge_rate(ratio(merged_families, families))
         .ci_observed_families(observed)
@@ -630,9 +785,52 @@ fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
     (denominator != 0).then(|| numerator as f64 / denominator as f64)
 }
 
+/// Per-run figures for an experiment's affected stage (or run-level predicate)
+/// across all qualifying families in one arm or driver cohort. Unmeasured runs
+/// are counted in `runs` and `runs_unmeasured` and excluded from mean/median
+/// (never priced as zero).
+fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageScope<'_>) -> AffectedStageRunStats {
+    let mut runs = 0u64;
+    let mut runs_unmeasured = 0u64;
+    let mut measured_tokens: Vec<i64> = Vec::new();
+    let mut gaps = BTreeSet::new();
+    for family in qualifying {
+        for run in scope.matching_runs(family) {
+            runs += 1;
+            let mut one = RunFold::default();
+            fold_record(&mut one, run, false, &mut gaps);
+            let finished = one.finish();
+            if finished.runs_unmeasured == 0 {
+                measured_tokens.push(finished.total_tokens);
+            } else {
+                runs_unmeasured += 1;
+            }
+        }
+    }
+    let runs_measured = measured_tokens.len() as u64;
+    let total_measured_tokens: u64 = measured_tokens
+        .iter()
+        .map(|&tokens| u64::try_from(tokens).unwrap_or(0))
+        .sum();
+    let mean_tokens_per_run = ratio(total_measured_tokens, runs_measured);
+    let median_tokens_per_run = median(&mut measured_tokens);
+    let runs_per_qualifying_family = ratio(runs, qualifying.len() as u64);
+    AffectedStageRunStats::builder()
+        .stage(scope.primary_stage)
+        .maybe_predicate_label(scope.predicate_label.map(str::to_owned))
+        .runs(runs)
+        .runs_measured(runs_measured)
+        .runs_unmeasured(runs_unmeasured)
+        .maybe_mean_tokens_per_run(mean_tokens_per_run)
+        .maybe_median_tokens_per_run(median_tokens_per_run)
+        .maybe_runs_per_qualifying_family(runs_per_qualifying_family)
+        .build()
+}
+
 fn notes(
     experiment: Option<&str>,
-    primary_stage: Option<&str>,
+    stage_scope: Option<StageScope<'_>>,
+    reached_stage: bool,
     applicable_drivers: Option<&[&str]>,
     windowed: bool,
 ) -> Vec<String> {
@@ -646,22 +844,40 @@ fn notes(
                     drivers.join(", ")
                 ));
             }
-            notes.push(format!(
-                "Treatment-minus-control deltas are emitted only once both arms reach {MIN_COMPARABLE_FAMILIES_PER_ARM} families. That gate counts all families per arm and does not separately gate merged-only metric sample sizes."
-            ));
+            if reached_stage && let Some(scope) = stage_scope {
+                let criterion = match scope.predicate_label {
+                    Some(label) => format!("at least one run matching `{label}` (stage `{}`)", scope.primary_stage),
+                    None => format!("at least one run in stage `{}`", scope.primary_stage),
+                };
+                notes.push(format!(
+                    "Restricted to qualifying families: a family qualifies in either arm if it has {criterion}. All metrics, per-driver rows, and the {MIN_COMPARABLE_FAMILIES_PER_ARM}-family-per-arm gate count qualifying families only; enrolled totals are shown alongside."
+                ));
+            } else {
+                notes.push(format!(
+                    "Treatment-minus-control deltas are emitted only once both arms reach {MIN_COMPARABLE_FAMILIES_PER_ARM} families. That gate counts all families per arm and does not separately gate merged-only metric sample sizes."
+                ));
+            }
         }
         None => {
             notes.push("Every PR family whose first launch the family outcome ledger saw is in one arm. Families that launched before the ledger opened are not tracked.".into());
         }
     }
-    if experiment.is_some()
-        && let Some(stage) = primary_stage
-    {
+    if let Some(scope) = stage_scope {
+        let stage = scope.primary_stage;
         notes.push(format!(
             "The experiment's primary stage is `{stage}`; its tokens delta is listed first. A whole-family total is dominated by stages the experiment does not touch, so read the primary stage and the median before the mean."
         ));
+        if let Some(label) = scope.predicate_label {
+            notes.push(format!(
+                "Run-level predicate (`{label}`): each run records at launch whether it matched this predicate (independent of arm) so matching control runs are identified symmetrically; historical runs launched before predicate recording carry no match record."
+            ));
+        }
+        notes.push(
+            "Affected-stage per-run figures cover all matching runs across qualifying families (open and merged); unmeasured runs are counted but excluded from mean and median tokens per run."
+                .into(),
+        );
         if stage == "post_merge_review" {
-            notes.push("The primary stage runs after the merge, so none of its tokens are in the per-merged-family figures here (the read stops at each family's merge). Measure it with `boss cost rows --group-by pipeline_stage` over the same window.".into());
+            notes.push("The primary stage runs after the merge, so none of its tokens are in the per-merged-family figures here (the read stops at each family's merge). Measure per-merged-family post-merge totals with `boss cost rows --group-by pipeline_stage` over the same window.".into());
         }
     }
     if windowed {
@@ -1589,5 +1805,274 @@ mod tests {
         assert!(outcomes.by_driver[0].deltas.is_some());
         assert!(!outcomes.by_driver[1].comparable);
         assert!(outcomes.by_driver[1].deltas.is_none());
+    }
+
+    fn staged_run(id: &str, stage: &str, tokens: Option<i64>) -> CostRunRecord {
+        CostRunRecord::builder()
+            .run_id(id)
+            .execution_id(format!("exec-{id}"))
+            .work_item_id("item")
+            .execution_kind("task_implementation")
+            .execution_status("completed")
+            .run_status("completed")
+            .created_at_epoch_s(10)
+            .model("model")
+            .maybe_input_tokens(tokens)
+            .pipeline_stage(stage)
+            .build()
+    }
+
+    #[test]
+    fn reached_stage_qualifies_both_arms_symmetrically_and_restricts_all_metrics() {
+        let mut records = Vec::new();
+        // Treatment: 2 qualifying (1 merged, 1 open) + 3 non-qualifying (all merged, huge tokens).
+        let mut t_q_merged = family(&[arm_val("treatment")]);
+        t_q_merged.first_driver = Some("claude".into());
+        t_q_merged.opened_at_epoch_s = Some(100);
+        t_q_merged.merged_at_epoch_s = Some(200);
+        t_q_merged.revisions = 2;
+        t_q_merged.findings = 4;
+        t_q_merged.followups = 1;
+        t_q_merged.runs = vec![
+            staged_run("t-impl-1", "filed_work", Some(1_000)),
+            staged_run("t-rev-1", "pre_merge_review", Some(200)),
+            staged_run("t-rev-2", "pre_merge_review", Some(400)),
+        ];
+        records.push(t_q_merged);
+
+        let mut t_q_open = family(&[arm_val("treatment")]);
+        t_q_open.first_driver = Some("claude".into());
+        t_q_open.merged = false;
+        t_q_open.revisions = 0;
+        t_q_open.findings = 2;
+        t_q_open.runs = vec![
+            staged_run("t-impl-2", "filed_work", Some(1_000)),
+            staged_run("t-rev-3", "pre_merge_review", Some(600)),
+        ];
+        records.push(t_q_open);
+
+        for i in 0..3 {
+            let mut untouched = family(&[arm_val("treatment")]);
+            untouched.first_driver = Some("codex".into());
+            untouched.opened_at_epoch_s = Some(100);
+            untouched.merged_at_epoch_s = Some(9_000);
+            untouched.revisions = 9;
+            untouched.findings = 9;
+            untouched.followups = 9;
+            untouched.runs = vec![staged_run(&format!("t-other-{i}"), "filed_work", Some(50_000))];
+            records.push(untouched);
+        }
+
+        // Control: 1 qualifying (merged, with 1 measured and 1 unmeasured stage run) + 2 non-qualifying.
+        let mut c_q_merged = family(&[arm_val("control")]);
+        c_q_merged.first_driver = Some("claude".into());
+        c_q_merged.opened_at_epoch_s = Some(100);
+        c_q_merged.merged_at_epoch_s = Some(500);
+        c_q_merged.revisions = 1;
+        c_q_merged.findings = 1;
+        c_q_merged.followups = 0;
+        c_q_merged.runs = vec![
+            staged_run("c-impl-1", "filed_work", Some(2_000)),
+            staged_run("c-rev-1", "pre_merge_review", Some(1_000)),
+            staged_run("c-rev-2", "pre_merge_review", None),
+        ];
+        records.push(c_q_merged);
+
+        for i in 0..2 {
+            let mut untouched = family(&[arm_val("control")]);
+            untouched.first_driver = Some("claude".into());
+            untouched.merged = false;
+            untouched.runs = vec![staged_run(&format!("c-other-{i}"), "filed_work", Some(1_000))];
+            records.push(untouched);
+        }
+
+        let restricted = build_experiment_outcomes_with_options(
+            &records,
+            &ExperimentOutcomesOptions {
+                experiment: Some("delta_rereview"),
+                primary_stage: Some("pre_merge_review"),
+                reached_stage: true,
+                ..Default::default()
+            },
+        );
+        assert!(restricted.reached_stage);
+        let t = &arm(&restricted, "treatment").outcomes;
+        assert_eq!(t.families, 2, "only qualifying treatment families");
+        assert_eq!(t.enrolled_families, Some(5));
+        assert_eq!(t.qualifying_families, Some(2));
+        assert_eq!(t.merged_families, 1);
+        assert_eq!(t.merge_rate, Some(0.5));
+        assert_eq!(t.median_time_to_merge_secs, Some(100.0));
+        assert_eq!(t.revisions_per_family, Some(1.0));
+        assert_eq!(t.review_findings_per_pr, Some(3.0));
+        assert_eq!(t.post_merge_followups_per_merged_pr, Some(1.0));
+        assert_eq!(t.tokens_per_merged_family, Some(1_600.0));
+
+        // Affected-stage per-run figures over qualifying treatment families (open + merged):
+        // runs: 200, 400, 600 -> 3 measured runs, mean 400, median 400, 1.5 runs/qualifying family.
+        let t_runs = t.affected_stage_runs.as_ref().expect("stage run stats present");
+        assert_eq!(t_runs.stage, "pre_merge_review");
+        assert_eq!(t_runs.runs, 3);
+        assert_eq!(t_runs.runs_measured, 3);
+        assert_eq!(t_runs.runs_unmeasured, 0);
+        assert_eq!(t_runs.mean_tokens_per_run, Some(400.0));
+        assert_eq!(t_runs.median_tokens_per_run, Some(400.0));
+        assert_eq!(t_runs.runs_per_qualifying_family, Some(1.5));
+
+        let c = &arm(&restricted, "control").outcomes;
+        assert_eq!(c.families, 1, "control qualifies symmetrically");
+        assert_eq!(c.enrolled_families, Some(3));
+        assert_eq!(c.qualifying_families, Some(1));
+        assert_eq!(c.merge_rate, Some(1.0));
+        let c_runs = c.affected_stage_runs.as_ref().expect("control stage run stats");
+        assert_eq!(c_runs.runs, 2);
+        assert_eq!(c_runs.runs_measured, 1);
+        assert_eq!(c_runs.runs_unmeasured, 1);
+        assert_eq!(
+            c_runs.mean_tokens_per_run,
+            Some(1_000.0),
+            "unmeasured run not priced as zero"
+        );
+        assert_eq!(c_runs.median_tokens_per_run, Some(1_000.0));
+        assert_eq!(c_runs.runs_per_qualifying_family, Some(2.0));
+
+        // Per-driver rows also carry qualifying counts next to enrolled totals.
+        let t_codex = arm(&restricted, "treatment")
+            .by_driver
+            .iter()
+            .find(|d| d.driver == "codex")
+            .unwrap();
+        assert_eq!(t_codex.outcomes.families, 0);
+        assert_eq!(t_codex.outcomes.enrolled_families, Some(3));
+        assert_eq!(t_codex.outcomes.qualifying_families, Some(0));
+    }
+
+    #[test]
+    fn reached_stage_applies_15_family_gate_to_qualifying_families_and_emits_stage_run_deltas() {
+        let min = MIN_COMPARABLE_FAMILIES_PER_ARM as usize;
+        let make = |arm_name: &str, idx: usize, reached: bool, stage_tokens: i64| {
+            let mut rec = family(&[arm_val(arm_name)]);
+            rec.first_driver = Some("claude".into());
+            rec.runs = if reached {
+                vec![
+                    staged_run(&format!("{arm_name}-i-{idx}"), "filed_work", Some(1_000)),
+                    staged_run(&format!("{arm_name}-s-{idx}"), "review_supervisor", Some(stage_tokens)),
+                ]
+            } else {
+                vec![staged_run(&format!("{arm_name}-i-{idx}"), "filed_work", Some(1_000))]
+            };
+            rec
+        };
+
+        // 20 enrolled per arm, but only 14 qualifying in control -> NOT comparable when restricted.
+        let mut short_records = Vec::new();
+        for i in 0..20 {
+            short_records.push(make("treatment", i, i < min, 300));
+            short_records.push(make("control", i, i < min - 1, 900));
+        }
+        let all_mode = build_experiment_outcomes_with_options(
+            &short_records,
+            &ExperimentOutcomesOptions {
+                experiment: Some("supervisor_standard_tier"),
+                primary_stage: Some("review_supervisor"),
+                reached_stage: false,
+                ..Default::default()
+            },
+        );
+        assert!(all_mode.comparable, "20 enrolled per arm passes all-families gate");
+        assert_eq!(arm(&all_mode, "control").outcomes.enrolled_families, Some(20));
+        assert_eq!(arm(&all_mode, "control").outcomes.qualifying_families, Some(14));
+
+        let restricted_short = build_experiment_outcomes_with_options(
+            &short_records,
+            &ExperimentOutcomesOptions {
+                experiment: Some("supervisor_standard_tier"),
+                primary_stage: Some("review_supervisor"),
+                reached_stage: true,
+                ..Default::default()
+            },
+        );
+        assert!(!restricted_short.comparable, "14 qualifying in control fails gate");
+        assert_eq!(
+            restricted_short.not_comparable_reason.as_deref(),
+            Some("control has 14 qualifying families; need 15")
+        );
+        assert!(restricted_short.deltas.is_none());
+
+        // Add one more qualifying control family -> now 15 vs 15, comparable with per-run deltas.
+        short_records.push(make("control", 99, true, 900));
+        let restricted_ok = build_experiment_outcomes_with_options(
+            &short_records,
+            &ExperimentOutcomesOptions {
+                experiment: Some("supervisor_standard_tier"),
+                primary_stage: Some("review_supervisor"),
+                reached_stage: true,
+                ..Default::default()
+            },
+        );
+        assert!(restricted_ok.comparable);
+        let deltas = restricted_ok.deltas.as_ref().expect("deltas emitted at 15 qualifying");
+        let run_deltas = deltas.affected_stage_runs.as_ref().expect("stage run deltas");
+        assert_eq!(run_deltas.mean_tokens_per_run, Some(-600.0));
+        assert_eq!(run_deltas.median_tokens_per_run, Some(-600.0));
+        assert_eq!(run_deltas.runs_per_qualifying_family, Some(0.0));
+    }
+
+    #[test]
+    fn run_predicate_narrows_qualification_to_matching_runs_in_both_arms() {
+        let mut records = Vec::new();
+        // Treatment: 1 family with no-evidence CI-fix (matches predicate), 1 with evidence CI-fix (does NOT match).
+        let mut t_match = family(&[arm_val("treatment")]);
+        t_match.runs = vec![staged_run("t-no-ev", "ci_fix_revision", Some(250))];
+        t_match
+            .run_experiment_matches
+            .insert("t-no-ev".into(), vec!["ci_fix_standard_tier".into()]);
+        records.push(t_match);
+
+        let mut t_evidence = family(&[arm_val("treatment")]);
+        t_evidence.runs = vec![staged_run("t-ev", "ci_fix_revision", Some(900))];
+        t_evidence.run_experiment_matches.insert("t-ev".into(), vec![]);
+        records.push(t_evidence);
+
+        // Control: 1 family with no-evidence CI-fix (matches predicate), 1 historical run with no match record.
+        let mut c_match = family(&[arm_val("control")]);
+        c_match.runs = vec![staged_run("c-no-ev", "ci_fix_revision", Some(750))];
+        c_match
+            .run_experiment_matches
+            .insert("c-no-ev".into(), vec!["ci_fix_standard_tier".into()]);
+        records.push(c_match);
+
+        let mut c_historical = family(&[arm_val("control")]);
+        c_historical.runs = vec![staged_run("c-old", "ci_fix_revision", Some(800))];
+        records.push(c_historical);
+
+        let outcomes = build_experiment_outcomes_with_options(
+            &records,
+            &ExperimentOutcomesOptions {
+                experiment: Some("ci_fix_standard_tier"),
+                primary_stage: Some("ci_fix_revision"),
+                run_predicate_label: Some("CI-fix revision with no failing check attached"),
+                has_run_predicate: true,
+                reached_stage: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            outcomes.run_predicate_label.as_deref(),
+            Some("CI-fix revision with no failing check attached")
+        );
+        let t = &arm(&outcomes, "treatment").outcomes;
+        assert_eq!(t.families, 1);
+        assert_eq!(t.enrolled_families, Some(2));
+        assert_eq!(t.qualifying_families, Some(1));
+        assert_eq!(t.affected_stage_runs.as_ref().unwrap().runs, 1);
+        assert_eq!(t.affected_stage_runs.as_ref().unwrap().mean_tokens_per_run, Some(250.0));
+
+        let c = &arm(&outcomes, "control").outcomes;
+        assert_eq!(c.families, 1);
+        assert_eq!(c.enrolled_families, Some(2));
+        assert_eq!(c.qualifying_families, Some(1));
+        assert_eq!(c.affected_stage_runs.as_ref().unwrap().runs, 1);
+        assert_eq!(c.affected_stage_runs.as_ref().unwrap().mean_tokens_per_run, Some(750.0));
     }
 }

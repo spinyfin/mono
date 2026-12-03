@@ -284,9 +284,22 @@ pub struct FamilyOutcomeRecord {
     pub findings: u64,
     /// Follow-up tasks minted by post-merge reviews.
     pub followups: u64,
-    /// Every recorded run of the family up to the merge. Empty for a family that
-    /// has not merged: its cost is not read.
+    /// Every recorded run of the family up to the merge (or up to now for an
+    /// open family when reading an experiment). Empty for an open family when
+    /// no experiment is selected.
     pub runs: Vec<CostRunRecord>,
+    /// Post-merge review runs recorded after the family's merge, kept separate
+    /// from [`Self::runs`] so per-merged-family figures still stop at the merge
+    /// while post-merge experiments can qualify families and compute per-run
+    /// stage figures.
+    #[builder(default)]
+    pub post_merge_runs: Vec<CostRunRecord>,
+    /// Per-run experiment predicate matches recorded at launch
+    /// (`work_runs.experiment_matches`), keyed by `run_id`. Absent for runs
+    /// with NULL or unreadable `experiment_matches`; empty `Vec` when
+    /// evaluated at launch and none matched.
+    #[builder(default)]
+    pub run_experiment_matches: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, bon::Builder)]

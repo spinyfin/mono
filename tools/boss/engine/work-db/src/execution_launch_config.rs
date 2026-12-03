@@ -2,6 +2,21 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+pub(crate) const RUN_EXPERIMENT_MATCHES_MIGRATION_ID: &str = "20261203_0653_run_experiment_matches";
+
+pub(crate) fn migrate_run_experiment_matches(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "work_runs", "experiment_matches")? {
+        conn.execute_batch("ALTER TABLE work_runs ADD COLUMN experiment_matches TEXT")?;
+    }
+    Ok(())
+}
+
+/// Parse a canonical `work_runs.experiment_matches` JSON array of experiment
+/// keys, or `None` when the text is unreadable.
+pub(crate) fn parse_experiment_matches(text: &str) -> Option<Vec<String>> {
+    serde_json::from_str::<Vec<String>>(text).ok()
+}
+
 /// The arm values an experiment arm set may hold, in the launch record's
 /// canonical text (see `boss_feature_flags::ExperimentArm`). Kept here as
 /// strings because this crate has no dependency on the flags crate; the
@@ -230,6 +245,24 @@ impl WorkDb {
         );
         let fallback: Option<String> = conn.query_row(&sql, [family_root_id], |row| row.get(0)).optional()?;
         Ok(fallback)
+    }
+
+    /// Persist the sorted keys of registered experiments whose run-level
+    /// predicate this run matched at launch (`[]` when evaluated and none
+    /// matched). Written once per run so treatment and control runs that
+    /// matched a narrow predicate can be identified symmetrically at readout
+    /// time.
+    pub fn record_run_experiment_matches(&self, run_id: &str, matched_experiments: &[String]) -> Result<()> {
+        let mut sorted: Vec<&str> = matched_experiments.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let encoded = serde_json::to_string(&sorted).expect("a slice of strings always serialises");
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE work_runs SET experiment_matches = ?2 WHERE id = ?1",
+            params![run_id, encoded],
+        )?;
+        Ok(())
     }
 }
 

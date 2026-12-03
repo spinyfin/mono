@@ -1617,6 +1617,7 @@ async fn pane_spawned_event_carries_spawn_config_details() {
             driver_source: crate::effort::DriverResolutionSource::EngineDefault,
             prompt_addendum: None,
             experiment_arms: Some(r#"{"batched_search":"treatment","ranged_reads":"control"}"#.to_owned()),
+            matched_experiments: None,
         }),
         ..FakeExecutionRunner::default()
     });

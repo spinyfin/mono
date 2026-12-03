@@ -694,6 +694,45 @@ struct MainPoolSpawnParams<'a> {
     allocated_driver: Option<&'a str>,
 }
 
+/// Pure predicate check shared by treatment selection and launch-time
+/// `work_runs.experiment_matches` recording, evaluated against un-overridden
+/// launch inputs (independent of arm) so matching treatment and control runs
+/// are identified identically.
+fn run_matches_experiment_predicate(
+    predicate: crate::feature_flags::ExperimentRunPredicate,
+    execution_kind: &ExecutionKind,
+    created_via: Option<&str>,
+    row_reasoning: Option<ReasoningMode>,
+) -> bool {
+    match predicate {
+        crate::feature_flags::ExperimentRunPredicate::CiFixNoFailingCheck => {
+            *execution_kind == ExecutionKind::RevisionImplementation
+                && created_via.is_some_and(|cv| cv.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
+                && row_reasoning == Some(ReasoningMode::Investigation)
+        }
+    }
+}
+
+/// Sorted keys of registered experiments whose run-level predicate this launch
+/// matches, evaluated against the un-overridden launch inputs.
+fn matched_experiment_predicates(
+    execution_kind: &ExecutionKind,
+    created_via: Option<&str>,
+    row_reasoning: Option<ReasoningMode>,
+) -> Vec<String> {
+    let mut matched: Vec<String> = crate::feature_flags::EXPERIMENT_REGISTRY
+        .iter()
+        .filter_map(|spec| {
+            let predicate = spec.focus.run_predicate?;
+            run_matches_experiment_predicate(predicate, execution_kind, created_via, row_reasoning)
+                .then(|| spec.key.to_owned())
+        })
+        .collect();
+    matched.sort();
+    matched.dedup();
+    matched
+}
+
 /// Single main-pool spawn-config resolution pipeline used both to determine
 /// the launch driver for experiment applicability and to produce the final
 /// [`SpawnConfig`], ensuring the two can never drift apart.
@@ -711,11 +750,12 @@ fn resolve_main_pool_spawn_config(
     // kill-switch stops on retry — the same invariant `supervisor_standard_tier`
     // upholds.
     let (effective_reasoning, effective_effort) = if ci_fix_standard_tier
-        && params.execution.kind == ExecutionKind::RevisionImplementation
-        && work_item_created_via(params.work_item)
-            .is_some_and(|cv| cv.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
-        && params.row_reasoning == Some(ReasoningMode::Investigation)
-    {
+        && run_matches_experiment_predicate(
+            crate::feature_flags::ExperimentRunPredicate::CiFixNoFailingCheck,
+            &params.execution.kind,
+            work_item_created_via(params.work_item),
+            params.row_reasoning,
+        ) {
         (Some(ReasoningMode::Standard), Some(EffortLevel::Medium))
     } else {
         (params.row_reasoning, params.row_effort)
@@ -1783,6 +1823,11 @@ pub async fn compose_worker_spawn(
     // Carried to the dispatch site that stamps the launch record and the
     // `pane_spawned` event, so what is recorded is what was just composed.
     spawn_config.experiment_arms = Some(experiment_arms.encode());
+    spawn_config.matched_experiments = Some(matched_experiment_predicates(
+        &execution.kind,
+        work_item_created_via(work_item),
+        main_pool_params.row_reasoning,
+    ));
 
     tracing::info!(
         execution_id = %execution.id,

@@ -28,7 +28,7 @@
 //! tracked: its first launch is gone, and opening a row at a later execution
 //! would call a mid-life family "new".
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::*;
 use crate::cost_report_db::{COST_RECORD_COLUMNS, map_staged_cost_run_record};
@@ -289,16 +289,24 @@ impl WorkDb {
         let mut records = read_family_outcomes(&tx, experiment, since_epoch_s, until_epoch_s)?;
         tx.commit()?;
         drop(conn);
-        let counts: Vec<_> = records.iter().map(|family| family.runs.len()).collect();
+        let counts: Vec<_> = records
+            .iter()
+            .map(|family| (family.runs.len(), family.post_merge_runs.len()))
+            .collect();
         let mut runs: Vec<_> = records
             .iter_mut()
-            .flat_map(|family| std::mem::take(&mut family.runs))
+            .flat_map(|family| {
+                std::mem::take(&mut family.runs)
+                    .into_iter()
+                    .chain(std::mem::take(&mut family.post_merge_runs))
+            })
             .collect();
         self.resolve_cost_record_drivers(&mut runs);
         let mut runs = runs.into_iter();
-        // Restore each family's run partition after the single batched resolution.
-        for (family, count) in records.iter_mut().zip(counts) {
-            family.runs = runs.by_ref().take(count).collect();
+        // Restore each family's run partitions after the single batched resolution.
+        for (family, (run_count, post_merge_count)) in records.iter_mut().zip(counts) {
+            family.runs = runs.by_ref().take(run_count).collect();
+            family.post_merge_runs = runs.by_ref().take(post_merge_count).collect();
         }
         Ok(records)
     }
@@ -399,7 +407,11 @@ fn read_family_outcomes_for_ledger(
         mut findings,
         mut followups,
         mut runs,
+        mut post_merge_runs,
+        mut run_experiment_matches,
     ) = (
+        HashMap::new(),
+        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
@@ -499,7 +511,10 @@ fn read_family_outcomes_for_ledger(
             &ids,
         )?;
         if include_runs {
-            runs = read_merged_family_runs(conn, &ids)?;
+            let loaded = read_family_runs(conn, &ids, experiment.is_some())?;
+            runs = loaded.runs;
+            post_merge_runs = loaded.post_merge_runs;
+            run_experiment_matches = loaded.run_experiment_matches;
         }
     }
 
@@ -526,6 +541,8 @@ fn read_family_outcomes_for_ledger(
                 .findings(findings.remove(&root).unwrap_or(0))
                 .followups(followups.remove(&root).unwrap_or(0))
                 .runs(runs.remove(&root).unwrap_or_default())
+                .post_merge_runs(post_merge_runs.remove(&root).unwrap_or_default())
+                .run_experiment_matches(run_experiment_matches.remove(&root).unwrap_or_default())
                 .build()
         })
         .collect())
@@ -629,41 +646,88 @@ fn guide_execution_join(alias: &str) -> String {
     )
 }
 
-/// Every run of each merged family among `ids`, up to the family's merge, by
-/// family. A family that has not merged has no cost read: it is not in a
-/// per-merged-family figure, and its runs are the bulk of this report's rows.
-/// The review guide of a PR is part of the PR's cost, so its runs are read too.
-fn read_merged_family_runs(conn: &Connection, ids: &str) -> Result<HashMap<String, Vec<CostRunRecord>>> {
+struct LoadedFamilyRuns {
+    runs: HashMap<String, Vec<CostRunRecord>>,
+    post_merge_runs: HashMap<String, Vec<CostRunRecord>>,
+    run_experiment_matches: HashMap<String, BTreeMap<String, Vec<String>>>,
+}
+
+/// Every run of each family among `ids`, by family.
+///
+/// When `include_open_and_post_merge` is false (all-families readout without an
+/// experiment), only merged families up to merge are read. When true (reading
+/// an experiment), open families' runs up to now and post-merge reviewer runs
+/// after merge are also loaded so `--reached-stage` can qualify open families
+/// and post-merge experiments and report affected-stage per-run figures without
+/// changing per-merged-family totals (post-merge runs are partitioned into
+/// `post_merge_runs`).
+fn read_family_runs(conn: &Connection, ids: &str, include_open_and_post_merge: bool) -> Result<LoadedFamilyRuns> {
     let mut runs: HashMap<String, Vec<CostRunRecord>> = HashMap::new();
+    let mut post_merge_runs: HashMap<String, Vec<CostRunRecord>> = HashMap::new();
+    let mut run_experiment_matches: HashMap<String, BTreeMap<String, Vec<String>>> = HashMap::new();
+    let (ledger_filter, run_filter) = if include_open_and_post_merge {
+        (
+            "",
+            "(o.merged_at IS NULL
+              OR CAST(wr.created_at AS INTEGER) <= CAST(o.merged_at AS INTEGER)
+              OR (SELECT role FROM pr_review_batch_members WHERE execution_id = we.id) = 'post_merge_reviewer')",
+        )
+    } else {
+        (
+            " AND o.merged_at IS NOT NULL",
+            "CAST(wr.created_at AS INTEGER) <= CAST(o.merged_at AS INTEGER)",
+        )
+    };
     for join in [task_execution_join("we"), guide_execution_join("we")] {
         let mut stmt = conn.prepare(&format!(
             "{} SELECT {COST_RECORD_COLUMNS},
                     (SELECT role FROM pr_review_batch_members WHERE execution_id = we.id) AS review_role,
                     t.created_via,
-                    roots.cycle_root_id
+                    wr.experiment_matches AS run_experiment_matches,
+                    o.merged_at AS family_merged_at,
+                    roots.cycle_root_id AS family_cycle_root_id
              FROM roots
-             JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id AND o.merged_at IS NOT NULL
+             JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id{ledger_filter}
              {join}
              JOIN work_runs wr ON wr.execution_id = we.id
              LEFT JOIN tasks t ON t.id = COALESCE(we.owner_task_id, we.work_item_id)
-             WHERE CAST(wr.created_at AS INTEGER) <= CAST(o.merged_at AS INTEGER)",
+             WHERE {run_filter}",
             family_cte_of_bound_roots()
         ))?;
         let rows = stmt.query_map([ids], |row| {
-            Ok((
-                map_staged_cost_run_record(row)?,
-                row.get::<_, String>(row.as_ref().column_count() - 1)?,
-            ))
+            let run = map_staged_cost_run_record(row)?;
+            let matches_text: Option<String> = row.get("run_experiment_matches")?;
+            let merged_at: Option<String> = row.get("family_merged_at")?;
+            let root: String = row.get("family_cycle_root_id")?;
+            Ok((run, matches_text, merged_at, root))
         })?;
         for row in rows {
-            let (run, root) = row?;
-            runs.entry(root).or_default().push(run);
+            let (run, matches_text, merged_at, root) = row?;
+            if let Some(matched) = matches_text
+                .as_deref()
+                .and_then(execution_launch_config::parse_experiment_matches)
+            {
+                run_experiment_matches
+                    .entry(root.clone())
+                    .or_default()
+                    .insert(run.run_id.clone(), matched);
+            }
+            let merged_at_s = merged_at.as_deref().and_then(|s| s.parse::<i64>().ok());
+            if merged_at_s.is_some_and(|merged_s| run.created_at_epoch_s > merged_s) {
+                post_merge_runs.entry(root).or_default().push(run);
+            } else {
+                runs.entry(root).or_default().push(run);
+            }
         }
     }
-    for family in runs.values_mut() {
+    for family in runs.values_mut().chain(post_merge_runs.values_mut()) {
         family.sort_by(|a, b| (a.created_at_epoch_s, &a.run_id).cmp(&(b.created_at_epoch_s, &b.run_id)));
     }
-    Ok(runs)
+    Ok(LoadedFamilyRuns {
+        runs,
+        post_merge_runs,
+        run_experiment_matches,
+    })
 }
 
 #[cfg(test)]
