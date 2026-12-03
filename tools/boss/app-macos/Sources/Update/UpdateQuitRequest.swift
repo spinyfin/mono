@@ -22,8 +22,7 @@ import UpdateCore
 /// 3. `didDismiss` waits one main-queue turn so the sheet window can detach,
 ///    then calls terminate.
 /// 4. If terminate returns, `onQuitReturned` re-presents the update UI so the
-///    user can retry. A Cancel in the live-worker alert is one such return;
-///    any other veto is visible the same way instead of leaving a blank window.
+///    user can retry. A veto is visible instead of leaving a blank window.
 @MainActor
 final class UpdateQuitRequest: ObservableObject {
     private var pendingAfterDismiss = false
