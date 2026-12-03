@@ -234,7 +234,11 @@ Adopted on 2026-12-01 as the permanent default after it showed about −40% toke
 
 The key is retired and is never reused. Historical launch records still carry `worker_autocompact` arms. `boss cost experiment worker_autocompact` reports those past arms and notes that the experiment was adopted and is now permanent. `boss cost rows --experiment worker_autocompact --group-by experiment_arm --filter driver=claude` still groups historical usage the same way.
 
-### `delta_rereview`
+<a id="delta_rereview"></a>
+
+### `delta_rereview` (ended, not adopted, 2026-12-03)
+
+Ended without adoption on 2026-12-03 by the repo owner; the flag is off. It cut pre-merge review tokens by about 0.76M per merged family on the mean and 0.15M on the median, under 4% of a family's cost, while findings per PR fell, post-merge follow-ups rose and the follow-ups carried more high-severity findings. Most of what post-merge review later found sat in files the delta reviews had seen, so a weaker repeat review, not a narrower one, is the more likely cause. Figures and postmortem: [the outcomes register](token-experiments-outcomes.md#delta_rereview).
 
 | Property              | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -6,7 +6,7 @@ A living register of every token-reduction experiment: what it is, where it stan
 - **How they are built, assigned and read:** [the experiments design](designs/token-consumption-reduction-experiments.md), section 9 for the list and section 10 for the enable order.
 - **How to start, split, stop and read one:** [the experiments reference](token-experiments.md), which has a full table per experiment.
 
-**As of:** 2026-12-03 about 14:00 CST for the repo owner's decisions on `review_guide_when_ready`, `post_merge_review_slim` and `blocking_waits`, including their recorded flag states. Other sections retain their dated readouts; figures without a newer date remain the 2026-12-01 20:25 CT all-time readout.
+**As of:** 2026-12-03 about 14:00 CST for the repo owner's decisions on `review_guide_when_ready`, `post_merge_review_slim` and `blocking_waits`, including their recorded flag states; 2026-12-03 for the decision to end `delta_rereview`. Other sections retain their dated readouts; figures without a newer date remain the 2026-12-01 20:25 CT all-time readout.
 
 **Decision approach (2026-12-03).** Cost decisions may use run-level tokens in the experiment's own stage, with family-level quality metrics monitored after adoption. Consistent large stage-specific savings with low quality risk can support adoption without waiting for quality sample thresholds.
 
@@ -22,25 +22,25 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 
 ## Summary
 
-| Experiment                         | Status (2026-12-03)             | Decision                                                                                  | One-line outcome                                                                                                            |
-| ---------------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `worker_autocompact`               | Retired (permanent)             | Adopted and made permanent, 2026-12-01                                                    | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                  |
-| `batched_search`                   | retired                         | Failed, 2026-12-01; dropped from the registry                                             | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.         |
-| `delta_rereview`                   | `split` (re-enabled 2026-12-01) | Failure call withdrawn after postmortem; re-running until the token-measurement fix lands | +41% tokens per merged family on the mean, but review-stage tokens fell as designed; the excess is outliers outside review. |
-| `supervisor_standard_tier`         | `all`                           | Adopted, on for all, 2026-12-02                                                           | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.          |
-| `claude_lean_environment`          | Retired (restarted)             | Closed 2026-12-03; no outcome decision                                                    | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                       |
-| `claude_lean_environment_v2`       | `off`                           | None                                                                                      | Same treatment, Claude-only enrollment; ships inert.                                                                        |
-| `ci_fix_standard_tier`             | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
-| `ci_fix_detailed_brief`            | `off`                           | None                                                                                      | Ships inert; no family has recorded an arm.                                                                                 |
-| `investigation_routing`            | `off`                           | None                                                                                      | Never enabled; no family has recorded an arm.                                                                               |
-| `post_merge_review_slim`           | `all`                           | Adopted, on for all, 2026-12-03                                                           | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                          |
-| `review_guide_when_ready`          | `all`                           | Adopted, on for all, 2026-12-03                                                           | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                  |
-| `blocking_waits`                   | `off` (paused)                  | Paused, no outcome called, 2026-12-03                                                     | Sparse Claude traffic; median execution duration is not reported.                                                           |
-| `revision_gate_bar`                | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
-| `min_review_changed_lines`         | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
-| `terse_worker_output`              | retired                         | Replaced by `terse_worker_output_instructions`, 2026-12-02                                | Prompt placement was weak in a controlled Codex test: narration −50%, not −100%. Recorded arms still read.                  |
-| `terse_worker_output_instructions` | Not in the running build        | None                                                                                      | Registered; ships inert in the `worker_prompt` lane, held behind `blocking_waits`.                                          |
-| Others                             | Open PR or proposed             | None                                                                                      | See [Not yet registered](#not-yet-registered).                                                                              |
+| Experiment                         | Status (2026-12-03)      | Decision                                                   | One-line outcome                                                                                                               |
+| ---------------------------------- | ------------------------ | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `worker_autocompact`               | Retired (permanent)      | Adopted and made permanent, 2026-12-01                     | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                     |
+| `batched_search`                   | retired                  | Failed, 2026-12-01; dropped from the registry              | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.            |
+| `delta_rereview`                   | `off` (ended)            | Ended, not adopted, 2026-12-03                             | Review-stage tokens −0.76M mean / −0.15M median per merged family; fewer findings, more and more severe post-merge follow-ups. |
+| `supervisor_standard_tier`         | `all`                    | Adopted, on for all, 2026-12-02                            | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.             |
+| `claude_lean_environment`          | Retired (restarted)      | Closed 2026-12-03; no outcome decision                     | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                          |
+| `claude_lean_environment_v2`       | `off`                    | None                                                       | Same treatment, Claude-only enrollment; ships inert.                                                                           |
+| `ci_fix_standard_tier`             | `split`                  | None yet                                                   | Split turned on 2026-12-01; no outcome yet.                                                                                    |
+| `ci_fix_detailed_brief`            | `off`                    | None                                                       | Ships inert; no family has recorded an arm.                                                                                    |
+| `investigation_routing`            | `off`                    | None                                                       | Never enabled; no family has recorded an arm.                                                                                  |
+| `post_merge_review_slim`           | `all`                    | Adopted, on for all, 2026-12-03                            | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                             |
+| `review_guide_when_ready`          | `all`                    | Adopted, on for all, 2026-12-03                            | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                     |
+| `blocking_waits`                   | `off` (paused)           | Paused, no outcome called, 2026-12-03                      | Sparse Claude traffic; median execution duration is not reported.                                                              |
+| `revision_gate_bar`                | Not in the running build | None                                                       | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                       |
+| `min_review_changed_lines`         | Not in the running build | None                                                       | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                       |
+| `terse_worker_output`              | retired                  | Replaced by `terse_worker_output_instructions`, 2026-12-02 | Prompt placement was weak in a controlled Codex test: narration −50%, not −100%. Recorded arms still read.                     |
+| `terse_worker_output_instructions` | Not in the running build | None                                                       | Registered; ships inert in the `worker_prompt` lane, held behind `blocking_waits`.                                             |
+| Others                             | Open PR or proposed      | None                                                       | See [Not yet registered](#not-yet-registered).                                                                                 |
 
 ## Registered experiments
 
@@ -105,12 +105,15 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 
 **What a better variant would test.** Claude only. Check that the rule is followed by measuring tool calls per API message. Measure trimmed tokens per implementation run, not per family. Exclude, or first fix, polling-dominated runs (C9). Run it alone, without review experiments alongside. If tool calls per message do not move, the better levers are ranged reads (R7 step 1) or a cheap-model exploration subagent (R7 step 3).
 
-### `delta_rereview`
+<a id="delta_rereview"></a>
+
+### `delta_rereview` (ended, not adopted, 2026-12-03)
 
 - **Lane:** `pre_merge_review`. Requires `review_batch_fanout`.
 - **What it is:** from the second pre-merge review round on, a treated family gets one Light-tier (Sonnet) Claude reviewer with no consolidating supervisor, briefed with the prior round's findings and the diff since the last reviewed commit, plus one whole-PR duplication check. First rounds and manual reviews are unchanged. From R2 step 1; see design section 9 and [`token-experiments.md`](token-experiments.md#delta_rereview).
-- **Status:** `split`, re-enabled 2026-12-01 (about 20:50 CT) by the repo owner after the postmortem below. It was off from about 20:05 CT to 20:50 CT.
-- **Outcome at the failure call** (2026-12-01 20:25 CT readout, the same figures that call was made on):
+- **Status:** `off`, ended 2026-12-03 by the repo owner without adoption. History: off on 2026-12-01 from about 20:05 to 20:50 CT after an interim failure call, then split until the end.
+- **Decision:** **Ended, not adopted, 2026-12-03.** The stage saving is real but small, and every quality signal moved the wrong way. See [the final postmortem](#postmortem-why-it-was-not-adopted-2026-12-03).
+- **Outcome at the interim failure call** (2026-12-01 20:25 CT readout, the same figures that call was made on):
 
 | Metric                     | Treatment       | Control         | Delta        |
 | -------------------------- | --------------- | --------------- | ------------ |
@@ -124,9 +127,47 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 
 Comparable (both arms over 15 families), but the treatment arm is well short of the 40 families its guardrail needs, and only 20 and 26 merged families back the token and time figures. Fewer findings per PR is the treatment working as designed (a lighter repeat round), not evidence of quality. Its guardrail, post-merge critical and high findings per merged PR, is read with `boss cost review-yield`, which is not in the CLI yet (open in mono#3963).
 
-- **Decision:** **Failure call withdrawn after postmortem; re-running until the token-measurement fix (Codex cache reads counted once; medians and per-stage tokens) lands.** History: declared a failure 2026-12-01 (about 20:05 CT) by the repo owner on the figures above (+41% tokens per merged family, post-merge follow-ups per merged PR 0.30 against 0.15) and its flag turned off; the call was withdrawn and the split re-enabled at about 20:50 CT after the postmortem below.
+- **Interim decision (superseded):** failure call withdrawn after the interim postmortem; re-run until the token-measurement fix (Codex cache reads counted once; medians and per-stage tokens) landed. History: declared a failure 2026-12-01 (about 20:05 CT) by the repo owner on the figures above (+41% tokens per merged family, post-merge follow-ups per merged PR 0.30 against 0.15) and its flag turned off; the call was withdrawn and the split re-enabled at about 20:50 CT after the postmortem below.
 
-#### Postmortem: why it looked like a failure
+#### Postmortem: why it was not adopted (2026-12-03)
+
+**Readout** (`boss cost experiment delta_rereview`, 2026-12-03, all time; 44 mixed and 33 not-enrolled families left out):
+
+| Metric                                   | Treatment            | Control              | Delta                  |
+| ---------------------------------------- | -------------------- | -------------------- | ---------------------- |
+| Families / merged                        | 109 / 98 (89.9%)     | 129 / 113 (87.6%)    | +2.3 pp                |
+| `pre_merge_review` tokens/merged family  | 1.96M (median 1.40M) | 2.71M (median 1.56M) | −0.76M (median −0.15M) |
+| `review_supervisor` tokens/merged family | 0.14M                | 0.29M                | −0.15M                 |
+| Review runs per qualifying family        | 2.91                 | 4.13                 | −1.22                  |
+| Median tokens per review run             | 473,539              | 588,810              | −115,271               |
+| Findings per PR                          | 3.88                 | 5.46                 | −1.58                  |
+| Post-merge follow-ups per merged PR      | 0.23                 | 0.14                 | +0.09                  |
+| First-attempt CI pass                    | 85/102 (83.3%)       | 108/121 (89.3%)      | −5.9 pp                |
+| Median time to merge                     | 5h 29m               | 4h 2m                | +1h 26m                |
+| Tokens/merged family (whole family)      | 25.8M (median 14.3M) | 23.4M (median 16.4M) | +2.4M (median −2.1M)   |
+
+**1. Token goal: met in direction, far short in size.** Review plus supervisor tokens fell 0.91M per merged family on the mean (measured), about 3.9% of a control family's 23.4M. The median `pre_merge_review` saving was only 0.15M. The design expected repeat batches to drop from about 2.1M to 0.6M, but only rounds after the first change, and control PRs average 1.92 review batches, so fewer than one repeat round per PR was available to save on. Review and supervisor together are about 13% of a control family's tokens; the whole-family delta (+2.4M mean, −2.1M median) is driven by `filed_work` (+5.4M), which this experiment does not touch, and is noise at this sample size. One offsetting saving was real: `review_finding_revision` tokens fell 2.1M on the mean (median 0.2M), because fewer findings meant fewer revisions. Post-merge follow-up tokens rose 0.9M on the mean.
+
+**2. Quality: worse, and the evidence points at reviewer strength more than delta scope.**
+
+- _Measured, follow-up rate by the parent's review arm._ `boss cost rows --experiment delta_rereview --filter pipeline_stage=pre_merge_review` (and `post_merge_follow_up`) over the last 21 days lists the PRs reviewed in each arm and the follow-ups filed against them. 33 of 129 treatment-reviewed PRs (25.6%) got a post-merge follow-up, against 22 of 153 control PRs (14.4%). For PRs with at least one repeat round: 28 of 84 (33%) against 19 of 97 (20%). For single-round PRs, which the treatment does not change: 5 of 45 (11%) against 3 of 56 (5%), so part of the gap may be baseline imbalance.
+- _Measured, severity._ The follow-ups from repeat-round PRs held 17 high findings over 27 PRs (0.63 per PR) in treatment, against 6 over 19 PRs (0.32 per PR) in control. No critical findings in either.
+- _Approximate, where the findings lived._ For those 27 treatment and 19 control PRs (all of them, not a sample), each follow-up finding's file was compared with the files touched by the PR's commits after its first commit (the revisions a repeat review would see). Code findings in revised files: treatment 84 of 108 (78%), control 66 of 82 (80%). In PR files no revision touched: 19 (18%) against 11 (13%). Outside the PR: 5 against 5. This is file-level, not line-level, and assumes the first commit was the first-reviewed head, so treat it as approximate.
+- _Inferred._ Most post-merge findings sit in code the delta reviewer was shown, often in the very functions the revision patched (for example mono#4122, where the high finding is in the shared answer handler a revision introduced to fix a round-one finding). The likelier cause is that one Light-tier reviewer with no second model and no supervisor catches less in the same code, not that it was blind to unchanged code. Only 2 of the 17 highs were in unrevised PR files (one a cross-PR conflict interaction, flunge#2143/#2146). A distinct cluster, 7 of the 17 highs, are unfulfilled-requirement findings (a promised measurement, deliverable or obligation missing), which the delta brief never asks a reviewer to check against the task.
+
+**3. Time to merge and first-attempt CI: largely confounded.** First-attempt CI is the first CI result on the first head the family publishes, before any review runs, so the treatment cannot cause its −5.9 pp gap; that gap is effectively an A/A check showing how unlike the arms were at baseline. Driver mix does not explain the regression either: treatment had more Codex-first families (56 of 109 against 52 of 129), which merge fastest in both arms, and time to merge was longer in treatment within agy (+1h 41m), Claude (+2h 20m) and Codex (+1h 37m). Treatment had fewer revisions (−0.27 per family) and review batches (−0.12 per PR), which would predict faster merges, not slower. Time to merge includes waiting for a person to merge. Confidence that the treatment slowed merges: low.
+
+**4. Lessons for review-stage experiments:**
+
+- Guard on post-merge findings by severity per merged PR, split by the parent PR's review arm, from the first week; follow-up rate alone hides that the misses were high severity.
+- Read follow-up attribution from the parent PR, not the follow-up's own launch: follow-ups draw their own arm, and in this window 12 of 29 treatment-arm follow-ups came from control-reviewed PRs.
+- Treat a review-only change whose best case is about 1M tokens per family as low value unless it is quality neutral; size the ceiling before running.
+- A narrower variant that keeps scope (delta plus touched callers) is unlikely to help, since most misses were inside the delta. If anything is retried, keep the repeat round's reviewer strength (two models or a Standard-tier reviewer) and add a whole-PR requirements check.
+- Use a pre-review metric such as first-attempt CI as a balance check between arms before reading downstream deltas.
+
+**What the CLI could not answer.** There is no per-family arm listing in `boss cost experiment` (only aggregates), so families had to be reconstructed from `boss cost rows` run arms. There is no surface for the reviewed head of each pre-merge round, so the delta range was approximated from PR commits. `boss cost review-yield`, named as the guardrail source, is still not in the CLI.
+
+#### Interim postmortem (2026-12-01): why it looked like a failure
 
 > **Note: this postmortem contradicts the failure call, which was withdrawn as a result.** It finds that the review change cut review-stage tokens as designed, and that the per-family excess comes from outliers in runs the treatment does not touch.
 
