@@ -10,6 +10,7 @@ import unittest
 
 REAL_BAZEL_STUB = r'''#!/bin/bash
 # Models the real binary: query rejects build-only configs; cquery accepts them.
+# cquery must restrict analysis before filtering platform-specific targets.
 # Labels on stdout, progress/warning noise on stderr (and a decoy stdout line).
 printf '%s\n' "$*" >> "$QUERIES"
 echo 'Loading: 0 packages loaded' >&2
@@ -31,6 +32,25 @@ if [[ "$cmd" == query ]]; then
         ;;
     esac
   done
+fi
+if [[ "$cmd" == cquery ]]; then
+  universe=""
+  expression="${!#}"
+  for arg in "$@"; do
+    case "$arg" in
+      --universe_scope=*) universe="${arg#--universe_scope=}" ;;
+    esac
+  done
+  expected="//..."
+  for pattern in //tools/boss/app-macos/... //tools/boss/installer/...; do
+    if [[ "$expression" == *"except $pattern"* ]]; then
+      expected+=",-$pattern"
+    fi
+  done
+  if [[ "$universe" != "$expected" ]]; then
+    echo 'ERROR: cquery analyzes excluded macOS targets without a restricted universe' >&2
+    exit 1
+  fi
 fi
 echo //tools/boss/engine/core:tmux_recovery_integration_test
 echo 'not-a-label progress line'
@@ -126,6 +146,7 @@ bazel_verify_only() {
                             self.assertIn('--config=ci-strip', query)
                             self.assertIn('--compilation_mode=fastbuild', query)
                             self.assertIn('--output=starlark', query)
+                            self.assertIn('--universe_scope=' + ','.join(expected_targets) + ' ', query)
                             self.assertIn("attr(tags, '\\bmanual\\b'", query)
                             self.assertIn('rust_', query)
                             self.assertIn('Loading: 0 packages loaded', result.stderr)

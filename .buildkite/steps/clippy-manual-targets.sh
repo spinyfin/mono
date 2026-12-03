@@ -14,9 +14,11 @@
 
 clippy_manual_targets() {
   local scope="//..."
+  local universe="//..."
   local pattern
   for pattern in "$@"; do
     scope+=" except ${pattern#-}"
+    universe+=",${pattern}"
   done
 
   # `query` does not register --compilation_mode or build-only configs
@@ -27,6 +29,9 @@ clippy_manual_targets() {
   # analysis cache is reused. The bazel() wrapper merges stderr into stdout, so
   # a captured invocation would treat progress/warning text as labels: call the
   # real binary and keep stderr on the step log.
+  # Restrict the analysis universe too: `except` filters query results but
+  # still configures excluded targets when cquery infers its universe. Those
+  # macOS targets cannot be analyzed on Linux agents.
   local bazel_bin="${CI_REAL_BAZEL:-}"
   if [[ -z "$bazel_bin" ]]; then
     bazel_bin="$(type -P bazel || true)"
@@ -43,6 +48,7 @@ clippy_manual_targets() {
     ${CI_BAZEL_STARTUP_FLAGS:-} \
     cquery \
     ${CI_BAZEL_FLAGS:-} \
+    --universe_scope="$universe" \
     --keep_going --noshow_progress --color=no --curses=no \
     --output=starlark --starlark:expr='str(target.label)' \
     "attr(tags, '\\bmanual\\b', kind('rust_.* rule', ${scope}))") || query_status=$?
