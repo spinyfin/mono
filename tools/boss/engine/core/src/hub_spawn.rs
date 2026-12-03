@@ -54,6 +54,9 @@ const CREDENTIAL_ENV: &[&str] = &[
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 pub struct ComposeRemoteSpawn<'a> {
+    /// False when the adapter will deliver an already stored command.
+    #[builder(default = true)]
+    pub record_launch_evidence: bool,
     pub db: &'a WorkDb,
     pub worker_id: &'a str,
     pub host_id: &'a str,
@@ -115,6 +118,7 @@ fn remote_unsupported(kind: &ExecutionKind, item: &WorkItem) -> Option<&'static 
 /// Compose a validated spoke [`Spawn`] from the shared worker-spawn policy.
 pub async fn compose_remote_spawn(request: ComposeRemoteSpawn<'_>) -> Result<Spawn> {
     let ComposeRemoteSpawn {
+        record_launch_evidence,
         db,
         worker_id,
         host_id,
@@ -142,7 +146,7 @@ pub async fn compose_remote_spawn(request: ComposeRemoteSpawn<'_>) -> Result<Spa
         bail!("{reason}");
     }
     opts.remote_workspace = true;
-    let composed = compose_worker_spawn(
+    let mut composed = compose_worker_spawn(
         db,
         worker_id,
         execution,
@@ -234,6 +238,20 @@ pub async fn compose_remote_spawn(request: ComposeRemoteSpawn<'_>) -> Result<Spa
     spawn
         .validate()
         .map_err(|err: ValidationError| anyhow::anyhow!("spoke spawn: {err}"))?;
+    if record_launch_evidence {
+        boss_execution_runner::remote_launch_options(&mut composed.applications);
+        db.record_launch_evidence(
+            &crate::work::LaunchEvidenceInput::builder()
+                .execution_id(&execution.id)
+                .driver(&composed.spawn_config.driver)
+                .model(&composed.spawn_config.model)
+                .prompt(std::str::from_utf8(&spawn.prompt_utf8)?)
+                .maybe_arms(composed.evidence_arms.as_deref())
+                .applications(&composed.applications)
+                .transport("spoke")
+                .build(),
+        )?;
+    }
     Ok(spawn)
 }
 
@@ -398,33 +416,20 @@ fn env_allowed(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::work::Task;
-    use boss_protocol::{ExecutionStatus, TaskKind, TaskStatus};
+    use boss_protocol::ExecutionStatus;
     use std::path::PathBuf;
 
     fn chore_fixture(workspace: &Path) -> (WorkDb, WorkExecution, WorkItem) {
         let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
-        let execution = WorkExecution::builder()
-            .id("exec_remote_spawn_01")
-            .work_item_id("task-remote-spawn")
-            .kind(ExecutionKind::ChoreImplementation)
-            .status(ExecutionStatus::Running)
-            .repo_remote_url("git@github.com:org/repo.git")
-            .workspace_path(workspace.to_string_lossy())
-            .created_at("2026-05-15T00:00:00Z")
-            .build();
-        let task = Task::builder()
-            .id("task-remote-spawn")
-            .product_id("prod-remote")
-            .kind(TaskKind::Chore)
-            .name("Widget import")
-            .description("Implement widget import.")
-            .status(TaskStatus::Todo)
-            .created_at("2026-05-15T00:00:00Z")
-            .updated_at("2026-05-15T00:00:00Z")
-            .driver("claude")
-            .effort_level(boss_protocol::EffortLevel::Small)
-            .build();
+        let product = crate::test_support::create_test_product(&db);
+        let mut task = crate::test_support::create_test_chore(&db, &product.id, "Widget import");
+        task.driver = Some("claude".into());
+        task.effort_level = Some(boss_protocol::EffortLevel::Small);
+        task.description = "Implement widget import.".into();
+        let mut execution = crate::test_support::create_ready_chore_execution(&db, &task.id);
+        execution.status = ExecutionStatus::Running;
+        execution.repo_remote_url = "git@github.com:org/repo.git".into();
+        execution.workspace_path = Some(workspace.to_string_lossy().into_owned());
         (db, execution, WorkItem::Chore(task))
     }
 
@@ -536,6 +541,7 @@ mod tests {
             lease_id: "lease-1",
             workspace_id: "ws-1",
             driver_registry: None,
+            record_launch_evidence: true,
             opts: opts(None),
         })
         .await
@@ -572,6 +578,7 @@ mod tests {
             lease_id: "lease-1",
             workspace_id: "ws-1",
             driver_registry: None,
+            record_launch_evidence: true,
             opts: opts(Some(true)),
         })
         .await
@@ -586,6 +593,7 @@ mod tests {
             "structured output must be the spoke-side env var, not a hub-local path"
         );
 
+        let original_prompt = prompt;
         std::fs::write(workspace.path().join("MODULE.bazel"), "").unwrap();
         let spawn = compose_remote_spawn(ComposeRemoteSpawn {
             db: &db,
@@ -599,6 +607,7 @@ mod tests {
             lease_id: "lease-1",
             workspace_id: "ws-1",
             driver_registry: None,
+            record_launch_evidence: false,
             opts: opts(Some(false)),
         })
         .await
@@ -609,6 +618,16 @@ mod tests {
         assert!(
             prompt.contains("This repository is not a Bazel workspace"),
             "explicit bazel_workspace=false must ignore a local MODULE.bazel"
+        );
+        let crate::work::StoredLaunchEvidence::Recorded(history) = db.launch_evidence(&execution.id, None, 10).unwrap()
+        else {
+            panic!("missing original launch");
+        };
+        assert_eq!(history.len(), 1, "recomposition must not invent another launch");
+        assert_eq!(
+            db.launch_prompt(&execution.id, history[0].launch_id, 1_000_000)
+                .unwrap(),
+            Some(original_prompt)
         );
         let empty = tempfile::tempdir().unwrap();
         assert!(
@@ -672,11 +691,26 @@ mod tests {
             lease_id: "lease-1",
             workspace_id: "ws-1",
             driver_registry: None,
+            record_launch_evidence: true,
             opts: opts(Some(true)),
         })
         .await
         .unwrap();
         spawn.validate().expect("composed spawn must validate");
+        let crate::work::StoredLaunchEvidence::Recorded(records) = db.launch_evidence(&execution.id, None, 10).unwrap()
+        else {
+            panic!("missing remote launch evidence")
+        };
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].transport, "spoke");
+        assert_eq!(
+            db.launch_prompt(&execution.id, records[0].launch_id, 1024 * 1024)
+                .unwrap()
+                .unwrap()
+                .as_bytes(),
+            spawn.prompt_utf8
+        );
+
         assert_eq!(spawn.lease_id, "lease-1");
         assert_eq!(spawn.workspace_id, "ws-1");
         assert_eq!(spawn.driver_id, "claude");

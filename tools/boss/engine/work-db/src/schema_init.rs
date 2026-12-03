@@ -1299,6 +1299,10 @@ mod floor_tests {
             }),
         ));
         steps.push((
+            "20261203_0643_execution_launch_evidence",
+            Box::new(|c| super::super::launch_evidence::migrate(c).unwrap()),
+        ));
+        steps.push((
             "20261127_2052_run_context_shape",
             Box::new(|c| {
                 c.execute_batch(

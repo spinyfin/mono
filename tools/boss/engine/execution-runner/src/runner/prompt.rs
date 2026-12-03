@@ -228,15 +228,39 @@ pub(super) fn structured_output_env_vars(
 }
 
 pub(super) fn compose_execution_prompt(params: ExecutionPromptParams<'_>) -> String {
+    compose_execution_prompt_with_evidence(params, &mut Default::default())
+}
+
+pub(super) fn compose_execution_prompt_with_evidence(
+    params: ExecutionPromptParams<'_>,
+    _applications: &mut crate::work::TreatmentApplications,
+) -> String {
     with_bazel_caching_rule(compose_execution_prompt_body(params))
 }
 
-/// The long-command rule for a treated Claude Standard worker. Claude is the
-/// only driver whose session is resumed when a background command exits, and
-/// only Standard workers run the long builds the rule is about; every other
-/// driver or kind, and every control launch, gets `prompt` back unchanged.
+#[cfg(test)]
 pub(super) fn with_blocking_waits_rule(prompt: String, treated: bool, driver: &str, kind: &ExecutionKind) -> String {
-    if treated && driver == "claude" && worker_kind_for_execution(kind) == WorkerKind::Standard {
+    with_blocking_waits_evidence(prompt, treated, driver, kind, &mut Default::default())
+}
+
+/// Apply and record the Claude Standard-worker prompt rule at the same gate.
+/// Codex's launch option is recorded separately by the pane launcher.
+pub(super) fn with_blocking_waits_evidence(
+    prompt: String,
+    treated: bool,
+    driver: &str,
+    kind: &ExecutionKind,
+    applications: &mut crate::work::TreatmentApplications,
+) -> String {
+    let standard = worker_kind_for_execution(kind) == WorkerKind::Standard;
+    let applied = treated && driver == "claude" && standard;
+    super::worker_spawn::application::decision(
+        applications,
+        crate::feature_flags::BLOCKING_WAITS_EXPERIMENT,
+        applied,
+        if standard { "driver" } else { "worker_kind" },
+    );
+    if applied {
         with_long_command_directive(prompt)
     } else {
         prompt

@@ -1094,6 +1094,8 @@ impl HostAdapter for SshHostAdapter {
         );
         let ComposedWorkerSpawn {
             prompt_text,
+            mut applications,
+            evidence_arms,
             spawn_config,
             embedded_output_path,
         } = compose_worker_spawn(
@@ -1193,6 +1195,18 @@ impl HostAdapter for SshHostAdapter {
             run_id: Some(&run_id),
         });
         let engine_socket = self.events_socket_path.display().to_string();
+        boss_execution_runner::remote_launch_options(&mut applications);
+        self.work_db.record_launch_evidence(
+            &crate::work::LaunchEvidenceInput::builder()
+                .execution_id(&execution.id)
+                .driver(&spawn_config.driver)
+                .model(&spawn_config.model)
+                .prompt(&prompt_text)
+                .maybe_arms(evidence_arms.as_deref())
+                .applications(&applications)
+                .transport("ssh")
+                .build(),
+        )?;
         let stage = async {
             stage_remote_agent_rules(&self.transport, &settings_input, driver.as_ref()).await?;
             let command = stage_remote_initial_input(

@@ -633,6 +633,16 @@ pub fn resolve_spawn_config_in(
     registry: &DriverRegistry,
     input: &SpawnResolutionInput,
 ) -> Result<SpawnConfig, SpawnResolutionError> {
+    resolve_spawn_config_in_with_evidence(registry, input, &mut Some("not_evaluated"))
+}
+
+/// Resolve policy and report the investigation-routing decision at its gate.
+/// `None` means a model or effort treatment was applied.
+pub fn resolve_spawn_config_in_with_evidence(
+    registry: &DriverRegistry,
+    input: &SpawnResolutionInput,
+    routing_reason: &mut Option<&'static str>,
+) -> Result<SpawnConfig, SpawnResolutionError> {
     let (mut driver, mut driver_source) =
         if let Some(driver) = input.pool_policy_driver.map(str::trim).filter(|s| !s.is_empty()) {
             (driver.to_owned(), DriverResolutionSource::PoolPolicy)
@@ -741,6 +751,19 @@ pub fn resolve_spawn_config_in(
                     .is_some_and(|routed| Some(routed) != effort_level.and_then(|l| (menu.effort_value_for_level)(l))))
     });
     let routing = potential_routing.filter(|_| input.investigation_routing);
+    *routing_reason = if !input.investigation_routing {
+        Some("not_treated")
+    } else if is_ci_fix {
+        Some("ci_fix")
+    } else if model_source != ModelResolutionSource::DesignInvestigationTier {
+        Some("model_precedence")
+    } else if menu.investigation_routing.is_none() {
+        Some("driver")
+    } else if investigation_routing_qualifies {
+        None
+    } else {
+        Some("effort_unchanged")
+    };
     if let Some(routed_model) = routing.and_then(|routing| routing.model) {
         model = routed_model.to_owned();
         model_source = ModelResolutionSource::InvestigationRouting;

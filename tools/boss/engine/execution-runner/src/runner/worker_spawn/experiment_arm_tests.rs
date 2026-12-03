@@ -721,11 +721,20 @@ async fn compose_terse_for_driver(
     arms: Option<ExperimentArmSet>,
     workspace: &Path,
 ) -> ComposedWorkerSpawn {
+    compose_terse_kind(driver, arms, workspace, ExecutionKind::ChoreImplementation).await
+}
+
+async fn compose_terse_kind(
+    driver: &str,
+    arms: Option<ExperimentArmSet>,
+    workspace: &Path,
+    kind: ExecutionKind,
+) -> ComposedWorkerSpawn {
     let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
     let execution = WorkExecution::builder()
         .id(format!("exec_terse_{driver}"))
         .work_item_id(format!("task-terse-{driver}"))
-        .kind(ExecutionKind::ChoreImplementation)
+        .kind(kind)
         .status(ExecutionStatus::Running)
         .repo_remote_url("git@github.com:org/repo.git")
         .workspace_path(workspace.to_string_lossy())
@@ -809,6 +818,10 @@ async fn terse_worker_output_instructions_reach_every_registered_driver_through_
             "{slug}"
         );
         assert_eq!(
+            treated.applications.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            Some(&crate::work::TreatmentApplication::Applied)
+        );
+        assert_eq!(
             treated.spawn_config.experiment_arms.as_deref(),
             Some(r#"{"terse_worker_output_instructions":"treatment"}"#),
             "{slug}"
@@ -830,6 +843,16 @@ async fn terse_worker_output_instructions_reach_every_registered_driver_through_
             assert_eq!(composed.spawn_config.driver, slug);
             assert_eq!(composed.prompt_text, untreated.prompt_text, "{slug} {arm:?}");
             assert_eq!(composed.spawn_config.worker_output_channel, None, "{slug} {arm:?}");
+            assert_eq!(
+                composed.applications.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+                Some(&crate::work::TreatmentApplication::NotApplied(
+                    match arm {
+                        ExperimentArm::Control => "control",
+                        _ => "stopped",
+                    }
+                    .into()
+                ))
+            );
             assert_eq!(
                 composed.spawn_config.experiment_arms.as_deref(),
                 Some(recorded),
@@ -1366,4 +1389,22 @@ async fn ci_as_build_ships_off_and_is_held_behind_the_other_worker_prompt_experi
     flags.set(CI_AS_BUILD_AB_SPLIT_FLAG, false).unwrap();
     let all = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     assert_eq!(all.get(CI_AS_BUILD_EXPERIMENT), Some(ExperimentArm::Treatment));
+}
+
+#[tokio::test]
+async fn treated_reviewer_records_worker_kind_exclusion() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut arms = ExperimentArmSet::new();
+    arms.insert(
+        crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT,
+        ExperimentArm::Treatment,
+    );
+    let composed = compose_terse_kind("codex", Some(arms), workspace.path(), ExecutionKind::PrReview).await;
+    assert!(!composed.prompt_text.contains(TERSE_RULE));
+    assert_eq!(
+        composed
+            .applications
+            .get(crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT),
+        Some(&crate::work::TreatmentApplication::NotApplied("worker_kind".into()))
+    );
 }

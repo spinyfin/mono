@@ -140,3 +140,5 @@ use boss_work_db::{deferred_scope, work_dependencies};
 
 #[cfg(test)]
 use boss_prose_vocabulary as prose_vocabulary;
+
+pub use worker_spawn::application::remote_launch_options;
