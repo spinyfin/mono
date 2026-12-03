@@ -607,8 +607,6 @@ fn compose_execution_prompt_body(params: ExecutionPromptParams<'_>) -> String {
         worker_kind_for_execution(&execution.kind) == WorkerKind::Standard,
         bazel_workspace,
     ));
-    prompt.push_str("\nRespond with concise markdown using exactly these sections:\n");
-    prompt.push_str("## Summary\n## Validation\n## Open Questions\n");
     if let Some(details) = work_item_details(work_item) {
         prompt.push_str("\nThe task you were assigned follows.\n\n## Task description\n\n- details:\n");
         prompt.push_str(details.trim_end());
@@ -912,10 +910,7 @@ fn render_editorial_rules_block(
                 .unwrap_or_else(|| ".github/PULL_REQUEST_TEMPLATE.md".to_string());
             out.push_str(&format!("\nTemplate policy: {label}: see {template_path}\n"));
             if !pr_template_set.is_empty() {
-                out.push_str(
-                    "The PR body must follow the structure of the template (rendered below), \
-                     regardless of the final-response sectioning rules.\n",
-                );
+                out.push_str("The PR body must follow the structure of the template (rendered below).\n");
                 let has_multiple = pr_template_set.named_templates.len() > 1
                     || (pr_template_set.default_template.is_some() && !pr_template_set.named_templates.is_empty());
                 for tmpl in pr_template_set.all_templates() {
@@ -1647,7 +1642,7 @@ fn followups_emission_block(output_path: &str, seam_enabled: bool) -> String {
         out.push_str("- `rationale` (optional): why it is worth doing.\n\n");
         out.push_str("File contents example:\n\n```json\n[{\"proposed_name\": \"Add retry/backoff to the X client\", \"proposed_description\": \"The X client fails hard on transient 5xx; add bounded retry with jitter.\", \"proposed_effort\": \"small\", \"proposed_work_kind\": \"task\", \"rationale\": \"Observed flakes during this task.\"}]\n```\n\n");
         out.push_str("Do NOT write the file at all if you have no followups — an absent file means \"no followups\", which is the normal case. Writing it does not block this PR — it just files proposals for the human to review.\n\n");
-        out.push_str("As a fallback only (e.g. if the file write is unavailable), you may instead append — after your `## Open Questions` section — a line containing exactly `FOLLOWUPS:` immediately followed by a fenced ```json code block holding the same JSON array.\n");
+        out.push_str("As a fallback only (e.g. if the file write is unavailable), you may instead append a line containing exactly `FOLLOWUPS:` immediately followed by a fenced ```json code block holding the same JSON array.\n");
         return out;
     }
     let mut out = String::new();
@@ -2785,10 +2780,8 @@ fn compose_ci_remediation_prompt(
     prompt.push_str(
         "- **You are not adding scope.** The only allowed change is one that makes the failing \
          required checks pass (infra retrigger only — no code changes).\n\
-         - **Do not close the PR yourself.** Closing is the human's call.\n\n",
+         - **Do not close the PR yourself.** Closing is the human's call.\n",
     );
-    prompt.push_str("Respond with concise markdown using exactly these sections:\n");
-    prompt.push_str("## Summary\n## Validation\n## Open Questions\n");
     prompt
 }
 

@@ -813,9 +813,7 @@ pub fn render_reviewer_initial_prompt(
          4. Read changed files and surrounding context using `Read`, `cat`, \
             `grep`, `jj show`, etc. — no writes to repo files.\n\
          5. Produce the `ReviewResult` JSON (schema below) and deliver it as \
-            described in **Required output** — write it to the artifact file, \
-            and also include it as a fenced \
-            ` ```json ` block at the end of your final message.\n\
+            described in **Required output**{legacy_delivery_step_clause}.\n\
          \n\
          {embedded_diff_section}\
          {rubric}\n\
@@ -904,6 +902,7 @@ pub fn render_reviewer_initial_prompt(
         scope_disposition_guidance = crate::scope_gate_prompt::SCOPE_DISPOSITION_GUIDANCE,
         pr_url = pr_url,
         output_path = output_path,
+        legacy_delivery_step_clause = LEGACY_DELIVERY_STEP_CLAUSE,
         pr_metadata_block = pr_metadata_block,
         revision_context_block = revision_context_block,
         merged_parent_deletion_block = merged_parent_deletion_block,
@@ -917,6 +916,14 @@ pub fn render_reviewer_initial_prompt(
         repo_slug = repo_slug,
     )
 }
+
+/// Tail of review step 5 in the legacy `ReviewResult` prompt: it names the two
+/// channels the engine reads for a non-batch reviewer (the artifact file, then
+/// the fenced JSON in the final message as a fallback).
+/// [`render_batch_reviewer_initial_prompt`] drops it, because a batch member
+/// delivers only through `boss propose review-report`.
+const LEGACY_DELIVERY_STEP_CLAUSE: &str = " — write it to the artifact file, and also include it as a fenced \
+     ` ```json ` block at the end of your final message";
 
 /// Render a batch-review leaf prompt. This reuses the complete legacy review
 /// context and rubric while replacing its artifact/transcript delivery
@@ -939,7 +946,12 @@ pub fn render_batch_reviewer_initial_prompt(
     let (prefix, _) = legacy
         .split_once("## Required output — CRITICAL")
         .expect("reviewer prompt contains its output section");
-    let prefix = prefix.replace("ReviewResult", "review report");
+    // A batch member's report is read only from its `review-report`
+    // proposal, so the legacy step's artifact/final-message delivery clause
+    // would ask for a second copy of the JSON that nothing reads.
+    let prefix = prefix
+        .replace(LEGACY_DELIVERY_STEP_CLAUSE, "")
+        .replace("ReviewResult", "review report");
     format!(
         "{prefix}## Required output — CRITICAL\n\
          \n\
@@ -1394,6 +1406,12 @@ mod tests {
         assert!(prompt.contains("gh pr diff"));
         assert!(prompt.contains("--repo org/repo"), "prompt must include --repo flag");
         assert!(prompt.contains("org/repo"), "prompt must state the repo slug");
+        // The engine reads both legacy channels for a non-batch reviewer, so
+        // the review step must keep naming them.
+        assert!(prompt.contains(
+            "deliver it as described in **Required output** — write it to the artifact file, and also include it \
+             as a fenced ` ```json ` block at the end of your final message.\n"
+        ));
         // Both-parents deletion tripwire: the regression rubric must instruct diffing against
         // BOTH merge parents for forward-ports and anchoring on the fact of the
         // deletion rather than the worker's narrative.
@@ -1436,6 +1454,13 @@ mod tests {
         assert!(prompt.contains("needs_runtime_verification"));
         assert!(prompt.contains("transcript recovery is intentionally unavailable"));
         assert!(!prompt.contains("revision_warranted\": true"));
+        // The legacy step's second copy of the JSON has no reader for a batch
+        // member, and would contradict the delivery section above.
+        assert!(prompt.contains(
+            "5. Produce the `review report` JSON (schema below) and deliver it as described in **Required output**.\n"
+        ));
+        assert!(!prompt.contains("at the end of your final message"));
+        assert!(!prompt.contains("write it to the artifact file"));
     }
 
     #[test]

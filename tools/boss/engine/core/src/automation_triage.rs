@@ -639,6 +639,10 @@ mod tests {
                 .any(|line| line.trim().to_lowercase().starts_with("automation:")),
             "seam on: preamble must not also teach the legacy marker grammar:\n{preamble}",
         );
+        assert!(
+            !preamble.contains(ARTIFACT_PATH) && !preamble.contains("Report it **both ways**"),
+            "seam on: preamble must not ask for the duplicate JSON artifact write when proposals are read first:\n{preamble}",
+        );
     }
 
     #[test]

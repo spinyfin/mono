@@ -579,8 +579,12 @@ async fn writes_initial_prompt_to_workspace_dot_claude() {
         "prompt missing execution id"
     );
     assert!(
-        prompt.contains("## Summary"),
-        "prompt missing required output section header"
+        prompt.contains("## Task description"),
+        "prompt missing task description header"
+    );
+    assert!(
+        !prompt.contains("## Validation") && !prompt.contains("## Open Questions"),
+        "prompt must not request unconsumed final-response sections"
     );
 }
 
