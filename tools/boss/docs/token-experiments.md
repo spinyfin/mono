@@ -357,6 +357,8 @@ The population overlaps `delta_rereview`, which changes which reviewers run on r
 
 ### `ci_fix_standard_tier`
 
+**Ended 2026-12-03, not adopted.** The repo owner ended the split on 2026-12-03 with no usable result: almost no CI-fix revision is minted without a failing check, so neither arm reached the affected stage. The flag is off; do not switch it back on. The postmortem is in [the outcomes register](token-experiments-outcomes.md#ci_fix_standard_tier). The table below describes the experiment as it ran.
+
 | Property              | Value                                                                                                                                                                                                                                                                  |
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Source                | R9: a CI-fix revision with no evidence is pinned to investigation reasoning, and so to the design model.                                                                                                                                                               |

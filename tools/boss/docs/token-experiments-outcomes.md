@@ -30,7 +30,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `supervisor_standard_tier`         | `all`                           | Adopted, on for all, 2026-12-02                                                           | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.          |
 | `claude_lean_environment`          | Retired (restarted)             | Closed 2026-12-03; no outcome decision                                                    | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                       |
 | `claude_lean_environment_v2`       | `off`                           | None                                                                                      | Same treatment, Claude-only enrollment; ships inert.                                                                        |
-| `ci_fix_standard_tier`             | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
+| `ci_fix_standard_tier`             | `off` (ended 2026-12-03)        | Ended without adoption, 2026-12-03                                                        | No usable result: 1 eligible run in the whole split, unrecorded; the printed deltas are noise.                              |
 | `ci_fix_detailed_brief`            | `off`                           | None                                                                                      | Ships inert; no family has recorded an arm.                                                                                 |
 | `investigation_routing`            | `off`                           | None                                                                                      | Never enabled; no family has recorded an arm.                                                                               |
 | `post_merge_review_slim`           | `all`                           | Adopted, on for all, 2026-12-03                                                           | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                          |
@@ -200,13 +200,36 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Outcome so far:** none. Read the new window with `boss cost experiment claude_lean_environment_v2`; see [`token-experiments.md`](token-experiments.md#claude_lean_environment) for treatment details and per-run readout commands.
 - **Decision:** none.
 
-### `ci_fix_standard_tier`
+<a id="ci_fix_standard_tier"></a>
+
+### `ci_fix_standard_tier` (ended 2026-12-03, not adopted)
 
 - **Lane:** none.
 - **What it is:** a CI-fix revision minted with no failing check attached (a merge-queue rebounce or an eviction with no evidence) launches with standard reasoning at `medium` effort instead of the investigation tier. From R9; see design section 9 and [`token-experiments.md`](token-experiments.md#ci_fix_standard_tier).
-- **Status:** `split`, turned on 2026-12-01 (about 20:12 CT) by the repo owner. Merged inert in mono#3954 on 2026-11-30 (late evening CT), with the other two routing experiments.
-- **Outcome so far:** none yet; the split started at 20:12 CT. Its effect is read per CI-fix revision run (`boss cost rows`, stage `ci_fix_revision`, by model), with repeat CI-fix revisions per PR as the guardrail.
-- **Decision:** none yet. Running.
+- **Status:** `off`. The split ran from 2026-12-01 (about 20:12 CT) until the repo owner ended it on 2026-12-03. Merged inert in mono#3954 on 2026-11-30 (late evening CT), with the other two routing experiments. The flags and registry entry remain; removing them is a separate change.
+- **Closing readout** (2026-12-03 about 15:30 CST, `boss cost experiment ci_fix_standard_tier`): 77 treatment and 80 control families, **0 of them reaching the affected stage** in either arm. Affected-stage runs: 0 in both arms. The readout still printed whole-family deltas (merge rate −1.7 pp, tokens per merged family +8.3M, median time to merge +2h 2m) and a primary-stage figure of +1,452,148 tokens per merged family (median 0). None of these can be caused by the treatment.
+- **Decision:** **Ended without adoption**, decided by the repo owner on 2026-12-03. The experiment produced no usable result: its population was almost empty. See the postmortem below.
+
+#### Postmortem: why it produced nothing
+
+**Why nothing qualified (measured).** The eligible population barely exists. The no-evidence branch has pinned investigation reasoning since 2026-09-03 (mono#2876; now `tools/boss/engine/merge-poller/src/ci_watch.rs`, `maybe_spawn_ci_revision`). From 2026-09-01 to the start of the split, `boss cost rows --filter pipeline_stage=ci_fix_revision --filter reasoning=investigation` finds **0** CI-fix runs. From 2026-11-01 to the start of the split, all 470 CI-fix runs were on standard-reasoning rows. During the split there were 74 CI-fix runs, and exactly **one** was a no-evidence revision: an "Investigate merge-queue rejection" run in a treatment family on 2026-12-02 at 12:32 CST. It ran on Sonnet as the treatment intended and cost 1.7M tokens. Every other CI-fix run had a failing check attached, so it was outside the population.
+
+**Why the readout shows 0 rather than 1 (measured).** The readout counts a run as qualifying only if the run recorded a match against the experiment's run predicate at launch. That recording arrived in mono#4166, merged 2026-12-03 at 11:50 CST, a day after the single eligible run. Runs launched earlier carry no match record, so even that one run cannot count.
+
+**What did not cause it.** The change that attaches immutable CI failure briefs (mono#4124, merged 2026-12-03 13:54 CST) did not make the population vanish. It is gated on `ci_fix_detailed_brief`, which was off; it does not change which reasoning a CI-fix revision is minted with; and it landed after the split had already run. The predicate in `worker_spawn.rs` (`run_matches_experiment_predicate`) correctly matches the mint path. The eligibility definition was not wrong. It was sized wrongly from the start: the investigation found the code pin (C12) and bounded the saving by the whole 138M-a-week CI-fix line, but never counted how many revisions take the no-evidence branch. That count was close to zero.
+
+**Where the +1,452,148 comes from (measured from source).** In `tools/boss/engine/core/src/cost_report/outcomes.rs`, `stage_deltas` takes each stage's tokens per merged family from `stage_tokens`. That assigns runs to stages by `created_via` (`run_stage`, via `pipeline_stage_of`), so every `ci-fix:` revision counts, including those with a failing check attached. Only the "affected stage" line and `--reached-stage` use the run predicate. The figure is therefore treatment 1.85M against control 0.39M of ordinary CI-fix work, which the treatment never touched. The same applies to "tokens/CI-fix run" (7.4M against 3.5M).
+
+**Traffic it occupied.** About 1.8 days of split, from 2026-12-01 20:12 CT to the 2026-12-03 decision. The exact switch-off time is not available from the CLI. The experiment held no lane and its population did not overlap the other routing experiments, so it blocked nothing. The real cost was the effort spent reading readouts that could never answer the question.
+
+**Why the readout did not flag it.** By default the 15-families-per-arm gate in `build_experiment_outcomes_with_options` (`comparability_shortfall`) counts enrolled families, not qualifying ones. So 77 against 80 passed, and deltas were printed even though both arms had 0 qualifying families. Only `--reached-stage`, also added in mono#4166, reports "Not comparable: treatment has 0 qualifying families and control has 0 qualifying families". Lessons:
+
+- **Check the population before starting.** Before a split starts, count the population the run predicate selects over recent history, such as the `boss cost rows` query above. Do not start a split whose expected qualifying runs per week cannot reach the guardrail threshold of 40 per arm in a reasonable window.
+- **Guard the readout.** For an experiment with a primary stage or run predicate, `outcomes.rs` should gate comparability on qualifying families by default. When the affected stage has no runs in either arm, it should refuse to print deltas and say so.
+- **Keep stage and population apart.** The primary-stage token delta should come from predicate-matching runs, not the whole `created_via` stage, or be labelled as covering runs outside the population.
+- **Record the predicate from the first treated launch.** Match recording landed after this experiment started, so its readout could not have counted its one eligible run.
+
+**Is the idea still worth testing?** Not as defined: the no-evidence population is roughly one run every few days. CI-fix revisions with a failing check attached are the real population, about 70 runs and roughly 300M tokens in this 1.8-day window. They already run at standard reasoning, so a redefined test would have to change something else, such as effort level or a lighter model on that population. It would overlap `ci_fix_detailed_brief`, which targets the same runs, so it would need to run after it or be stratified by its arm. It would also need the population check and readout guard above in place first.
 
 ### `ci_fix_detailed_brief`
 
