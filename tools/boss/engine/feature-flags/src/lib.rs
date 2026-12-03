@@ -1102,7 +1102,10 @@ mod tests {
             lane,
             requires: &[],
             splits: true,
-            primary_stage: "filed_work",
+            focus: ExperimentFocus {
+                primary_stage: "filed_work",
+                applicable_drivers: ApplicableDrivers::All,
+            },
         }
     }
 

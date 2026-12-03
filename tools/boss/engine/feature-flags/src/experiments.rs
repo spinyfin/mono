@@ -883,7 +883,7 @@ impl FeatureFlagsStore {
         bucket_for_key: impl Fn(&str) -> u8,
     ) -> ExperimentArmSet {
         resolve_arms_for_driver(
-            EXPERIMENTS,
+            &EXPERIMENT_REGISTRY,
             Some(driver),
             &|name| self.is_enabled(name),
             &bucket_for_key,
