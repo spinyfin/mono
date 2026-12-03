@@ -99,6 +99,8 @@ pub struct ProgressionBriefPacket {
     pub attentions: Vec<(String, WorkAttentionItem)>,
     /// Operator questions on the item and its chain (each carries its owner).
     pub questions: Vec<OperatorQuestionRecord>,
+    /// Ids of open questions the asker may reuse with `--same-as`.
+    pub reusable_question_ids: Vec<String>,
     pub prior_progression: Vec<PriorProgressionRun>,
     pub fingerprint: String,
     pub budget: VerbBudget,

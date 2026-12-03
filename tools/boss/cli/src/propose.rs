@@ -698,6 +698,11 @@ pub(crate) struct RunDoneArgs {
     #[arg(long = "on-answer", value_name = "ANSWER=CHANGE", requires = "question")]
     on_answer: Vec<String>,
 
+    /// Reuse an open question from the same PR or parent chain as this blocking cause.
+    /// Answer options must match and neither question may bind board actions.
+    #[arg(long, value_name = "QUESTION_ID", requires = "question")]
+    same_as: Option<String>,
+
     /// Labelled explanation source. Exactly one of `--explanation` /
     /// `--explanation-file` is required with `--answer-type`. Prefer
     /// `--explanation-file`, or `--explanation` with one argument per line,
@@ -1119,6 +1124,7 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
         ),
         ProposeCommand::Done(args) => {
             let criterion = args.criterion.clone();
+            let same_as = args.same_as.clone();
             let answer_actions = args
                 .on_answer
                 .iter()
@@ -1133,6 +1139,9 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
                 superseded_by: args.superseded_by,
             })
             .map_err(CliError::internal)?;
+            if let (Some(id), Some(object)) = (same_as, payload.as_object_mut()) {
+                object.insert("same_as".to_owned(), serde_json::Value::String(id));
+            }
             // The criterion rides beside the typed payload; see
             // `boss_protocol::run_done_question_criterion`.
             if let (Some(criterion), Some(object)) = (criterion, payload.as_object_mut()) {
@@ -2644,6 +2653,27 @@ mod tests {
         let mut full = vec!["boss", "propose"];
         full.extend(&out_of_range);
         assert!(Cli::try_parse_from(full).is_err());
+    }
+
+    #[test]
+    fn done_same_as_preserves_the_question_reference() {
+        let (_, payload, _) = payload_for(command_for(&[
+            "done",
+            "--outcome",
+            "blocked",
+            "--summary",
+            "Needs host setup",
+            "--question",
+            "Install the host script?",
+            "--answer-type",
+            "yes-no",
+            "--same-as",
+            "oq_existing",
+            "--explanation",
+            "Context:\nHost setup is missing.\nYes:\nResume.\nNo:\nTry another setup.\nRecommendation:\nYes.",
+        ]))
+        .unwrap();
+        assert_eq!(payload["same_as"], "oq_existing");
     }
 
     #[test]

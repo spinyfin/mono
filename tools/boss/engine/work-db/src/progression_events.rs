@@ -31,6 +31,8 @@ pub(crate) fn run_ended_early_sql(run: &str, item: &str) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM operator_questions oq
                   WHERE oq.work_item_id = {item}.id AND oq.execution_id = {run}.id AND oq.status = 'answered')
+          OR EXISTS (SELECT 1 FROM operator_question_links l
+                     WHERE l.work_item_id = {item}.id AND l.execution_id = {run}.id AND l.status = 'answered')
           OR EXISTS (SELECT 1 FROM tasks filed
                      JOIN work_executions filer ON filed.created_via = '{prefix}' || filer.id
                      WHERE filer.work_item_id = {item}.id AND filer.kind = 'progression'

@@ -301,6 +301,10 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
             let outcome = reader.required_enum::<RunDoneOutcome>("outcome");
             let summary = reader.required_text("summary", MAX_SHORT_FIELD_CHARS);
             let question = reader.operator_question(outcome);
+            let same_as = reader.optional_text("same_as", MAX_SHORT_FIELD_CHARS);
+            if same_as.is_some() && question.is_none() {
+                reader.error("same_as", "reusing an open question requires a question");
+            }
             let criterion = reader.optional_enum::<ProgressionQuestionCriterion>("criterion");
             if criterion.is_some() && question.is_none() {
                 reader.error(
@@ -347,6 +351,7 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
                 queue_ci_evidence,
                 superseded_by,
             });
+            let canonical = with_side_key(canonical, "same_as", same_as.map(Value::String));
             let canonical = with_side_key(
                 canonical,
                 "criterion",
