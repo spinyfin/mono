@@ -172,7 +172,7 @@ fn output_from_response<T: DeserializeOwned>(response: &MessagesResponse, tool_n
 }
 
 /// Map a shared [`ClaudeError`] while preserving its retry classification.
-pub fn outcome_from_error<T>(err: ClaudeError) -> StructuredCallOutcome<T> {
+fn outcome_from_error<T>(err: ClaudeError) -> StructuredCallOutcome<T> {
     match err {
         ClaudeError::Api { status, body } => StructuredCallOutcome::ApiError {
             status,
@@ -357,6 +357,24 @@ mod tests {
     fn clip_truncates_on_char_boundary() {
         assert_eq!(clip("hello", 100), "hello");
         assert_eq!(clip("hello world", 5), "hello…");
+    }
+
+    #[test]
+    fn error_mapping_preserves_variant_and_retryability() {
+        let decode = outcome_from_error::<()>(ClaudeError::Decode("invalid JSON".into()));
+        assert!(matches!(decode, StructuredCallOutcome::InvalidOutput(_)));
+        assert!(!decode.is_transient());
+        let transport = outcome_from_error::<()>(ClaudeError::Transport("timeout".into()));
+        assert!(matches!(transport, StructuredCallOutcome::Transport(_)));
+        assert!(transport.is_transient());
+        for status in [429, 529] {
+            let api = outcome_from_error::<()>(ClaudeError::Api {
+                status,
+                body: "retry".into(),
+            });
+            assert!(matches!(api, StructuredCallOutcome::ApiError { status: actual, .. } if actual == status));
+            assert!(api.is_transient());
+        }
     }
 
     #[test]

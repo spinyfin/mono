@@ -135,9 +135,7 @@ or reconciled signatures is not a new feature of the PR.\n\
 Return equivalent only when the approved behavior is preserved: mechanical merges \
 of adjacent edits, moves or renames adapting to main, formatting/lint repairs, \
 test-only repairs that preserve coverage and assertions, or structural reconciliation \
-that preserves both main's behavior and the approved feature. Grouping related \
-parameters into a struct and updating callers is equivalent when the original \
-values and filtering behavior are preserved. A small diff can change behavior; \
+that preserves both main's behavior and the approved feature. A small diff can change behavior; \
 a large structural diff need not.\n\
 Return needs_review if behavior is added, removed or changed beyond the approved \
 feature, tests are weakened, or equivalence cannot be established from the evidence. \
@@ -152,6 +150,18 @@ async fn assess_comparison(
     comparison: &RangeDiff,
     reviewer: &dyn SemanticReviewer,
 ) -> Result<Decision, TransientFailure> {
+    // Blob identity cannot establish file mode equivalence without a patch.
+    if comparison
+        .before
+        .files
+        .iter()
+        .chain(&comparison.after.files)
+        .any(|file| file.blob_sha.is_some())
+    {
+        return Ok(Decision::NeedsReview(
+            "Patchless renames lack complete content and file mode evidence.".into(),
+        ));
+    }
     if comparison.before.files == comparison.after.files {
         return Ok(Decision::Equivalent(
             "The PR's changes are unchanged after rebasing onto main.".into(),

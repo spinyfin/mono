@@ -30,8 +30,10 @@ pub(super) fn normalize(patch: &str, additions: u64, deletions: u64) -> Result<S
     let mut deleted = 0;
     let mut can_mark_no_newline = false;
     let mut normalized = Vec::new();
-    for line in patch.lines() {
-        if let Some(header) = line.strip_prefix("@@ ") {
+    for line in patch.split_inclusive('\n') {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let structural_line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(header) = structural_line.strip_prefix("@@ ") {
             if remaining.is_some_and(|counts| counts != (0, 0)) {
                 return Err(invalid());
             }
@@ -54,7 +56,7 @@ pub(super) fn normalize(patch: &str, additions: u64, deletions: u64) -> Result<S
             can_mark_no_newline = false;
             continue;
         }
-        if line == r"\ No newline at end of file" && can_mark_no_newline {
+        if structural_line == r"\ No newline at end of file" && can_mark_no_newline {
             normalized.push(line.to_owned());
             can_mark_no_newline = false;
             continue;

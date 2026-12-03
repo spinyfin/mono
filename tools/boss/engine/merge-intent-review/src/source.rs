@@ -41,6 +41,7 @@ pub struct FilePatch {
     pub previous_path: Option<String>,
     pub status: String,
     pub patch: String,
+    pub blob_sha: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -146,23 +147,7 @@ pub(super) fn classify_fetch_error(detail: &str) -> SourceError {
                 || (500..=599).contains(&code)
                 || (code == 403 && (lower.contains("rate limit") || lower.contains("secondary rate")))
         }
-        None => [
-            "timed out",
-            "timeout",
-            "connection reset",
-            "connection refused",
-            "temporary failure",
-            "no such host",
-            "tls handshake",
-            "network is unreachable",
-            "error connecting",
-            "could not resolve host",
-            "could not connect to host",
-            "unexpected eof",
-            "rate limit",
-        ]
-        .iter()
-        .any(|signal| lower.contains(signal)),
+        None => boss_github::availability::is_unanswered_failure(detail),
     };
     if retryable {
         SourceError::Fetch(detail.into())
@@ -198,6 +183,19 @@ pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceErro
         {
             return Err(SourceError::incomplete("rename has no previous filename"));
         }
+        let blob_sha = if file.patch.is_none() {
+            Some(
+                files
+                    .iter()
+                    .find(|entry| entry["filename"].as_str() == Some(&file.filename))
+                    .and_then(|entry| entry["sha"].as_str())
+                    .filter(|sha| !sha.trim().is_empty())
+                    .ok_or_else(|| SourceError::incomplete("patchless file has no blob SHA"))?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
         let patch = match file.patch {
             None if file.status == "renamed" && file.additions == 0 && file.deletions == 0 => String::new(),
             Some(patch) => crate::patch::normalize(&patch, file.additions, file.deletions)?,
@@ -213,6 +211,7 @@ pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceErro
             previous_path: file.previous_filename,
             status: file.status,
             patch,
+            blob_sha,
         });
     }
     patches.sort_by(|a, b| a.path.cmp(&b.path));
