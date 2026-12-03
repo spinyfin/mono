@@ -317,9 +317,11 @@ impl WorkDb {
     /// families that never recorded the experiment. Without `experiment`,
     /// every family is read with empty `launch_arms`.
     ///
-    /// Only families whose root has a PR and has not been deleted are read, as
-    /// the Sol comparison reads them. Everything comes from one read
-    /// transaction, so the figures describe a single moment.
+    /// With `experiment`, ledger families whose root has no PR or was deleted
+    /// are returned with `exclusion` set to `no_pr` or `deleted` and carry no
+    /// run or metric data. Without `experiment`, those families are omitted.
+    /// Everything comes from one read transaction, so the figures describe a
+    /// single moment.
     pub fn family_outcome_records(
         &self,
         experiment: Option<&str>,
