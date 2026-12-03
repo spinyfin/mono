@@ -11,17 +11,31 @@ import SwiftUI
 /// - `--capture-reveal-state=coordinator-chat-failed --capture-to <png>`:
 ///   renders the inline failure state with its "Switch to terminal coordinator"
 ///   action.
+/// - `--capture-reveal-state=coordinator-chat-activity --capture-to <png>`:
+///   renders tool rows in every status (pending, running, completed, failed,
+///   not run, nested, truncated output, expanded input/output) and permission
+///   cards in every outcome (pending, sending, send failed, answered, rejected,
+///   withdrawn, cancelled with the turn).
 @MainActor
 enum BossCoordinatorChatCapture {
     static let conversationStateName = "coordinator-chat"
     static let failedStateName = "coordinator-chat-failed"
+    static let activityStateName = "coordinator-chat-activity"
+
+    enum Scenario {
+        case conversation
+        case failed
+        case activity
+    }
 
     private static var window: NSWindow?
 
-    static func start(path: String, failed: Bool) {
+    static func start(path: String, scenario: Scenario) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let model = CoordinatorChatModel()
-        if failed {
+        if scenario == .activity {
+            BossCoordinatorChatActivityFixtures.load(into: model)
+        } else if scenario == .failed {
             model.loadFixture(
                 items: [],
                 state: CoordinatorChatConnectionState(
@@ -97,7 +111,11 @@ enum BossCoordinatorChatCapture {
             )
         }
 
-        let size = failed ? NSSize(width: 420, height: 420) : NSSize(width: 420, height: 920)
+        let size: NSSize = switch scenario {
+        case .failed: NSSize(width: 420, height: 420)
+        case .conversation: NSSize(width: 420, height: 920)
+        case .activity: NSSize(width: 420, height: 2000)
+        }
         let captureWindow = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled],
@@ -107,6 +125,7 @@ enum BossCoordinatorChatCapture {
         captureWindow.title = "Boss [agent capture]"
         captureWindow.contentView = NSHostingView(
             rootView: CoordinatorChatPanel(model: model)
+                .environment(\.coordinatorChatDetailsStartExpanded, scenario == .activity)
                 .frame(width: size.width, height: size.height)
         )
         window = captureWindow

@@ -19,6 +19,9 @@ extension ChatViewModel {
         coordinatorChat.cancelTurn = { [weak self] in
             self?.engine.sendCoordinatorChatCancel()
         }
+        coordinatorChat.answerPermissionRequest = { [weak self] requestId, optionId in
+            self?.engine.sendCoordinatorChatAnswerPermission(requestId: requestId, optionId: optionId)
+        }
         coordinatorChat.revealWorkItem = { [weak self] id in
             self?.engine.sendRevealWorkItem(id: id)
         }

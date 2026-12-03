@@ -11,9 +11,23 @@ import Textual
 struct CoordinatorChatItemRow: View, @MainActor Equatable {
     let item: CoordinatorChatItem
     let isPeerAttributedTurn: Bool
+    /// This app's in-flight or failed answer to the item's permission request.
+    var permissionAnswer: CoordinatorChatPermissionAnswerState?
+    /// Whether an answer could reach the engine right now.
+    var canAnswerPermission = false
+    /// Sends the chosen option for a permission request: (requestId, optionId).
+    /// Not part of equality: the closure only forwards to the model.
+    var onAnswerPermission: (String, String) -> Void = { _, _ in }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.item == rhs.item && lhs.isPeerAttributedTurn == rhs.isPeerAttributedTurn
+        guard lhs.item == rhs.item
+            && lhs.isPeerAttributedTurn == rhs.isPeerAttributedTurn
+            && lhs.permissionAnswer == rhs.permissionAnswer
+        else { return false }
+        if case .permissionRequest = lhs.item.kind {
+            return lhs.canAnswerPermission == rhs.canAnswerPermission
+        }
+        return true
     }
 
     var body: some View {
@@ -28,28 +42,15 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
         case let .notice(notice):
             CoordinatorChatNoticeView(notice: notice)
         case let .toolCall(tool):
-            CoordinatorChatGenericCollapsedRow(
-                icon: Self.toolStatusIcon(tool.status),
-                iconColor: Self.toolStatusColor(tool.status),
-                title: tool.title,
-                subtitle: Self.toolSubtitle(tool),
-                detailSections: Self.toolDetailSections(tool)
-            )
+            CoordinatorChatToolRow(tool: tool)
         case let .thought(thought):
-            CoordinatorChatGenericCollapsedRow(
-                icon: "sparkles",
-                iconColor: .secondary,
-                title: "Thinking",
-                subtitle: nil,
-                detailSections: thought.text.isEmpty ? [] : [("Reasoning", thought.text)]
-            )
+            CoordinatorChatThoughtRow(thought: thought)
         case let .permissionRequest(request):
-            CoordinatorChatGenericCollapsedRow(
-                icon: "hand.raised",
-                iconColor: Self.permissionColor(request.resolution),
-                title: "Permission: \(request.title)",
-                subtitle: Self.permissionSubtitle(request.resolution),
-                detailSections: Self.permissionDetailSections(request)
+            CoordinatorChatPermissionCard(
+                request: request,
+                answer: permissionAnswer,
+                canAnswer: canAnswerPermission,
+                onAnswer: { onAnswerPermission(request.requestId, $0) }
             )
         case let .usage(usage):
             CoordinatorChatGenericCollapsedRow(
@@ -68,77 +69,6 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
                 detailSections: [("Metadata", "id: \(item.id)\nseq: \(item.seq)\nupdated_seq: \(item.updatedSeq)")]
             )
         }
-    }
-
-    private static func toolStatusIcon(_ status: CoordinatorChatToolStatus) -> String {
-        switch status {
-        case .completed: "checkmark.circle.fill"
-        case .failed: "xmark.octagon.fill"
-        case .inProgress: "arrow.triangle.2.circlepath"
-        case .pending, .unknown: "circle.dotted"
-        }
-    }
-
-    private static func toolStatusColor(_ status: CoordinatorChatToolStatus) -> Color {
-        switch status {
-        case .completed: .green
-        case .failed: .red
-        case .inProgress: .accentColor
-        case .pending, .unknown: .secondary
-        }
-    }
-
-    private static func toolSubtitle(_ tool: CoordinatorChatToolCallItem) -> String {
-        var parts = [tool.toolKind.displayLabel, tool.status.displayLabel]
-        if tool.blockedByAutoMode {
-            parts.append("blocked by auto mode")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private static func toolDetailSections(_ tool: CoordinatorChatToolCallItem) -> [(String, String)] {
-        var sections: [(String, String)] = []
-        if let name = tool.toolName, !name.isEmpty {
-            sections.append(("Tool", name))
-        }
-        if let input = tool.input, !input.isEmpty {
-            sections.append(("Input", input))
-        }
-        if let output = tool.output, !output.isEmpty {
-            sections.append(("Output", output))
-        }
-        return sections
-    }
-
-    private static func permissionColor(_ resolution: CoordinatorChatPermissionResolution) -> Color {
-        switch resolution {
-        case .pending: .orange
-        case .selected: .green
-        case .cancelled, .unknown: .secondary
-        }
-    }
-
-    private static func permissionSubtitle(_ resolution: CoordinatorChatPermissionResolution) -> String {
-        switch resolution {
-        case .pending: "pending"
-        case let .selected(optionId, optionName): optionName ?? optionId
-        case let .cancelled(withdrawn): withdrawn ? "withdrawn" : "cancelled"
-        case .unknown: "resolved"
-        }
-    }
-
-    private static func permissionDetailSections(
-        _ request: CoordinatorChatPermissionRequestItem
-    ) -> [(String, String)] {
-        var sections: [(String, String)] = []
-        if let input = request.input, !input.isEmpty {
-            sections.append(("Input", input))
-        }
-        if !request.options.isEmpty {
-            let names = request.options.map(\.name).joined(separator: ", ")
-            sections.append(("Options", names))
-        }
-        return sections
     }
 
     private static func usageSubtitle(_ usage: CoordinatorChatUsage) -> String {
@@ -513,9 +443,8 @@ private struct CoordinatorChatNoticeView: View {
 
 // MARK: - Generic Collapsed Row
 
-/// Generic collapsed disclosure row used for tool calls (in this read-only
-/// entry), thoughts, permission requests, usage snapshots, and any unrecognized
-/// future item kind.
+/// Generic collapsed disclosure row used for usage snapshots and any
+/// unrecognized future item kind.
 private struct CoordinatorChatGenericCollapsedRow: View {
     let icon: String
     let iconColor: Color
