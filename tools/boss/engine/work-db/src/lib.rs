@@ -1127,7 +1127,7 @@ pub use products_design::{
     parse_pr_doc_artifact_id, project_for_work_item_updated,
 };
 pub use review_guide_jobs::{
-    PrReviewGuideAttempt, PrReviewGuideVersion, PublishReviewGuideOutcome, RetryReviewGuideOutcome,
+    GuideRunner, PrReviewGuideAttempt, PrReviewGuideVersion, PublishReviewGuideOutcome, RetryReviewGuideOutcome,
     ReviewGuideReenqueueReport, to_wire_review_guide_summary,
 };
 #[cfg(any(test, feature = "test-support"))]

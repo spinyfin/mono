@@ -64,9 +64,10 @@ pub use experiments::{
     ExperimentListing, ExperimentRunPredicate, ExperimentSpec, ExperimentState, INVESTIGATION_ROUTING_AB_SPLIT_FLAG,
     INVESTIGATION_ROUTING_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG, MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
     MIN_REVIEW_CHANGED_LINES_TREATMENT, POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG, POST_MERGE_REVIEW_SLIM_EXPERIMENT,
-    RETIRED_EXPERIMENTS, REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
-    REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT, RetiredExperiment, RetiredExperimentOutcome,
-    SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG, SUPERVISOR_STANDARD_TIER_EXPERIMENT, TERSE_WORKER_OUTPUT_EXPERIMENT,
+    RETIRED_EXPERIMENTS, REVIEW_GUIDE_SINGLE_CALL_AB_SPLIT_FLAG, REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT,
+    REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, REVIEW_GUIDE_WHEN_READY_EXPERIMENT, REVISION_GATE_BAR_AB_SPLIT_FLAG,
+    REVISION_GATE_BAR_EXPERIMENT, RetiredExperiment, RetiredExperimentOutcome, SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG,
+    SUPERVISOR_STANDARD_TIER_EXPERIMENT, TERSE_WORKER_OUTPUT_EXPERIMENT,
     TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
     TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_EXPERIMENT, ab_split_flag_name, assign_arm,
     experiment_applicable_drivers, experiment_run_predicate, experiment_spec, experiment_state, is_retired_experiment,
@@ -456,6 +457,26 @@ const LEGACY_REGISTRY: &[(u32, FeatureFlagSpec)] = &[
              hash of the PR family and the experiment key. On: half of families are treated and the rest are \
              control. Off: every family is treated. Has no effect while `review_guide_when_ready` is off. DEFAULT \
              ON, so switching `review_guide_when_ready` on starts the split; turn this off to treat every family.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        391,
+        FeatureFlagSpec {
+            name: REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT,
+            description: "Experiment `review_guide_single_call` (token-consumption investigation R6, longer-term step; no lane). For a treated PR family the review guide is written by one direct utility-model call fed by the captured source packet, instead of an agent session, and the reply goes through the same guide validation. The call cannot explore the repository, so it links only to lines the prompt shows it. A call that fails or returns an invalid guide fails the attempt exactly as an agent run would, and Retry runs it again. Which families are treated is decided by `review_guide_single_call_ab_split`. Has no effect while `token_experiments` is off. Token use of the call is recorded on the guide attempt (not in the Token Usage window). DEFAULT OFF: ships inert. Kill switch: set false and the next guide launch uses an agent session; a call already in flight finishes.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        392,
+        FeatureFlagSpec {
+            name: REVIEW_GUIDE_SINGLE_CALL_AB_SPLIT_FLAG,
+            description: "Run `review_guide_single_call` as an A/B experiment on half of PR families, chosen by a stable hash of the PR family and the experiment key. On: half of families are treated and the rest are control. Off: every family is treated. Has no effect while `review_guide_single_call` is off. DEFAULT ON, so switching `review_guide_single_call` on starts the split; turn this off to treat every family.",
             category: EXPERIMENT_FLAG_CATEGORY,
             default_enabled: true,
             capability_id: None,

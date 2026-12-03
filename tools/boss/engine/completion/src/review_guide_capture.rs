@@ -677,7 +677,7 @@ fn enqueue_review_guide_generation(
         );
         return;
     }
-    admit_review_guide_generation(work_db, capture);
+    admit_review_guide_generation(work_db, feature_flags, capture);
 }
 
 /// The arm `root_task_id`'s PR family draws in `review_guide_when_ready` right
@@ -692,7 +692,20 @@ pub fn review_guide_when_ready_arm(
     feature_flags: &FeatureFlagsStore,
     root_task_id: &str,
 ) -> Option<ExperimentArm> {
-    let state = feature_flags.experiment_state(REVIEW_GUIDE_WHEN_READY_EXPERIMENT);
+    family_arm(work_db, feature_flags, root_task_id, REVIEW_GUIDE_WHEN_READY_EXPERIMENT)
+}
+
+/// The arm `root_task_id`'s PR family draws in the experiment `key`, or `None`
+/// when it is not running or the family cannot be resolved. Every
+/// review-guide experiment buckets on the same family root, so a family's
+/// treatment is one coherent population per experiment.
+pub(crate) fn family_arm(
+    work_db: &WorkDb,
+    feature_flags: &FeatureFlagsStore,
+    root_task_id: &str,
+    key: &str,
+) -> Option<ExperimentArm> {
+    let state = feature_flags.experiment_state(key);
     if !state.is_running() {
         return None;
     }
@@ -704,13 +717,14 @@ pub fn review_guide_when_ready_arm(
         Err(error) => {
             tracing::warn!(
                 root_task_id,
+                key,
                 ?error,
-                "review_guide_when_ready: could not resolve the PR family; treating it as untouched",
+                "review-guide experiment: could not resolve the PR family; treating it as untouched",
             );
             return None;
         }
     };
-    assign_arm(state, experiment_bucket(&family, REVIEW_GUIDE_WHEN_READY_EXPERIMENT))
+    assign_arm(state, experiment_bucket(&family, key))
 }
 
 /// Generate the guide for a treated family whose PR the merge poller has just
@@ -771,22 +785,30 @@ pub fn enqueue_review_guide_when_ready(
         comparison_id,
         "review-guide ready trigger: the PR is ready for a person; generating its guide",
     );
-    admit_review_guide_generation_for(work_db, root_task_id, &series_id, &comparison_id)
+    admit_review_guide_generation_for(work_db, feature_flags, root_task_id, &series_id, &comparison_id)
 }
 
-fn admit_review_guide_generation(work_db: &WorkDb, capture: &PrReviewGuideSourceCapture) {
+fn admit_review_guide_generation(
+    work_db: &WorkDb,
+    feature_flags: &FeatureFlagsStore,
+    capture: &PrReviewGuideSourceCapture,
+) {
     admit_review_guide_generation_for(
         work_db,
+        feature_flags,
         &capture.root_task_id,
         &capture.series_id,
         &capture.comparison_id,
     );
 }
 
-/// Admit one durable attempt for the comparison and dispatch its execution.
-/// Returns whether an attempt was created.
-fn admit_review_guide_generation_for(
+/// Admit one durable attempt for the comparison and dispatch its execution, or,
+/// for a family treated in `review_guide_single_call`, start it as a single
+/// model call for the handler's runner to pick up. Returns whether an attempt
+/// was created.
+pub(crate) fn admit_review_guide_generation_for(
     work_db: &WorkDb,
+    feature_flags: &FeatureFlagsStore,
     root_task_id: &str,
     series_id: &str,
     comparison_id: &str,
@@ -828,6 +850,32 @@ fn admit_review_guide_generation_for(
             return false;
         }
     };
+    if let Some(model) = crate::review_guide_single_call::single_call_model(work_db, feature_flags, root_task_id) {
+        match work_db.start_single_call_pr_review_guide_attempt(
+            &attempt.id,
+            &model,
+            boss_review_guide::SINGLE_CALL_PROMPT_VERSION,
+        ) {
+            Ok(Some(started)) => {
+                tracing::info!(
+                    comparison_id,
+                    attempt_id = %started.id,
+                    model,
+                    "review-guide generation: started a single-call attempt",
+                );
+                return true;
+            }
+            // Not a plain full run (an incremental update, or one held for a
+            // revision writer): the agent session handles it.
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                comparison_id,
+                attempt_id = %attempt.id,
+                ?error,
+                "review-guide generation: could not start a single-call attempt; using an agent session",
+            ),
+        }
+    }
     match work_db.dispatch_pr_review_guide_attempt(&attempt.id, root_task_id) {
         Ok(bound) => tracing::info!(
             comparison_id,

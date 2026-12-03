@@ -45,6 +45,7 @@ impl WorkerCompletionHandler {
             branch_verifier_overridden: false,
             metrics: local_metrics,
             review_guide_waits: Default::default(),
+            single_call_guides: Default::default(),
             merge_probe: Arc::new(NoopMergeProbe),
             pr_poll_state_writer: Arc::new(NoopPrPollStateWriter),
             conflict_unknown_backoff: conflict_stop_gate::DEFAULT_UNKNOWN_RETRY_BACKOFF,
@@ -426,10 +427,13 @@ impl WorkerCompletionHandler {
         let db = self.work_db.clone();
         let publisher = self.publisher.clone();
         let execution_id = execution_id.to_owned();
+        let single_call = self.single_call_context();
         Some(boss_task_scope::spawn(async move {
             if let Err(error) = capture.await {
                 tracing::warn!(?error, "review-guide capture task failed");
             }
+            // A treated family's capture may have started a single-call guide.
+            single_call.run_pending();
             if let Ok(root) = db.review_guide_source_root_for_execution(&execution_id) {
                 crate::execution_publisher::notify_review_guide_changed(
                     &db,
@@ -451,7 +455,7 @@ impl WorkerCompletionHandler {
         observed: boss_pr_review_sources::PinnedComparison,
         observation_sequence: i64,
     ) {
-        crate::review_guide_capture::reconcile_review_guide_source_with_collector(
+        let capture = crate::review_guide_capture::reconcile_review_guide_source_with_collector(
             self.work_db.clone(),
             self.feature_flags.clone(),
             crate::review_guide_capture::SourceCaptureRequest::builder()
@@ -463,6 +467,17 @@ impl WorkerCompletionHandler {
                 .build(),
             self.source_packet_collector.clone(),
         );
+        // The poller visits every open PR on every pass, which makes this the
+        // sweep that also re-runs single-call guides an engine restart
+        // interrupted; a capture that stores a new comparison may start one.
+        let single_call = self.single_call_context();
+        single_call.run_pending();
+        if let Some(capture) = capture {
+            boss_task_scope::spawn(async move {
+                let _ = capture.await;
+                single_call.run_pending();
+            });
+        }
     }
 
     /// The merge poller has seen `pr_url` open at `head_sha` with green
@@ -471,15 +486,18 @@ impl WorkerCompletionHandler {
     /// anything else is a no-op (see
     /// [`crate::review_guide_capture::enqueue_review_guide_when_ready`]).
     pub(crate) fn review_guide_ready_from_probe(&self, root_task_id: &str, pr_url: &str, head_sha: &str) {
-        if !crate::review_guide_capture::enqueue_review_guide_when_ready(
+        let admitted = crate::review_guide_capture::enqueue_review_guide_when_ready(
             &self.work_db,
             &self.feature_flags,
             root_task_id,
             pr_url,
             head_sha,
-        ) {
+        );
+        if !admitted {
             return;
         }
+        // A treated family's ready guide may be a single call.
+        self.run_pending_single_call_guides();
         let db = self.work_db.clone();
         let publisher = self.publisher.clone();
         let root_task_id = root_task_id.to_owned();
@@ -492,6 +510,33 @@ impl WorkerCompletionHandler {
             )
             .await;
         });
+    }
+
+    /// The pieces a single-call guide run needs, owned so spawned tasks can
+    /// outlive the caller.
+    pub(crate) fn single_call_context(&self) -> crate::review_guide_single_call::SingleCallContext {
+        crate::review_guide_single_call::SingleCallContext {
+            work_db: self.work_db.clone(),
+            publisher: self.publisher.clone(),
+            waits: self.review_guide_waits.clone(),
+            metrics: self.metrics.clone(),
+            guides: self.single_call_guides.clone(),
+        }
+    }
+
+    /// Start a task for every started-but-unfinished single-call guide attempt
+    /// (the `review_guide_single_call` experiment) that this process has not
+    /// already claimed. Idempotent and cheap when there are none. Returns the
+    /// spawned tasks so a test can await them.
+    pub fn run_pending_single_call_guides(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        self.single_call_context().run_pending()
+    }
+
+    /// Replace the model the single-call guide runner sends its call to. Tests
+    /// use this to run the runner without a network.
+    pub fn with_review_guide_model(mut self, model: Arc<dyn crate::review_guide_single_call::GuideModel>) -> Self {
+        self.single_call_guides.model = model;
+        self
     }
 
     pub async fn capture_review_guide_source_manually(&self, root_task_id: &str, pr_url: &str) -> Result<()> {

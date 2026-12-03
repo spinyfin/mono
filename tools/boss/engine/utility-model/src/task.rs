@@ -33,17 +33,23 @@ pub enum UtilityTask {
     /// Project decomposition into a task graph (`planner.rs`). Rare, slow, and
     /// the one member that legitimately wants a large model.
     Planner,
+    /// One-call review guide written from the captured source packet
+    /// (`review_guide_single_call` experiment). A treated family's guide is a
+    /// single completion, not an agent session, so it cannot explore the
+    /// repository; it is fed the packet and nothing else.
+    ReviewGuide,
 }
 
 /// Every task, in declaration order. Used by providers that resolve their
 /// whole table up front and by the crate's own coverage tests.
-pub const ALL_TASKS: [UtilityTask; 6] = [
+pub const ALL_TASKS: [UtilityTask; 7] = [
     UtilityTask::LiveStatus,
     UtilityTask::PaneSummary,
     UtilityTask::AttentionsBackstop,
     UtilityTask::CommentIntent,
     UtilityTask::MergeIntentReview,
     UtilityTask::Planner,
+    UtilityTask::ReviewGuide,
 ];
 
 impl UtilityTask {
@@ -58,6 +64,7 @@ impl UtilityTask {
             Self::CommentIntent => "comment_intent",
             Self::MergeIntentReview => "merge_intent_review",
             Self::Planner => "planner",
+            Self::ReviewGuide => "review_guide",
         }
     }
 
@@ -69,7 +76,7 @@ impl UtilityTask {
         match self {
             Self::AttentionsBackstop => Some("BOSS_BACKSTOP_API_KEY"),
             Self::CommentIntent => Some("BOSS_INTENT_CLASSIFIER_API_KEY"),
-            Self::LiveStatus | Self::PaneSummary | Self::Planner | Self::MergeIntentReview => None,
+            Self::LiveStatus | Self::PaneSummary | Self::Planner | Self::MergeIntentReview | Self::ReviewGuide => None,
         }
     }
 
@@ -85,6 +92,7 @@ impl UtilityTask {
             Self::CommentIntent => "BOSS_UTILITY_MODEL_COMMENT_INTENT",
             Self::MergeIntentReview => "BOSS_UTILITY_MODEL_MERGE_INTENT_REVIEW",
             Self::Planner => "BOSS_UTILITY_MODEL_PLANNER",
+            Self::ReviewGuide => "BOSS_UTILITY_MODEL_REVIEW_GUIDE",
         }
     }
 
@@ -102,6 +110,9 @@ impl UtilityTask {
             Self::CommentIntent => "claude-haiku-4-5-20251001",
             Self::MergeIntentReview => "claude-sonnet-4-6",
             Self::Planner => "claude-opus-4-8",
+            // Balanced tier: a guide is read by a person, so prose quality
+            // matters, but the call is one bounded completion, not a session.
+            Self::ReviewGuide => "claude-sonnet-4-6",
         }
     }
 }
@@ -147,6 +158,7 @@ mod tests {
         assert_eq!(UtilityTask::CommentIntent.default_model(), "claude-haiku-4-5-20251001");
         assert_eq!(UtilityTask::MergeIntentReview.default_model(), "claude-sonnet-4-6");
         assert_eq!(UtilityTask::Planner.default_model(), "claude-opus-4-8");
+        assert_eq!(UtilityTask::ReviewGuide.default_model(), "claude-sonnet-4-6");
     }
 
     /// The per-feature billing buckets predate the seam; carrying them over
@@ -162,5 +174,6 @@ mod tests {
         assert_eq!(UtilityTask::PaneSummary.key_env(), None);
         assert_eq!(UtilityTask::Planner.key_env(), None);
         assert_eq!(UtilityTask::MergeIntentReview.key_env(), None);
+        assert_eq!(UtilityTask::ReviewGuide.key_env(), None);
     }
 }
