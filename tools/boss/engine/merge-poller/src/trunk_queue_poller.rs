@@ -1407,8 +1407,12 @@ async fn resubmit_intent(
             );
         }
         Err(err) => {
-            ctx.work_db
-                .observe_merge_lifecycle(&member.intent.work_item_id, "attempt_failed", &format!("{err:#}"));
+            ctx.work_db.observe_merge_lifecycle_detail(
+                &member.intent.work_item_id,
+                "attempt_failed",
+                "trunk_resubmit_error",
+                Some(&format!("{err:#}")),
+            );
             outcome.probe_failures += 1;
             tracing::warn!(
                 work_item_id = %member.intent.work_item_id,

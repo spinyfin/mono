@@ -56,7 +56,9 @@ async fn task_show_exposes_merge_state_and_ordered_history_after_request_ends() 
     let intent = db.record_waiting_merge_intent(&chore.id, pr, "approved-head")?;
     let pending = run_boss(engine.socket_str(), &["task", "show", &chore.id])?;
     assert_eq!(pending["merge_intent_state"]["state"], "pending");
-    assert_eq!(pending["merge_intent_state"]["since"], intent.requested_at);
+    let since = pending["merge_intent_state"]["since"].as_str().expect("ISO-8601 since");
+    assert!(since.ends_with('Z') && since.contains('T'), "{since}");
+    assert_ne!(since, intent.requested_at, "epoch seconds are not the output format");
     assert_eq!(pending["merge_intent_state"]["waiting_on"], "waiting_for_checks");
     db.end_merge_intent(
         &intent.id,

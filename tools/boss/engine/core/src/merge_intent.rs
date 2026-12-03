@@ -480,7 +480,12 @@ async fn remerge(
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", basis.as_str());
     let result = executor.execute_matching_head(&candidate.pr_url, Some(&head)).await;
     if let Err(err) = &result {
-        db.observe_merge_lifecycle(&candidate.work_item_id, "attempt_failed", &format!("{err:#}"));
+        db.observe_merge_lifecycle_detail(
+            &candidate.work_item_id,
+            "attempt_failed",
+            "remerge_error",
+            Some(&format!("{err:#}")),
+        );
     }
     let accepted = match result {
         Ok(accepted) => accepted,

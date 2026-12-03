@@ -20,9 +20,21 @@ struct MergeWhenReadyControl: View {
 
     var isRequesting = false
     var style: Style = .compact
+    /// Work item and surface named in the merge-request diagnostics log.
+    /// A press swallowed by `.disabled` while a request is in flight never
+    /// reaches the button action and so cannot be logged here.
+    var workItemID: String? = nil
+    var surface = "unknown"
     var onConfirm: () -> Void
 
     @State private var showConfirmation = false
+    @State private var dialogAnswered = false
+
+    private func record(_ event: String, _ extra: [String: Any] = [:]) {
+        var body: [String: Any] = ["work_item_id": workItemID ?? "", "surface": surface]
+        body.merge(extra) { _, new in new }
+        MergeRequestDiagnostics.record(event, body: body)
+    }
 
     var body: some View {
         Group {
@@ -37,6 +49,13 @@ struct MergeWhenReadyControl: View {
             }
         }
         .disabled(isRequesting)
+        .onChange(of: showConfirmation) { _, presented in
+            if presented {
+                record("confirmation_shown", ["dialog": "merge_when_ready"])
+            } else if !dialogAnswered {
+                record("confirmation_dismissed", ["dialog": "merge_when_ready"])
+            }
+        }
         .help(isRequesting ? "Requesting merge…" : "Merge When Ready: enqueue this PR for merging once all required checks pass")
         // Always-attached: confirmationDialog needs false→true while
         // installed; mount-with-true is a known intermittent failure.
@@ -46,9 +65,14 @@ struct MergeWhenReadyControl: View {
             titleVisibility: .visible
         ) {
             Button("Confirm Merge When Ready") {
+                dialogAnswered = true
+                record("confirmation_answer", ["dialog": "merge_when_ready", "answer": "confirm"])
                 onConfirm()
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                dialogAnswered = true
+                record("confirmation_answer", ["dialog": "merge_when_ready", "answer": "cancel"])
+            }
         } message: {
             Text("This will queue the PR for merging once all required checks pass. This action cannot be undone.")
         }
@@ -56,6 +80,8 @@ struct MergeWhenReadyControl: View {
 
     private var button: some View {
         Button {
+            dialogAnswered = false
+            record("button_clicked")
             showConfirmation = true
         } label: {
             if style == .compact {

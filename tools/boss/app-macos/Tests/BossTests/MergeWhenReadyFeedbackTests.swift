@@ -265,6 +265,17 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         XCTAssertGreaterThan(hosting.fittingSize.height, 0)
     }
 
+    /// The control carries the work item and surface it logs under, and still
+    /// renders when it is given them.
+    @MainActor
+    func testMergeWhenReadyControlWithDiagnosticsIdentityHostsAndRenders() {
+        let view = MergeWhenReadyControl(workItemID: "item-1", surface: "board_card", onConfirm: {})
+        let hosting = NSHostingView(rootView: view)
+        hosting.frame = NSRect(x: 0, y: 0, width: 60, height: 30)
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(hosting.fittingSize.width, 0)
+    }
+
     func testConfirmationAlertListsHumanStatusWithoutIdPrefix() {
         let confirmation = ChatViewModel.MergeRevisionConfirmation(
             workItemID: "root",

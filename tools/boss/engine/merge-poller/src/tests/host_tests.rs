@@ -587,3 +587,51 @@ async fn a_parked_row_with_red_ci_gets_no_ci_fix_revision_until_unparked() {
     );
     assert_eq!(db.list_ci_remediations(None, &[], Some(&chore), None).unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn a_conflicting_probe_records_the_wait_for_conflict_resolution_durably() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("boss.db");
+    let pr = "https://github.com/foo/bar/pull/7111";
+    let chore = {
+        let db = WorkDb::open(path.clone()).unwrap();
+        let (_product, chore) = make_chore_in_review(&db, "C-conflict-deferral", pr);
+        assert!(db.start_merge_conflict_resolution(&chore, pr, "main").unwrap());
+        let probe = StubProbe::new();
+        probe.set_with_base_head(
+            pr,
+            PrLifecycleState::Open(OpenPrStatus::conflict_only()),
+            "base-1",
+            "head-1",
+        );
+        let publisher = Arc::new(RecordingPublisher::default());
+        let host = RecordingHost::default();
+
+        run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, Some(&host)).await;
+        // A second pass with the same state must not repeat the event.
+        run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, Some(&host)).await;
+        assert!(
+            host.resumes.lock().unwrap().is_empty(),
+            "a conflicting probe never resumes the merge"
+        );
+        chore
+    };
+
+    let reopened = WorkDb::open(path.clone()).unwrap();
+    let deferrals: Vec<_> = reopened
+        .list_task_field_audit(&chore)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.property == "merge_intent")
+        .filter(|row| {
+            row.new_value
+                .as_deref()
+                .is_some_and(|value| value.contains("\"deferred\""))
+        })
+        .collect();
+    assert_eq!(deferrals.len(), 1, "{deferrals:?}");
+    assert_eq!(
+        deferrals[0].reason_code.as_deref(),
+        Some("waiting_for_conflict_resolution")
+    );
+}

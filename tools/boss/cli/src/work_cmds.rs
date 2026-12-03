@@ -1619,7 +1619,13 @@ pub(crate) async fn run_show_leaf(
         // reason code and code path (and calling process) behind it.
         map.insert(
             "field_audit".to_owned(),
-            serde_json::to_value(&field_audit).map_err(CliError::internal)?,
+            serde_json::to_value(
+                field_audit
+                    .iter()
+                    .filter(|row| row.property != "merge_intent")
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(CliError::internal)?,
         );
     } else {
         return Err(CliError::internal(anyhow::anyhow!("task JSON was not an object")));

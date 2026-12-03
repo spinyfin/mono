@@ -486,7 +486,12 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
         .execute_matching_head(&pr_url, expected_head_sha)
         .await;
     if let Err(err) = &result {
-        work_db.observe_merge_lifecycle(&work_item_id, "attempt_failed", &format!("{err:#}"));
+        work_db.observe_merge_lifecycle_detail(
+            &work_item_id,
+            "attempt_failed",
+            "direct_merge_error",
+            Some(&format!("{err:#}")),
+        );
     }
     match result {
         Ok(success) => {
@@ -1129,7 +1134,12 @@ pub(super) async fn handle_trunk_queue_merge(
                 }
             }
             Err(err) => {
-                work_db.observe_merge_lifecycle(&work_item_id, "attempt_failed", &format!("{err:#}"));
+                work_db.observe_merge_lifecycle_detail(
+                    &work_item_id,
+                    "attempt_failed",
+                    "trunk_submit_error",
+                    Some(&format!("{err:#}")),
+                );
                 // Loud, no fallback to `gh pr merge`: no intent row
                 // survives a failed submission.
                 tracing::warn!(

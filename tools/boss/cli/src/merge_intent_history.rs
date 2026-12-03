@@ -2,12 +2,20 @@
 use boss_protocol::{Task, TaskFieldAuditRow};
 use serde_json::{Value, json};
 
+/// Ledger and intent times are stored as Unix epoch seconds; output is ISO-8601 UTC.
+fn iso8601(stored: &str) -> String {
+    stored
+        .parse::<i64>()
+        .map(boss_engine_utils::iso8601::format_epoch_iso8601)
+        .unwrap_or_else(|_| stored.to_owned())
+}
+
 pub(crate) fn history(rows: &[TaskFieldAuditRow]) -> Vec<Value> {
     rows.iter()
         .filter(|row| row.property == "merge_intent")
         .filter_map(|row| {
             let mut event: Value = serde_json::from_str(row.new_value.as_deref()?).ok()?;
-            event["timestamp"] = json!(row.changed_at);
+            event["timestamp"] = json!(iso8601(&row.changed_at));
             event["actor"] = json!(row.actor);
             event["code_path"] = json!(row.basis);
             event["reason"] = json!(row.reason_code);
@@ -38,7 +46,7 @@ pub(crate) fn state(task: &Task, history: &[Value]) -> Value {
     });
     json!({
         "state": if active.is_some() { "pending" } else { "none" },
-        "since": active.map(|intent| &intent.requested_at),
+        "since": active.map(|intent| iso8601(&intent.requested_at)),
         "waiting_on": waiting_on,
     })
 }

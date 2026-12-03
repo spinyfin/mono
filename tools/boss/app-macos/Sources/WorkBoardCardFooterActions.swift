@@ -13,6 +13,7 @@ struct WorkBoardCardFooterActions: View, @MainActor Equatable {
     var onOpenDesignDoc: (() -> Void)? = nil
     var onOpenAttachments: (() -> Void)? = nil
     var onOpenTerminal: (() -> Void)? = nil
+    var mergeWorkItemID: String? = nil
     var onMergeWhenReady: (() -> Void)? = nil
     var isRequestingMerge = false
     var onOpenReviewGuide: (() -> Void)? = nil
@@ -111,7 +112,12 @@ struct WorkBoardCardFooterActions: View, @MainActor Equatable {
                     )
                 }
                 if slice.showsMergeWhenReady {
-                    MergeWhenReadyControl(isRequesting: isRequestingMerge, onConfirm: { onMergeWhenReady?() })
+                    MergeWhenReadyControl(
+                        isRequesting: isRequestingMerge,
+                        workItemID: mergeWorkItemID,
+                        surface: "board_card",
+                        onConfirm: { onMergeWhenReady?() }
+                    )
                 }
                 if slice.showsDeferredScopeBadge {
                     DeferredScopeCardBadge(

@@ -160,7 +160,12 @@ async fn resume(
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", "waiting_checks_passed");
     let result = executor.execute_matching_head(&candidate.pr_url, Some(head)).await;
     if let Err(err) = &result {
-        db.observe_merge_lifecycle(&candidate.work_item_id, "attempt_failed", &format!("{err:#}"));
+        db.observe_merge_lifecycle_detail(
+            &candidate.work_item_id,
+            "attempt_failed",
+            "direct_merge_error",
+            Some(&format!("{err:#}")),
+        );
     }
     match result {
         Ok(success) => {

@@ -629,13 +629,20 @@ async fn trunk_queue_merge_auth_failure_is_loud_with_no_fallback() {
         ["requested", "attempt_recorded", "merge_attempted", "attempt_failed"]
     );
     let rows = state.work_db.list_task_field_audit(&work_item_id).unwrap();
-    assert!(rows.iter().any(|row| {
-        row.property == "merge_intent"
-            && row
-                .reason_code
-                .as_deref()
-                .is_some_and(|reason| reason.contains("401") || reason.contains("auth"))
-    }));
+    let failed = rows
+        .iter()
+        .find(|row| {
+            row.property == "merge_intent" && row.new_value.as_deref().is_some_and(|v| v.contains("attempt_failed"))
+        })
+        .expect("the failed submission is in the history");
+    assert_eq!(failed.reason_code.as_deref(), Some("trunk_submit_error"));
+    assert!(
+        failed
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("401") || detail.contains("auth")),
+        "{failed:?}"
+    );
 }
 
 /// A `TrunkTokenProvider` that always reports "no token configured" —

@@ -527,6 +527,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onOpenDesignDoc: onOpenDesignDoc,
                 onOpenAttachments: onOpenAttachments,
                 onOpenTerminal: onOpenTerminal,
+                mergeWorkItemID: snapshot.id,
                 onMergeWhenReady: onMergeWhenReady,
                 isRequestingMerge: isRequestingMerge,
                 onOpenReviewGuide: onOpenReviewGuide,

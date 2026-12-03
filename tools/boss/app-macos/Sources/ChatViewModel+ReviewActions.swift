@@ -43,7 +43,7 @@ extension ChatViewModel {
     /// `origin` is the window whose merge control was used, so the
     /// open-revision confirmation can present on that window.
     func mergeWhenReady(for task: WorkTask, origin: MergeRevisionConfirmationOrigin = .board) {
-        MergeRequestDiagnostics.record("clicked", body: ["work_item_id": task.id, "origin": String(describing: origin)])
+        MergeRequestDiagnostics.record("request_started", body: ["work_item_id": task.id, "origin": String(describing: origin)])
         guard let prURL = task.prURL, !prURL.isEmpty else {
             MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": task.id, "reason": "no_pr"])
             return
@@ -115,7 +115,7 @@ extension ChatViewModel {
     /// `workItemID` is not the currently pending confirmation — a stale
     /// click from another window must not confirm a different task.
     func confirmMergeRevision(workItemID: String) {
-        MergeRequestDiagnostics.record("confirmation_answer", body: ["work_item_id": workItemID, "answer": "confirm", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID])
+        MergeRequestDiagnostics.record("confirmation_answer", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "confirm", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID])
         guard let confirmation = pendingMergeRevisionConfirmation,
               confirmation.workItemID == workItemID else { return }
         pendingMergeRevisionConfirmation = nil
@@ -137,7 +137,7 @@ extension ChatViewModel {
     /// guard so a fresh attempt can be made later. Ignored when
     /// `workItemID` is not the currently pending confirmation.
     func cancelMergeRevisionConfirmation(workItemID: String) {
-        MergeRequestDiagnostics.record("confirmation_answer", body: ["work_item_id": workItemID, "answer": "cancel", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID])
+        MergeRequestDiagnostics.record("confirmation_answer", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "cancel", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID])
         guard let confirmation = pendingMergeRevisionConfirmation,
               confirmation.workItemID == workItemID else { return }
         pendingMergeRevisionConfirmation = nil
