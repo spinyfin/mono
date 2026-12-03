@@ -886,6 +886,34 @@ fn ci_fix_run_metrics_and_next_ci_green_are_read_up_to_merge() {
 }
 
 #[test]
+fn ci_fix_tokens_normalise_codex_cache_reads_once() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, _) = family(&db, &product, "mixed drivers", Some(ALPHA_TREATED));
+    for driver in ["codex", "claude"] {
+        let rev = make_revision(&db, &product, &root.id, driver);
+        sql(
+            &db,
+            "UPDATE tasks SET created_via = ?2 WHERE id = ?1",
+            params![rev.id, format!("{CREATED_VIA_CI_FIX_PREFIX}{driver}")],
+        );
+        let exec = create_ready_chore_execution(&db, &rev.id);
+        launch(&db, &exec, driver, Some(ALPHA_TREATED));
+        add_run(&db, &exec, 21, Some(100000));
+        sql(
+            &db,
+            "UPDATE work_runs SET input_tokens = 100000, output_tokens = 5000,
+            cache_creation_tokens = 0, cache_read_tokens = 80000 WHERE execution_id = ?1",
+            [&exec.id],
+        );
+    }
+    let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
+    let mut tokens = records[0].ci_fix_run_tokens.clone();
+    tokens.sort();
+    assert_eq!(tokens, vec![105000, 185000]);
+}
+
+#[test]
 fn treated_fallbacks_are_counted_from_launched_revision_attempts() {
     let (_dir, db) = open_db();
     let product = create_product(&db);

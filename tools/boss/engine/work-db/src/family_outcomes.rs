@@ -286,7 +286,8 @@ impl WorkDb {
     ) -> Result<Vec<FamilyOutcomeRecord>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-        let mut records = read_family_outcomes(&tx, experiment, since_epoch_s, until_epoch_s)?;
+        let mut ci_runs = HashMap::new();
+        let mut records = read_family_outcomes(&tx, experiment, since_epoch_s, until_epoch_s, &mut ci_runs)?;
         let roots: Vec<_> = records.iter().map(|f| f.family_root.as_str()).collect();
         let mut repair_totals = crate::ci_repair_outcomes::read_totals_for_roots(&tx, &roots)?;
         let ids = query_ensure::id_array(&roots);
@@ -320,6 +321,25 @@ impl WorkDb {
         }
         tx.commit()?;
         drop(conn);
+        for family in &mut records {
+            let mut runs = ci_runs.remove(&family.family_root).unwrap_or_default();
+            self.resolve_cost_record_drivers(&mut runs);
+            family.ci_fix_run_tokens = runs
+                .iter()
+                .filter_map(|run| {
+                    let tokens = boss_usage_report::normalise_run_tokens(
+                        run.driver.as_deref(),
+                        boss_usage_report::RunTokens {
+                            input: run.input_tokens,
+                            output: run.output_tokens,
+                            cache_creation: run.cache_creation_tokens,
+                            cache_read: run.cache_read_tokens,
+                        },
+                    );
+                    tokens.is_measured().then(|| tokens.known_total())
+                })
+                .collect();
+        }
         let counts: Vec<_> = records
             .iter()
             .map(|family| (family.runs.len(), family.post_merge_runs.len()))
@@ -360,6 +380,7 @@ pub(crate) fn read_family_outcomes(
     experiment: Option<&str>,
     since_epoch_s: Option<i64>,
     until_epoch_s: Option<i64>,
+    ci_runs: &mut CiFixRunMetrics,
 ) -> Result<Vec<FamilyOutcomeRecord>> {
     let families: Vec<LedgerFamily> = conn
         .prepare(
@@ -372,7 +393,7 @@ pub(crate) fn read_family_outcomes(
         )?
         .query_map(params![since_epoch_s, until_epoch_s], map_ledger_family)?
         .collect::<rusqlite::Result<_>>()?;
-    read_family_outcomes_for_ledger(conn, families, experiment, true)
+    read_family_outcomes_for_ledger(conn, families, experiment, true, ci_runs)
 }
 
 /// Read family outcomes for a specific set of `roots`, optionally skipping
@@ -396,7 +417,7 @@ pub(crate) fn read_family_outcomes_for_roots(
         )?
         .query_map([&ids], map_ledger_family)?
         .collect::<rusqlite::Result<_>>()?;
-    read_family_outcomes_for_ledger(conn, families, None, include_runs)
+    read_family_outcomes_for_ledger(conn, families, None, include_runs, &mut HashMap::new())
 }
 
 fn read_family_outcomes_for_ledger(
@@ -404,6 +425,7 @@ fn read_family_outcomes_for_ledger(
     families: Vec<LedgerFamily>,
     experiment: Option<&str>,
     include_runs: bool,
+    ci_runs: &mut CiFixRunMetrics,
 ) -> Result<Vec<FamilyOutcomeRecord>> {
     if families.is_empty() {
         return Ok(Vec::new());
@@ -440,9 +462,7 @@ fn read_family_outcomes_for_ledger(
         mut runs,
         mut post_merge_runs,
         mut run_experiment_matches,
-        mut ci_fix_run_metrics,
     ) = (
-        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
@@ -547,7 +567,7 @@ fn read_family_outcomes_for_ledger(
             post_merge_runs = loaded.post_merge_runs;
             run_experiment_matches = loaded.run_experiment_matches;
         }
-        ci_fix_run_metrics = read_ci_fix_run_metrics(conn, &ids, &ci_fix_pattern)?;
+        *ci_runs = read_ci_fix_run_metrics(conn, &ids, &ci_fix_pattern)?;
     }
 
     Ok(families
@@ -558,7 +578,6 @@ fn read_family_outcomes_for_ledger(
             let merged_at_epoch_s = family.merged_at.as_deref().and_then(|s| s.parse::<i64>().ok());
             let ci_fix_loops =
                 ci_fix_revisions.remove(&root).unwrap_or(0) + ci_remediation_execs.remove(&root).unwrap_or(0);
-            let (ci_fix_run_tokens, ci_fix_run_wall_ms) = ci_fix_run_metrics.remove(&root).unwrap_or_default();
             FamilyOutcomeRecord::builder()
                 .family_root(&root)
                 .maybe_opened_at_epoch_s(family.opened_at_epoch_s)
@@ -576,8 +595,6 @@ fn read_family_outcomes_for_ledger(
                 .runs(runs.remove(&root).unwrap_or_default())
                 .post_merge_runs(post_merge_runs.remove(&root).unwrap_or_default())
                 .run_experiment_matches(run_experiment_matches.remove(&root).unwrap_or_default())
-                .ci_fix_run_tokens(ci_fix_run_tokens)
-                .ci_fix_run_wall_ms(ci_fix_run_wall_ms)
                 .build()
         })
         .collect())
@@ -765,28 +782,27 @@ fn read_family_runs(conn: &Connection, ids: &str, include_open_and_post_merge: b
     })
 }
 
-/// Per-family CI-fix run token totals and wall-clock milliseconds.
-type CiFixRunMetrics = HashMap<String, (Vec<i64>, Vec<i64>)>;
+/// Stored CI-fix runs partitioned by family for driver resolution after releasing the connection.
+type CiFixRunMetrics = HashMap<String, Vec<CostRunRecord>>;
 
-/// Measured token totals and wall-clock milliseconds of CI-fix revision runs
+/// Stored cost records of CI-fix revision runs
 /// and `ci_remediation` executions, up to merge (or now for an open PR).
 fn read_ci_fix_run_metrics(conn: &Connection, ids: &str, ci_fix_pattern: &str) -> Result<CiFixRunMetrics> {
     let mut metrics: CiFixRunMetrics = HashMap::new();
     let queries = [
         format!(
-            "{} SELECT roots.cycle_root_id, wr.input_tokens, wr.output_tokens,
-                    wr.cache_creation_tokens, wr.cache_read_tokens, NULL
+            "{} SELECT {columns}, roots.cycle_root_id AS family_root
              FROM roots
              JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
              JOIN tasks t ON t.id = roots.task_id AND t.kind = 'revision' AND t.created_via LIKE ?2
              JOIN work_executions e ON e.work_item_id = t.id
              JOIN work_runs wr ON wr.execution_id = e.id
              WHERE {LAUNCHED} AND {BEFORE_MERGE}",
-            family_cte_of_bound_roots()
+            family_cte_of_bound_roots(),
+            columns = COST_RECORD_COLUMNS.replace("we.", "e.")
         ),
         format!(
-            "{} SELECT roots.cycle_root_id, wr.input_tokens, wr.output_tokens,
-                    wr.cache_creation_tokens, wr.cache_read_tokens, NULL
+            "{} SELECT {columns}, roots.cycle_root_id AS family_root
              FROM roots
              JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
              JOIN tasks t ON t.id = roots.task_id
@@ -795,32 +811,19 @@ fn read_ci_fix_run_metrics(conn: &Connection, ids: &str, ci_fix_pattern: &str) -
              WHERE e.kind = 'ci_remediation'
                AND NOT (t.kind = 'revision' AND COALESCE(t.created_via, '') LIKE ?2)
                AND {LAUNCHED} AND {BEFORE_MERGE}",
-            family_cte_of_bound_roots()
+            family_cte_of_bound_roots(),
+            columns = COST_RECORD_COLUMNS.replace("we.", "e.")
         ),
     ];
     for sql in queries {
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![ids, ci_fix_pattern], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            ))
-        })?;
-        for row in rows {
-            let (root, input, output, cache_write, cache_read, wall_ms) = row?;
-            let entry = metrics.entry(root).or_default();
-            if input.is_some() || output.is_some() || cache_write.is_some() || cache_read.is_some() {
-                entry.0.push(
-                    input.unwrap_or(0) + output.unwrap_or(0) + cache_write.unwrap_or(0) + cache_read.unwrap_or(0),
-                );
-            }
-            if let Some(ms) = wall_ms {
-                entry.1.push(ms);
-            }
+        let rows = stmt
+            .query_map(params![ids, ci_fix_pattern], |row| {
+                Ok((row.get::<_, String>("family_root")?, map_cost_run_record(row)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (root, run) in rows {
+            metrics.entry(root).or_default().push(run);
         }
     }
     Ok(metrics)
