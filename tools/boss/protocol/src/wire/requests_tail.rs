@@ -516,6 +516,14 @@ macro_rules! remaining_requests {
                 scope: Option<DispatchPauseScope>,
             },
 
+            /// Set, disable, or reset the per-driver short-window concurrency-pacing
+            /// override. Replies with [`crate::FrontendEvent::DriverTrafficSplitResult`].
+            SetDriverPacingOverride {
+                driver: String,
+                #[serde(default)]
+                override_mode: crate::types::DriverPacingOverride,
+            },
+
             /// Set the driver traffic split: how eligible `standard`-reasoning
             /// implementation work (`task_implementation`, `chore_implementation`,
             /// `revision_implementation`) is allocated across six shares for the

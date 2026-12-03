@@ -59,6 +59,7 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
             exclusions: vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
             all_unavailable: false,
             kiro_concurrency: None,
+            pacing: Vec::new(),
         },
     };
     let v = serde_json::to_value(&event).unwrap();

@@ -246,15 +246,20 @@ impl ServerState {
         let Some(wheel) = self.timer_wheel.get() else {
             return;
         };
-        match availability
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let blocked_until = availability
             .blocked
             .iter()
             .filter(|block| !block.credentials)
-            .map(|block| block.until_epoch_s)
-            .min()
-        {
+            .map(|block| block.until_epoch_s);
+        let pacing_until = availability
+            .pacing
+            .iter()
+            .filter(|p| p.cap == Some(0))
+            .filter_map(|p| p.resume_at_epoch_s.or(p.resets_at_epoch_s))
+            .filter(|until| *until > now);
+        match blocked_until.chain(pacing_until).min() {
             Some(until) => {
-                let now = boss_engine_utils::epoch_time::now_epoch_secs();
                 let delay = Duration::from_secs(u64::try_from(until.saturating_sub(now).max(0)).unwrap_or(0));
                 wheel.schedule_after(RESET_DEADLINE_ID, delay);
             }

@@ -999,6 +999,7 @@ pub(super) async fn handle_get_driver_quota_usage(ctx: Dispatch, req: FrontendRe
             return;
         }
     }
+    snapshot = with_driver_pacing(&work_db, snapshot);
     send_response(&sink, &request_id, FrontendEvent::DriverQuotaUsageResult { snapshot });
     if lookup.should_probe {
         let quota = Arc::clone(&server_state.driver_quota);
@@ -1013,6 +1014,7 @@ pub(super) async fn handle_get_driver_quota_usage(ctx: Dispatch, req: FrontendRe
             let snapshot = quota
                 .snapshot_driver_with_progress(refresh, driver.as_deref(), move |snapshot| {
                     apply_quota_availability(&progress_state, &snapshot);
+                    let snapshot = with_driver_pacing(&progress_state.work_db, snapshot);
                     send_push(&progress_sink, FrontendEvent::DriverQuotaUsageResult { snapshot });
                 })
                 .await;
@@ -1031,9 +1033,20 @@ pub(super) async fn handle_get_driver_quota_usage(ctx: Dispatch, req: FrontendRe
                     return;
                 }
             }
+            snapshot = with_driver_pacing(&work_db, snapshot);
             send_push(&sink, FrontendEvent::DriverQuotaUsageResult { snapshot });
         });
     }
+}
+
+
+fn with_driver_pacing(
+    work_db: &boss_work_db::WorkDb,
+    mut snapshot: boss_protocol::DriverQuotaSnapshot,
+) -> boss_protocol::DriverQuotaSnapshot {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    snapshot.pacing = work_db.driver_pacing_snapshot(now).unwrap_or_default();
+    snapshot
 }
 
 pub(super) fn apply_quota_availability(server_state: &Arc<ServerState>, snapshot: &boss_protocol::DriverQuotaSnapshot) {
@@ -1245,6 +1258,32 @@ async fn reply_review_drivers(ctx: Dispatch, proposed: ReviewDrivers, result: an
         }
         Err(err) => {
             log_review_drivers(&proposed, Some(&err));
+            send_work_error(&sink, &request_id, err);
+        }
+    }
+}
+
+
+pub(super) async fn handle_set_driver_pacing_override(ctx: Dispatch, req: FrontendRequest) {
+    let Dispatch {
+        server_state,
+        work_db,
+        sink,
+        request_id,
+        ..
+    } = ctx;
+    let FrontendRequest::SetDriverPacingOverride { driver, override_mode } = req else {
+        unreachable!()
+    };
+    match work_db.set_driver_pacing_override(&driver, override_mode) {
+        Ok(_) => {
+            tracing::info!(%driver, ?override_mode, "driver_pacing: override updated");
+            server_state.execution_coordinator.kick();
+            server_state.publish_driver_availability_if_changed().await;
+            send_response(&sink, &request_id, server_state.traffic_split_event());
+        }
+        Err(err) => {
+            tracing::warn!(%driver, ?override_mode, %err, "driver_pacing: override rejected");
             send_work_error(&sink, &request_id, err);
         }
     }

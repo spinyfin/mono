@@ -419,6 +419,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| engine_meta::handle_set_dispatch_concurrency(ctx, r))
         }
         r @ FrontendRequest::SetDispatchPaused { .. } => on_heap(|| engine_meta::handle_set_dispatch_paused(ctx, r)),
+        r @ FrontendRequest::SetDriverPacingOverride { .. } => {
+            on_heap(|| engine_meta::handle_set_driver_pacing_override(ctx, r))
+        }
         r @ FrontendRequest::SetDriverTrafficSplit { .. } => {
             on_heap(|| engine_meta::handle_set_driver_traffic_split(ctx, r))
         }
