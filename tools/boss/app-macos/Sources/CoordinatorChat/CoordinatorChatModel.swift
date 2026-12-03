@@ -197,6 +197,7 @@ struct CoordinatorChatToolCallItem: Equatable, Sendable {
     let output: String?
     let parentToolCallId: String?
     let toolName: String?
+    var agentSessionId: String? = nil
 }
 
 /// Semantic category of a permission option.
@@ -310,6 +311,7 @@ enum CoordinatorChatItemKind: Equatable, Sendable {
     case message(CoordinatorChatMessageItem)
     case thought(CoordinatorChatThoughtItem)
     case toolCall(CoordinatorChatToolCallItem)
+    case agent(CoordinatorChatAgentItem)
     case permissionRequest(CoordinatorChatPermissionRequestItem)
     case turnBoundary(CoordinatorChatTurnBoundaryItem)
     case notice(CoordinatorChatNoticeItem)
@@ -495,8 +497,10 @@ final class CoordinatorChatModel: ObservableObject {
     /// internal telemetry (surfaced in the status footer via `state.usage`)
     /// and must not appear as transcript rows.
     var transcriptItems: [CoordinatorChatItem] {
-        items.filter { item in
+        let agentIds = Set(items.compactMap { $0.agent?.sessionId })
+        return items.filter { item in
             if case .usage = item.kind { return false }
+            if let owner = item.owningAgentId, agentIds.contains(owner) { return false }
             return true
         }
     }
@@ -788,7 +792,8 @@ final class CoordinatorChatModel: ObservableObject {
             connectionState: connectionState,
             isConnected: isConnected,
             queuedCount: sendLedger.queuedCount,
-            isStopPending: isStopPending
+            isStopPending: isStopPending,
+            runningAgentCount: runningAgentCount
         )
     }
 

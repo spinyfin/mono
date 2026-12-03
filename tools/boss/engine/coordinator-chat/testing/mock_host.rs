@@ -289,7 +289,7 @@ async fn serve(stream: tokio::net::UnixStream, shared: &Shared) {
                     "agentInfo": { "name": "claude-agent-acp", "version": "0.110.0" },
                     "_meta": { "jetbrains": { "air": {
                         "version": 1,
-                        "capabilities": ["backgroundSubagents", "asyncTasks"]
+                        "capabilities": ["backgroundSubagents", "asyncTasks", "nativeSubagentSessions"]
                     } } }
                 }
             })),

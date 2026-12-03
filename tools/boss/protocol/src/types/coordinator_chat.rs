@@ -124,6 +124,7 @@ pub enum CoordinatorChatItemKind {
     Message(CoordinatorChatMessageItem),
     Thought(CoordinatorChatThoughtItem),
     ToolCall(CoordinatorChatToolCallItem),
+    Agent(CoordinatorChatAgentItem),
     PermissionRequest(CoordinatorChatPermissionRequestItem),
     TurnBoundary(CoordinatorChatTurnBoundaryItem),
     Notice(CoordinatorChatNoticeItem),
@@ -317,6 +318,8 @@ pub struct CoordinatorChatToolCallItem {
     pub parent_tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
 }
 
 /// Broad category of a tool invocation for icon and row treatment.
@@ -390,6 +393,33 @@ pub struct CoordinatorChatUsage {
     pub cost_currency: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+}
+
+/// A native child session, updated in place by the adapter's lifecycle events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorChatAgentItem {
+    pub session_id: String,
+    pub name: String,
+    pub status: CoordinatorChatAgentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_ts_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_activity: Option<String>,
+}
+
+/// Lifecycle status; Unknown covers non-terminal or unrecognised adapter states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinatorChatAgentStatus {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+    #[serde(other)]
+    Unknown,
 }
 
 #[cfg(test)]

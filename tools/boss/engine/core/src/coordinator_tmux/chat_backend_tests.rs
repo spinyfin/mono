@@ -215,7 +215,7 @@ fn happy_acp_responder(request: &Value, replies: &mut Vec<Value>) {
                         "jetbrains": {
                             "air": {
                                 "version": 1,
-                                "capabilities": ["asyncTasks", "backgroundSubagents"],
+                                "capabilities": ["asyncTasks", "backgroundSubagents", "nativeSubagentSessions"],
                             }
                         }
                     }
@@ -531,7 +531,7 @@ fn semver_parsing_and_initialize_validation_enforce_min_version_and_air_capabili
     let valid = json!({
         "protocolVersion": 1,
         "agentInfo": {"name": "@agentclientprotocol/claude-agent-acp", "version": "0.110.0"},
-        "_meta": {"jetbrains": {"air": {"version": 1, "capabilities": ["backgroundSubagents", "asyncTasks"]}}}
+        "_meta": {"jetbrains": {"air": {"version": 1, "capabilities": ["backgroundSubagents", "asyncTasks", "nativeSubagentSessions"]}}}
     });
     let info = validate_initialize_result(&valid).unwrap();
     assert_eq!(info.agent_version, "0.110.0");
@@ -539,7 +539,7 @@ fn semver_parsing_and_initialize_validation_enforce_min_version_and_air_capabili
     let too_old = json!({
         "protocolVersion": 1,
         "agentInfo": {"name": "adapter", "version": "0.109.9"},
-        "_meta": {"jetbrains": {"air": {"version": 1, "capabilities": ["backgroundSubagents", "asyncTasks"]}}}
+        "_meta": {"jetbrains": {"air": {"version": 1, "capabilities": ["backgroundSubagents", "asyncTasks", "nativeSubagentSessions"]}}}
     });
     let err = validate_initialize_result(&too_old).unwrap_err();
     assert!(err.to_string().contains("0.110.0"), "{err:#}");
@@ -572,7 +572,7 @@ fn initialize_and_session_new_requests_match_spike_wire_contract() {
     );
     assert_eq!(
         init["params"]["clientCapabilities"]["_meta"]["jetbrains"]["air"]["capabilities"],
-        json!(["backgroundSubagents", "asyncTasks"])
+        json!(["backgroundSubagents", "asyncTasks", "nativeSubagentSessions"])
     );
 
     let new_req = build_session_new_request(2, Path::new("/tmp/boss-session"), None).unwrap();

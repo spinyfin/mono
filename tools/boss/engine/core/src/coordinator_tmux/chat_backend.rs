@@ -43,7 +43,7 @@ pub const MIN_ADAPTER_VERSION: (u64, u64, u64) = (0, 110, 0);
 
 /// JetBrains Air extension capabilities required from the ACP adapter so
 /// background subagents and async tasks do not hold turns open indefinitely.
-pub const REQUIRED_AIR_CAPABILITIES: &[&str] = &["backgroundSubagents", "asyncTasks"];
+pub const REQUIRED_AIR_CAPABILITIES: &[&str] = &["backgroundSubagents", "asyncTasks", "nativeSubagentSessions"];
 
 /// Bundled adapter binary selected when
 /// [`COORDINATOR_ACP_ADAPTER_CMD_ENV`] is unset.
@@ -663,7 +663,7 @@ pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
 
 /// Build the `initialize` JSON-RPC request (`id: 1`): protocol v1, no `fs`, no
 /// `terminal`, JetBrains Air v1 extension requesting `backgroundSubagents` and
-/// `asyncTasks`.
+/// `asyncTasks`, plus `nativeSubagentSessions` for attributed child lifecycle events.
 pub fn build_initialize_request(id: i64) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -695,7 +695,7 @@ pub fn build_initialize_request(id: i64) -> Value {
 }
 
 /// Validate the `initialize` response: protocol version 1, adapter version
-/// `>= 0.110.0`, and both required Air extension capabilities advertised.
+/// `>= 0.110.0`, and the required Air extension capabilities advertised.
 pub fn validate_initialize_result(result: &Value) -> Result<InitializedAdapterInfo> {
     let protocol_version = result
         .get("protocolVersion")

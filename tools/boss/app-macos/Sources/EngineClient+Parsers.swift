@@ -1041,6 +1041,16 @@ extension EngineClient {
         case "thought":
             guard let text = payload["text"] as? String else { return nil }
             return .thought(CoordinatorChatThoughtItem(text: text))
+        case "agent":
+            guard let sessionId = payload["session_id"] as? String,
+                  let name = payload["name"] as? String else { return nil }
+            return .agent(CoordinatorChatAgentItem(
+                sessionId: sessionId, name: name,
+                status: CoordinatorChatAgentStatus(rawValue: payload["status"] as? String ?? "") ?? .unknown,
+                parentSessionId: payload["parent_session_id"] as? String,
+                endedTsMs: parseCoordinatorUInt64(payload["ended_ts_ms"]),
+                latestActivity: payload["latest_activity"] as? String
+            ))
         case "tool_call":
             guard let toolCallId = payload["tool_call_id"] as? String,
                   let title = payload["title"] as? String
@@ -1055,7 +1065,8 @@ extension EngineClient {
                 nonExecutionKind: payload["non_execution_kind"] as? String,
                 output: payload["output"] as? String,
                 parentToolCallId: payload["parent_tool_call_id"] as? String,
-                toolName: payload["tool_name"] as? String
+                toolName: payload["tool_name"] as? String,
+                agentSessionId: payload["agent_session_id"] as? String
             ))
         case "permission_request":
             guard let requestId = payload["request_id"] as? String,

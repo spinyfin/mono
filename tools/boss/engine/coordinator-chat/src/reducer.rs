@@ -8,6 +8,8 @@
 //! snapshot, and [`TurnQueue`] state. It runs identically on live traffic and
 //! on journal replay.
 
+mod agents;
+
 use std::collections::HashMap;
 use std::io::{self, BufRead};
 
@@ -563,10 +565,14 @@ impl ConversationReducer {
         };
         let tool_call_id = request.tool_call.tool_call_id.to_string();
         let is_child_permission = params
-            .pointer("/toolCall/_meta/claudeCode/parentToolUseId")
-            .or_else(|| params.pointer("/_meta/claudeCode/parentToolUseId"))
+            .get("sessionId")
             .and_then(Value::as_str)
-            .is_some()
+            .is_some_and(|id| self.is_child_session(id))
+            || params
+                .pointer("/toolCall/_meta/claudeCode/parentToolUseId")
+                .or_else(|| params.pointer("/_meta/claudeCode/parentToolUseId"))
+                .and_then(Value::as_str)
+                .is_some()
             || self
                 .items
                 .indices
@@ -846,6 +852,9 @@ impl ConversationReducer {
     }
 
     fn handle_session_update(&mut self, record: &WireRecord, params: &Value, delta: &mut ReduceDelta) {
+        if self.handle_agent_session_update(record, params, delta) {
+            return;
+        }
         let raw_update = params.get("update").unwrap_or(&Value::Null);
         match SessionNotification::parse_message("session/update", params) {
             Ok(notification) => self.handle_typed_session_update(record, &notification.update, raw_update, delta),
@@ -1083,7 +1092,7 @@ impl ConversationReducer {
         // A background child's call interleaves with the coordinator's own
         // streaming and does not end the open message. Finalizing here would
         // flush the redaction holdback raw and split one message in two.
-        if parent_tool_call_id.is_none() {
+        if parent_tool_call_id.is_none() && raw_update.pointer("/_meta/boss/agentSessionId").is_none() {
             self.flush_streams(record.seq, delta);
         }
 
@@ -1096,7 +1105,10 @@ impl ConversationReducer {
         // Spike finding: compaction arrives as a tool call carrying
         // `_meta.jetbrains.air.contextCompaction` (or `toolName: "compact"`),
         // not as one of the schema's compaction update kinds.
-        if is_compaction_tool_call(tool_name.as_deref(), meta) {
+        if is_compaction_tool_call(tool_name.as_deref(), meta)
+            && parent_tool_call_id.is_none()
+            && raw_update.pointer("/_meta/boss/agentSessionId").is_none()
+        {
             let notice = build_compaction_notice(
                 &self.redactor,
                 Some(call.title.as_str()),
@@ -1268,10 +1280,13 @@ impl ConversationReducer {
             .pointer("/claudeCode/parentToolUseId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        if parent_tool_call_id.is_none() {
+        if parent_tool_call_id.is_none() && raw_update.pointer("/_meta/boss/agentSessionId").is_none() {
             self.flush_streams(record.seq, delta);
         }
-        if is_compaction_tool_call(tool_name.as_deref(), meta) {
+        if is_compaction_tool_call(tool_name.as_deref(), meta)
+            && parent_tool_call_id.is_none()
+            && raw_update.pointer("/_meta/boss/agentSessionId").is_none()
+        {
             let notice = build_compaction_notice(
                 &self.redactor,
                 update.fields.title.as_deref(),

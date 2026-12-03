@@ -174,6 +174,7 @@ struct CoordinatorChatToolPresentation: Equatable, Sendable {
 /// its bounded input and output.
 struct CoordinatorChatToolRow: View {
     let tool: CoordinatorChatToolCallItem
+    var isNested: Bool? = nil
 
     @Environment(\.coordinatorChatDetailsStartExpanded) private var startsExpanded
     @State private var isExpanded = false
@@ -197,7 +198,7 @@ struct CoordinatorChatToolRow: View {
             .accessibilityLabel("\(model.title), \(model.kindLabel), \(model.statusLabel)")
 
             if isExpanded {
-                details(model)
+                CoordinatorChatToolDetails(model: model)
                     .padding(.top, 6)
             }
         }
@@ -212,7 +213,7 @@ struct CoordinatorChatToolRow: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(model.tone.color.opacity(model.tone == .neutral ? 0.16 : 0.30), lineWidth: 1)
         )
-        .padding(.leading, model.isNested ? 16 : 0)
+        .padding(.leading, (isNested ?? model.isNested) ? 16 : 0)
         .onAppear {
             if startsExpanded, model.isExpandable { isExpanded = true }
         }
@@ -254,9 +255,13 @@ struct CoordinatorChatToolRow: View {
                 .lineLimit(1)
         }
     }
+}
 
-    @ViewBuilder
-    private func details(_ model: CoordinatorChatToolPresentation) -> some View {
+/// Shared bounded launch and tool details, including failures before execution.
+struct CoordinatorChatToolDetails: View {
+    let model: CoordinatorChatToolPresentation
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let notRun = model.notRunLabel {
                 Text(notRun)
