@@ -651,7 +651,7 @@ async fn stale_reset_and_authorization_prompts_withdrawn_on_restart_while_other_
 }
 
 #[tokio::test]
-async fn prompt_change_nudge_on_chat_backend_requires_delivery_and_retries_after_timeout() {
+async fn prompt_change_nudge_on_chat_backend_is_queued_and_delivered_at_turn_boundary() {
     let temp = tempfile::tempdir().unwrap();
     let session_dir = temp.path().join("boss-session");
     std::fs::create_dir_all(&session_dir).unwrap();
@@ -688,8 +688,8 @@ async fn prompt_change_nudge_on_chat_backend_requires_delivery_and_retries_after
     let hash_v1 = super::super::hash_rendered_prompt(&session_dir).unwrap();
     db.set_metadata(super::super::PROMPT_NUDGE_HASH_KEY, &hash_v1).unwrap();
 
-    // Update CLAUDE.md while coordinator is mid-turn; adoption's nudge times out
-    // and withdraws, leaving hash at v1.
+    // Update CLAUDE.md while the coordinator is mid-turn: the nudge is queued
+    // durably, attach returns without waiting for the turn, and the hash advances.
     std::fs::write(session_dir.join("CLAUDE.md"), "prompt v2").unwrap();
     let tmux = stub_tmux("tok-nudge");
     let docs = Arc::new(boss_engine_design_docs::DesignDocsService::new(
@@ -702,60 +702,35 @@ async fn prompt_change_nudge_on_chat_backend_requires_delivery_and_retries_after
         .live_service(service.clone())
         .nudge_delivery_timeout(Duration::from_millis(120))
         .build();
-    let _outcome = ensure_for_attach_with_chat(
-        &CoordinatorSpawn::builder()
-            .work_db(&db)
-            .tmux(&tmux)
-            .create_tmux(&tmux)
-            .model("opus")
-            .working_directory(&session_dir)
-            .version_probe(&NoneProbe)
-            .design_docs(&docs)
-            .backend(CoordinatorBackend::Chat)
-            .chat(&chat_ctx)
-            .build(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
+    let spawn = CoordinatorSpawn::builder()
+        .work_db(&db)
+        .tmux(&tmux)
+        .create_tmux(&tmux)
+        .model("opus")
+        .working_directory(&session_dir)
+        .version_probe(&NoneProbe)
+        .design_docs(&docs)
+        .backend(CoordinatorBackend::Chat)
+        .chat(&chat_ctx)
+        .build();
+    let attach = ensure_for_attach_with_chat(&spawn);
+    tokio::time::timeout(Duration::from_secs(5), attach)
+        .await
+        .expect("attach must not wait on the mid-turn coordinator")
+        .unwrap();
+    assert_ne!(
         db.get_metadata(super::super::PROMPT_NUDGE_HASH_KEY).unwrap(),
         Some(hash_v1),
-        "timed-out chat nudge must leave PROMPT_NUDGE_HASH_KEY unadvanced"
+        "queued nudge must advance PROMPT_NUDGE_HASH_KEY"
     );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(host.sent_prompts().len(), 1, "nudge must wait for the turn boundary");
 
-    // Finish the active turn: the timed-out nudge must NOT be sent late.
+    // Finish the active turn: the nudge is delivered at the boundary, not withdrawn.
     host.set_auto_reply(true);
     host.finish_prompt(first[0].0);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(
-        host.sent_prompts().len(),
-        1,
-        "timed-out nudge must have been withdrawn and never delivered late"
-    );
-
-    // Now that the coordinator is idle, a subsequent attach delivers the nudge
-    // with wire proof and advances the stored hash to v2.
-    let _outcome = ensure_for_attach_with_chat(
-        &CoordinatorSpawn::builder()
-            .work_db(&db)
-            .tmux(&tmux)
-            .create_tmux(&tmux)
-            .model("opus")
-            .working_directory(&session_dir)
-            .version_probe(&NoneProbe)
-            .design_docs(&docs)
-            .backend(CoordinatorBackend::Chat)
-            .chat(&chat_ctx)
-            .build(),
-    )
-    .await
-    .unwrap();
     let sent = host.wait_for_prompt_count(2).await;
     assert!(sent[1].1.contains("Your coordinator instructions changed"));
-    assert_eq!(
-        db.get_metadata(super::super::PROMPT_NUDGE_HASH_KEY).unwrap(),
-        Some(super::super::hash_rendered_prompt(&session_dir).unwrap())
-    );
 
     service.shutdown().await;
 }

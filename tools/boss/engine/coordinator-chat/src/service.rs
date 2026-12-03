@@ -193,18 +193,6 @@ impl EnginePromptDelivery {
         }
     }
 
-    /// Non-blocking check for whether wire dispatch already completed (for
-    /// example, racing a delivery deadline expiry).
-    pub fn try_sent(&mut self) -> Option<Result<(), ChatError>> {
-        match self.sent.try_recv() {
-            Ok(result) => Some(result),
-            Err(oneshot::error::TryRecvError::Empty) => None,
-            Err(oneshot::error::TryRecvError::Closed) => Some(Err(ChatError::NotRunning(
-                "the chat service stopped before the engine prompt was sent".to_owned(),
-            ))),
-        }
-    }
-
     /// Consume this handle once sent and return the turn-completion waiter.
     pub fn into_turn_end(self) -> EnginePromptTurnEnd {
         EnginePromptTurnEnd {

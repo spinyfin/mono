@@ -167,7 +167,10 @@ impl ChatDelivery {
                             }
                         }
                     }
-                    Ok(Err(_)) | Err(_) => Err(stages.expiry_error(wait_reason.as_ref(), false)),
+                    Ok(Err(_)) | Err(_) => {
+                        stages.reached("prompt_withdraw_failed");
+                        Err(stages.expiry_error(wait_reason.as_ref(), false))
+                    }
                 }
             }
         }
@@ -413,17 +416,33 @@ pub fn stale_prompt_filter(
     })
 }
 
-/// Deliver an adopted session's prompt-changed nudge through [`ChatDelivery`]
-/// so it gains wire-confirmed delivery proof rather than fire-and-forget queueing.
+/// Queue an adopted session's prompt-changed nudge on the chat backend and
+/// return once the intent is durable. The nudge is idempotent guidance, not a
+/// request with a deadline: it is dispatched at the next turn boundary and is
+/// never withdrawn on a timeout. Wire confirmation is only audited, from a task
+/// detached from the caller (and so from the lifecycle lock).
 pub(super) async fn deliver_prompt_change_nudge(
     service: Option<&ChatService>,
-    tmux: &Tmux,
+    _tmux: &Tmux,
     record: &CoordinatorTmuxRecord,
     message: &str,
     timeout: Option<Duration>,
 ) -> Result<()> {
     let delivery = ChatDelivery::from_optional(service.cloned(), timeout.unwrap_or(DELIVERY_TIMEOUT));
-    delivery.deliver(tmux, record, message).await
+    let stages = Arc::new(Stages::new(delivery.timeout, &record.spawn_token));
+    let service = delivery.resolve_service(record, &stages)?;
+    let mut tracked = service
+        .queue_engine_prompt_tracked(message.to_owned())
+        .await
+        .context("queueing prompt-change nudge on chat backend")?;
+    stages.reached("intent_queued");
+    tokio::spawn(async move {
+        match tracked.wait_sent().await {
+            Ok(()) => stages.reached("prompt_sent"),
+            Err(_) => stages.reached("prompt_failed"),
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]
