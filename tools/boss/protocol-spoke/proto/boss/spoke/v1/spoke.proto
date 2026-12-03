@@ -168,8 +168,13 @@ message Command {
     ProposalDecision proposal_decision = 18;
     Upgrade upgrade = 19;
     WorkerReply worker_reply = 20;
+    NetworkProbe network_probe = 21;
   }
 }
+// Bounded read-only probe performed on the authenticated spoke. Results use
+// the network-verification EndpointProbe JSON schema, revision 1.
+message NetworkProbe { repeated string endpoints = 1; }
+message NetworkProbeResult { repeated string evidence_json = 1; }
 // Outcome of a Command. OUTCOME_UNCERTAIN means the effect may have happened;
 // the hub reconciles rather than blindly retrying.
 enum ResultCode {
@@ -188,6 +193,7 @@ message CommandResult {
     PaneState pane = 10;
     WorkspaceResult workspace = 11;
     Empty completed = 12;
+    NetworkProbeResult network_probe = 13;
   }
 }
 message Inventory {

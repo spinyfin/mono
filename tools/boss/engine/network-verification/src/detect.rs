@@ -105,6 +105,20 @@ impl Endpoint {
         self.to_string()
     }
 
+    /// Decode the canonical identity emitted by `key`, including TCP,
+    /// DNS-only hosts and unbracketed IPv6 literals. Failure-text parsing has
+    /// different syntax and must not stand in for this wire representation.
+    pub fn from_key(key: &str) -> Option<Self> {
+        let (scheme, authority) = key.split_once("://")?;
+        let scheme = match scheme {
+            "tcp" => Scheme::Tcp,
+            "host" => return Self::new(Scheme::Host, authority, 0),
+            other => Scheme::from_url_scheme(other)?,
+        };
+        let (host, port) = authority.rsplit_once(':')?;
+        Self::new(scheme, host, port.parse().ok()?)
+    }
+
     /// The endpoint is on this machine or its own link (loopback, link-local):
     /// a service the failed work started itself, which says nothing about the
     /// network and cannot be verified by probing from the engine.
@@ -1228,6 +1242,32 @@ pub fn bazel_remote_endpoints(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn endpoint_keys_round_trip_every_probe_scheme_and_address_family() {
+        for scheme in [
+            super::Scheme::Grpc,
+            super::Scheme::Grpcs,
+            super::Scheme::Http,
+            super::Scheme::Https,
+            super::Scheme::Tcp,
+            super::Scheme::Host,
+        ] {
+            for host in ["example.net", "127.0.0.1", "::1", "2001:db8::1"] {
+                let port = if scheme == super::Scheme::Host { 0 } else { 443 };
+                let endpoint = super::Endpoint::new(scheme, host, port).unwrap();
+                assert_eq!(super::Endpoint::from_key(&endpoint.key()), Some(endpoint));
+            }
+        }
+        for invalid in [
+            "tcp://example.net",
+            "tcp://example.net:0",
+            "bad://example.net:443",
+            "https://user@example.net:443",
+        ] {
+            assert!(super::Endpoint::from_key(invalid).is_none(), "{invalid}");
+        }
+    }
+
     use super::*;
 
     fn found(text: &str) -> NetworkFailure {

@@ -64,14 +64,32 @@ impl Journal {
     /// Claim the oldest command before any host effect. On restart an attempting
     /// command is returned with interrupted=true; the executor must reconcile it.
     pub fn begin_pending(&mut self) -> Result<Option<(Command, bool)>> {
+        self.begin_pending_except(&[])
+    }
+
+    /// Skip only read-only probes already running in this daemon. After restart
+    /// the empty exclusion list reclaims them as interrupted commands.
+    pub fn begin_pending_except(&mut self, probes: &[String]) -> Result<Option<(Command, bool)>> {
         let tx = self.db.transaction()?;
-        let pending: Option<(Vec<u8>, Vec<u8>, bool)> = tx
-            .query_row(
-                "SELECT bytes,digest,attempting FROM commands WHERE applied=0 ORDER BY sequence LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
+        let mut query = tx.prepare("SELECT bytes,digest,attempting FROM commands WHERE applied=0 ORDER BY sequence")?;
+        let mut rows = query.query([])?;
+        let mut pending: Option<(Vec<u8>, Vec<u8>, bool)> = None;
+        while let Some(row) = rows.next()? {
+            let bytes: Vec<u8> = row.get(0)?;
+            let digest: Vec<u8> = row.get(1)?;
+            ensure!(Sha256::digest(&bytes)[..] == digest, "corrupt command digest");
+            let command = Command::decode(bytes.as_slice())?;
+            if row.get::<_, bool>(2)?
+                && probes.contains(&command.command_id)
+                && matches!(command.body, Some(command::Body::NetworkProbe(_)))
+            {
+                continue;
+            }
+            pending = Some((bytes, row.get(1)?, row.get(2)?));
+            break;
+        }
+        drop(rows);
+        drop(query);
         let Some((bytes, digest, interrupted)) = pending else {
             return Ok(None);
         };
@@ -88,10 +106,19 @@ impl Journal {
         ensure!(result.command_id == command.command_id, "result command mismatch");
         let was_rejected = result.code == ResultCode::Rejected as i32;
         let tx = self.db.transaction()?;
+        let mut earlier = tx.prepare("SELECT bytes FROM commands WHERE applied=0 AND sequence<?1")?;
+        for bytes in earlier.query_map([command.sequence], |row| row.get::<_, Vec<u8>>(0))? {
+            let earlier = Command::decode(bytes?.as_slice())?;
+            ensure!(
+                matches!(earlier.body, Some(command::Body::NetworkProbe(_))),
+                "result would overtake a serialized command"
+            );
+        }
+        drop(earlier);
         let pending: Option<(u64, String, u64)> = tx
             .query_row(
-                "SELECT sequence,command_id,length(bytes)+COALESCE(length(recovery),0) FROM commands WHERE applied=0 AND attempting=1 ORDER BY sequence LIMIT 1",
-                [],
+                "SELECT sequence,command_id,length(bytes)+COALESCE(length(recovery),0) FROM commands WHERE applied=0 AND attempting=1 AND sequence=?1",
+                [command.sequence],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
@@ -111,7 +138,8 @@ impl Journal {
         let limit: usize = tx.query_row("SELECT result_limit FROM identity", [], |r| r.get(0))?;
         // Reserve the maximum sequence varint and the enclosing SpokeFrame tag/length.
         if record.encoded_len() + 16 > limit {
-            let read_only = matches!(&command.body, Some(command::Body::Workspace(op))
+            let read_only = matches!(&command.body, Some(command::Body::NetworkProbe(_)))
+                || matches!(&command.body, Some(command::Body::Workspace(op))
                 if matches!(WorkspaceKind::try_from(op.kind),
                     Ok(WorkspaceKind::ListRepos | WorkspaceKind::ListWorkspaces | WorkspaceKind::Status)));
             record.body = Some(record::Body::Result(CommandResult {
@@ -139,7 +167,9 @@ impl Journal {
             "UPDATE commands SET applied=1,bytes=zeroblob(0),recovery=NULL WHERE sequence=?1",
             [command.sequence],
         )?;
-        tx.execute("UPDATE identity SET applied_command=?1", [command.sequence])?;
+        // The application cursor acknowledges only a contiguous prefix, even
+        // when later commands finish before a read-only probe.
+        tx.execute("UPDATE identity SET applied_command=COALESCE((SELECT MIN(sequence)-1 FROM commands WHERE applied=0), received_command)", [])?;
         tx.commit()?;
         Ok(())
     }

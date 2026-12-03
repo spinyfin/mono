@@ -1,4 +1,5 @@
 mod hub;
+mod network_probe;
 mod upgrade_recovery;
 use boss_protocol_spoke::v1::{self, command, hub_frame, record, spoke_frame};
 use boss_spoke_journal::{Journal, Limits};

@@ -29,7 +29,10 @@ rust_library(
 
 rust_binary(
     name = "boss-spoke",
-    srcs = ["src/main.rs"],
+    srcs = [
+        "src/main.rs",
+        "src/network_probe.rs",
+    ],
     crate_name = "boss_spoke",
     crate_root = "src/main.rs",
     edition = "2024",
@@ -40,6 +43,7 @@ rust_binary(
         ":ingress",
         "//tools/boss/engine/driver",
         "//tools/boss/engine/host-execution",
+        "//tools/boss/engine/network-verification",
         "//tools/boss/engine/spoke-journal",
         "//tools/boss/engine/spoke-outbound",
         "//tools/boss/engine/spoke-preflight",
@@ -51,7 +55,7 @@ rust_binary(
 rust_test(
     name = "spoke_test",
     size = "medium",
-    srcs = glob(
+    srcs = ["src/network_probe.rs"] + glob(
         ["tests/**/*.rs"],
         exclude = [
             "tests/supervisor.rs",
@@ -67,6 +71,7 @@ rust_test(
     ),
     deps = [
         "//tools/boss/engine/host-enrollment",
+        "//tools/boss/engine/network-verification",
         "//tools/boss/engine/spoke-journal",
         "//tools/boss/engine/spoke-outbound",
         "//tools/boss/protocol-spoke",
@@ -149,6 +154,7 @@ rust_test(
         ":ingress",
         "//tools/boss/engine/driver",
         "//tools/boss/engine/host-execution",
+        "//tools/boss/engine/network-verification",
         "//tools/boss/engine/spoke-journal",
         "//tools/boss/engine/spoke-outbound",
         "//tools/boss/engine/spoke-worker-api",

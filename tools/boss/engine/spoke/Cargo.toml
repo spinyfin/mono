@@ -9,6 +9,7 @@ name = "boss_spoke_ingress"
 path = "src/lib.rs"
 
 [dependencies]
+boss-engine-network-verification = { path = "../network-verification" }
 boss-engine-stdout-progress = { path = "../stdout-progress" }
 boss-spoke-worker-api = { path = "../spoke-worker-api" }
 base64 = { workspace = true }

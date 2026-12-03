@@ -1,4 +1,5 @@
 //! Spoke daemon: durable workspace execution, token-identified workers, mTLS stream.
+mod network_probe;
 mod commands {
     use anyhow::Result;
     use boss_host_execution::{
@@ -78,17 +79,37 @@ mod commands {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_sweep: Option<std::time::Instant> = None;
+        let mut probes: Vec<(boss_protocol_spoke::v1::Command, tokio::task::JoinHandle<CommandResult>)> = Vec::new();
         loop {
             interval.tick().await;
             // Wait for Welcome before consuming durable commands.
             let admission = execution.load(std::sync::atomic::Ordering::Relaxed);
-            let pending = if admission == 0 {
+            let finished = if let Some(index) = probes.iter().position(|(_, task)| task.is_finished()) {
+                let (command, task) = probes.swap_remove(index);
+                let result = task.await.unwrap_or_else(|_| CommandResult {
+                    command_id: command.command_id.clone(),
+                    code: ResultCode::Rejected.into(),
+                    reason: "network probe task failed".into(),
+                    value: None,
+                });
+                Some((command, result))
+            } else {
+                None
+            };
+            let pending = if let Some((command, _)) = &finished {
+                Some((command.clone(), false))
+            } else if admission == 0 {
                 None
             } else {
                 journal
                     .lock()
                     .map_err(|_| anyhow::Error::from(boss_spoke_journal::Fault::LockPoisoned))?
-                    .begin_pending()?
+                    .begin_pending_except(
+                        &probes
+                            .iter()
+                            .map(|(command, _)| command.command_id.clone())
+                            .collect::<Vec<_>>(),
+                    )?
             };
             let Some((command, interrupted)) = pending else {
                 // Idle: look for workers that finished since the last look. This
@@ -107,66 +128,90 @@ mod commands {
             };
             let observed = stamp()?;
             let execution_admitted = admission == 2;
-            let result = match &command.body {
-                Some(command::Body::WorkerReply(_) | command::Body::ProposalDecision(_)) => {
-                    boss_spoke_ingress::apply_gateway_command(gateway, &command)
-                }
-                Some(
-                    command::Body::Spawn(_)
-                    | command::Body::Adopt(_)
-                    | command::Body::Deliver(_)
-                    | command::Body::Stop(_)
-                    | command::Body::Workspace(_),
-                ) if !execution_admitted => CommandResult {
-                    command_id: command.command_id.clone(),
-                    code: ResultCode::Rejected.into(),
-                    reason: "management-only session; execution is not admitted".into(),
-                    value: None,
-                },
-                Some(command::Body::Workspace(_)) => {
-                    executor.execute(&command, interrupted, observed.wall_unix_ms).await
-                }
-                Some(
-                    command::Body::Spawn(_)
-                    | command::Body::Adopt(_)
-                    | command::Body::Deliver(_)
-                    | command::Body::Stop(_),
-                ) => match &supervisor {
-                    Some(supervisor) => match boss_spoke_ingress::provision_rejection(gateway, &command, &observed) {
-                        None => supervisor.execute(&command, interrupted, observed.wall_unix_ms).await,
-                        Some(rejection) => rejection,
+            let result = if let Some((_, result)) = finished {
+                result
+            } else {
+                match &command.body {
+                    Some(command::Body::WorkerReply(_) | command::Body::ProposalDecision(_)) => {
+                        boss_spoke_ingress::apply_gateway_command(gateway, &command)
+                    }
+                    Some(
+                        command::Body::Spawn(_)
+                        | command::Body::Adopt(_)
+                        | command::Body::Deliver(_)
+                        | command::Body::Stop(_)
+                        | command::Body::Workspace(_),
+                    ) if !execution_admitted => CommandResult {
+                        command_id: command.command_id.clone(),
+                        code: ResultCode::Rejected.into(),
+                        reason: "management-only session; execution is not admitted".into(),
+                        value: None,
                     },
-                    None => CommandResult {
+                    Some(command::Body::Workspace(_)) => {
+                        executor.execute(&command, interrupted, observed.wall_unix_ms).await
+                    }
+                    Some(
+                        command::Body::Spawn(_)
+                        | command::Body::Adopt(_)
+                        | command::Body::Deliver(_)
+                        | command::Body::Stop(_),
+                    ) => match &supervisor {
+                        Some(supervisor) => match boss_spoke_ingress::provision_rejection(gateway, &command, &observed)
+                        {
+                            None => supervisor.execute(&command, interrupted, observed.wall_unix_ms).await,
+                            Some(rejection) => rejection,
+                        },
+                        None => CommandResult {
+                            command_id: command.command_id.clone(),
+                            code: ResultCode::Rejected.into(),
+                            reason: "tmux unavailable".into(),
+                            value: None,
+                        },
+                    },
+                    // Subscriptions live in memory and only `capture::serve` reads
+                    // them, so the command itself is quick and never blocks on tmux.
+                    Some(command::Body::Capture(capture)) if supervisor.is_some() => captures.command(
+                        &journal,
+                        &command,
+                        capture,
+                        observed.wall_unix_ms,
+                        std::time::Instant::now(),
+                    ),
+                    Some(command::Body::Capture(_)) => CommandResult {
                         command_id: command.command_id.clone(),
                         code: ResultCode::Rejected.into(),
                         reason: "tmux unavailable".into(),
                         value: None,
                     },
-                },
-                // Subscriptions live in memory and only `capture::serve` reads
-                // them, so the command itself is quick and never blocks on tmux.
-                Some(command::Body::Capture(capture)) if supervisor.is_some() => captures.command(
-                    &journal,
-                    &command,
-                    capture,
-                    observed.wall_unix_ms,
-                    std::time::Instant::now(),
-                ),
-                Some(command::Body::Capture(_)) => CommandResult {
-                    command_id: command.command_id.clone(),
-                    code: ResultCode::Rejected.into(),
-                    reason: "tmux unavailable".into(),
-                    value: None,
-                },
-                Some(command::Body::Upgrade(upgrade)) => {
-                    apply_upgrade(&gateway.state_dir, &command.command_id, upgrade)
+                    Some(command::Body::NetworkProbe(_)) if probes.len() >= 8 => CommandResult {
+                        command_id: command.command_id.clone(),
+                        code: ResultCode::Rejected.into(),
+                        reason: "network probe concurrency limit reached".into(),
+                        value: None,
+                    },
+                    Some(command::Body::NetworkProbe(probe)) => {
+                        let command = command.clone();
+                        let addresses = probe.endpoints.clone();
+                        let id = command.command_id.clone();
+                        let deadline = command.not_after_unix_ms;
+                        probes.push((
+                            command,
+                            tokio::spawn(async move {
+                                crate::network_probe::execute(&id, &addresses, deadline, observed.wall_unix_ms).await
+                            }),
+                        ));
+                        continue;
+                    }
+                    Some(command::Body::Upgrade(upgrade)) => {
+                        apply_upgrade(&gateway.state_dir, &command.command_id, upgrade)
+                    }
+                    _ => CommandResult {
+                        command_id: command.command_id.clone(),
+                        code: ResultCode::Rejected.into(),
+                        reason: "unsupported command".into(),
+                        value: None,
+                    },
                 }
-                _ => CommandResult {
-                    command_id: command.command_id.clone(),
-                    code: ResultCode::Rejected.into(),
-                    reason: "unsupported command".into(),
-                    value: None,
-                },
             };
             // An interrupted effect may already have happened.
             let mut result = result;

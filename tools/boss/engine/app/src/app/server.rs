@@ -2386,12 +2386,13 @@ async fn serve_scoped(
     // engine's numbers; minting is gated by the `progression_agents` flag
     // (default off), re-checked every pass.
     let coord_for_progression = server_state.execution_coordinator.clone();
-    let _progression_sweep_handle = boss_engine_runtime::progression_sweep::spawn_loop(
+    let _progression_sweep_handle = boss_engine_runtime::progression_sweep::spawn_loop_with_host_probe(
         server_state.work_db.clone(),
         cfg.work.progression,
         Arc::new(move || coord_for_progression.kick()),
         server_state.feature_flags.clone(),
         server_state.progression_launch_backoff.clone(),
+        spoke_installation::progression_network_probe(&server_state),
     );
     let _progression_backoff_health_handle = server_state.spawn_progression_backoff_health_broadcaster();
 

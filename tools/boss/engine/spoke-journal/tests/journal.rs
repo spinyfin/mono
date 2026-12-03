@@ -471,3 +471,55 @@ fn released_sources_leave_the_same_transaction_that_charges_their_replacement() 
     assert!(journal.source(&run, "worker-cache:1").unwrap().is_none());
     assert_eq!(journal.bytes().unwrap(), baseline);
 }
+
+#[test]
+fn read_only_probe_can_finish_after_later_command_and_replays_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("state");
+    let mut journal = open(&root);
+    journal.welcome(&welcome(&journal, 0)).unwrap();
+    let probe = v1::Command {
+        sequence: 1,
+        command_id: "probe".into(),
+        not_after_unix_ms: 99999,
+        body: Some(v1::command::Body::NetworkProbe(v1::NetworkProbe {
+            endpoints: vec!["host://localhost".into()],
+        })),
+        ..Default::default()
+    };
+    journal.receive_command(&probe.encode_to_vec()).unwrap();
+    journal.receive_command(&command(2, "later")).unwrap();
+    let (first, _) = journal.begin_pending().unwrap().unwrap();
+    let (later, interrupted) = journal
+        .begin_pending_except(std::slice::from_ref(&first.command_id))
+        .unwrap()
+        .unwrap();
+    assert!(!interrupted);
+    assert_eq!(later.sequence, 2);
+    let result = |id: &str| v1::CommandResult {
+        command_id: id.into(),
+        code: v1::ResultCode::Ok.into(),
+        ..Default::default()
+    };
+    journal.complete_command(&later, result("later"), &stamp(2000)).unwrap();
+    assert_eq!(
+        journal.applied_commands().unwrap(),
+        0,
+        "cursor cannot cross pending probe"
+    );
+    drop(journal);
+    let mut journal = open(&root);
+    let (recovered, interrupted) = journal.begin_pending().unwrap().unwrap();
+    assert!(interrupted);
+    assert_eq!(recovered, first);
+    journal
+        .complete_command(&recovered, result("probe"), &stamp(2001))
+        .unwrap();
+    assert_eq!(journal.applied_commands().unwrap(), 2);
+    assert!(journal.begin_pending().unwrap().is_none());
+    assert!(
+        journal
+            .complete_command(&recovered, result("probe"), &stamp(2002))
+            .is_err()
+    );
+}

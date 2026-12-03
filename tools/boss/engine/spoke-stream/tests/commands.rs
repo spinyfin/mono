@@ -653,3 +653,41 @@ async fn outbox_ordering_violations_fail_the_stream_and_settle_nothing() {
     assert_eq!(status.code(), tonic::Code::Internal);
     assert_eq!(fx.store.completed("host", "stop").await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn network_probe_requires_its_optional_contract_before_submission() {
+    for supported in [false, true] {
+        let fx = Fixture::new().await;
+        let mut hello = hello();
+        hello.features.retain(|f| f.name != "network-probe");
+        if supported {
+            hello.features.push(boss_protocol_spoke::v1::Feature {
+                name: "network-probe".into(),
+                revision: 1,
+            });
+        }
+        let mut peer = fx.connect(hello).await.unwrap();
+        peer.welcome().await;
+        let mut probe = command("probe");
+        probe.run = None;
+        probe.body = Some(command::Body::NetworkProbe(boss_protocol_spoke::v1::NetworkProbe {
+            endpoints: vec!["https://example.net:443".into()],
+        }));
+        if supported {
+            let manager = fx.manager.clone();
+            let waiting =
+                tokio::spawn(async move { manager.command("host", CommandAdmission::Recovery, probe, STEP).await });
+            peer.next().await.expect("probe delivered");
+            waiting.abort();
+            assert_eq!(fx.store.outbox.lock().unwrap().commands.len(), 1);
+        } else {
+            assert_eq!(
+                fx.manager
+                    .command("host", CommandAdmission::Recovery, probe, STEP)
+                    .await,
+                Err(CommandOutcome::Invalid)
+            );
+            assert!(fx.store.outbox.lock().unwrap().commands.is_empty());
+        }
+    }
+}

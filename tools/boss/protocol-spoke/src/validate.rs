@@ -328,7 +328,9 @@ impl Validate for v1::Command {
             | command::Body::Capture(_)
             | command::Body::ProposalDecision(_)
             | command::Body::WorkerReply(_) => (RunScope::Required, "run command"),
-            command::Body::Inventory(_) | command::Body::Upgrade(_) => (RunScope::Forbidden, "host-scoped command"),
+            command::Body::Inventory(_) | command::Body::Upgrade(_) | command::Body::NetworkProbe(_) => {
+                (RunScope::Forbidden, "host-scoped command")
+            }
             command::Body::Workspace(_) | command::Body::Read(_) => (RunScope::Optional, ""),
         };
         check_run(&self.run, scope, context)?;
@@ -341,6 +343,18 @@ impl Validate for v1::Command {
             command::Body::Read(read) => read.validate(),
             command::Body::Capture(capture) => capture.validate(),
             command::Body::ProposalDecision(decision) => decision.validate(),
+            command::Body::NetworkProbe(probe) => {
+                if probe.endpoints.is_empty() || probe.endpoints.len() > 8 {
+                    return Err(ValidationError::Invalid {
+                        field: "network_probe.endpoints",
+                        reason: "expected one to eight endpoints",
+                    });
+                }
+                for endpoint in &probe.endpoints {
+                    nonempty("network_probe.endpoint", endpoint)?;
+                }
+                Ok(())
+            }
             command::Body::Upgrade(upgrade) => upgrade.validate(),
             command::Body::WorkerReply(reply) => reply.validate(),
         }
@@ -732,6 +746,36 @@ mod tests {
         let mut event = event_record();
         event.run = None;
         assert_eq!(event.validate(), Err(ValidationError::MissingMessage { field: "run" }));
+    }
+
+    #[test]
+    fn network_probe_is_host_scoped_and_requires_an_endpoint() {
+        let mut command = v1::Command {
+            sequence: 1,
+            command_id: "probe".into(),
+            not_after_unix_ms: 1,
+            run: None,
+            body: Some(command::Body::NetworkProbe(v1::NetworkProbe {
+                endpoints: vec!["https://example.net:443".into()],
+            })),
+        };
+        command.validate().expect("host probe");
+        command.run = Some(run());
+        assert!(matches!(
+            command.validate(),
+            Err(ValidationError::Forbidden { field: "run", .. })
+        ));
+        command.run = None;
+        command.body = Some(command::Body::NetworkProbe(v1::NetworkProbe {
+            endpoints: vec![String::new()],
+        }));
+        assert!(command.validate().is_err());
+        for count in [0, 9] {
+            command.body = Some(command::Body::NetworkProbe(v1::NetworkProbe {
+                endpoints: vec!["https://example.net:443".into(); count],
+            }));
+            assert!(command.validate().is_err());
+        }
     }
 
     #[test]
