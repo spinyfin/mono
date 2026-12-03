@@ -12,6 +12,7 @@
 /// the report is the provider's, fetched by Claude Code from its own usage
 /// endpoint; Boss neither computes it nor sees the credential behind it.
 pub mod claude {
+    mod admission;
     use std::path::PathBuf;
     use std::process::Stdio;
 
@@ -80,6 +81,10 @@ pub mod claude {
     impl DriverQuotaProbe for ClaudeQuotaProbe {
         fn driver(&self) -> &'static str {
             DRIVER_SLUG_CLAUDE
+        }
+
+        async fn probe_admission(&self, model: &str) -> crate::admission::AdmissionReport {
+            self.admission(model).await
         }
 
         async fn probe(&self) -> DriverQuotaOutcome {
@@ -205,6 +210,7 @@ pub mod claude {
 /// no turn is taken, and no credential passes through Boss — the child
 /// resolves `$CODEX_HOME/auth.json` itself.
 pub mod codex {
+    mod admission;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -249,6 +255,10 @@ pub mod codex {
     impl DriverQuotaProbe for CodexQuotaProbe {
         fn driver(&self) -> &'static str {
             DRIVER_SLUG_CODEX
+        }
+
+        async fn probe_admission(&self, model: &str) -> crate::admission::AdmissionReport {
+            self.admission(model).await
         }
 
         async fn probe(&self) -> DriverQuotaOutcome {
@@ -350,6 +360,7 @@ pub mod codex {
 /// sign-in state. "Not signed in" means no account, no refresh token, or a
 /// refresh the issuer rejected.
 pub mod grok {
+    mod admission;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -696,6 +707,10 @@ pub mod grok {
     impl DriverQuotaProbe for GrokQuotaProbe {
         fn driver(&self) -> &'static str {
             DRIVER_SLUG_GROK
+        }
+
+        async fn probe_admission(&self, model: &str) -> crate::admission::AdmissionReport {
+            self.admission(model).await
         }
 
         async fn probe(&self) -> DriverQuotaOutcome {

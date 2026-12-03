@@ -18,8 +18,41 @@ impl DriverQuotaProbe for AgyQuotaProbe {
         boss_protocol::DRIVER_SLUG_AGY
     }
 
+    async fn probe_admission(&self, model: &str) -> boss_engine_driver_quota::admission::AdmissionReport {
+        use boss_engine_driver_quota::admission::{AdmissionFailure, AdmissionOutcome, AdmissionReport};
+        let started = std::time::Instant::now();
+        let outcome = match tokio::task::spawn_blocking(boss_engine_driver::agy::quota::usage_json).await {
+            Ok(Ok(output)) => boss_engine_driver_quota::admission::agy(&output, model),
+            Ok(Err(err))
+                if err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<boss_engine_driver::agy::AgyNotInstalled>()
+                        .is_some()
+                }) =>
+            {
+                AdmissionOutcome::Failed(AdmissionFailure::NotInstalled)
+            }
+            Ok(Err(err)) => admission_runner_error(&err),
+            _ => AdmissionOutcome::Failed(AdmissionFailure::Unknown),
+        };
+        AdmissionReport::new(outcome, 1, started)
+    }
+
     async fn probe(&self) -> DriverQuotaOutcome {
         outcome_from_usage_result(tokio::task::spawn_blocking(boss_engine_driver::agy::quota::usage_json).await)
+    }
+}
+
+fn admission_runner_error(error: &anyhow::Error) -> boss_engine_driver_quota::admission::AdmissionOutcome {
+    use boss_engine_driver::agy::quota::QuotaProbeError;
+    use boss_engine_driver_quota::admission::{AdmissionFailure, AdmissionOutcome};
+    match error.downcast_ref::<QuotaProbeError>() {
+        Some(QuotaProbeError::Authentication) => AdmissionOutcome::Failed(AdmissionFailure::Authentication),
+        Some(QuotaProbeError::Network) => AdmissionOutcome::Failed(AdmissionFailure::Network),
+        Some(QuotaProbeError::Exhausted { reset_epoch_s }) => AdmissionOutcome::Exhausted {
+            resets_at_epoch_s: *reset_epoch_s,
+        },
+        _ => AdmissionOutcome::Failed(AdmissionFailure::Unknown),
     }
 }
 

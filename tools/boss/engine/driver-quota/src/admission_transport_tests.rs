@@ -1,0 +1,210 @@
+//! Local transports only: never starts a vendor CLI or reads a real credential.
+use crate::admission::{AdmissionFailure, AdmissionOutcome};
+use crate::probes::{claude::ClaudeQuotaProbe, codex::CodexQuotaProbe, grok::GrokQuotaProbe};
+use crate::{DriverQuotaProbe, GrokCredentialRefresher, GrokRefreshOutcome};
+use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Instant;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub(crate) struct FixtureDir(PathBuf);
+impl FixtureDir {
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "admission-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    pub(crate) fn script(&self, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.0.join("probe");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+}
+impl Drop for FixtureDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn claude_transport_validates_result_and_never_echoes_stderr() {
+    let dir = FixtureDir::new();
+    let program = dir.script(
+        r#"
+test -z "${ANTHROPIC_API_KEY+x}" || exit 1
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":1}}'
+"#,
+    );
+    let report = ClaudeQuotaProbe::with_program(&program)
+        .probe_admission("test-model")
+        .await;
+    assert_eq!(report.outcome, AdmissionOutcome::Verified);
+    assert_eq!(report.requests, 1);
+    eprintln!(
+        "Claude fixture: requests={}, elapsed={:?}",
+        report.requests, report.elapsed
+    );
+    dir.script("echo secret >&2; exit 1");
+    let report = ClaudeQuotaProbe::with_program(&program)
+        .probe_admission("test-model")
+        .await;
+    assert_eq!(report.outcome, AdmissionOutcome::Failed(AdmissionFailure::Unknown));
+    assert!(!format!("{report:?}").contains("secret"));
+}
+
+#[tokio::test]
+async fn codex_transport_reads_both_windows_with_one_rpc() {
+    let dir = FixtureDir::new();
+    let program = dir.script(r#"
+read -r initialize
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r request
+printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":1800000000},"secondary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":1800100000}}}}'
+"#);
+    let report = CodexQuotaProbe::with_program(&program)
+        .probe_admission("test-model")
+        .await;
+    assert_eq!(
+        report.outcome,
+        AdmissionOutcome::Exhausted {
+            resets_at_epoch_s: Some(1800100000)
+        }
+    );
+    assert_eq!(report.requests, 1);
+    eprintln!(
+        "Codex fixture: requests={}, elapsed={:?}",
+        report.requests, report.elapsed
+    );
+}
+
+struct NoRefresh;
+#[async_trait::async_trait]
+impl GrokCredentialRefresher for NoRefresh {
+    async fn refresh(&self) -> GrokRefreshOutcome {
+        panic!("live fixture must not refresh")
+    }
+}
+
+#[tokio::test]
+async fn grok_transport_one_bounded_minimal_request_and_typed_failures() {
+    for (status, body, expected) in [
+        (
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"O"},"finish_reason":"length"}]}"#,
+            AdmissionOutcome::Verified,
+        ),
+        (200, "{}", AdmissionOutcome::Failed(AdmissionFailure::Unknown)),
+        (
+            401,
+            "secret",
+            AdmissionOutcome::Failed(AdmissionFailure::Authentication),
+        ),
+        (503, "secret", AdmissionOutcome::Failed(AdmissionFailure::Network)),
+    ] {
+        let dir = FixtureDir::new();
+        let auth = dir.0.join("auth.json");
+        std::fs::write(&auth, r#"{"fixture":{"key":"secret"}}"#).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert!(request.starts_with("POST /v1/chat/completions "));
+            let body_json: serde_json::Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body_json["max_tokens"], 1);
+            assert_eq!(body_json["model"], "test-model");
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let started = Instant::now();
+        let report = GrokQuotaProbe::with_base_url(auth, url, Arc::new(NoRefresh))
+            .probe_admission("test-model")
+            .await;
+        server.await.unwrap();
+        assert_eq!(report.outcome, expected);
+        assert_eq!(report.requests, 1);
+        assert!(report.elapsed <= started.elapsed());
+        eprintln!(
+            "Grok fixture HTTP {status}: requests={}, elapsed={:?}",
+            report.requests, report.elapsed
+        );
+        assert!(!format!("{report:?}").contains("secret"));
+    }
+}
+
+#[tokio::test]
+async fn grok_network_and_deadline_are_distinct_and_reset_is_retained() {
+    let dir = FixtureDir::new();
+    let auth = dir.0.join("auth.json");
+    std::fs::write(&auth, r#"{"fixture":{"key":"secret"}}"#).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let probe = GrokQuotaProbe::with_base_url(&auth, &url, Arc::new(NoRefresh));
+    let report = probe
+        .admission_with_timeout("test-model", std::time::Duration::from_millis(50))
+        .await;
+    assert_eq!(report.outcome, AdmissionOutcome::Failed(AdmissionFailure::Timeout));
+    assert_eq!(report.requests, 1);
+    drop(listener);
+    let report = probe.probe_admission("test-model").await;
+    assert_eq!(report.outcome, AdmissionOutcome::Failed(AdmissionFailure::Network));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _request = read_request(&mut socket).await;
+        socket.write_all(b"HTTP/1.1 429 Limited\r\nRetry-After: Fri, 01 Jan 2027 00:00:00 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+    });
+    let report = GrokQuotaProbe::with_base_url(auth, url, Arc::new(NoRefresh))
+        .probe_admission("test-model")
+        .await;
+    server.await.unwrap();
+    assert_eq!(
+        report.outcome,
+        AdmissionOutcome::Exhausted {
+            resets_at_epoch_s: Some(1798761600)
+        }
+    );
+}
+
+async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+    let mut bytes = Vec::new();
+    loop {
+        let mut buffer = [0; 4096];
+        let n = socket.read(&mut buffer).await.unwrap();
+        assert!(n > 0);
+        bytes.extend_from_slice(&buffer[..n]);
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+            let length: usize = headers
+                .lines()
+                .find_map(|l| l.to_lowercase().strip_prefix("content-length: ").map(str::to_owned))
+                .unwrap()
+                .parse()
+                .unwrap();
+            if body.len() >= length {
+                break;
+            }
+        }
+    }
+    String::from_utf8(bytes).unwrap()
+}
