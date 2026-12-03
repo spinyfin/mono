@@ -992,4 +992,47 @@ console.log("PASS: replay uses persisted launch input and keeps missing input un
   }
 }
 
+// Background launch completion must not finish the native child. The SDK can
+// report terminal state before its notification supplies authoritative usage.
+for (const mode of [true, false]) {
+  for (const status of ["completed", "failed", "stopped"]) {
+    const f = fixture();
+    await f.route(
+      renderer.toolCall({ id: "launch", name: "Agent", input: { run_in_background: mode } }),
+    );
+    await f.start("child", "launch", { isBackgrounded: mode });
+    await f.route({ sessionUpdate: "tool_call_update", toolCallId: "launch", status: "completed" });
+    assert.equal(
+      f.events.filter((e) => e.update.sessionUpdate === "subagent_state_update").length,
+      0,
+    );
+    await f.runtime.finishTask("child", status, f.publish, "launch");
+    await f.runtime.finishTask("child", status, f.publish, "launch", { durationMs: 12345 });
+    const end = f.events.at(-1)?.update;
+    assert(end?.sessionUpdate === "subagent_state_update");
+    assert.equal(end.state, status === "stopped" ? "cancelled" : status);
+    assert.equal(end.durationMs, 12345);
+    console.log("LIFECYCLE_RECORDING:" + JSON.stringify({ mode, status, events: f.events }));
+  }
+}
+
+for (const duration of [0, 12345, -1, NaN, Infinity]) {
+  const f = fixture();
+  await f.route(renderer.toolCall({ id: "launch", name: "Agent", input: {} }));
+  await f.start("child", "launch");
+  await f.runtime.finishTask("child", "completed", f.publish, "launch", { foreground: true });
+  await f.runtime.finishTask("child", "completed", f.publish, "launch", { durationMs: duration });
+  await f.runtime.finishAll("disconnected", f.publish);
+  const end = f.events.at(-1)?.update;
+  assert(end?.sessionUpdate === "subagent_state_update");
+  assert.equal(end.state, "completed");
+  assert.equal(
+    end.durationMs,
+    Number.isSafeInteger(duration) && duration >= 0 ? duration : undefined,
+  );
+}
+console.log(
+  "PASS: foreground held completion retains late duration; invalid durations remain absent",
+);
+
 process.exit(0);

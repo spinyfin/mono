@@ -9,6 +9,7 @@ exports_files(
         "api-retry.patch",
         "api-retry.ts",
         "native-launch.patch",
+        "lifecycle.patch",
         "native-launch.ts",
     ],
     visibility = ["//:__pkg__"],

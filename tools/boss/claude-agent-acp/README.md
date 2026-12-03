@@ -2,11 +2,12 @@
 
 Boss ships `0.110.0-boss.2`, a maintained patch of upstream
 `agentclientprotocol/claude-agent-acp` v0.110.0. Boss maintains this patch
-to expose authoritative native subagent launch modes, API retry activity, and
-verified session context limits; see the contracts below.
+to expose authoritative native subagent launch modes, API retry activity,
+verified session context limits, and subagent lifecycle durations; see the
+contracts below.
 `MODULE.bazel` pins the source archive
 and Bun 1.4.5 with SHA-256 digests. `repositories.bzl` applies
-`native-launch.patch` and `api-retry.patch`, and downloads runtime dependencies using the exact URLs,
+`native-launch.patch`, `api-retry.patch`, and `lifecycle.patch`, and downloads runtime dependencies using the exact URLs,
 SHA-512 integrity values and nested paths in the pinned upstream npm lockfile.
 It runs no install scripts and excludes optional Claude CLI binaries. Build
 actions have all source/dependency inputs declared and require no downloads.
@@ -120,13 +121,30 @@ restoration, saved-history replay wiring, and native terminal events. It needs
 no credentials. The packaged executable tests run on macOS; the contract also
 builds on Linux.
 
-On upgrade, update the source URL/digest and Bun pins deliberately, rebase the
-patch against upstream, review lockfile dependencies and licenses, update the
+On upgrade, update the source URL/digest and Bun pins deliberately, rebase
+`native-launch.patch`, `api-retry.patch`, and `lifecycle.patch` against upstream
+in that order (as applied by `repositories.bzl`), review lockfile dependencies and licenses, update the
 patched version and smoke-test expectation, and rerun the contract and packaging
 tests. Keep `LICENSE` in sync with upstream. Remove each maintained patch only
-once an upstream release provides the equivalent launch or retry contract.
+once an upstream release provides the equivalent launch, retry, or lifecycle
+contract.
 
 Existing live coordinator processes are adopted across engine restarts. They
 keep their loaded adapter until the session is reset. After updating Boss, choose
 **Reset Coordinator…** to start the patched adapter; new coordinator sessions use
 it automatically.
+
+## Agent lifecycle timing
+
+`lifecycle.patch` forwards the SDK's `task_notification.usage.duration_ms` as
+`subagent_state_update.durationMs`. A terminal `task_updated` can arrive first;
+the later notification enriches the same terminal child without reopening it or
+changing its outcome. Foreground completion held for transcript delivery keeps
+that duration too. Missing or invalid durations remain absent.
+
+Native lifecycle events require the `nativeSubagentSessions` client handshake.
+Already-running coordinator hosts retain their original handshake and binary:
+Reset Coordinator starts a new host with lifecycle reporting. Old journals that
+only contain an asynchronous launch result cannot establish its final outcome;
+they retain unknown status and produce a diagnostic rather than guessed status.
+The contract test records native event sequences for the engine reducer fixtures.

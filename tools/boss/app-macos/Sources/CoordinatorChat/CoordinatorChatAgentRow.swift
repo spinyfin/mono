@@ -16,6 +16,7 @@ struct CoordinatorChatAgentItem: Equatable, Sendable {
     let endedTsMs: UInt64?
     let latestActivity: String?
     var launchMode: CoordinatorChatAgentLaunchMode = .unknown
+    var durationMs: UInt64? = nil
 
     func modeLabel(coordinatorIsWaiting: Bool = false) -> String {
         if coordinatorIsWaiting { return "Coordinator is waiting on this agent" }
@@ -212,6 +213,10 @@ struct CoordinatorChatAgentRow: View {
     }
 
     private func elapsed(at now: Date) -> String {
+        if let duration = agent.durationMs {
+            let seconds = duration / 1_000
+            return seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(seconds % 60)s"
+        }
         guard agent.status == .running || agent.endedTsMs != nil else { return "duration unavailable" }
         let end = agent.endedTsMs.map { Double($0) / 1_000 } ?? now.timeIntervalSince1970
         let seconds = max(0, Int(end - Double(item.tsMs) / 1_000))
