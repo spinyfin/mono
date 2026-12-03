@@ -904,8 +904,7 @@ fn board_runtime_and_queued_display_do_not_rescan_the_dependency_graph() {
     // the dispatch wait, launch and progression columns the CLI now renders;
     // each pending task's runtime reads its executions through that wider
     // column list.
-    // The stored-membership read adds about 0.03% to the board. Both
-    // measurements use the one-step progress interval above. Allow 5% for
+    // Both measurements use the one-step progress interval above. Allow 5% for
     // membership reads; re-measure the baseline when other board work changes.
     const BASELINE_BOARD_STEPS: usize = 5_397_343;
     const BASELINE_QUEUED_STEPS: usize = 43_669;

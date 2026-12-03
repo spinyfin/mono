@@ -954,7 +954,7 @@ pub struct WorkExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by_pr: Option<String>,
 
-    /// The host this execution was bound to when a run started on it.
+    /// The host the scheduler selected for the most recent attempt.
     /// `None` for an execution that has never been placed (still waiting
     /// for a worker) and for rows that ran on the engine's own machine
     /// before host binding was recorded. This is a runtime-half field: the
@@ -989,9 +989,9 @@ pub struct WorkExecution {
     #[builder(default)]
     pub force_launched: bool,
 
-    /// `true` when this execution was explicitly admitted over a
-    /// conflicting-state refusal, so ordinary admission checks did not
-    /// apply to it.
+    /// Set while a non-terminal execution holds a forced admission over a
+    /// conflicting-state refusal. Cleared when it reaches a terminal status,
+    /// so `false` on a terminal row says nothing about how it was admitted.
     #[serde(default)]
     #[builder(default)]
     pub operator_forced_admission: bool,

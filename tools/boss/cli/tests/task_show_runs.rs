@@ -446,3 +446,30 @@ async fn task_executions_surface_wait_reason_and_failure_text() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_show_caps_executions_but_history_lists_all() -> Result<()> {
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let product = create_product(&mut client, "Execution history").await?;
+    let chore = create_chore(&mut client, &product.id, "Long execution history").await?;
+    let db = engine.db()?;
+    for _ in 0..21 {
+        db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )?;
+    }
+
+    let show = run_boss(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert_eq!(show["executions"].as_array().map(Vec::len), Some(20), "{show}");
+    assert_eq!(show["executions_total"], 21, "{show}");
+    let human = run_boss_human(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert!(human.contains("Executions (newest 20 of 21;"), "{human}");
+    let history = run_boss(engine.socket_str(), &["task", "executions", &chore.id])?;
+    assert_eq!(history["executions"].as_array().map(Vec::len), Some(21), "{history}");
+    Ok(())
+}

@@ -2339,7 +2339,7 @@ struct ExecutionRow {
 /// Text rendering of one execution history row, shared with
 /// `boss task executions` through `boss_client::execution_lines`.
 fn print_execution_history_row(exec: &WorkExecution, runs: &[boss_protocol::WorkRun]) {
-    for line in boss_client::execution_lines::history_row_lines(exec, runs) {
+    for line in boss_client::execution_lines::history_row_lines(exec, runs, "local") {
         println!("{line}");
     }
 }

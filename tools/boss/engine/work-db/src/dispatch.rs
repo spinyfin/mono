@@ -1890,12 +1890,10 @@ impl WorkDb {
         Ok(execution_force_launched_in(&conn, execution_id)?)
     }
 
-    /// `work_executions.host_id` for one execution — the host the
-    /// scheduler attributed the run to. `None` before a run has picked a
-    /// host (not yet dispatched, or a pre-migration row); the engine
-    /// treats an absent value as `"local"`. Backs `bossctl work
-    /// executions`, which otherwise had no way to show which host ran an
-    /// execution without a raw `work_executions`/`work_runs` query.
+    /// The host selected for the most recent execution attempt, or `None`
+    /// before host selection or for a pre-migration row. Lease release,
+    /// transient recovery and execution coordination use this to route
+    /// host-specific operations, treating an absent value as local.
     pub fn execution_host_id(&self, execution_id: &str) -> Result<Option<String>> {
         let conn = self.connect()?;
         let host: Option<Option<String>> = conn
@@ -1959,42 +1957,6 @@ impl WorkDb {
             .optional()?;
         kind.map(|kind| kind.parse().map_err(|err: String| anyhow::anyhow!(err)))
             .transpose()
-    }
-
-    /// `work_executions.host_id` for every execution of `work_item_id`, in
-    /// one query. Backs `bossctl work executions`, which previously issued
-    /// one [`Self::execution_host_id`] point read per row; batching avoids
-    /// the N+1 query pattern for work items with many executions.
-    pub fn execution_host_ids_for_item(&self, work_item_id: &str) -> Result<HashMap<String, String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare("SELECT id, host_id FROM work_executions WHERE work_item_id = ?1")?;
-        let rows = stmt.query_map(params![work_item_id], |row| {
-            let id: String = row.get(0)?;
-            let host_id: Option<String> = row.get(1)?;
-            Ok((id, host_id.unwrap_or_else(|| "local".to_owned())))
-        })?;
-        let mut hosts: HashMap<String, String> =
-            collect_rows(rows).map(|entries: Vec<(String, String)>| entries.into_iter().collect())?;
-
-        // `list_executions`/`list_executions_for_chain` union in review-guide
-        // executions owned by this task via the comparison -> series ->
-        // root-task join, keyed by the execution's own id even though its
-        // `work_item_id` is the comparison, not this task. Look those up by
-        // id too so `bossctl work executions` doesn't fall back to "local"
-        // for a review-guide run that actually executed on a remote host.
-        let mut guide_stmt = conn.prepare(&format!(
-            "SELECT we.id, we.host_id {REVIEW_GUIDE_EXECUTIONS_FOR_TASK_FROM}"
-        ))?;
-        let guide_rows = guide_stmt.query_map(params![work_item_id], |row| {
-            let id: String = row.get(0)?;
-            let host_id: Option<String> = row.get(1)?;
-            Ok((id, host_id.unwrap_or_else(|| "local".to_owned())))
-        })?;
-        for entry in collect_rows(guide_rows)? {
-            let (id, host_id): (String, String) = entry;
-            hosts.insert(id, host_id);
-        }
-        Ok(hosts)
     }
 
     /// Return true if `execution` is a stale prior occupant of a reused

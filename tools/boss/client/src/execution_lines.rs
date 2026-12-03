@@ -105,11 +105,11 @@ pub fn execution_detail_lines(exec: &WorkExecution, runs: &[WorkRun]) -> Vec<Str
         .collect()
 }
 
-/// The text rows `bossctl work executions` prints for one execution: a
+/// Shared text rows for CLI and bossctl execution history: a
 /// summary line, the PR URL when there is one, then the detail lines
-/// indented beneath.
-pub fn history_row_lines(exec: &WorkExecution, runs: &[WorkRun]) -> Vec<String> {
-    let host = exec.host_id.as_deref().unwrap_or("local");
+/// indented beneath. Uses `host_fallback` when no host is recorded.
+pub fn history_row_lines(exec: &WorkExecution, runs: &[WorkRun], host_fallback: &str) -> Vec<String> {
+    let host = exec.host_id.as_deref().unwrap_or(host_fallback);
     let workspace = exec.cube_workspace_id.as_deref().unwrap_or("-");
     let mut lines = vec![format!(
         "{}  [{}]  kind={}  host={}  workspace={}  created={}  started={}  finished={}",
@@ -237,12 +237,23 @@ mod tests {
     }
 
     #[test]
+    fn history_row_preserves_the_callers_host_fallback() {
+        let mut exec = execution(ExecutionStatus::Completed);
+        for fallback in ["-", "local"] {
+            assert!(history_row_lines(&exec, &[], fallback)[0].contains(&format!("host={fallback}  ")));
+            exec.host_id = Some("remote-worker".into());
+            assert!(history_row_lines(&exec, &[], fallback)[0].contains("host=remote-worker  "));
+            exec.host_id = None;
+        }
+    }
+
+    #[test]
     fn history_row_prints_iso_timestamps_and_waiting_since() {
         let mut exec = execution(ExecutionStatus::Ready);
         exec.started_at = Some("1700000100".into());
         exec.dispatch_wait_reason = Some("pool_exhausted".into());
         exec.dispatch_wait_since = Some("1700000200".into());
-        let text = history_row_lines(&exec, &[]).join("\n");
+        let text = history_row_lines(&exec, &[], "local").join("\n");
         assert!(text.contains("created=2023-11-1"), "{text}");
         assert!(text.contains("started=2023-11-1"), "{text}");
         assert!(text.contains("finished=-"), "{text}");
@@ -255,7 +266,7 @@ mod tests {
     #[test]
     fn history_row_falls_back_to_the_run_error_for_a_failed_execution() {
         let exec = execution(ExecutionStatus::Failed);
-        let text = history_row_lines(&exec, &[run_with_error(Some("workspace lease failed"))]).join("\n");
+        let text = history_row_lines(&exec, &[run_with_error(Some("workspace lease failed"))], "local").join("\n");
         assert!(text.contains("  error: workspace lease failed"), "{text}");
     }
 
@@ -263,7 +274,7 @@ mod tests {
     fn history_row_hides_the_error_of_a_cancelled_execution() {
         let mut exec = execution(ExecutionStatus::Cancelled);
         exec.last_error = Some("host offline".into());
-        let text = history_row_lines(&exec, &[]).join("\n");
+        let text = history_row_lines(&exec, &[], "local").join("\n");
         assert!(!text.contains("error"), "{text}");
     }
 }

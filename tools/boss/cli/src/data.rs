@@ -1779,25 +1779,8 @@ pub(crate) async fn run_task_executions(
 }
 
 fn print_execution_history_row(detail: &ExecutionRuns) {
-    let exec = &detail.execution;
-    let workspace = exec.cube_workspace_id.as_deref().unwrap_or("-");
-    let host = exec.host_id.as_deref().unwrap_or("-");
-    println!(
-        "{}  [{}]  kind={}  host={}  workspace={}  created={}  started={}  finished={}",
-        exec.id,
-        exec.status,
-        exec.kind,
-        host,
-        workspace,
-        display_time(Some(&exec.created_at)),
-        display_time(exec.started_at.as_deref()),
-        display_time(exec.finished_at.as_deref()),
-    );
-    if let Some(pr_url) = &exec.pr_url {
-        println!("  pr_url: {pr_url}");
-    }
-    for line in execution_detail_lines(exec, &detail.runs) {
-        println!("  {line}");
+    for line in boss_client::execution_lines::history_row_lines(&detail.execution, &detail.runs, "-") {
+        println!("{line}");
     }
     print_run_history(&detail.runs, detail.runs_unavailable.as_ref(), "  ");
 }
