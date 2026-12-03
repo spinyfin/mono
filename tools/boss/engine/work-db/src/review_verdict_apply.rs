@@ -119,7 +119,7 @@ impl WorkDb {
         let upkeep = super::parking::upkeep_eligible_task_sql("t");
         self.query_pending_merge_checks(&format!(
             "t.status = 'in_review' AND t.pr_head_sha = t.last_reviewed_sha
-             AND t.pr_head_sha IS NOT NULL AND (t.ci_required_state IS NULL OR t.ci_required_state = 'pending')
+             AND t.pr_head_sha IS NOT NULL AND (t.ci_required_state IS NULL OR t.ci_required_state = 'in_progress')
              AND {upkeep}",
         ))
     }

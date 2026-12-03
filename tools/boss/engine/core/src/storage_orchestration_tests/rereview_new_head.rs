@@ -134,6 +134,46 @@ async fn clean_rereview_of_the_revision_head_leaves_ai_review_and_reaches_ready(
     let probe = crate::merge_poller::tests::StubProbe::new();
     probe.set_with_base_head(
         PR_URL,
+        crate::merge_poller::PrLifecycleState::Open(crate::merge_poller::OpenPrStatus {
+            ci: crate::merge_poller::OpenPrCiStatus::InFlight,
+            ..crate::merge_poller::OpenPrStatus::clean()
+        }),
+        "base",
+        HEAD_B,
+    );
+    crate::merge_poller::run_one_pass_tracked(
+        &db,
+        probe.as_ref(),
+        &crate::merge_poller::test_support::RecordingPublisher::default(),
+        crate::merge_poller::SweepHandlers {
+            cube_client: None,
+            completion_handler: None,
+            host: None,
+            parked_ids: None,
+        },
+        &state,
+        std::time::Duration::MAX,
+    )
+    .await;
+    assert_eq!(
+        stored_head_and_ci(&db, &root),
+        (Some(HEAD_B.to_owned()), Some("in_progress".to_owned()))
+    );
+    let pending = card(&db, &root);
+    assert_eq!(pending.ai_review_state.as_deref(), Some("reviewed_clean_pending"));
+    assert_eq!(pending.review_section, Some(ReviewSection::Pending));
+    assert!(!pending.ready_for_review);
+    assert!(
+        db.list_reviewed_heads_awaiting_ci()
+            .unwrap()
+            .iter()
+            .any(|row| row.work_item_id == root)
+    );
+    assert_eq!(probe.call_count(PR_URL), 1);
+
+    // Reuse the pass state: the in-progress head must still receive a full CI probe.
+    probe.set_with_base_head(
+        PR_URL,
         crate::merge_poller::PrLifecycleState::Open(crate::merge_poller::OpenPrStatus::clean()),
         "base",
         HEAD_B,
@@ -152,6 +192,7 @@ async fn clean_rereview_of_the_revision_head_leaves_ai_review_and_reaches_ready(
         std::time::Duration::MAX,
     )
     .await;
+    assert_eq!(probe.call_count(PR_URL), 2);
     assert_eq!(
         stored_head_and_ci(&db, &root),
         (Some(HEAD_B.to_owned()), Some("success".to_owned()))

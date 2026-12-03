@@ -486,7 +486,7 @@ const PRODUCERS: &[Producer] = &[
             set_row(
                 db,
                 &id,
-                "pr_head_sha = 'reviewed-head', last_reviewed_sha = 'reviewed-head', ci_required_state = NULL",
+                "pr_head_sha = 'reviewed-head', last_reviewed_sha = 'reviewed-head', ci_required_state = 'in_progress'",
             );
             id
         },
