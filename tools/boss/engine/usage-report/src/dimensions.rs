@@ -29,6 +29,7 @@ pub(crate) fn experiment_value(recorded: Option<&str>, experiment: Option<&str>)
 /// Every value [`pipeline_stage`] can return: the vocabulary of the
 /// `pipeline_stage` usage dimension, and of an experiment's primary stage.
 pub const PIPELINE_STAGES: &[&str] = &[
+    "coordinator_session",
     "filed_work",
     "review_finding_revision",
     "post_merge_follow_up",
@@ -62,6 +63,9 @@ pub(crate) fn pipeline_stage(kind: &str, role: Option<&str>, task: Option<&Usage
 }
 
 fn stage_of(kind: &str, role: Option<&str>, created_via: Option<&str>) -> &'static str {
+    if kind == boss_protocol::COORDINATOR_USAGE_KIND {
+        return "coordinator_session";
+    }
     let Ok(kind) = kind.parse::<ExecutionKind>() else {
         return "unclassified";
     };
