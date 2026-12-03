@@ -41,6 +41,12 @@ fn ok_detail_json() -> String {
             name: "buildkite/flunge-ci".into(),
             prior_failures: 2,
         }],
+        recent_same_target: vec![crate::ci_log_reader::RecentTargetFailure {
+            label: "//tools/boss/engine/core:memory_budget_test".into(),
+            url: "https://buildkite.com/flunge/mono/builds/40".into(),
+            branch: "main".into(),
+        }],
+        target_history: Some(crate::ci_log_reader::TargetHistoryStatus::Found),
     }
     .to_json()
 }
@@ -62,6 +68,8 @@ fn treated_ci_fix_brief_renders_jobs_targets_and_guardrails() {
         "Do not raise budgets, thresholds or timeouts",
         "stop and report the evidence",
         "The gathered failure detail is in **Detailed failure** above",
+        "failed on `main`",
+        "https://buildkite.com/flunge/mono/builds/40",
     ] {
         assert!(prompt.contains(required), "missing {required}:\n{prompt}");
     }
@@ -128,6 +136,24 @@ fn untreated_ci_fix_brief_keeps_control_even_when_detail_json_is_present() {
     assert!(prompt.contains("ERROR: test failed at line 42"));
     assert!(!prompt.contains("### Detailed failure"));
     assert!(!prompt.contains("### Guardrails"));
+}
+
+#[test]
+fn treated_retry_launch_renders_the_minted_snapshot_and_ignores_a_later_log_tail() {
+    let mut attempt = sample_ci_attempt();
+    attempt.failure_detail = Some(ok_detail_json());
+    attempt.log_excerpt = Some("RETRY FETCHED LOG that must not replace mint evidence".into());
+    let first = treated_prompt(&attempt);
+    attempt.log_excerpt = Some("second retry fetched a different tail".into());
+    let second = treated_prompt(&attempt);
+    assert_eq!(
+        first, second,
+        "launch rendering must not refetch or rewrite mint evidence"
+    );
+    assert!(first.contains("memory_budget_test"));
+    assert!(first.contains("failed on `main`"));
+    assert!(!first.contains("RETRY FETCHED LOG"));
+    assert!(!first.contains("second retry"));
 }
 
 #[test]

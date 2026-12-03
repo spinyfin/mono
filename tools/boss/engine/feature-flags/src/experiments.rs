@@ -483,7 +483,7 @@ central_experiments! {
             run_predicate: None,
         },
     }),
-    (140, ExperimentSpec {
+    (150, ExperimentSpec {
         key: CI_FIX_DETAILED_BRIEF_EXPERIMENT,
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
@@ -491,6 +491,7 @@ central_experiments! {
         focus: ExperimentFocus {
             primary_stage: "ci_fix_revision",
             applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
         },
     }),
 }

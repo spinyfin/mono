@@ -1774,7 +1774,7 @@ fn compose_revision_directive(
     //  deferred_scope_proposals_seam_enabled, run_done_proposals_seam_enabled,
     //  bazel_workspace, remote_workspace, ci_as_build, ci_fix_detailed_brief)
     // — bundled to keep the parameter count under clippy::too_many_arguments.
-    recovery_and_proposals: (bool, bool, bool, bool, Option<bool>, bool, bool),
+    recovery_and_proposals: (bool, bool, bool, bool, Option<bool>, bool, bool, bool),
 ) -> String {
     let (
         recovered_work,
@@ -2706,28 +2706,7 @@ fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Opt
         );
 
         out.push_str("**Step 2 — Read the log, classify, fix, push.**\n\n");
-        if detailed_section.is_some() {
-            out.push_str(
-                "The gathered failure detail is in **Detailed failure** above. Classify from that \
-                 evidence; fetch a fuller log only if the excerpt is not decisive.\n\n",
-            );
-        } else {
-            out.push_str("Engine-collected log excerpt (failing job tail):\n\n");
-            match attempt.log_excerpt.as_deref().map(str::trim) {
-                Some(tail) if !tail.is_empty() => {
-                    out.push_str("```\n");
-                    out.push_str(tail);
-                    out.push_str("\n```\n\n");
-                }
-                _ => {
-                    out.push_str(
-                        "_The engine's pre-spawn log fetch did not produce an excerpt for this attempt. \
-                     Use the ready-to-run commands above (`bk job log --pipeline …`) or \
-                     `gh run view --log-failed --job <job-id>` (job id from the failing check URL)._\n\n",
-                    );
-                }
-            }
-        }
+        ci_fix_detailed::push_failure_evidence(&mut out, attempt, detailed_section.is_some());
         out.push_str(
             "1. Classify the failure with `\"$BOSS_BIN\" engine ci classify --attempt-id <attempt-id> --class <tractable|flaky_or_infra|unfixable>`.\n   \
                 - `tractable` → there's a clear code change that resolves it. Make it. Push.\n   ",

@@ -129,6 +129,10 @@ async fn injected_factory_parses_bazel_targets_into_failure_detail() {
     assert!(detail.contains("\"ok\":true"), "{detail}");
     assert!(detail.contains("memory_budget_test"), "{detail}");
     assert!(
+        detail.contains("\"target_history\":\"unavailable\""),
+        "mint persists an explicit history marker: {detail}"
+    );
+    assert!(
         attempt.log_excerpt.as_deref().is_some_and(|t| t.contains("FAIL:")),
         "control excerpt stays the 100-line tail of the same log: {:?}",
         attempt.log_excerpt
@@ -228,4 +232,61 @@ async fn enrichment_failures_persist_fallback_and_still_mint_revision() {
         );
         ci_log_reader_hooks::reset();
     }
+}
+
+#[tokio::test]
+async fn launch_retry_cannot_overwrite_minted_target_history() {
+    fn history_reader(_provider: crate::CiProvider, url: &str) -> Box<dyn CiLogReader> {
+        if url.contains("/builds/8") {
+            Box::new(FixedContentLogReader::new(
+                "FAIL: //tools/boss/engine/core:memory_budget_test (Exit 1)\nassertion failed\n",
+            ))
+        } else {
+            Box::new(
+                FixedContentLogReader::new(
+                    "Agent: bk-agent-7\nRunner OS: macos\nFAIL: //tools/boss/engine/core:memory_budget_test (Exit 1)\nassertion failed: rss < budget\n",
+                )
+                .with_history(vec![crate::ci_log_reader::RecentFailedJob {
+                    url: "https://buildkite.com/org/pipe/builds/8#old".into(),
+                    branch: "main".into(),
+                    job_id: "old".into(),
+                }]),
+            )
+        }
+    }
+    ci_log_reader_hooks::set_factory(Some(history_reader));
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/9005";
+    let (product, chore) = make_in_review(&db, "C-log-history", pr);
+    assert!(
+        on_ci_failure_detected(
+            &db,
+            &TreatedPublisher,
+            &fix_checker(),
+            &candidate(&product, &chore, pr),
+            &probe(pr, "head-log-5"),
+            &one_failure()
+        )
+        .await
+    );
+    let attempt = db.active_ci_remediation_for_work_item(&chore).unwrap().unwrap();
+    let minted = attempt.failure_detail.clone().unwrap();
+    assert!(minted.contains("\"target_history\":\"found\""), "{minted}");
+    assert!(minted.contains("memory_budget_test"), "{minted}");
+    assert!(minted.contains("\"branch\":\"main\""), "{minted}");
+    assert!(
+        db.set_ci_remediation_failure_detail(&attempt.id, r#"{"ok":false,"reason":"retry_refetch"}"#)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        db.get_ci_remediation(&attempt.id)
+            .unwrap()
+            .unwrap()
+            .failure_detail
+            .as_deref(),
+        Some(minted.as_str())
+    );
+    ci_log_reader_hooks::reset();
 }

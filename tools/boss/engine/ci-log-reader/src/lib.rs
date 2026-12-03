@@ -37,9 +37,17 @@ pub mod transient;
 
 pub use boss_github::CiProvider;
 pub use failure_detail::{
-    CONTROL_EXCERPT_LINES, CollectedFailureDetail, FailureDetail, JobDetail, RecentCheckFailure, TargetDetail,
-    collect_failure_detail, control_excerpt, format_detailed_brief,
+    CONTROL_EXCERPT_LINES, CollectedFailureDetail, FailureDetail, JobDetail, RecentCheckFailure, RecentTargetFailure,
+    TargetDetail, TargetHistoryStatus, collect_failure_detail, control_excerpt, format_detailed_brief,
 };
+
+/// One prior failed job from a bounded provider history lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentFailedJob {
+    pub url: String,
+    pub branch: String,
+    pub job_id: String,
+}
 
 /// Reader + retrigger surface for one CI provider's failing-job
 /// signals. The engine implements one reader per known provider; an
@@ -59,6 +67,13 @@ pub trait CiLogReader: Send + Sync {
     /// Structured provider host metadata; unavailable fields stay unknown.
     async fn read_host(&self, _job_id: &str) -> Result<(Option<String>, Option<String>)> {
         Ok((None, None))
+    }
+
+    /// Bounded recent failed jobs on this pipeline or repository, excluding
+    /// the current build when the reader knows it. An error means history is
+    /// unavailable, not that the target is stable.
+    async fn list_recent_failed_jobs(&self) -> Result<Vec<RecentFailedJob>> {
+        Err(anyhow!("recent-failure history unavailable"))
     }
 
     /// Re-trigger a failed job. The `id` argument is the
@@ -151,6 +166,16 @@ impl CiLogReader for BuildkiteLogReader {
         .await
     }
 
+    async fn list_recent_failed_jobs(&self) -> Result<Vec<RecentFailedJob>> {
+        let path = format!(
+            "/pipelines/{}/builds?state=failed&per_page={}",
+            self.pipeline_slug,
+            crate::failure_detail::MAX_HISTORY_BUILDS + 1
+        );
+        let output = run_capture(&self.binary, &["api", &path]).await?;
+        parse_buildkite_recent_failed_jobs(&output, &self.build_number, crate::failure_detail::MAX_HISTORY_BUILDS)
+    }
+
     async fn read_host(&self, job_id: &str) -> Result<(Option<String>, Option<String>)> {
         let url = self
             .build_url
@@ -194,6 +219,7 @@ impl CiLogReader for BuildkiteLogReader {
 pub struct GithubActionsLogReader {
     binary: String,
     repository: Option<String>,
+    run_id: Option<String>,
 }
 
 impl Default for GithubActionsLogReader {
@@ -207,6 +233,7 @@ impl GithubActionsLogReader {
         Self {
             binary: "gh".to_owned(),
             repository: None,
+            run_id: None,
         }
     }
 
@@ -214,12 +241,19 @@ impl GithubActionsLogReader {
         Self {
             binary: binary.into(),
             repository: None,
+            run_id: None,
         }
     }
 
     /// Pin repository discovery for engine probes that run outside a checkout.
     pub fn with_repository(mut self, repository: impl Into<String>) -> Self {
         self.repository = Some(repository.into());
+        self
+    }
+
+    /// Pin the current run so history listing can skip it.
+    pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
+        self.run_id = Some(run_id.into());
         self
     }
 
@@ -241,6 +275,36 @@ impl CiLogReader for GithubActionsLogReader {
 
     async fn read_log_full(&self, job_id: &str) -> Result<String> {
         self.run(&["run", "view", "--log-failed", "--job", job_id]).await
+    }
+
+    async fn list_recent_failed_jobs(&self) -> Result<Vec<RecentFailedJob>> {
+        let repo = self
+            .repository
+            .as_deref()
+            .context("missing GitHub repository for failed-run history")?;
+        let runs_path = format!(
+            "repos/{repo}/actions/runs?status=failure&per_page={}",
+            crate::failure_detail::MAX_HISTORY_BUILDS + 1
+        );
+        let raw = run_capture(&self.binary, &["api", &runs_path]).await?;
+        let runs =
+            parse_gha_recent_failed_runs(&raw, self.run_id.as_deref(), crate::failure_detail::MAX_HISTORY_BUILDS)?;
+        let mut out = Vec::new();
+        for (run_id, html_url, branch) in runs {
+            let jobs_path = format!("repos/{repo}/actions/runs/{run_id}/jobs");
+            let jobs_raw = run_capture(&self.binary, &["api", &jobs_path]).await?;
+            for job_id in parse_gha_failed_job_ids(&jobs_raw) {
+                out.push(RecentFailedJob {
+                    url: format!("{html_url}/job/{job_id}"),
+                    branch: branch.clone(),
+                    job_id,
+                });
+                if out.len() >= crate::failure_detail::MAX_HISTORY_LOGS {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn read_host(&self, job_id: &str) -> Result<(Option<String>, Option<String>)> {
@@ -346,13 +410,21 @@ impl CiLogReader for NoOpCiLogReader {
 #[derive(Debug, Clone)]
 pub struct FixedContentLogReader {
     content: String,
+    history: Option<Vec<RecentFailedJob>>,
 }
 
 impl FixedContentLogReader {
     pub fn new(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            history: None,
         }
+    }
+
+    /// Successful history lookup, including an empty window.
+    pub fn with_history(mut self, jobs: Vec<RecentFailedJob>) -> Self {
+        self.history = Some(jobs);
+        self
     }
 }
 
@@ -364,6 +436,12 @@ impl CiLogReader for FixedContentLogReader {
 
     async fn read_log_full(&self, _job_id: &str) -> Result<String> {
         Ok(self.content.clone())
+    }
+
+    async fn list_recent_failed_jobs(&self) -> Result<Vec<RecentFailedJob>> {
+        self.history
+            .clone()
+            .ok_or_else(|| anyhow!("recent-failure history unavailable"))
     }
 
     async fn retrigger(&self, id: &str) -> Result<String> {
@@ -478,6 +556,9 @@ pub fn reader_for_with_binaries(
                     reader = reader.with_repository(format!("{owner}/{repo}"));
                 }
             }
+            if let Some(run_id) = parse_gha_run_id(target_url) {
+                reader = reader.with_run_id(run_id);
+            }
             Box::new(reader)
         }
         CiProvider::Other => Box::new(UnknownProviderReader),
@@ -549,6 +630,116 @@ fn path_segment_after(url: &str, marker: &str) -> Option<String> {
 /// [`parse_buildkite_job_id`] for why.
 pub fn parse_gha_job_id(url: &str) -> Option<String> {
     boss_github::parse_provider_job_id(CiProvider::GithubActions, url)
+}
+
+/// Parse a Buildkite `GET /pipelines/.../builds?state=failed` array, skipping
+/// `current_build_number` and keeping failed script jobs.
+pub fn parse_buildkite_recent_failed_jobs(
+    output: &str,
+    current_build_number: &str,
+    limit: usize,
+) -> Result<Vec<RecentFailedJob>> {
+    let builds: serde_json::Value = serde_json::from_str(output).context("parsing Buildkite failed-build list")?;
+    let builds = builds
+        .as_array()
+        .context("Buildkite failed-build list is not an array")?;
+    let mut out = Vec::new();
+    for build in builds {
+        let number = build["number"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| build["number"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if number.is_empty() || number == current_build_number {
+            continue;
+        }
+        let branch = build["branch"].as_str().unwrap_or_default().to_owned();
+        let web_url = build["web_url"].as_str().unwrap_or_default().to_owned();
+        if web_url.is_empty() {
+            continue;
+        }
+        let Some(jobs) = build["jobs"].as_array() else {
+            continue;
+        };
+        for job in jobs {
+            if job["state"].as_str() != Some("failed") {
+                continue;
+            }
+            if let Some(job_type) = job["type"].as_str()
+                && job_type != "script"
+            {
+                continue;
+            }
+            let Some(job_id) = job["id"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            out.push(RecentFailedJob {
+                url: format!("{web_url}#{job_id}"),
+                branch: branch.clone(),
+                job_id: job_id.to_owned(),
+            });
+            if out.len() >= limit {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parse GitHub Actions `GET /repos/.../actions/runs?status=failure`.
+pub fn parse_gha_recent_failed_runs(
+    output: &str,
+    current_run_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<(String, String, String)>> {
+    let body: serde_json::Value = serde_json::from_str(output).context("parsing GitHub Actions failed-run list")?;
+    let runs = body["workflow_runs"]
+        .as_array()
+        .context("GitHub Actions failed-run list is missing workflow_runs")?;
+    let mut out = Vec::new();
+    for run in runs {
+        let Some(id) = run["id"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| run["id"].as_str().map(str::to_owned))
+        else {
+            continue;
+        };
+        if current_run_id.is_some_and(|current| current == id) {
+            continue;
+        }
+        let Some(html_url) = run["html_url"].as_str().filter(|url| !url.is_empty()) else {
+            continue;
+        };
+        out.push((
+            id,
+            html_url.to_owned(),
+            run["head_branch"].as_str().unwrap_or_default().to_owned(),
+        ));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Parse GitHub Actions job ids with `conclusion=failure`.
+pub fn parse_gha_failed_job_ids(output: &str) -> Vec<String> {
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(output) else {
+        return Vec::new();
+    };
+    body["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|job| job["conclusion"].as_str() == Some("failure"))
+        .filter_map(|job| {
+            job["id"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| job["id"].as_str().map(str::to_owned))
+        })
+        .collect()
 }
 
 /// One failed Buildkite build discovered on a `trunk-merge/*` construction
@@ -1036,6 +1227,53 @@ mod tests {
     fn gha_run_id_parses_from_canonical_url() {
         let url = "https://github.com/owner/repo/actions/runs/9988776655/job/12345";
         assert_eq!(parse_gha_run_id(url).as_deref(), Some("9988776655"));
+    }
+
+    #[test]
+    fn parse_buildkite_recent_failed_jobs_skips_current_build_and_non_script_jobs() {
+        let json = r#"[{
+            "number": 9,
+            "branch": "pr-1",
+            "web_url": "https://buildkite.com/org/pipe/builds/9",
+            "jobs": [{"id": "cur", "state": "failed", "type": "script"}]
+        },{
+            "number": 8,
+            "branch": "main",
+            "web_url": "https://buildkite.com/org/pipe/builds/8",
+            "jobs": [
+                {"id": "wait", "state": "failed", "type": "waiter"},
+                {"id": "old", "state": "failed", "type": "script"},
+                {"id": "ok", "state": "passed", "type": "script"}
+            ]
+        }]"#;
+        let jobs = parse_buildkite_recent_failed_jobs(json, "9", 5).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, "old");
+        assert_eq!(jobs[0].branch, "main");
+        assert_eq!(jobs[0].url, "https://buildkite.com/org/pipe/builds/8#old");
+    }
+
+    #[test]
+    fn parse_gha_recent_failed_runs_skips_current_run() {
+        let json = r#"{"workflow_runs":[
+            {"id": 11, "html_url": "https://github.com/o/r/actions/runs/11", "head_branch": "pr-1"},
+            {"id": 10, "html_url": "https://github.com/o/r/actions/runs/10", "head_branch": "main"}
+        ]}"#;
+        let runs = parse_gha_recent_failed_runs(json, Some("11"), 5).unwrap();
+        assert_eq!(
+            runs,
+            vec![(
+                "10".into(),
+                "https://github.com/o/r/actions/runs/10".into(),
+                "main".into()
+            )]
+        );
+        assert_eq!(
+            parse_gha_failed_job_ids(
+                r#"{"jobs":[{"id": 99, "conclusion": "failure"},{"id": 98, "conclusion": "success"}]}"#
+            ),
+            vec!["99"]
+        );
     }
 
     #[test]

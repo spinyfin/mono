@@ -22,17 +22,31 @@ pub const MAX_ERROR_CHARS: usize = 1500;
 pub const MAX_BRIEF_CHARS: usize = 8192;
 /// Trailing log lines stored as the control `log_excerpt`.
 pub const CONTROL_EXCERPT_LINES: usize = 100;
+/// Failed builds inspected for a same-target match (excluding the current build).
+pub const MAX_HISTORY_BUILDS: usize = 5;
+/// Prior job logs fetched while matching target labels.
+pub const MAX_HISTORY_LOGS: usize = 5;
+/// Prior matches rendered in the brief.
+pub const MAX_RENDERED_HISTORY: usize = 3;
 
 /// JSON stored on `ci_remediations.failure_detail`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct FailureDetail {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
     pub jobs: Vec<JobDetail>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
     pub recent_same_check: Vec<RecentCheckFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub recent_same_target: Vec<RecentTargetFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_history: Option<TargetHistoryStatus>,
 }
 
 /// One failing check/job the engine could name at mint.
@@ -72,6 +86,24 @@ pub struct RecentCheckFailure {
     pub prior_failures: u64,
 }
 
+/// A prior build where the same Bazel target failed, keyed by label + pipeline/repo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentTargetFailure {
+    pub label: String,
+    pub url: String,
+    pub branch: String,
+}
+
+/// Outcome of the bounded same-target history lookup.
+/// `unavailable` and `none_in_window` must not be read as proof the target is stable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetHistoryStatus {
+    Found,
+    NoneInWindow,
+    Unavailable,
+}
+
 impl FailureDetail {
     pub fn fallback(reason: &str) -> Self {
         Self {
@@ -79,6 +111,8 @@ impl FailureDetail {
             reason: Some(reason.to_owned()),
             jobs: Vec::new(),
             recent_same_check: Vec::new(),
+            recent_same_target: Vec::new(),
+            target_history: Some(TargetHistoryStatus::Unavailable),
         }
     }
 
@@ -103,7 +137,6 @@ pub struct CollectedFailureDetail {
 pub async fn collect_failure_detail(
     failures: &[RequiredCheckFailure],
     make_reader: CiLogReaderFactory,
-    recent_same_check: Vec<RecentCheckFailure>,
 ) -> CollectedFailureDetail {
     let mut jobs = Vec::new();
     let mut readers = std::collections::HashMap::new();
@@ -148,11 +181,14 @@ pub async fn collect_failure_detail(
     if failures.is_empty() {
         reason = Some("no_job_id");
     }
+    let (recent_same_target, target_history) = collect_target_history(&jobs, make_reader).await;
     let json = FailureDetail {
         ok: reason.is_none(),
         reason: reason.map(str::to_owned),
         jobs,
-        recent_same_check,
+        recent_same_check: Vec::new(),
+        recent_same_target,
+        target_history: Some(target_history),
     }
     .to_json();
     CollectedFailureDetail { first_full_log, json }
@@ -176,7 +212,86 @@ pub async fn collect_snapshot(raw: &str, make_reader: CiLogReaderFactory) -> Str
                 .build()
         })
         .collect();
-    collect_failure_detail(&failures, make_reader, Vec::new()).await.json
+    collect_failure_detail(&failures, make_reader).await.json
+}
+
+async fn collect_target_history(
+    jobs: &[JobDetail],
+    make_reader: CiLogReaderFactory,
+) -> (Vec<RecentTargetFailure>, TargetHistoryStatus) {
+    let labels: std::collections::BTreeSet<&str> = jobs
+        .iter()
+        .flat_map(|job| job.targets.iter().map(|target| target.label.as_str()))
+        .collect();
+    if labels.is_empty() {
+        return (Vec::new(), TargetHistoryStatus::Unavailable);
+    }
+    let current_job_ids: std::collections::BTreeSet<&str> =
+        jobs.iter().filter_map(|job| job.job_id.as_deref()).collect();
+    let current_builds: std::collections::BTreeSet<&str> = jobs
+        .iter()
+        .map(|job| job.url.split('#').next().unwrap_or(&job.url))
+        .collect();
+    let mut found = Vec::new();
+    let mut inspected = 0usize;
+    let mut listed_empty = false;
+    let mut logs_fetched = 0usize;
+    let mut seen_keys = std::collections::HashSet::new();
+    for job in jobs {
+        let provider = match job.provider.as_str() {
+            "buildkite" => boss_github::CiProvider::Buildkite,
+            "github_actions" => boss_github::CiProvider::GithubActions,
+            _ => continue,
+        };
+        let pipeline_key = job.url.split('#').next().unwrap_or(&job.url);
+        if !seen_keys.insert(pipeline_key.to_owned()) {
+            continue;
+        }
+        let reader = make_reader(provider, &job.url);
+        let priors = match reader.list_recent_failed_jobs().await {
+            Ok(priors) if priors.is_empty() => {
+                listed_empty = true;
+                continue;
+            }
+            Ok(priors) => priors,
+            Err(_) => continue,
+        };
+        for prior in priors.into_iter().take(MAX_HISTORY_BUILDS) {
+            let prior_build = prior.url.split('#').next().unwrap_or(&prior.url);
+            if current_builds.contains(prior_build) || current_job_ids.contains(prior.job_id.as_str()) {
+                continue;
+            }
+            if logs_fetched >= MAX_HISTORY_LOGS {
+                break;
+            }
+            logs_fetched += 1;
+            let Ok(log) = make_reader(provider, &prior.url).read_log_full(&prior.job_id).await else {
+                continue;
+            };
+            inspected += 1;
+            for target in parse_targets(&log) {
+                if labels.contains(target.label.as_str())
+                    && !found
+                        .iter()
+                        .any(|hit: &RecentTargetFailure| hit.label == target.label && hit.url == prior.url)
+                {
+                    found.push(RecentTargetFailure {
+                        label: target.label,
+                        url: prior.url.clone(),
+                        branch: prior.branch.clone(),
+                    });
+                }
+            }
+        }
+    }
+    if !found.is_empty() {
+        found.truncate(MAX_RENDERED_HISTORY);
+        (found, TargetHistoryStatus::Found)
+    } else if inspected > 0 || listed_empty {
+        (Vec::new(), TargetHistoryStatus::NoneInWindow)
+    } else {
+        (Vec::new(), TargetHistoryStatus::Unavailable)
+    }
 }
 
 fn provider_name(provider: boss_github::CiProvider) -> String {
@@ -408,6 +523,7 @@ pub fn format_detailed_brief(json: &str) -> Option<String> {
         - If the failure looks pre-existing on main or flaky rather than caused by this PR, \
         stop and report the evidence. Do not change unrelated code.\n\n",
     );
+    out.push_str(&format_target_history(&detail));
     let total: usize = detail.jobs.iter().map(|j| j.targets.len()).sum();
     let mut shown = 0;
     for job in &detail.jobs {
@@ -443,6 +559,33 @@ pub fn format_detailed_brief(json: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+fn format_target_history(detail: &FailureDetail) -> String {
+    let mut out = String::from("#### Recent same-target failures\n\n");
+    match detail.target_history.unwrap_or(TargetHistoryStatus::Unavailable) {
+        TargetHistoryStatus::Found if !detail.recent_same_target.is_empty() => {
+            for hit in detail.recent_same_target.iter().take(MAX_RENDERED_HISTORY) {
+                out.push_str(&format!(
+                    "- `{}` failed on `{}`: {}\n",
+                    clip(&hit.label, 256),
+                    clip(&hit.branch, 80),
+                    clip(&hit.url, 512)
+                ));
+            }
+            out.push('\n');
+        }
+        TargetHistoryStatus::NoneInWindow => {
+            out.push_str(&format!(
+                "No matching target in the last {MAX_HISTORY_BUILDS} failed builds of this pipeline or repository. \
+                 That does not prove the target is stable.\n\n"
+            ));
+        }
+        TargetHistoryStatus::Found | TargetHistoryStatus::Unavailable => {
+            out.push_str("Recent same-target history is unavailable. That is not evidence the target is stable.\n\n");
+        }
+    }
+    out
 }
 
 /// Control excerpt: last [`CONTROL_EXCERPT_LINES`] of `full`.
@@ -534,6 +677,12 @@ ERROR: //foo:lib: building failed
                 name: "buildkite/flunge-ci".into(),
                 prior_failures: 2,
             }],
+            recent_same_target: vec![RecentTargetFailure {
+                label: "//foo:bar".into(),
+                url: "https://buildkite.com/x/y/builds/8".into(),
+                branch: "main".into(),
+            }],
+            target_history: Some(TargetHistoryStatus::Found),
         }
         .to_json();
         let brief = format_detailed_brief(&json).expect("ok snapshot");
@@ -547,6 +696,8 @@ ERROR: //foo:lib: building failed
             "assertion failed",
             "Do not raise budgets",
             "pre-existing",
+            "failed on `main`",
+            "https://buildkite.com/x/y/builds/8",
         ] {
             assert!(brief.contains(needle), "missing {needle}: {brief}");
         }
@@ -591,6 +742,8 @@ ERROR: //foo:lib: building failed
             reason: None,
             jobs: vec![job; MAX_JOBS],
             recent_same_check: vec![],
+            recent_same_target: vec![],
+            target_history: Some(TargetHistoryStatus::Unavailable),
         };
         let brief = format_detailed_brief(&detail.to_json()).unwrap();
         assert!(brief.len() <= MAX_BRIEF_CHARS);
@@ -626,7 +779,7 @@ ERROR: //foo:lib: building failed
         }
         let mut first = check("first");
         first.target_url = "missing".into();
-        let result = collect_failure_detail(&[first, check("second")], reader, vec![]).await;
+        let result = collect_failure_detail(&[first, check("second")], reader).await;
         assert!(result.first_full_log.is_none());
         assert!(result.json.contains("partial_fetch_failed"));
         let mut no_id = check("build-only");
@@ -637,14 +790,14 @@ ERROR: //foo:lib: building failed
             vec![no_id],
             vec![check("ci"); MAX_JOBS + 1],
         ] {
-            let detail = collect_failure_detail(&checks, reader, vec![]).await;
+            let detail = collect_failure_detail(&checks, reader).await;
             assert!(!FailureDetail::from_json(&detail.json).unwrap().ok);
         }
         fn parse_miss(_: boss_github::CiProvider, _: &str) -> Box<dyn crate::CiLogReader> {
             Box::new(crate::FixedContentLogReader::new("lint failed"))
         }
         assert!(
-            collect_failure_detail(&[check("lint")], parse_miss, vec![])
+            collect_failure_detail(&[check("lint")], parse_miss)
                 .await
                 .json
                 .contains("no_targets_parsed")
@@ -717,7 +870,7 @@ esac
         fn reader(_: CiProvider, _: &str) -> Box<dyn crate::CiLogReader> {
             Box::new(MetadataFailure)
         }
-        let detail = collect_failure_detail(&[check("ci")], reader, vec![]).await;
+        let detail = collect_failure_detail(&[check("ci")], reader).await;
         assert!(detail.first_full_log.unwrap().contains("assertion failed"));
         assert_eq!(
             FailureDetail::from_json(&detail.json).unwrap().reason.as_deref(),
@@ -763,5 +916,90 @@ esac
         let error = job.targets[0].error.as_deref().unwrap();
         assert!(error.lines().count() <= MAX_ERROR_LINES);
         assert!(error.len() <= MAX_ERROR_CHARS + 8);
+    }
+
+    fn history_reader(url: &str) -> Box<dyn crate::CiLogReader> {
+        match url {
+            u if u.contains("/builds/8") => Box::new(crate::FixedContentLogReader::new(
+                "FAIL: //foo:bar (Exit 1)\nassertion failed\n",
+            )),
+            u if u.contains("/builds/7") => Box::new(crate::FixedContentLogReader::new(
+                "FAIL: //foo:other (Exit 1)\nassertion failed\n",
+            )),
+            _ => Box::new(
+                crate::FixedContentLogReader::new("FAIL: //foo:bar (Exit 1)\nassertion failed\n").with_history(vec![
+                    crate::RecentFailedJob {
+                        url: "https://buildkite.com/org/pipe/builds/8#old".into(),
+                        branch: "main".into(),
+                        job_id: "old".into(),
+                    },
+                    crate::RecentFailedJob {
+                        url: "https://buildkite.com/org/pipe/builds/7#diff".into(),
+                        branch: "feature/other".into(),
+                        job_id: "diff".into(),
+                    },
+                ]),
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn history_matches_same_target_on_main_and_ignores_a_different_target() {
+        fn reader(_: boss_github::CiProvider, url: &str) -> Box<dyn crate::CiLogReader> {
+            history_reader(url)
+        }
+        let detail = FailureDetail::from_json(&collect_failure_detail(&[check("ci")], reader).await.json).unwrap();
+        assert_eq!(detail.target_history, Some(TargetHistoryStatus::Found));
+        assert_eq!(detail.recent_same_target.len(), 1);
+        assert_eq!(detail.recent_same_target[0].label, "//foo:bar");
+        assert_eq!(detail.recent_same_target[0].branch, "main");
+        assert!(detail.recent_same_target[0].url.contains("/builds/8"));
+        assert!(!detail.recent_same_target.iter().any(|hit| hit.label == "//foo:other"));
+        let brief = format_detailed_brief(&detail.to_json()).unwrap();
+        assert!(brief.contains("failed on `main`"));
+        assert!(brief.contains("/builds/8"));
+        assert!(!brief.contains("feature/other"));
+    }
+
+    #[tokio::test]
+    async fn history_none_in_window_when_only_a_different_target_failed() {
+        fn reader(_: boss_github::CiProvider, url: &str) -> Box<dyn crate::CiLogReader> {
+            if url.contains("/builds/7") {
+                Box::new(crate::FixedContentLogReader::new(
+                    "FAIL: //foo:other (Exit 1)\nassertion failed\n",
+                ))
+            } else {
+                Box::new(
+                    crate::FixedContentLogReader::new("FAIL: //foo:bar (Exit 1)\nassertion failed\n").with_history(
+                        vec![crate::RecentFailedJob {
+                            url: "https://buildkite.com/org/pipe/builds/7#diff".into(),
+                            branch: "main".into(),
+                            job_id: "diff".into(),
+                        }],
+                    ),
+                )
+            }
+        }
+        let detail = FailureDetail::from_json(&collect_failure_detail(&[check("ci")], reader).await.json).unwrap();
+        assert_eq!(detail.target_history, Some(TargetHistoryStatus::NoneInWindow));
+        assert!(detail.recent_same_target.is_empty());
+        let brief = format_detailed_brief(&detail.to_json()).unwrap();
+        assert!(brief.contains("does not prove the target is stable"));
+        assert!(!brief.contains("failed on `main`"));
+    }
+
+    #[tokio::test]
+    async fn history_unavailable_does_not_imply_stability() {
+        fn reader(_: boss_github::CiProvider, _: &str) -> Box<dyn crate::CiLogReader> {
+            Box::new(crate::FixedContentLogReader::new(
+                "FAIL: //foo:bar (Exit 1)\nassertion failed\n",
+            ))
+        }
+        let detail = FailureDetail::from_json(&collect_failure_detail(&[check("ci")], reader).await.json).unwrap();
+        assert_eq!(detail.target_history, Some(TargetHistoryStatus::Unavailable));
+        assert!(detail.recent_same_target.is_empty());
+        let brief = format_detailed_brief(&detail.to_json()).unwrap();
+        assert!(brief.contains("history is unavailable"));
+        assert!(brief.contains("not evidence the target is stable"));
     }
 }

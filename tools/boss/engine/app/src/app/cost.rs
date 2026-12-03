@@ -980,7 +980,12 @@ mod tests {
             .collect();
         assert_eq!(
             worker_prompt_holders,
-            ["blocking_waits", "terse_worker_output", "ci_as_build", "ci_fix_detailed_brief"],
+            [
+                "blocking_waits",
+                "terse_worker_output",
+                "ci_as_build",
+                "ci_fix_detailed_brief"
+            ],
             "batched_search must not hold worker_prompt; only the registered brief experiments should, got {:?}",
             report.experiments
         );
