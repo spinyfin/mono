@@ -182,6 +182,7 @@ def runtime_libraries():
             "//tools/boss/engine/stdout-progress",
             "//tools/boss/engine/storage-values",
             "//tools/boss/engine/usage-report",
+            "//tools/boss/engine/structured-call",
             "//tools/boss/engine/structured-output",
             "//tools/boss/engine/task-scope",
             "//tools/boss/engine/timer-wheel",

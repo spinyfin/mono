@@ -213,7 +213,7 @@ pub mod startup_pane_reconcile;
 pub mod startup_timing;
 pub mod stdout_progress;
 pub mod stranded_answering_sweep;
-pub mod structured_call;
+pub use boss_engine_structured_call as structured_call;
 pub mod unverified_local_workers;
 pub use boss_engine_structured_output as structured_output;
 #[cfg(test)]

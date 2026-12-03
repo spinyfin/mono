@@ -1,23 +1,27 @@
 //! A reusable forced-tool-call structured-output helper over the shared
-//! [`crate::claude_client`] pipeline.
+//! [`boss_claude_client`] pipeline.
 //!
 //! Several engine features need the same thing: force the model to emit a
 //! *typed* structured value by defining a single tool whose `input_schema` is
 //! the target shape, forcing that tool with `tool_choice`, and deserialising
 //! the tool's `input` straight into a Rust type — never parsing free-form
-//! prose. Today the [`crate::planner`] does this inline; the dedup decision
-//! (`tools/boss/docs/designs/notification-dedup-scoring.md` R7) needs it too.
-//! Rather than copy the request-shaping / extraction / error-mapping a second
-//! time, this module factors it out so both share one implementation. See
+//! prose. The engine planner used to do this inline; the dedup decision
+//! (`tools/boss/docs/designs/notification-dedup-scoring.md` R7) needs it too,
+//! as does semantic repair review. Rather than copy the request-shaping /
+//! extraction / error-mapping, this crate is the one implementation. See
 //! design R7: "build it as a small reusable `structured_call` helper … so the
 //! auto-populate Planner can share it."
+//!
+//! The crate sits below engine `core` and feature crates: it may import
+//! [`boss_claude_client`], and those crates may import this one. Nothing here
+//! may import from `core` or from a feature crate.
 //!
 //! ## What it owns vs. what the caller owns
 //!
 //! This helper owns the *mechanics* of a forced tool call: assembling the
-//! `tools` / `tool_choice` blocks, sending via [`crate::claude_client`], pulling
+//! `tools` / `tool_choice` blocks, sending via [`boss_claude_client`], pulling
 //! the forced tool's `input` out of the response, and mapping the shared
-//! [`ClaudeError`](crate::claude_client::ClaudeError) taxonomy into a typed
+//! [`ClaudeError`](boss_claude_client::ClaudeError) taxonomy into a typed
 //! [`StructuredCallOutcome`]. The caller owns its *feature*: the model, token
 //! budget, effort, system prompt, user prompt, tool name/description, the JSON
 //! schema, the [`CallConfig`] (timeout + retry), and all post-validation of the
@@ -26,7 +30,7 @@
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::claude_client::{self, CallConfig, ClaudeError, Message, MessagesRequest, MessagesResponse};
+use boss_claude_client::{self as claude_client, CallConfig, ClaudeError, Message, MessagesRequest, MessagesResponse};
 
 /// Everything one forced-tool-call needs, minus transport config (that is the
 /// [`CallConfig`]). Uses `#[derive(bon::Builder)]` per the repo's giant-struct
@@ -100,6 +104,20 @@ impl<T> StructuredCallOutcome<T> {
             }
             StructuredCallOutcome::Transport(err) => err.clone(),
             StructuredCallOutcome::InvalidOutput(err) => err.clone(),
+        }
+    }
+
+    /// Whether retrying the same call could plausibly succeed. Mirrors
+    /// [`ClaudeError::is_retryable`]: HTTP 429, any 5xx, and transport failures
+    /// are transient. A missing key, a 4xx, or an off-schema tool payload will
+    /// not change on retry of this request.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            StructuredCallOutcome::ApiError { status, .. } => *status == 429 || (500..=599).contains(status),
+            StructuredCallOutcome::Transport(_) => true,
+            StructuredCallOutcome::Success(_)
+            | StructuredCallOutcome::NoApiKey
+            | StructuredCallOutcome::InvalidOutput(_) => false,
         }
     }
 }
@@ -346,5 +364,38 @@ mod tests {
     fn clip_truncates_on_char_boundary() {
         assert_eq!(clip("hello", 100), "hello");
         assert_eq!(clip("hello world", 5), "hello…");
+    }
+
+    #[test]
+    fn outcome_classifies_transient_and_deterministic_failures() {
+        let success = StructuredCallOutcome::Success(Emitted {
+            n: 1,
+            label: "ok".into(),
+        });
+        assert!(!success.is_transient());
+        assert!(!StructuredCallOutcome::<Emitted>::NoApiKey.is_transient());
+        assert!(!StructuredCallOutcome::<Emitted>::InvalidOutput("no tool".into()).is_transient());
+        assert!(
+            !StructuredCallOutcome::<Emitted>::ApiError {
+                status: 401,
+                snippet: "bad key".into(),
+            }
+            .is_transient()
+        );
+        assert!(
+            StructuredCallOutcome::<Emitted>::ApiError {
+                status: 429,
+                snippet: "slow down".into(),
+            }
+            .is_transient()
+        );
+        assert!(
+            StructuredCallOutcome::<Emitted>::ApiError {
+                status: 529,
+                snippet: "overloaded".into(),
+            }
+            .is_transient()
+        );
+        assert!(StructuredCallOutcome::<Emitted>::Transport("timeout".into()).is_transient());
     }
 }

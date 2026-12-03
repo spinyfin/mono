@@ -5,7 +5,8 @@
 //!
 //! Boss makes a handful of small LLM calls for itself, not on behalf of a
 //! worker: the live-status one-liner, the pane titlebar phrase, the attentions
-//! backstop extraction, the comment-intent classifier, and the Planner. Each
+//! backstop extraction, the comment-intent classifier, semantic repair review,
+//! and the Planner. Each
 //! used to hard-code `https://api.anthropic.com/v1/messages` plus a pinned
 //! model. This crate is the seam that replaced those constants.
 //!

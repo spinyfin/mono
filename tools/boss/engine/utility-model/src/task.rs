@@ -28,6 +28,8 @@ pub enum UtilityTask {
     /// Single-shot `revision` / `question` classification of one comment
     /// (`boss_engine_comment_classifier`). Detached-async, cheap, frequent.
     CommentIntent,
+    /// Compare approved and repaired PR patches before continuing a merge.
+    MergeIntentReview,
     /// Project decomposition into a task graph (`planner.rs`). Rare, slow, and
     /// the one member that legitimately wants a large model.
     Planner,
@@ -35,11 +37,12 @@ pub enum UtilityTask {
 
 /// Every task, in declaration order. Used by providers that resolve their
 /// whole table up front and by the crate's own coverage tests.
-pub const ALL_TASKS: [UtilityTask; 5] = [
+pub const ALL_TASKS: [UtilityTask; 6] = [
     UtilityTask::LiveStatus,
     UtilityTask::PaneSummary,
     UtilityTask::AttentionsBackstop,
     UtilityTask::CommentIntent,
+    UtilityTask::MergeIntentReview,
     UtilityTask::Planner,
 ];
 
@@ -53,6 +56,7 @@ impl UtilityTask {
             Self::PaneSummary => "pane_summary",
             Self::AttentionsBackstop => "attentions_backstop",
             Self::CommentIntent => "comment_intent",
+            Self::MergeIntentReview => "merge_intent_review",
             Self::Planner => "planner",
         }
     }
@@ -65,7 +69,7 @@ impl UtilityTask {
         match self {
             Self::AttentionsBackstop => Some("BOSS_BACKSTOP_API_KEY"),
             Self::CommentIntent => Some("BOSS_INTENT_CLASSIFIER_API_KEY"),
-            Self::LiveStatus | Self::PaneSummary | Self::Planner => None,
+            Self::LiveStatus | Self::PaneSummary | Self::Planner | Self::MergeIntentReview => None,
         }
     }
 
@@ -79,6 +83,7 @@ impl UtilityTask {
             Self::PaneSummary => "BOSS_UTILITY_MODEL_PANE_SUMMARY",
             Self::AttentionsBackstop => "BOSS_UTILITY_MODEL_ATTENTIONS_BACKSTOP",
             Self::CommentIntent => "BOSS_UTILITY_MODEL_COMMENT_INTENT",
+            Self::MergeIntentReview => "BOSS_UTILITY_MODEL_MERGE_INTENT_REVIEW",
             Self::Planner => "BOSS_UTILITY_MODEL_PLANNER",
         }
     }
@@ -95,6 +100,7 @@ impl UtilityTask {
             Self::PaneSummary => "claude-sonnet-4-6",
             Self::AttentionsBackstop => "claude-haiku-4-5-20251001",
             Self::CommentIntent => "claude-haiku-4-5-20251001",
+            Self::MergeIntentReview => "claude-sonnet-4-6",
             Self::Planner => "claude-opus-4-8",
         }
     }
@@ -139,6 +145,7 @@ mod tests {
             "claude-haiku-4-5-20251001"
         );
         assert_eq!(UtilityTask::CommentIntent.default_model(), "claude-haiku-4-5-20251001");
+        assert_eq!(UtilityTask::MergeIntentReview.default_model(), "claude-sonnet-4-6");
         assert_eq!(UtilityTask::Planner.default_model(), "claude-opus-4-8");
     }
 
@@ -154,5 +161,6 @@ mod tests {
         assert_eq!(UtilityTask::LiveStatus.key_env(), None);
         assert_eq!(UtilityTask::PaneSummary.key_env(), None);
         assert_eq!(UtilityTask::Planner.key_env(), None);
+        assert_eq!(UtilityTask::MergeIntentReview.key_env(), None);
     }
 }
