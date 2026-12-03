@@ -27,6 +27,14 @@ fn main() {
         let module = file.file_stem().and_then(|s| s.to_str()).expect("flag file name");
         let body = std::fs::read_to_string(file).expect("read flag file");
         writeln!(generated, "pub mod {module} {{\n{body}}}").unwrap();
+        for line in body.lines() {
+            if let Some(declaration) = line.strip_prefix("pub const ") {
+                let (name, ty) = declaration.split_once(": ").expect("constant type");
+                if ty.starts_with("&str =") || ty.starts_with("u64 =") {
+                    writeln!(generated, "pub use {module}::{name};").unwrap();
+                }
+            }
+        }
         let has = |item: &str| body.lines().any(|line| line.starts_with(item));
         if has("pub const SPEC:") {
             writeln!(flags, "    ({module}::RANK, {module}::SPEC),").unwrap();

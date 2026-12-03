@@ -22,6 +22,9 @@ files=$$(for f in $(SRCS); do echo "$$f"; done | sort)
     echo "pub mod $$(basename "$$f" .rs) {"
     cat "$$f"
     echo "}"
+    for constant in $$(sed -nE 's/^pub const ([A-Z_]+): (&str|u64) =.*/\\1/p' "$$f"); do
+      echo "pub use $$(basename "$$f" .rs)::$$constant;"
+    done
   done
   echo 'pub(crate) const GENERATED: &[(u32, crate::FeatureFlagSpec)] = &['
   for f in $$files; do
