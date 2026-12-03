@@ -356,6 +356,28 @@ The population overlaps `delta_rereview`, which changes which reviewers run on r
 
 The tier is applied when the revision launches, from the arm that same launch records, so the tier a CI-fix revision ran on is always a function of its recorded arm and the kill switch acts on the next launch (including a retry). The revision row keeps its `investigation` reasoning; read the model and effort that ran from the launch record. A CI-fix revision on a remote host records no arms and is never treated.
 
+### `ci_fix_detailed_brief`
+
+| Property              | Value                                                                                                                                                                                                                       |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Source                | Token-consumption investigation: avoid repeated CI failure discovery.                                                                                                                                                       |
+| Lane                  | `worker_prompt`; independent of model-tier routing.                                                                                                                                                                         |
+| Requires              | `token_experiments`.                                                                                                                                                                                                        |
+| Runs it changes       | Eligible treated families receiving a CI-fix revision for PR-branch CI.                                                                                                                                                     |
+| Treatment             | Before minting the revision, gather a bounded snapshot of failing jobs, validated host metadata, Bazel targets and associated diagnostic excerpts; include root-cause guardrails. Launches consume that immutable snapshot. |
+| Control               | The complete failing-check list and first failing job’s 100-line log tail. No detailed gather.                                                                                                                              |
+| Estimated saving      | Fewer discovery tokens per CI-fix run; no measured saving yet.                                                                                                                                                              |
+| Risk                  | Incorrect or incomplete evidence could misdirect a repair; provider requests could delay minting.                                                                                                                           |
+| What shows the effect | Driver-normalized tokens per CI-fix run, elapsed repair time, next-CI green rate, and CI-fix loops per family, compared intent-to-treat.                                                                                    |
+| Guardrail             | Repeat CI-fix revisions, next-CI green rate, suppression-only diffs, and launch failures; report missing observations and fallback counts alongside arm metrics.                                                            |
+| Stop early when       | After 40 families per arm, repeat CI-fix revisions exceed 1.5× control or next-CI green falls by a third; hard stop on a treated launch failure.                                                                            |
+
+Gathering has a 45-second deadline. Missing job IDs, failed log or metadata fetches, job-limit overflow, missing targets, or diagnostics that cannot be associated reliably retain the control brief and record a fallback. Optional database writes are best-effort. A retry cannot replace an initial fallback with later evidence. Late flag enablement uses the existing fallback snapshot; disabling the flag restores the control brief at the next launch. The snapshot also records a bounded same-target history lookup (prior failed builds of the same pipeline or repository, matched by Bazel target label): a prior build URL and branch when found, or an explicit `none_in_window` / `unavailable` marker. Check-name matches are not used, and a missing or empty history window is not treated as proof the target is stable.
+
+Durable repair outcomes measure the first terminal CI on a pushed repair head, suppression detection, and elapsed execution duration. The report shows measured denominators, unobserved CI, unavailable diffs, and retrigger/rebase/no-push exclusions. Fallback families remain in every arm comparison.
+
+**Ships inert.** The repo owner can enable `ci_fix_detailed_brief` in Debug → Feature Flags. Its split flag defaults on; disabling the split treats every eligible family. An earlier enabled worker-prompt experiment holds this treatment off.
+
 ### `investigation_routing`
 
 | Property              | Value                                                                                                                                                                                                                                                                                                            |

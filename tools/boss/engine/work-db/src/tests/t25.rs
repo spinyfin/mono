@@ -360,6 +360,55 @@ fn set_ci_remediation_log_excerpt_no_ops_on_unknown_id() {
     assert!(result.is_none(), "unknown id returns Ok(None)");
 }
 
+#[test]
+fn failure_detail_retry_cannot_erase_initial_fallback() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let product = make_product(&db, "cir-detail");
+    let chore = create_test_chore(&db, product.clone(), "detail").id;
+    let attempt = seed_pending_remediation(&db, &product, &chore, "sha-detail-1");
+    let fallback = r#"{"ok":false,"reason":"host_fetch_failed"}"#;
+    let first = db
+        .set_ci_remediation_failure_detail(&attempt, fallback)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.failure_detail.as_deref(), Some(fallback));
+    assert!(
+        db.set_ci_remediation_failure_detail(&attempt, r#"{"ok":true}"#)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        db.get_ci_remediation(&attempt)
+            .unwrap()
+            .unwrap()
+            .failure_detail
+            .as_deref(),
+        Some(fallback)
+    );
+}
+
+#[test]
+fn set_ci_remediation_failure_detail_no_ops_on_unknown_id() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let result = db
+        .set_ci_remediation_failure_detail("cir-nope", r#"{"ok":false}"#)
+        .unwrap();
+    assert!(result.is_none(), "unknown id returns Ok(None)");
+}
+
+#[test]
+fn every_mint_starts_with_an_explicit_detail_fallback() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let product = make_product(&db, "cir-fallback");
+    let chore = create_test_chore(&db, product.clone(), "fallback").id;
+    let id = seed_pending_remediation(&db, &product, &chore, "head");
+    let attempt = db.get_ci_remediation(&id).unwrap().unwrap();
+    assert_eq!(
+        attempt.failure_detail.as_deref(),
+        Some(r#"{"ok":false,"reason":"not_gathered_on_path"}"#)
+    );
+}
+
 // ── set_ci_remediation_triage_class ────────────────────────────────────────
 
 /// Happy path + overwrite: the triage class is recorded and a later call

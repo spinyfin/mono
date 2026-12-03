@@ -284,6 +284,16 @@ pub(super) fn all() -> Vec<Migration> {
             apply: cancel_provenance::migrate,
         },
         Migration {
+            id: "20261202_1800_ci_failure_detail".into(),
+            legacy_version: None,
+            apply: |conn| {
+                if !table_has_column(conn, "ci_remediations", "failure_detail")? {
+                    conn.execute_batch("ALTER TABLE ci_remediations ADD COLUMN failure_detail TEXT")?;
+                }
+                Ok(())
+            },
+        },
+        Migration {
             id: ci_merge_rebase::MIGRATION_ID.into(),
             legacy_version: None,
             apply: ci_merge_rebase::migrate,

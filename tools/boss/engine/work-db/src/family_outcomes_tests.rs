@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
+use crate::{CiRepairBandaid, CiRepairPush};
 
 const PR: &str = "https://github.com/org/repo/pull/1";
 
@@ -756,6 +757,200 @@ fn ci_fix_loops_count_launched_ci_fix_revisions_and_ci_remediation_executions_up
     assert_eq!(
         records[0].ci_fix_loops, 3,
         "2 launched CI-fix revisions + 1 launched ci_remediation execution before merge"
+    );
+}
+
+#[test]
+fn ci_fix_run_metrics_and_next_ci_green_are_read_up_to_merge() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, first) = family(&db, &product, "root", Some(ALPHA_TREATED));
+    set_times(&db, &first.id, 10);
+
+    let rev = make_revision(&db, &product, &root.id, "ci fix tokens");
+    sql(
+        &db,
+        "UPDATE tasks SET created_via = ?2 WHERE id = ?1",
+        params![rev.id, format!("{CREATED_VIA_CI_FIX_PREFIX}cir_tokens")],
+    );
+    let exec = create_ready_chore_execution(&db, &rev.id);
+    launch(&db, &exec, "claude", Some(ALPHA_TREATED));
+    set_times(&db, &exec.id, 20);
+    add_run(&db, &exec, 21, Some(100));
+    sql(
+        &db,
+        "UPDATE work_runs SET agent_active_ms = 5000 WHERE execution_id = ?1",
+        [&exec.id],
+    );
+
+    let attempt = db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(&product)
+                .work_item_id(&root.id)
+                .pr_url(PR)
+                .pr_number(1)
+                .head_branch("feature")
+                .head_sha_at_trigger("sha-green")
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .expect("remediation row");
+    sql(
+        &db,
+        "UPDATE ci_remediations SET status = 'succeeded', created_at = '30' WHERE id = ?1",
+        [&attempt.id],
+    );
+    let failed = db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(&product)
+                .work_item_id(&root.id)
+                .pr_url(PR)
+                .pr_number(1)
+                .head_branch("feature")
+                .head_sha_at_trigger("sha-red")
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .expect("failed remediation row");
+    sql(
+        &db,
+        "UPDATE ci_remediations SET status = 'failed', created_at = '35' WHERE id = ?1",
+        [&failed.id],
+    );
+    let late = db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(&product)
+                .work_item_id(&root.id)
+                .pr_url(PR)
+                .pr_number(1)
+                .head_branch("feature")
+                .head_sha_at_trigger("sha-late")
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .expect("late remediation row");
+    sql(
+        &db,
+        "UPDATE ci_remediations SET status = 'succeeded', created_at = '90' WHERE id = ?1",
+        [&late.id],
+    );
+
+    for (attempt, head, result, bandaid) in [
+        (&attempt, "repair-green", "success", CiRepairBandaid::Detected),
+        (&failed, "repair-red", "fail", CiRepairBandaid::NotDetected),
+    ] {
+        db.record_ci_repair_push(
+            CiRepairPush::builder()
+                .attempt_id(&attempt.id)
+                .work_item_id(&root.id)
+                .attempt_kind("fix")
+                .original_head(&attempt.head_sha_at_trigger)
+                .repair_head(head)
+                .bandaid(bandaid)
+                .build(),
+        )
+        .unwrap();
+        crate::ci_repair_outcomes::observe_ci(&db.connect().unwrap(), &root.id, Some(head), "in_flight").unwrap();
+        crate::ci_repair_outcomes::observe_ci(&db.connect().unwrap(), &root.id, Some(head), result).unwrap();
+        sql(
+            &db,
+            "UPDATE ci_repair_outcomes SET elapsed_ms = 17000 WHERE attempt_id = ?1",
+            [&attempt.id],
+        );
+    }
+    merge(&db, &root.id, 50);
+
+    let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].ci_fix_run_tokens, vec![100]);
+    assert_eq!(records[0].ci_fix_run_wall_ms, vec![17000, 17000]);
+    assert_eq!(records[0].ci_fix_bandaid_detected, 1);
+    assert_eq!(records[0].ci_fix_bandaid_measured, 2);
+    assert_eq!(records[0].ci_fix_succeeded, 1, "only the observed repair head counts");
+    assert_eq!(records[0].ci_fix_attempts, 2, "two pushed fixes with terminal CI");
+}
+
+#[test]
+fn ci_fix_tokens_normalise_codex_cache_reads_once() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, _) = family(&db, &product, "mixed drivers", Some(ALPHA_TREATED));
+    for driver in ["codex", "claude"] {
+        let rev = make_revision(&db, &product, &root.id, driver);
+        sql(
+            &db,
+            "UPDATE tasks SET created_via = ?2 WHERE id = ?1",
+            params![rev.id, format!("{CREATED_VIA_CI_FIX_PREFIX}{driver}")],
+        );
+        let exec = create_ready_chore_execution(&db, &rev.id);
+        launch(&db, &exec, driver, Some(ALPHA_TREATED));
+        add_run(&db, &exec, 21, Some(100000));
+        sql(
+            &db,
+            "UPDATE work_runs SET input_tokens = 100000, output_tokens = 5000,
+            cache_creation_tokens = 0, cache_read_tokens = 80000 WHERE execution_id = ?1",
+            [&exec.id],
+        );
+    }
+    let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
+    let mut tokens = records[0].ci_fix_run_tokens.clone();
+    tokens.sort();
+    assert_eq!(tokens, vec![105000, 185000]);
+}
+
+#[test]
+fn treated_fallbacks_are_counted_from_launched_revision_attempts() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, _) = family(&db, &product, "fallback root", Some(ALPHA_TREATED));
+    let rev = make_revision(&db, &product, &root.id, "fallback revision");
+    let exec = create_ready_chore_execution(&db, &rev.id);
+    launch(&db, &exec, "claude", Some(r#"{"ci_fix_detailed_brief":"treatment"}"#));
+    let attempt = db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(&product)
+                .work_item_id(&root.id)
+                .pr_url(PR)
+                .pr_number(1)
+                .head_branch("feature")
+                .head_sha_at_trigger("failing-head")
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    db.set_ci_remediation_revision_task_id(&attempt.id, &rev.id).unwrap();
+    let records = db.family_outcome_records(None, None, None).unwrap();
+    assert_eq!(records[0].ci_fix_fallbacks, 1);
+    assert!(
+        db.set_ci_remediation_failure_detail(&attempt.id, r#"{"ok":true}"#)
+            .unwrap()
+            .is_none(),
+        "a later fetch cannot replace a launch-used snapshot"
+    );
+    let records = db.family_outcome_records(None, None, None).unwrap();
+    assert_eq!(
+        records[0].ci_fix_fallbacks, 1,
+        "the original fallback stays in reporting"
     );
 }
 

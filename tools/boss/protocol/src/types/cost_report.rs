@@ -597,6 +597,54 @@ pub struct FamilyOutcomeMetrics {
     #[serde(default)]
     #[builder(default)]
     pub merged_families_cache_read_tokens_unmeasured: u64,
+    /// Mean tokens per measured CI-fix run (CI-fix revision runs and
+    /// `ci_remediation` executions); `None` when no such run is measured.
+    #[serde(default)]
+    pub tokens_per_ci_fix_run: Option<f64>,
+    /// Median elapsed seconds of completed pushed code repairs;
+    /// `None` when none recorded a duration.
+    #[serde(default)]
+    pub median_ci_fix_wall_secs: Option<f64>,
+    /// Share of pushed code repairs whose first terminal CI result was green;
+    /// `None` when no result was observed.
+    #[serde(default)]
+    pub next_ci_green_rate: Option<f64>,
+    /// Share of completed CI-fix diffs that only touched timeouts, budgets,
+    /// or test tags. `None` when no complete diff was classified.
+    #[serde(default)]
+    pub ci_fix_bandaid_rate: Option<f64>,
+    /// Repairs with a measured next-CI result (green-rate denominator).
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_attempts: u64,
+    /// Repair diffs with a known suppression classification (rate denominator).
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_bandaid_measured: u64,
+    /// Repair diffs whose suppression classification could not be measured.
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_bandaid_unavailable: u64,
+    /// Pushed repairs without an observed terminal next-CI result.
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_unobserved: u64,
+    /// Retrigger attempts excluded from code-repair outcomes.
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_retriggers: u64,
+    /// Rebase-only attempts excluded from code-repair outcomes.
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_rebases: u64,
+    /// Attempts without a repair push, excluded from code-repair outcomes.
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_no_push: u64,
+    /// Attempts launched in treatment with an immutable fallback snapshot.
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_fallbacks: u64,
 }
 
 /// Treatment-minus-control deltas for each metric on [`FamilyOutcomeMetrics`].
@@ -653,6 +701,14 @@ pub struct ExperimentOutcomeDeltas {
     /// stage/predicate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affected_stage_runs: Option<AffectedStageRunDeltas>,
+    #[serde(default)]
+    pub tokens_per_ci_fix_run: Option<f64>,
+    #[serde(default)]
+    pub median_ci_fix_wall_secs: Option<f64>,
+    #[serde(default)]
+    pub next_ci_green_rate: Option<f64>,
+    #[serde(default)]
+    pub ci_fix_bandaid_rate: Option<f64>,
 }
 
 /// Treatment-minus-control tokens per merged family for one pipeline stage.

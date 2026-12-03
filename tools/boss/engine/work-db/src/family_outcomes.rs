@@ -31,7 +31,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::*;
-use crate::cost_report_db::{COST_RECORD_COLUMNS, map_staged_cost_run_record};
+use crate::cost_report_db::{COST_RECORD_COLUMNS, map_cost_run_record, map_staged_cost_run_record};
 use crate::schema_init::table_has_column;
 use boss_engine_storage_values::{CostRunRecord, FamilyOutcomeRecord, RecordedLaunchArm};
 use boss_protocol::CREATED_VIA_CI_FIX_PREFIX;
@@ -286,9 +286,60 @@ impl WorkDb {
     ) -> Result<Vec<FamilyOutcomeRecord>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-        let mut records = read_family_outcomes(&tx, experiment, since_epoch_s, until_epoch_s)?;
+        let mut ci_runs = HashMap::new();
+        let mut records = read_family_outcomes(&tx, experiment, since_epoch_s, until_epoch_s, &mut ci_runs)?;
+        let roots: Vec<_> = records.iter().map(|f| f.family_root.as_str()).collect();
+        let mut repair_totals = crate::ci_repair_outcomes::read_totals_for_roots(&tx, &roots)?;
+        let ids = query_ensure::id_array(&roots);
+        let mut fallbacks: HashMap<String, u64> = tx
+            .prepare(&format!(
+                "{} SELECT roots.cycle_root_id, COUNT(DISTINCT r.id)
+             FROM roots JOIN ci_remediations r ON r.work_item_id = roots.task_id
+             WHERE EXISTS (SELECT 1 FROM work_executions e JOIN tasks t ON t.id = e.work_item_id
+                 WHERE (t.id = r.revision_task_id OR (e.work_item_id = r.work_item_id AND e.kind = 'ci_remediation'))
+                 AND json_valid(e.experiment_arms)
+                 AND json_extract(e.experiment_arms, '$.ci_fix_detailed_brief') = 'treatment')
+             AND CASE WHEN json_valid(r.failure_detail) THEN COALESCE(json_extract(r.failure_detail, '$.ok'), 0) ELSE 0 END != 1
+             GROUP BY roots.cycle_root_id",
+                family_cte_of_bound_roots()
+            ))?
+            .query_map([ids], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for family in &mut records {
+            let totals = repair_totals.remove(&family.family_root).unwrap_or_default();
+            family.ci_fix_succeeded = totals.next_ci_green;
+            family.ci_fix_attempts = totals.next_ci_green + totals.next_ci_red;
+            family.ci_fix_run_wall_ms = totals.elapsed_ms;
+            family.ci_fix_bandaid_detected = totals.bandaid_detected;
+            family.ci_fix_bandaid_measured = totals.bandaid_detected + totals.bandaid_not_detected;
+            family.ci_fix_bandaid_unavailable = totals.bandaid_unavailable;
+            family.ci_fix_unobserved = totals.next_ci_unobserved;
+            family.ci_fix_retriggers = totals.excluded_retrigger;
+            family.ci_fix_rebases = totals.excluded_rebase;
+            family.ci_fix_no_push = totals.excluded_no_push;
+            family.ci_fix_fallbacks = fallbacks.remove(&family.family_root).unwrap_or(0);
+        }
         tx.commit()?;
         drop(conn);
+        for family in &mut records {
+            let mut runs = ci_runs.remove(&family.family_root).unwrap_or_default();
+            self.resolve_cost_record_drivers(&mut runs);
+            family.ci_fix_run_tokens = runs
+                .iter()
+                .filter_map(|run| {
+                    let tokens = boss_usage_report::normalise_run_tokens(
+                        run.driver.as_deref(),
+                        boss_usage_report::RunTokens {
+                            input: run.input_tokens,
+                            output: run.output_tokens,
+                            cache_creation: run.cache_creation_tokens,
+                            cache_read: run.cache_read_tokens,
+                        },
+                    );
+                    tokens.is_measured().then(|| tokens.known_total())
+                })
+                .collect();
+        }
         let counts: Vec<_> = records
             .iter()
             .map(|family| (family.runs.len(), family.post_merge_runs.len()))
@@ -329,6 +380,7 @@ pub(crate) fn read_family_outcomes(
     experiment: Option<&str>,
     since_epoch_s: Option<i64>,
     until_epoch_s: Option<i64>,
+    ci_runs: &mut CiFixRunMetrics,
 ) -> Result<Vec<FamilyOutcomeRecord>> {
     let families: Vec<LedgerFamily> = conn
         .prepare(
@@ -341,7 +393,7 @@ pub(crate) fn read_family_outcomes(
         )?
         .query_map(params![since_epoch_s, until_epoch_s], map_ledger_family)?
         .collect::<rusqlite::Result<_>>()?;
-    read_family_outcomes_for_ledger(conn, families, experiment, true)
+    read_family_outcomes_for_ledger(conn, families, experiment, true, ci_runs)
 }
 
 /// Read family outcomes for a specific set of `roots`, optionally skipping
@@ -365,7 +417,7 @@ pub(crate) fn read_family_outcomes_for_roots(
         )?
         .query_map([&ids], map_ledger_family)?
         .collect::<rusqlite::Result<_>>()?;
-    read_family_outcomes_for_ledger(conn, families, None, include_runs)
+    read_family_outcomes_for_ledger(conn, families, None, include_runs, &mut HashMap::new())
 }
 
 fn read_family_outcomes_for_ledger(
@@ -373,6 +425,7 @@ fn read_family_outcomes_for_ledger(
     families: Vec<LedgerFamily>,
     experiment: Option<&str>,
     include_runs: bool,
+    ci_runs: &mut CiFixRunMetrics,
 ) -> Result<Vec<FamilyOutcomeRecord>> {
     if families.is_empty() {
         return Ok(Vec::new());
@@ -516,6 +569,7 @@ fn read_family_outcomes_for_ledger(
             post_merge_runs = loaded.post_merge_runs;
             run_experiment_matches = loaded.run_experiment_matches;
         }
+        *ci_runs = read_ci_fix_run_metrics(conn, &ids, &ci_fix_pattern)?;
     }
 
     Ok(families
@@ -728,6 +782,53 @@ fn read_family_runs(conn: &Connection, ids: &str, include_open_and_post_merge: b
         post_merge_runs,
         run_experiment_matches,
     })
+}
+
+/// Stored CI-fix runs partitioned by family for driver resolution after releasing the connection.
+type CiFixRunMetrics = HashMap<String, Vec<CostRunRecord>>;
+
+/// Stored cost records of CI-fix revision runs
+/// and `ci_remediation` executions, up to merge (or now for an open PR).
+fn read_ci_fix_run_metrics(conn: &Connection, ids: &str, ci_fix_pattern: &str) -> Result<CiFixRunMetrics> {
+    let mut metrics: CiFixRunMetrics = HashMap::new();
+    let queries = [
+        format!(
+            "{} SELECT {columns}, roots.cycle_root_id AS family_root
+             FROM roots
+             JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
+             JOIN tasks t ON t.id = roots.task_id AND t.kind = 'revision' AND t.created_via LIKE ?2
+             JOIN work_executions e ON e.work_item_id = t.id
+             JOIN work_runs wr ON wr.execution_id = e.id
+             WHERE {LAUNCHED} AND {BEFORE_MERGE}",
+            family_cte_of_bound_roots(),
+            columns = COST_RECORD_COLUMNS.replace("we.", "e.")
+        ),
+        format!(
+            "{} SELECT {columns}, roots.cycle_root_id AS family_root
+             FROM roots
+             JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
+             JOIN tasks t ON t.id = roots.task_id
+             JOIN work_executions e ON e.work_item_id = roots.task_id
+             JOIN work_runs wr ON wr.execution_id = e.id
+             WHERE e.kind = 'ci_remediation'
+               AND NOT (t.kind = 'revision' AND COALESCE(t.created_via, '') LIKE ?2)
+               AND {LAUNCHED} AND {BEFORE_MERGE}",
+            family_cte_of_bound_roots(),
+            columns = COST_RECORD_COLUMNS.replace("we.", "e.")
+        ),
+    ];
+    for sql in queries {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![ids, ci_fix_pattern], |row| {
+                Ok((row.get::<_, String>("family_root")?, map_cost_run_record(row)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (root, run) in rows {
+            metrics.entry(root).or_default().push(run);
+        }
+    }
+    Ok(metrics)
 }
 
 #[cfg(test)]

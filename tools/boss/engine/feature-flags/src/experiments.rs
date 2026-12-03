@@ -99,6 +99,13 @@ pub const CI_FIX_STANDARD_TIER_EXPERIMENT: &str = "ci_fix_standard_tier";
 /// Splits [`CI_FIX_STANDARD_TIER_EXPERIMENT`] between half of families and all.
 pub const CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG: &str = "ci_fix_standard_tier_ab_split";
 
+/// Key of the experiment that gives a treated family's CI-fix revision a
+/// detailed failure brief (failing jobs, Bazel targets and capped error excerpts) instead of today's short "Fix failing CI: …" context.
+pub const CI_FIX_DETAILED_BRIEF_EXPERIMENT: &str = "ci_fix_detailed_brief";
+
+/// Splits [`CI_FIX_DETAILED_BRIEF_EXPERIMENT`] between half of families and all.
+pub const CI_FIX_DETAILED_BRIEF_AB_SPLIT_FLAG: &str = "ci_fix_detailed_brief_ab_split";
+
 /// Key of the experiment that routes a treated family's Claude design and
 /// investigation runs one step down: `large` effort at `high`, and `small` or
 /// `medium` effort on the investigation model instead of the design model.
@@ -325,6 +332,7 @@ macro_rules! central_experiments {
         /// revision with no failure evidence, a Claude design or investigation run,
         /// or a Codex leaf reviewer), so no run can receive two of them and
         /// independent assignment is enough.
+        /// CI detailed briefs share the worker-prompt lane.
         pub const EXPERIMENTS: &[ExperimentSpec] = &[$($spec),*];
     };
 }
@@ -471,6 +479,17 @@ central_experiments! {
         splits: true,
         focus: ExperimentFocus {
             primary_stage: "filed_work",
+            applicable_drivers: ApplicableDrivers::All,
+            run_predicate: None,
+        },
+    }),
+    (150, ExperimentSpec {
+        key: CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+        lane: Some(ExperimentLane::WorkerPrompt),
+        requires: &[],
+        splits: true,
+        focus: ExperimentFocus {
+            primary_stage: "ci_fix_revision",
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: None,
         },
@@ -1567,7 +1586,8 @@ mod tests {
             [
                 BLOCKING_WAITS_EXPERIMENT,
                 TERSE_WORKER_OUTPUT_EXPERIMENT,
-                CI_AS_BUILD_EXPERIMENT
+                CI_AS_BUILD_EXPERIMENT,
+                CI_FIX_DETAILED_BRIEF_EXPERIMENT
             ]
         );
         assert!(
@@ -1822,6 +1842,10 @@ mod tests {
             CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG
         );
         assert_eq!(
+            ab_split_flag_name(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+            CI_FIX_DETAILED_BRIEF_AB_SPLIT_FLAG
+        );
+        assert_eq!(
             ab_split_flag_name(INVESTIGATION_ROUTING_EXPERIMENT),
             INVESTIGATION_ROUTING_AB_SPLIT_FLAG
         );
@@ -1858,6 +1882,35 @@ mod tests {
                 "{key} stops with the master switch"
             );
         }
+    }
+
+    #[test]
+    fn ci_fix_detailed_brief_holds_worker_prompt_lane_and_splits() {
+        let spec = EXPERIMENTS
+            .iter()
+            .find(|spec| spec.key == CI_FIX_DETAILED_BRIEF_EXPERIMENT)
+            .expect("ci_fix_detailed_brief is registered");
+        assert_eq!(spec.lane, Some(ExperimentLane::WorkerPrompt));
+        assert!(spec.splits);
+        assert!(spec.requires.is_empty());
+        let (_tmp, store) = store();
+        assert!(!store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 0));
+        store.set(CI_FIX_DETAILED_BRIEF_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+            ExperimentState::Split
+        );
+        assert!(store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 49));
+        assert!(!store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 50));
+        store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+            ExperimentState::Held {
+                holder: BLOCKING_WAITS_EXPERIMENT
+            }
+        );
+        store.set(CI_FIX_DETAILED_BRIEF_EXPERIMENT, false).unwrap();
+        assert!(!store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 0));
     }
 
     fn store() -> (tempfile::TempDir, FeatureFlagsStore) {
@@ -2241,6 +2294,7 @@ mod tests {
             (BLOCKING_WAITS_EXPERIMENT, ApplicableDrivers::Only(&["claude", "codex"])),
             (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
             (CI_AS_BUILD_EXPERIMENT, ApplicableDrivers::All),
+            (CI_FIX_DETAILED_BRIEF_EXPERIMENT, ApplicableDrivers::All),
         ];
         assert_eq!(EXPERIMENTS.len(), expected.len());
         for (key, drivers) in expected {

@@ -1136,10 +1136,11 @@ impl WorkDb {
                 (id, product_id, work_item_id, pr_url, pr_number,
                  head_branch, head_sha_at_trigger, attempt_kind,
                  consumes_budget, failed_checks, status, created_at,
-                 failure_kind, before_commit_sha, queue_base_sha, failure_check)
+                 failure_kind, before_commit_sha, queue_base_sha, failure_check, failure_detail)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14,
                 CASE WHEN ?12 = 'pr_branch_ci' AND ?8 = 'fix' AND json_valid(?10)
-                     THEN COALESCE(json_extract(?10, '$[0].name'), '') ELSE '' END)",
+                     THEN COALESCE(json_extract(?10, '$[0].name'), '') ELSE '' END,
+                '{\"ok\":false,\"reason\":\"not_gathered_on_path\"}')",
             params![
                 id,
                 input.product_id,
@@ -1313,7 +1314,7 @@ impl WorkDb {
                     triage_class, log_excerpt, status, failure_reason,
                     cube_lease_id, cube_workspace_id, worker_id,
                     created_at, started_at, finished_at,
-                    failure_kind, before_commit_sha, revision_task_id, queue_base_sha
+                    failure_kind, before_commit_sha, revision_task_id, queue_base_sha, failure_detail
              FROM ci_remediations WHERE 1=1",
         )
         .filter_product_id(product_id)
@@ -1655,7 +1656,7 @@ impl WorkDb {
                     triage_class, log_excerpt, status, failure_reason,
                     cube_lease_id, cube_workspace_id, worker_id,
                     created_at, started_at, finished_at,
-                    failure_kind, before_commit_sha, revision_task_id, queue_base_sha
+                    failure_kind, before_commit_sha, revision_task_id, queue_base_sha, failure_detail
              FROM ci_remediations
              WHERE work_item_id = ?1
                AND status IN ('pending', 'running')
@@ -2225,6 +2226,27 @@ impl WorkDb {
                 SET log_excerpt = ?2
               WHERE id = ?1",
             params![attempt_id, log_excerpt],
+        )?;
+        finish_attempt_update(tx, rows, attempt_id, query_ci_remediation)
+    }
+
+    /// Store the mint-time failure-detail JSON on a `ci_remediations` row.
+    /// Write once before linking a revision; retries cannot replace a used snapshot.
+    /// Returns `Ok(None)` when missing, linked, or already gathered.
+    pub fn set_ci_remediation_failure_detail(
+        &self,
+        attempt_id: &str,
+        failure_detail: &str,
+    ) -> Result<Option<CiRemediation>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let rows = tx.execute(
+            "UPDATE ci_remediations
+                SET failure_detail = ?2
+              WHERE id = ?1 AND revision_task_id IS NULL
+                AND (failure_detail IS NULL OR
+                     json_extract(failure_detail, '$.reason') = 'not_gathered_on_path')",
+            params![attempt_id, failure_detail],
         )?;
         finish_attempt_update(tx, rows, attempt_id, query_ci_remediation)
     }

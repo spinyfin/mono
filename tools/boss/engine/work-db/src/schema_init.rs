@@ -1359,6 +1359,13 @@ mod floor_tests {
             }),
         ));
         steps.push((
+            "20261202_1800_ci_failure_detail",
+            Box::new(|c| {
+                c.execute_batch("ALTER TABLE ci_remediations ADD COLUMN failure_detail TEXT")
+                    .unwrap();
+            }),
+        ));
+        steps.push((
             super::super::review_scope_gate::PR_LINKS_MIGRATION_ID,
             Box::new(|c| super::super::review_scope_gate::migrate_review_scope_decision_pr_links(c).unwrap()),
         ));

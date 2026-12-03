@@ -31,6 +31,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `claude_lean_environment`    | Retired (restarted)             | Closed 2026-12-03; no outcome decision                                                    | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                       |
 | `claude_lean_environment_v2` | `off`                           | None                                                                                      | Same treatment, Claude-only enrollment; ships inert.                                                                        |
 | `ci_fix_standard_tier`       | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
+| `ci_fix_detailed_brief`      | `off`                           | None                                                                                      | Ships inert; no family has recorded an arm.                                                                                 |
 | `investigation_routing`      | `off`                           | None                                                                                      | Never enabled; no family has recorded an arm.                                                                               |
 | `post_merge_review_slim`     | `all`                           | Adopted, on for all, 2026-12-03                                                           | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                          |
 | `review_guide_when_ready`    | `all`                           | Adopted, on for all, 2026-12-03                                                           | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                  |
@@ -205,6 +206,14 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Status:** `split`, turned on 2026-12-01 (about 20:12 CT) by the repo owner. Merged inert in mono#3954 on 2026-11-30 (late evening CT), with the other two routing experiments.
 - **Outcome so far:** none yet; the split started at 20:12 CT. Its effect is read per CI-fix revision run (`boss cost rows`, stage `ci_fix_revision`, by model), with repeat CI-fix revisions per PR as the guardrail.
 - **Decision:** none yet. Running.
+
+### `ci_fix_detailed_brief`
+
+- **What it is:** a bounded, immutable CI failure snapshot gathered before revision minting to avoid repeated worker discovery, with control-brief fallback.
+- **Status:** registered, disabled by default, in the worker-prompt lane.
+- **Measures:** tokens per CI-fix run, elapsed repair time, first terminal CI on the pushed repair head, and suppression-only diff rate from durable repair outcomes. The CLI reports denominators and missing observations; fallback families remain in intent-to-treat arm metrics and are also counted as a diagnostic.
+- **Outcome so far:** no rollout measurement yet.
+- **Decision:** none.
 
 ### `investigation_routing`
 

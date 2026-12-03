@@ -15,6 +15,8 @@ mod blocked_recovery;
 mod blocking_waits;
 #[path = "compose_prompt_tests/ci_as_build.rs"]
 mod ci_as_build;
+#[path = "compose_prompt_tests/ci_fix_detailed.rs"]
+mod ci_fix_detailed;
 #[path = "compose_prompt_tests/invocation.rs"]
 mod invocation;
 #[path = "compose_prompt_tests/non_bazel_gate.rs"]
@@ -1113,7 +1115,7 @@ pub(super) fn sample_conflict_attempt() -> crate::work::ConflictResolution {
         .build()
 }
 
-fn sample_ci_attempt() -> crate::work::CiRemediation {
+pub(super) fn sample_ci_attempt() -> crate::work::CiRemediation {
     crate::work::CiRemediation {
             id: "crm_frag_01".into(),
             product_id: "prod-1".into(),
@@ -1130,6 +1132,7 @@ fn sample_ci_attempt() -> crate::work::CiRemediation {
             log_excerpt: Some("ERROR: test failed at line 42".into()),
             status: "running".into(),
             failure_reason: None,
+            failure_detail: None,
             cube_lease_id: None,
             cube_workspace_id: None,
             worker_id: None,
@@ -1589,56 +1592,6 @@ fn non_conflict_revision_keeps_full_build_and_test_gate() {
     );
 }
 
-#[test]
-fn revision_directive_with_ci_fix_provenance_injects_ci_fragment() {
-    let work_item = revision_task_with_created_via(None, "ci-fix:crm_frag_01");
-    let attempt = sample_ci_attempt();
-    let prompt = compose_execution_prompt(
-        ExecutionPromptParams::builder()
-            .review_signal_checks(|_| &[])
-            .execution(&revision_execution("https://github.com/org/repo/pull/77"))
-            .work_item(&work_item)
-            .workspace_path(std::path::Path::new("/tmp/workspace"))
-            .ci_attempt(&attempt)
-            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .build(),
-    );
-    // Must contain the CI remediation section header.
-    assert!(
-        prompt.contains("## CI remediation context"),
-        "CI fragment must be injected into revision directive:\n{prompt}",
-    );
-    // Must embed the attempt id.
-    assert!(
-        prompt.contains("`crm_frag_01`"),
-        "CI fragment must include the attempt id:\n{prompt}",
-    );
-    // Must embed the failing check name.
-    assert!(
-        prompt.contains("`ci/test`"),
-        "CI fragment must render the failing check list:\n{prompt}",
-    );
-    // Must embed the log excerpt.
-    assert!(
-        prompt.contains("ERROR: test failed at line 42"),
-        "CI fragment must include the log excerpt:\n{prompt}",
-    );
-    // Must contain the pre-filled bk commands block.
-    assert!(
-        prompt.contains("bk build view 1329 --pipeline mypipeline"),
-        "CI fragment must include pre-filled bk build view command:\n{prompt}",
-    );
-    assert!(
-        prompt.contains("bk job log --pipeline mypipeline --build-number 1329 job-uuid-456"),
-        "CI fragment must include pre-filled bk job log command:\n{prompt}",
-    );
-    // Must still contain the base revision directive spine.
-    assert!(
-        prompt.contains("A revision never opens a new PR."),
-        "base revision directive must still be present:\n{prompt}",
-    );
-}
-
 /// A bespoke `ci_remediation`-kind execution routes to
 /// `compose_ci_remediation_prompt` (the retrigger playbook) instead
 /// of the revision directive.
@@ -1809,7 +1762,7 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
     attempt.before_commit_sha = Some("queue-commit".into());
     attempt.failed_checks = r#"[{"name":"bazel-build-test","conclusion":"FAILURE","target_url":"https://buildkite.com/flunge/mono/builds/20619","provider":"buildkite"}]"#.into();
     attempt.queue_base_sha = Some("historical-base".into());
-    let prompt = compose_ci_remediation_fragment(&attempt, Some(true));
+    let prompt = compose_ci_remediation_fragment(&attempt, Some(true), false);
     for required in [
         "Failure source: the failing merge-queue build",
         "builds/20619",
@@ -1830,10 +1783,10 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
     }
     attempt.failed_checks = "[]".into();
     attempt.queue_base_sha = Some("empty-capture-base".into());
-    assert!(compose_ci_remediation_fragment(&attempt, Some(true)).contains("empty-capture-base"));
+    assert!(compose_ci_remediation_fragment(&attempt, Some(true), false).contains("empty-capture-base"));
     attempt.failure_kind = Some("trunk_queue_eviction".into());
     attempt.failed_checks = "{malformed".into();
-    assert!(compose_ci_remediation_fragment(&attempt, Some(true)).contains("Merge-queue CI verification"));
+    assert!(compose_ci_remediation_fragment(&attempt, Some(true), false).contains("Merge-queue CI verification"));
     let legacy = compose_ci_remediation_prompt(
         &ci_remediation_execution(&attempt.pr_url),
         &chore_without_pr(),
