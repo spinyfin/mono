@@ -1,6 +1,18 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 sh_test(
+    name = "clippy_gate_test",
+    size = "small",
+    srcs = ["clippy_gate_test.sh"],
+    data = [
+        "clippy_gate_test.py",
+        "//.buildkite/steps:bazel-build-test.sh",
+        "//.buildkite/steps:clippy-manual-targets.sh",
+        "//.buildkite/steps:integrity-bazel.sh",
+    ],
+)
+
+sh_test(
     name = "flaky_report_test",
     size = "small",
     srcs = ["flaky_report_test.sh"],
@@ -8,6 +20,7 @@ sh_test(
         "flaky_report_test.py",
         "//:.ci.bazelrc",
         "//.buildkite/steps:bazel-build-test.sh",
+        "//.buildkite/steps:clippy-manual-targets.sh",
         "//.buildkite/steps:report-flaky-tests.py",
     ],
 )
@@ -113,6 +126,7 @@ sh_test(
     data = [
         "mac_app_build_decision_test.py",
         "//.buildkite:pipeline_ymls",
+        "//.buildkite/steps:clippy-manual-targets.sh",
         "//.buildkite/steps:integrity-bazel.sh",
         "//.buildkite/steps:mac-app-build.sh",
         "//.buildkite/steps:mac-app-build-decide.sh",

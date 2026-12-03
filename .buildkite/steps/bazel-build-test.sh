@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bazel-build-test.sh — bazel build //... then bazel test //... in one step.
+# bazel-build-test.sh — build + Clippy, then test //... in one step.
 # Combines the former bazel-build and bazel-test steps so the test phase
 # reuses the build phase's local bazel outputs instead of re-analyzing and
 # rebuilding on a different agent (the bazel-any queue mixes darwin/linux
@@ -20,12 +20,23 @@ set -euo pipefail
 CI_REMOTE_EXECUTION_ALLOWED=1
 CI_BAZEL_VERIFY_ONLY=1
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/clippy-manual-targets.sh"
 
-echo "--- [bazel-build] building"
+echo "--- [bazel-build] building and checking Clippy"
 
-if ! bazel_verify_only build --verbose_failures --keep_going -- //... -//tools/boss/app-macos/... -//tools/boss/installer/...; then
+# Add to the default output groups so normal binaries still build. The same
+# wildcard includes rust_test targets, covering their #[cfg(test)] code.
+# Diagnostic policy is shared with normal builds through .bazelrc.
+if ! bazel_verify_only build --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=+clippy_checks --verbose_failures --keep_going -- //... -//tools/boss/app-macos/... -//tools/boss/installer/...; then
   echo "^^^ +++"
-  echo "[bazel-build] FAILED"
+  echo "[bazel-build] build/Clippy FAILED"
+  exit 1
+fi
+
+# `//...` skips manual-tagged targets; lint them too (not built or run).
+if ! clippy_manual_targets -//tools/boss/app-macos/... -//tools/boss/installer/...; then
+  echo "^^^ +++"
+  echo "[bazel-build] manual-target Clippy FAILED"
   exit 1
 fi
 

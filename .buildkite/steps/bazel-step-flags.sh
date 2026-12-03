@@ -18,9 +18,8 @@
 # value is used as-is. Otherwise:
 #   CI_BAZEL_CHECKLEFT=1    → --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true
 #                             (shared by checks.sh and integrity-checkleft.sh so
-#                             repobin bootstrap, checkleft provisioning, and
-#                             lint/rust aspect build + cquery stay on one
-#                             configuration; //tools/checkleft:checkleft_opt
+#                             repobin bootstrap and checkleft provisioning
+#                             stay on one configuration; //tools/checkleft:checkleft_opt
 #                             keeps checkleft's Wasmtime runtime in opt via a
 #                             target-level transition)
 #   CI_BAZEL_VERIFY_ONLY=1  → --config=ci-strip --compilation_mode=fastbuild

@@ -73,7 +73,7 @@ async fn blocking_dialog_spawn_refusal_is_terminal_even_after_session_start() {
             .await
             .expect_err("dialog refusal must fail spawn");
         assert!(err.is::<boss_tmux::BlockingDialogOnScreen>(), "{err:#}");
-        assert_eq!(spawner.reaped_run_ids(), [execution.id.clone()]);
+        assert_eq!(spawner.reaped_run_ids().as_slice(), std::slice::from_ref(&execution.id));
         assert!(spawner.sent_keys().is_empty(), "a refused Return must never be sent");
         assert!(work_db.prompt_confirmation_pending(&execution.id).unwrap());
         assert_eq!(

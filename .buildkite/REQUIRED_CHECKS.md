@@ -28,7 +28,7 @@ Those three contexts are last-writer-wins on a shared GitHub commit. Trunk also 
 
 Each gating step in `pipeline.yml` carries one explicit `notify: github_commit_status: { context: "buildkite/mono/<name>" }` block, where `<name>` matches the step's `key:` field 1:1, decoupling the context from the step `label:` (which may include emoji and can be changed freely without affecting the gate).
 
-`bazel-build-test` runs the former `bazel-build` and `bazel-test` steps back to back in a single step (so the test phase reuses the build phase's local bazel outputs instead of rebuilding on a second agent). Build vs. test failure attribution lives in the step's log groups (`--- [bazel-build] building` / `--- [bazel-test] testing`), not in separate GitHub checks.
+`bazel-build-test` runs build and Clippy, then tests, in a single step so the test phase reuses the build phase's outputs. Build or Clippy failures appear in `--- [bazel-build] building and checking Clippy`; test failures appear in `--- [bazel-test] testing`. The Clippy aspect covers the same targets as the build, including Rust test targets, and denies warnings using the shared `.bazelrc` policy. Mono's checkleft configuration disables `lint/rust`; the `checks` status gates the remaining checks. The scheduled `integrity-bazel` step also applies Clippy to its full `//...` build. No required status names change.
 
 The resulting context names are `buildkite/mono/<step-key>` — e.g. `buildkite/mono/checks`.
 

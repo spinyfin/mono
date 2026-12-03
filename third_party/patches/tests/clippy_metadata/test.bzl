@@ -17,6 +17,12 @@ def _impl(ctx):
         errors.append("expected one Clippy action, got %s" % len(actions))
     expect_metadata = ctx.attr.metadata
     for action in actions:
+        if "-Dwarnings" not in action.argv or any([arg.startswith("--cap-lints") for arg in action.argv]):
+            errors.append("Clippy must deny warnings without capping lint severity")
+        if "--stderr-file" in action.argv or "--error-format=human" not in action.argv:
+            errors.append("Clippy must print human-readable diagnostics to the build log")
+        if ctx.attr.target_under_test[0].label.name == "unit_test" and "--test" not in action.argv:
+            errors.append("Clippy must check cfg(test) code in rust_test targets")
         inputs = [f.basename for f in action.inputs.to_list() if f.basename.startswith("libdependency-")]
         predicate = _is_metadata if expect_metadata else _is_object_rlib
         if not inputs or any([not predicate(f) for f in inputs]):

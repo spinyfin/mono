@@ -19,6 +19,7 @@ exports_files(
         "ci-execlog.sh",
         "ci-env.sh",
         "disk-cache-gc-cap.sh",
+        "clippy-manual-targets.sh",
         "fetch-boss-tags.sh",
         "integrity-bazel.sh",
         "integrity-checkleft.sh",

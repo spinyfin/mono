@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# integrity-bazel.sh — full-repo bazel build + test on macOS.
+# integrity-bazel.sh — full-repo bazel build + Clippy + test on macOS.
 #
 # Runs bazel build //... followed by bazel test //... on a macos-arm64 agent.
 # Unlike the PR pipeline's bazel-build/bazel-test steps (Linux, Swift excluded),
@@ -20,6 +20,7 @@ set -euo pipefail
 CI_REMOTE_EXECUTION_ALLOWED=1
 CI_BAZEL_VERIFY_ONLY=1
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/clippy-manual-targets.sh"
 
 echo "--- [integrity-bazel] verifying"
 echo "[integrity-bazel] agent: $(uname -a)"
@@ -29,8 +30,20 @@ echo "[integrity-bazel] agent: $(uname -a)"
 # for the full rationale). Materialize a parse-only stub if it's absent.
 tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh
 
-echo "--- [integrity-bazel] bazel build //..."
-bazel_verify_only build --verbose_failures --keep_going //...
+echo "--- [integrity-bazel] bazel build + Clippy //..."
+# Keep the default build outputs and lint all Rust targets, including tests.
+if ! bazel_verify_only build --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=+clippy_checks --verbose_failures --keep_going //...; then
+  echo "^^^ +++"
+  echo "[integrity-bazel] build/Clippy FAILED"
+  exit 1
+fi
+
+# `//...` skips manual-tagged targets; lint them too (not built or run).
+if ! clippy_manual_targets; then
+  echo "^^^ +++"
+  echo "[integrity-bazel] manual-target Clippy FAILED"
+  exit 1
+fi
 
 echo "--- [integrity-bazel] bazel test //..."
 bazel_verify_only test --test_output=errors --keep_going //...

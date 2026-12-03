@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -230,6 +231,8 @@ class ReportTest(unittest.TestCase):
             folder = Path(temp)
             script = folder / 'step.sh'
             script.write_text(original)
+            shutil.copyfile(root / '.buildkite/steps/clippy-manual-targets.sh',
+                            folder / 'clippy-manual-targets.sh')
             (folder / 'ci-env.sh').write_text('''bazel_verify_only() {
   if [[ "$1" == "test" ]]; then return "$TEST_STATUS"; fi
 }
@@ -238,11 +241,15 @@ class ReportTest(unittest.TestCase):
 pathlib.Path(os.environ['REPORT_MARKER']).touch()
 sys.exit(int(os.environ['REPORT_STATUS']))
 ''')
+            query_bazel = folder / 'real-bazel'
+            query_bazel.write_text('#!/bin/bash\nexit 0\n')
+            query_bazel.chmod(0o755)
             marker = folder / 'reported'
             for test_status, report_status, expected in ((0, 0, 0), (1, 0, 1), (0, 1, 1), (1, 1, 1)):
                 marker.unlink(missing_ok=True)
                 env = dict(os.environ, TEST_STATUS=str(test_status),
-                           REPORT_STATUS=str(report_status), REPORT_MARKER=str(marker))
+                           REPORT_STATUS=str(report_status), REPORT_MARKER=str(marker),
+                           CI_REAL_BAZEL=str(query_bazel))
                 result = subprocess.run(['bash', str(script)], env=env, capture_output=True)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertTrue(marker.exists())
