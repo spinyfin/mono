@@ -1,5 +1,12 @@
 import SwiftUI
 
+struct FooterOverflowFramePreferenceKey: PreferenceKey {
+    static let defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
 /// Commands share the footer between the PR links and the short id.
 struct WorkBoardCardFooterActions: View, @MainActor Equatable {
     let slice: WorkBoardCardBadgeStripSlice
@@ -23,7 +30,38 @@ struct WorkBoardCardFooterActions: View, @MainActor Equatable {
             || slice.showsMergeWhenReady || slice.showsDeferredScopeBadge
     }
 
+    @State private var showsOverflow = false
+
     var body: some View {
+        if hasActions {
+            ViewThatFits(in: .horizontal) {
+                actionControls.fixedSize(horizontal: true, vertical: false)
+                Button { showsOverflow = true } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.caption)
+                        .frame(width: 16, height: 16)
+                }
+                .background(GeometryReader { proxy in
+                    Color.clear.preference(key: FooterOverflowFramePreferenceKey.self,
+                                           value: [proxy.frame(in: .global)])
+                })
+                .buttonStyle(.plain)
+                .help("More card actions")
+                .accessibilityLabel("More card actions")
+                .popover(isPresented: $showsOverflow) {
+                    actionControls
+                        .frame(width: 260)
+                        .padding(12)
+                }
+            }
+            // Reserve room for the PR links and id; overflow never adds a row.
+            .frame(maxWidth: 96, alignment: .trailing)
+            .frame(height: 16)
+        }
+    }
+
+    @ViewBuilder
+    private var actionControls: some View {
         if hasActions {
             FlowLayout(horizontalSpacing: 14, verticalSpacing: 4) {
                 // Doc-link icon. Eligibility is already encoded in

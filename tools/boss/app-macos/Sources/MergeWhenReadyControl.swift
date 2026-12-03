@@ -37,7 +37,7 @@ struct MergeWhenReadyControl: View {
             }
         }
         .disabled(isRequesting)
-        .help("Merge When Ready: enqueue this PR for merging once all required checks pass")
+        .help(isRequesting ? "Requesting merge…" : "Merge When Ready: enqueue this PR for merging once all required checks pass")
         // Always-attached: confirmationDialog needs false→true while
         // installed; mount-with-true is a known intermittent failure.
         .confirmationDialog(
@@ -58,22 +58,26 @@ struct MergeWhenReadyControl: View {
         Button {
             showConfirmation = true
         } label: {
-            if isRequesting {
-                HStack(spacing: 4) {
-                    ProgressView().controlSize(.small)
-                    Text("Requesting merge…")
-                        .font(style == .compact ? .caption : .body)
-                }
-            } else {
-                switch style {
-                case .compact:
+            if style == .compact {
+                ZStack {
                     Image(systemName: "arrow.triangle.merge")
                         .font(.caption)
                         .foregroundStyle(Color.secondary)
-                        .accessibilityLabel("Merge when ready")
-                case .regular:
-                    Label("Merge When Ready", systemImage: "arrow.triangle.merge")
+                        .opacity(isRequesting ? 0 : 1)
+                    if isRequesting {
+                        ProgressView().controlSize(.mini)
+                    }
                 }
+                .frame(width: 16, height: 16)
+                .accessibilityLabel(isRequesting ? "Requesting merge" : "Merge when ready")
+            } else if isRequesting {
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.small)
+                    Text("Requesting merge…")
+                        .font(.body)
+                }
+            } else {
+                Label("Merge When Ready", systemImage: "arrow.triangle.merge")
             }
         }
     }

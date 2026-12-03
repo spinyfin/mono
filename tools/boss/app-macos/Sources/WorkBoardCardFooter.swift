@@ -35,6 +35,14 @@ struct WorkBoardCardFooterSlice: Equatable {
     }
 }
 
+/// Frame of the primary PR link, for render visibility assertions.
+struct FooterPRFramePreferenceKey: PreferenceKey {
+    static let defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
 /// Frame (global space) of the rendered short id; lets tests assert its anchor.
 struct ShortIDFramePreferenceKey: PreferenceKey {
     static let defaultValue: [CGRect] = []
@@ -79,14 +87,20 @@ struct WorkBoardCardFooter: View, @MainActor Equatable {
             HStack(alignment: .center, spacing: 6) {
                 if let prURL = slice.hasPRRow ? slice.prURL : slice.revisionParentPrUrl, !prURL.isEmpty {
                     PRURLLink(urlString: prURL, font: .caption, ambiguousRepoNames: slice.ambiguousRepoNames)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .background(GeometryReader { proxy in
+                            Color.clear.preference(key: FooterPRFramePreferenceKey.self,
+                                                   value: [proxy.frame(in: .global)])
+                        })
                 }
                 if slice.hasRevisionParentPRRow, slice.hasPRRow, let parent = slice.revisionParentPrUrl {
                     PRURLLink(urlString: parent, font: .caption, ambiguousRepoNames: slice.ambiguousRepoNames)
                 }
                 Spacer(minLength: 0)
-                if let actions { actions.fixedSize(horizontal: true, vertical: false) }
+                if let actions { actions }
                 if let id = slice.shortID { shortIDLabel(id) }
             }
+            .frame(minHeight: 16)
         }
     }
 }
