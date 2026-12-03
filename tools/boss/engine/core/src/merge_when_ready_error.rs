@@ -128,7 +128,9 @@ impl MergeFailure {
 impl std::fmt::Display for MergeFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::AlreadyClean | Self::Other | Self::NotAnswered(_) => "This PR could not be merged; check it on GitHub and try again.",
+            Self::AlreadyClean | Self::Other | Self::NotAnswered(_) => {
+                "This PR could not be merged; check it on GitHub and try again."
+            }
             Self::AutoMergeDisabled | Self::Pending => "Merge is waiting for required checks or branch requirements.",
             Self::Conflict => "Resolve the PR conflicts before merging again.",
             Self::Closed => "This PR is closed and cannot be merged.",

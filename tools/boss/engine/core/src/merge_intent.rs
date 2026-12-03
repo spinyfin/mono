@@ -577,14 +577,16 @@ mod tests {
         AI_REVIEW_STATE_REVIEWING, CiRemediationInsertInput, ConflictResolutionInsertInput, CreateExecutionInput,
         CreateRevisionInput, ExecutionStatus, FakePrStateChecker, GithubMergeIntentInsertInput, PrOpenState,
         PrPollStateInput, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
-        REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP, ReviewVerdictInput, WorkItemPatch, WorkerPrCompletionTarget,
+        REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP, ReviewVerdictInput, WorkItemPatch,
+        WorkerPrCompletionTarget,
     };
     use MergeIntentReviewClearance::{NotCleared, NothingToReview, ReviewedClean};
     use async_trait::async_trait;
     use boss_execution_contracts::NoopExecutionPublisher;
     use boss_protocol::{
-        CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, ExecutionKind, MERGE_BLOCKING_KIND_CONFLICT, MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_INTENT_ACTIVE, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION,
-        MERGE_INTENT_INVALIDATED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
+        CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, ExecutionKind, MERGE_BLOCKING_KIND_CONFLICT,
+        MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_INTENT_ACTIVE, MERGE_INTENT_INVALIDATED, MERGE_INTENT_NEEDS_REVIEW,
+        MERGE_INTENT_REASON_NO_DECISION, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
         MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, ProposalKind, ProposalState, QueueCiEvidence, QueueCiRun,
         RunDoneOutcome, RunDoneProposalPayload, WorkExecution,
     };

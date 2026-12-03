@@ -4,8 +4,6 @@ pub use merge_queue::QueuedMergeQueueMember;
 use super::prerequisite_question::RestartOptions;
 use super::*;
 
-#[path = "pr_poll_state.rs"]
-mod poll_state;
 #[path = "question_dismissal.rs"]
 pub(super) mod question_dismissal;
 #[path = "question_restart.rs"]
@@ -14,7 +12,6 @@ use boss_protocol::{
     OperatorAnswer, OperatorAnswerType, OperatorQuestion, OperatorQuestionError, OperatorQuestionRecord,
     OperatorQuestionStatus, OperatorQuestionView,
 };
-pub use poll_state::{PrPollStateInput, PrPollStateOutcome, PrStatusSnapshot};
 #[cfg(test)]
 pub(crate) use question_restart::restart_after_answer;
 pub(crate) use question_restart::restart_after_answer_from;
