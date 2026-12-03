@@ -1476,7 +1476,7 @@ mod tests {
         records.push(on(Some("grok"), RecordedLaunchArm::NotEnrolled, true, 500));
 
         let outcomes = build_experiment_outcomes_for_drivers(
-            Some("claude_lean_environment"),
+            Some("claude_lean_environment_v2"),
             None,
             &records,
             Some(&["claude"]),

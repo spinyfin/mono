@@ -62,13 +62,13 @@ pub const DELTA_REREVIEW_EXPERIMENT: &str = "delta_rereview";
 /// Splits [`DELTA_REREVIEW_EXPERIMENT`] between half of families and all.
 pub const DELTA_REREVIEW_AB_SPLIT_FLAG: &str = "delta_rereview_ab_split";
 
-/// Key of the Claude lean-environment experiment: launch Claude workers without
+/// Key of the Claude-only lean-environment restart: launch Claude workers without
 /// personal skills/slash commands, inherited MCP servers, unused built-in tools,
 /// or the user-level `CLAUDE.md`. No lane; it may overlap any other experiment.
-pub const CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT: &str = "claude_lean_environment";
+pub const CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT: &str = "claude_lean_environment_v2";
 
 /// Splits [`CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT`] between half of families and all.
-pub const CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG: &str = "claude_lean_environment_ab_split";
+pub const CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG: &str = "claude_lean_environment_v2_ab_split";
 
 /// Key of the review-guide experiment: generate one guide per PR when the PR
 /// is ready for a person or first opened, instead of on every new comparison.
@@ -253,6 +253,9 @@ pub fn ab_split_flag_name(key: &str) -> String {
 
 /// Applicable drivers declared for a key in the complete experiment registry.
 pub fn experiment_applicable_drivers(key: &str) -> ApplicableDrivers {
+    if key == "claude_lean_environment" {
+        return ApplicableDrivers::Only(&["claude"]);
+    }
     EXPERIMENT_REGISTRY
         .iter()
         .find(|spec| spec.key == key)
@@ -393,22 +396,24 @@ pub enum RetiredExperimentOutcome {
     Adopted,
     /// The treatment was dropped; today's behaviour is the former control.
     Dropped,
+    /// Closed without an outcome decision and restarted under a fresh key.
+    Restarted,
 }
 
-/// An experiment that was adopted or dropped. Keys are never reused.
+/// An experiment that was adopted, dropped or restarted. Keys are never reused.
 /// [`crate::FeatureFlagsStore::list_experiments`] omits them; `boss cost
 /// experiment <key>` still reports recorded arms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetiredExperiment {
     /// The key that was registered while the experiment ran.
     pub key: &'static str,
-    /// UTC calendar day the experiment was adopted or dropped (`YYYY-MM-DD`).
+    /// UTC calendar day the experiment closed (`YYYY-MM-DD`).
     pub on: &'static str,
-    /// Whether the treatment became the default or was removed.
+    /// Whether the treatment became the default, was removed or was restarted.
     pub outcome: RetiredExperimentOutcome,
 }
 
-/// Experiments that have been adopted or dropped, in retirement order.
+/// Experiments that have closed, in retirement order.
 pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
     RetiredExperiment {
         key: BATCHED_SEARCH_EXPERIMENT,
@@ -420,14 +425,19 @@ pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
         on: "2026-12-01",
         outcome: RetiredExperimentOutcome::Adopted,
     },
+    RetiredExperiment {
+        key: "claude_lean_environment",
+        on: "2026-12-03",
+        outcome: RetiredExperimentOutcome::Restarted,
+    },
 ];
 
-/// The retired-experiment record for `key`, if it was adopted or dropped.
+/// The retired-experiment record for `key`, if its window closed.
 pub fn retired_experiment(key: &str) -> Option<&'static RetiredExperiment> {
     RETIRED_EXPERIMENTS.iter().find(|entry| entry.key == key)
 }
 
-/// Whether `key` names an adopted or dropped experiment whose recorded arms still read.
+/// Whether `key` names a closed experiment whose recorded arms still read.
 pub fn is_retired_experiment(key: &str) -> bool {
     retired_experiment(key).is_some()
 }
@@ -899,11 +909,14 @@ impl FeatureFlagsStore {
 
     /// Rewrite every key of `arms` whose experiment is not running now to
     /// [`ExperimentArm::Stopped`]. A retired (adopted or dropped) experiment's
-    /// key keeps its recorded arm because that arm is history, not a stopped
-    /// experiment. See [`ExperimentArmSet::stop_where_not_running`].
+    /// key keeps its recorded arm because that arm is history. Restarted keys
+    /// become stopped on retry so new launches leave the closed comparison.
+    /// See [`ExperimentArmSet::stop_where_not_running`].
     pub fn stop_experiments_not_running(&self, arms: &mut ExperimentArmSet) {
-        // A retired key's recorded arm is history, not a stopped experiment.
-        arms.stop_where_not_running(|key| retired_experiment(key).is_some() || self.experiment_state(key).is_running());
+        arms.stop_where_not_running(|key| {
+            retired_experiment(key).is_some_and(|entry| entry.outcome != RetiredExperimentOutcome::Restarted)
+                || self.experiment_state(key).is_running()
+        });
     }
 }
 
@@ -2127,6 +2140,34 @@ mod tests {
             experiment_applicable_drivers("unregistered_key"),
             ApplicableDrivers::All
         );
+    }
+
+    #[test]
+    fn lean_environment_restart_uses_a_fresh_claude_only_key() {
+        let (_tmp, store) = store();
+        let old = "claude_lean_environment";
+        let retired = retired_experiment(old).unwrap();
+        assert_eq!(retired.outcome, RetiredExperimentOutcome::Restarted);
+        assert_eq!(store.experiment_state(old), ExperimentState::Off);
+        assert_ne!(old, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT);
+        store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+        for driver in ["codex", "grok", "agy"] {
+            let arms = store.resolve_experiment_arms_for_driver(driver, |_| panic!("inapplicable driver drew an arm"));
+            assert_eq!(
+                arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+                Some(ExperimentArm::NotApplicable)
+            );
+            assert_eq!(arms.get(old), None);
+        }
+        for (bucket, expected) in [(0, ExperimentArm::Treatment), (99, ExperimentArm::Control)] {
+            let arms = store.resolve_experiment_arms_for_driver("claude", |_| bucket);
+            assert_eq!(arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT), Some(expected));
+            assert_eq!(arms.get(old), None);
+        }
+        let mut retry: ExperimentArmSet = [(old, ExperimentArm::Treatment)].into_iter().collect();
+        store.stop_experiments_not_running(&mut retry);
+        assert_eq!(retry.get(old), Some(ExperimentArm::Stopped));
+        assert_eq!(retry.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT), None);
     }
 
     #[test]

@@ -940,7 +940,7 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     assert_eq!(grok_composed.spawn_config.driver, "grok");
     assert_eq!(
         grok_composed.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"claude_lean_environment":"not_applicable"}"#)
+        Some(r#"{"claude_lean_environment_v2":"not_applicable"}"#)
     );
 
     let claude_task = db
@@ -978,7 +978,7 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     assert_eq!(claude_composed.spawn_config.driver, "claude");
     assert_eq!(
         claude_composed.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"claude_lean_environment":"treatment"}"#)
+        Some(r#"{"claude_lean_environment_v2":"treatment"}"#)
     );
 }
 
@@ -1014,7 +1014,7 @@ async fn no_evidence_ci_fix_applicability_driver_matches_launched_driver_in_both
     // Case 1: `ci_fix_standard_tier` is OFF -> no-evidence CI-fix revision stays on
     // Investigation tier, so the product's `grok` default yields to `claude` (grok does
     // not support design/investigation tier). Experiment applicability must see `claude`
-    // and enroll `claude_lean_environment` as treatment, matching `spawn_config.driver`.
+    // and enroll `claude_lean_environment_v2` as treatment, matching `spawn_config.driver`.
     let flags_off_dir = tempfile::tempdir().unwrap();
     let flags_off = std::sync::Arc::new(FeatureFlagsStore::new(flags_off_dir.path().join("feature-flags.toml")));
     flags_off.load().unwrap();
@@ -1060,13 +1060,13 @@ async fn no_evidence_ci_fix_applicability_driver_matches_launched_driver_in_both
     assert_eq!(composed_yielded.spawn_config.driver, "claude");
     assert_eq!(
         composed_yielded.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"claude_lean_environment":"treatment"}"#)
+        Some(r#"{"claude_lean_environment_v2":"treatment"}"#)
     );
 
     // Case 2: `ci_fix_standard_tier` is ON (100% treatment) -> no-evidence CI-fix
     // revision steps down to Standard tier + Medium effort, so the `grok` pin is
     // honoured. Experiment applicability must see `grok` (matching `spawn_config.driver`)
-    // and record `claude_lean_environment` as `not_applicable`.
+    // and record `claude_lean_environment_v2` as `not_applicable`.
     let flags_on_dir = tempfile::tempdir().unwrap();
     let flags_on = std::sync::Arc::new(FeatureFlagsStore::new(flags_on_dir.path().join("feature-flags.toml")));
     flags_on.load().unwrap();
@@ -1113,7 +1113,7 @@ async fn no_evidence_ci_fix_applicability_driver_matches_launched_driver_in_both
     assert_eq!(composed_stepped.spawn_config.driver, "grok");
     assert_eq!(
         composed_stepped.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"ci_fix_standard_tier":"treatment","claude_lean_environment":"not_applicable"}"#)
+        Some(r#"{"ci_fix_standard_tier":"treatment","claude_lean_environment_v2":"not_applicable"}"#)
     );
 }
 
