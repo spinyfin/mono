@@ -1207,8 +1207,16 @@ pub async fn on_conflict_detected_with(
         head_sha_before: probe.head_ref_oid.clone(),
     }) {
         Ok(Some(a)) => {
-            if let Some(base_oid) = probe.effective_base_oid() {
-                let _ = work_db.record_conflict_observed_base_sha(&a.id, base_oid);
+            if let Some(base_oid) = probe.effective_base_oid()
+                && let Err(err) = work_db.record_conflict_observed_base_sha(&a.id, base_oid)
+            {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    attempt_id = %a.id,
+                    base_oid,
+                    ?err,
+                    "conflict_watch: failed to persist observed_base_sha on new conflict attempt",
+                );
             }
             conflict_deferral::label_attempt(work_db, &a, deferral);
             Some(a)
@@ -1581,41 +1589,17 @@ pub async fn on_conflict_detected_with(
     task_flipped_to_blocked || task_unblocked_for_revision || minted_revision
 }
 
-/// Is `active_crz` (an in-flight attempt with a linked revision) stale?
-/// A linked revision that is still running or queued (see
-/// [`WorkDb::is_conflict_revision_running_or_queued`]) is never superseded,
-/// even when the PR head has moved: a push can land while the worker is
-/// still resolving, and head movement must not replace a live fix vehicle.
-/// Otherwise the crz is stale when either:
-///   (a) the probe head SHA has moved since the crz was created — the
-///       revision pushed a commit but didn't resolve the conflict, then its
-///       exec was abandoned by the orphan sweep (not NudgeBreakerParked, so
-///       finalize_conflict_resolution_attempt never ran), leaving the crz
-///       `pending` with `revision_task_id` set against an old head; or
-///   (b) a revision is linked (and, having passed the liveness check above,
-///       is dead) — it reached a terminal status (in_review/done/archived)
-///       without the crz ever being finalised (same orphan-sweep
-///       abandonment scenario, head SHA unchanged), or its execution died
-///       outright (e.g. an engine restart) while the task itself never
-///       progressed past a live status.
-/// Mirrors ci_watch's stale-head supersede logic.
-///
-/// When stale, abandons the row (nullifying `base_sha_at_trigger` when the
-/// base hasn't also moved, so the UNIQUE key is freed for a fresh insert)
-/// and returns `true` — the caller falls through to re-detect instead of
-/// treating the probe as an idempotent no-op or a plain reconcile.
-///
-/// Called from **both** places `on_conflict_detected` discovers an active
-/// crz with a linked revision — the `in_review` idempotency check and the
-/// `blocked` reconciliation path — so a dead/stale attempt is superseded on
-/// the first detection pass that observes it, regardless of which state the
-/// parent happens to be in on that pass. Previously only the `in_review`
-/// branch ran this check; the `blocked` branch just reconciled blindly,
-/// which let a revision killed by an engine restart survive until some
-/// later pass happened to find the parent back in `in_review`.
+/// Result of inspecting an in-flight conflict-resolution attempt for staleness
+/// in [`supersede_if_stale`].
 enum SupersedeOutcome {
+    /// The linked revision is still running or queued, or neither head SHA nor
+    /// revision liveness indicates staleness; keep the active attempt.
     StillLive,
+    /// The stale attempt was abandoned (and its moot revision closed) so the
+    /// caller can fall through to re-detect and spawn a fresh attempt.
     Superseded,
+    /// The dead revision repeated an earlier declared blocker on an unchanged
+    /// base and PR head; the attempt was stopped and no replacement should spawn.
     StoppedRepeatedBlocker(Box<crate::work::ConflictResolution>),
 }
 
@@ -1642,6 +1626,41 @@ async fn publish_repeated_declared_blocker_stop(
         .await;
 }
 
+/// Is `active_crz` (an in-flight attempt with a linked revision) stale?
+/// A linked revision that is still running or queued (see
+/// [`WorkDb::is_conflict_revision_running_or_queued`]) is never superseded,
+/// even when the PR head has moved: a push can land while the worker is
+/// still resolving, and head movement must not replace a live fix vehicle.
+/// Otherwise the crz is stale when either:
+///   (a) the probe head SHA has moved since the crz was created — the
+///       revision pushed a commit but didn't resolve the conflict, then its
+///       exec was abandoned by the orphan sweep (not NudgeBreakerParked, so
+///       finalize_conflict_resolution_attempt never ran), leaving the crz
+///       `pending` with `revision_task_id` set against an old head; or
+///   (b) a revision is linked (and, having passed the liveness check above,
+///       is dead) — it reached a terminal status (in_review/done/archived)
+///       without the crz ever being finalised (same orphan-sweep
+///       abandonment scenario, head SHA unchanged), or its execution died
+///       outright (e.g. an engine restart) while the task itself never
+///       progressed past a live status.
+/// Mirrors ci_watch's stale-head supersede logic.
+///
+/// Returns [`SupersedeOutcome::StillLive`] when the attempt should stay active,
+/// [`SupersedeOutcome::StoppedRepeatedBlocker`] when the dead revision repeated
+/// an earlier declared blocker on an unchanged base and PR head (stopping
+/// remediation immediately instead of superseding), or
+/// [`SupersedeOutcome::Superseded`] after abandoning the stale row (nullifying
+/// `base_sha_at_trigger` when the base hasn't also moved so the UNIQUE key is
+/// freed for a fresh insert) so the caller falls through to re-detect.
+///
+/// Called from **both** places `on_conflict_detected` discovers an active
+/// crz with a linked revision — the `in_review` idempotency check and the
+/// `blocked` reconciliation path — so a dead/stale attempt is superseded on
+/// the first detection pass that observes it, regardless of which state the
+/// parent happens to be in on that pass. Previously only the `in_review`
+/// branch ran this check; the `blocked` branch just reconciled blindly,
+/// which let a revision killed by an engine restart survive until some
+/// later pass happened to find the parent back in `in_review`.
 fn supersede_if_stale(
     work_db: &WorkDb,
     candidate: &PendingMergeCheck,

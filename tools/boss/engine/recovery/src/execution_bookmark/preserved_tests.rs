@@ -1935,3 +1935,69 @@ async fn conflict_resolution_preserved_across_retries_keeps_rebased_stack_on_mai
         "fixed on main\n"
     );
 }
+
+#[tokio::test]
+async fn non_conflict_restore_without_trunk_rebase_keeps_pr_bound_false_and_restages_onto_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(dir.path());
+    // Advance `main` ahead of the PR branch so `trunk() != pr-review-branch`.
+    let origin_base = JjRepo::run(&repo.repo, &["log", "--no-graph", "-r", "main", "-T", "commit_id"])
+        .trim()
+        .to_owned();
+    JjRepo::run(&repo.worker, &["new", &origin_base, "-m", "pr base commit"]);
+    std::fs::write(repo.worker.join("pr.txt"), "pr work\n").unwrap();
+    JjRepo::snapshot(&repo.worker);
+    JjRepo::run(&repo.worker, &["bookmark", "create", "pr-review-branch", "-r", "@"]);
+    let pr_head = JjRepo::run(&repo.worker, &["log", "--no-graph", "-r", "@", "-T", "commit_id"])
+        .trim()
+        .to_owned();
+    JjRepo::run(&repo.worker, &["git", "export"]);
+    JjRepo::run(&repo.repo, &["git", "fetch", "--branch", "pr-review-branch"]);
+
+    // Advance `main` on origin independently.
+    JjRepo::run(&repo.worker, &["new", &origin_base, "-m", "later main commit"]);
+    std::fs::write(repo.worker.join("main_later.txt"), "later\n").unwrap();
+    JjRepo::snapshot(&repo.worker);
+    JjRepo::run(&repo.worker, &["bookmark", "set", "main", "-r", "@"]);
+    JjRepo::run(&repo.worker, &["git", "export"]);
+    JjRepo::run(&repo.repo, &["git", "fetch", "--branch", "main"]);
+
+    // A non-conflict revision worker starts on `pr-review-branch` and commits
+    // a follow-up edit without rebasing onto `main`.
+    JjRepo::run(&repo.worker, &["new", "pr-review-branch"]);
+    let record = create_from(
+        &LocalJj,
+        &repo.worker,
+        "exec_non_conflict",
+        "local",
+        None,
+        Some(&pr_head),
+    )
+    .await
+    .unwrap();
+    JjRepo::run(&repo.worker, &["describe", "-m", "address review comment"]);
+    std::fs::write(repo.worker.join("review.txt"), "fixed\n").unwrap();
+    JjRepo::snapshot(&repo.worker);
+    let saved = preserve(&LocalJj, &record, &repo.worker, None, None)
+        .await
+        .unwrap()
+        .tip
+        .expect("unpublished review commit must preserve");
+
+    // Restoring in a replacement workspace positioned on `pr-review-branch`
+    // must keep `pr_bound == false` and restage onto `pr_head` (not `trunk()`).
+    JjRepo::run(&repo.replacement, &["new", "pr-review-branch"]);
+    let report = restore_preserved(&LocalJj, &record, &repo.replacement, Some(&saved))
+        .await
+        .unwrap()
+        .expect("must restore non-conflict work");
+    assert!(
+        !report.pr_bound,
+        "unrebased PR-positioned restore must keep pr_bound = false"
+    );
+    assert_eq!(report.base_sha, pr_head);
+    assert_eq!(
+        std::fs::read_to_string(repo.replacement.join("review.txt")).unwrap(),
+        "fixed\n"
+    );
+}

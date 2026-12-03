@@ -333,14 +333,72 @@ fn structured_tool_output(value: &Value) -> Option<CanonicalRolloutToolOutput> {
     Some(CanonicalRolloutToolOutput { body, is_error })
 }
 
-fn exit_code_nonzero(value: &Value) -> Option<bool> {
+fn parse_exit_code_value(value: &Value) -> Option<i64> {
     match value {
-        Value::Number(n) => n.as_i64().map(|code| code != 0).or_else(|| {
-            n.as_u64()
-                .map(|code| code != 0)
-                .or_else(|| n.as_f64().map(|code| code != 0.0))
-        }),
-        Value::String(s) => s.parse::<i64>().ok().map(|code| code != 0),
+        Value::Number(n) => n.as_i64().or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok())),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn exit_code_nonzero(value: &Value) -> Option<bool> {
+    if let Some(code) = parse_exit_code_value(value) {
+        return Some(code != 0);
+    }
+    match value {
+        Value::Number(n) => n
+            .as_u64()
+            .map(|code| code != 0)
+            .or_else(|| n.as_f64().map(|code| code != 0.0)),
+        _ => None,
+    }
+}
+
+fn object_exit_code(obj: &Map<String, Value>) -> Option<i64> {
+    obj.get("exit_code")
+        .or_else(|| obj.get("exitCode"))
+        .and_then(parse_exit_code_value)
+        .or_else(|| {
+            obj.get("metadata")
+                .and_then(|meta| meta.get("exit_code").or_else(|| meta.get("exitCode")))
+                .and_then(parse_exit_code_value)
+        })
+}
+
+/// Extract an explicit structured exit code from a tool-response payload.
+///
+/// Supports direct JSON objects (`exit_code`, `exitCode`, `metadata.exit_code`,
+/// `metadata.exitCode`, with numeric or stringified integer values),
+/// JSON-encoded strings (including Codex cell envelopes via
+/// [`cell::parse_cell_output`]), and content-block arrays (`[{"text": ...}]`).
+/// Returns `None` when no structured exit code is present — never synthesizes
+/// an exit code from free-form stdout/stderr text.
+pub fn extract_structured_exit_code(output: &Value) -> Option<i64> {
+    match output {
+        Value::Object(obj) => object_exit_code(obj),
+        Value::String(text) => {
+            if let Some(parsed_cell) = cell::parse_cell_output(text) {
+                return extract_structured_exit_code(&Value::String(parsed_cell.payload));
+            }
+            serde_json::from_str::<Value>(text.trim())
+                .ok()
+                .and_then(|parsed| extract_structured_exit_code(&parsed))
+        }
+        Value::Array(blocks) => {
+            if let Some(parsed_cell) = cell::parse_cell_output(&flatten_tool_output_text(output))
+                && let Some(code) = extract_structured_exit_code(&Value::String(parsed_cell.payload))
+            {
+                return Some(code);
+            }
+            for item in blocks.iter().rev() {
+                if let Some(text) = item.get("text").and_then(|v| v.as_str()).or_else(|| item.as_str())
+                    && let Some(code) = extract_structured_exit_code(&Value::String(text.to_owned()))
+                {
+                    return Some(code);
+                }
+            }
+            None
+        }
         _ => None,
     }
 }

@@ -137,59 +137,72 @@ fn format_failed_command(command: &str, exit_code: i64) -> String {
     format!("`{cmd}` (exit {exit_code})")
 }
 
-fn extract_exit_code_from_tool_response(tool_response: &serde_json::Value) -> Option<i64> {
-    if let Some(code) = tool_response
-        .get("exit_code")
-        .or_else(|| tool_response.get("exitCode"))
-        .and_then(|v| v.as_i64())
-    {
-        return Some(code);
+/// Commands that should never be recorded as a terminal failing command:
+/// Boss's own `propose done`/`propose blocked` invocations and read-only
+/// search/probe commands (`grep`, `rg`, `find`, `jj log`, etc.) whose non-zero
+/// exit codes (e.g. exit 1 = "no matches") are incidental.
+fn is_ignored_failed_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains("propose done") || trimmed.contains("propose blocked") {
+        return true;
     }
-    if let Some(code) = tool_response
-        .get("metadata")
-        .and_then(|m| m.get("exit_code").or_else(|| m.get("exitCode")))
-        .and_then(|v| v.as_i64())
-    {
-        return Some(code);
-    }
-    if let Some(text) = tool_response.as_str()
-        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text.trim())
-    {
-        return extract_exit_code_from_tool_response(&parsed);
-    }
-    if let Some(items) = tool_response.as_array() {
-        for item in items.iter().rev() {
-            if let Some(text) = item.get("text").and_then(|v| v.as_str())
-                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text.trim())
-                && let Some(code) = extract_exit_code_from_tool_response(&parsed)
-            {
-                return Some(code);
-            }
+    let mut words = trimmed.split_whitespace().peekable();
+    // Skip leading `ENV=val` assignments (e.g. `RUST_LOG=debug rg ...`).
+    while let Some(w) = words.peek() {
+        if w.contains('=') && !w.starts_with('-') && !w.starts_with('"') && !w.starts_with('\'') {
+            words.next();
+        } else {
+            break;
         }
     }
-    None
-}
-
-fn extract_bash_command_and_exit_code(
-    tool_name: &str,
-    tool_input: &serde_json::Value,
-    tool_response: &serde_json::Value,
-) -> Option<(String, i64)> {
-    if !matches!(tool_name, "Bash" | "run_command" | "exec_command") {
-        return None;
+    let Some(raw_bin) = words.next() else {
+        return true;
+    };
+    let bin = raw_bin
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .rsplit('/')
+        .next()
+        .unwrap_or(raw_bin);
+    if matches!(
+        bin,
+        "grep"
+            | "egrep"
+            | "fgrep"
+            | "rg"
+            | "ag"
+            | "ack"
+            | "find"
+            | "fd"
+            | "locate"
+            | "which"
+            | "test"
+            | "["
+            | "diff"
+            | "cmp"
+    ) {
+        return true;
     }
-    let command = tool_input
-        .get("command")
-        .or_else(|| tool_input.get("CommandLine"))
-        .or_else(|| tool_input.get("cmd"))
-        .and_then(|v| v.as_str())
-        .or_else(|| tool_input.as_str())?
-        .trim();
-    if command.is_empty() || command.contains("propose done") || command.contains("propose blocked") {
-        return None;
+    if matches!(bin, "jj" | "git") {
+        // Skip global flags like `-R <repo>` or `-C <dir>` to inspect the subcommand.
+        while let Some(arg) = words.next() {
+            if matches!(arg, "-R" | "-C" | "--repository" | "--git-dir" | "--work-tree") {
+                let _ = words.next();
+                continue;
+            }
+            if arg.starts_with('-') {
+                continue;
+            }
+            return matches!(
+                (bin, arg),
+                ("jj", "log" | "status" | "st" | "diff" | "show" | "evolog" | "op")
+                    | (
+                        "git",
+                        "log" | "status" | "diff" | "show" | "grep" | "rev-parse" | "ls-files"
+                    )
+            );
+        }
     }
-    let exit_code = extract_exit_code_from_tool_response(tool_response)?;
-    Some((command.to_owned(), exit_code))
+    false
 }
 
 const KNOWN_COMMAND_PREFIXES: &[&str] = &[
@@ -349,11 +362,104 @@ fn diagnostic_locations(text: &str) -> Vec<String> {
     out
 }
 
+fn is_generic_blocker_stopword(tok: &str) -> bool {
+    tok.len() < 4
+        || matches!(
+            tok,
+            "this"
+                | "that"
+                | "with"
+                | "from"
+                | "have"
+                | "were"
+                | "been"
+                | "into"
+                | "also"
+                | "only"
+                | "still"
+                | "same"
+                | "after"
+                | "before"
+                | "because"
+                | "when"
+                | "while"
+                | "cannot"
+                | "could"
+                | "would"
+                | "should"
+                | "blocked"
+                | "blocker"
+                | "failed"
+                | "failing"
+                | "failure"
+                | "error"
+                | "errors"
+                | "exit"
+                | "exited"
+                | "code"
+                | "main"
+                | "push"
+                | "gate"
+                | "test"
+                | "tests"
+                | "build"
+                | "local"
+                | "locally"
+                | "conflict"
+                | "conflicts"
+                | "resolved"
+                | "rebased"
+                | "unchanged"
+                | "pre-push"
+                | "pre-existing"
+                | "worker"
+                | "attempt"
+                | "branch"
+                | "workspace"
+        )
+}
+
+fn significant_explanation_tokens<'a>(norm_explanation: &'a str, norm_command: &str) -> Vec<&'a str> {
+    let cmd_tokens: std::collections::HashSet<&str> = norm_command.split_whitespace().collect();
+    let mut out = Vec::new();
+    for tok in norm_explanation.split_whitespace() {
+        if is_generic_blocker_stopword(tok) || cmd_tokens.contains(tok) {
+            continue;
+        }
+        if !out.contains(&tok) {
+            out.push(tok);
+        }
+    }
+    out
+}
+
+fn explanations_overlap_beyond_command(norm_a: &str, norm_b: &str, norm_cmd: &str) -> bool {
+    let toks_a = significant_explanation_tokens(norm_a, norm_cmd);
+    let toks_b = significant_explanation_tokens(norm_b, norm_cmd);
+    if toks_a.is_empty() || toks_b.is_empty() {
+        return false;
+    }
+    let shared = toks_a.iter().filter(|t| toks_b.contains(t)).count();
+    let min_len = toks_a.len().min(toks_b.len());
+    shared >= 2 && shared * 5 >= min_len * 2
+}
+
 fn same_declared_blocker(a: &DeclaredConflictBlocker, b: &DeclaredConflictBlocker) -> bool {
     let norm_a = normalize_blocker_text(&a.explanation);
     let norm_b = normalize_blocker_text(&b.explanation);
     if !norm_a.is_empty() && norm_a == norm_b {
         return true;
+    }
+    let locs_a = diagnostic_locations(&a.explanation);
+    let locs_b = diagnostic_locations(&b.explanation);
+    if !locs_a.is_empty() && locs_a.iter().any(|loc| locs_b.contains(loc)) {
+        return true;
+    }
+    // If both explanations cite concrete `path:line` diagnostics and none
+    // overlap, they point at different failures even if they ran the same
+    // generic command (e.g. `bazel test //...`).
+    if !locs_a.is_empty() && !locs_b.is_empty() {
+        return false;
     }
     if let (Some(cmd_a), Some(cmd_b)) = (
         a.recorded_failed_command.as_deref(),
@@ -361,13 +467,14 @@ fn same_declared_blocker(a: &DeclaredConflictBlocker, b: &DeclaredConflictBlocke
     ) {
         let norm_cmd_a = normalize_blocker_text(cmd_a);
         let norm_cmd_b = normalize_blocker_text(cmd_b);
-        if !norm_cmd_a.is_empty() && norm_cmd_a == norm_cmd_b {
+        if !norm_cmd_a.is_empty()
+            && norm_cmd_a == norm_cmd_b
+            && explanations_overlap_beyond_command(&norm_a, &norm_b, &norm_cmd_a)
+        {
             return true;
         }
     }
-    let locs_a = diagnostic_locations(&a.explanation);
-    let locs_b = diagnostic_locations(&b.explanation);
-    !locs_a.is_empty() && locs_a.iter().any(|loc| locs_b.contains(loc))
+    false
 }
 
 fn declared_blocker_for_revision_on(
@@ -1208,24 +1315,21 @@ impl WorkDb {
     }
 
     /// Record or clear the last failing shell command observed on `execution_id`
-    /// from a `PostToolUse` hook event. When the exact command that last failed
-    /// later exits `0` in the same run, clear it so an intermediate failure is
-    /// not reported as the terminal failing command.
-    pub fn observe_post_tool_use_failed_command(
-        &self,
-        execution_id: &str,
-        tool_name: &str,
-        tool_input: &serde_json::Value,
-        tool_response: &serde_json::Value,
-    ) -> Result<bool> {
-        let Some((command, exit_code)) = extract_bash_command_and_exit_code(tool_name, tool_input, tool_response)
-        else {
+    /// from a driver's typed [`boss_engine_driver::CommandOutcomeFeed`].
+    ///
+    /// Ignores `propose done`/`propose blocked` and read-only search/probe
+    /// commands (`grep`, `rg`, `find`, `jj log`, etc.). When the exact command
+    /// that last failed later exits `0` in the same run, clear it so an
+    /// intermediate failure is not reported as the terminal failing command.
+    pub fn observe_command_outcome(&self, execution_id: &str, command: &str, exit_code: i64) -> Result<bool> {
+        let command = command.trim();
+        if is_ignored_failed_command(command) {
             return Ok(false);
-        };
-        if exit_code != 0 {
-            return self.record_execution_failed_command(execution_id, &command, exit_code);
         }
-        let cmd_prefix = format!("`{}` (exit ", compact_single_line(&command, 320).replace('`', "'"));
+        if exit_code != 0 {
+            return self.record_execution_failed_command(execution_id, command, exit_code);
+        }
+        let cmd_prefix = format!("`{}` (exit ", compact_single_line(command, 320).replace('`', "'"));
         let conn = self.connect()?;
         Ok(conn.execute(
             "UPDATE work_executions SET last_failed_command = NULL
@@ -1237,7 +1341,7 @@ impl WorkDb {
     /// Record a non-zero shell command exit on `execution_id` so stopped
     /// remediation diagnostics can report the concrete failing command.
     pub fn record_execution_failed_command(&self, execution_id: &str, command: &str, exit_code: i64) -> Result<bool> {
-        if exit_code == 0 || command.trim().is_empty() {
+        if exit_code == 0 || is_ignored_failed_command(command) {
             return Ok(false);
         }
         let formatted = format_failed_command(command, exit_code);
@@ -1302,37 +1406,56 @@ impl WorkDb {
         Ok(rows > 0)
     }
 
-    /// When a prior conflict-resolution attempt for the same PR and `head_sha`
-    /// already produced a preserved local resolution (or is still releasing its
-    /// workspace lease to preserve one), return `Some(residual_conflict_files)`
-    /// so the mechanical ladder skips `cube workspace rebase` (which would
-    /// rewrite the PR bookmark onto conflicted commits and discard the worker's
-    /// resolved history) and lets the next worker resume `preserved/<exec>`.
-    pub fn conflict_attempt_has_preserved_predecessor(&self, attempt_id: &str) -> Result<Option<Option<usize>>> {
+    /// Return `true` when a prior conflict-resolution revision for the same PR,
+    /// `head_sha`, and unchanged observed base already preserved a local
+    /// resolution commit (`preserved_commit_id`). The mechanical ladder then
+    /// skips `cube workspace rebase` (which would rewrite the PR bookmark onto
+    /// conflicted commits and discard the worker's resolved history) so the
+    /// next worker can resume `preserved/<exec>` directly.
+    ///
+    /// When the target base has moved, returns `false` so a potentially clean
+    /// engine rebase can run against the new base.
+    pub fn conflict_attempt_has_preserved_predecessor(&self, attempt_id: &str) -> Result<bool> {
         let conn = self.connect()?;
-        let prior_rung: Option<Option<i64>> = conn
-            .query_row(
-                "SELECT p.resolved_by_rung
-                   FROM conflict_resolutions cur
-                   JOIN conflict_resolutions p
-                     ON p.work_item_id = cur.work_item_id
-                    AND p.pr_url = cur.pr_url
-                    AND p.id != cur.id
-                    AND (cur.head_sha_before IS NULL OR p.head_sha_before = cur.head_sha_before)
-                   JOIN work_executions we
-                     ON we.work_item_id = p.revision_task_id
-                  WHERE cur.id = ?1
-                    AND we.kind = 'revision_implementation'
-                    AND we.status IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
-                    AND ((we.preserved_commit_id IS NOT NULL AND we.preserved_commit_id != '')
-                         OR (we.cube_lease_id IS NOT NULL AND we.cube_lease_id != ''))
-                  ORDER BY we.created_at DESC, we.rowid DESC
-                  LIMIT 1",
-                [attempt_id],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional()?;
-        Ok(prior_rung.map(|rung| if rung == Some(2) { Some(1) } else { None }))
+        let found: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                  FROM conflict_resolutions cur
+                  JOIN work_executions we
+                    ON we.work_item_id IN (
+                        SELECT p.revision_task_id
+                          FROM conflict_resolutions p
+                         WHERE p.work_item_id = cur.work_item_id
+                           AND p.pr_url = cur.pr_url
+                           AND (cur.head_sha_before IS NULL OR p.head_sha_before = cur.head_sha_before)
+                           AND COALESCE(cur.observed_base_sha, cur.base_sha_at_trigger) IS NOT NULL
+                           AND COALESCE(p.observed_base_sha, p.base_sha_at_trigger)
+                               = COALESCE(cur.observed_base_sha, cur.base_sha_at_trigger)
+                           AND p.revision_task_id IS NOT NULL
+                        UNION
+                        SELECT t.id
+                          FROM conflict_resolutions p
+                          JOIN tasks t
+                            ON t.created_via = ?2 || p.id
+                         WHERE p.work_item_id = cur.work_item_id
+                           AND p.pr_url = cur.pr_url
+                           AND (cur.head_sha_before IS NULL OR p.head_sha_before = cur.head_sha_before)
+                           AND COALESCE(cur.observed_base_sha, cur.base_sha_at_trigger) IS NOT NULL
+                           AND COALESCE(p.observed_base_sha, p.base_sha_at_trigger)
+                               = COALESCE(cur.observed_base_sha, cur.base_sha_at_trigger)
+                           AND t.kind = 'revision'
+                    )
+                 WHERE cur.id = ?1
+                   AND (cur.revision_task_id IS NULL OR we.work_item_id != cur.revision_task_id)
+                   AND we.kind = 'revision_implementation'
+                   AND we.status IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+                   AND we.preserved_commit_id IS NOT NULL
+                   AND we.preserved_commit_id != ''
+             )",
+            params![attempt_id, CREATED_VIA_MERGE_CONFLICT_PREFIX],
+            |row| row.get(0),
+        )?;
+        Ok(found)
     }
 
     /// Inspect a conflict attempt whose revision worker stopped without pushing
@@ -1560,23 +1683,79 @@ mod tests {
     }
 
     #[test]
-    fn extracts_failing_command_from_post_tool_use_and_explanation_prose() {
-        let extracted = extract_bash_command_and_exit_code(
-            "Bash",
-            &serde_json::json!({"command": "bazel test //tools/boss/app-macos/..."}),
-            &serde_json::json!({"exit_code": 3, "stdout": "FAILED"}),
+    fn identical_command_alone_with_different_explanations_and_diagnostics_is_not_same_blocker() {
+        let cmd = Some("`bazel test //...` (exit 3)".to_owned());
+        let first = DeclaredConflictBlocker {
+            explanation: "bazel test //... failed in foo_crate: FooError parsing config at src/foo.rs:12".into(),
+            recorded_failed_command: cmd.clone(),
+            failing_command: cmd.clone(),
+        };
+        let second = DeclaredConflictBlocker {
+            explanation: "bazel test //... failed in bar_crate: BarPanic missing key at src/bar.rs:99".into(),
+            recorded_failed_command: cmd.clone(),
+            failing_command: cmd.clone(),
+        };
+        assert!(
+            !same_declared_blocker(&first, &second),
+            "identical command and exit code with different explanations/diagnostics must not be treated as the same blocker"
         );
-        assert_eq!(extracted, Some(("bazel test //tools/boss/app-macos/...".to_owned(), 3)));
 
-        // Self-invocation of `boss propose done` must never overwrite the failing command.
-        assert_eq!(
-            extract_bash_command_and_exit_code(
-                "Bash",
-                &serde_json::json!({"command": "\"$BOSS_BIN\" propose done --outcome blocked"}),
-                &serde_json::json!({"exit_code": 1}),
-            ),
-            None
-        );
+        // Even without path:line diagnostics, unrelated explanations under the
+        // same generic command must not match.
+        let no_loc_a = DeclaredConflictBlocker {
+            explanation: "bazel test //... failed because sqlite schema migration checksum diverged".into(),
+            recorded_failed_command: cmd.clone(),
+            failing_command: cmd.clone(),
+        };
+        let no_loc_b = DeclaredConflictBlocker {
+            explanation: "bazel test //... failed because remote cache credentials expired".into(),
+            recorded_failed_command: cmd.clone(),
+            failing_command: cmd.clone(),
+        };
+        assert!(!same_declared_blocker(&no_loc_a, &no_loc_b));
+
+        // Same command plus overlapping failure explanation (without path:line) DOES match.
+        let overlap_a = DeclaredConflictBlocker {
+            explanation: "bazel test //... failed: AttentionTests timed out waiting for popover".into(),
+            recorded_failed_command: cmd.clone(),
+            failing_command: cmd.clone(),
+        };
+        let overlap_b = DeclaredConflictBlocker {
+            explanation: "Cannot push: AttentionTests timed out on popover assertion during bazel test //...".into(),
+            recorded_failed_command: cmd.clone(),
+            failing_command: cmd,
+        };
+        assert!(same_declared_blocker(&overlap_a, &overlap_b));
+    }
+
+    #[test]
+    fn ignores_read_only_search_commands_and_extracts_command_from_explanation_prose() {
+        for ignored in [
+            "\"$BOSS_BIN\" propose done --outcome blocked",
+            "rg foo /abs/path",
+            "grep -rn pattern src/",
+            "find /abs/path -name '*.rs'",
+            "jj log -r @",
+            "jj status",
+            "jj diff -r @",
+            "git -C /abs/path grep needle",
+            "RUST_LOG=debug rg pattern src/",
+        ] {
+            assert!(
+                is_ignored_failed_command(ignored),
+                "expected `{ignored}` to be ignored as a failed command"
+            );
+        }
+        for recorded in [
+            "bazel test //tools/boss/app-macos/...",
+            "bin/checkleft run",
+            "jj rebase -d main@origin",
+        ] {
+            assert!(
+                !is_ignored_failed_command(recorded),
+                "expected `{recorded}` to be eligible for failed-command recording"
+            );
+        }
 
         assert_eq!(
             extract_command_from_explanation(

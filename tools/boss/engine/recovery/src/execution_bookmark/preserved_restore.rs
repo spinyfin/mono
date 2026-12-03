@@ -362,11 +362,19 @@ pub async fn restore_preserved(
 }
 
 /// When `tip` already incorporates `trunk()` commits beyond the positioned PR
-/// head `base` (e.g. a conflict-resolution worker rebased the PR branch onto
-/// `main` and resolved conflicts locally before failing a pre-push gate),
-/// restaging onto `base` would undo that rebase and replay the rebased commits
-/// on top of the unrebased PR head. Return the current `trunk()` commit instead
-/// whenever the PR head itself has not moved away from the predecessor's floor.
+/// head `base` (e.g. a conflict-resolution or ordinary revision worker ran
+/// `local-rebase` onto `main` before failing a pre-push gate), restaging onto
+/// `base` would undo that rebase and replay the rebased commits on top of the
+/// stale PR head. Return the current `trunk()` commit instead whenever the PR
+/// head itself has not moved away from the predecessor's floor.
+///
+/// This applies intentionally to all PR-positioned restores (any revision kind
+/// that already rebased onto `trunk()`):
+/// - Non-PR workers positioned at `trunk()` short-circuit on `*trunk == base`
+///   and keep `pr_bound = false`.
+/// - PR-positioned workers whose preserved tip was NOT rebased onto `trunk()`
+///   short-circuit on empty `ahead_trunk_in_tip` and restage onto `base` with
+///   `pr_bound = false`.
 async fn resolve_rebased_trunk_base(
     jj: &dyn Jj,
     record: &ExecutionBookmark,

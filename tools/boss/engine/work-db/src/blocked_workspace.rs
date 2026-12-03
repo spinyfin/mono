@@ -46,12 +46,25 @@ pub(super) fn prior_conflict_revision_execution_id(
     Ok(conn
         .query_row(
             "SELECT we.id
-               FROM conflict_resolutions p
-               JOIN work_executions we ON we.work_item_id = p.revision_task_id
-              WHERE p.work_item_id = ?1
-                AND p.pr_url = ?2
-                AND p.id != ?3
-                AND (?4 IS NULL OR p.head_sha_before = ?4)
+               FROM work_executions we
+              WHERE we.work_item_id IN (
+                    SELECT p.revision_task_id
+                      FROM conflict_resolutions p
+                     WHERE p.work_item_id = ?1
+                       AND p.pr_url = ?2
+                       AND (?3 IS NULL OR p.head_sha_before = ?3)
+                       AND p.revision_task_id IS NOT NULL
+                    UNION
+                    SELECT t.id
+                      FROM conflict_resolutions p
+                      JOIN tasks t
+                        ON t.created_via = ?8 || p.id
+                     WHERE p.work_item_id = ?1
+                       AND p.pr_url = ?2
+                       AND (?3 IS NULL OR p.head_sha_before = ?3)
+                       AND t.kind = 'revision'
+                  )
+                AND we.work_item_id != ?4
                 AND we.id != ?5
                 AND we.kind = 'revision_implementation'
                 AND (?6 IS NULL OR we.created_at <= ?6)
@@ -64,11 +77,12 @@ pub(super) fn prior_conflict_revision_execution_id(
             params![
                 parent_id,
                 pr_url,
-                attempt_id,
                 head_sha_before,
+                work_item_id,
                 exclude_execution_id,
                 max_created_at,
                 i64::from(require_preserved_or_lease),
+                CREATED_VIA_MERGE_CONFLICT_PREFIX,
             ],
             |row| row.get(0),
         )

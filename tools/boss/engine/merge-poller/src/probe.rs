@@ -50,6 +50,39 @@ impl CommandMergeProbe {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Fetch the live tip SHA of `base_ref_name` on the single-PR CLI probe
+    /// path (`gh pr view --json` only exposes `baseRefOid`, which stays pinned
+    /// to PR-open time). Best-effort: returns `None` on failure so the probe
+    /// degrades without failing the sweep.
+    async fn fetch_base_branch_tip_oid(&self, owner: &str, repo: &str, base_ref_name: &str) -> Option<String> {
+        let path = format!("repos/{owner}/{repo}/git/ref/heads/{base_ref_name}");
+        let output = match self.output(&["api", &path, "--jq", ".object.sha"]).await {
+            Ok(out) if out.status.success() => out,
+            Ok(out) => {
+                tracing::debug!(
+                    owner,
+                    repo,
+                    base_ref_name,
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "merge-poller: single-PR base branch tip lookup returned non-zero"
+                );
+                return None;
+            }
+            Err(err) => {
+                tracing::debug!(
+                    owner,
+                    repo,
+                    base_ref_name,
+                    ?err,
+                    "merge-poller: failed to spawn gh api for base branch tip lookup"
+                );
+                return None;
+            }
+        };
+        let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (!sha.is_empty() && sha != "null").then_some(sha)
+    }
 }
 
 #[async_trait]
@@ -112,6 +145,18 @@ impl MergeProbe for CommandMergeProbe {
         // indicator instead of a false-positive green.
         let combined_state = self.fetch_commit_combined_state_for_empty_rollup(&stdout, pr_url).await;
         let mut probe = parse_probe_json(pr_url, &stdout, combined_state.as_deref())?;
+        if probe.base_branch_tip_oid.is_none()
+            && matches!(
+                probe.state,
+                PrLifecycleState::Open(OpenPrStatus {
+                    mergeability: OpenPrMergeability::Conflict,
+                    ..
+                })
+            )
+            && let Some(base_ref_name) = probe.base_ref_name.as_deref().filter(|s| !s.is_empty())
+        {
+            probe.base_branch_tip_oid = self.fetch_base_branch_tip_oid(owner, repo, base_ref_name).await;
+        }
         // Query merge-queue status separately via GraphQL since `gh pr view --json`
         // does not expose `mergeQueueEntry` in all installed `gh` versions.
         // `mergeQueueEntry` is not exposed as a `--json` field in all

@@ -764,13 +764,13 @@ async fn dismissing_a_mismatch_question_does_not_supersede_the_attempt() {
 }
 
 /// Simulate a conflict-resolution worker running, resolving conflicts locally
-/// (`preserved/<exec>`), hitting a failing shell command, and declaring itself
-/// `blocked` via `run_done --outcome blocked`.
+/// (`preserved/<exec>`), optionally observing a driver-parsed shell tool
+/// response, and declaring itself `blocked` via `run_done --outcome blocked`.
 fn finish_conflict_worker_declared_blocked(
     db: &WorkDb,
     revision_id: &str,
     workspace_id: &str,
-    failed_cmd: (&str, i64),
+    tool_observation: Option<(&str, serde_json::Value)>,
     preserved_commit_id: &str,
     summary: &str,
 ) -> String {
@@ -790,15 +790,19 @@ fn finish_conflict_worker_declared_blocked(
         "/tmp/ws",
     )
     .unwrap();
-    assert!(
-        db.observe_post_tool_use_failed_command(
-            &execution_id,
-            "Bash",
-            &serde_json::json!({"command": failed_cmd.0}),
-            &serde_json::json!({"exit_code": failed_cmd.1, "stderr": "FAILED"}),
-        )
-        .unwrap()
-    );
+    if let Some((command, tool_response)) = tool_observation {
+        let driver = boss_engine_driver::DriverRegistry::shared()
+            .get("claude")
+            .expect("claude driver registered");
+        if let Some(outcome) =
+            driver.command_outcome_feed("Bash", &serde_json::json!({"command": command}), &tool_response)
+        {
+            assert!(
+                db.observe_command_outcome(&execution_id, &outcome.command, outcome.exit_code)
+                    .unwrap()
+            );
+        }
+    }
     let payload = serde_json::to_string(&boss_protocol::RunDoneProposalPayload {
         outcome: boss_protocol::RunDoneOutcome::Blocked,
         summary: summary.to_owned(),
@@ -889,7 +893,10 @@ async fn repeated_declared_blocker_on_unchanged_base_stops_immediately_surfaces_
         &db,
         &rev_1,
         "mono-agent-581",
-        ("bazel test //tools/boss/app-macos/...", 3),
+        Some((
+            "bazel test //tools/boss/app-macos/...",
+            serde_json::json!({"output": "FAILED\n", "metadata": {"exit_code": 3}}),
+        )),
         "1111111111111111111111111111111111111111",
         "All conflicts resolved locally, but pre-push test gate failed on unchanged main at \
          tools/boss/app-macos/Tests/AttentionTests.swift:1278",
@@ -955,7 +962,10 @@ async fn repeated_declared_blocker_on_unchanged_base_stops_immediately_surfaces_
         &db,
         &rev_2,
         "mono-agent-581",
-        ("bazel test //tools/boss/app-macos/...", 3),
+        Some((
+            "bazel test //tools/boss/app-macos/...",
+            serde_json::json!({"output": "FAILED\n", "metadata": {"exit_code": 3}}),
+        )),
         "2222222222222222222222222222222222222222",
         "Rebased resolution restored cleanly, cannot push because main is broken in \
          tools/boss/app-macos/Tests/AttentionTests.swift:1278",
@@ -1049,13 +1059,14 @@ async fn repeated_declared_blocker_on_unchanged_base_stops_immediately_surfaces_
 
     // Once `main` advances to `main-tip-2` (even though `base_ref_oid` stays
     // pinned to `pr-open-base-000`), conflict_watch automatically re-arms,
-    // spawns Attempt 3, clears the stopped attention, and Attempt 3 STILL
-    // inherits `preserved/<exec_2>`!
+    // spawns Attempt 3 (without skipping the mechanical ladder on the moved
+    // base), clears the stopped attention, and Attempt 3 STILL inherits
+    // `preserved/<exec_2>`!
     assert!(
         on_conflict_detected(
             &db,
             pub_.as_ref(),
-            Some(&cube),
+            None,
             &open_checker(),
             &candidate(&product, &chore, pr),
             &probe_at_base("main-tip-2"),
@@ -1067,12 +1078,171 @@ async fn repeated_declared_blocker_on_unchanged_base_stops_immediately_surfaces_
         .active_conflict_resolution_for_work_item(&chore)
         .unwrap()
         .expect("attempt 3 must spawn once base moves");
+    assert!(
+        !db.conflict_attempt_has_preserved_predecessor(&crz_3.id).unwrap(),
+        "moved base must not skip the mechanical ladder"
+    );
     let rev_3 = crz_3.revision_task_id.expect("revision 3 spawned");
     let exec_3 = db.list_executions(Some(&rev_3)).unwrap().into_iter().next().unwrap();
     assert_eq!(
         db.recovery_predecessor(&exec_3).unwrap().map(|e| e.id),
         Some(exec_2),
         "attempt 3 on moved main must still inherit preserved work from attempt 2"
+    );
+}
+
+#[tokio::test]
+async fn explicit_retry_of_repeated_blocker_preserves_newest_attempt_recovery_source() {
+    // Regression test: when attempts A and B preserve distinct commits and B
+    // stops on `repeated_declared_blocker`, explicitly retrying B via
+    // `retry_conflict_resolution` resets B's `revision_task_id = NULL` and
+    // attaches a replacement revision. The new execution's `recovery_source`
+    // must resolve to B's newest preserved commit, not fall back to A.
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4204";
+    let (product, chore) = make_in_review(&db, "C-retry-keeps-newest", pr);
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let probe_at_base = |base_tip: &str| PrLifecycleProbe {
+        head_ref_oid: Some("head-4204".into()),
+        base_ref_oid: Some("pr-open-base-000".into()),
+        base_branch_tip_oid: Some(base_tip.to_owned()),
+        ..probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()))
+    };
+
+    // Attempt A preserves commit aaaa...
+    assert!(
+        on_conflict_detected(
+            &db,
+            pub_.as_ref(),
+            None,
+            &open_checker(),
+            &candidate(&product, &chore, pr),
+            &probe_at_base("main-tip-1"),
+        )
+        .await
+    );
+    let crz_a = db.active_conflict_resolution_for_work_item(&chore).unwrap().unwrap();
+    let rev_a = crz_a.revision_task_id.clone().unwrap();
+    let exec_a = finish_conflict_worker_declared_blocked(
+        &db,
+        &rev_a,
+        "mono-agent-701",
+        None,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "Blocked on unchanged main at tools/boss/engine/core/src/foo.rs:42",
+    );
+    assert_eq!(
+        db.evaluate_dead_conflict_revision(&crz_a.id, Some("main-tip-1"))
+            .unwrap(),
+        crate::work::DeadConflictRevisionVerdict::AllowRetry
+    );
+
+    // Attempt B preserves newer commit bbbb... (and exercises a Claude response
+    // with no exit_code field, ensuring no failing command is fabricated).
+    assert!(
+        on_conflict_detected(
+            &db,
+            pub_.as_ref(),
+            None,
+            &open_checker(),
+            &candidate(&product, &chore, pr),
+            &probe_at_base("main-tip-1"),
+        )
+        .await
+    );
+    let crz_b = db.active_conflict_resolution_for_work_item(&chore).unwrap().unwrap();
+    assert_ne!(crz_b.id, crz_a.id);
+    let rev_b = crz_b.revision_task_id.clone().unwrap();
+    let exec_b = finish_conflict_worker_declared_blocked(
+        &db,
+        &rev_b,
+        "mono-agent-701",
+        Some((
+            "bazel test //tools/boss/engine/...",
+            serde_json::json!({
+                "stdout": "running tests",
+                "stderr": "",
+                "interrupted": false,
+                "isImage": false,
+                "noOutputExpected": false,
+            }),
+        )),
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "Still blocked on unchanged main at tools/boss/engine/core/src/foo.rs:42",
+    );
+    assert!(
+        on_conflict_detected(
+            &db,
+            pub_.as_ref(),
+            None,
+            &open_checker(),
+            &candidate(&product, &chore, pr),
+            &probe_at_base("main-tip-1"),
+        )
+        .await
+    );
+    let stopped_b = db.get_conflict_resolution(&crz_b.id).unwrap().unwrap();
+    assert_eq!(
+        stopped_b.failure_reason.as_deref(),
+        Some(crate::work::REPEATED_DECLARED_BLOCKER_REASON)
+    );
+    // No exit code was present in B's tool response, so the attention body must
+    // omit the "Failing command:" line rather than fabricating one.
+    let attentions: Vec<_> = db
+        .list_attention_items_for_work_item(&chore)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.kind == crate::work::CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND && a.status == "open")
+        .collect();
+    assert_eq!(attentions.len(), 1);
+    assert!(
+        !attentions[0].body_markdown.contains("Failing command:"),
+        "missing exit code must omit failing command: {}",
+        attentions[0].body_markdown
+    );
+
+    // Human explicitly retries B (resets `crz_b` to pending, nulls `revision_task_id`).
+    let retried = db
+        .retry_conflict_resolution(&crz_b.id)
+        .unwrap()
+        .expect("retry_conflict_resolution must reset B");
+    assert_eq!(retried.id, crz_b.id);
+    assert_eq!(retried.status, "pending");
+    assert!(retried.revision_task_id.is_none());
+
+    // Next conflict sweep attaches a replacement revision to `crz_b`.
+    assert!(
+        on_conflict_detected(
+            &db,
+            pub_.as_ref(),
+            None,
+            &open_checker(),
+            &candidate(&product, &chore, pr),
+            &probe_at_base("main-tip-1"),
+        )
+        .await
+    );
+    let active = db.active_conflict_resolution_for_work_item(&chore).unwrap().unwrap();
+    let rev_c = active.revision_task_id.expect("replacement revision attached");
+    assert_ne!(rev_c, rev_b);
+    let exec_c = db.list_executions(Some(&rev_c)).unwrap().into_iter().next().unwrap();
+
+    // The replacement execution's `recovery_source` MUST be B (`exec_b`), not A (`exec_a`).
+    let source = db
+        .recovery_source(&exec_c)
+        .unwrap()
+        .expect("replacement execution must resolve a recovery source");
+    assert_ne!(source.execution.id, exec_a, "must not regress to older attempt A");
+    assert_eq!(
+        source.execution.id, exec_b,
+        "explicit retry of B must recover B's newest preserved resolution"
+    );
+    assert!(source.has_preserved_tip, "B's preserved tip must be present");
+    assert_eq!(
+        db.preserved_tip(&exec_b).unwrap().map(|t| t.commit_id),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned())
     );
 }
 
