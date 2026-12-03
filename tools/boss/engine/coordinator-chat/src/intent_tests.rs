@@ -21,6 +21,8 @@ fn creates_private_0600_file_and_round_trips_queued_sent_and_withdrawn_records()
     assert_eq!(mode, 0o600, "intent log must be owner-read/write only");
 
     let image = PromptImageRef {
+        pixel_width: None,
+        pixel_height: None,
         path: "images/paste-001.png".to_owned(),
         mime_type: "image/png".to_owned(),
         filename: Some("screenshot.png".to_owned()),

@@ -352,3 +352,29 @@ async fn other_topics_are_unchanged_for_non_app_sessions() {
         other => panic!("expected Subscribed, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn image_paths_and_typed_chip_rejections_cross_the_rpc_handler() {
+    let outcome = CoordinatorChatOutcome::AttachmentsRejected {
+        client_message_id: "image".into(),
+        rejections: vec![boss_protocol::CoordinatorChatAttachmentRejection {
+            attachment_index: 0,
+            reason: boss_protocol::CoordinatorChatAttachmentRejectionReason::UnsupportedFormat,
+        }],
+    };
+    let expected = outcome.clone();
+    let backend = FakeBackend::answering(Box::new(move |_| Ok(outcome.clone())));
+    let (state, _dir) = app_state_with(Some(backend.clone())).await;
+    let operation = CoordinatorChatOperation::Send {
+        text: String::new(),
+        client_message_id: "image".into(),
+        attachments: vec![boss_protocol::CoordinatorChatSendAttachment {
+            path: "/tmp/image.dat".into(),
+        }],
+    };
+    match ask(&state, "session-app", operation.clone()).await {
+        FrontendEvent::CoordinatorChatResult { outcome } => assert_eq!(outcome, expected),
+        other => panic!("expected typed rejection, got {other:?}"),
+    }
+    assert_eq!(backend.asked(), vec![operation]);
+}

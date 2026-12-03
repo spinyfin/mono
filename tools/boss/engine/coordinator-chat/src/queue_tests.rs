@@ -177,6 +177,8 @@ fn stop_cancels_active_turn_returns_operator_prompts_and_preserves_engine_prompt
 
     let mut op_with_image = prompt(2, PromptOrigin::Operator, "queued op 1");
     op_with_image.content.images.push(PromptImageRef {
+        pixel_width: None,
+        pixel_height: None,
         path: "images/shot-1.png".to_owned(),
         mime_type: "image/png".to_owned(),
         filename: Some("shot.png".to_owned()),

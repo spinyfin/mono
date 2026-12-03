@@ -148,9 +148,28 @@ pub struct CoordinatorChatMessageDelta {
     pub text: String,
 }
 
+/// An image stored beneath a coordinator generation directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorChatMessageImage {
+    pub path: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    pub byte_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_height: Option<u32>,
+}
+
 /// A completed conversational message block.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct CoordinatorChatMessageItem {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub images: Vec<CoordinatorChatMessageImage>,
     pub role: CoordinatorChatMessageRole,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

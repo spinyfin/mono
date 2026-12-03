@@ -447,6 +447,7 @@ impl ConversationReducer {
                         updated_seq: record.seq,
                         ts_ms: record.ts_ms,
                         kind: CoordinatorChatItemKind::Message(CoordinatorChatMessageItem {
+                            images: crate::images::project(in_flight.prompt.images(), &self.redactor),
                             role: in_flight.prompt.origin.message_role(),
                             text: self.redactor.redact_str(in_flight.prompt.text()),
                             client_message_id: in_flight.prompt.client_message_id.clone(),
@@ -1014,6 +1015,7 @@ impl ConversationReducer {
             updated_seq: seq.max(active.meta.updated_seq),
             ts_ms: active.meta.ts_ms,
             kind: CoordinatorChatItemKind::Message(CoordinatorChatMessageItem {
+                images: Vec::new(),
                 role: CoordinatorChatMessageRole::Coordinator,
                 text,
                 client_message_id: None,

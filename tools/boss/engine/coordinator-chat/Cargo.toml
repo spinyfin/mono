@@ -5,6 +5,8 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+base64 = { workspace = true }
+boss-engine-attachments = { path = "../attachments" }
 async-trait = { workspace = true }
 bon = { workspace = true }
 boss-acp-client = { path = "../../acp_client" }

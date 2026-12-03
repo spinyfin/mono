@@ -164,6 +164,27 @@ fn prompt_response(id: i64, stop_reason: &str) -> String {
 /// The `session/prompt` line the service must write. Built from the typed
 /// schema, as the service builds it, so only the wire contract (method,
 /// id, session, text) is what this pins.
+const IMAGE_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x0b\x40\0\0\x07\x08";
+
+fn image_prompt_request(id: i64, text: &str) -> String {
+    use base64::Engine;
+    let mut request: Value = serde_json::from_str(&prompt_request(id, text)).unwrap();
+    let content = request["params"]["prompt"].as_array_mut().unwrap();
+    if text.is_empty() {
+        content.clear();
+    }
+    content.push(json!({"type":"image", "data":base64::engine::general_purpose::STANDARD.encode(IMAGE_BYTES), "mimeType":"image/png"}));
+    rpc(request)
+}
+
+fn image_attachment(harness: &Harness) -> boss_protocol::CoordinatorChatSendAttachment {
+    let source = harness.generation.dir().join(format!("{CREDENTIAL}.dat"));
+    std::fs::write(&source, IMAGE_BYTES).unwrap();
+    boss_protocol::CoordinatorChatSendAttachment {
+        path: source.to_string_lossy().into_owned(),
+    }
+}
+
 fn prompt_request(id: i64, text: &str) -> String {
     let params = serde_json::to_value(PromptRequest::new(
         SESSION.to_owned(),
@@ -875,7 +896,7 @@ async fn restart_with_a_queued_message(delete_snapshot: bool) {
         says(tool_result("toolu_1", "ok")),
         says(chunk_of("msg-2", "Finished the first.")),
         says(prompt_response(3, "end_turn")),
-        expects(prompt_request(4, "second")),
+        expects(image_prompt_request(4, "second")),
         says(chunk_of("msg-3", "Second answer.")),
         says(prompt_response(4, "end_turn")),
     ]);
@@ -895,9 +916,14 @@ async fn restart_with_a_queued_message(delete_snapshot: bool) {
     })
     .await;
     first
-        .send_operator_message("second".to_owned(), "cm-2".to_owned())
+        .send_operator_message_with_attachments(
+            "second".to_owned(),
+            "cm-2".to_owned(),
+            vec![image_attachment(&harness)],
+        )
         .await
         .unwrap();
+    std::fs::remove_file(harness.generation.dir().join(format!("{CREDENTIAL}.dat"))).unwrap();
     first.shutdown().await;
     assert!(
         harness.generation.snapshot_path().exists(),
@@ -944,6 +970,7 @@ async fn restart_with_a_queued_message(delete_snapshot: bool) {
             .as_deref(),
         Some("cm-2")
     );
+    assert_eq!(messages(&done, CoordinatorChatMessageRole::Operator)[1].images.len(), 1);
     assert_eq!(done.state.phase, CoordinatorChatConnectionPhase::Idle);
     second.shutdown().await;
 }
@@ -1142,17 +1169,26 @@ async fn the_rpc_backend_maps_operations_to_outcomes() {
     );
     wait_fetch(&service, "the turn to end", |fetched| turns_ended(fetched) == 1).await;
 
-    // Images are the image entry's: refused, not dropped on the floor.
+    // A rejected image returns chip feedback and does not enter the intent log.
     let attached = backend
         .handle(CoordinatorChatOperation::Send {
             text: "with a picture".to_owned(),
             client_message_id: "cm-img".to_owned(),
             attachments: vec![boss_protocol::CoordinatorChatSendAttachment {
-                path: "/tmp/x.png".to_owned(),
+                path: harness
+                    .generation
+                    .dir()
+                    .join("missing.png")
+                    .to_string_lossy()
+                    .into_owned(),
             }],
         })
         .await;
-    assert!(matches!(attached, Err(ChatError::Rejected(_))));
+    assert!(
+        matches!(attached, Ok(CoordinatorChatOutcome::AttachmentsRejected { rejections, .. })
+        if rejections.len() == 1 && rejections[0].reason == boss_protocol::CoordinatorChatAttachmentRejectionReason::FileAccess)
+    );
+    assert_eq!(read_intent_file(&harness.generation.intent_path()).unwrap().len(), 2);
 
     assert_eq!(
         backend.handle(CoordinatorChatOperation::Cancel).await.unwrap(),
@@ -1231,13 +1267,23 @@ async fn stop_through_the_rpc_returns_queued_operator_messages() {
     })
     .await;
     service
-        .send_operator_message("queued draft".to_owned(), "cm-queued".to_owned())
+        .send_operator_message_with_attachments(
+            "queued draft".to_owned(),
+            "cm-queued".to_owned(),
+            vec![image_attachment(&harness)],
+        )
         .await
         .unwrap();
     let backend: &dyn ChatBackend = &service;
     match backend.handle(CoordinatorChatOperation::Cancel).await.unwrap() {
         CoordinatorChatOutcome::Cancelled { returned_to_composer } => {
             assert_eq!(returned_to_composer.len(), 1);
+            let image = &returned_to_composer[0].images[0];
+            assert!(!image.filename.as_ref().unwrap().contains(CREDENTIAL));
+            assert_eq!(
+                std::fs::read(harness.generation.dir().join(&image.path)).unwrap(),
+                IMAGE_BYTES
+            );
             assert_eq!(returned_to_composer[0].text, "queued draft");
             assert_eq!(returned_to_composer[0].client_message_id.as_deref(), Some("cm-queued"));
         }
@@ -1820,4 +1866,58 @@ async fn stays_live_when_replay_trickles_past_takeover_timeout() {
 
     service.shutdown().await;
     server.abort();
+}
+
+#[tokio::test]
+async fn image_only_send_reaches_acp_and_replays_after_source_is_removed() {
+    let bytes = IMAGE_BYTES;
+    let mut script = session_setup();
+    script.extend([
+        expects(image_prompt_request(3, "")),
+        says(prompt_response(3, "end_turn")),
+        expects("never sent".to_owned()),
+    ]);
+    let harness = Harness::start(&script, &[]).await;
+    harness.establish_session().await;
+    let service = harness.start_service().await;
+    wait_live(&service).await;
+    let source = harness.generation.dir().join(format!("{CREDENTIAL}.dat"));
+    std::fs::write(&source, bytes).unwrap();
+    let operation = CoordinatorChatOperation::Send {
+        text: String::new(),
+        client_message_id: "image-only".into(),
+        attachments: vec![boss_protocol::CoordinatorChatSendAttachment {
+            path: source.to_string_lossy().into_owned(),
+        }],
+    };
+    assert!(matches!(
+        service.handle(operation.clone()).await.unwrap(),
+        CoordinatorChatOutcome::Sent { .. }
+    ));
+    let fetched = wait_fetch(&service, "image turn", |f| turns_ended(f) == 1).await;
+    let image = messages(&fetched, CoordinatorChatMessageRole::Operator)[0].images[0].clone();
+    assert_eq!(image.mime_type, "image/png");
+    assert_eq!(image.pixel_width, Some(2880));
+    assert_eq!(image.pixel_height, Some(1800));
+    assert!(!image.filename.as_ref().unwrap().contains(CREDENTIAL));
+    assert_eq!(
+        std::fs::read(harness.generation.dir().join(&image.path)).unwrap(),
+        bytes
+    );
+    std::fs::remove_file(source).unwrap();
+    // Retrying an accepted id never reads the vanished source or duplicates intent.
+    assert!(matches!(
+        service.handle(operation).await.unwrap(),
+        CoordinatorChatOutcome::Sent { .. }
+    ));
+    assert_eq!(read_intent_file(&harness.generation.intent_path()).unwrap().len(), 2);
+    service.shutdown().await;
+    std::fs::remove_file(harness.generation.snapshot_path()).unwrap();
+    let recovered = harness.start_service().await;
+    let replayed = recovered.fetch(0).await.unwrap();
+    assert_eq!(
+        messages(&replayed, CoordinatorChatMessageRole::Operator)[0].images,
+        vec![image]
+    );
+    recovered.shutdown().await;
 }

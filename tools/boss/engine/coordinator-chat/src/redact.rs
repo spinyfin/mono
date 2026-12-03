@@ -114,6 +114,11 @@ impl CredentialRedactor {
         }
         match &mut item.kind {
             CoordinatorChatItemKind::Message(message) => {
+                for image in &mut message.images {
+                    if let Some(filename) = &mut image.filename {
+                        *filename = self.redact_str(filename);
+                    }
+                }
                 message.text = self.redact_str(&message.text);
                 message.sender = self.redact_opt_str(message.sender.take());
             }

@@ -1112,6 +1112,8 @@ mod restart_and_snapshot_tests {
                 "Queued operator message with screenshot",
                 Some("op-msg-queued".to_owned()),
                 vec![PromptImageRef {
+                    pixel_width: None,
+                    pixel_height: None,
                     path: "images/shot-1.png".to_owned(),
                     mime_type: "image/png".to_owned(),
                     filename: Some("shot-1.png".to_owned()),

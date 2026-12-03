@@ -14,8 +14,13 @@ use boss_acp_client::schema::{
 use serde_json::{Value, json};
 
 /// A `session/prompt` request carrying `text`.
-pub(super) fn prompt_line(id: i64, session_id: &str, text: &str) -> String {
-    let request = PromptRequest::new(session_id.to_owned(), vec![ContentBlock::Text(TextContent::new(text))]);
+pub(super) fn prompt_line(id: i64, session_id: &str, text: &str, images: Vec<ContentBlock>) -> String {
+    let mut content = Vec::new();
+    if !text.is_empty() {
+        content.push(ContentBlock::Text(TextContent::new(text)));
+    }
+    content.extend(images);
+    let request = PromptRequest::new(session_id.to_owned(), content);
     let (method, params) = parts(&request);
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
 }
@@ -73,7 +78,7 @@ mod tests {
     #[test]
     fn a_prompt_is_a_text_block_for_the_session() {
         assert_eq!(
-            parse(&prompt_line(7, "sess-1", "hello \"there\"\nsecond line")),
+            parse(&prompt_line(7, "sess-1", "hello \"there\"\nsecond line", Vec::new())),
             json!({
                 "jsonrpc": "2.0",
                 "id": 7,
@@ -89,7 +94,7 @@ mod tests {
     #[test]
     fn a_line_never_contains_a_raw_newline() {
         // The host frames by `\n`: a newline inside the text must stay escaped.
-        assert!(!prompt_line(1, "s", "a\nb\r\nc").contains('\n'));
+        assert!(!prompt_line(1, "s", "a\nb\r\nc", Vec::new()).contains('\n'));
     }
 
     #[test]

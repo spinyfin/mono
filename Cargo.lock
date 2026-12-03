@@ -907,10 +907,12 @@ name = "boss-engine-coordinator-chat"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bon",
  "boss-acp-client",
  "boss-agent-host",
  "boss-backoff",
+ "boss-engine-attachments",
  "boss-engine-driver-home-retention",
  "boss-engine-utils",
  "boss-protocol",

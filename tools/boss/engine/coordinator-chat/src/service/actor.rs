@@ -45,6 +45,7 @@ use crate::snapshot::save_snapshot;
 /// goes back on.
 pub(super) enum Command {
     SendOperator {
+        attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
         text: String,
         client_message_id: String,
         reply: oneshot::Sender<Result<(), ChatError>>,
@@ -316,11 +317,12 @@ impl Actor {
     async fn handle(&mut self, command: Command) -> Flow {
         match command {
             Command::SendOperator {
+                attachments,
                 text,
                 client_message_id,
                 reply,
             } => {
-                let _ = reply.send(self.send_operator(text, client_message_id).await);
+                let _ = reply.send(self.send_operator(text, client_message_id, attachments).await);
             }
             Command::QueueEngine { text, reply } => {
                 let _ = reply.send(self.queue_engine(text).await);
@@ -375,26 +377,32 @@ impl Actor {
 
     /// Accepts an operator message. The message is in the intent log, which
     /// is what survives a restart, before the caller hears it was accepted.
-    async fn send_operator(&mut self, text: String, client_message_id: String) -> Result<(), ChatError> {
+    async fn send_operator(
+        &mut self,
+        text: String,
+        client_message_id: String,
+        attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
+    ) -> Result<(), ChatError> {
         if client_message_id.trim().is_empty() {
             return Err(ChatError::Rejected("a message needs a client message id".to_owned()));
         }
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && attachments.is_empty() {
             return Err(ChatError::Rejected("the message is empty".to_owned()));
         }
         // A retry of a send that was already accepted.
         if self.convo.client_message_ids.contains(&client_message_id) {
             return Ok(());
         }
+        let generation = self.wiring.generation.clone();
+        let intent_id = self.convo.intent.next_intent_id();
+        let images = tokio::task::spawn_blocking(move || crate::images::store(&generation, intent_id, &attachments))
+            .await
+            .map_err(|error| ChatError::Storage(error.to_string()))?
+            .map_err(ChatError::AttachmentsRejected)?;
         let record = self
             .convo
             .intent
-            .append_queued(
-                PromptOrigin::Operator,
-                text,
-                Some(client_message_id.clone()),
-                Vec::new(),
-            )
+            .append_queued(PromptOrigin::Operator, text, Some(client_message_id.clone()), images)
             .map_err(|error| self.storage_failed(&error))?;
         self.convo.client_message_ids.insert(client_message_id);
         self.convo.reducer.apply_intent_record(&record);
@@ -549,6 +557,7 @@ impl Actor {
                 self.convo.client_message_ids.remove(id);
             }
             returned.push(ReturnedDraft {
+                images: crate::images::project(prompt.images(), &self.wiring.redactor),
                 client_message_id: prompt.client_message_id.clone(),
                 text: self.wiring.redactor.redact_str(prompt.text()),
             });
@@ -832,6 +841,13 @@ impl Actor {
             .reducer
             .highest_numeric_client_request_id()
             .map_or(1, |highest| highest + 1);
+        let blocks = match crate::images::content_blocks(&self.wiring.generation, next.images()) {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                self.storage_failed(&error);
+                return;
+            }
+        };
         // Logged as sent before the line is written. A crash in between leaves
         // a prompt the log says was sent and the journal never saw, which
         // recovery sends again; the other order could send a prompt twice.
@@ -843,7 +859,9 @@ impl Actor {
             }
         };
         self.convo.reducer.apply_intent_record(&record);
-        let _ = self.write(&lines::prompt_line(id, &session_id, next.text())).await;
+        let _ = self
+            .write(&lines::prompt_line(id, &session_id, next.text(), blocks))
+            .await;
     }
 
     async fn write(&mut self, line: &str) -> Result<(), ChatError> {
