@@ -159,12 +159,14 @@ pub(super) fn apply_finding_disposition(
                 payload.disposition.as_str()
             )));
         }
-        if !boss_pr_review::evidence_matches_resolution_rationale(&payload.evidence, rationale) {
+        let missing = boss_pr_review::unmatched_resolution_citations(&payload.evidence, rationale);
+        if !missing.is_empty() {
             return Ok(ApplyDecision::Rejected(format!(
                 "finding `{}` asks for a scope disposition whose rationale is `{rationale}`; evidence must cite the \
-                 PR, commit, or file:line that rationale names. Unrelated checkable evidence does not resolve it — \
+                 PR, commit, or file:line that rationale names. Missing citations: {}. Unrelated checkable evidence does not resolve it — \
                  a real disagreement is `rejected_premise`, `not_reproducible` or `already_handled`",
-                payload.finding_id
+                payload.finding_id,
+                missing.join("; ")
             )));
         }
     }
@@ -531,8 +533,8 @@ pub(crate) mod tests {
 
         assert_eq!(err.code, ProposalErrorCode::NotAccepted);
         assert!(
-            err.message.contains("mono#3780"),
-            "refusal must name the requested rationale: {}",
+            err.message.contains("Missing citations: mono#3780"),
+            "refusal must name the missing citation: {}",
             err.message
         );
         assert!(

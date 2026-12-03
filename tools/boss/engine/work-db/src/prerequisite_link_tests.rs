@@ -519,6 +519,25 @@ fn mixed_case_scanned_references_resolve_to_one_pr() {
 }
 
 #[test]
+fn prose_url_delimiters_route_to_existing_pr_but_slug_suffixes_do_not() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let product = crate::test_support::create_test_product(&db);
+    let asking = crate::test_support::create_test_chore(&db, product.id.clone(), "Startup check");
+    let owner = crate::test_support::create_test_chore(&db, product.id, "Land wiring");
+    let url = "https://github.com/acme/widget/pull/9";
+    bind_pr(&db, &owner.id, url);
+    for brief in [format!("Finish `{url}`."), format!("Finish <{url}>.")] {
+        let q = create_with_text("Land wiring", &brief, "Need it.");
+        assert_eq!(stored_owner_id(ready(&db.connect().unwrap(), &asking, &q)), owner.id);
+    }
+    let q = create_with_text("Land wiring", "Finish acme/widget#9abc.", "Need it.");
+    assert!(matches!(
+        ready(&db.connect().unwrap(), &asking, &q).answer_type,
+        OperatorAnswerType::CreatePrerequisiteTask { .. }
+    ));
+}
+
+#[test]
 fn finished_historical_owners_do_not_make_an_open_owner_ambiguous() {
     let (_tmp, db) = crate::test_support::open_db();
     let product = crate::test_support::create_test_product(&db);

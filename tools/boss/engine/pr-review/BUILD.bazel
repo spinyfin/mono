@@ -21,6 +21,7 @@ rust_library(
     deps = [
         "//tools/boss/engine/pr-template",
         "//tools/boss/engine/structured-output",
+        "//tools/boss/pr-reference",
         "//tools/boss/protocol",
     ] + all_crate_deps(normal = True),
 )
@@ -37,6 +38,7 @@ rust_test(
     deps = [
         "//tools/boss/engine/pr-template",
         "//tools/boss/engine/structured-output",
+        "//tools/boss/pr-reference",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         normal = True,

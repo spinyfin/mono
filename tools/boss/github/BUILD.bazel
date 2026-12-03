@@ -26,6 +26,7 @@ rust_library(
         "//lib/rust/git_utils",
         "//tools/boss/command-runner",
         "//tools/boss/gh_telemetry",
+        "//tools/boss/pr-reference",
     ] + all_crate_deps(normal = True),
 )
 
@@ -47,6 +48,7 @@ rust_test(
         "//lib/rust/git_utils",
         "//tools/boss/command-runner",
         "//tools/boss/gh_telemetry",
+        "//tools/boss/pr-reference",
     ] + all_crate_deps(
         normal = True,
         normal_dev = True,
