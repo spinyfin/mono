@@ -4,6 +4,9 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/test-sandbox:defs.bzl", "network_enabled_rust_test", "network_enabled_twin_test", "twin_test")
 load(":engine_binary.bzl", "ENGINE_BINARY_NAME")
 load(":runtime.bzl", "TEST_ALIASES", "TEST_DEPS", "runtime_libraries")
+load(":tests/chat_live_tools_test.bzl", "chat_live_tools_test")
+
+chat_live_tools_test(name = "chat_live_tools_test")
 
 filegroup(
     name = "handoff_reset_prompt_source",
@@ -654,7 +657,7 @@ rust_test(
 # `@agentclientprotocol/claude-agent-acp` + `claude` on a private tmux server).
 # Excluded from wildcard `bazel test //...` (`manual`) and worker pre-push
 # gates (`requires-credentials`) because it needs a live Claude login and an
-# Node ACP adapter, which the test supplies via `BOSS_COORDINATOR_ACP_ADAPTER_CMD`.
+# ACP adapter, which the test supplies via `BOSS_COORDINATOR_ACP_ADAPTER_CMD`.
 network_enabled_rust_test(
     name = "coordinator_chat_live_test",
     size = "medium",
@@ -665,7 +668,6 @@ network_enabled_rust_test(
         ":engine",
         "//tools/boss/agent-host:boss-agent-host",
         "@coordinator_chat_live_tools//:adapter_entry",
-        "@coordinator_chat_live_tools//:node",
         "@coordinator_chat_live_tools//:runtime",
         "@host_claude//:claude",
         "@host_tmux//:tmux",
@@ -673,7 +675,6 @@ network_enabled_rust_test(
     edition = "2024",
     env = {
         "BOSS_CHAT_TEST_ENGINE": "$(rootpath :engine)",
-        "BOSS_CHAT_TEST_NODE": "$(rootpath @coordinator_chat_live_tools//:node)",
         "BOSS_CHAT_TEST_ADAPTER": "$(rootpath @coordinator_chat_live_tools//:adapter_entry)",
         "CLAUDE_CODE_EXECUTABLE": "$(rootpath @host_claude//:claude)",
         "BOSS_AGENT_HOST_BIN": "$(rootpath //tools/boss/agent-host:boss-agent-host)",
@@ -706,7 +707,6 @@ network_enabled_rust_test(
         "//tools/boss/agent-host:boss-agent-host",
         "//tools/boss/cli:boss",
         "@coordinator_chat_live_tools//:adapter_entry",
-        "@coordinator_chat_live_tools//:node",
         "@coordinator_chat_live_tools//:runtime",
         "@host_claude//:claude",
         "@host_tmux//:tmux",
@@ -715,7 +715,6 @@ network_enabled_rust_test(
     env = {
         "BOSS_CHAT_TEST_ENGINE": "$(rootpath :engine)",
         "BOSS_CHAT_TEST_BOSS": "$(rootpath //tools/boss/cli:boss)",
-        "BOSS_CHAT_TEST_NODE": "$(rootpath @coordinator_chat_live_tools//:node)",
         "BOSS_CHAT_TEST_ADAPTER": "$(rootpath @coordinator_chat_live_tools//:adapter_entry)",
         "CLAUDE_CODE_EXECUTABLE": "$(rootpath @host_claude//:claude)",
         "BOSS_AGENT_HOST_BIN": "$(rootpath //tools/boss/agent-host:boss-agent-host)",

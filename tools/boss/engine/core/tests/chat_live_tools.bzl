@@ -13,21 +13,30 @@ def _chat_live_tools_impl(ctx):
         entry = adapter.realpath
         package = entry.dirname
         for _ in range(8):
-            if package.get_child("package.json").exists:
+            if not package or package.get_child("package.json").exists:
                 break
             package = package.dirname
-        if not package.get_child("package.json").exists:
-            fail("claude-agent-acp must resolve inside its installed package: " + str(entry))
-        ctx.symlink(package, "adapter")
-        entry_path = "adapter/" + str(entry).removeprefix(str(package) + "/")
+        if package and package.get_child("package.json").exists:
+            ctx.symlink(package, "adapter")
+            entry_path = "adapter/" + str(entry).removeprefix(str(package) + "/")
+            command = '"$root/node" "$root/"' + _shell_quote(entry_path)
+        else:
+            # Boss bundles a standalone executable, without package.json or Node.
+            ctx.symlink(entry, "adapter/claude-agent-acp")
+            command = '"$root/adapter/claude-agent-acp"'
+        ctx.file("launch-adapter", '#!/bin/sh\nroot=$(dirname "$0")\nexec ' + command + ' "$@"\n', executable = True)
     else:
-        entry_path = "adapter/missing.js"
-        ctx.file(entry_path, "throw new Error('Install @agentclientprotocol/claude-agent-acp >= 0.110.0 before running the live ACP test');\n")
+        ctx.file("launch-adapter", "#!/bin/sh\necho 'Install claude-agent-acp >= 0.110.0 before running the live ACP test' >&2\nexit 127\n", executable = True)
     ctx.file("BUILD.bazel", """
 package(default_visibility = ["@@//tools/boss/engine/core:__pkg__"])
-exports_files(["node", %r], visibility = ["@@//tools/boss/engine/core:__pkg__"])
-filegroup(name = "adapter_entry", srcs = [%r])
-filegroup(name = "runtime", srcs = ["node"] + glob(["adapter/**"]))
-""" % (entry_path, entry_path))
+filegroup(name = "adapter_entry", srcs = ["launch-adapter"])
+filegroup(name = "runtime", srcs = ["launch-adapter", "node"] + glob(["adapter/**"]))
+""")
+
+def _shell_quote(value):
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+# Exercise repository layout handling without depending on host installations.
+chat_live_tools_impl = _chat_live_tools_impl
 
 chat_live_tools = repository_rule(implementation = _chat_live_tools_impl, local = True)
