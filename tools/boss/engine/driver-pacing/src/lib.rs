@@ -17,7 +17,7 @@
 //! usable_bps         = max(0, 9500 - estimated_used_bps)     (95% ceiling, 5% in-flight reserve)
 //! available_wh       = usable_bps / burn_bps_per_worker_hour
 //! horizon_hours      = max(remaining_secs, min_horizon_secs) / 3600
-//! cap                = min(floor(available_wh / horizon_hours), full_window_sustainable_cap)
+//! cap                = min(floor(available_wh / horizon_hours), max(1, full_window_sustainable_cap))
 //! ```
 //!
 //! All percentages use integer basis points (`100 bps = 1.00%`, `10_000 bps = 100.00%`).
@@ -200,6 +200,10 @@ pub fn update_stored_short_window(
     if let Some(prev) = previous
         && observations_in_same_window(prev, observed_at_epoch_s, new_used_bps, limit.resets_at_epoch_s)
     {
+        if new_used_bps == prev.used_bps {
+            // Quantized readings must accumulate work until usage actually moves.
+            return Some(prev.clone());
+        }
         let delta_bps = new_used_bps.saturating_sub(prev.used_bps);
         // Require at least 6 worker-minutes (0.1 worker-hours) to avoid noisy spikes.
         if delta_sample.worker_seconds >= MIN_CALIBRATION_WORKER_SECONDS {
@@ -414,11 +418,12 @@ pub fn evaluate_short_window(
         let min_horizon = MIN_HORIZON_SECS.min(window_secs).max(60);
         let horizon_hours = (remaining_secs.max(min_horizon) as f64) / 3600.0;
         // Worker lifetime is unbounded: every admitted worker may span the reset.
-        // Limit total concurrency to what a complete fresh window can sustain.
+        // Bound carryover bursts, but permit one budget-reserved worker late
+        // in the window even when a full window cannot sustain one worker.
         let sustainable_cap = (f64::from(PACING_TARGET_USED_BPS) * 3600.0
             / (f64::from(burn_bps_per_wh.max(1)) * window_secs as f64))
             .floor() as usize;
-        let computed = ((available_wh / horizon_hours).floor().max(0.0) as usize).min(sustainable_cap);
+        let computed = ((available_wh / horizon_hours).floor().max(0.0) as usize).min(sustainable_cap.max(1));
         let resume_at = if computed == 0 {
             let secs_for_one = (available_wh * 3600.0).floor() as i64;
             effective_reset.map(|reset| {
@@ -755,14 +760,102 @@ mod tests {
         simulate_burst(270, 16, 5400);
     }
 
+    #[test]
+    fn heavy_burn_recovers_without_override_across_reset() {
+        for burn in [2000, 3000] {
+            let start = 1_796_000_000;
+            let mut window = update_stored_short_window(
+                None,
+                &five_hour_limit("session", None, 0.0, start + 18000),
+                start,
+                IntervalWorkSample::default(),
+                IntervalWorkSample::default(),
+            )
+            .unwrap();
+            // A finished six-minute worker provides the first positive sample.
+            window = update_stored_short_window(
+                Some(&window),
+                &five_hour_limit("session", None, f64::from(burn) / 1000.0, start + 18000),
+                start + 360,
+                IntervalWorkSample {
+                    worker_seconds: 360,
+                    ..Default::default()
+                },
+                IntervalWorkSample::default(),
+            )
+            .unwrap();
+            assert_eq!(window.calibrated_burn_bps_per_wh, Some(burn));
+            for now in [start + 360, start + 18000] {
+                let held = evaluate_short_window(&window, WindowRuntimeObservation::default(), now);
+                assert_eq!(held.cap, 0);
+                let resume = held.resume_at_epoch_s.unwrap();
+                assert!(resume > now + 1);
+                let admitted = evaluate_short_window(&window, WindowRuntimeObservation::default(), resume);
+                assert_eq!(admitted.cap, 1);
+                let status = build_driver_pacing_status(
+                    DRIVER_SLUG_CODEX,
+                    0,
+                    DriverPacingOverride::Auto,
+                    RunHistoryIntensity::default(),
+                    vec![admitted],
+                );
+                assert_eq!(
+                    check_pacing_admission(&status, None, 0, &[], resume),
+                    PacingAdmission::Allowed
+                );
+            }
+            simulate_burst_with_burn(0, 16, 5400, f64::from(burn) / 100.0, Some(burn));
+        }
+    }
+
+    #[test]
+    fn integer_readings_accumulate_work_across_flat_probes() {
+        let start = 1_796_000_000;
+        let mut window = update_stored_short_window(
+            None,
+            &five_hour_limit("session", None, 0.0, start + 18000),
+            start,
+            IntervalWorkSample::default(),
+            IntervalWorkSample::default(),
+        )
+        .unwrap();
+        // Two workers at 100 bps/worker-hour produce one integer percent per half hour.
+        for elapsed in [300, 600, 900, 1200, 1500, 1800] {
+            window = update_stored_short_window(
+                Some(&window),
+                &five_hour_limit("session", None, if elapsed == 1800 { 1.0 } else { 0.0 }, start + 18000),
+                start + elapsed,
+                IntervalWorkSample {
+                    worker_seconds: ((start + elapsed - window.observed_at_epoch_s) * 2) as u64,
+                    ..Default::default()
+                },
+                IntervalWorkSample::default(),
+            )
+            .unwrap();
+            if elapsed < 1800 {
+                assert_eq!(window.observed_at_epoch_s, start);
+            }
+        }
+        assert_eq!(window.calibrated_burn_bps_per_wh, Some(100));
+    }
+
     fn simulate_burst(arrival_minute: i64, jobs: usize, job_duration_secs: i64) {
+        simulate_burst_with_burn(arrival_minute, jobs, job_duration_secs, 8.15, None);
+    }
+
+    fn simulate_burst_with_burn(
+        arrival_minute: i64,
+        jobs: usize,
+        job_duration_secs: i64,
+        true_burn_pct_per_wh: f64,
+        initial_burn: Option<u32>,
+    ) {
         // Simulate the 2026-12-01 incident parameters:
         // - 5h (18_000s) rolling window
         // - True provider burn rate: 8.15% per worker-hour (16 workers would exhaust 100% in 46m)
         // - A burst arrives at the configured minute, with the configured worker duration
         // - Provider quota probes run every 15 minutes (900s)
         let window_secs: i64 = 5 * 3600;
-        let true_burn_pct_per_wh: f64 = 8.15;
         let step_secs: i64 = 60; // 1-minute discrete event steps across 10 hours (2 full windows)
         let probe_interval_secs: i64 = 15 * 60;
 
@@ -780,6 +873,8 @@ mod tests {
             IntervalWorkSample::default(),
         )
         .unwrap();
+
+        stored.calibrated_burn_bps_per_wh = initial_burn;
 
         let mut queued_jobs: usize = 0;
         let mut running_finish_times: Vec<i64> = Vec::new();
@@ -806,7 +901,7 @@ mod tests {
                 true_used_percent = 0.0;
                 window_reset += window_secs;
                 if completed_first_window == 0 {
-                    completed_first_window = 40 - queued_jobs - running_finish_times.len();
+                    completed_first_window = jobs - queued_jobs - running_finish_times.len();
                 }
             }
 
@@ -905,7 +1000,11 @@ mod tests {
             max_used_in_second_window < 100.0,
             "expected second 5h window consumption to stay strictly below 100%, got {max_used_in_second_window:.2}%"
         );
-        if arrival_minute == 0 {
+        if initial_burn.is_some() {
+            assert!(max_used_in_first_window > 0.0);
+            assert!(max_used_in_second_window > 0.0);
+            assert!(queued_jobs < jobs);
+        } else if arrival_minute == 0 {
             assert!(
                 completed_first_window >= 18,
                 "expected steady paced throughput, completed {completed_first_window}"
