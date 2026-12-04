@@ -214,6 +214,14 @@ extension WorkerLiveState {
         activity == .waitingOnWork || activity == .waitOverdue
             || (activity == .idle && !(waitReason ?? "").isEmpty)
     }
+
+    /// True when the worker is in a state that warrants owner attention on
+    /// the board (errored, waiting for input, wait overdue, suspected hung,
+    /// or not tmux-hosted). Shared by card status and live-check pruning.
+    var needsAttention: Bool {
+        activity == .errored || activity == .waitingForInput
+            || activity == .waitOverdue || hungSince != nil || tmuxHosted == false
+    }
 }
 
 extension WorkerLiveState: Hashable {

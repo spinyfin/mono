@@ -17,11 +17,27 @@ impl ServerState {
     /// snapshot keeps persisted attention transitions consistent across callers.
     pub(super) async fn refresh_worker_liveness(self: &Arc<Self>) -> Result<bool, tokio::task::JoinError> {
         let server = Arc::clone(self);
-        let hung_changed = tokio::task::spawn_blocking(move || {
-            let mut previous = server.hung_workers.lock().unwrap();
+        let hung_result = tokio::task::spawn_blocking(move || {
+            let mut previous = match server.hung_workers.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    tracing::warn!("hung worker snapshot mutex was poisoned; resetting snapshot");
+                    let mut guard = poisoned.into_inner();
+                    guard.clear();
+                    server.hung_workers.clear_poison();
+                    guard
+                }
+            };
             server.refresh_hung_workers(&mut previous)
         })
-        .await?;
+        .await;
+        self.sweep_waits_and_combine_liveness(hung_result).await
+    }
+
+    pub(super) async fn sweep_waits_and_combine_liveness(
+        self: &Arc<Self>,
+        hung_result: Result<bool, tokio::task::JoinError>,
+    ) -> Result<bool, tokio::task::JoinError> {
         let wait_changed = boss_engine_runtime::awaiting_input_status::sweep_declared_waits(
             &self.live_worker_states,
             &self.work_db,
@@ -30,7 +46,16 @@ impl ServerState {
             boss_engine_utils::epoch_time::now_epoch_secs(),
         )
         .await;
-        Ok(hung_changed || !wait_changed.is_empty())
+        match hung_result {
+            Ok(hung_changed) => Ok(hung_changed || !wait_changed.is_empty()),
+            Err(error) => {
+                tracing::warn!(%error, "hung worker refresh task failed; declared-wait sweep still ran");
+                if !wait_changed.is_empty() {
+                    self.broadcast_live_worker_states().await;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Reconcile warning transitions without changing execution or tool state.

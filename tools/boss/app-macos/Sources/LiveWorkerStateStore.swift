@@ -78,8 +78,7 @@ final class LiveWorkerStateStore: ObservableObject {
         checksByRunID = checksByRunID.filter { runID, check in
             guard let state = newByRunID[runID] else { return false }
             guard case .failed = check else { return true }
-            return !feedUnavailable && (state.hungSince != nil || state.activity == .errored
-                || state.activity == .waitingForInput || state.activity == .waitOverdue || state.tmuxHosted == false)
+            return !feedUnavailable && state.needsAttention
         }
         let newBySlot = Dictionary(uniqueKeysWithValues: states.map { ($0.slotId, $0) })
         let newActiveAgentCount = newBySlot.values.count { Self.aliveActivities.contains($0.activity) }

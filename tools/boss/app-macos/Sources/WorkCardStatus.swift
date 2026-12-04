@@ -341,8 +341,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         guard live.activity != .terminated else {
             return Self(id: .worker, tone: .neutral, symbol: "person.crop.circle", summary: "Worker: none running")
         }
-        let needsAttention = live.activity == .errored || live.activity == .waitingForInput
-            || live.activity == .waitOverdue || live.hungSince != nil || live.tmuxHosted == false
+        let needsAttention = live.needsAttention
         let activity = AgentActivityState(runtime: nil, liveState: live).tooltip
         let progress = live.recoveryStatus ?? live.liveStatus ?? live.currentTool
         let identity = "\(live.displayName) · \(live.model)"

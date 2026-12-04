@@ -244,3 +244,55 @@ async fn recheck_rpc_keeps_a_silent_warning_and_clears_it_after_progress() {
         assert!(!state.refresh_worker_liveness().await.unwrap());
     }
 }
+
+#[tokio::test]
+async fn refresh_worker_liveness_recovers_from_poisoned_hung_mutex() {
+    let (state, _dir) = test_server_state();
+    let _execution = spawned_worker(&state);
+    let poisoned_state = Arc::clone(&state);
+    let _ = std::thread::spawn(move || {
+        let mut guard = poisoned_state.hung_workers.lock().unwrap();
+        guard.insert("stale-run".into(), ("stale-item".into(), None));
+        panic!("simulate panic while holding hung_workers mutex");
+    })
+    .join();
+    assert!(state.hung_workers.is_poisoned());
+
+    state
+        .refresh_worker_liveness()
+        .await
+        .expect("poisoned hung_workers mutex should recover without panicking");
+    assert!(!state.hung_workers.is_poisoned());
+    assert!(
+        !state.hung_workers.lock().unwrap().contains_key("stale-run"),
+        "poison recovery should clear stale snapshot entries before reconciling"
+    );
+}
+
+#[tokio::test]
+async fn liveness_pass_still_sweeps_declared_waits_when_hung_refresh_fails() {
+    let (state, _dir) = test_server_state();
+    let execution = spawned_worker(&state);
+    state.live_worker_states.apply_event(
+        SLOT,
+        &WorkerEvent::Stop {
+            session_id: "s".into(),
+            stop_hook_active: false,
+            stop_reason: boss_protocol::StopReason::AwaitingInput,
+        },
+    );
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    state
+        .wait_registry
+        .declare(&execution, "build".into(), None, 60, now - 120)
+        .unwrap();
+
+    let hung_err: Result<bool, tokio::task::JoinError> =
+        tokio::task::spawn_blocking(|| -> bool { panic!("simulated hung refresh failure") }).await;
+    assert!(hung_err.is_err());
+
+    let result = state.sweep_waits_and_combine_liveness(hung_err).await;
+    assert!(result.is_err());
+    let live = state.live_worker_states.get(SLOT).unwrap();
+    assert_eq!(live.activity, boss_protocol::WorkerActivity::WaitOverdue);
+}
