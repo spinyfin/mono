@@ -28,7 +28,7 @@ use boss_observation_contracts::{DesignDetection, PrLifecycleProbe};
 
 use crate::completion_adapters::CoreDocDetection;
 use crate::conflict_deferral;
-use crate::conflict_remediation::{ConflictRemediationQueue, LadderRemediationJob};
+use crate::conflict_remediation::{ConflictRemediationQueue, LadderRemediationJob, RemediationLateBindings};
 use crate::conflict_watch::{self, ConflictRemediationMode, ConflictSignal};
 use crate::merge_conflict_handoff::ConflictSource;
 use crate::populator;
@@ -44,11 +44,8 @@ pub struct CoreSweepHost {
     /// 60-second sweep into a 32-minute detection blackout. `None` runs the
     /// ladder inline on the sweep's task when the sweep has a cube client.
     remediation: Option<ConflictRemediationQueue>,
-    /// Filled once the execution coordinator's host adapters exist; lets the
-    /// remediation job probe a failed workspace on the host that refused it.
-    host_adapters: Option<Arc<std::sync::OnceLock<Arc<dyn boss_execution_contracts::HostAdapterProvider>>>>,
-    /// Shared slot giving the remediation job live access to feature flags.
-    remediation_feature_flags: Option<Arc<std::sync::OnceLock<Arc<FeatureFlagsStore>>>>,
+    /// Late-bound host adapters, flags, and live-worker notifier.
+    late_bindings: RemediationLateBindings,
     design: CoreDocDetection,
     merge: MergeServices,
     /// Where the just-in-time conflict-resolution flags are read on every
@@ -423,11 +420,9 @@ impl CoreSweepHost {
     pub fn new(work_db: Arc<WorkDb>, publisher: Arc<dyn ExecutionPublisher>, cube_client: Arc<dyn CubeClient>) -> Self {
         let verifier_cube = cube_client.clone();
         let job = LadderRemediationJob::new(work_db.clone(), publisher.clone(), cube_client);
-        let slot = job.host_adapter_slot();
-        let flags_slot = job.feature_flags_slot();
+        let late_bindings = job.late_bindings();
         let mut host = Self::with_remediation(Some(ConflictRemediationQueue::new(Arc::new(job))));
-        host.host_adapters = Some(slot);
-        host.remediation_feature_flags = Some(flags_slot);
+        host.late_bindings = late_bindings;
         host.merge.background_review = Some(BackgroundReviewRuntimeHandle::new(
             work_db,
             Arc::new(ReconcileOnReview(publisher)),
@@ -440,11 +435,15 @@ impl CoreSweepHost {
     }
 
     /// Give conflict-workspace recovery the host adapters, so a remote host's
-    /// refusal is probed on that host. No-op for hosts built without a job.
+    /// refusal is probed on that host.
     pub fn set_host_adapter_provider(&self, provider: Arc<dyn boss_execution_contracts::HostAdapterProvider>) {
-        if let Some(slot) = &self.host_adapters {
-            let _ = slot.set(provider);
-        }
+        let _ = self.late_bindings.host_adapters.set(provider);
+    }
+
+    /// Install the live-worker notifier used when conflict detection absorbs a
+    /// conflict into an already-running revision worker.
+    pub fn set_live_worker_notifier(&self, notifier: Arc<dyn conflict_watch::LiveWorkerNotifier>) {
+        let _ = self.late_bindings.live_worker_notifier.set(notifier);
     }
 
     /// A host with the given remediator — `None` runs the ladder inline when the
@@ -453,8 +452,7 @@ impl CoreSweepHost {
     pub fn with_remediation(remediation: Option<ConflictRemediationQueue>) -> Self {
         Self {
             remediation,
-            host_adapters: None,
-            remediation_feature_flags: None,
+            late_bindings: RemediationLateBindings::default(),
             design: CoreDocDetection,
             merge: MergeServices {
                 executor: Arc::new(crate::merge_when_ready::CommandDirectMergeExecutor),
@@ -553,9 +551,7 @@ impl CoreSweepHost {
     /// effect on the next probe or assessment without restarting the engine.
     pub fn with_feature_flags(mut self, feature_flags: Arc<FeatureFlagsStore>) -> Self {
         self.merge.rebuild_live_review(Some(&feature_flags));
-        if let Some(slot) = &self.remediation_feature_flags {
-            let _ = slot.set(feature_flags.clone());
-        }
+        let _ = self.late_bindings.feature_flags.set(feature_flags.clone());
         self.feature_flags = Some(feature_flags);
         self
     }
@@ -584,11 +580,10 @@ impl ConflictHandling for CoreSweepHost {
             (true, None, Some(cube)) => ConflictRemediationMode::Inline { cube, carry_policy },
             (true, None, None) => ConflictRemediationMode::Disabled,
         };
-
         let signal = ConflictSignal::Mergeability { remediation: mode };
-        conflict_watch::resolve_conflict(work_db, publisher, pr_checker, candidate, probe, signal)
-            .await
-            .changed()
+        conflict_watch::resolve_conflict_with_notifier(work_db, publisher, pr_checker, candidate, probe, signal,
+            self.late_bindings.live_worker_notifier.get().map(Arc::as_ref))
+            .await.changed()
     }
 
     async fn on_queue_conflict_eviction(
@@ -600,13 +595,10 @@ impl ConflictHandling for CoreSweepHost {
         probe: &PrLifecycleProbe,
         colliding_pr: Option<u64>,
     ) -> QueueConflictHandoff {
-        let signal = ConflictSignal::Verdict {
-            source: ConflictSource::TrunkQueueEviction,
-            colliding_pr,
-        };
-        conflict_watch::resolve_conflict(work_db, publisher, pr_checker, candidate, probe, signal)
-            .await
-            .into_handoff()
+        let signal = ConflictSignal::Verdict { source: ConflictSource::TrunkQueueEviction, colliding_pr };
+        conflict_watch::resolve_conflict_with_notifier(work_db, publisher, pr_checker, candidate, probe, signal,
+            self.late_bindings.live_worker_notifier.get().map(Arc::as_ref))
+            .await.into_handoff()
     }
 
     async fn on_conflict_resolved(

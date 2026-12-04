@@ -64,8 +64,16 @@ use crate::work::{
     ARCHIVE_MECHANISM_CONFLICT_WATCH_SUPERSESSION, ArchiveProvenance, ClearResolvedSignal,
     ConflictResolutionInsertInput, PendingMergeCheck, PrOpenState, PrStateChecker, StaticPrStateChecker, WorkDb,
 };
+use async_trait::async_trait;
 use boss_engine_merge_poller::QueueConflictHandoff;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
+
+/// Best-effort non-interrupting mid-run notice channel used when conflict
+/// detection absorbs a new conflict into an already-running revision worker.
+#[async_trait]
+pub trait LiveWorkerNotifier: Send + Sync {
+    async fn notify_live_worker(&self, execution_id: &str, text: String);
+}
 
 /// Decide whether the unified `auto_pr_maintenance_enabled` opt-out
 /// (per-product flag or per-PR label), or the row being parked, suppresses this
@@ -474,7 +482,11 @@ pub(crate) async fn rebase_for_merge(
                 candidate,
                 probe,
                 &attempt,
-                use_small_agent_profile,
+                ConflictRevisionSpawnOptions {
+                    use_small_agent_profile,
+                    colliding_pr: None,
+                    live_worker_notifier: None,
+                },
             )
             .await;
             if !spawned {
@@ -547,6 +559,12 @@ pub enum ConflictRemediationMode<'a> {
     Deferred(&'a ConflictRemediationQueue),
 }
 
+/// Routing context for conflict detection and live-worker notices.
+pub(crate) struct ConflictDetectOptions<'a> {
+    pub(crate) remediation: ConflictRemediationMode<'a>,
+    pub(crate) live_worker_notifier: Option<&'a dyn LiveWorkerNotifier>,
+}
+
 /// Record an unrequested conflict, or resolve it once a merge is requested.
 pub async fn on_conflict_detected_with(
     work_db: &WorkDb,
@@ -556,6 +574,20 @@ pub async fn on_conflict_detected_with(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
 ) -> bool {
+    on_conflict_detected_with_options(
+        work_db, publisher, pr_checker, candidate, probe,
+        ConflictDetectOptions { remediation, live_worker_notifier: None },
+    ).await
+}
+
+pub(crate) async fn on_conflict_detected_with_options(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    options: ConflictDetectOptions<'_>,
+) -> bool {
     if !prepare_conflict_resolution(work_db, publisher, candidate, probe).await {
         return false;
     }
@@ -564,7 +596,7 @@ pub async fn on_conflict_detected_with(
     {
         return recorded;
     }
-    resolve_prepared_conflict(work_db, publisher, remediation, pr_checker, candidate, probe).await
+    resolve_prepared_conflict(work_db, publisher, pr_checker, candidate, probe, options).await
 }
 
 /// Resolve an explicitly requested conflict through the ordinary escalation ladder.
@@ -579,7 +611,7 @@ pub async fn resolve_conflict_now(
     if !prepare_conflict_resolution(work_db, publisher, candidate, probe).await {
         return false;
     }
-    resolve_prepared_conflict(work_db, publisher, remediation, pr_checker, candidate, probe).await
+    resolve_prepared_conflict(work_db, publisher, pr_checker, candidate, probe, ConflictDetectOptions { remediation, live_worker_notifier: None }).await
 }
 
 async fn prepare_conflict_resolution(
@@ -638,11 +670,12 @@ async fn prepare_conflict_resolution(
 async fn resolve_prepared_conflict(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
-    remediation: ConflictRemediationMode<'_>,
     pr_checker: &dyn PrStateChecker,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
+    options: ConflictDetectOptions<'_>,
 ) -> bool {
+    let ConflictDetectOptions { remediation, live_worker_notifier } = options;
     if let Ok(Some(active)) = work_db.latest_actionable_conflict_resolution(&candidate.work_item_id)
         && active.pr_url == candidate.pr_url
         && !work_db
@@ -1663,6 +1696,7 @@ async fn resolve_prepared_conflict(
                     ConflictRevisionSpawnOptions {
                         use_small_agent_profile,
                         colliding_pr: None,
+                        live_worker_notifier,
                     },
                 )
                 .await
@@ -2224,9 +2258,10 @@ async fn take_over_foreign_ci_block(
 /// `conflict_revision_in_flight`), so a deferred remediation lands the
 /// parent in exactly the state an inline one would have.
 #[derive(Clone, Copy)]
-struct ConflictRevisionSpawnOptions {
-    use_small_agent_profile: bool,
-    colliding_pr: Option<u64>,
+pub(crate) struct ConflictRevisionSpawnOptions<'a> {
+    pub(crate) use_small_agent_profile: bool,
+    pub(crate) colliding_pr: Option<u64>,
+    pub(crate) live_worker_notifier: Option<&'a dyn LiveWorkerNotifier>,
 }
 
 pub(crate) async fn spawn_conflict_revision_after_ladder(
@@ -2236,22 +2271,11 @@ pub(crate) async fn spawn_conflict_revision_after_ladder(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     attempt: &crate::work::ConflictResolution,
-    use_small_agent_profile: bool,
+    options: ConflictRevisionSpawnOptions<'_>,
 ) -> bool {
-    spawn_conflict_revision_inner(
-        work_db,
-        publisher,
-        pr_checker,
-        candidate,
-        probe,
-        attempt,
-        ConflictRevisionSpawnOptions {
-            use_small_agent_profile,
-            colliding_pr: None,
-        },
-    )
-    .await
-    .has_fix_vehicle()
+    spawn_conflict_revision_inner(work_db, publisher, pr_checker, candidate, probe, attempt, options)
+        .await
+        .has_fix_vehicle()
 }
 
 /// Queue-eviction counterpart of [`spawn_conflict_revision_after_ladder`],
@@ -2264,21 +2288,9 @@ pub(crate) async fn spawn_conflict_revision_for_queue_eviction(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     attempt: &crate::work::ConflictResolution,
-    colliding_pr: Option<u64>,
+    options: ConflictRevisionSpawnOptions<'_>,
 ) -> ConflictSpawn {
-    spawn_conflict_revision_inner(
-        work_db,
-        publisher,
-        pr_checker,
-        candidate,
-        probe,
-        attempt,
-        ConflictRevisionSpawnOptions {
-            use_small_agent_profile: false,
-            colliding_pr,
-        },
-    )
-    .await
+    spawn_conflict_revision_inner(work_db, publisher, pr_checker, candidate, probe, attempt, options).await
 }
 
 /// How an attempt to create a conflict revision ended.
@@ -2322,7 +2334,7 @@ async fn spawn_conflict_revision_inner(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     attempt: &crate::work::ConflictResolution,
-    options: ConflictRevisionSpawnOptions,
+    options: ConflictRevisionSpawnOptions<'_>,
 ) -> ConflictSpawn {
     let Ok(Some(attempt)) = work_db.get_conflict_resolution(&attempt.id) else {
         return ConflictSpawn::Deferred;
@@ -2381,6 +2393,39 @@ async fn spawn_conflict_revision_inner(
 /// The attempt is stamped `resolved_by_rung = 2` up front so a later
 /// default-to-rung-3 stamp is a no-op. `false` preserves today's behaviour
 /// (the full-worker rung 3 path) unchanged.
+fn format_mid_run_conflict_notice(
+    work_db: &WorkDb,
+    absorbing_revision_id: &str,
+    attempt: &crate::work::ConflictResolution,
+) -> String {
+    let base_branch = if attempt.base_branch.trim().is_empty() {
+        "main"
+    } else {
+        attempt.base_branch.trim()
+    };
+    let files = work_db
+        .revision_conflicting_files(absorbing_revision_id)
+        .unwrap_or_default();
+    let files = if files.is_empty() {
+        "The engine has no conflicting-file list; obtain it from the rebase.".to_owned()
+    } else {
+        format!("Previously diagnosed conflicting files: {}.", files.join(", "))
+    };
+    let pr_flag = if attempt.pr_number > 0 {
+        format!("--pr {}", attempt.pr_number)
+    } else {
+        "--pr <bound-pr-number>".to_owned()
+    };
+    format!(
+        "[merge-conflict] This PR now conflicts with `{base_branch}`, and this revision absorbs resolving \
+         that conflict (no separate conflict-only revision will run). {files} Before pushing or declaring \
+         done, rebase onto `{base_branch}` via `\"$CUBE_BIN\" workspace local-rebase {pr_flag} --json`, \
+         resolve every conflicted commit from the base upward (integrating both sides), re-run validation, \
+         push with `\"$CUBE_BIN\" pr update`, and verify GitHub reports `MERGEABLE`. Delivery will fail if \
+         the pushed head still conflicts."
+    )
+}
+
 async fn maybe_spawn_conflict_revision(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -2388,11 +2433,12 @@ async fn maybe_spawn_conflict_revision(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     attempt: &crate::work::ConflictResolution,
-    options: ConflictRevisionSpawnOptions,
+    options: ConflictRevisionSpawnOptions<'_>,
 ) -> ConflictSpawn {
     let ConflictRevisionSpawnOptions {
         use_small_agent_profile,
         colliding_pr,
+        live_worker_notifier,
     } = options;
     let tier = if use_small_agent_profile {
         "small_agent"
@@ -2424,10 +2470,20 @@ async fn maybe_spawn_conflict_revision(
             match work_db.set_conflict_resolution_revision_task_id(&attempt.id, &absorbing_revision_id) {
                 Ok(Some(_)) => {
                     // Pending absorbing revisions receive `revision_conflict_notice`
-                    // at dispatch prompt composition; an already-running absorbing
-                    // worker is notified via the completion-gate rejection in
-                    // `conflict_delivery_gate.rs`, which carries full rebase
-                    // instructions and blocks completion until the PR is mergeable.
+                    // at dispatch prompt composition. If a writer is already running
+                    // (`claimed`/`running`/`waiting_human`), deliver a non-interrupting
+                    // mid-run `[merge-conflict]` notice through the live-worker probe
+                    // channel so the worker can rebase before declaring delivery. If
+                    // the worker still finishes without resolving the conflict, the
+                    // completion gate (`conflict_delivery_gate.rs`) fails the
+                    // execution and a dedicated conflict revision takes over on the
+                    // next sweep.
+                    if let Some(notifier) = live_worker_notifier
+                        && let Ok(Some(running_exec_id)) = work_db.live_writer_execution_id(&absorbing_revision_id)
+                    {
+                        let notice = format_mid_run_conflict_notice(work_db, &absorbing_revision_id, attempt);
+                        notifier.notify_live_worker(&running_exec_id, notice).await;
+                    }
                     conflict_ladder::record_tier(
                         work_db,
                         attempt,
@@ -2770,16 +2826,28 @@ pub async fn resolve_conflict(
     probe: &PrLifecycleProbe,
     signal: ConflictSignal<'_>,
 ) -> ConflictStart {
+    resolve_conflict_with_notifier(work_db, publisher, pr_checker, candidate, probe, signal, None).await
+}
+
+pub(crate) async fn resolve_conflict_with_notifier(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    signal: ConflictSignal<'_>,
+    live_worker_notifier: Option<&dyn LiveWorkerNotifier>,
+) -> ConflictStart {
     match signal {
         ConflictSignal::Mergeability { remediation } => {
             explain_disabled_maintenance(work_db, publisher, pr_checker, candidate, probe).await;
             let changed =
-                on_conflict_detected_with(work_db, publisher, remediation, pr_checker, candidate, probe).await;
+                on_conflict_detected_with_options(work_db, publisher, pr_checker, candidate, probe, ConflictDetectOptions { remediation, live_worker_notifier }).await;
             ConflictStart::Ladder { changed }
         }
         ConflictSignal::Verdict { source, colliding_pr } => {
             let handoff =
-                on_queue_conflict_eviction(work_db, publisher, pr_checker, candidate, probe, colliding_pr).await;
+                on_queue_conflict_eviction_with_notifier(work_db, publisher, pr_checker, candidate, probe, colliding_pr, live_worker_notifier).await;
             tracing::info!(
                 work_item_id = %candidate.work_item_id,
                 pr_url = %candidate.pr_url,
@@ -2963,7 +3031,7 @@ async fn decline(
 }
 
 mod queue_eviction;
-pub(crate) use queue_eviction::on_queue_conflict_eviction;
+pub(crate) use queue_eviction::{on_queue_conflict_eviction, on_queue_conflict_eviction_with_notifier};
 
 #[cfg(test)]
 mod tests;

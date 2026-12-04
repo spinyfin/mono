@@ -2139,6 +2139,7 @@ impl ServerState {
             completion_handler.set_host_adapter_provider(execution_coordinator.host_adapter_provider());
             sweep_host_for_state.set_host_adapter_provider(execution_coordinator.host_adapter_provider());
             repair_review_agent.bind(weak_self.clone());
+            sweep_host_for_state.set_live_worker_notifier(Arc::new(WeakServerStateWorkerNotifier(weak_self.clone())));
 
             ServerState::builder()
                 .work_db(work_db)
@@ -2652,6 +2653,21 @@ impl ServerState {
 
     fn bump_work_revision(&self) -> u64 {
         self.work_revision.fetch_add(1, Ordering::SeqCst) + 1
+    }
+}
+
+/// Deliver non-interrupting mid-run conflict notices to an already-running
+/// absorbing revision worker via [`ServerState::notify_chore_update`]. Uses a
+/// `Weak` handle so `ServerState -> CoreSweepHost -> notifier` never forms a
+/// reference cycle.
+struct WeakServerStateWorkerNotifier(Weak<ServerState>);
+
+#[async_trait]
+impl boss_engine_runtime::conflict_watch::LiveWorkerNotifier for WeakServerStateWorkerNotifier {
+    async fn notify_live_worker(&self, execution_id: &str, text: String) {
+        if let Some(state) = self.0.upgrade() {
+            let _ = state.notify_chore_update(execution_id, text).await;
+        }
     }
 }
 
