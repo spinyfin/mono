@@ -33,8 +33,10 @@ final class WorkerLivenessRecheckTests: XCTestCase {
         let (model, row) = fixture()
         var requests: [[String: Any]] = []
         model.engine.outboundRecorder = { requests.append($0) }
-        XCTAssertEqual(status(row).popoverTitle, "Worker hung")
-        XCTAssertTrue(status(row).detail.contains("Spock · gpt-6"))
+        XCTAssertEqual(status(row).popoverTitle ?? status(row).summary, "Worker: Spock")
+        XCTAssertTrue(status(row).iconLabel.contains("Hung — driver has stopped responding"))
+        XCTAssertEqual(status(row).detail.components(separatedBy: "\n").first, "gpt-6")
+        XCTAssertFalse(status(row).detail.contains("Spock"))
         let requestID = try XCTUnwrap(model.recheckWorker(status(row)))
         model.presentationUpdates.flush()
         XCTAssertEqual(status(row).workerCheck, .checking)
@@ -48,7 +50,8 @@ final class WorkerLivenessRecheckTests: XCTestCase {
         model.presentationUpdates.flush()
         XCTAssertNil(status(row).workerCheck)
         XCTAssertEqual(status(row).tone, .progress)
-        XCTAssertEqual(status(row).popoverTitle, "Worker working")
+        XCTAssertEqual(status(row).popoverTitle ?? status(row).summary, "Worker: Spock")
+        XCTAssertTrue(status(row).iconLabel.contains("Agent is actively working"))
         XCTAssertFalse(status(row).detail.contains("Hung"))
         XCTAssertNil(model.recheckWorker(status(row)), "healthy icons do not probe")
         XCTAssertEqual(requests.count, 1)
