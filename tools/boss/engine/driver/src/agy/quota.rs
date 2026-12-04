@@ -11,7 +11,7 @@ use super::environment::{AgyProcessEnvironment, run_agy_bounded};
 use super::home::{
     QUOTA_PROBE_RUN_ID, agy_homes_root, agy_run_container_for_run, provision_quota_home, reclaim_quota_probe_container,
 };
-use super::probe_isolation;
+use super::{probe_capture, probe_isolation};
 
 /// Sanitized transport failure for admission callers. Never retains CLI text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,15 +64,26 @@ static PROBE_LOCK: Mutex<()> = Mutex::new(());
 /// No worker slot or model turn: /usage is a local print-mode command.
 /// Errors deliberately omit CLI output, which can contain account details.
 pub fn usage_json() -> anyhow::Result<String> {
+    usage(None)
+}
+
+/// Standalone evidence capture; the caller has prepared an isolated directory.
+/// `/usage` is local and may report no observed model even with `--model`.
+pub fn probe(evidence: &Path, model: Option<&str>) -> anyhow::Result<String> {
+    probe_capture::model_identity(evidence, None, model)?;
+    usage(Some((evidence, model))).map(|output| boss_engine_live_status_redact::redact_text(&output))
+}
+
+fn usage(capture: Option<(&Path, Option<&str>)>) -> anyhow::Result<String> {
     let _guard = PROBE_LOCK
         .try_lock()
         .map_err(|_| anyhow::anyhow!("agy quota check already running"))?;
     let workspace = agy_homes_root().join("quota-workspace");
     std::fs::create_dir_all(&workspace)?;
-    usage_in(&workspace)
+    usage_in(&workspace, capture)
 }
 
-fn usage_in(workspace: &Path) -> anyhow::Result<String> {
+fn usage_in(workspace: &Path, capture: Option<(&Path, Option<&str>)>) -> anyhow::Result<String> {
     let homes_root = agy_homes_root();
     std::fs::create_dir_all(&homes_root)?;
     let lock = std::fs::OpenOptions::new()
@@ -96,6 +107,9 @@ fn usage_in(workspace: &Path) -> anyhow::Result<String> {
         }
     };
     let result = (|| {
+        if let Some((evidence, _)) = capture {
+            probe_capture::metadata(evidence, &runtime)?;
+        }
         let attempts = runtime.control_dir.join("tool-attempts.log");
         probe_isolation::install_standard_fail_closed_posture(
             &runtime,
@@ -119,8 +133,24 @@ fn usage_in(workspace: &Path) -> anyhow::Result<String> {
             .current_dir(workspace)
             .stdin(Stdio::null());
         environment.apply_to_command(&mut command);
-        let output = run_agy_bounded(&mut command, Duration::from_secs(20))
-            .map_err(|_| anyhow::anyhow!("agy quota command failed or timed out"))?;
+        if let Some((evidence, model)) = capture {
+            probe_capture::apply_model(&mut command, model);
+            probe_capture::write_private_evidence(&evidence.join("command.txt"), format!("{command:?}\n"))?;
+        }
+        let output = run_agy_bounded(&mut command, Duration::from_secs(20));
+        if let Some((evidence, model)) = capture {
+            probe_capture::model_identity(evidence, Some(&runtime.process_home), model)?;
+            if let Ok(output) = &output {
+                probe_capture::write_output(evidence, "quota", output)?;
+            }
+            if runtime.log_file.exists() {
+                probe_capture::write_private_evidence(
+                    &evidence.join("quota.log"),
+                    boss_engine_live_status_redact::redact_text(&std::fs::read_to_string(&runtime.log_file)?),
+                )?;
+            }
+        }
+        let output = output.map_err(|_| anyhow::anyhow!("agy quota command failed or timed out"))?;
         if !output.status.success() {
             let text = format!(
                 "{}\n{}",
