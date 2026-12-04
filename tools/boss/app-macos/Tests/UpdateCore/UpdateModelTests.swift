@@ -642,6 +642,9 @@ final class UpdateModelTests: XCTestCase {
         let v1 = VersionTuple(major: 1, minor: 0, patch: 98)
         let v2 = VersionTuple(major: 1, minor: 0, patch: 99)
         let recorder = CancellationTrackingRecorder()
+        let v1Entered = ProgressGate()
+        let releaseV1 = ProgressGate()
+        let v1Observed = ProgressGate()
 
         let callIndex = FetchCounter()
         let fetcher = HTTPFetcher { _ in
@@ -654,16 +657,16 @@ final class UpdateModelTests: XCTestCase {
 
         let stager = UpdateStager { update, _ in
             if update.version == v1 {
-                // Mimic a real in-flight download that notices cancellation cooperatively
-                // rather than resolving immediately, bounded so a stalled test fails loudly.
-                var waited = 0
-                while !Task.isCancelled && waited < 1000 {
-                    try? await Task.sleep(nanoseconds: 5_000_000)
-                    waited += 1
-                }
+                // Hold v1 inside staging until the test has superseded it. The gate
+                // deliberately ignores cancellation so we can inspect the task's flag.
+                await v1Entered.release()
+                await releaseV1.waitForRelease()
                 await recorder.markV1Observed(cancelled: Task.isCancelled)
+                await v1Observed.release()
                 return .failed(reason: "cancelled")
             }
+            // Completing v2 does not imply that the cancelled v1 has resumed.
+            await v1Observed.waitForRelease()
             await recorder.markV2Staged()
             return .staged(update.version)
         }
@@ -673,16 +676,12 @@ final class UpdateModelTests: XCTestCase {
         await model.checkNow()  // lastCheckResult = .available(v1); notify mode never auto-stages.
         model.downloadAvailableUpdate()  // begins staging v1, which blocks until cancelled.
 
-        var startedV1 = false
-        for _ in 0..<50 {
-            if case .downloading(let v, _) = model.downloadState, v == v1 { startedV1 = true; break }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        XCTAssertTrue(startedV1, "expected staging of v1 to start before it is superseded")
+        await v1Entered.waitForRelease()
 
         await model.checkNow()  // lastCheckResult = .available(v2)
         model.downloadAvailableUpdate()  // supersedes v1: cancels its task, begins staging v2.
 
+        await releaseV1.release()
         await model.awaitStagingForTesting()
 
         XCTAssertEqual(
