@@ -37,6 +37,8 @@
 //!     `TrunkStatus`, `GitHubAuthStatus`, `ProbeStatus`, `MetricsListLive`,
 //!     `MetricsShowLive`, `DebugLiveStatusPipeline`,
 //!     `VerifyCoordinatorResetRequest`, `CoordinatorChat` fetch).
+//!   * `RecheckWorkerLiveness` repeats liveness reconciliation safely; it uses
+//!     the ordered lane because it probes terminals and updates persisted attention.
 //!   * *Declarative setters*: every `Set*` request writes an absolute value, so
 //!     repeating it leaves the same state.
 //!   * *Documented idempotent writes* (each is called out as idempotent in its
@@ -264,7 +266,6 @@ macro_rules! live_runtime_denied {
             ListHostedPaneStatuses,
             ListTmuxWorkerStatuses,
             ListWorkerLiveStates,
-            RecheckWorkerLiveness { .. },
             MetricsListLive,
             MetricsShowLive { .. },
             ProbeStatus { .. },
@@ -296,6 +297,7 @@ pub(crate) fn live_variants() -> impl Iterator<Item = &'static str> {
 /// module docs.
 pub fn request_contract(request: &FrontendRequest) -> RequestContract {
     match request {
+        R::RecheckWorkerLiveness { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         // Payload-dependent: the duplicate guard is off under `force_duplicate`.
         // Worker/progression do not follow that flag.
         // New work goes through followup-task proposals, including bulk creates
