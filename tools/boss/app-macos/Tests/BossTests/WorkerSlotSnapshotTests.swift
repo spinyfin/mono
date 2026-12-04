@@ -197,6 +197,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         "productId",
         "productName",
         "prURL",
+        "experiments",
     ]
 
     /// `WorkerLiveState` fields the slot snapshot intentionally ignores.
@@ -400,6 +401,15 @@ final class WorkerSlotSnapshotTests: XCTestCase {
             ("productId", Self.makeLiveState(productId: "prod_boss")),
             ("productName", Self.makeLiveState(productName: "Boss")),
             ("prURL", Self.makeLiveState(prURL: "https://github.com/spinyfin/mono/pull/12")),
+            (
+                "experiments",
+                Self.makeLiveState(
+                    experiments: WorkerExperiments(
+                        arms: ["terse_worker_output": "treatment"], outcomes: [:],
+                        hasLaunchRecord: false, family: [:], familyUnlistedStatus: nil
+                    )
+                )
+            ),
         ]
         for (field, other) in flips {
             let otherSnap = WorkerSlotSnapshot.build(
@@ -1142,7 +1152,8 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         workItemShortId: Int? = nil,
         productId: String? = nil,
         productName: String? = nil,
-        prURL: String? = nil
+        prURL: String? = nil,
+        experiments: WorkerExperiments = .notRecorded
     ) -> WorkerLiveState {
         WorkerLiveState(
             name: name,
@@ -1176,7 +1187,8 @@ final class WorkerSlotSnapshotTests: XCTestCase {
             workItemShortId: workItemShortId,
             productId: productId,
             productName: productName,
-            prURL: prURL
+            prURL: prURL,
+            experiments: experiments
         )
     }
 }

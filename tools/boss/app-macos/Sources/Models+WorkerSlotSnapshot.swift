@@ -134,6 +134,8 @@ struct WorkerSlotLiveSlice: Equatable {
     let productId: String?
     let productName: String?
     let prURL: String?
+    /// Recorded token-experiment arms, shown as a caption under the title.
+    let experiments: WorkerExperiments
 
     init(_ live: WorkerLiveState) {
         self.name = live.name
@@ -159,6 +161,7 @@ struct WorkerSlotLiveSlice: Equatable {
         self.productId = live.productId
         self.productName = live.productName
         self.prURL = live.prURL
+        self.experiments = live.experiments
     }
 
     var badgeType: AgentType { AgentType.resolve(wire: agentType, reviewStage: reviewStage, executionKind: executionKind) }

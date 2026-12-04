@@ -644,7 +644,8 @@ extension EngineClient {
             workItemShortId: (payload["work_item_short_id"] as? NSNumber)?.intValue,
             productId: payload["product_id"] as? String,
             productName: payload["product_name"] as? String,
-            prURL: payload["pr_url"] as? String
+            prURL: payload["pr_url"] as? String,
+            experiments: WorkerExperiments.parse(payload["experiments"])
         )
     }
 

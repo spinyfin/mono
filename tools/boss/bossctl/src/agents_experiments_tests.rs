@@ -1,0 +1,324 @@
+use super::experiments::{prompt_text, short_label, status_lines};
+use super::*;
+use boss_protocol::{
+    ExecutionExperiments, ExperimentApplication, ExperimentFamily, ExperimentLaunch, FamilyEnrolmentStatus,
+    FamilyExperiment, LaunchPromptState, LaunchPromptSummary,
+};
+use std::collections::BTreeMap;
+
+fn arms(pairs: &[(&str, &str)]) -> Option<BTreeMap<String, String>> {
+    Some(pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect())
+}
+
+fn launch(outcomes: &[(&str, Option<&str>)]) -> ExperimentLaunch {
+    ExperimentLaunch {
+        launch_id: 4,
+        applications: outcomes
+            .iter()
+            .map(|(key, reason)| {
+                (
+                    (*key).to_owned(),
+                    ExperimentApplication {
+                        applied: reason.is_none(),
+                        reason: reason.map(str::to_owned),
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+fn family(entries: &[(&str, FamilyEnrolmentStatus, Option<&str>)]) -> ExperimentFamily {
+    ExperimentFamily {
+        root_id: "task_root".to_owned(),
+        report_eligible: true,
+        first_execution_id: Some("exec_first".to_owned()),
+        first_launch_arms: arms(&[("terse_worker_output", "treatment")]),
+        experiments: entries
+            .iter()
+            .map(|(key, status, counted)| {
+                (
+                    (*key).to_owned(),
+                    FamilyExperiment {
+                        status: *status,
+                        counted_arm: counted.map(str::to_owned),
+                    },
+                )
+            })
+            .collect(),
+        unlisted_status: FamilyEnrolmentStatus::NotEnrolled,
+    }
+}
+
+fn worker_state() -> LiveWorkerState {
+    let mut state = LiveWorkerState::new_spawning(3, "exec_run", "opus", 0, None);
+    state.name = "Riker".to_owned();
+    state
+}
+
+#[test]
+fn not_recorded_is_stated_in_every_surface() {
+    let experiments = ExecutionExperiments::default();
+    assert_eq!(short_label(&experiments), "exp=not_recorded");
+    let lines = status_lines(&experiments).join("\n");
+    assert!(lines.contains("experiments:   not recorded"), "{lines}");
+
+    let state = worker_state();
+    let row = format_live_state_short(&state, TmuxListEvidence::Missing);
+    assert!(row.contains("  exp=not_recorded"), "{row}");
+    let status = live_state_text(false, &state, None, None);
+    assert!(status.contains("experiments:   not recorded"), "{status}");
+}
+
+#[test]
+fn an_empty_recorded_arm_set_is_not_the_same_as_not_recorded() {
+    let experiments = ExecutionExperiments {
+        arms: arms(&[]),
+        ..Default::default()
+    };
+    assert_eq!(short_label(&experiments), "exp=none");
+    assert!(status_lines(&experiments)[0].contains("none (an arm set was recorded"));
+}
+
+#[test]
+fn compact_label_lists_every_recorded_arm() {
+    let experiments = ExecutionExperiments {
+        arms: arms(&[("terse_worker_output", "treatment"), ("delta_rereview", "control")]),
+        launch: Some(launch(&[
+            ("terse_worker_output", None),
+            ("delta_rereview", Some("control")),
+        ])),
+        family: None,
+    };
+    assert_eq!(short_label(&experiments), "exp=delta_rereview:C,terse_worker_output:T");
+}
+
+#[test]
+fn an_applied_treatment_is_reported_as_applied() {
+    let experiments = ExecutionExperiments {
+        arms: arms(&[("terse_worker_output", "treatment")]),
+        launch: Some(launch(&[("terse_worker_output", None)])),
+        family: Some(family(&[(
+            "terse_worker_output",
+            FamilyEnrolmentStatus::Enrolled,
+            Some("treatment"),
+        )])),
+    };
+    let lines = status_lines(&experiments).join("\n");
+    assert!(
+        lines.contains("terse_worker_output: treatment, applied to this run's launch; family: counts as treatment in `boss cost experiment`"),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("pr family:     task_root (in the cost report)"),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("first launch exec_first drew: terse_worker_output=treatment"),
+        "{lines}"
+    );
+    assert_eq!(short_label(&experiments), "exp=terse_worker_output:T");
+}
+
+#[test]
+fn a_drawn_but_not_applied_treatment_says_why() {
+    let experiments = ExecutionExperiments {
+        arms: arms(&[("delta_rereview", "treatment")]),
+        launch: Some(launch(&[("delta_rereview", Some("review_role"))])),
+        family: Some(family(&[("delta_rereview", FamilyEnrolmentStatus::Mixed, None)])),
+    };
+    let lines = status_lines(&experiments).join("\n");
+    assert!(
+        lines.contains(
+            "delta_rereview: treatment drawn, not applied: only applies to a specific review role; this run is not one"
+        ),
+        "{lines}"
+    );
+    assert!(lines.contains("family: mixed arms across launches"), "{lines}");
+    // The list column flags it so the row cannot be read as "treated".
+    assert_eq!(short_label(&experiments), "exp=delta_rereview:T!");
+}
+
+#[test]
+fn a_treatment_without_launch_evidence_does_not_claim_an_outcome() {
+    let experiments = ExecutionExperiments {
+        arms: arms(&[("terse_worker_output", "treatment")]),
+        launch: None,
+        family: None,
+    };
+    let lines = status_lines(&experiments).join("\n");
+    assert!(
+        lines.contains("no launch record to say whether it was applied"),
+        "{lines}"
+    );
+    assert_eq!(short_label(&experiments), "exp=terse_worker_output:T");
+}
+
+#[test]
+fn family_only_experiments_and_ineligible_families_are_labelled() {
+    let mut fam = family(&[("other_experiment", FamilyEnrolmentStatus::NotEnrolled, None)]);
+    fam.report_eligible = false;
+    let experiments = ExecutionExperiments {
+        arms: None,
+        launch: None,
+        family: Some(fam),
+    };
+    let lines = status_lines(&experiments).join("\n");
+    assert!(lines.contains("experiments:   not recorded"), "{lines}");
+    assert!(lines.contains("not in the cost report"), "{lines}");
+    assert!(
+        lines.contains("other_experiment: not drawn by this run; family: not enrolled"),
+        "{lines}"
+    );
+    assert!(!lines.contains("other experiments:"), "{lines}");
+}
+
+#[test]
+fn family_unlisted_not_recorded_status_is_rendered() {
+    let mut fam = family(&[]);
+    fam.unlisted_status = FamilyEnrolmentStatus::NotRecorded;
+    let experiments = ExecutionExperiments {
+        arms: arms(&[]),
+        launch: None,
+        family: Some(fam),
+    };
+    let lines = status_lines(&experiments).join("\n");
+    assert!(
+        lines.contains("other experiments: family: launch arms not recorded for the family"),
+        "{lines}"
+    );
+}
+
+#[test]
+fn hosted_pane_status_reports_unknown_experiments_when_execution_unreadable() {
+    let pane = HostedPaneStatus {
+        slot_id: 2,
+        run_id: "exec_unreadable".to_owned(),
+        crew_name: "Data".to_owned(),
+        summary: None,
+        task_title: None,
+        state: HostedPaneState::Husk,
+    };
+    let text = hosted_pane_status_text(false, &pane, None, None);
+    assert!(
+        text.contains("experiments:   unknown (execution record could not be read)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn json_status_carries_the_structured_field() {
+    let mut state = worker_state();
+    state.experiments = ExecutionExperiments {
+        arms: arms(&[("delta_rereview", "treatment")]),
+        launch: Some(launch(&[("delta_rereview", Some("review_role"))])),
+        family: Some(family(&[(
+            "delta_rereview",
+            FamilyEnrolmentStatus::Enrolled,
+            Some("treatment"),
+        )])),
+    };
+    let text = live_state_text(true, &state, None, None);
+    let value: serde_json::Value = serde_json::from_str(text.trim()).expect("json");
+    let exp = &value["experiments"];
+    assert_eq!(exp["arms"]["delta_rereview"], "treatment");
+    assert_eq!(exp["launch"]["applications"]["delta_rereview"]["applied"], false);
+    assert_eq!(exp["launch"]["applications"]["delta_rereview"]["reason"], "review_role");
+    assert_eq!(
+        exp["family"]["experiments"]["delta_rereview"]["counted_arm"],
+        "treatment"
+    );
+}
+
+fn summary(arms_value: Option<BTreeMap<String, String>>, outcomes: &[(&str, Option<&str>)]) -> LaunchPromptSummary {
+    LaunchPromptSummary {
+        launch_id: 4,
+        driver: "claude".to_owned(),
+        model: "opus".to_owned(),
+        transport: "tmux".to_owned(),
+        created_at: "2026-12-01T00:00:00Z".to_owned(),
+        prompt_bytes: 42,
+        arms: arms_value,
+        applications: launch(outcomes).applications,
+    }
+}
+
+#[test]
+fn prompt_view_notes_launch_line_delivery_when_directive_is_not_in_body() {
+    let launch = summary(
+        arms(&[("terse_worker_output_instructions", "treatment")]),
+        &[("terse_worker_output_instructions", None)],
+    );
+    // On Claude/Codex/Grok the engine passes the terse directive on the driver
+    // launch line rather than in the persisted prompt body.
+    let body = "You are a reusable worker running one execution inside a dedicated repo workspace.\n";
+    let text = prompt_text("exec_1", LaunchPromptState::Recorded, Some(&launch), Some(body), false);
+    assert!(
+        text.contains("execution exec_1 launch 4 (claude / opus / tmux, 42 bytes"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "terse_worker_output_instructions: treatment, applied (delivered through the driver's instruction channel on the launch line, not part of the prompt body below)"
+        ),
+        "{text}"
+    );
+    let (header, prompt) = text.split_once("---\n").expect("separator");
+    assert!(!header.contains("You are a reusable worker"));
+    assert_eq!(prompt, body);
+}
+
+#[test]
+fn prompt_view_omits_launch_line_note_for_prompt_placed_driver() {
+    let mut launch = summary(
+        arms(&[("terse_worker_output_instructions", "treatment")]),
+        &[("terse_worker_output_instructions", None)],
+    );
+    launch.driver = "agy".to_owned();
+    let body = "You are a reusable worker.\n\n**Do not narrate between tool calls.**\n";
+    let text = prompt_text("exec_1", LaunchPromptState::Recorded, Some(&launch), Some(body), false);
+    assert!(
+        text.contains("  terse_worker_output_instructions: treatment, applied\n"),
+        "{text}"
+    );
+    assert!(!text.contains("not part of the prompt body below"), "{text}");
+    let (_, prompt) = text.split_once("---\n").expect("separator");
+    assert_eq!(prompt, body);
+}
+
+#[test]
+fn prompt_view_reports_drawn_not_applied_pruned_and_missing() {
+    let launch = summary(
+        arms(&[("delta_rereview", "treatment")]),
+        &[("delta_rereview", Some("review_role"))],
+    );
+    let pruned = prompt_text("exec_1", LaunchPromptState::Pruned, Some(&launch), None, false);
+    assert!(
+        pruned.contains("treatment drawn, not applied: only applies to a specific review role; this run is not one"),
+        "{pruned}"
+    );
+    assert!(pruned.contains("prompt body removed by retention"), "{pruned}");
+
+    let missing = prompt_text("exec_2", LaunchPromptState::NotRecorded, None, None, false);
+    assert!(missing.contains("no launch prompt was recorded"), "{missing}");
+}
+
+#[test]
+fn prompt_json_is_the_stored_record() {
+    let launch = summary(
+        arms(&[("terse_worker_output", "treatment")]),
+        &[("terse_worker_output", None)],
+    );
+    let text = prompt_text(
+        "exec_1",
+        LaunchPromptState::Recorded,
+        Some(&launch),
+        Some("hello"),
+        true,
+    );
+    let value: serde_json::Value = serde_json::from_str(text.trim()).expect("json");
+    assert_eq!(value["execution_id"], "exec_1");
+    assert_eq!(value["state"], "recorded");
+    assert_eq!(value["prompt"], "hello");
+    assert_eq!(value["launch"]["applications"]["terse_worker_output"]["applied"], true);
+}

@@ -726,6 +726,9 @@ fn print_run_lifecycle(json: bool, run: &WorkRun, live: Option<&LiveWorkerState>
                 if let Some(f) = &exec.finished_at {
                     println!("  finished: {f}");
                 }
+                for line in experiments::status_lines(&exec.experiments) {
+                    println!("{line}");
+                }
                 for line in stored_error_lines(None, Some(exec)) {
                     println!("{line}");
                 }
@@ -2026,6 +2029,9 @@ fn live_state_text(
     if let Some(ts) = &state.last_tool_ended_at {
         outln!(out, "  last_tool_end: {ts}");
     }
+    for line in experiments::status_lines(&state.experiments) {
+        outln!(out, "{line}");
+    }
     for line in stored_error_lines(run, execution) {
         outln!(out, "{line}");
     }
@@ -2172,6 +2178,13 @@ fn hosted_pane_status_text(
     if let Some(summary) = &pane.summary {
         outln!(out, "  summary:       {summary}");
     }
+    if let Some(execution) = execution {
+        for line in experiments::status_lines(&execution.experiments) {
+            outln!(out, "{line}");
+        }
+    } else {
+        outln!(out, "  experiments:   unknown (execution record could not be read)");
+    }
     for line in stored_error_lines(run, execution) {
         outln!(out, "{line}");
     }
@@ -2190,6 +2203,7 @@ fn hosted_pane_status_json(
         "state": pane.state,
         "summary": pane.summary,
         "task_title": pane.task_title,
+        "experiments": execution.map(|execution| &execution.experiments),
         "errors": stored_errors_json(run, execution),
     })
 }
@@ -2256,6 +2270,8 @@ fn format_live_state_short(state: &LiveWorkerState, tmux: TmuxListEvidence<'_>) 
     if let Some(recovery) = &state.recovery_status {
         line.push_str(&format!("  recovery=\"{recovery}\""));
     }
+    line.push_str("  ");
+    line.push_str(&experiments::short_label(&state.experiments));
     if state.held {
         line.push_str("  held=true");
     }
@@ -2295,6 +2311,13 @@ fn tmux_adoption_state_label(state: TmuxAdoptionState) -> &'static str {
         TmuxAdoptionState::ProbeUnavailable => "probe_unavailable",
     }
 }
+
+#[path = "agents_experiments.rs"]
+mod experiments;
+pub(crate) use experiments::agents_prompt;
+#[cfg(test)]
+#[path = "agents_experiments_tests.rs"]
+mod experiments_tests;
 
 #[cfg(test)]
 #[path = "agents_tests.rs"]

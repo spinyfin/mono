@@ -58,6 +58,8 @@ the macOS Feature Flags pane uses, so the engine's one flag store stays the
 only source of truth; each change is logged by the engine with its source.
 See [token experiments](../docs/token-experiments.md).
 
+`agents status <run>` and `agents list` also show the token-experiment arms the engine recorded when the run launched (`agents list` uses the compact form `exp=terse_worker_output:T,delta_rereview:C`, with `T!` for a treatment that was drawn but not applied to the launch). `agents prompt <run>` prints the prompt the run was handed, exactly as persisted at launch, with each experiment's recorded outcome; `--json` carries the same data as structured fields. Nothing is re-drawn at read time, and a run with no recorded arm set says so.
+
 The `agents` family steers individual workers — listing live slots (including
 their durable tmux session, token-adoption state, pane-death flag, and last
 terminal output time), showing status, printing the exact safe attach command
