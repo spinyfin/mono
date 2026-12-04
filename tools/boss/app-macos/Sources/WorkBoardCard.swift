@@ -215,6 +215,14 @@ struct WorkBoardCardItem: View {
                     model.startAIReview(target: target)
                 },
                 mergeActions: mergeActions,
+                onRevealPrerequisite: { prereq in
+                    switch model.revealWorkCard(prereq.workItemID, productID: prereq.productID) {
+                    case .revealed, .deferred:
+                        break
+                    case .unreachable(let reason):
+                        model.workErrorMessage = "Couldn't reveal prerequisite: \(reason)"
+                    }
+                },
                 onOpenTerminal: onOpenTerminal,
                 onPresentMergeConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
                 onMergeWhenReady: onMergeWhenReady,
@@ -526,6 +534,9 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     var onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)? = nil
     /// The steps the merge status popover can offer on this card.
     var mergeActions = WorkMergeActionHandlers()
+    /// Invoked when the user taps "Show card" on an unmet prerequisite in a
+    /// status popover.
+    var onRevealPrerequisite: ((WorkBlockedPrerequisite) -> Void)? = nil
     /// Invoked when the user taps the terminal icon. `nil` hides the
     /// button (also gated by `snapshot.showsTerminalButton`).
     var onOpenTerminal: (() -> Void)? = nil
@@ -643,6 +654,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onFocusAgent: onFocusAgent,
                 onRevealFindings: onRevealAIReviewFindings,
                 onRevealRevision: onRevisionBadgeTap,
+                onRevealPrerequisite: onRevealPrerequisite,
                 onRevisionHover: onRevisionBadgeHover,
                 onGrantCiFixAttempt: onGrantCiFixAttempt,
                 onStartAIReview: onStartAIReview,

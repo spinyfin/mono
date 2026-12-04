@@ -234,6 +234,9 @@ pub(super) fn attach_board_derivations(
     // in-progress revision, CI green, no merge conflict). Must run
     // after attach_in_progress_revision_flag and merge_blocking::attach.
     attach_ready_for_review_flag(&mut tasks, chores);
+    // Derive unmet prerequisite summaries and revision block states after
+    // revision projections, merge-blocking, and ready_for_review are set.
+    crate::blocked_prerequisites::attach(conn, &mut tasks, chores, caller);
 
     // review_section is classified from the projected status and queue state.
     crate::merge_conflict_merging::project(conn, &mut tasks, chores);
