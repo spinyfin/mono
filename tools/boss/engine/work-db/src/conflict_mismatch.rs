@@ -450,10 +450,12 @@ pub(super) fn answer_in_tx(
             let Some(parent_id) = asker.parent_task_id.clone() else {
                 bail!("conflict revision {} has no parent PR to rewrite", asker.id);
             };
-            // Retire the parked fix first so the port revision is sequenced
-            // against the rest of the chain, not against a revision about to
-            // disappear. Review-finding revisions queued on the PR wait
-            // behind the port.
+            let asker_prereqs = deps::prerequisites_of(tx, &asker.id, Some(RELATION_BLOCKS))?;
+            let asker_dependents = deps::dependents_of(tx, &asker.id, Some(RELATION_BLOCKS))?;
+            // Retire the parked fix and splice the port revision into its exact
+            // slot in the chain: it inherits any upstream prerequisites the fix
+            // was waiting behind (never jumping ahead of earlier revisions) and
+            // holds any downstream revisions that were already queued behind it.
             archive_revision_task(
                 tx,
                 &asker.id,
@@ -471,17 +473,45 @@ pub(super) fn answer_in_tx(
                     .name(format!("Port PR #{} onto the new base", attempt.pr_number))
                     .description(port_brief(&attempt, question, &timestamp))
                     // Same provenance as the fix it replaces: the PR is still
-                    // conflicting, this revision is what resolves it, and it
-                    // queues ahead of the PR's other revisions the same way.
+                    // conflicting and this revision is linked to the attempt.
                     .created_via(format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}{attempt_id}"))
                     // Allocate enough capacity to port the change onto the new base.
                     .effort_level(EffortLevel::Large)
                     .reasoning(ReasoningMode::Standard)
+                    .autostart(false)
                     .build(),
                 pr_checker,
                 attribution.actor,
                 attribution.provenance,
             )?;
+            for edge in deps::prerequisites_of(tx, &port.id, Some(RELATION_BLOCKS))? {
+                deps::delete_edge(tx, &port.id, &edge.prerequisite_id, RELATION_BLOCKS)?;
+            }
+            for edge in &asker_prereqs {
+                deps::insert_edge(tx, &port.id, &edge.prerequisite_id, RELATION_BLOCKS, now)?;
+            }
+            for edge in &asker_dependents {
+                if edge.dependent_id == port.id {
+                    continue;
+                }
+                deps::delete_edge(tx, &edge.dependent_id, &asker.id, RELATION_BLOCKS)?;
+                deps::insert_edge(tx, &edge.dependent_id, &port.id, RELATION_BLOCKS, now)?;
+                maybe_engine_block_dependent(pending, tx, &edge.dependent_id, now)?;
+            }
+            crate::task_status_audit::execute(
+                tx,
+                &crate::task_status_audit::compose_basis("conflict_rewrite_answer", attribution.provenance),
+                attribution.actor,
+                "UPDATE tasks SET autostart = 1 WHERE id = ?1",
+                [&port.id],
+            )?;
+            if deps::gating_prereqs_for(tx, &port.id)?.is_empty() {
+                maybe_engine_unblock_dependent(pending, tx, &port.id, now)?;
+            } else {
+                maybe_engine_block_dependent(pending, tx, &port.id, now)?;
+            }
+            let port = query_task(tx, &port.id).require("task", &port.id)?;
+            reconcile_revision_execution(pending, tx, &mut ExecutionReconcileResult::default(), &port)?;
             tx.execute(
                 "UPDATE conflict_resolutions SET revision_task_id = ?2 WHERE id = ?1",
                 params![attempt_id, port.id],

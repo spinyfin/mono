@@ -43,8 +43,16 @@ use crate::work::{
     ARCHIVE_MECHANISM_CONFLICT_WATCH_SUPERSESSION, ArchiveProvenance, ClearResolvedSignal,
     ConflictResolutionInsertInput, PendingMergeCheck, PrStateChecker, WorkDb,
 };
+use async_trait::async_trait;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
 use boss_feature_flags::ConflictDeferralArm;
+
+/// Best-effort non-interrupting mid-run notice channel used when conflict
+/// detection absorbs a new conflict into an already-running revision worker.
+#[async_trait]
+pub trait LiveWorkerNotifier: Send + Sync {
+    async fn notify_live_worker(&self, execution_id: &str, text: String);
+}
 
 /// Decide whether the unified `auto_pr_maintenance_enabled` opt-out
 /// (per-product flag or per-PR label), or the row being parked, suppresses this
@@ -359,7 +367,11 @@ pub async fn rebase_for_ci_failure_merge(
                 candidate,
                 probe,
                 &attempt,
-                use_small_agent_profile,
+                ConflictRevisionSpawnOptions {
+                    use_small_agent_profile,
+                    colliding_pr: None,
+                    live_worker_notifier: None,
+                },
             )
             .await;
             if !spawned {
@@ -437,6 +449,12 @@ pub enum ConflictRemediationMode<'a> {
 /// arm a conflict on a PR nobody has asked to merge is recorded in the
 /// ledger and this returns without resolving anything; see
 /// [`crate::conflict_deferral`] for when it is held and when it is released.
+pub(crate) struct ConflictDetectOptions<'a> {
+    pub(crate) remediation: ConflictRemediationMode<'a>,
+    pub(crate) deferral: ConflictDeferralArm,
+    pub(crate) live_worker_notifier: Option<&'a dyn LiveWorkerNotifier>,
+}
+
 pub async fn on_conflict_detected_with(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -446,6 +464,34 @@ pub async fn on_conflict_detected_with(
     probe: &PrLifecycleProbe,
     deferral: ConflictDeferralArm,
 ) -> bool {
+    on_conflict_detected_with_options(
+        work_db,
+        publisher,
+        pr_checker,
+        candidate,
+        probe,
+        ConflictDetectOptions {
+            remediation,
+            deferral,
+            live_worker_notifier: None,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn on_conflict_detected_with_options(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    options: ConflictDetectOptions<'_>,
+) -> bool {
+    let ConflictDetectOptions {
+        remediation,
+        deferral,
+        live_worker_notifier,
+    } = options;
     // Phase 6 #18 / Q7: the unified opt-out gates the entire flow.
     // Check it first so opted-out products never even probe the
     // rebase-attempt table or touch the parent row.
@@ -1345,7 +1391,24 @@ pub async fn on_conflict_detected_with(
             // agent profile instead of the default full-worker one.
             let mut use_small_agent_profile = false;
             let mut mechanical_rungs_unavailable = false;
-            if let ConflictRemediationMode::Deferred(queue) = remediation {
+            // A running normal revision must learn about the conflict before
+            // the ladder defers for its live writer. Absorb through the shared
+            // spawn path below, without attempting a rebase under that worker.
+            // Without a notifier, retain the ladder's live-writer deferral:
+            // an uninformed worker cannot take responsibility for new work.
+            let live_absorbing_writer = live_worker_notifier.is_some()
+                && work_db
+                    .absorbable_revision_for_work_item(&candidate.work_item_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|id| work_db.live_writer_execution_id(&id).ok().flatten().is_some());
+            if live_absorbing_writer {
+                tracing::info!(
+                    work_item_id = %candidate.work_item_id,
+                    attempt_id = %a.id,
+                    "conflict_watch: handing conflict to the running revision before mechanical remediation",
+                );
+            } else if let ConflictRemediationMode::Deferred(queue) = remediation {
                 // Detect-and-publish only. The attempt row above is the
                 // durable "conflict observed, remediation needed" record;
                 // the ladder (and the worker-revision spawn it falls
@@ -1507,9 +1570,10 @@ pub async fn on_conflict_detected_with(
                     "conflict_ladder_mechanical_rebase feature flag is off; ladder (rungs 0/1) never attempted",
                 );
             }
-            // Fresh attempt — try to spawn a revision, unless the ladder
-            // itself was unavailable this tick (rung-1 lease failure): in
-            // that case spawn nothing and leave the attempt `pending` for
+            // Fresh attempt — try to spawn a revision (or hand off to an
+            // existing pending/running revision on the same PR), unless the
+            // ladder itself was unavailable this tick (rung-1 lease failure):
+            // in that case spawn nothing and leave the attempt `pending` for
             // the next tick's retry (see the match arm above).
             if !mechanical_rungs_unavailable {
                 let spawned = maybe_spawn_conflict_revision(
@@ -1522,10 +1586,11 @@ pub async fn on_conflict_detected_with(
                     ConflictRevisionSpawnOptions {
                         use_small_agent_profile,
                         colliding_pr: None,
+                        live_worker_notifier,
                     },
                 )
                 .await
-                .spawned();
+                .has_fix_vehicle();
                 if spawned {
                     minted_revision = true;
                     task_unblocked_for_revision =
@@ -1780,6 +1845,12 @@ fn close_superseded_moot_revision(work_db: &WorkDb, work_item_id: &str, revision
     let Some(revision_task_id) = revision_task_id else {
         return;
     };
+    if let Ok(crate::work::WorkItem::Task(rev) | crate::work::WorkItem::Chore(rev)) =
+        work_db.get_work_item(revision_task_id)
+        && !crate::work::is_moot_revision_kind(&rev.created_via)
+    {
+        return;
+    }
     let archival_reason = format!("{reason} (work_item_id={work_item_id}, revision_task_id={revision_task_id})");
     match work_db.close_moot_revision_task(
         revision_task_id,
@@ -2021,9 +2092,10 @@ async fn take_over_foreign_ci_block(
 /// `conflict_revision_in_flight`), so a deferred remediation lands the
 /// parent in exactly the state an inline one would have.
 #[derive(Clone, Copy)]
-struct ConflictRevisionSpawnOptions {
-    use_small_agent_profile: bool,
-    colliding_pr: Option<u64>,
+pub(crate) struct ConflictRevisionSpawnOptions<'a> {
+    pub(crate) use_small_agent_profile: bool,
+    pub(crate) colliding_pr: Option<u64>,
+    pub(crate) live_worker_notifier: Option<&'a dyn LiveWorkerNotifier>,
 }
 
 pub(crate) async fn spawn_conflict_revision_after_ladder(
@@ -2033,22 +2105,11 @@ pub(crate) async fn spawn_conflict_revision_after_ladder(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     attempt: &crate::work::ConflictResolution,
-    use_small_agent_profile: bool,
+    options: ConflictRevisionSpawnOptions<'_>,
 ) -> bool {
-    spawn_conflict_revision_inner(
-        work_db,
-        publisher,
-        pr_checker,
-        candidate,
-        probe,
-        attempt,
-        ConflictRevisionSpawnOptions {
-            use_small_agent_profile,
-            colliding_pr: None,
-        },
-    )
-    .await
-    .spawned()
+    spawn_conflict_revision_inner(work_db, publisher, pr_checker, candidate, probe, attempt, options)
+        .await
+        .has_fix_vehicle()
 }
 
 /// Queue-eviction counterpart of [`spawn_conflict_revision_after_ladder`],
@@ -2061,30 +2122,21 @@ pub(crate) async fn spawn_conflict_revision_for_queue_eviction(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     attempt: &crate::work::ConflictResolution,
-    colliding_pr: Option<u64>,
+    options: ConflictRevisionSpawnOptions<'_>,
 ) -> ConflictSpawn {
-    spawn_conflict_revision_inner(
-        work_db,
-        publisher,
-        pr_checker,
-        candidate,
-        probe,
-        attempt,
-        ConflictRevisionSpawnOptions {
-            use_small_agent_profile: false,
-            colliding_pr,
-        },
-    )
-    .await
+    spawn_conflict_revision_inner(work_db, publisher, pr_checker, candidate, probe, attempt, options).await
 }
 
 /// How an attempt to create a conflict revision ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConflictSpawn {
-    /// The revision exists and is stamped on the attempt.
+    /// A dedicated conflict-only revision was created and stamped on the attempt.
     Spawned,
+    /// An existing pending or running revision on the same PR absorbed the
+    /// conflict resolution; its id was stamped on the attempt.
+    Absorbed { revision_task_id: String },
     /// Nothing was created and nothing was refused: the attempt is gone or
-    /// finished, or a live revision already covers the PR.
+    /// finished, or a live conflict revision already covers the PR.
     Deferred,
     /// Creation failed for a reason that can clear on its own (a database
     /// error, a failed PR-state probe). The attempt was abandoned with
@@ -2097,8 +2149,8 @@ pub(crate) enum ConflictSpawn {
 }
 
 impl ConflictSpawn {
-    fn spawned(&self) -> bool {
-        matches!(self, Self::Spawned)
+    fn has_fix_vehicle(&self) -> bool {
+        matches!(self, Self::Spawned | Self::Absorbed { .. })
     }
 }
 
@@ -2116,7 +2168,7 @@ async fn spawn_conflict_revision_inner(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     attempt: &crate::work::ConflictResolution,
-    options: ConflictRevisionSpawnOptions,
+    options: ConflictRevisionSpawnOptions<'_>,
 ) -> ConflictSpawn {
     let Ok(Some(attempt)) = work_db.get_conflict_resolution(&attempt.id) else {
         return ConflictSpawn::Deferred;
@@ -2126,7 +2178,7 @@ async fn spawn_conflict_revision_inner(
     }
     let outcome =
         maybe_spawn_conflict_revision(work_db, publisher, pr_checker, candidate, probe, &attempt, options).await;
-    if outcome.spawned()
+    if outcome.has_fix_vehicle()
         && blocking_signal::unblock_for_revision(work_db, SignalKind::MergeConflict, candidate, &attempt.id)
     {
         publisher
@@ -2175,6 +2227,39 @@ async fn spawn_conflict_revision_inner(
 /// The attempt is stamped `resolved_by_rung = 2` up front so a later
 /// default-to-rung-3 stamp is a no-op. `false` preserves today's behaviour
 /// (the full-worker rung 3 path) unchanged.
+fn format_mid_run_conflict_notice(
+    work_db: &WorkDb,
+    absorbing_revision_id: &str,
+    attempt: &crate::work::ConflictResolution,
+) -> String {
+    let base_branch = if attempt.base_branch.trim().is_empty() {
+        "main"
+    } else {
+        attempt.base_branch.trim()
+    };
+    let files = work_db
+        .revision_conflicting_files(absorbing_revision_id)
+        .unwrap_or_default();
+    let files = if files.is_empty() {
+        "The engine has no conflicting-file list; obtain it from the rebase.".to_owned()
+    } else {
+        format!("Previously diagnosed conflicting files: {}.", files.join(", "))
+    };
+    let pr_flag = if attempt.pr_number > 0 {
+        format!("--pr {}", attempt.pr_number)
+    } else {
+        "--pr <bound-pr-number>".to_owned()
+    };
+    format!(
+        "[merge-conflict] This PR now conflicts with `{base_branch}`, and this revision absorbs resolving \
+         that conflict (no separate conflict-only revision will run). {files} Before pushing or declaring \
+         done, rebase onto `{base_branch}` via `\"$CUBE_BIN\" workspace local-rebase {pr_flag} --json`, \
+         resolve every conflicted commit from the base upward (integrating both sides), re-run validation, \
+         push with `\"$CUBE_BIN\" pr update`, and verify GitHub reports `MERGEABLE`. Delivery will fail if \
+         the pushed head still conflicts."
+    )
+}
+
 async fn maybe_spawn_conflict_revision(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -2182,11 +2267,12 @@ async fn maybe_spawn_conflict_revision(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     attempt: &crate::work::ConflictResolution,
-    options: ConflictRevisionSpawnOptions,
+    options: ConflictRevisionSpawnOptions<'_>,
 ) -> ConflictSpawn {
     let ConflictRevisionSpawnOptions {
         use_small_agent_profile,
         colliding_pr,
+        live_worker_notifier,
     } = options;
     let tier = if use_small_agent_profile {
         "small_agent"
@@ -2212,6 +2298,89 @@ async fn maybe_spawn_conflict_revision(
             "a conflict revision is already live, or its absence could not be verified",
         );
         return ConflictSpawn::Deferred;
+    }
+    match work_db.absorbable_revision_for_work_item(&candidate.work_item_id) {
+        Ok(Some(absorbing_revision_id)) => {
+            match work_db.set_conflict_resolution_revision_task_id(&attempt.id, &absorbing_revision_id) {
+                Ok(Some(_)) => {
+                    // Pending absorbing revisions receive `revision_conflict_notice`
+                    // at dispatch prompt composition. If a writer is already running
+                    // (`claimed`/`running`/`waiting_human`), deliver a non-interrupting
+                    // mid-run `[merge-conflict]` notice through the live-worker probe
+                    // channel so the worker can rebase before declaring delivery. If
+                    // the worker still finishes without resolving the conflict, the
+                    // completion gate (`conflict_delivery_gate.rs`) fails the
+                    // execution and a dedicated conflict revision takes over on the
+                    // next sweep.
+                    if let Some(notifier) = live_worker_notifier
+                        && let Ok(Some(running_exec_id)) = work_db.live_writer_execution_id(&absorbing_revision_id)
+                    {
+                        let notice = format_mid_run_conflict_notice(work_db, &absorbing_revision_id, attempt);
+                        notifier.notify_live_worker(&running_exec_id, notice).await;
+                    }
+                    conflict_ladder::record_tier(
+                        work_db,
+                        attempt,
+                        tier,
+                        "deferred",
+                        &format!("existing revision {absorbing_revision_id} on this PR absorbs conflict resolution"),
+                    );
+                    tracing::info!(
+                        work_item_id = %candidate.work_item_id,
+                        pr_url = %candidate.pr_url,
+                        attempt_id = %attempt.id,
+                        absorbing_revision_id = %absorbing_revision_id,
+                        "conflict_watch: existing pending/running revision on PR absorbs merge conflict; \
+                         not spawning a separate conflict revision",
+                    );
+                    return ConflictSpawn::Absorbed {
+                        revision_task_id: absorbing_revision_id,
+                    };
+                }
+                Ok(None) => {
+                    tracing::warn!(
+                        attempt_id = %attempt.id,
+                        revision_task_id = %absorbing_revision_id,
+                        "conflict_watch: attempt row vanished or became terminal before absorbing \
+                         revision_task_id could be stamped",
+                    );
+                    conflict_ladder::record_tier(
+                        work_db,
+                        attempt,
+                        tier,
+                        "deferred",
+                        &format!("attempt vanished before absorbing revision {absorbing_revision_id} could be linked"),
+                    );
+                    return ConflictSpawn::Deferred;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        attempt_id = %attempt.id,
+                        revision_task_id = %absorbing_revision_id,
+                        ?err,
+                        "conflict_watch: failed to stamp absorbing revision_task_id",
+                    );
+                    conflict_ladder::record_tier(
+                        work_db,
+                        attempt,
+                        tier,
+                        "deferred",
+                        &format!("failed to stamp absorbing revision {absorbing_revision_id}: {err}"),
+                    );
+                    return ConflictSpawn::Transient;
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                attempt_id = %attempt.id,
+                ?err,
+                "conflict_watch: failed to check for an absorbable revision; falling through to spawn",
+            );
+        }
     }
     let base_branch = probe
         .base_ref_name
@@ -2424,7 +2593,9 @@ pub async fn on_resolved(
 }
 
 mod queue_eviction;
+#[cfg(test)]
 pub(crate) use queue_eviction::on_queue_conflict_eviction;
+pub(crate) use queue_eviction::on_queue_conflict_eviction_with_notifier;
 
 #[cfg(test)]
 #[path = "conflict_watch_tests/mod.rs"]

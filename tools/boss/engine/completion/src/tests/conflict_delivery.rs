@@ -634,6 +634,14 @@ async fn conflict_revision_declared_blocked_stops_attempt_immediately_on_repeat(
     // same base + head with the same declared blocker.
     db.abandon_conflict_resolution_for_supersede(&attempt_1, "superseded_stale_head")
         .unwrap();
+    db.close_moot_revision_task(
+        &revision_1,
+        crate::work::ArchiveProvenance::new(
+            crate::work::ARCHIVE_MECHANISM_CONFLICT_WATCH_SUPERSESSION,
+            "superseded by a fresh merge-conflict detection cycle",
+        ),
+    )
+    .unwrap();
     let attempt_2 = db
         .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
             product_id: product_id.clone(),

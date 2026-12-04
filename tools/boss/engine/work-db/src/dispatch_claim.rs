@@ -9,7 +9,7 @@ pub(crate) fn claim_execution_in_tx(
     if let Some(execution) = query_execution(conn, execution_id)?
         && execution.status == ExecutionStatus::Ready
         && execution.kind == ExecutionKind::RevisionImplementation
-        && !super::revision_sequencing::queued_behind_conflict_fixes(conn, &execution.work_item_id)?.is_empty()
+        && !super::revision_sequencing::queued_behind_progression_rebases(conn, &execution.work_item_id)?.is_empty()
         && let Some(demoted) = update_execution_status(conn, execution_id, ExecutionStatus::WaitingDependency)?
     {
         stage_execution_status_changed(pending, &demoted);

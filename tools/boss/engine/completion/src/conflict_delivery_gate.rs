@@ -106,7 +106,11 @@ impl WorkerCompletionHandler {
             format!("Known conflicting files: {}.", files.join(", "))
         };
         let detail = format!(
-            "A mergeable revision was not delivered to {pr_url}: {reason}. A changed local or remote head alone does not prove the conflict is resolved. {files}"
+            "A mergeable revision was not delivered to {pr_url}: {reason}. A changed local or remote head alone does \
+             not prove the conflict is resolved. {files} Rebase onto the PR's base branch via \
+             `\"$CUBE_BIN\" workspace local-rebase --pr <bound-pr-number> --json`, resolve every conflicted commit \
+             from the base upward (integrating both sides), re-run validation, push with `\"$CUBE_BIN\" pr update`, \
+             and verify GitHub reports `MERGEABLE` before declaring done."
         );
         if !self
             .finalize_worker_failure(execution, &detail, WorkerFailureBasis::DeliveredWithoutPr)
@@ -121,8 +125,21 @@ impl WorkerCompletionHandler {
         let WorkItem::Task(task) = self.work_db.get_work_item(revision_id).ok()? else {
             return None;
         };
-        let attempt_id = task.created_via.strip_prefix(CREATED_VIA_MERGE_CONFLICT_PREFIX)?;
-        let attempt = self.work_db.get_conflict_resolution(attempt_id).ok().flatten()?;
+        let attempt = match task.created_via.strip_prefix(CREATED_VIA_MERGE_CONFLICT_PREFIX) {
+            Some(attempt_id) if !attempt_id.is_empty() => {
+                self.work_db.get_conflict_resolution(attempt_id).ok().flatten()?
+            }
+            _ => {
+                let parent_id = task
+                    .parent_task_id
+                    .or_else(|| self.work_db.get_revision_chain_root_task_id(&task.id))?;
+                self.work_db
+                    .active_conflict_resolution_for_work_item(&parent_id)
+                    .ok()
+                    .flatten()
+                    .filter(|a| a.revision_task_id.as_deref() == Some(revision_id))?
+            }
+        };
         (attempt.event_source == crate::work::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION).then_some(attempt)
     }
 }

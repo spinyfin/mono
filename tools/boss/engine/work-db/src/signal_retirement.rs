@@ -41,6 +41,9 @@ fn close_revision(conn: &Connection, pending: &mut PendingEvents, id: &str, acto
     let Some(rev) = query_task(conn, id)? else {
         return Ok(());
     };
+    if !crate::chain_helpers::is_moot_revision_kind(&rev.created_via) {
+        return Ok(());
+    }
     crate::conflict_res::close_moot_revision_task_in_tx(
         conn,
         pending,
@@ -160,9 +163,12 @@ pub(crate) fn clear_resolved_signal_in_tx(
             && matches!(a.status.as_str(), "pending" | "running")
     }) {
         let concluded = match attempt.revision_task_id.as_deref() {
-            Some(id) => {
-                query_task(conn, id)?.is_some_and(|t| matches!(t.status, TaskStatus::InReview | TaskStatus::Done))
-            }
+            Some(id) => match query_task(conn, id)? {
+                Some(t) if matches!(t.status, TaskStatus::InReview | TaskStatus::Done) => {
+                    !crate::conflict_res::has_active_or_queued_writer_execution_on(conn, id, &t.created_via)?
+                }
+                _ => false,
+            },
             None => false,
         };
         if !concluded {
