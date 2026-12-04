@@ -70,6 +70,7 @@ pub(crate) fn refresh_execution_driver_decision_conn(
                         &execution.work_item_id,
                         &DriverDecision::allocation_wait(slot_wait.split),
                         &now_string(),
+                        &[],
                     )?;
                 }
                 if let Some(refused) = err.downcast_ref::<DriverAllocationRefused>() {

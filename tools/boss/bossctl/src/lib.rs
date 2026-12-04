@@ -509,17 +509,8 @@ enum DispatchAction {
     },
     /// Show or override per-driver short-window concurrency pacing caps.
     Pacing {
-        /// Optional driver slug (`grok`, `claude`, `codex`, `agy`) to inspect or override.
-        driver: Option<String>,
-        /// Override the concurrent worker cap for `<DRIVER>` (`>= 1`).
-        #[arg(long, value_name = "MAX_WORKERS", requires = "driver", conflicts_with_all = ["disable", "auto"])]
-        cap: Option<usize>,
-        /// Disable short-window concurrency pacing for `<DRIVER>`.
-        #[arg(long, requires = "driver", conflicts_with_all = ["cap", "auto"])]
-        disable: bool,
-        /// Restore automatic short-window concurrency pacing for `<DRIVER>`.
-        #[arg(long, requires = "driver", conflicts_with_all = ["cap", "disable"])]
-        auto: bool,
+        #[command(flatten)]
+        args: traffic_split::PacingArgs,
     },
     /// Items without live work, grouped by the reason they are waiting.
     Stuck {
@@ -1607,26 +1598,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             .await
         }
         Command::Dispatch {
-            action:
-                DispatchAction::Pacing {
-                    driver,
-                    cap,
-                    disable,
-                    auto,
-                },
-        } => {
-            traffic_split::run_pacing(
-                &cli.socket_path,
-                cli.json,
-                traffic_split::PacingArgs {
-                    driver,
-                    cap,
-                    disable,
-                    auto,
-                },
-            )
-            .await
-        }
+            action: DispatchAction::Pacing { args },
+        } => traffic_split::run_pacing(&cli.socket_path, cli.json, args).await,
         Command::Flags { action } => flags::run(&cli.socket_path, cli.json, action).await,
         Command::Automation {
             action: AutomationAction::Pause { reason },
