@@ -919,6 +919,7 @@ impl WorkDb {
             crate::prerequisite_edge_resolution::queue_after_edge(&tx, &work_item_id, &record.question)?;
         }
         let mut attentions = Vec::new();
+        let mut preserved_attentions = Vec::new();
         if !auto_applied && edge_answer.is_none() {
             if let Some(question) = auto_split {
                 let proposal_id: String = tx.query_row(
@@ -926,7 +927,15 @@ impl WorkDb {
                     [execution_id],
                     |row| row.get(0),
                 )?;
-                insert_question_with_liveness(&tx, execution_id, &proposal_id, question, None, None)?;
+                insert_question_with_liveness_collecting(
+                    &tx,
+                    execution_id,
+                    &proposal_id,
+                    question,
+                    None,
+                    None,
+                    &mut preserved_attentions,
+                )?;
             }
             let pending_gatekeeper = crate::gatekeeper::execution_has_pending_gatekeeper_question(&tx, execution_id)?;
             let active_unparkable = crate::gatekeeper::execution_has_active_unparkable_event(&tx, execution_id)?;
@@ -963,7 +972,16 @@ impl WorkDb {
                         task.deleted_at.is_none() && matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
                     })
                     && matches!(
-                        crate::gatekeeper::ingress_declared_blocked_in_tx(&tx, execution_id, &work_item_id, trimmed)?,
+                        crate::gatekeeper::ingress_declared_blocked_in_tx(
+                            &tx,
+                            execution_id,
+                            &work_item_id,
+                            trimmed,
+                            &mut crate::gatekeeper::GatekeeperTxSinks {
+                                pending: &mut pending,
+                                preserved_attentions: &mut preserved_attentions,
+                            },
+                        )?,
                         crate::gatekeeper::GatekeeperIngressOutcome::Queued { .. }
                     )
                 {
@@ -979,6 +997,7 @@ impl WorkDb {
                     blocked_reason_override,
                 )?;
             }
+            attentions.extend(preserved_attentions);
 
             if question.is_some()
                 && !active_unparkable
@@ -2602,13 +2621,18 @@ pub(super) enum QuestionInsertOutcome {
     Opened(String),
     /// The item was linked to an existing open canonical question with this id.
     Linked(String),
-    /// The item could not park on the question. Carries the id of the withdrawn
-    /// audit row when the task exists, so callers need no follow-up lookup.
-    NotParkable(Option<String>),
+    /// The item could not park on the question.
+    NotParkable,
+}
+
+pub(super) struct LinkedCanonicalQuestion {
+    pub canonical_id: String,
+    pub preserved_attentions: Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
 }
 
 /// Link `question` onto an existing open canonical question when the item can
-/// park and a matching one exists. Returns the canonical id when linked.
+/// park and a matching one exists. Returns the canonical id and any preserved
+/// fallback attentions when linked.
 pub(super) fn try_link_to_canonical_question(
     conn: &Connection,
     task: &Task,
@@ -2617,7 +2641,7 @@ pub(super) fn try_link_to_canonical_question(
     proposal_id: &str,
     question: &OperatorQuestion,
     dedup_payload: &serde_json::Value,
-) -> Result<Option<String>> {
+) -> Result<Option<LinkedCanonicalQuestion>> {
     if !parkable {
         return Ok(None);
     }
@@ -2625,7 +2649,7 @@ pub(super) fn try_link_to_canonical_question(
     else {
         return Ok(None);
     };
-    crate::question_dedup::link_to_existing_question(
+    let (_link_id, preserved_attentions) = crate::question_dedup::link_to_existing_question(
         conn,
         &canonical_id,
         &task.id,
@@ -2633,7 +2657,10 @@ pub(super) fn try_link_to_canonical_question(
         proposal_id,
         question,
     )?;
-    Ok(Some(canonical_id))
+    Ok(Some(LinkedCanonicalQuestion {
+        canonical_id,
+        preserved_attentions,
+    }))
 }
 
 /// Persist the pre-transaction observation, rechecking durable eligibility.
@@ -2651,6 +2678,30 @@ pub(super) fn insert_question_with_liveness(
     worker: Option<&super::stuck_report::QuestionWorkerObservation>,
     dedup_payload: Option<&serde_json::Value>,
 ) -> Result<QuestionInsertOutcome> {
+    let mut ignored = Vec::new();
+    insert_question_with_liveness_collecting(
+        conn,
+        execution_id,
+        proposal_id,
+        question,
+        worker,
+        dedup_payload,
+        &mut ignored,
+    )
+}
+
+/// Same as [`insert_question_with_liveness`], appending any fallback attentions
+/// created while clearing a lingering `pending_gatekeeper` row to
+/// `preserved_attentions` for post-commit `AttentionCreated` publication.
+pub(super) fn insert_question_with_liveness_collecting(
+    conn: &Connection,
+    execution_id: &str,
+    proposal_id: &str,
+    question: &OperatorQuestion,
+    worker: Option<&super::stuck_report::QuestionWorkerObservation>,
+    dedup_payload: Option<&serde_json::Value>,
+    preserved_attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
+) -> Result<QuestionInsertOutcome> {
     question
         .answer_type
         .validate_for_creation()
@@ -2662,19 +2713,20 @@ pub(super) fn insert_question_with_liveness(
     // surface where this decision can be answered. The row is `open` only when
     // the item can actually park on it (see `record_worker_failure_or_question`).
     let Some(task) = query_task(conn, &execution.work_item_id)? else {
-        return Ok(QuestionInsertOutcome::NotParkable(None));
+        return Ok(QuestionInsertOutcome::NotParkable);
     };
     // Open only when the item can actually park on the question. Shared with
     // over-limit auto-split so a helper execution cannot wipe a domain hold.
     let parkable = question_parkable(&task, execution.kind);
     if let Some(payload) = dedup_payload
-        && let Some(canonical_id) =
+        && let Some(linked) =
             try_link_to_canonical_question(conn, &task, parkable, execution_id, proposal_id, question, payload)?
     {
-        return Ok(QuestionInsertOutcome::Linked(canonical_id));
+        preserved_attentions.extend(linked.preserved_attentions);
+        return Ok(QuestionInsertOutcome::Linked(linked.canonical_id));
     }
     let question_id = next_id("oq");
-    insert_question_row(
+    let preserved = insert_question_row(
         conn,
         &task,
         (execution_id, proposal_id, &question_id),
@@ -2682,10 +2734,11 @@ pub(super) fn insert_question_with_liveness(
         worker,
         (if parkable { "open" } else { "withdrawn" }, None),
     )?;
+    preserved_attentions.extend(preserved);
     Ok(if parkable {
         QuestionInsertOutcome::Opened(question_id)
     } else {
-        QuestionInsertOutcome::NotParkable(Some(question_id))
+        QuestionInsertOutcome::NotParkable
     })
 }
 
@@ -2697,7 +2750,7 @@ pub(super) fn insert_question_row(
     question: &OperatorQuestion,
     worker: Option<&super::stuck_report::QuestionWorkerObservation>,
     routing: (&str, Option<&str>),
-) -> Result<()> {
+) -> Result<Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>> {
     let stuck_classification = if task.blocked_reason.is_some() || task.dispatch_failed_reason.is_some() {
         let durable = super::stuck_report::classification(conn, task, None)?;
         if let Some(worker) = worker
@@ -2711,9 +2764,11 @@ pub(super) fn insert_question_row(
         "S8_operator_question".to_owned()
     };
     let now = now_string();
-    if routing.0 == "open" {
-        crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(conn, &task.id, Some(ids.0), &now)?;
-    }
+    let preserved = if routing.0 == "open" {
+        crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(conn, &task.id, Some(ids.0), &now)?
+    } else {
+        Vec::new()
+    };
     let question_json = serde_json::to_string(question)?;
     conn.execute(
         "INSERT INTO operator_questions
@@ -2732,7 +2787,7 @@ pub(super) fn insert_question_row(
             routing.1,
         ],
     )?;
-    Ok(())
+    Ok(preserved)
 }
 
 pub(super) use crate::mappers::{OPERATOR_QUESTION_RECORD_SELECT, map_question};

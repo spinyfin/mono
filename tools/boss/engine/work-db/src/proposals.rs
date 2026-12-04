@@ -51,7 +51,8 @@ pub struct SubmitWorkerProposalInput<'a> {
 }
 
 /// What [`WorkDb::submit_worker_proposal`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct SubmitWorkerProposalOutcome {
     pub proposal: WorkerProposal,
     /// `true` when an identical submission already existed and this call
@@ -83,6 +84,12 @@ pub struct SubmitWorkerProposalOutcome {
     /// retirement handler after this transaction commits. `None` on replay
     /// and on every other kind.
     pub signal_retirement: Option<super::SignalRetirement>,
+    /// Fallback worker-question attentions created while superseding another
+    /// execution's active gatekeeper evaluation in this transaction. Threaded
+    /// out so `app::proposals::handle_submit_proposal` publishes
+    /// `FrontendEvent::AttentionCreated` only after the transaction commits.
+    #[builder(default)]
+    pub preserved_attentions: Vec<(Attention, AttentionGroup)>,
 }
 
 /// Feature flags threaded from the engine into synchronous proposal apply.
@@ -443,10 +450,12 @@ impl WorkDb {
             post_commit_audit_line,
             staged_followup,
             review_batch_quorum_outcome,
+            preserved_attentions,
         ) = {
             let mut conn = self.connect()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut pending = PendingEvents::new();
+            let mut preserved_attentions = Vec::new();
 
             if let Some(existing) = find_by_idempotency_key(&tx, input.execution_id, input.idempotency_key)? {
                 // The key matched, but the row it found is a different `kind` —
@@ -465,6 +474,7 @@ impl WorkDb {
                     staged_followup: None,
                     review_batch_quorum_outcome: None,
                     signal_retirement: None,
+                    preserved_attentions: Vec::new(),
                 }));
             }
 
@@ -513,6 +523,7 @@ impl WorkDb {
                         question_worker: question_worker.as_ref(),
                         pr_created_proposals_seam_enabled: flags.pr_created_proposals_seam,
                         background_coordinator_enabled: flags.background_coordinator,
+                        preserved_attentions: &mut preserved_attentions,
                     },
                 )?),
                 ProposalApplyPolicy::Gated => None,
@@ -618,6 +629,7 @@ impl WorkDb {
                 post_commit_audit_line,
                 staged_followup,
                 review_batch_quorum_outcome,
+                preserved_attentions,
             )
         };
 
@@ -651,6 +663,7 @@ impl WorkDb {
             staged_followup,
             review_batch_quorum_outcome,
             signal_retirement: None,
+            preserved_attentions,
         }))
     }
 

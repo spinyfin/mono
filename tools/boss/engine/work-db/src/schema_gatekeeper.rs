@@ -77,6 +77,7 @@ CREATE VIEW open_operator_questions AS
                             'origin', CASE ge.disposition
                                 WHEN 'forwarded' THEN 'rewritten'
                                 WHEN 'raised_card' THEN 'raised_by_coordinator'
+                                WHEN 'superseded_by_newer_event' THEN 'superseded_by_newer_event'
                                 WHEN 'passthrough_unavailable' THEN 'passthrough_unavailable'
                                 WHEN 'passthrough_timeout' THEN 'passthrough_timeout'
                                 WHEN 'passthrough_loop_cap' THEN 'passthrough_loop_cap'
@@ -317,127 +318,11 @@ pub(super) fn migrate_preserve_questions(conn: &Connection) -> Result<()> {
          END;"
     );
     conn.execute_batch(&triggers_sql)?;
+    conn.execute_batch(OPEN_OPERATOR_QUESTIONS_VIEW_SQL)?;
 
     if table_exists(conn, "operator_question_links")? {
-        conn.execute_batch(
-            "DROP TRIGGER IF EXISTS operator_question_links_canonical_withdrawn;
-             CREATE TRIGGER operator_question_links_canonical_withdrawn
-             AFTER UPDATE OF status ON operator_questions
-             WHEN OLD.status = 'open'
-               AND NEW.status = 'withdrawn'
-               AND COALESCE(NEW.withdrawn_reason, '') != 'dismissed'
-             BEGIN
-                 UPDATE operator_question_links
-                 SET status = 'withdrawn',
-                     withdrawn_reason = 'canonical_withdrawn',
-                     resolved_at = strftime('%s', 'now')
-                 WHERE canonical_question_id = NEW.id
-                   AND status = 'open'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM tasks t
-                       WHERE t.id = operator_question_links.work_item_id
-                         AND t.deleted_at IS NULL
-                         AND t.status NOT IN ('done', 'archived')
-                   );
-
-                 INSERT INTO operator_questions
-                     (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
-                 SELECT
-                     'oq_prom_' || l.id,
-                     l.work_item_id,
-                     l.execution_id,
-                     l.proposal_id,
-                     COALESCE(l.question_json, NEW.question_json),
-                     'open',
-                     NULL,
-                     l.created_at,
-                     NEW.stuck_classification
-                 FROM operator_question_links l
-                 WHERE l.canonical_question_id = NEW.id
-                   AND l.status = 'open'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM operator_questions q2
-                       WHERE q2.work_item_id = l.work_item_id
-                         AND q2.status IN ('open', 'pending_gatekeeper')
-                   )
-                 ORDER BY l.created_at ASC, l.id ASC
-                 LIMIT 1;
-
-                 UPDATE operator_question_links
-                 SET status = 'withdrawn',
-                     withdrawn_reason = 'promoted_to_canonical',
-                     resolved_at = strftime('%s', 'now')
-                 WHERE canonical_question_id = NEW.id
-                   AND status = 'open'
-                   AND EXISTS (
-                       SELECT 1 FROM operator_questions q
-                       WHERE q.id = 'oq_prom_' || operator_question_links.id
-                   );
-
-                 UPDATE operator_question_links
-                 SET canonical_question_id = (
-                     SELECT q.id FROM operator_questions q
-                     JOIN operator_question_links pl ON q.id = 'oq_prom_' || pl.id
-                     WHERE pl.canonical_question_id = NEW.id
-                       AND pl.withdrawn_reason = 'promoted_to_canonical'
-                       AND q.status = 'open'
-                     ORDER BY pl.created_at ASC, pl.id ASC
-                     LIMIT 1
-                 )
-                 WHERE canonical_question_id = NEW.id
-                   AND status = 'open'
-                   AND EXISTS (
-                       SELECT 1 FROM operator_questions q
-                       JOIN operator_question_links pl ON q.id = 'oq_prom_' || pl.id
-                       WHERE pl.canonical_question_id = NEW.id
-                         AND pl.withdrawn_reason = 'promoted_to_canonical'
-                         AND q.status = 'open'
-                   );
-
-                 UPDATE tasks
-                 SET blocked_detail = (
-                     SELECT json_extract(q.question_json, '$.text')
-                     FROM operator_questions q
-                     WHERE q.work_item_id = tasks.id AND q.status = 'open'
-                     ORDER BY q.created_at DESC, q.id DESC
-                     LIMIT 1
-                 )
-                 WHERE status = 'blocked'
-                   AND blocked_reason = 'awaiting_operator_answer'
-                   AND id IN (
-                       SELECT pl.work_item_id FROM operator_question_links pl
-                       WHERE pl.canonical_question_id = NEW.id
-                         AND pl.withdrawn_reason = 'promoted_to_canonical'
-                   );
-
-                 UPDATE tasks
-                 SET blocked_detail = (
-                     SELECT 'Waiting on shared question on \"' || COALESCE(NULLIF(TRIM(ct.name), ''), 'another item') || '\": ' || json_extract(q.question_json, '$.text')
-                     FROM operator_question_links l
-                     JOIN operator_questions q ON q.id = l.canonical_question_id
-                     JOIN tasks ct ON ct.id = q.work_item_id
-                     WHERE l.work_item_id = tasks.id AND l.status = 'open' AND q.status = 'open'
-                     ORDER BY l.created_at DESC, l.id DESC
-                     LIMIT 1
-                 )
-                 WHERE status = 'blocked'
-                   AND blocked_reason = 'awaiting_operator_answer'
-                   AND id IN (
-                       SELECT l.work_item_id FROM operator_question_links l
-                       JOIN operator_question_links pl ON l.canonical_question_id = 'oq_prom_' || pl.id
-                       WHERE pl.canonical_question_id = NEW.id
-                         AND pl.withdrawn_reason = 'promoted_to_canonical'
-                         AND l.status = 'open'
-                   );
-
-                 UPDATE operator_question_links
-                 SET status = 'withdrawn',
-                     withdrawn_reason = 'canonical_withdrawn',
-                     resolved_at = strftime('%s', 'now')
-                 WHERE canonical_question_id = NEW.id
-                   AND status = 'open';
-             END;",
-        )?;
+        conn.execute_batch("DROP TRIGGER IF EXISTS operator_question_links_canonical_withdrawn;")?;
+        conn.execute_batch(crate::question_dedup::CANONICAL_WITHDRAWN_TRIGGER_SQL)?;
     }
 
     Ok(())

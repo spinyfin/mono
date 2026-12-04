@@ -536,6 +536,7 @@ pub struct GatekeeperAction {
 pub enum OperatorQuestionProvenanceOrigin {
     Rewritten,
     RaisedByCoordinator,
+    SupersededByNewerEvent,
     PassthroughUnavailable,
     PassthroughTimeout,
     PassthroughLoopCap,
