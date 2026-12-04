@@ -402,3 +402,44 @@ time.sleep(1.5)
     assert!(!stderr.contains("submitted brief was dropped"), "{stderr}");
     assert!(delivered_marker_present(temp.path()));
 }
+
+/// The launcher's own settings-log admission must accept the CLI 1.5.23 line
+/// (`V2Migrated:false`) and still refuse a changed posture or an unverified
+/// field, matching the engine-side check.
+#[test]
+fn launcher_settings_log_compare_is_structural() {
+    let temp = tempfile::tempdir().unwrap();
+    provision(temp.path(), temp.path(), "private sentinel", &crate::ClaudeDriver).unwrap();
+    let script = r#"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("launcher", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+exp = "permissions=&{Allow:[read_file(/a)] Deny:[write_file(/x) write_file(/y)] Ask:[]}, toolPermission=request-review"
+def line(body): return "I1 x.go:98] CLI settings initialized: " + body
+ok = [exp, exp.replace("Ask:[]}", "Ask:[] V2Migrated:false}")]
+bad = [
+    exp.replace("Ask:[]}", "Ask:[] V2Migrated:true}"),
+    exp.replace("Ask:[]}", "Ask:[] Other:false}"),
+    exp.replace("Ask:[]}", "Ask:[] V2Migrated:false V2Migrated:false}"),
+    exp.replace(" write_file(/y)", ""),
+    exp.replace("request-review", "always-proceed"),
+    exp.replace("Ask:[]", "Ask:[command(rm)]"),
+    "permissions=garbled",
+]
+for body in ok:
+    assert m.initialized_mismatch(exp, line(body)) is None, body
+for body in bad:
+    assert m.initialized_mismatch(exp, line(body)), body
+print("ok")
+"#;
+    let output = boss_command_runner::output_blocking_timeout(
+        std::process::Command::new("python3")
+            .arg("-I")
+            .arg("-c")
+            .arg(script)
+            .arg(temp.path().join("initial-prompt.py")),
+        Duration::from_secs(15),
+    )
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
