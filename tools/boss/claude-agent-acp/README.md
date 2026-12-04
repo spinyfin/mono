@@ -1,12 +1,11 @@
 # Bundled Claude ACP adapter
 
-Boss ships `0.110.0-boss.1`, a maintained patch of upstream
+Boss ships `0.110.0-boss.2`, a maintained patch of upstream
 `agentclientprotocol/claude-agent-acp` v0.110.0. Boss maintains this patch
-because no upstream release emits an authoritative launch mode for native
-subagents; see [Native launch contract](#native-launch-contract) below.
+to expose authoritative native subagent launch modes and API retry activity.
 `MODULE.bazel` pins the source archive
 and Bun 1.4.5 with SHA-256 digests. `repositories.bzl` applies
-`native-launch.patch` and downloads runtime dependencies using the exact URLs,
+`native-launch.patch` and `api-retry.patch`, and downloads runtime dependencies using the exact URLs,
 SHA-512 integrity values and nested paths in the pinned upstream npm lockfile.
 It runs no install scripts and excludes optional Claude CLI binaries. Build
 actions have all source/dependency inputs declared and require no downloads.
@@ -55,6 +54,23 @@ overrides `launchMode`. Repeated identical facts produce no extra update.
 The existing `subagent_state_update` remains authoritative for child completion.
 Agent/Task calls remain suppressed in the native route.
 
+## API retry contract
+
+Every SDK `system/api_retry` and legacy CLI `system/api_error` event is
+forwarded immediately as `session/update`. A standard `agent_message_chunk`
+contains fallback text and `_meta["dev.spinyfin.boss/apiRetry"]` holds `message`,
+`retrying`, and (when retrying) `attempt`, `maxRetries`, and `retryDelayMs`.
+The legacy `error.formatted` text is preserved; SDK events without that text
+use the existing provider-error formatter. No client capability, authentication
+error category, or duplicate-event filter suppresses these updates.
+This uses ACP's [metadata extension mechanism](https://agentclientprotocol.com/protocol/v1/extensibility).
+
+Boss consumes this metadata as transient connection state, redacts credentials,
+and shows it below the conversation while a turn is open. Normal message,
+thought, or tool activity clears it, as does turn completion or cancellation.
+A legacy API error without retry fields becomes an error notice in the transcript;
+terminal prompt RPC errors retain their existing error notice and turn boundary.
+
 ## Validation and maintenance
 
 Run through Bazel:
@@ -77,5 +93,10 @@ builds on Linux.
 On upgrade, update the source URL/digest and Bun pins deliberately, rebase the
 patch against upstream, review lockfile dependencies and licenses, update the
 patched version and smoke-test expectation, and rerun the contract and packaging
-tests. Keep `LICENSE` in sync with upstream. Remove the maintained patch only
-once an upstream release provides an equivalent authoritative launch contract.
+tests. Keep `LICENSE` in sync with upstream. Remove each maintained patch only
+once an upstream release provides the equivalent launch or retry contract.
+
+Existing live coordinator processes are adopted across engine restarts. They
+keep their loaded adapter until the session is reset. After updating Boss, choose
+**Reset Coordinator…** to start the patched adapter; new coordinator sessions use
+it automatically.

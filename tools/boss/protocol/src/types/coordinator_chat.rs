@@ -78,6 +78,17 @@ pub struct CoordinatorChatConnectionState {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<CoordinatorChatUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_retry: Option<CoordinatorChatApiRetry>,
+}
+
+/// Latest API retry during an open coordinator turn; cleared on progress or completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorChatApiRetry {
+    pub attempt: u64,
+    pub max_retries: u64,
+    pub retry_delay_ms: u64,
+    pub message: String,
 }
 
 /// Snapshot of a message currently being streamed by the coordinator.

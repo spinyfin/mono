@@ -9,6 +9,9 @@
 //! on journal replay.
 
 mod agents;
+mod api_retry;
+#[cfg(test)]
+mod api_retry_tests;
 
 use std::collections::HashMap;
 use std::io::{self, BufRead};
@@ -403,6 +406,9 @@ impl ConversationReducer {
             Direction::FromAgent => self.handle_from_agent(record, &message, &mut delta),
         }
 
+        if matches!(self.state.phase, CoordinatorChatConnectionPhase::Failed { .. }) {
+            self.state.api_retry = None;
+        }
         self.redactor.redact_connection_state(&mut self.state);
         delta.state_changed = self.state != previous_state;
         delta
@@ -809,6 +815,7 @@ impl ConversationReducer {
     ) {
         self.flush_streams(record.seq, delta);
         self.state.cancel_requested = false;
+        self.state.api_retry = None;
         if let Some(finished) = self.queue_state.queue.on_wire_prompt_finished(id) {
             delta.finished_intent_id = Some(finished.prompt.intent_id);
         }
@@ -858,6 +865,19 @@ impl ConversationReducer {
             return;
         }
         let raw_update = params.get("update").unwrap_or(&Value::Null);
+        if self.handle_api_retry(record, raw_update, delta) {
+            return;
+        }
+        if matches!(
+            raw_update.get("sessionUpdate").and_then(Value::as_str),
+            Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update")
+        ) && raw_update
+            .pointer("/_meta/claudeCode/parentToolUseId")
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            self.state.api_retry = None;
+        }
         match SessionNotification::parse_message("session/update", params) {
             Ok(notification) => self.handle_typed_session_update(record, &notification.update, raw_update, delta),
             Err(_) => self.handle_untyped_session_update(record, raw_update, delta),
@@ -1518,6 +1538,9 @@ impl ConversationReducer {
     }
 
     fn recompute_phase(&mut self) {
+        if !self.has_active_turn() {
+            self.state.api_retry = None;
+        }
         if matches!(self.state.phase, CoordinatorChatConnectionPhase::Failed { .. }) {
             return;
         }

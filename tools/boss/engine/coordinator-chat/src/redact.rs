@@ -174,6 +174,9 @@ impl CredentialRedactor {
         state.agent_version = self.redact_opt_str(state.agent_version.take());
         state.mode = self.redact_opt_str(state.mode.take());
         state.model = self.redact_opt_str(state.model.take());
+        if let Some(retry) = &mut state.api_retry {
+            retry.message = self.redact_str(&retry.message);
+        }
         if let Some(usage) = &mut state.usage {
             usage.model = self.redact_opt_str(usage.model.take());
             usage.cost_currency = self.redact_opt_str(usage.cost_currency.take());

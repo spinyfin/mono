@@ -8,6 +8,8 @@ def _source_impl(ctx):
         type = "tar.gz",
     )
     ctx.patch(ctx.attr.patch, strip = 1)
+    ctx.patch(ctx.attr.retry_patch, strip = 1)
+    ctx.file("src/api-retry.ts", ctx.read(ctx.attr.retry))
     ctx.file("src/native-launch.ts", ctx.read(ctx.attr.launch))
     lock = json.decode(ctx.read("package-lock.json"))
     typecheck_packages = [
@@ -39,6 +41,8 @@ acp_source = repository_rule(
     implementation = _source_impl,
     attrs = {
         "patch": attr.label(mandatory = True),
+        "retry_patch": attr.label(mandatory = True),
+        "retry": attr.label(mandatory = True),
         "launch": attr.label(mandatory = True),
         "build_file": attr.label(mandatory = True),
     },

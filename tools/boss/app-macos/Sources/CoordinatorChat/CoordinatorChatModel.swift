@@ -61,6 +61,7 @@ struct CoordinatorChatConnectionState: Equatable, Sendable {
     let model: String?
     let sessionId: String?
     let usage: CoordinatorChatUsage?
+    var apiRetry: CoordinatorChatApiRetry? = nil
 
     static let initial = CoordinatorChatConnectionState(
         authState: .unknown,
@@ -1470,6 +1471,7 @@ final class CoordinatorChatModel: ObservableObject {
 
     private func resetForNewGeneration(_ newGeneration: String) {
         generation = newGeneration
+        connectionState.apiRetry = nil
         items = []
         permissionAnswers = [:]
         pendingPermissionAnswerRequests = [:]

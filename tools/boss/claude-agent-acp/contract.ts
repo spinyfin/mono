@@ -1,5 +1,6 @@
 // Compiled against the same patched source/dependencies as the shipped adapter.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { NativeSubagentRuntime, type NativeSubagentSession } from "./native-subagents.js";
 import type { AcpSessionNotification } from "./acp-subagents.js";
 import { NATIVE_SUBAGENT_LAUNCH_MODE_CAPABILITY } from "./native-launch.js";
@@ -420,4 +421,89 @@ console.log("PASS: replay uses persisted launch input and keeps missing input un
   console.log(
     "PASS: replaySessionHistory emits persisted launch metadata and keeps missing input unknown",
   );
+}
+
+// Both CLI wire vocabularies must publish each event, without capability gates.
+{
+  const { forwardApiRetry, API_RETRY_META } = await import("./api-retry.js");
+  const events: AcpSessionNotification[] = [];
+  const publish = async (event: AcpSessionNotification) => {
+    events.push(event);
+  };
+  const legacy = {
+    type: "system",
+    subtype: "api_error",
+    error: { formatted: "Connection dropped (ECONNRESET)", isNetworkDown: false },
+    retryInMs: 534,
+    retryAttempt: 3,
+    maxRetries: 10,
+  };
+  assert.equal(await forwardApiRetry("root", legacy, publish), true);
+  assert.deepEqual(events[0], {
+    sessionId: "root",
+    update: {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "\n\nRetrying (3/10): Connection dropped (ECONNRESET)\n\n" },
+      _meta: {
+        [API_RETRY_META]: {
+          message: "Connection dropped (ECONNRESET)",
+          retrying: true,
+          attempt: 3,
+          maxRetries: 10,
+          retryDelayMs: 534,
+        },
+      },
+    },
+  });
+  await forwardApiRetry("root", legacy, publish);
+  assert.equal(events.length, 2, "even identical retries must be forwarded");
+  await forwardApiRetry(
+    "root",
+    {
+      type: "system",
+      subtype: "api_retry",
+      attempt: 1,
+      max_retries: 2,
+      retry_delay_ms: 0,
+      error_status: 401,
+      error: "authentication_failed",
+    },
+    publish,
+  );
+  const modern = events[2].update._meta?.[API_RETRY_META] as Record<string, unknown>;
+  assert.equal(modern.attempt, 1);
+  assert.equal(modern.maxRetries, 2);
+  assert.equal(modern.retryDelayMs, 0);
+  assert.equal(modern.retrying, true);
+  assert.match(String(modern.message), /HTTP 401/);
+  await forwardApiRetry(
+    "root",
+    {
+      type: "system",
+      subtype: "api_error",
+      error: { formatted: "Retries exhausted" },
+    },
+    publish,
+  );
+  assert.deepEqual(events[3].update._meta?.[API_RETRY_META], {
+    message: "Retries exhausted",
+    retrying: false,
+  });
+  assert.equal(await forwardApiRetry("root", { type: "assistant" }, publish), false);
+  assert.equal(events.length, 4);
+  console.log(
+    "PASS: API retries and errors emit standard session updates with structured metadata",
+  );
+}
+
+// Check the patched production loop as well as the forwarding helper above.
+{
+  const patchedAgentSource = readFileSync(process.argv[2], "utf8");
+  assert.match(patchedAgentSource, /import \{ forwardApiRetry \} from "\.\.\/api-retry\.js"/);
+  assert.match(
+    patchedAgentSource,
+    /if \(reported\) await reported;\s*\/\/[^\n]*\n\s*if \(await forwardApiRetry\(\s*params\.sessionId, message,\s*\(notification\) => this\.client\.sessionUpdate\(notification\),\s*\)\) continue;\s*switch \(message\.type\)/,
+    "the SDK loop must forward retries immediately after reporting, before filters and dispatch",
+  );
+  console.log("PASS: patched SDK message loop forwards API retries before filtering and dispatch");
 }

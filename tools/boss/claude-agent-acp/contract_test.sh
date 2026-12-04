@@ -1,3 +1,3 @@
 #!/bin/bash
 set -euo pipefail
-exec "$1"
+exec "$1" "$2"
