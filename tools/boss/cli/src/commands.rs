@@ -1707,6 +1707,22 @@ pub(crate) enum EngineConflictsCommand {
     /// in-review `conflict_watch` path. Best-effort — this never
     /// blocks or reverts your actual work.
     RecordProducer(EngineConflictsRecordProducerArgs),
+    /// Resolve the conflicts your own rebase left, with the same
+    /// deterministic resolvers the engine runs on a conflicted PR: lockfiles
+    /// are regenerated with their own tool (never merged), and insertions
+    /// both sides made at the same spot are both kept. `cube workspace
+    /// local-rebase` runs this for you in a worker session; run it yourself
+    /// after any other rebase that reported conflicts (`jj rebase`, `cube
+    /// workspace rebase`), before resolving anything by hand.
+    ///
+    /// Walks the conflicted commits between `--destination` and the working
+    /// copy from the destination upward, so no commit is left conflicted
+    /// below a resolved one. Files no resolver handles stay conflicted and
+    /// are listed for you to resolve. If a resolver fails, nothing is
+    /// changed and the command exits non-zero. Resolved files are recorded
+    /// for conflict telemetry here: do not record them again with
+    /// `record-producer`.
+    ResolveRebase(EngineConflictsResolveRebaseArgs),
     /// Aggregate `conflict_diagnosis` for one product into a hotspot
     /// report: per-file conflict frequency, per-file-pair co-conflict
     /// frequency, and per-class counts (Layer 0 telemetry).
@@ -1790,6 +1806,30 @@ pub(crate) struct EngineConflictsRecordProducerArgs {
     /// rebase` printed.
     #[arg(long, value_delimiter = ',')]
     pub(crate) files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct EngineConflictsResolveRebaseArgs {
+    /// The revision the branch was rebased onto, as a jj revset, e.g.
+    /// `main@origin` or the `destination` field `cube workspace
+    /// local-rebase --json` printed. Lockfiles are regenerated starting
+    /// from this revision's copy.
+    #[arg(long)]
+    pub(crate) destination: String,
+
+    /// The branch `--destination` is the tip of, e.g. `main`. Recorded with
+    /// the resolution.
+    #[arg(long = "base-branch", default_value = "main")]
+    pub(crate) base_branch: String,
+
+    /// The branch being rebased, for the record. Defaults to this run's
+    /// `boss/<execution id>` branch.
+    #[arg(long = "head-branch")]
+    pub(crate) head_branch: Option<String>,
+
+    /// Workspace to resolve in. Defaults to the current directory.
+    #[arg(long)]
+    pub(crate) workspace: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Args)]

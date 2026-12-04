@@ -13,6 +13,9 @@ use crate::spoke_projection::{get_spoke_applied_write_on, insert_spoke_applied_w
 /// ladder itself is disabled — still falls through to a full worker doing
 /// the whole job by hand.
 pub(crate) const RUNG_FULL_WORKER: i64 = 3;
+/// The deterministic-resolver rung: lockfile regeneration and keep-both
+/// resolution with no agent involved.
+pub(crate) const RUNG_DETERMINISTIC_RESOLVER: i64 = 0;
 
 /// How long a conflict revision that has no execution yet still counts as
 /// queued for its first dispatch.
@@ -1363,7 +1366,15 @@ impl WorkDb {
     /// opened a PR yet — exactly the blind spot named in the design's
     /// evidence ("conflicts a producing worker resolves before
     /// opening its PR").
+    ///
+    /// With `input.deterministic_resolvers` the conflict was resolved by
+    /// the deterministic resolvers during the worker's rebase, not by the
+    /// worker. The row is then stamped with the deterministic rung and
+    /// carries the same `deterministic` / `retired` ladder decision the
+    /// engine's own conflict path records, naming the resolver per file, so
+    /// both paths show up in the same rung and ladder reporting.
     pub fn record_producer_side_conflict(&self, input: ProducerConflictInsertInput) -> Result<ConflictResolution> {
+        let mechanical = deterministic_resolution_reason(&input)?;
         let execution = self.get_execution(&input.execution_id)?;
         let work_item = self.get_work_item(&execution.work_item_id)?;
         let (product_id, existing_pr_url) = match work_item {
@@ -1439,9 +1450,23 @@ impl WorkDb {
                 now,
                 now,
                 conflict_class,
-                RUNG_FULL_WORKER,
+                if mechanical.is_some() {
+                    RUNG_DETERMINISTIC_RESOLVER
+                } else {
+                    RUNG_FULL_WORKER
+                },
             ],
         )?;
+        if let Some(reason) = &mechanical {
+            crate::conflict_ladder_telemetry::append_ladder_outcome_in_tx(
+                &tx,
+                &id,
+                "deterministic",
+                "retired",
+                reason,
+                &[],
+            )?;
+        }
         let inserted = query_conflict_resolution(&tx, &id)?
             .with_context(|| format!("unknown conflict_resolution after producer-side insert: {id}"))?;
         if let Some(application_key) = input.application_key.as_deref() {
@@ -1459,6 +1484,9 @@ impl WorkDb {
             )?;
         }
         tx.commit()?;
+        if mechanical.is_some() {
+            self.count_ladder_outcome("deterministic", "retired");
+        }
         Ok(inserted)
     }
 
@@ -1980,4 +2008,41 @@ pub(crate) fn close_moot_revision_task_in_tx(
     cascade_dependents_after_prereq_status_change(pending, conn, &rev.id, "archived", &now)?;
     stage_task_board_change(pending, conn, &rev.id)?;
     query_task(conn, revision_task_id)
+}
+
+/// The ladder reason for a producer-side conflict the deterministic
+/// resolvers resolved, or `None` for one the worker resolved by hand.
+///
+/// A mechanical record must account for every conflicted file: a row that
+/// claims the deterministic rung while a file in it was resolved by hand
+/// would overstate what the resolvers handle.
+fn deterministic_resolution_reason(input: &ProducerConflictInsertInput) -> Result<Option<String>> {
+    if input.deterministic_resolvers.is_empty() {
+        return Ok(None);
+    }
+    let unattributed: Vec<&str> = input
+        .conflicted_files
+        .iter()
+        .map(String::as_str)
+        .filter(|path| !input.deterministic_resolvers.contains_key(*path))
+        .collect();
+    if !unattributed.is_empty() || input.conflicted_files.is_empty() {
+        bail!(
+            "a deterministic resolution must name the resolver for every conflicted file; missing: {}",
+            if unattributed.is_empty() {
+                "(no conflicted files given)".to_owned()
+            } else {
+                unattributed.join(", ")
+            }
+        );
+    }
+    let files: Vec<String> = input
+        .deterministic_resolvers
+        .iter()
+        .map(|(path, resolver)| format!("{path} ({resolver})"))
+        .collect();
+    Ok(Some(format!(
+        "resolved during the worker's own rebase by deterministic resolvers: {}",
+        files.join(", ")
+    )))
 }

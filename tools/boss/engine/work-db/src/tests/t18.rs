@@ -482,6 +482,79 @@ fn record_producer_side_conflict_classifies_mixed_and_empty_file_lists() {
     assert_eq!(empty.conflict_class.as_deref(), Some("unknown"));
 }
 
+/// A conflict the deterministic resolvers resolved during the worker's own
+/// rebase is recorded like the engine's own rung-0 resolution: stamped with
+/// rung 0 and a `deterministic` / `retired` ladder decision that names the
+/// resolver per file, where a hand resolution is rung 3 with no decision.
+#[test]
+fn record_producer_side_conflict_with_deterministic_resolutions_records_rung_zero() {
+    let (db, _product, chore) = seed_product_and_chore("producer-mechanical");
+    let execution = seed_execution(&db, &chore, None);
+    let resolvers = |files: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+        files
+            .iter()
+            .map(|(path, resolver)| ((*path).to_owned(), (*resolver).to_owned()))
+            .collect()
+    };
+
+    let mechanical = db
+        .record_producer_side_conflict(
+            ProducerConflictInsertInput::builder()
+                .execution_id(execution.id.clone())
+                .head_branch("boss/exec_producer_5")
+                .base_branch("main")
+                .conflicted_files(vec!["MODULE.bazel.lock".to_owned(), "Cargo.lock".to_owned()])
+                .deterministic_resolvers(resolvers(&[
+                    ("MODULE.bazel.lock", "bazel_module_lock"),
+                    ("Cargo.lock", "cargo_lock"),
+                ]))
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(mechanical.status, "succeeded");
+    assert_eq!(mechanical.event_source, "producer_rebase");
+    assert_eq!(mechanical.resolved_by_rung, Some(0));
+    assert_eq!(mechanical.conflict_class.as_deref(), Some("lockfile"));
+    let decisions = mechanical
+        .ladder_outcomes
+        .expect("a deterministic decision is recorded");
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(
+        (decisions[0].tier.as_str(), decisions[0].outcome.as_str()),
+        ("deterministic", "retired")
+    );
+    let reason = mechanical.ladder_reason.expect("the decision carries its reason");
+    assert!(reason.contains("MODULE.bazel.lock (bazel_module_lock)"), "{reason}");
+    assert!(reason.contains("Cargo.lock (cargo_lock)"), "{reason}");
+
+    let by_hand = db
+        .record_producer_side_conflict(
+            ProducerConflictInsertInput::builder()
+                .execution_id(execution.id.clone())
+                .head_branch("boss/exec_producer_5")
+                .base_branch("main")
+                .conflicted_files(vec!["src/completion.rs".to_owned()])
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(by_hand.resolved_by_rung, Some(3));
+    assert!(by_hand.ladder_outcomes.is_none_or(|decisions| decisions.is_empty()));
+
+    // A file the resolvers did not resolve cannot ride along on a row that
+    // claims the deterministic rung.
+    let partial = db.record_producer_side_conflict(
+        ProducerConflictInsertInput::builder()
+            .execution_id(execution.id.clone())
+            .head_branch("boss/exec_producer_5")
+            .base_branch("main")
+            .conflicted_files(vec!["Cargo.lock".to_owned(), "src/completion.rs".to_owned()])
+            .deterministic_resolvers(resolvers(&[("Cargo.lock", "cargo_lock")]))
+            .build(),
+    );
+    let error = format!("{:#}", partial.unwrap_err());
+    assert!(error.contains("src/completion.rs"), "{error}");
+}
+
 // ── conflict_class / resolved_by_rung stamping on the review_watch path ─
 
 /// `set_conflict_resolution_diagnosis` derives `conflict_class` from

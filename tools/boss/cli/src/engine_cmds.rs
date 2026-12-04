@@ -789,6 +789,7 @@ pub(crate) async fn run_engine_conflicts_command(
                     head_branch: args.head_branch.clone(),
                     base_branch: args.base_branch.clone(),
                     conflicted_files: args.files.clone(),
+                    deterministic_resolvers: Default::default(),
                 })
                 .await
                 .map_err(CliError::internal)?;
@@ -853,6 +854,9 @@ pub(crate) async fn run_engine_conflicts_command(
                 }
                 other => Err(unexpected_event("conflicts rules", &other)),
             }
+        }
+        EngineConflictsCommand::ResolveRebase(args) => {
+            crate::conflict_rebase::run_resolve_rebase_command(&args, ctx).await
         }
         EngineConflictsCommand::Hotspots(args) => {
             let mut client = connect_for_work(ctx).await?;

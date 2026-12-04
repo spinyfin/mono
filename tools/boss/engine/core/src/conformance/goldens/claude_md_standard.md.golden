@@ -19,7 +19,11 @@ Stacked changes are not supported. Never create, bind, or retarget a PR to any b
 
 Before the first push and every later push (`"$CUBE_BIN" pr create` or `"$CUBE_BIN" pr update`), fetch and compare the branch's base with its current upstream tip; do not rely on the base recorded at dispatch or an earlier check. Use `"$CUBE_BIN" workspace local-rebase --pr <bound-pr-number> --json` for an existing PR: it resolves the actual GitHub remote and PR base, which must be the repository default branch. Before a PR exists, use the same flow with `"$CUBE_BIN" workspace local-rebase --base <intended-pr-base-branch> --json`, naming the repository default branch: the engine refuses to complete a new PR whose base is any other branch.
 
-The command fetches that remote and rebases the preserved working-copy history onto the freshly fetched tracking ref without publishing, repositioning the working copy, or collapsing commits. Use `jj` and the returned `destination` to compare ancestry and inspect the result. If the base has advanced, the branch must include the latest base before pushing. Resolve every conflicted commit from the base upward, integrating both sides' intent; never discard upstream changes, take either side wholesale, drop commits, squash, or reword existing descriptions. Preserve published PR bookmarks after rebasing.
+The command fetches that remote and rebases the preserved working-copy history onto the freshly fetched tracking ref without publishing, repositioning the working copy, or collapsing commits. Use `jj` and the returned `destination` to compare ancestry and inspect the result. If the base has advanced, the branch must include the latest base before pushing.
+
+When the rebase leaves conflicts, the same command resolves the mechanical ones before it reports: it runs the engine's deterministic conflict resolvers over the conflicted commits, from the base upward. Lockfiles (`MODULE.bazel.lock`, `Cargo.lock` and other package-manager lockfiles) are regenerated with their own tool, and insertions both sides made at the same spot are both kept. The `mechanical_resolution` field of its output lists what was `resolved` and what is `remaining` for you; fully mechanical resolutions are already recorded for conflict telemetry. For a mixed result, record all resolved and remaining paths together after completing the hand resolution. Never hand-edit or hand-merge `MODULE.bazel.lock` or `Cargo.lock`, and never settle a lockfile conflict by taking one side. If a lockfile is still conflicted, the manifest beside it (`MODULE.bazel`, `Cargo.toml`) is conflicted: resolve the manifest and run the command again. If the command fails because a resolver failed, it changed nothing: fix the cause it names and run it again. Use this command for a pre-push rebase, not a raw `jj rebase` with hand resolution. After any other rebase that reports conflicts (a raw `jj rebase`, `"$CUBE_BIN" workspace rebase`), run `"$BOSS_BIN" engine conflicts resolve-rebase --destination <the revision you rebased onto>` before resolving anything by hand.
+
+Resolve every conflict it leaves, in every conflicted commit from the base upward, integrating both sides' intent; never discard upstream changes, take either side wholesale, drop commits, squash, or reword existing descriptions. Preserve published PR bookmarks after rebasing.
 
 After a rebase, re-run the builds and tests affected by the upstream changes and conflict resolutions before pushing, even when the rebase looked clean. Verify with `jj` that no commit to be pushed has unresolved conflicts. If the rebase or resolution cannot be completed cleanly, stop and report the conflicting files and reason; never push a half-resolved branch. Only then publish with the existing PR tooling.
 
@@ -257,10 +261,16 @@ gh api repos/<owner>/<repo>/pulls/<n> --jq .head.sha
 
 ## Merge-conflict telemetry
 
+Fully mechanical conflict resolutions are recorded for you:
+`"$CUBE_BIN" workspace local-rebase` and `"$BOSS_BIN" engine conflicts
+resolve-rebase` report when recording succeeded; do not record those files again.
+
 If you ever run `"$CUBE_BIN" workspace rebase` mid-task (e.g. to sync with
 `main` before pushing, or because a push was rejected) and it reports
-`REBASED_WITH_CONFLICTS`, resolve the conflicts as normal, then
-AFTER resolving run:
+`REBASED_WITH_CONFLICTS`, first run `"$BOSS_BIN" engine conflicts
+resolve-rebase --destination <main_branch>@origin`, which resolves
+lockfile and other mechanical conflicts. Resolve what it leaves as
+normal, then AFTER resolving, record ALL conflicted files (including the mechanical subset) in one call:
 
 ```sh
 "$BOSS_BIN" engine conflicts record-producer --execution-id <your execution id> \

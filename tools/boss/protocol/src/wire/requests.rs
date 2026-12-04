@@ -2011,10 +2011,9 @@ pub enum FrontendRequest {
         run_id: String,
     },
 
-    /// Append an effort-level escalation event.
-    /// Engine assigns `id` and `created_at`; the
-    /// caller passes the row's original / new level and the §Q4
-    /// markers the heuristic recorded against the row at creation.
+    /// Append an effort-level escalation event. The engine assigns `id`
+    /// and `created_at`; the caller passes the original and new levels
+    /// and the markers recorded against the row at creation.
     /// Replies with [`FrontendEvent::EffortEscalationRecorded`].
     RecordEffortEscalation {
         work_item_id: String,
@@ -2036,11 +2035,18 @@ pub enum FrontendRequest {
     /// by the time a worker calls this it has already resolved the
     /// conflict, so there is no separate pending/running lifecycle to
     /// track. Replies with [`FrontendEvent::ConflictResolution`].
+    ///
+    /// `deterministic_resolvers` maps each conflicted file to the resolver
+    /// class that resolved it, when `boss engine conflicts resolve-rebase`
+    /// resolved the conflict mechanically; the row is then recorded at the
+    /// deterministic rung. Empty when the worker resolved it by hand.
     RecordProducerSideConflict {
         execution_id: String,
         head_branch: String,
         base_branch: String,
         conflicted_files: Vec<String>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        deterministic_resolvers: HashMap<String, String>,
     },
 
     /// App-only acknowledgement of a destructive coordinator recreate — either

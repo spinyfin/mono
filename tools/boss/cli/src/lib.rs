@@ -162,6 +162,7 @@ macro_rules! rpc_call {
 mod automation_cmds;
 mod commands;
 mod comment_commands;
+mod conflict_rebase;
 mod cost_cmds;
 mod data;
 mod decision_commands;

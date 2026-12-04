@@ -420,11 +420,14 @@ name = "boss"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bon",
  "boss-build-info",
  "boss-client",
+ "boss-deterministic-resolvers",
  "boss-editorial",
  "boss-engine",
+ "boss-engine-test-git",
  "boss-engine-utils",
  "boss-github",
  "boss-host-execution",

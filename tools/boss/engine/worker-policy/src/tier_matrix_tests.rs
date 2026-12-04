@@ -117,6 +117,7 @@ fn sanctioned_write_fixtures() -> Vec<FrontendRequest> {
             head_branch: "h".into(),
             base_branch: "main".into(),
             conflicted_files: vec![],
+            deterministic_resolvers: Default::default(),
         },
         FrontendRequest::SetProjectDesignDoc {
             input: boss_protocol::SetProjectDesignDocInput {

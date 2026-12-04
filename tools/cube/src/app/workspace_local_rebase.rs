@@ -1,4 +1,12 @@
 //! Rebase preserved work without publishing or collapsing history.
+//!
+//! Inside a Boss worker session a rebase that leaves conflicts is handed to
+//! `boss engine conflicts resolve-rebase` before it is reported: that command
+//! runs the engine's deterministic conflict resolvers (lockfile
+//! regeneration, keep-both insertions) over the conflicted commits, so the
+//! worker only sees the conflicts no resolver handles. cube stays free of the
+//! resolvers themselves: it runs the `boss` the session already names in
+//! `BOSS_BIN`, and outside a worker session nothing changes.
 use std::path::Path;
 
 use serde_json::json;
@@ -14,7 +22,56 @@ pub(super) fn local_rebase(
     base: Option<&str>,
 ) -> Result<RunResult> {
     let cwd = std::env::current_dir().map_err(CubeError::Io)?;
-    rebase_at(runner, database_path, &cwd, pr, base)
+    let resolver = worker_session_conflict_resolver(|name| std::env::var(name).ok());
+    rebase_at(runner, database_path, &cwd, pr, base, resolver.as_deref())
+}
+
+/// The `boss` binary of the Boss worker session cube is running in, if any.
+/// `BOSS_RUN_ID` is what makes it a worker session: the engine's own cube
+/// calls carry no run, and it applies the resolvers itself.
+pub(super) fn worker_session_conflict_resolver(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let set = |name: &str| env(name).filter(|value| !value.trim().is_empty());
+    set("BOSS_RUN_ID")?;
+    set("BOSS_BIN")
+}
+
+const CONFLICT_LISTING_TEMPLATE: &str = "commit_id ++ \" conflicts=\" ++ conflict ++ \"\\n\"";
+
+fn conflict_listing(
+    runner: &dyn CommandRunner,
+    database_path: Option<&Path>,
+    cwd: &Path,
+    destination: &str,
+) -> Result<String> {
+    run_jj(
+        runner,
+        database_path,
+        &RealCommandRunner::invocation(
+            cwd,
+            "jj",
+            &[
+                "log",
+                "-r",
+                &format!("{destination}..@"),
+                "--no-graph",
+                "-T",
+                CONFLICT_LISTING_TEMPLATE,
+            ],
+        ),
+    )
+}
+
+/// The paths under `key` in the resolver's report, for the summary line.
+fn reported_paths(report: &serde_json::Value, key: &str) -> Vec<String> {
+    let mut paths: Vec<String> = report[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|file| file["path"].as_str().map(str::to_owned))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 pub(super) fn rebase_at(
@@ -23,6 +80,7 @@ pub(super) fn rebase_at(
     cwd: &Path,
     pr: Option<u64>,
     base: Option<&str>,
+    conflict_resolver: Option<&str>,
 ) -> Result<RunResult> {
     if pr.is_some() == base.is_some() {
         return Err(CubeError::InvalidArgument(
@@ -63,25 +121,56 @@ pub(super) fn rebase_at(
     // Quote symbols so branch names are never interpreted as revset operators.
     let destination = format!("{}@{}", serde_json::to_string(base)?, serde_json::to_string(&remote)?);
     let rebase_output = super::jj::rebase_branch_onto(runner, database_path, cwd, "@", &destination)?;
-    let conflicts = run_jj(
-        runner,
-        database_path,
-        &RealCommandRunner::invocation(
-            cwd,
-            "jj",
-            &[
-                "log",
-                "-r",
-                &format!("{destination}..@"),
-                "--no-graph",
-                "-T",
-                "commit_id ++ \" conflicts=\" ++ conflict ++ \"\\n\"",
-            ],
-        ),
-    )?;
+    let mut conflicts = conflict_listing(runner, database_path, cwd, &destination)?;
+    let mut resolution = serde_json::Value::Null;
+    let mut resolution_note = String::new();
+    let conflicted = conflicts
+        .lines()
+        .any(|line| line.trim_end().ends_with("conflicts=true"));
+    if let Some(boss) = conflict_resolver.filter(|_| conflicted) {
+        let report = runner
+            .run(&RealCommandRunner::invocation(
+                cwd,
+                boss,
+                &[
+                    "engine",
+                    "conflicts",
+                    "resolve-rebase",
+                    "--destination",
+                    &destination,
+                    "--base-branch",
+                    base,
+                    "--json",
+                ],
+            ))
+            .map_err(|err| {
+                CubeError::InvalidArgument(format!(
+                    "Local rebase onto {base}@{remote} completed, but mechanical conflict resolution \
+                     failed. The branch is rebased and still has the conflicts the rebase left. Fix \
+                     the cause below and run this command again; do not hand-merge a lockfile.\n{err}"
+                ))
+            })?;
+        resolution = serde_json::from_str(&report).unwrap_or(serde_json::Value::String(report));
+        let (resolved, remaining) = (
+            reported_paths(&resolution, "resolved"),
+            reported_paths(&resolution, "remaining"),
+        );
+        resolution_note = format!(
+            "\nMechanical conflict resolution: resolved {} file(s) [{}]; {} left to resolve by hand [{}].",
+            resolved.len(),
+            resolved.join(", "),
+            remaining.len(),
+            remaining.join(", "),
+        );
+        if let Some(warning) = resolution.get("rules_warning").and_then(serde_json::Value::as_str) {
+            resolution_note.push_str(&format!("\nWarning: {warning}"));
+        }
+        conflicts = conflict_listing(runner, database_path, cwd, &destination)?;
+    }
     RunResult::new(
-        format!("Local rebase onto {base}@{remote}; no push or commit collapse.\n{conflicts}"),
+        format!("Local rebase onto {base}@{remote}; no push or commit collapse.\n{conflicts}{resolution_note}"),
         json!({"base_branch": base, "remote": remote, "destination": destination,
-               "rebase_output": rebase_output, "commits": conflicts}),
+               "rebase_output": rebase_output, "commits": conflicts,
+               "mechanical_resolution": resolution}),
     )
 }

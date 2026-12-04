@@ -134,6 +134,7 @@ jj_test_repository = use_repo_rule("//tools/boss/engine/recovery:jj_repository.b
 jj_test_repository(
     name = "jj_test_tools",
     visible_to = [
+        "@@//tools/boss/cli:__pkg__",
         "@@//tools/boss/engine/recovery:__pkg__",
         "@@//tools/boss/engine/test-git:__pkg__",
         "@@//tools/boss/engine/app:__pkg__",
@@ -150,6 +151,7 @@ jj_test_repository(
     name = "jj_upgrade_test_tools",
     version = "0.46.0",
     visible_to = [
+        "@@//tools/boss/cli:__pkg__",
         "@@//tools/boss/engine/recovery:__pkg__",
         "@@//tools/boss/engine/core:__pkg__",
         "@@//tools/cube:__pkg__",
