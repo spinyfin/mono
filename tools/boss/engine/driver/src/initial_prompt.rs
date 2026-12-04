@@ -222,7 +222,8 @@ pub fn launcher_config(driver: &dyn crate::AgentDriver) -> Result<String> {
         "starting_markers": starting_markers,
         "paste_landed_markers": driver.paste_landed_markers(),
         "post_submit_failure_markers": driver.post_submit_failure_markers(),
-        "check_settings_log": driver.settings_log_check().is_some(),
+        "check_settings_log": driver.settings_log_check().is_some() && !driver.uses_pre_brief_gate(),
+        "check_pre_brief_gate": driver.uses_pre_brief_gate(),
     }))?)
 }
 

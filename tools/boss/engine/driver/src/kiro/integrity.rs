@@ -1,0 +1,1836 @@
+//! Kiro configuration-integrity gate at launch, resume, and turn boundaries.
+//!
+//! Enforces the five-part pre-brief verification contract approved for Kiro
+//! 3.8.1 / KAS 0.66.145:
+//! 1. SHA-256 digests of every driver-rendered file (`agents/boss-worker.json`,
+//!    `settings/cli.json`, `kiro-exec.py`, `kiro-hook.py`, `kiro-integrity-check.py`,
+//!    and optional `steering/boss-worker-rules.md`), plus profile/hook policy checks
+//!    refusing any hook able to allow early.
+//! 2. On-disk scope inventory across every location Kiro reads (`KIRO_HOME`,
+//!    workspace `.kiro/` / `.agents/skills/` / `.amazonq/`, scoped `$HOME`,
+//!    administration-managed settings and macOS managed preferences), allowing
+//!    repository instruction files (`AGENTS.md`, `CLAUDE.md`) and engine
+//!    `.kiro/.gitignore` (`*\n`), and refusing any legacy secret store copied into
+//!    `KIRO_HOME`.
+//! 3. `KIRO_DUMP_CONFIGURATION` merged-view verification (`<dump_dir>/<session>/*.json`)
+//!    plus `kiro.log` (`KiroCLI/3.8.1 KAS/0.66.145`, `KIRO_HOME` persistence,
+//!    no `agent.userConfigDir.ignored`) and launcher auto-update suppression log.
+//! 4. In-session `/effort <level>` and `<KIRO_HOME>/sessions/<ws>/<session>/session.json`
+//!    (`_meta.kiro.modeId == "boss-worker"`, `modelId`, `effortLevel`, `rootPaths`).
+//! 5. Pre-brief held check line blocked by `boss-UserPromptSubmit` with exit code 2
+//!    (`ContextualHookInvoked`, zero `turn_start` records before brief delivery),
+//!    followed by `SessionStart` confirmation inside the first real turn.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use boss_engine_codex_hook_trust::sha256_hex_prefixed;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::environment::{KiroBinaryIdentity, verify_kas_version_in_log};
+use super::home::{BOSS_WORKER_RULES_FILENAME, KiroRuntimeState, check_private_entry, check_private_tree};
+use super::profile::{
+    AGENT_PROFILE_NAME, KiroWorkerPosture, command_can_allow_early, parse_and_validate_agent_profile,
+    validate_cli_settings_json,
+};
+use crate::{SettingsLogCheck, WorkerKind};
+
+pub const HOOK_SCRIPT_FILENAME: &str = "kiro-hook.py";
+pub const INTEGRITY_CHECK_SCRIPT_FILENAME: &str = "kiro-integrity-check.py";
+pub const INTEGRITY_MANIFEST_FILENAME: &str = "kiro-integrity-manifest.json";
+pub const PRE_BRIEF_GATE_FILENAME: &str = "pre-brief-gate.json";
+pub const BOUND_SESSION_FILENAME: &str = "bound-session.json";
+pub const HANDSHAKE_ATTESTATION_FILENAME: &str = "kiro-handshake-attestation.json";
+pub const SESSION_START_ATTESTATION_FILENAME: &str = "kiro-session-start-attestation.json";
+
+/// Screen notice Kiro prints when `UserPromptSubmit` exits 2 on the check line.
+pub const HANDSHAKE_BLOCKED_SCREEN_TEXT: &str = "A UserPromptSubmit hook blocked this prompt";
+
+/// Default macOS system-wide Kiro managed-settings file (not moved by `KIRO_HOME`).
+pub const SYSTEM_MANAGED_SETTINGS_PATH: &str = "/Library/Application Support/Kiro/managed-settings.json";
+
+/// Default macOS managed preferences directory checked for `dev.kiro.cli` / `dev.kiro.desktop`.
+pub const SYSTEM_MANAGED_PREFS_DIR: &str = "/Library/Managed Preferences";
+
+/// Allowed `kiro-service` setting KRN prefixes observed on CLI 3.8.1 / KAS 0.66.145.
+pub const ALLOWED_SERVICE_SETTING_PREFIXES: &[&str] = &[
+    "krn:::setting/validation",
+    "krn:::setting/cloudMemory",
+    "krn:::setting/modelFallback/",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KiroHookForwarderSpec {
+    pub boss_event_path: PathBuf,
+    pub events_socket_path: PathBuf,
+    pub run_id: String,
+    pub lease_id: String,
+    pub workspace_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct KiroIntegrityManifest {
+    pub run_id: String,
+    pub posture: KiroWorkerPosture,
+    pub workspace_path: PathBuf,
+    pub workspace_key: String,
+    pub kiro_home: PathBuf,
+    pub process_home: PathBuf,
+    pub control_dir: PathBuf,
+    pub dump_dir: PathBuf,
+    pub tmp_dir: PathBuf,
+    pub managed_settings_path: PathBuf,
+    pub managed_prefs_dir: PathBuf,
+    pub handshake_token: String,
+    pub expected_model: String,
+    pub expected_effort: Option<String>,
+    pub resume_session_id: Option<String>,
+    pub baseline_turn_starts: usize,
+    pub binary_identity: KiroBinaryIdentity,
+    pub digests: BTreeMap<String, PathDigestEntry>,
+    pub rules_file: PathBuf,
+    pub rules_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathDigestEntry {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandshakeAttestation {
+    pub session_id: String,
+    pub cwd: String,
+    pub hook_event_name: String,
+    pub blocked: bool,
+    pub at_unix_ms: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStartAttestation {
+    pub session_id: String,
+    pub cwd: String,
+    pub hook_event_name: String,
+    pub at_unix_ms: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundSessionRecord {
+    pub session_id: String,
+    pub workspace_key: String,
+}
+
+/// Compute Kiro's 16-hex-character `<workspace-key>` (`sha256(sorted_paths.join("\0"))[..16]`).
+pub fn workspace_root_key(workspace_paths: &[PathBuf]) -> String {
+    let mut normalized: Vec<String> = workspace_paths
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()).display().to_string())
+        .collect();
+    normalized.sort();
+    let joined = normalized.join("\0");
+    let full = sha256_hex_prefixed(joined.as_bytes());
+    let hex = full.strip_prefix("sha256:").unwrap_or(&full);
+    hex[..16].to_owned()
+}
+
+pub fn handshake_token_for_run(run_id: &str) -> String {
+    let input = format!("boss-kiro-handshake:{run_id}");
+    let full = sha256_hex_prefixed(input.as_bytes());
+    let hex = full.strip_prefix("sha256:").unwrap_or(&full);
+    format!("boss-kiro-integrity-check-{}", &hex[..16])
+}
+
+pub fn hash_private_file(path: &Path) -> anyhow::Result<String> {
+    check_private_entry(path)?;
+    let bytes = fs::read(path).with_context(|| format!("hashing rendered Kiro file {}", path.display()))?;
+    Ok(sha256_hex_prefixed(&bytes))
+}
+
+/// Render `<control_dir>/kiro-hook.py`.
+///
+/// Crucially, `UserPromptSubmit` checks only whether `prompt.strip() == handshake_token`
+/// (recording `session_id` and `cwd` and exiting 2 to stop the check line before any
+/// model call) and NEVER writes any prompt text to disk or logs.
+pub fn render_hook_script(
+    control_dir: &Path,
+    handshake_token: &str,
+    forwarder: Option<&KiroHookForwarderSpec>,
+) -> String {
+    let config_json = serde_json::to_string(&json!({
+        "control_dir": control_dir,
+        "handshake_token": handshake_token,
+        "handshake_attestation": control_dir.join(HANDSHAKE_ATTESTATION_FILENAME),
+        "session_start_attestation": control_dir.join(SESSION_START_ATTESTATION_FILENAME),
+        "forwarder": forwarder,
+    }))
+    .expect("hook script configuration is serializable");
+
+    format!(
+        r#"#!/usr/bin/env python3
+"""Boss lifecycle hook handler for Kiro V3. Never logs prompt text."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+CONFIG = json.loads({config_literal})
+
+
+def write_private_json(target: Path, obj: dict) -> None:
+    tmp = target.with_name(target.name + f".tmp-{{os.getpid()}}")
+    data = (json.dumps(obj, indent=2) + "\n").encode("utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    os.replace(tmp, target)
+
+
+def forward_to_boss_event(raw_bytes: bytes) -> None:
+    fwd = CONFIG.get("forwarder")
+    if not fwd:
+        return
+    binary = fwd.get("boss_event_path")
+    if not binary or not os.path.isfile(binary):
+        return
+    env = dict(os.environ)
+    env["BOSS_EVENTS_SOCKET"] = fwd["events_socket_path"]
+    env["BOSS_RUN_ID"] = fwd["run_id"]
+    env["BOSS_LEASE_ID"] = fwd["lease_id"]
+    env["BOSS_WORKSPACE"] = fwd["workspace_path"]
+    try:
+        subprocess.run(
+            [binary],
+            input=raw_bytes,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=12,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def main() -> int:
+    event = sys.argv[1] if len(sys.argv) > 1 else ""
+    raw_bytes = sys.stdin.buffer.read()
+    payload = json.loads(raw_bytes.decode("utf-8")) if raw_bytes.strip() else {{}}
+    session_id = payload.get("session_id") or os.environ.get("KIRO_SESSION_ID") or ""
+    cwd = payload.get("cwd") or ""
+
+    if event == "UserPromptSubmit":
+        prompt_value = payload.get("prompt")
+        if isinstance(prompt_value, str) and prompt_value.strip() == CONFIG["handshake_token"]:
+            write_private_json(
+                Path(CONFIG["handshake_attestation"]),
+                {{
+                    "session_id": session_id,
+                    "cwd": cwd,
+                    "hook_event_name": "UserPromptSubmit",
+                    "blocked": True,
+                    "at_unix_ms": int(time.time() * 1000),
+                }},
+            )
+            sys.stderr.write("boss configuration-integrity check line held\n")
+            sys.stderr.flush()
+            return 2
+        forward_to_boss_event(raw_bytes)
+        return 0
+
+    if event == "SessionStart":
+        write_private_json(
+            Path(CONFIG["session_start_attestation"]),
+            {{
+                "session_id": session_id,
+                "cwd": cwd,
+                "hook_event_name": "SessionStart",
+                "at_unix_ms": int(time.time() * 1000),
+            }},
+        )
+        forward_to_boss_event(raw_bytes)
+        return 0
+
+    forward_to_boss_event(raw_bytes)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"#,
+        config_literal = serde_json::to_string(&config_json).expect("string literal serializable")
+    )
+}
+
+#[derive(Debug, Clone, bon::Builder)]
+pub struct KiroIntegrityArtifactsInput<'a> {
+    pub run_id: &'a str,
+    pub worker_kind: WorkerKind,
+    pub workspace_path: &'a Path,
+    pub kiro_home: &'a Path,
+    pub process_home: &'a Path,
+    pub control_dir: &'a Path,
+    pub dump_dir: &'a Path,
+    pub tmp_dir: &'a Path,
+    pub binary_identity: &'a KiroBinaryIdentity,
+    pub handshake_token: &'a str,
+    pub expected_model: &'a str,
+    pub expected_effort: Option<&'a str>,
+    pub resume_session_id: Option<&'a str>,
+}
+
+pub fn write_integrity_artifacts(input: &KiroIntegrityArtifactsInput<'_>) -> anyhow::Result<KiroIntegrityManifest> {
+    let workspace_abs = fs::canonicalize(input.workspace_path).unwrap_or_else(|_| input.workspace_path.to_path_buf());
+    let ws_key = workspace_root_key(std::slice::from_ref(&workspace_abs));
+
+    let profile_path = input
+        .kiro_home
+        .join("agents")
+        .join(format!("{AGENT_PROFILE_NAME}.json"));
+    let cli_settings_path = input.kiro_home.join("settings/cli.json");
+    let exec_script_path = input.control_dir.join("kiro-exec.py");
+    let hook_script_path = input.control_dir.join(HOOK_SCRIPT_FILENAME);
+    let check_script_path = input.control_dir.join(INTEGRITY_CHECK_SCRIPT_FILENAME);
+
+    let mut digests = BTreeMap::new();
+    for (name, path) in [
+        ("agent_profile", profile_path),
+        ("cli_settings", cli_settings_path),
+        ("exec_wrapper", exec_script_path),
+        ("hook_script", hook_script_path),
+        ("integrity_check_script", check_script_path.clone()),
+    ] {
+        let sha256 = hash_private_file(&path)?;
+        digests.insert(name.to_owned(), PathDigestEntry { path, sha256 });
+    }
+
+    let rules_file = input.kiro_home.join("steering").join(BOSS_WORKER_RULES_FILENAME);
+    let rules_sha256 = if rules_file.exists() {
+        Some(hash_private_file(&rules_file)?)
+    } else {
+        None
+    };
+
+    let baseline_turn_starts = if let Some(resume_id) = input.resume_session_id {
+        count_session_turn_starts(input.kiro_home, resume_id)
+    } else {
+        0
+    };
+
+    let manifest = KiroIntegrityManifest::builder()
+        .run_id(input.run_id)
+        .posture(KiroWorkerPosture::for_kind(input.worker_kind))
+        .workspace_path(workspace_abs)
+        .workspace_key(ws_key)
+        .kiro_home(input.kiro_home.to_path_buf())
+        .process_home(input.process_home.to_path_buf())
+        .control_dir(input.control_dir.to_path_buf())
+        .dump_dir(input.dump_dir.to_path_buf())
+        .tmp_dir(input.tmp_dir.to_path_buf())
+        .managed_settings_path(PathBuf::from(SYSTEM_MANAGED_SETTINGS_PATH))
+        .managed_prefs_dir(PathBuf::from(SYSTEM_MANAGED_PREFS_DIR))
+        .handshake_token(input.handshake_token)
+        .expected_model(input.expected_model)
+        .maybe_expected_effort(input.expected_effort.map(str::to_owned))
+        .maybe_resume_session_id(input.resume_session_id.map(str::to_owned))
+        .baseline_turn_starts(baseline_turn_starts)
+        .binary_identity(input.binary_identity.clone())
+        .digests(digests)
+        .rules_file(rules_file)
+        .maybe_rules_sha256(rules_sha256)
+        .build();
+
+    let manifest_path = input.control_dir.join(INTEGRITY_MANIFEST_FILENAME);
+    check_private_entry(&manifest_path)?;
+    crate::initial_prompt::write_private(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)?;
+
+    write_pre_brief_gate_config(input.control_dir, &check_script_path, &manifest_path, &manifest)?;
+    Ok(manifest)
+}
+
+/// Update `expected_model`, `expected_effort`, `resume_session_id` and seal `rules_sha256`
+/// (if `boss-worker-rules.md` was written after `write_permission_config`) WITHOUT touching
+/// any rendered configuration digest, so tampering before `spawn_invocation` is never masked.
+pub fn seal_manifest_for_spawn(
+    control_dir: &Path,
+    expected_model: &str,
+    expected_effort: Option<&str>,
+    resume_session_id: Option<&str>,
+) -> anyhow::Result<KiroIntegrityManifest> {
+    let manifest_path = control_dir.join(INTEGRITY_MANIFEST_FILENAME);
+    let mut manifest = read_manifest(&manifest_path)?;
+    // Verify existing rendered digests first before writing back spawn parameters!
+    verify_digests_and_profile(&manifest)?;
+
+    manifest.expected_model = expected_model.to_owned();
+    manifest.expected_effort = expected_effort.map(str::to_owned);
+    manifest.resume_session_id = resume_session_id.map(str::to_owned);
+    manifest.baseline_turn_starts = if let Some(resume_id) = resume_session_id {
+        count_session_turn_starts(&manifest.kiro_home, resume_id)
+    } else {
+        0
+    };
+    if manifest.rules_file.exists() && manifest.rules_sha256.is_none() {
+        manifest.rules_sha256 = Some(hash_private_file(&manifest.rules_file)?);
+    }
+
+    // Remove any stale attestations from a prior launch before the new pane starts.
+    for stale in [
+        BOUND_SESSION_FILENAME,
+        HANDSHAKE_ATTESTATION_FILENAME,
+        SESSION_START_ATTESTATION_FILENAME,
+    ] {
+        let p = control_dir.join(stale);
+        if p.exists() {
+            fs::remove_file(&p)?;
+        }
+    }
+
+    check_private_entry(&manifest_path)?;
+    crate::initial_prompt::write_private(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)?;
+    let check_script_path = control_dir.join(INTEGRITY_CHECK_SCRIPT_FILENAME);
+    write_pre_brief_gate_config(control_dir, &check_script_path, &manifest_path, &manifest)?;
+    Ok(manifest)
+}
+
+fn write_pre_brief_gate_config(
+    control_dir: &Path,
+    check_script_path: &Path,
+    manifest_path: &Path,
+    manifest: &KiroIntegrityManifest,
+) -> anyhow::Result<()> {
+    let mut setup_commands = Vec::new();
+    if let Some(effort) = &manifest.expected_effort {
+        setup_commands.push(json!({
+            "text": format!("/effort {effort}"),
+            "expect_screen": format!("Effort set to {effort}"),
+        }));
+    }
+    let gate_json = json!({
+        "setup_commands": setup_commands,
+        "pre_check_argv": [
+            "python3",
+            "-I",
+            check_script_path,
+            "--phase",
+            "pre-handshake",
+            manifest_path,
+        ],
+        "handshake_prompt": manifest.handshake_token,
+        "handshake_blocked_screen": HANDSHAKE_BLOCKED_SCREEN_TEXT,
+        "post_check_argv": [
+            "python3",
+            "-I",
+            check_script_path,
+            "--phase",
+            "post-handshake",
+            manifest_path,
+        ],
+    });
+    let gate_path = control_dir.join(PRE_BRIEF_GATE_FILENAME);
+    check_private_entry(&gate_path)?;
+    crate::initial_prompt::write_private(&gate_path, &serde_json::to_vec_pretty(&gate_json)?)
+}
+
+pub fn read_manifest(manifest_path: &Path) -> anyhow::Result<KiroIntegrityManifest> {
+    check_private_entry(manifest_path)?;
+    let raw = fs::read_to_string(manifest_path)
+        .with_context(|| format!("reading Kiro integrity manifest {}", manifest_path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("parsing Kiro integrity manifest {}", manifest_path.display()))
+}
+
+fn count_session_turn_starts(kiro_home: &Path, session_id: &str) -> usize {
+    let Ok(sessions_dir) = fs::read_dir(kiro_home.join("sessions")) else {
+        return 0;
+    };
+    for ws_entry in sessions_dir.flatten() {
+        let messages = ws_entry.path().join(session_id).join("messages.jsonl");
+        if let Ok(text) = fs::read_to_string(messages) {
+            return text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|row| {
+                    row.get("payload").and_then(|p| p.get("type")).and_then(|t| t.as_str()) == Some("turn_start")
+                })
+                .count();
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// 1. Digest & rendered-profile verification
+// ---------------------------------------------------------------------------
+
+pub fn verify_digests_and_profile(manifest: &KiroIntegrityManifest) -> anyhow::Result<()> {
+    for (name, entry) in &manifest.digests {
+        let observed = hash_private_file(&entry.path).with_context(|| {
+            format!(
+                "kiro configuration integrity mismatch: rendered artifact `{name}` ({}) missing or unreadable",
+                entry.path.display()
+            )
+        })?;
+        if observed != entry.sha256 {
+            bail!(
+                "kiro configuration integrity mismatch: digest drift in rendered artifact `{name}` ({}): expected {}, observed {observed}",
+                entry.path.display(),
+                entry.sha256
+            );
+        }
+    }
+
+    match (&manifest.rules_sha256, manifest.rules_file.exists()) {
+        (Some(expected), true) => {
+            let observed = hash_private_file(&manifest.rules_file)?;
+            if &observed != expected {
+                bail!(
+                    "kiro configuration integrity mismatch: digest drift in Boss worker rules ({}): expected {expected}, observed {observed}",
+                    manifest.rules_file.display()
+                );
+            }
+        }
+        (Some(_), false) => {
+            bail!(
+                "kiro configuration integrity mismatch: Boss worker rules file {} disappeared",
+                manifest.rules_file.display()
+            );
+        }
+        (None, true) => {
+            bail!(
+                "kiro configuration integrity mismatch: unattested steering file {} appeared in KIRO_HOME",
+                manifest.rules_file.display()
+            );
+        }
+        (None, false) => {}
+    }
+
+    let profile_entry = manifest
+        .digests
+        .get("agent_profile")
+        .context("kiro integrity manifest missing agent_profile entry")?;
+    let hook_entry = manifest
+        .digests
+        .get("hook_script")
+        .context("kiro integrity manifest missing hook_script entry")?;
+    let profile_raw = fs::read_to_string(&profile_entry.path)?;
+    parse_and_validate_agent_profile(&profile_raw, Some(&hook_entry.path))?;
+
+    let cli_entry = manifest
+        .digests
+        .get("cli_settings")
+        .context("kiro integrity manifest missing cli_settings entry")?;
+    let cli_raw = fs::read_to_string(&cli_entry.path)?;
+    validate_cli_settings_json(&cli_raw)?;
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 2. On-disk scope inventory
+// ---------------------------------------------------------------------------
+
+/// Check workspace scopes (`.kiro/**`, `.agents/skills/**`, `.amazonq/**`),
+/// allowing root repository instruction files (`AGENTS.md`, `CLAUDE.md`) and
+/// the engine's own `.kiro/.gitignore` (`*\n`).
+pub fn verify_workspace_scopes(workspace: &Path) -> anyhow::Result<()> {
+    let dot_kiro = workspace.join(".kiro");
+    if fs::symlink_metadata(&dot_kiro).is_ok() {
+        let meta = fs::symlink_metadata(&dot_kiro)?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "kiro configuration integrity mismatch (scope=workspace): {} is a symlink",
+                dot_kiro.display()
+            );
+        }
+        if meta.is_file() {
+            bail!(
+                "kiro configuration integrity mismatch (scope=workspace): unexpected file {}",
+                dot_kiro.display()
+            );
+        }
+        verify_workspace_dot_kiro_dir(&dot_kiro, &dot_kiro)?;
+    }
+
+    let agents_skills = workspace.join(".agents/skills");
+    if fs::symlink_metadata(&agents_skills).is_ok() {
+        refuse_any_entries_in_scope(&agents_skills, "workspace (.agents/skills)")?;
+    }
+
+    let dot_amazonq = workspace.join(".amazonq");
+    if fs::symlink_metadata(&dot_amazonq).is_ok() {
+        refuse_any_entries_in_scope(&dot_amazonq, "workspace (.amazonq)")?;
+    }
+    Ok(())
+}
+
+fn verify_workspace_dot_kiro_dir(root_dot_kiro: &Path, current: &Path) -> anyhow::Result<()> {
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "kiro configuration integrity mismatch (scope=workspace): foreign symlink {}",
+                path.display()
+            );
+        }
+        if path == root_dot_kiro.join(".gitignore") && meta.is_file() {
+            let content = fs::read_to_string(&path).unwrap_or_default();
+            if content == "*\n" {
+                continue;
+            }
+        }
+        if meta.is_dir() {
+            verify_workspace_dot_kiro_dir(root_dot_kiro, &path)?;
+            // Even an empty `.kiro/hooks` or `.kiro/agents` directory is harmless only if empty,
+            // but refusing non-empty content above catches every file; refuse foreign subdirs too
+            // so planted scope directories are named immediately.
+            bail!(
+                "kiro configuration integrity mismatch (scope=workspace): foreign workspace Kiro directory {}",
+                path.display()
+            );
+        }
+        if path.extension().and_then(|e| e.to_str()) == Some("json")
+            && let Ok(text) = fs::read_to_string(&path)
+            && command_can_allow_early(&text)
+        {
+            bail!(
+                "kiro configuration integrity mismatch (scope=workspace): foreign hook {} is able to allow early",
+                path.display()
+            );
+        }
+        bail!(
+            "kiro configuration integrity mismatch (scope=workspace): foreign workspace Kiro configuration file {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn refuse_any_entries_in_scope(dir: &Path, scope_label: &str) -> anyhow::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || meta.is_file() {
+        bail!(
+            "kiro configuration integrity mismatch (scope={scope_label}): unexpected entry {}",
+            dir.display()
+        );
+    }
+    if let Some(entry) = fs::read_dir(dir)?.next() {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file()
+            && let Ok(text) = fs::read_to_string(&path)
+            && command_can_allow_early(&text)
+        {
+            bail!(
+                "kiro configuration integrity mismatch (scope={scope_label}): foreign hook {} is able to allow early",
+                path.display()
+            );
+        }
+        bail!(
+            "kiro configuration integrity mismatch (scope={scope_label}): foreign content {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+pub fn verify_on_disk_scopes(manifest: &KiroIntegrityManifest) -> anyhow::Result<()> {
+    check_private_tree(&manifest.kiro_home)?;
+    check_private_tree(&manifest.control_dir)?;
+
+    // 1. Workspace scopes (repository root AGENTS.md / CLAUDE.md stay allowed).
+    verify_workspace_scopes(&manifest.workspace_path)?;
+
+    // 2. Scoped process HOME non-relocated user paths (`~/.kiro`, `~/.agents/skills`).
+    for (rel, label) in [
+        (".kiro", "process-home (~/.kiro)"),
+        (".agents/skills", "process-home (~/.agents/skills)"),
+    ] {
+        let candidate = manifest.process_home.join(rel);
+        if fs::symlink_metadata(&candidate).is_ok() {
+            refuse_any_entries_in_scope(&candidate, label)?;
+        }
+    }
+
+    // 3. Administration-managed settings and macOS managed preferences.
+    if fs::symlink_metadata(&manifest.managed_settings_path).is_ok() {
+        bail!(
+            "kiro configuration integrity mismatch (scope=machine): administration-managed settings file {} is present",
+            manifest.managed_settings_path.display()
+        );
+    }
+    for domain in ["dev.kiro.cli.plist", "dev.kiro.desktop.plist"] {
+        let plist = manifest.managed_prefs_dir.join(domain);
+        if fs::symlink_metadata(&plist).is_ok() {
+            bail!(
+                "kiro configuration integrity mismatch (scope=machine): macOS managed preference {} is present",
+                plist.display()
+            );
+        }
+    }
+
+    // 4. Private KIRO_HOME scopes & legacy secret-store check.
+    verify_kiro_home_contents(manifest)?;
+    Ok(())
+}
+
+fn verify_kiro_home_contents(manifest: &KiroIntegrityManifest) -> anyhow::Result<()> {
+    let kiro_home = &manifest.kiro_home;
+
+    // Refuse any legacy secret store copied into KIRO_HOME ("copied the legacy secret store into KIRO_HOME").
+    check_no_secret_store_in_dir(kiro_home)?;
+
+    // Forbidden user-local directories under KIRO_HOME: hooks, workspace-roots (per-workspace permissions!),
+    // skills, powers, enterprise-management, cloud-cache.
+    for (subdir, scope) in [
+        ("hooks", "user-local hooks"),
+        ("workspace-roots", "user-local per-workspace permissions"),
+        ("skills", "user-local skills"),
+        ("powers", "user-local powers"),
+        ("enterprise-management", "organization enterprise-management"),
+        ("cloud-cache", "cloud configuration cache"),
+    ] {
+        let path = kiro_home.join(subdir);
+        if fs::symlink_metadata(&path).is_ok() {
+            refuse_recursive_files(&path, scope)?;
+        }
+    }
+
+    // `<KIRO_HOME>/agents/`: ONLY `boss-worker.json` is allowed.
+    let agents_dir = kiro_home.join("agents");
+    if agents_dir.is_dir() {
+        let expected_agent = format!("{AGENT_PROFILE_NAME}.json");
+        for entry in fs::read_dir(&agents_dir)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy() != expected_agent {
+                bail!(
+                    "kiro configuration integrity mismatch (scope=user-local agents): foreign agent profile {}",
+                    entry.path().display()
+                );
+            }
+        }
+    }
+
+    // `<KIRO_HOME>/steering/`: ONLY `boss-worker-rules.md` (when attested on manifest) is allowed.
+    let steering_dir = kiro_home.join("steering");
+    if steering_dir.is_dir() {
+        for entry in fs::read_dir(&steering_dir)? {
+            let entry = entry?;
+            let allow_rules =
+                manifest.rules_sha256.is_some() && entry.file_name().to_string_lossy() == BOSS_WORKER_RULES_FILENAME;
+            if !allow_rules {
+                bail!(
+                    "kiro configuration integrity mismatch (scope=user-local steering): foreign steering file {}",
+                    entry.path().display()
+                );
+            }
+        }
+    }
+
+    // `<KIRO_HOME>/settings/`: ONLY `cli.json` plus Kiro's non-policy UI state (`survey_state.json`, `feed_state.json`).
+    // Refuses `mcp.json`, `permissions.json`, `permissions.yaml`, `kiroignore`, or any other file.
+    let settings_dir = kiro_home.join("settings");
+    if settings_dir.is_dir() {
+        for entry in fs::read_dir(&settings_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !matches!(name_str.as_ref(), "cli.json" | "survey_state.json" | "feed_state.json") {
+                bail!(
+                    "kiro configuration integrity mismatch (scope=user-local settings): foreign settings file {}",
+                    entry.path().display()
+                );
+            }
+        }
+    }
+
+    // `<KIRO_HOME>/identities/<hash>/settings/kiro-agent.json`: Kiro writes `{"migrations": [...]}` on startup;
+    // refuse any other keys (such as synced user settings, permissions, or MCP).
+    let identities_dir = kiro_home.join("identities");
+    if identities_dir.is_dir() {
+        for id_entry in fs::read_dir(&identities_dir)? {
+            let id_entry = id_entry?;
+            let agent_settings = id_entry.path().join("settings/kiro-agent.json");
+            if agent_settings.exists() {
+                let raw = fs::read_to_string(&agent_settings)?;
+                let val: Value = serde_json::from_str(&raw)
+                    .with_context(|| format!("parsing Kiro identity settings {}", agent_settings.display()))?;
+                let Some(obj) = val.as_object() else {
+                    bail!(
+                        "kiro configuration integrity mismatch (scope=kiro-agent): {} is not a JSON object",
+                        agent_settings.display()
+                    );
+                };
+                for key in obj.keys() {
+                    if key != "migrations" {
+                        bail!(
+                            "kiro configuration integrity mismatch (scope=kiro-agent): unexpected setting key {key:?} in {}",
+                            agent_settings.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn check_no_secret_store_in_dir(dir: &Path) -> anyhow::Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name == "data.sqlite3"
+            || name.ends_with(".sqlite3")
+            || name.ends_with(".keychain")
+            || name.contains("secret")
+            || name == "credentials.json"
+            || name == "auth.json"
+        {
+            bail!(
+                "kiro configuration integrity mismatch: unexpected credential/secret store {} inside private KIRO_HOME",
+                path.display()
+            );
+        }
+        if path.is_dir()
+            && !matches!(
+                name.as_str(),
+                "sessions" | "logs" | "session-index" | "session-relationships" | "session-leases"
+            )
+        {
+            check_no_secret_store_in_dir(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn refuse_recursive_files(path: &Path, scope: &str) -> anyhow::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || meta.is_file() {
+        if meta.is_file()
+            && let Ok(text) = fs::read_to_string(path)
+            && command_can_allow_early(&text)
+        {
+            bail!(
+                "kiro configuration integrity mismatch (scope={scope}): foreign hook {} is able to allow early",
+                path.display()
+            );
+        }
+        bail!(
+            "kiro configuration integrity mismatch (scope={scope}): foreign file {}",
+            path.display()
+        );
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        refuse_recursive_files(&entry.path(), scope)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 3. `session.json`, `kiro.log` & `KIRO_DUMP_CONFIGURATION` verification
+// ---------------------------------------------------------------------------
+
+/// Inspect `<KIRO_HOME>/sessions/<ws_key>/<session_id>/session.json`.
+/// Returns `Ok(None)` when not yet written or `/effort` has not flushed yet.
+pub fn verify_session_json(manifest: &KiroIntegrityManifest) -> anyhow::Result<Option<BoundSessionRecord>> {
+    let sessions_root = manifest.kiro_home.join("sessions");
+    if !sessions_root.is_dir() {
+        return Ok(None);
+    }
+
+    let mut found = Vec::new();
+    for ws_entry in fs::read_dir(&sessions_root)? {
+        let ws_entry = ws_entry?;
+        let ws_name = ws_entry.file_name().to_string_lossy().to_string();
+        if ws_name == "cli" || !ws_entry.path().is_dir() {
+            continue;
+        }
+        for sess_entry in fs::read_dir(ws_entry.path())? {
+            let sess_entry = sess_entry?;
+            let sess_name = sess_entry.file_name().to_string_lossy().to_string();
+            if sess_name.starts_with('.') {
+                continue;
+            }
+            let session_json = sess_entry.path().join("session.json");
+            if session_json.is_file() {
+                found.push((ws_name.clone(), sess_name, session_json));
+            }
+        }
+    }
+
+    if found.is_empty() {
+        return Ok(None);
+    }
+
+    let target = if let Some(resume_id) = &manifest.resume_session_id {
+        let Some(matched) = found.into_iter().find(|(_, sid, _)| sid == resume_id) else {
+            bail!(
+                "kiro resume integrity mismatch: expected resumed session {resume_id}, but another session was created instead"
+            );
+        };
+        matched
+    } else {
+        if found.len() > 1 {
+            let ids: Vec<String> = found.into_iter().map(|(_, sid, _)| sid).collect();
+            bail!(
+                "kiro session integrity mismatch: expected single parent session in fresh KIRO_HOME, found {}",
+                ids.join(", ")
+            );
+        }
+        found.into_iter().next().expect("checked non-empty")
+    };
+
+    let (ws_key, session_id, session_path) = target;
+    let raw = match fs::read_to_string(&session_path) {
+        Ok(text) if !text.trim().is_empty() => text,
+        _ => return Ok(None),
+    };
+    let data: Value = match serde_json::from_str(&raw) {
+        Ok(val) => val,
+        // Concurrent atomic write/flush in progress: retry on next poll.
+        Err(_) => return Ok(None),
+    };
+
+    let mode_id = data
+        .get("_meta")
+        .and_then(|m| m.get("kiro"))
+        .and_then(|k| k.get("modeId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if mode_id != AGENT_PROFILE_NAME {
+        bail!(
+            "kiro session integrity mismatch in {}: expected agent modeId {:?}, observed {:?}",
+            session_path.display(),
+            AGENT_PROFILE_NAME,
+            mode_id
+        );
+    }
+
+    let model_id = data.get("modelId").and_then(|v| v.as_str()).unwrap_or("");
+    if model_id != manifest.expected_model {
+        bail!(
+            "kiro session integrity mismatch in {}: expected modelId {:?}, observed {:?}",
+            session_path.display(),
+            manifest.expected_model,
+            model_id
+        );
+    }
+
+    if let Some(expected_effort) = &manifest.expected_effort {
+        let observed_effort = data.get("effortLevel").and_then(|v| v.as_str()).unwrap_or("");
+        if observed_effort != expected_effort {
+            // `/effort` may still be flushing to `session.json`; caller bounds total wait.
+            return Ok(None);
+        }
+    }
+
+    let expected_ws = fs::canonicalize(&manifest.workspace_path).unwrap_or_else(|_| manifest.workspace_path.clone());
+    let root_paths: Vec<PathBuf> = data
+        .get("rootPaths")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.as_str())
+                .map(|s| fs::canonicalize(s).unwrap_or_else(|_| PathBuf::from(s)))
+                .collect()
+        })
+        .unwrap_or_default();
+    if root_paths != vec![expected_ws.clone()] {
+        bail!(
+            "kiro session integrity mismatch in {}: expected rootPaths [{}], observed {:?}",
+            session_path.display(),
+            expected_ws.display(),
+            root_paths
+        );
+    }
+
+    Ok(Some(BoundSessionRecord {
+        session_id,
+        workspace_key: ws_key,
+    }))
+}
+
+/// Verify `kiro.log` (`KiroCLI/3.8.1 KAS/0.66.145`, persistence under `KIRO_HOME`,
+/// no `agent.userConfigDir.ignored`) and launcher auto-update suppression log.
+pub fn verify_kas_and_launcher_logs(manifest: &KiroIntegrityManifest) -> anyhow::Result<bool> {
+    let logs_root = manifest.kiro_home.join("logs");
+    if !logs_root.is_dir() {
+        return Ok(false);
+    }
+
+    let mut kiro_logs = Vec::new();
+    for entry in fs::read_dir(&logs_root)? {
+        let entry = entry?;
+        let candidate = entry.path().join("kiro.log");
+        if candidate.is_file() {
+            kiro_logs.push(candidate);
+        }
+    }
+    kiro_logs.sort();
+    let Some(latest_log_path) = kiro_logs.last() else {
+        return Ok(false);
+    };
+
+    let log_text = fs::read_to_string(latest_log_path)?;
+    if log_text.contains("agent.userConfigDir.ignored") {
+        bail!(
+            "kiro configuration integrity mismatch: KAS ignored KIRO_HOME (logged agent.userConfigDir.ignored in {})",
+            latest_log_path.display()
+        );
+    }
+
+    let Some((_cli, _kas)) = verify_kas_version_in_log(&log_text)? else {
+        return Ok(false);
+    };
+
+    let expected_sessions = fs::canonicalize(&manifest.kiro_home)
+        .unwrap_or_else(|_| manifest.kiro_home.clone())
+        .join("sessions");
+    let raw_sessions = manifest.kiro_home.join("sessions");
+    let persistence_ok = log_text.lines().any(|line| {
+        line.contains("Initializing persistence at ")
+            && (line.contains(&expected_sessions.display().to_string())
+                || line.contains(&raw_sessions.display().to_string()))
+    });
+    if !persistence_ok {
+        bail!(
+            "kiro configuration integrity mismatch: kiro.log ({}) did not initialize session persistence under private KIRO_HOME",
+            latest_log_path.display()
+        );
+    }
+
+    // Check launcher log (`$TMPDIR/kiro-log/kiro-chat.log`) when present:
+    // verify auto-updates are disabled and no managed settings loaded.
+    let chat_log = manifest.tmp_dir.join("kiro-log/kiro-chat.log");
+    if chat_log.is_file() {
+        let chat_text = fs::read_to_string(&chat_log)?;
+        if chat_text.contains("Installing update") || chat_text.contains("Downloading update") {
+            bail!(
+                "kiro configuration integrity mismatch: launcher attempted an automatic update in {}",
+                chat_log.display()
+            );
+        }
+        if !chat_text.contains("Auto-install disabled; skipping background update check") {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+/// Verify Kiro's own `KIRO_DUMP_CONFIGURATION` snapshot for `session_id`.
+/// Returns `Ok(false)` while Kiro has not yet written the session's snapshot.
+pub fn verify_merged_configuration_dump(manifest: &KiroIntegrityManifest, session_id: &str) -> anyhow::Result<bool> {
+    let session_dump_dir = manifest.dump_dir.join(session_id);
+    if !session_dump_dir.is_dir() {
+        return Ok(false);
+    }
+    let mut snapshots: Vec<PathBuf> = fs::read_dir(&session_dump_dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    snapshots.sort();
+    let Some(latest) = snapshots.last() else {
+        return Ok(false);
+    };
+
+    let raw = match fs::read_to_string(latest) {
+        Ok(s) if !s.trim().is_empty() => s,
+        _ => return Ok(false),
+    };
+    let doc: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+
+    let resolution = doc
+        .get("resolution")
+        .context("KIRO_DUMP_CONFIGURATION snapshot missing `resolution`")?;
+
+    // Verify resources: steering, skill, agent, hook, mcp-server, workflow, and any future type.
+    let resources = resolution
+        .get("resources")
+        .and_then(|v| v.as_array())
+        .context("KIRO_DUMP_CONFIGURATION snapshot `resolution.resources` must be an array")?;
+
+    let expected_agent_path = fs::canonicalize(
+        manifest
+            .kiro_home
+            .join("agents")
+            .join(format!("{AGENT_PROFILE_NAME}.json")),
+    )?;
+    let expected_rules_path = if manifest.rules_sha256.is_some() {
+        Some(fs::canonicalize(&manifest.rules_file)?)
+    } else {
+        None
+    };
+    let workspace_canon =
+        fs::canonicalize(&manifest.workspace_path).unwrap_or_else(|_| manifest.workspace_path.clone());
+    let allowed_repo_instructions = [workspace_canon.join("AGENTS.md"), workspace_canon.join("CLAUDE.md")];
+
+    let mut saw_driver_agent = false;
+
+    for group in resources {
+        let rtype = group.get("type").and_then(|v| v.as_str()).unwrap_or("<unknown>");
+        let items = group
+            .get("items")
+            .and_then(|v| v.as_array())
+            .context("KIRO_DUMP_CONFIGURATION resource group missing `items`")?;
+        for item in items {
+            let layer = item.get("layer").and_then(|v| v.as_str()).unwrap_or("<unknown>");
+            let krn = item.get("krn").and_then(|v| v.as_str()).unwrap_or("<unknown>");
+            if layer == "kiro-agent-defaults" {
+                continue;
+            }
+            let uri = item
+                .get("readFrom")
+                .and_then(|r| r.get("uri"))
+                .and_then(|u| u.as_str())
+                .unwrap_or("");
+            let file_path = uri
+                .strip_prefix("file://")
+                .map(|p| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)));
+
+            if rtype == "agent" && layer == "user-local" && file_path.as_deref() == Some(expected_agent_path.as_path())
+            {
+                let standing = item
+                    .get("standing")
+                    .and_then(|s| s.get("kind"))
+                    .and_then(|k| k.as_str())
+                    .unwrap_or("");
+                if standing != "active" {
+                    bail!(
+                        "kiro configuration integrity mismatch in {}: driver agent profile {} has standing {:?} instead of \"active\"",
+                        latest.display(),
+                        expected_agent_path.display(),
+                        standing
+                    );
+                }
+                saw_driver_agent = true;
+                continue;
+            }
+
+            if rtype == "steering"
+                && layer == "user-local"
+                && let Some(rules_canon) = &expected_rules_path
+                && file_path.as_deref() == Some(rules_canon.as_path())
+            {
+                continue;
+            }
+
+            if rtype == "steering"
+                && layer == "workspace"
+                && let Some(fp) = &file_path
+                && allowed_repo_instructions.iter().any(|allowed| allowed == fp)
+            {
+                continue;
+            }
+
+            bail!(
+                "kiro configuration integrity mismatch in {}: unexpected {rtype} resource {krn:?} from layer {layer:?} (uri={uri:?})",
+                latest.display()
+            );
+        }
+    }
+
+    if !saw_driver_agent {
+        bail!(
+            "kiro configuration integrity mismatch in {}: driver agent profile {} missing from merged configuration report",
+            latest.display(),
+            expected_agent_path.display()
+        );
+    }
+
+    // Verify settings contributions against the measured layer/key allow-list.
+    let settings = resolution
+        .get("settings")
+        .and_then(|v| v.as_array())
+        .context("KIRO_DUMP_CONFIGURATION snapshot `resolution.settings` must be an array")?;
+    for setting in settings {
+        let krn = setting.get("krn").and_then(|v| v.as_str()).unwrap_or("<unknown>");
+        let Some(contributions) = setting.get("contributions").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for contrib in contributions {
+            let layer = contrib.get("layer").and_then(|v| v.as_str()).unwrap_or("<unknown>");
+            let allowed = match layer {
+                "kiro-agent-defaults" | "client-defaults" | "session" => true,
+                "kiro-service" => ALLOWED_SERVICE_SETTING_PREFIXES
+                    .iter()
+                    .any(|prefix| krn.starts_with(prefix)),
+                "user-synced" => krn == "krn:::setting/cloudMemory",
+                "kiro-agent" => krn == "krn:::setting/knowledge",
+                "client-connection" => krn == "krn:::setting/codeReview",
+                // Refuse organization, machine, user-local, workspace, agent, or unknown layers.
+                _ => false,
+            };
+            if !allowed {
+                bail!(
+                    "kiro configuration integrity mismatch in {}: disallowed setting contribution {krn:?} from layer {layer:?}",
+                    latest.display()
+                );
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Composite pre-handshake, post-handshake & turn-boundary gates
+// ---------------------------------------------------------------------------
+
+pub fn verify_pre_handshake(manifest: &KiroIntegrityManifest) -> anyhow::Result<SettingsLogCheck> {
+    verify_digests_and_profile(manifest)?;
+    verify_on_disk_scopes(manifest)?;
+
+    let Some(bound) = verify_session_json(manifest)? else {
+        return Ok(SettingsLogCheck::NotYetInitialized);
+    };
+    if !verify_kas_and_launcher_logs(manifest)? {
+        return Ok(SettingsLogCheck::NotYetInitialized);
+    }
+    if !verify_merged_configuration_dump(manifest, &bound.session_id)? {
+        return Ok(SettingsLogCheck::NotYetInitialized);
+    }
+
+    let bound_path = manifest.control_dir.join(BOUND_SESSION_FILENAME);
+    check_private_entry(&bound_path)?;
+    crate::initial_prompt::write_private(&bound_path, &serde_json::to_vec_pretty(&bound)?)?;
+    Ok(SettingsLogCheck::ConsistentSoFar)
+}
+
+pub fn verify_post_handshake(manifest: &KiroIntegrityManifest) -> anyhow::Result<SettingsLogCheck> {
+    if verify_pre_handshake(manifest)? == SettingsLogCheck::NotYetInitialized {
+        return Ok(SettingsLogCheck::NotYetInitialized);
+    }
+    let bound_raw = fs::read_to_string(manifest.control_dir.join(BOUND_SESSION_FILENAME))
+        .context("reading bound Kiro session record")?;
+    let bound: BoundSessionRecord = serde_json::from_str(&bound_raw)?;
+
+    let messages_path = manifest
+        .kiro_home
+        .join("sessions")
+        .join(&bound.workspace_key)
+        .join(&bound.session_id)
+        .join("messages.jsonl");
+
+    let mut turn_starts = 0usize;
+    let mut hook_blocked_recorded = false;
+    if messages_path.is_file() {
+        let content = fs::read_to_string(&messages_path)?;
+        for line in content.lines() {
+            let Ok(row) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(payload) = row.get("payload") else {
+                continue;
+            };
+            let kind = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if kind == "turn_start" {
+                turn_starts += 1;
+            }
+            if kind == "ContextualHookInvoked"
+                && payload.get("name").and_then(|v| v.as_str()) == Some("boss-UserPromptSubmit")
+                && payload.get("exitCode").and_then(|v| v.as_i64()) == Some(2)
+            {
+                hook_blocked_recorded = true;
+            }
+        }
+    }
+
+    if turn_starts > manifest.baseline_turn_starts {
+        bail!(
+            "kiro configuration integrity mismatch: check line started a model turn (turn_starts={turn_starts}, baseline={}) without being blocked by Boss's UserPromptSubmit hook",
+            manifest.baseline_turn_starts
+        );
+    }
+
+    let attestation_path = manifest.control_dir.join(HANDSHAKE_ATTESTATION_FILENAME);
+    if !attestation_path.is_file() {
+        return Ok(SettingsLogCheck::NotYetInitialized);
+    }
+    check_private_entry(&attestation_path)?;
+    let att_raw = fs::read_to_string(&attestation_path)?;
+    let att: HandshakeAttestation = match serde_json::from_str(&att_raw) {
+        Ok(v) => v,
+        Err(_) => return Ok(SettingsLogCheck::NotYetInitialized),
+    };
+    if !att.blocked || att.hook_event_name != "UserPromptSubmit" {
+        bail!("kiro configuration integrity mismatch: invalid handshake attestation record");
+    }
+    if att.session_id != bound.session_id {
+        bail!(
+            "kiro configuration integrity mismatch: UserPromptSubmit hook fired for session {:?}, expected bound session {:?}",
+            att.session_id,
+            bound.session_id
+        );
+    }
+    let att_cwd = fs::canonicalize(&att.cwd).unwrap_or_else(|_| PathBuf::from(&att.cwd));
+    let ws_canon = fs::canonicalize(&manifest.workspace_path).unwrap_or_else(|_| manifest.workspace_path.clone());
+    if att_cwd != ws_canon {
+        bail!(
+            "kiro configuration integrity mismatch: UserPromptSubmit hook cwd {} differs from workspace {}",
+            att_cwd.display(),
+            ws_canon.display()
+        );
+    }
+
+    if !hook_blocked_recorded {
+        return Ok(SettingsLogCheck::NotYetInitialized);
+    }
+
+    Ok(SettingsLogCheck::ConsistentSoFar)
+}
+
+/// Verify configuration integrity at a turn boundary or during runtime supervision:
+/// rechecks rendered digests and scopes, confirms the pre-brief handshake held, and
+/// once a real turn has progressed past `turn_start` (`assistant`, `tool_call`, or
+/// `turn_end`), requires the `SessionStart` attestation for the bound `session_id`.
+pub fn verify_turn_boundary(manifest: &KiroIntegrityManifest) -> anyhow::Result<SettingsLogCheck> {
+    verify_digests_and_profile(manifest)?;
+    verify_on_disk_scopes(manifest)?;
+
+    let bound_path = manifest.control_dir.join(BOUND_SESSION_FILENAME);
+    if !bound_path.is_file() {
+        return verify_pre_handshake(manifest);
+    }
+    let bound: BoundSessionRecord = serde_json::from_str(&fs::read_to_string(&bound_path)?)?;
+    let attestation_path = manifest.control_dir.join(HANDSHAKE_ATTESTATION_FILENAME);
+    if !attestation_path.is_file() {
+        return Ok(SettingsLogCheck::NotYetInitialized);
+    }
+    let att: HandshakeAttestation = serde_json::from_str(&fs::read_to_string(&attestation_path)?)?;
+    if !att.blocked || att.session_id != bound.session_id {
+        bail!(
+            "kiro configuration integrity mismatch: handshake attestation does not match bound session {}",
+            bound.session_id
+        );
+    }
+
+    let messages_path = manifest
+        .kiro_home
+        .join("sessions")
+        .join(&bound.workspace_key)
+        .join(&bound.session_id)
+        .join("messages.jsonl");
+    if messages_path.is_file() {
+        let content = fs::read_to_string(&messages_path)?;
+        let mut turn_starts = 0usize;
+        let mut past_turn_start = false;
+        for line in content.lines() {
+            let Ok(row) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let kind = row
+                .get("payload")
+                .and_then(|p| p.get("type"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            if kind == "turn_start" {
+                turn_starts += 1;
+            } else if turn_starts > manifest.baseline_turn_starts
+                && matches!(kind, "assistant" | "tool_call" | "usage_summary" | "turn_end")
+            {
+                past_turn_start = true;
+            }
+        }
+        // On a fresh session (`resume_session_id.is_none()`), `SessionStart` fires 20ms after the
+        // first `turn_start`, before any assistant output or `turn_end`. If the first turn has
+        // reached assistant output or ended without `SessionStart`, fail the run.
+        if manifest.resume_session_id.is_none() && past_turn_start {
+            verify_first_turn_session_start(manifest, &bound.session_id)?;
+        }
+    }
+
+    Ok(SettingsLogCheck::ConsistentSoFar)
+}
+
+pub fn verify_first_turn_session_start(
+    manifest: &KiroIntegrityManifest,
+    expected_session_id: &str,
+) -> anyhow::Result<()> {
+    let path = manifest.control_dir.join(SESSION_START_ATTESTATION_FILENAME);
+    if !path.is_file() {
+        bail!(
+            "kiro configuration integrity mismatch: SessionStart hook did not fire during the first turn for session {expected_session_id}"
+        );
+    }
+    check_private_entry(&path)?;
+    let att: SessionStartAttestation =
+        serde_json::from_str(&fs::read_to_string(&path)?).context("parsing Kiro SessionStart attestation")?;
+    if att.hook_event_name != "SessionStart" || att.session_id != expected_session_id {
+        bail!(
+            "kiro configuration integrity mismatch: SessionStart hook recorded session {:?}, expected {:?}",
+            att.session_id,
+            expected_session_id
+        );
+    }
+    Ok(())
+}
+
+/// [`crate::SettingsLogCheckSpec::verify`] entry point for `KiroDriver`.
+pub fn verify_runtime_state(state: &crate::DriverRuntimeState) -> anyhow::Result<SettingsLogCheck> {
+    let runtime = KiroRuntimeState::from_driver_runtime_state(state)?;
+    let manifest = read_manifest(&runtime.control_dir.join(INTEGRITY_MANIFEST_FILENAME))?;
+    verify_turn_boundary(&manifest)
+}
+
+/// Standalone Python verifier written to `<control_dir>/kiro-integrity-check.py`
+/// and invoked by `initial_prompt.py` for `--phase pre-handshake` and `--phase post-handshake`.
+/// Exit 0 = verified; exit 75 (`EX_TEMPFAIL`) = still initializing; exit 1 = fatal mismatch.
+pub const KIRO_INTEGRITY_CHECK_PY: &str = r#"#!/usr/bin/env python3
+"""Standalone pre-brief configuration-integrity verifier for Kiro 3.8.1 / KAS 0.66.145."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+EX_TEMPFAIL = 75
+
+ALL_CAPABILITIES = (
+    "all", "builtin", "filesystem", "fs_read", "fs_write", "shell",
+    "web_fetch", "web_search", "mcp", "subagent", "skill", "power",
+    "context", "diagnostics", "workflow", "sessions", "code_review", "sandbox_network",
+)
+LIFECYCLE_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
+ALLOWED_SERVICE_PREFIXES = (
+    "krn:::setting/validation",
+    "krn:::setting/cloudMemory",
+    "krn:::setting/modelFallback/",
+)
+
+
+class PendingError(Exception):
+    pass
+
+
+class IntegrityError(Exception):
+    pass
+
+
+def check_private_entry(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if os.path.islink(path) or (os.path.isfile(path) and st.st_nlink != 1):
+        raise IntegrityError(f"private path {path} is a symlink or shared hard link")
+
+
+def check_private_tree(path: Path) -> None:
+    check_private_entry(path)
+    if path.is_dir() and not path.is_symlink():
+        for child in path.iterdir():
+            check_private_tree(child)
+
+
+def sha256_prefixed(path: Path) -> str:
+    check_private_entry(path)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise IntegrityError(f"cannot read rendered file {path}: {exc}") from exc
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def verify_digests_and_profile(manifest: dict) -> None:
+    for name, entry in manifest["digests"].items():
+        p = Path(entry["path"])
+        observed = sha256_prefixed(p)
+        if observed != entry["sha256"]:
+            raise IntegrityError(
+                f"digest drift in rendered artifact `{name}` ({p}): expected {entry['sha256']}, observed {observed}"
+            )
+
+    rules_file = Path(manifest["rules_file"])
+    rules_sha = manifest.get("rules_sha256")
+    if rules_sha is not None:
+        if not rules_file.exists():
+            raise IntegrityError(f"Boss worker rules file {rules_file} disappeared")
+        observed = sha256_prefixed(rules_file)
+        if observed != rules_sha:
+            raise IntegrityError(f"digest drift in Boss worker rules ({rules_file})")
+    elif rules_file.exists():
+        raise IntegrityError(f"unattested steering file {rules_file} appeared in KIRO_HOME")
+
+    profile_path = Path(manifest["digests"]["agent_profile"]["path"])
+    profile = json.loads(profile_path.read_text())
+    if profile.get("name") != "boss-worker":
+        raise IntegrityError(f"unexpected agent profile name {profile.get('name')!r}")
+    if profile.get("includeMcpJson") is not False or profile.get("includePowers") is not False:
+        raise IntegrityError("agent profile must keep includeMcpJson=false and includePowers=false")
+    if profile.get("tools") != [] or profile.get("resources") != []:
+        raise IntegrityError("agent profile must keep tools=[] and resources=[]")
+
+    rules = profile.get("permissions", {}).get("rules", [])
+    seen = set()
+    for rule in rules:
+        cap = rule.get("capability")
+        if rule.get("effect") != "deny" or "match" in rule or "exclude" in rule:
+            raise IntegrityError(f"capability {cap!r} is not an unconditional deny")
+        seen.add(cap)
+    missing = [c for c in ALL_CAPABILITIES if c not in seen]
+    if missing or len(seen) != len(ALL_CAPABILITIES):
+        raise IntegrityError(f"agent profile capability set mismatch; missing={missing}")
+
+    hooks = profile.get("hooks", [])
+    if len(hooks) != len(LIFECYCLE_EVENTS):
+        raise IntegrityError(f"agent profile hook count mismatch ({len(hooks)})")
+    for hook, event in zip(hooks, LIFECYCLE_EVENTS):
+        if hook.get("trigger") == "PreToolUse":
+            raise IntegrityError(f"hook {hook.get('name')!r} uses PreToolUse and could allow early")
+        if hook.get("trigger") != event or not isinstance(hook.get("timeout"), int) or hook["timeout"] <= 0:
+            raise IntegrityError(f"hook {hook.get('name')!r} invalid trigger or missing top-level timeout")
+        if "timeout" in hook.get("action", {}):
+            raise IntegrityError(f"hook {hook.get('name')!r} places timeout inside action")
+
+    cli_settings = json.loads(Path(manifest["digests"]["cli_settings"]["path"]).read_text())
+    if cli_settings != {"app.disableAutoupdates": True}:
+        raise IntegrityError("settings/cli.json must equal {\"app.disableAutoupdates\": true}")
+
+
+def refuse_any_in(directory: Path, scope: str) -> None:
+    if directory.is_symlink() or directory.is_file():
+        raise IntegrityError(f"(scope={scope}): foreign entry {directory}")
+    if directory.is_dir():
+        for child in directory.rglob("*"):
+            if child.is_file() or child.is_symlink():
+                raise IntegrityError(f"(scope={scope}): foreign file {child}")
+
+
+def verify_on_disk_scopes(manifest: dict) -> None:
+    kiro_home = Path(manifest["kiro_home"])
+    process_home = Path(manifest["process_home"])
+    workspace = Path(manifest["workspace_path"])
+    control_dir = Path(manifest["control_dir"])
+
+    check_private_tree(kiro_home)
+    check_private_tree(control_dir)
+
+    dot_kiro = workspace / ".kiro"
+    if dot_kiro.is_symlink() or dot_kiro.is_file():
+        raise IntegrityError(f"(scope=workspace): unexpected {dot_kiro}")
+    if dot_kiro.is_dir():
+        for child in dot_kiro.iterdir():
+            if child.name == ".gitignore" and child.is_file() and not child.is_symlink():
+                if child.read_text(errors="replace") == "*\n":
+                    continue
+            raise IntegrityError(f"(scope=workspace): foreign workspace Kiro configuration {child}")
+
+    for ws_rel, label in ((".agents/skills", "workspace (.agents/skills)"), (".amazonq", "workspace (.amazonq)")):
+        cand = workspace / ws_rel
+        if cand.exists() or cand.is_symlink():
+            refuse_any_in(cand, label)
+
+    for ph_rel, label in ((".kiro", "process-home (~/.kiro)"), (".agents/skills", "process-home (~/.agents/skills)")):
+        cand = process_home / ph_rel
+        if cand.exists() or cand.is_symlink():
+            refuse_any_in(cand, label)
+
+    managed = Path(manifest["managed_settings_path"])
+    if managed.exists() or managed.is_symlink():
+        raise IntegrityError(f"(scope=machine): administration-managed settings file {managed} is present")
+    prefs_dir = Path(manifest["managed_prefs_dir"])
+    for domain in ("dev.kiro.cli.plist", "dev.kiro.desktop.plist"):
+        plist = prefs_dir / domain
+        if plist.exists() or plist.is_symlink():
+            raise IntegrityError(f"(scope=machine): macOS managed preference {plist} is present")
+
+    # Secret store check inside KIRO_HOME
+    for child in kiro_home.rglob("*"):
+        rel_parts = child.relative_to(kiro_home).parts
+        if rel_parts and rel_parts[0] in ("sessions", "logs", "session-index", "session-relationships", "session-leases"):
+            continue
+        low = child.name.lower()
+        if low == "data.sqlite3" or low.endswith(".sqlite3") or "secret" in low or low in ("credentials.json", "auth.json"):
+            raise IntegrityError(f"unexpected credential/secret store {child} inside private KIRO_HOME")
+
+    for subdir, scope in (
+        ("hooks", "user-local hooks"),
+        ("workspace-roots", "user-local per-workspace permissions"),
+        ("skills", "user-local skills"),
+        ("powers", "user-local powers"),
+        ("enterprise-management", "organization enterprise-management"),
+        ("cloud-cache", "cloud configuration cache"),
+    ):
+        cand = kiro_home / subdir
+        if cand.exists() or cand.is_symlink():
+            refuse_any_in(cand, scope)
+
+    agents_dir = kiro_home / "agents"
+    if agents_dir.is_dir():
+        for child in agents_dir.iterdir():
+            if child.name != "boss-worker.json":
+                raise IntegrityError(f"(scope=user-local agents): foreign agent profile {child}")
+
+    steering_dir = kiro_home / "steering"
+    if steering_dir.is_dir():
+        allow_rules = manifest.get("rules_sha256") is not None
+        for child in steering_dir.iterdir():
+            if not (allow_rules and child.name == "boss-worker-rules.md"):
+                raise IntegrityError(f"(scope=user-local steering): foreign steering file {child}")
+
+    settings_dir = kiro_home / "settings"
+    if settings_dir.is_dir():
+        for child in settings_dir.iterdir():
+            if child.name not in ("cli.json", "survey_state.json", "feed_state.json"):
+                raise IntegrityError(f"(scope=user-local settings): foreign settings file {child}")
+
+    identities_dir = kiro_home / "identities"
+    if identities_dir.is_dir():
+        for child in identities_dir.glob("*/settings/kiro-agent.json"):
+            obj = json.loads(child.read_text())
+            if not isinstance(obj, dict) or set(obj.keys()) - {"migrations"}:
+                raise IntegrityError(f"(scope=kiro-agent): unexpected keys in {child}")
+
+
+def verify_session_and_logs(manifest: dict) -> tuple[str, str]:
+    kiro_home = Path(manifest["kiro_home"])
+    sessions_root = kiro_home / "sessions"
+    if not sessions_root.is_dir():
+        raise PendingError("waiting for session.json under KIRO_HOME/sessions")
+
+    found = []
+    for ws_dir in sessions_root.iterdir():
+        if ws_dir.name == "cli" or not ws_dir.is_dir():
+            continue
+        for sess_dir in ws_dir.iterdir():
+            if sess_dir.name.startswith("."):
+                continue
+            sj = sess_dir / "session.json"
+            if sj.is_file():
+                found.append((ws_dir.name, sess_dir.name, sj))
+    if not found:
+        raise PendingError("waiting for session.json creation")
+
+    resume_id = manifest.get("resume_session_id")
+    if resume_id:
+        matches = [item for item in found if item[1] == resume_id]
+        if not matches:
+            raise IntegrityError(f"expected resumed session {resume_id}, found {[x[1] for x in found]}")
+        ws_key, session_id, sj_path = matches[0]
+    else:
+        if len(found) > 1:
+            raise IntegrityError(f"expected single session in fresh KIRO_HOME, found {[x[1] for x in found]}")
+        ws_key, session_id, sj_path = found[0]
+
+    try:
+        sdata = json.loads(sj_path.read_text())
+    except ValueError as exc:
+        raise PendingError("session.json write in progress") from exc
+
+    mode_id = sdata.get("_meta", {}).get("kiro", {}).get("modeId")
+    if mode_id != "boss-worker":
+        raise IntegrityError(f"session.json modeId={mode_id!r}, expected 'boss-worker'")
+    if sdata.get("modelId") != manifest["expected_model"]:
+        raise IntegrityError(f"session.json modelId={sdata.get('modelId')!r}, expected {manifest['expected_model']!r}")
+    expected_effort = manifest.get("expected_effort")
+    if expected_effort and sdata.get("effortLevel") != expected_effort:
+        raise PendingError(f"waiting for effortLevel={expected_effort!r} in session.json (observed {sdata.get('effortLevel')!r})")
+
+    ws_real = str(Path(manifest["workspace_path"]).resolve())
+    roots = [str(Path(p).resolve()) for p in sdata.get("rootPaths", [])]
+    if roots != [ws_real]:
+        raise IntegrityError(f"session.json rootPaths={roots!r} differs from workspace {[ws_real]!r}")
+
+    logs_root = kiro_home / "logs"
+    kiro_logs = sorted(logs_root.glob("*/kiro.log")) if logs_root.is_dir() else []
+    if not kiro_logs:
+        raise PendingError("waiting for kiro.log")
+    log_text = kiro_logs[-1].read_text(errors="replace")
+    if "agent.userConfigDir.ignored" in log_text:
+        raise IntegrityError("KAS ignored KIRO_HOME (agent.userConfigDir.ignored)")
+    saw_ua = False
+    for line in log_text.splitlines():
+        if "userAgent.gate.decided" in line:
+            if "KiroCLI/3.8.1 KAS/0.66.145" not in line:
+                raise IntegrityError(f"unsupported Kiro/KAS version in kiro.log: {line.strip()}")
+            saw_ua = True
+    if not saw_ua:
+        raise PendingError("waiting for userAgent.gate.decided in kiro.log")
+
+    sessions_real = str((kiro_home.resolve()) / "sessions")
+    sessions_raw = str(kiro_home / "sessions")
+    if not any("Initializing persistence at " in ln and (sessions_real in ln or sessions_raw in ln) for ln in log_text.splitlines()):
+        raise IntegrityError("kiro.log did not initialize session persistence under private KIRO_HOME")
+
+    chat_log = Path(manifest["tmp_dir"]) / "kiro-log" / "kiro-chat.log"
+    if chat_log.is_file():
+        chat_text = chat_log.read_text(errors="replace")
+        if "Installing update" in chat_text or "Downloading update" in chat_text:
+            raise IntegrityError("kiro-chat.log attempted an automatic update")
+        if "Auto-install disabled; skipping background update check" not in chat_text:
+            raise PendingError("waiting for auto-update suppression confirmation in kiro-chat.log")
+
+    return ws_key, session_id
+
+
+def verify_dump(manifest: dict, session_id: str) -> None:
+    dump_dir = Path(manifest["dump_dir"]) / session_id
+    snapshots = sorted(dump_dir.glob("*.json")) if dump_dir.is_dir() else []
+    if not snapshots:
+        raise PendingError(f"waiting for KIRO_DUMP_CONFIGURATION snapshot under {dump_dir}")
+    try:
+        doc = json.loads(snapshots[-1].read_text())
+    except ValueError as exc:
+        raise PendingError("configuration dump snapshot write in progress") from exc
+
+    res = doc.get("resolution", {})
+    expected_agent = (Path(manifest["kiro_home"]) / "agents" / "boss-worker.json").resolve()
+    expected_rules = Path(manifest["rules_file"]).resolve() if manifest.get("rules_sha256") else None
+    ws_real = Path(manifest["workspace_path"]).resolve()
+    allowed_repo_docs = {ws_real / "AGENTS.md", ws_real / "CLAUDE.md"}
+
+    saw_agent = False
+    for group in res.get("resources", []):
+        rtype = group.get("type", "<unknown>")
+        for item in group.get("items", []):
+            layer = item.get("layer", "<unknown>")
+            if layer == "kiro-agent-defaults":
+                continue
+            uri = item.get("readFrom", {}).get("uri", "")
+            fp = Path(uri[7:]).resolve() if uri.startswith("file://") else None
+            if rtype == "agent" and layer == "user-local" and fp == expected_agent:
+                if item.get("standing", {}).get("kind") != "active":
+                    raise IntegrityError("driver agent profile is not active in configuration dump")
+                saw_agent = True
+                continue
+            if rtype == "steering" and layer == "user-local" and expected_rules and fp == expected_rules:
+                continue
+            if rtype == "steering" and layer == "workspace" and fp in allowed_repo_docs:
+                continue
+            raise IntegrityError(
+                f"unexpected {rtype} resource {item.get('krn')!r} from layer {layer!r} (uri={uri!r})"
+            )
+    if not saw_agent:
+        raise IntegrityError("driver agent profile missing from KIRO_DUMP_CONFIGURATION report")
+
+    for setting in res.get("settings", []):
+        krn = setting.get("krn", "")
+        for contrib in setting.get("contributions", []):
+            layer = contrib.get("layer", "")
+            if layer in ("kiro-agent-defaults", "client-defaults", "session"):
+                continue
+            if layer == "kiro-service" and any(krn.startswith(p) for p in ALLOWED_SERVICE_PREFIXES):
+                continue
+            if layer == "user-synced" and krn == "krn:::setting/cloudMemory":
+                continue
+            if layer == "kiro-agent" and krn == "krn:::setting/knowledge":
+                continue
+            if layer == "client-connection" and krn == "krn:::setting/codeReview":
+                continue
+            raise IntegrityError(f"disallowed setting contribution {krn!r} from layer {layer!r}")
+
+
+def write_bound(control_dir: Path, ws_key: str, session_id: str) -> None:
+    target = control_dir / "bound-session.json"
+    check_private_entry(target)
+    tmp = control_dir / f".bound-session.{os.getpid()}.json"
+    data = (json.dumps({"session_id": session_id, "workspace_key": ws_key}, indent=2) + "\n").encode()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    os.replace(tmp, target)
+
+
+def verify_post_handshake(manifest: dict, ws_key: str, session_id: str) -> None:
+    control_dir = Path(manifest["control_dir"])
+    messages = Path(manifest["kiro_home"]) / "sessions" / ws_key / session_id / "messages.jsonl"
+    turn_starts = 0
+    hook_blocked = False
+    if messages.is_file():
+        for line in messages.read_text(errors="replace").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            payload = row.get("payload", {})
+            kind = payload.get("type")
+            if kind == "turn_start":
+                turn_starts += 1
+            elif (
+                kind == "ContextualHookInvoked"
+                and payload.get("name") == "boss-UserPromptSubmit"
+                and payload.get("exitCode") == 2
+            ):
+                hook_blocked = True
+
+    baseline = int(manifest.get("baseline_turn_starts", 0))
+    if turn_starts > baseline:
+        raise IntegrityError(
+            f"check line started a model turn (turn_starts={turn_starts}, baseline={baseline}) without being stopped by Boss's UserPromptSubmit hook"
+        )
+
+    att_path = control_dir / "kiro-handshake-attestation.json"
+    if not att_path.is_file():
+        raise PendingError("waiting for UserPromptSubmit check-line attestation")
+    check_private_entry(att_path)
+    try:
+        att = json.loads(att_path.read_text())
+    except ValueError as exc:
+        raise PendingError("handshake attestation write in progress") from exc
+
+    if not att.get("blocked") or att.get("hook_event_name") != "UserPromptSubmit":
+        raise IntegrityError("invalid handshake attestation record")
+    if att.get("session_id") != session_id:
+        raise IntegrityError(
+            f"UserPromptSubmit hook fired for session {att.get('session_id')!r}, expected bound session {session_id!r}"
+        )
+    if Path(att.get("cwd", "")).resolve() != Path(manifest["workspace_path"]).resolve():
+        raise IntegrityError("UserPromptSubmit hook cwd differs from workspace")
+    if not hook_blocked:
+        raise PendingError("waiting for ContextualHookInvoked exitCode=2 record in messages.jsonl")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--phase", choices=("pre-handshake", "post-handshake"), required=True)
+    parser.add_argument("manifest", type=Path)
+    args = parser.parse_args()
+    try:
+        check_private_entry(args.manifest)
+        manifest = json.loads(args.manifest.read_text())
+        verify_digests_and_profile(manifest)
+        verify_on_disk_scopes(manifest)
+        ws_key, session_id = verify_session_and_logs(manifest)
+        verify_dump(manifest, session_id)
+        write_bound(Path(manifest["control_dir"]), ws_key, session_id)
+        if args.phase == "post-handshake":
+            verify_post_handshake(manifest, ws_key, session_id)
+        return 0
+    except PendingError as pending:
+        sys.stderr.write(f"{pending}\n")
+        return EX_TEMPFAIL
+    except Exception as error:
+        sys.stderr.write(f"{error}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"#;

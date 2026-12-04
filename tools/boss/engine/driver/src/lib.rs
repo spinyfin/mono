@@ -2144,6 +2144,13 @@ pub trait AgentDriver: Send + Sync {
         None
     }
 
+    /// True when the driver runs a structured pre-brief configuration-integrity
+    /// gate (`pre-brief-gate.json`) inside `initial-prompt.py` rather than the
+    /// Antigravity settings-log matcher (`settings-log-check.json`).
+    fn uses_pre_brief_gate(&self) -> bool {
+        false
+    }
+
     /// Directory holding the launcher's delivery markers and log.
     ///
     /// The default is the directory `<config_dir>/initial-prompt.txt`
@@ -2793,6 +2800,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod grok;
+pub mod kiro;
 pub mod provider_limit;
 pub mod registry;
 
@@ -2804,6 +2812,7 @@ pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;
+pub use kiro::KiroDriver;
 pub use provider_limit::{ProviderLimitKind, ProviderLimitSignal, format_quota_terminal_detail, redact_diagnostic};
 pub use registry::{DriverRegistry, UnknownDriverSlug};
 

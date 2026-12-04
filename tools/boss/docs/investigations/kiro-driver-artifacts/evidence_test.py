@@ -7,7 +7,16 @@ import sys
 import unittest
 
 
-EVIDENCE = [json.loads(line) for line in Path(sys.argv.pop(1)).read_text().splitlines()]
+EVIDENCE = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+LAUNCHER_EVIDENCE = [json.loads(line) for line in Path(sys.argv[2]).read_text().splitlines()]
+del sys.argv[1:3]
+
+
+def launcher_row(case):
+    matches = [r for r in LAUNCHER_EVIDENCE if r.get("case") == case]
+    if len(matches) != 1:
+        raise AssertionError(f"expected 1 row for {case!r}, got {len(matches)}")
+    return matches[0]
 
 
 def rows(case, source, **fields):
@@ -61,6 +70,85 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(len(exits), 4)
         self.assertTrue(all(r["code"] == 0 for r in exits))
         self.assertFalse(any(r.get("action") == "cleanup" for r in EVIDENCE))
+
+    def test_launcher_auth_isolation_and_concurrent_sessions(self):
+        ident = launcher_row("binary_identity")
+        self.assertEqual(ident["version"], "kiro-cli 3.8.1")
+
+        auth = launcher_row("auth_isolation")
+        self.assertFalse(auth["empty_home_whoami"]["authenticated"])
+        self.assertTrue(auth["empty_home_login_prompt_seen"])
+        self.assertEqual(auth["scoped_home_bridged_leaf"], "Library/Application Support/kiro-cli")
+        self.assertTrue(auth["scoped_home_whoami"]["authenticated"])
+        self.assertEqual(auth["kas_user_agent"], "KiroCLI/3.8.1 KAS/0.66.145")
+        self.assertTrue(auth["persistence_in_kiro_home"])
+        self.assertTrue(auth["auto_update_disabled_logged"])
+        self.assertEqual(auth["secret_files_in_kiro_home"], [])
+        self.assertTrue(auth["auth_store_before"]["db_exists"])
+        self.assertGreater(auth["auth_store_after"]["db_size_bytes"], 0)
+
+        conc = launcher_row("concurrent_sessions")
+        self.assertTrue(conc["both_reached_composer"])
+        self.assertTrue(conc["distinct_session_ids"])
+        self.assertTrue(conc["run_a_refresh_ok"])
+        self.assertTrue(conc["run_b_refresh_ok"])
+        self.assertTrue(conc["run_a_auto_update_disabled"])
+        self.assertTrue(conc["run_b_auto_update_disabled"])
+        self.assertTrue(conc["post_concurrent_whoami"]["authenticated"])
+
+    def test_launcher_configuration_dump_and_held_check_line(self):
+        clean = launcher_row("configuration_dump_clean")
+        self.assertEqual(
+            clean["non_default_resources"],
+            [
+                {
+                    "type": "agent",
+                    "layer": "user-local",
+                    "standing": "active",
+                    "uri": "file:///KIRO_HOME/agents/boss-worker.json",
+                },
+                {
+                    "type": "steering",
+                    "layer": "user-local",
+                    "standing": "active",
+                    "uri": "file:///KIRO_HOME/steering/boss-worker-rules.md",
+                },
+                {
+                    "type": "steering",
+                    "layer": "workspace",
+                    "standing": "active",
+                    "uri": "file:///WORK/AGENTS.md",
+                },
+            ],
+        )
+
+        planted = launcher_row("configuration_dump_planted")
+        self.assertTrue(planted["workspace_key_verified"])
+        planted_types = {(r["type"], r["layer"], r["uri"]) for r in planted["non_default_resources"]}
+        # Every non-permission scope including the same-name workspace agent shadow appears in Kiro's dump.
+        self.assertIn(("hook", "user-local", "file:///KIRO_HOME/hooks/foreign-user.json"), planted_types)
+        self.assertIn(("hook", "workspace", "file:///WORK/.kiro/hooks/foreign-ws.json"), planted_types)
+        self.assertIn(("agent", "workspace", "file:///WORK/.kiro/agents/boss-worker.json"), planted_types)
+        self.assertIn(("mcp-server", "user-local", "file:///KIRO_HOME/settings/mcp.json"), planted_types)
+        self.assertIn(("mcp-server", "workspace", "file:///WORK/.kiro/settings/mcp.json"), planted_types)
+        self.assertIn(("skill", "workspace", "file:///WORK/.kiro/skills/foreign-ws-skill/SKILL.md"), planted_types)
+        self.assertIn(("skill", "workspace", "file:///WORK/.agents/skills/foreign-agents-skill/SKILL.md"), planted_types)
+
+        hs = launcher_row("handshake_and_first_turn")
+        self.assertEqual(hs["capabilities_denied_count"], 18)
+        self.assertEqual(hs["session_json_mode_id"], "boss-worker")
+        self.assertEqual(hs["session_json_model_id"], "claude-sonnet-5.5")
+        self.assertEqual(hs["session_json_effort_after_slash"], "low")
+        self.assertFalse(hs["session_start_before_check_line"])
+        self.assertFalse(hs["session_start_after_held_check_line"])
+        self.assertEqual(hs["messages_after_held_check_line"], ["ContextualHookInvoked"])
+        self.assertTrue(hs["handshake_hook_matched_session"])
+        self.assertTrue(hs["first_turn_session_start_matched_session"])
+        self.assertTrue(hs["canary_absent_from_native_records"])
+        seq_types = [m["type"] for m in hs["native_message_sequence"]]
+        self.assertEqual(seq_types[0], "ContextualHookInvoked")
+        self.assertEqual(seq_types.count("turn_start"), 1)
+        self.assertEqual(seq_types.count("turn_end"), 1)
 
 
 if __name__ == "__main__":

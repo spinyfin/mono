@@ -97,14 +97,15 @@ fn dialog_contains(visible: &str, marker: &str) -> bool {
     footer_dialog_contains(visible, marker) || selection_menu_contains(visible, marker)
 }
 
-/// The selected row of Antigravity's startup menus. Its trust dialog and its
-/// `Settings Error` screen carry no `esc to cancel` footer and no numbered
-/// choices; the answer is the `>`-marked row among unnumbered ones. The
-/// sign-in menu is numbered and also has no `esc to cancel` footer; Return
-/// on its default row starts Google OAuth. The cursor can rest on any row
-/// (a human arrow key), so every row of each menu's full option set is a
-/// blocking selection.
-const SELECTION_MENUS: [&[&str]; 3] = [
+/// The selected row of Antigravity's and Kiro's footer-less menus. Antigravity's
+/// trust dialog, `Settings Error` screen and numbered sign-in menu mark the
+/// selected choice with `>`; Kiro's signed-out login prompt (`Yes` / `No`) and
+/// tool-approval fallback (`Allow once` / `Deny once` / `Create deny rule`)
+/// mark the selected choice with `❯` and likewise carry no `esc to cancel`
+/// footer. Return on the default row would start an unattended browser login or
+/// approve an unmediated tool call. The cursor can rest on any row, so every
+/// row of each menu's full option set is a blocking selection.
+const SELECTION_MENUS: [&[&str]; 5] = [
     &["Yes, I trust this folder", "No, exit"],
     &[
         "Exit and fix manually",
@@ -112,6 +113,8 @@ const SELECTION_MENUS: [&[&str]; 3] = [
         "Overwrite the file with defaults",
     ],
     &["1. Google OAuth", "2. Use a Google Cloud project"],
+    &["Yes", "No"],
+    &["Allow once", "Deny once", "Create deny rule"],
 ];
 
 fn selection_menu_contains(visible: &str, marker: &str) -> bool {
@@ -120,20 +123,16 @@ fn selection_menu_contains(visible: &str, marker: &str) -> bool {
         lines.pop();
     }
     // The live menu owns the bottom of the screen: its selected row is the
-    // last `>` row, with no composer (`>` or `❯`) after it. A transcript copy
-    // is followed by the real composer.
+    // last `>` or `❯` row, with no composer (`>`, `❯`, or Kiro's `›`) after
+    // it. A transcript copy is followed by the real composer.
     let Some(selected) = lines.iter().rposition(|line| {
         let row = line.trim().trim_start_matches(BOX_GLYPHS).trim();
-        row.starts_with('>') || row.contains('❯')
+        row.starts_with('>') || row.contains('❯') || row.starts_with('›')
     }) else {
         return false;
     };
-    if !lines[selected]
-        .trim()
-        .trim_start_matches(BOX_GLYPHS)
-        .trim()
-        .starts_with('>')
-    {
+    let selected_trimmed = lines[selected].trim().trim_start_matches(BOX_GLYPHS).trim();
+    if !(selected_trimmed.starts_with('>') || selected_trimmed.starts_with('❯')) {
         return false;
     }
     let selected_row = normalize_dialog_line(lines[selected]);
@@ -151,7 +150,10 @@ fn selection_menu_contains(visible: &str, marker: &str) -> bool {
     }
     lines[..selected].iter().enumerate().any(|(index, line)| {
         let question = normalize_dialog_line(line).trim_start_matches('⚠').trim();
-        !marker.is_empty() && lines.len() - index <= 12 && question.starts_with(marker)
+        !marker.is_empty()
+            && lines.len() - index <= 12
+            && (question.starts_with(marker)
+                || (marker == "requires approval" && question.ends_with("requires approval")))
     })
 }
 
@@ -167,15 +169,20 @@ fn footer_dialog_contains(visible: &str, marker: &str) -> bool {
     else {
         return false;
     };
-    // Status chrome under the modal is fine. A later composer (`❯ …`)
-    // means the footer belongs to a transcript copy, not the live surface.
+    // Status chrome under the modal is fine. A later composer (`❯ …`, `> …`,
+    // or Kiro's `› …`) means the footer belongs to a transcript copy, not the
+    // live surface.
     if lines[footer + 1..].iter().any(|line| {
         let trimmed = line
             .trim()
             .trim_start_matches(BOX_GLYPHS)
             .trim_end_matches(BOX_GLYPHS)
             .trim();
-        !trimmed.is_empty() && (trimmed.starts_with('❯') || trimmed.contains('❯') || trimmed.starts_with('>'))
+        !trimmed.is_empty()
+            && (trimmed.starts_with('❯')
+                || trimmed.contains('❯')
+                || trimmed.starts_with('>')
+                || trimmed.starts_with('›'))
     }) {
         return false;
     }

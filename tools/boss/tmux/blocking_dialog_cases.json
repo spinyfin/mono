@@ -257,5 +257,33 @@
     ],
     "payload": "",
     "expected_marker": null
+  },
+  {
+    "name": "kiro sign-in prompt default Yes",
+    "screen": "  You are not logged in. Login now? \n❯ Yes\n  No",
+    "markers": ["You are not logged in. Login now?", "requires approval"],
+    "payload": "",
+    "expected_marker": "You are not logged in. Login now?"
+  },
+  {
+    "name": "kiro sign-in prompt No selected",
+    "screen": "  You are not logged in. Login now? \n  Yes\n❯ No",
+    "markers": ["You are not logged in. Login now?", "requires approval"],
+    "payload": "",
+    "expected_marker": "You are not logged in. Login now?"
+  },
+  {
+    "name": "kiro approval fallback prompt",
+    "screen": "Read File requires approval\n❯ Allow once\n  Deny once\n  Create deny rule",
+    "markers": ["You are not logged in. Login now?", "requires approval"],
+    "payload": "",
+    "expected_marker": "requires approval"
+  },
+  {
+    "name": "kiro sign-in prompt quoted above composer",
+    "screen": "  You are not logged in. Login now? \n❯ Yes\n  No\nboss-worker · claude-sonnet-5.5 · low · ◔ 0%\n›  ask a question or describe a task ↵",
+    "markers": ["You are not logged in. Login now?", "requires approval"],
+    "payload": "",
+    "expected_marker": null
   }
 ]

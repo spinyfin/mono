@@ -16,6 +16,17 @@ sh_binary(
 )
 
 sh_binary(
+    name = "launcher_probe",
+    srcs = ["terminal_probe.sh"],
+    args = ["$(location :launcher_probe.py)"],
+    data = [
+        "launcher_probe.py",
+        "pty_capture.py",
+    ],
+    tags = ["requires-credentials"],
+)
+
+sh_binary(
     name = "project_evidence",
     srcs = ["terminal_probe.sh"],
     args = ["$(location :project_evidence.py)"],
@@ -29,9 +40,11 @@ sh_test(
     args = [
         "$(location :evidence_test.py)",
         "$(location :terminal-evidence.jsonl)",
+        "$(location :launcher-evidence.jsonl)",
     ],
     data = [
         "evidence_test.py",
+        "launcher-evidence.jsonl",
         "terminal-evidence.jsonl",
     ],
 )

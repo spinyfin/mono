@@ -1,0 +1,648 @@
+//! `KiroDriver` — unregistered Kiro CLI (`kiro-cli` V3) worker driver entry point.
+//!
+//! Launches `kiro-cli chat --v3` on a local Mac inside a leased workspace with:
+//! - a private per-run `KIRO_HOME` and scoped `HOME` delegating only minimum
+//!   credential material (`Library/Application Support/kiro-cli` symlinked,
+//!   never copied or opened),
+//! - native `deny` rules on all eighteen Kiro 3.8.1 capabilities (`tools: []`,
+//!   `includeMcpJson: false`, `includePowers: false`),
+//! - pinned-version (`kiro-cli 3.8.1` / `KAS 0.66.145`), auth, and remote-host
+//!   preflight gates,
+//! - automatic updates disabled (`app.disableAutoupdates: true` + `KIRO_NO_AUTO_UPDATE=1`),
+//! - a five-part configuration-integrity gate (digests, on-disk scopes,
+//!   `KIRO_DUMP_CONFIGURATION`, `/effort` + `session.json`, and a fixed check
+//!   line blocked by `UserPromptSubmit` exit 2) that holds back the private
+//!   brief until the live session proves Boss's configuration is in force, plus
+//!   first-turn `SessionStart` confirmation.
+//!
+//! Kept unregistered in `DriverRegistry::default()` so production Kiro traffic
+//! remains 0% until approval mediation, turn lifecycle, durable transcripts,
+//! credit reporting, and registration land.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use async_trait::async_trait;
+use boss_engine_codex_hook_trust::sha256_hex_prefixed;
+use boss_engine_structured_output::StructuredOutputKind;
+use boss_engine_structured_output::fallback::FallbackCandidate;
+use boss_protocol::{EffortLevel, NormalizeError, PaneMonitorSpec, ReasoningMode, ReviewModelTier, WorkerEvent};
+use boss_ssh_transport::shell_quote;
+
+use super::{
+    AgentDriver, Capability, CapabilitySet, DriverDescriptor, DriverRuntimeState, EnvDirective, ExecutionWorkspaceKind,
+    HookWiringDestination, ModelMenu, PermissionArtifacts, PermissionInput, ProgressFidelity, ProgressIngress,
+    ProgressIngressKind, ProgressObservationConfig, ProgressObservationWiring, ProviderLimitSignal,
+    SettingsLogCheckSpec, SpawnPlan, SpawnRequest, ToolUseInterceptionConfig, ToolUseInterceptionWiring, TurnEnd,
+    WorkerErrorClass,
+};
+
+pub mod classify_error;
+pub mod environment;
+pub mod home;
+pub mod integrity;
+pub mod pane_command;
+pub mod profile;
+
+#[cfg(test)]
+mod tests;
+
+pub use classify_error::{
+    FALSE_POSITIVE_BUILDER_TOKEN_LOG, KIRO_LOGIN_REMEDY, KiroPreflightError, KiroPreflightFailureKind,
+    classify_preflight_output,
+};
+pub(crate) use environment::KiroProcessEnvironment;
+pub use environment::{
+    ADMITTED_KAS_VERSION, ADMITTED_KIRO_CLI_VERSION, DISABLE_AUTO_UPDATE_ENV, DISABLE_AUTO_UPDATE_VALUE, KIRO_BIN_ENV,
+    KIRO_SKIP_AUTH_PROBE_ENV, KIRO_SKIP_BINARY_ASSERT_ENV, KiroBinaryIdentity, KiroNotInstalled,
+    parse_kiro_cli_version, refuse_remote_host, verify_admitted_cli_version, verify_kas_version_in_log,
+};
+pub use home::{
+    BOSS_WORKER_RULES_FILENAME, KIRO_AUTH_DIR_ENV, KIRO_HOMES_ENV_TEST_LOCK, KIRO_HOMES_ROOT_ENV, KiroRuntimeState,
+    assert_kiro_home_safe_to_delete, control_dir_for_run, dump_dir_for_run, kiro_home_for_run, kiro_homes_root,
+    process_home_for_run, provision_kiro_home_with_kind, reclaim_kiro_run,
+};
+pub use integrity::{
+    HANDSHAKE_BLOCKED_SCREEN_TEXT, INTEGRITY_MANIFEST_FILENAME, KiroIntegrityManifest, PRE_BRIEF_GATE_FILENAME,
+    verify_first_turn_session_start, verify_merged_configuration_dump, verify_on_disk_scopes, verify_post_handshake,
+    verify_pre_handshake, verify_runtime_state, verify_turn_boundary, workspace_root_key,
+};
+pub use profile::{AGENT_PROFILE_NAME, ALL_KIRO_CAPABILITIES, CLI_SETTINGS_JSON};
+
+pub const KIRO_SONNET_MODEL: &str = "claude-sonnet-5.5";
+pub const KIRO_OPUS_MODEL: &str = "claude-opus-5.5";
+pub const KIRO_EFFORT_VALUES: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+fn effort_value_for_level(level: EffortLevel) -> Option<&'static str> {
+    Some(match level {
+        EffortLevel::Trivial => "low",
+        EffortLevel::Small => "medium",
+        EffortLevel::Medium => "high",
+        EffortLevel::Large => "xhigh",
+        EffortLevel::Max => "max",
+    })
+}
+
+fn default_model_for_level(level: EffortLevel) -> &'static str {
+    match level {
+        EffortLevel::Trivial | EffortLevel::Small | EffortLevel::Medium => KIRO_SONNET_MODEL,
+        EffortLevel::Large | EffortLevel::Max => KIRO_OPUS_MODEL,
+    }
+}
+
+fn model_for_reasoning(reasoning: ReasoningMode) -> &'static str {
+    match reasoning {
+        ReasoningMode::Standard => KIRO_SONNET_MODEL,
+        ReasoningMode::Investigation => KIRO_OPUS_MODEL,
+    }
+}
+
+fn review_model_for_tier(tier: ReviewModelTier) -> &'static str {
+    match tier {
+        ReviewModelTier::Fast | ReviewModelTier::Balanced => KIRO_SONNET_MODEL,
+        ReviewModelTier::Strong => KIRO_OPUS_MODEL,
+    }
+}
+
+fn design_investigation_model() -> &'static str {
+    KIRO_OPUS_MODEL
+}
+
+fn prompt_addendum_for_level(level: EffortLevel) -> Option<&'static str> {
+    match level {
+        EffortLevel::Trivial | EffortLevel::Small => None,
+        EffortLevel::Medium => Some("Sketch a brief plan before you start editing."),
+        EffortLevel::Large | EffortLevel::Max => Some(crate::LARGE_EFFORT_PROMPT_ADDENDUM),
+    }
+}
+
+fn model_requires_auto_permissions(_model: &str) -> bool {
+    false
+}
+
+/// Qualified v1 Kiro models only. Kiro `auto` is explicitly rejected so an
+/// unobserved mid-session switch cannot leave credits unattributable to a model.
+pub fn model_belongs_to_driver(model: &str) -> bool {
+    matches!(model, KIRO_SONNET_MODEL | KIRO_OPUS_MODEL)
+}
+
+static KIRO_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
+    name: "kiro",
+    label: "Kiro",
+    binary: "kiro-cli",
+    config_dir: ".kiro",
+    agent_rules_filename: BOSS_WORKER_RULES_FILENAME,
+    initial_prompt_filename: "initial-prompt.txt",
+    model_menu: ModelMenu {
+        work_type_policy: None,
+        resolve_model_effort: None,
+        engine_default: KIRO_SONNET_MODEL,
+        effort_value_for_level,
+        default_model_for_level,
+        model_for_reasoning,
+        review_model_for_tier,
+        design_investigation_model: Some(design_investigation_model),
+        investigation_routing: None,
+        prompt_addendum_for_level,
+        model_requires_auto_permissions,
+        model_belongs_to_driver,
+    },
+};
+
+const KIRO_AGENT_RULES_PREAMBLE_TEMPLATE: &str =
+    agent_rules_preamble!("via Kiro hooks under an engine-owned per-run KIRO_HOME.", "");
+
+/// Unregistered Kiro CLI V3 worker driver.
+#[derive(Default)]
+pub struct KiroDriver {
+    _private: (),
+}
+
+pub fn refuse_kiro_spawn(reason: &str) -> String {
+    format!(
+        "printf '%s\\n' {} >&2; exit {}\n",
+        shell_quote(reason),
+        crate::initial_prompt::BRIEF_NOT_DELIVERED_EXIT
+    )
+}
+
+fn refuse_kiro_plan(env: Vec<EnvDirective>, reason: &str) -> SpawnPlan {
+    SpawnPlan {
+        env,
+        command: refuse_kiro_spawn(reason),
+    }
+}
+
+impl KiroDriver {
+    /// Build a [`SpawnPlan`] for resuming an existing parent `session_id` with
+    /// `--resume-id`, rerunning the full pre-brief integrity and `/effort` check.
+    pub fn spawn_resume_invocation(&self, request: SpawnRequest<'_>, resume_session_id: &str) -> SpawnPlan {
+        if resume_session_id.trim().is_empty() {
+            return refuse_kiro_plan(Vec::new(), "kiro resume refused: empty resume_session_id");
+        }
+        self.build_spawn_plan(request, Some(resume_session_id))
+    }
+
+    fn build_spawn_plan(&self, request: SpawnRequest<'_>, resume_session_id: Option<&str>) -> SpawnPlan {
+        let Some(run_id) = request.run_id.filter(|id| !id.is_empty()) else {
+            return refuse_kiro_plan(
+                Vec::new(),
+                "kiro spawn refused: missing run_id; per-run KIRO_HOME cannot be resolved",
+            );
+        };
+
+        if !model_belongs_to_driver(request.model) {
+            return refuse_kiro_plan(
+                Vec::new(),
+                &format!(
+                    "kiro spawn refused: unsupported model {:?}; only qualified models ({KIRO_SONNET_MODEL}, {KIRO_OPUS_MODEL}) are admitted",
+                    request.model
+                ),
+            );
+        }
+        if let Some(effort) = request.effort
+            && !KIRO_EFFORT_VALUES.contains(&effort)
+        {
+            return refuse_kiro_plan(
+                Vec::new(),
+                &format!("kiro spawn refused: unsupported effort {effort:?}; expected one of {KIRO_EFFORT_VALUES:?}"),
+            );
+        }
+
+        let (container, process_home, kiro_home, control_dir, dump_dir, runtime_dir, tmp_dir) = match (
+            home::kiro_run_container_for_run(run_id),
+            home::process_home_for_run(run_id),
+            home::kiro_home_for_run(run_id),
+            home::control_dir_for_run(run_id),
+            home::dump_dir_for_run(run_id),
+            home::runtime_dir_for_run(run_id),
+            home::tmp_dir_for_run(run_id),
+        ) {
+            (Ok(c), Ok(ph), Ok(kh), Ok(ctrl), Ok(dump), Ok(rt), Ok(tmp)) => (c, ph, kh, ctrl, dump, rt, tmp),
+            _ => {
+                return refuse_kiro_plan(
+                    Vec::new(),
+                    &format!("kiro spawn refused: cannot resolve per-run paths for {run_id:?}"),
+                );
+            }
+        };
+
+        if !kiro_home.exists() || !process_home.exists() {
+            return refuse_kiro_plan(
+                Vec::new(),
+                "kiro spawn refused: per-run KIRO_HOME is not provisioned; call provision_workspace first",
+            );
+        }
+
+        if let Err(err) = home::validate_private_layout(&container, &process_home, &kiro_home) {
+            return refuse_kiro_plan(
+                Vec::new(),
+                &format!("kiro spawn refused: private layout check failed: {err:#}"),
+            );
+        }
+
+        let manifest_path = control_dir.join(INTEGRITY_MANIFEST_FILENAME);
+        let manifest = match integrity::read_manifest(&manifest_path) {
+            Ok(m) => m,
+            Err(err) => {
+                return refuse_kiro_plan(
+                    Vec::new(),
+                    &format!("kiro spawn refused: missing or invalid integrity manifest: {err:#}"),
+                );
+            }
+        };
+
+        let environment = match KiroProcessEnvironment::resolve(
+            &process_home,
+            &kiro_home,
+            &runtime_dir,
+            &dump_dir,
+            &tmp_dir,
+            manifest.binary_identity.executable_path.clone(),
+        ) {
+            Ok(env) => env,
+            Err(err) => {
+                return refuse_kiro_plan(
+                    Vec::new(),
+                    &format!("kiro spawn refused: environment resolution failed: {err:#}"),
+                );
+            }
+        };
+        let env = environment.directives();
+
+        if !environment::skip_binary_assert() {
+            match fs::read(&manifest.binary_identity.executable_path) {
+                Ok(bytes) => {
+                    let current_sha = sha256_hex_prefixed(&bytes);
+                    if current_sha != manifest.binary_identity.sha256 {
+                        return refuse_kiro_plan(
+                            env,
+                            &format!(
+                                "kiro spawn refused: kiro-cli binary {} changed since preflight (expected {}, observed {current_sha})",
+                                manifest.binary_identity.executable_path.display(),
+                                manifest.binary_identity.sha256
+                            ),
+                        );
+                    }
+                }
+                Err(err) => {
+                    return refuse_kiro_plan(
+                        env,
+                        &format!(
+                            "kiro spawn refused: kiro-cli binary {} unreadable: {err}",
+                            manifest.binary_identity.executable_path.display()
+                        ),
+                    );
+                }
+            }
+        }
+
+        if !environment::skip_auth_probe() {
+            let auth_source = home::resolve_host_kiro_auth_dir();
+            if let Err(err) = home::validate_credential_bridge(&process_home, auth_source.as_deref()) {
+                return refuse_kiro_plan(env, &err.to_string());
+            }
+        }
+
+        if let Some(resume_id) = resume_session_id {
+            let session_exists = fs::read_dir(kiro_home.join("sessions"))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|ws| ws.path().join(resume_id).join("session.json").is_file());
+            if !session_exists {
+                return refuse_kiro_plan(
+                    env,
+                    &format!(
+                        "kiro resume refused: session {resume_id:?} does not exist in private KIRO_HOME; refusing to start a fresh conversation"
+                    ),
+                );
+            }
+        }
+
+        let sealed =
+            match integrity::seal_manifest_for_spawn(&control_dir, request.model, request.effort, resume_session_id) {
+                Ok(m) => m,
+                Err(err) => {
+                    return refuse_kiro_plan(
+                        env,
+                        &format!("kiro spawn refused: pre-launch integrity verification failed: {err:#}"),
+                    );
+                }
+            };
+        if let Err(err) = integrity::verify_on_disk_scopes(&sealed) {
+            return refuse_kiro_plan(
+                env,
+                &format!("kiro spawn refused: pre-launch scope verification failed: {err:#}"),
+            );
+        }
+
+        for required in [
+            "initial-prompt.py",
+            "initial-prompt.json",
+            "initial-prompt.txt",
+            "kiro-exec.py",
+            integrity::HOOK_SCRIPT_FILENAME,
+            integrity::INTEGRITY_CHECK_SCRIPT_FILENAME,
+            INTEGRITY_MANIFEST_FILENAME,
+            PRE_BRIEF_GATE_FILENAME,
+        ] {
+            if !control_dir.join(required).is_file() {
+                return refuse_kiro_plan(
+                    env,
+                    &format!(
+                        "kiro spawn refused: {} is missing from the run control directory",
+                        control_dir.join(required).display()
+                    ),
+                );
+            }
+        }
+
+        SpawnPlan {
+            env,
+            command: pane_command::build_kiro_pane_command(
+                &environment,
+                &control_dir,
+                request.model,
+                resume_session_id,
+            ),
+        }
+    }
+}
+
+#[async_trait]
+impl AgentDriver for KiroDriver {
+    fn descriptor(&self) -> &DriverDescriptor {
+        &KIRO_DESCRIPTOR
+    }
+
+    fn capabilities(&self) -> CapabilitySet {
+        CapabilitySet::new([
+            Capability::Spawn,
+            Capability::WorkspaceProvisioning,
+            Capability::PermissionPolicy,
+            Capability::ModelAndEffortMenu,
+            Capability::ControlVerbs,
+            Capability::PromptComposition,
+        ])
+    }
+
+    fn pane_monitor_spec(&self) -> Option<PaneMonitorSpec> {
+        Some(PaneMonitorSpec {
+            agent_markers: vec![
+                "ask a question or describe a task".into(),
+                "Kiro is working".into(),
+                "Thinking... (esc to cancel)".into(),
+            ],
+            busy_markers: vec!["Kiro is working".into(), "Thinking... (esc to cancel)".into()],
+            starting_markers: vec![
+                "Launching...".into(),
+                "• Initializing...".into(),
+                "Initializing · type to queue a message".into(),
+            ],
+            prompt_prefixes: vec!["›".into()],
+            idle_debounce_polls: 2,
+            blocking_dialog_markers: vec!["You are not logged in. Login now?".into(), "requires approval".into()],
+        })
+    }
+
+    fn launcher_starting_markers(&self) -> Vec<String> {
+        vec![
+            "Launching...".into(),
+            "• Initializing...".into(),
+            "Initializing · type to queue a message".into(),
+            "You are not logged in. Login now?".into(),
+        ]
+    }
+
+    fn settings_log_check(&self) -> Option<SettingsLogCheckSpec> {
+        Some(SettingsLogCheckSpec {
+            verify: integrity::verify_runtime_state,
+        })
+    }
+
+    fn uses_pre_brief_gate(&self) -> bool {
+        true
+    }
+
+    fn delivery_home(&self, workspace: &Path, run_id: &str) -> PathBuf {
+        home::control_dir_for_run(run_id)
+            .unwrap_or_else(|_| crate::initial_prompt::delivery_home(&workspace.join(self.descriptor().config_dir)))
+    }
+
+    fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
+        self.build_spawn_plan(request, None)
+    }
+
+    async fn provision_workspace(
+        &self,
+        workspace: &Path,
+        prompt_text: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Option<DriverRuntimeState>> {
+        self.provision_workspace_with_kind(workspace, prompt_text, run_id, ExecutionWorkspaceKind::Cube)
+            .await
+    }
+
+    async fn provision_workspace_with_kind(
+        &self,
+        workspace: &Path,
+        prompt_text: &str,
+        run_id: &str,
+        kind: ExecutionWorkspaceKind,
+    ) -> anyhow::Result<Option<DriverRuntimeState>> {
+        let (ws, prompt, run) = (workspace.to_path_buf(), prompt_text.to_owned(), run_id.to_owned());
+        let runtime =
+            tokio::task::spawn_blocking(move || home::provision_kiro_home_with_kind(&ws, &prompt, &run, kind, false))
+                .await
+                .context("kiro workspace provisioning task did not complete")?
+                .with_context(|| format!("provisioning Boss-owned Kiro HOME for run_id {run_id:?}"))?;
+        Ok(Some(runtime.to_driver_runtime_state()))
+    }
+
+    async fn teardown_workspace(
+        &self,
+        _workspace: Option<&Path>,
+        _run_id: &str,
+        runtime_state: Option<&DriverRuntimeState>,
+    ) -> anyhow::Result<()> {
+        let Some(state) = runtime_state else {
+            return Ok(());
+        };
+        let runtime = KiroRuntimeState::from_driver_runtime_state(state)?;
+        home::reclaim_kiro_run(&runtime)
+    }
+
+    async fn write_permission_config(
+        &self,
+        input: &PermissionInput,
+        _dest_dir: &Path,
+    ) -> anyhow::Result<PermissionArtifacts> {
+        environment::refuse_remote_host(input.is_remote, "write_permission_config")?;
+
+        let render_input = input.clone();
+        tokio::task::spawn_blocking(move || {
+            let container = home::kiro_run_container_for_run(&render_input.run_id)?;
+            let process_home = home::process_home_for_run(&render_input.run_id)?;
+            let kiro_home = home::kiro_home_for_run(&render_input.run_id)?;
+            let control_dir = home::control_dir_for_run(&render_input.run_id)?;
+            let dump_dir = home::dump_dir_for_run(&render_input.run_id)?;
+            let tmp_dir = home::tmp_dir_for_run(&render_input.run_id)?;
+
+            if !kiro_home.exists() || !control_dir.exists() {
+                bail!(
+                    "KiroDriver::write_permission_config: KIRO_HOME {} does not exist; call provision_workspace first",
+                    kiro_home.display()
+                );
+            }
+
+            home::validate_private_layout(&container, &process_home, &kiro_home)?;
+            let existing = integrity::read_manifest(&control_dir.join(INTEGRITY_MANIFEST_FILENAME))?;
+
+            let forwarder = integrity::KiroHookForwarderSpec {
+                boss_event_path: render_input.boss_event_path.clone(),
+                events_socket_path: render_input.events_socket_path.clone(),
+                run_id: render_input.run_id.clone(),
+                lease_id: render_input.lease_id.clone(),
+                workspace_path: render_input.workspace_path.clone(),
+            };
+            let hook_script_path = control_dir.join(integrity::HOOK_SCRIPT_FILENAME);
+            let hook_script = integrity::render_hook_script(&control_dir, &existing.handshake_token, Some(&forwarder));
+            crate::initial_prompt::write_private(&hook_script_path, hook_script.as_bytes())?;
+
+            let profile_path = kiro_home.join("agents").join(format!("{AGENT_PROFILE_NAME}.json"));
+            let profile_json = profile::render_agent_profile_json(&hook_script_path, &existing.expected_model)?;
+            crate::initial_prompt::write_private(&profile_path, profile_json.as_bytes())?;
+
+            let manifest = integrity::write_integrity_artifacts(
+                &integrity::KiroIntegrityArtifactsInput::builder()
+                    .run_id(&render_input.run_id)
+                    .worker_kind(render_input.worker_kind)
+                    .workspace_path(&render_input.workspace_path)
+                    .kiro_home(&kiro_home)
+                    .process_home(&process_home)
+                    .control_dir(&control_dir)
+                    .dump_dir(&dump_dir)
+                    .tmp_dir(&tmp_dir)
+                    .binary_identity(&existing.binary_identity)
+                    .handshake_token(&existing.handshake_token)
+                    .expected_model(&existing.expected_model)
+                    .maybe_expected_effort(existing.expected_effort.as_deref())
+                    .maybe_resume_session_id(existing.resume_session_id.as_deref())
+                    .build(),
+            )?;
+            integrity::verify_digests_and_profile(&manifest)?;
+            integrity::verify_on_disk_scopes(&manifest)?;
+
+            Ok(PermissionArtifacts {
+                config_files: vec![profile_path, kiro_home.join("settings/cli.json")],
+                extra_args: Vec::new(),
+                env: Vec::new(),
+            })
+        })
+        .await
+        .context("kiro permission rendering task did not complete")?
+    }
+
+    fn progress_fidelity(&self) -> ProgressFidelity {
+        ProgressFidelity::Coarse
+    }
+
+    fn progress_observation_wiring(&self, _config: &ProgressObservationConfig) -> ProgressIngress {
+        ProgressIngress::HookCallback(ProgressObservationWiring {
+            hooks: serde_json::Map::new(),
+            destination: HookWiringDestination::DriverOwned,
+        })
+    }
+
+    fn progress_ingress_kind(&self) -> ProgressIngressKind {
+        ProgressIngressKind::HookCallback
+    }
+
+    fn normalize_progress_event(&self, raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
+        boss_protocol::normalize_hook_event(raw)
+    }
+
+    fn turn_boundary(&self, event: &WorkerEvent) -> Option<TurnEnd> {
+        match event {
+            WorkerEvent::Stop {
+                session_id,
+                stop_hook_active,
+                stop_reason,
+            } => Some(TurnEnd {
+                session_id: session_id.clone(),
+                reason: *stop_reason,
+                continuation: *stop_hook_active,
+            }),
+            _ => None,
+        }
+    }
+
+    fn tool_use_interception_wiring(&self, _config: &ToolUseInterceptionConfig) -> ToolUseInterceptionWiring {
+        ToolUseInterceptionWiring::default()
+    }
+
+    fn agent_rules_preamble(&self, checkleft_pinned: bool) -> String {
+        KIRO_AGENT_RULES_PREAMBLE_TEMPLATE.replace("{checkleft}", crate::checkleft_preamble_sentence(checkleft_pinned))
+    }
+
+    fn agent_rules_destination(&self, workspace: &Path, run_id: &str) -> PathBuf {
+        home::agent_rules_path_for_run(run_id).unwrap_or_else(|_| {
+            workspace
+                .join(self.descriptor().config_dir)
+                .join(self.descriptor().agent_rules_filename)
+        })
+    }
+
+    fn transcript_path_for_session(&self, _raw: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    fn normalize_transcript_entry(&self, raw: serde_json::Value) -> serde_json::Value {
+        raw
+    }
+
+    fn extract_error_from_transcript(&self, lines: &[serde_json::Value]) -> Option<String> {
+        boss_engine_transient_error::extract_flagged_worker_error(lines)
+    }
+
+    fn classify_error(&self, raw_output: &str) -> WorkerErrorClass {
+        classify_error::classify_kiro_error(raw_output)
+    }
+
+    fn extract_provider_limit(&self, text: &str, now_epoch_s: i64) -> Option<ProviderLimitSignal> {
+        classify_error::extract_kiro_provider_limit(text, now_epoch_s)
+    }
+
+    fn last_error_lines(&self, run_id: &str) -> Option<String> {
+        let kiro_home = home::kiro_home_for_run(run_id).ok()?;
+        let logs_dir = kiro_home.join("logs");
+        let mut logs: Vec<PathBuf> = fs::read_dir(logs_dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|e| e.path().join("kiro.log"))
+            .filter(|p| p.is_file())
+            .collect();
+        logs.sort();
+        let latest = logs.last()?;
+        let raw = fs::read_to_string(latest).ok()?;
+        let cleaned = classify_error::strip_false_positive_auth_lines(&raw);
+        let tail: Vec<&str> = cleaned
+            .lines()
+            .filter(|line| line.contains("\"level\":\"error\"") || line.contains("\"level\":\"warn\""))
+            .rev()
+            .take(20)
+            .collect();
+        if tail.is_empty() {
+            return None;
+        }
+        let joined: String = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        Some(crate::redact_diagnostic(&joined))
+    }
+
+    fn structured_output_fallback(&self, _kind: StructuredOutputKind, _text: &str) -> Vec<FallbackCandidate> {
+        Vec::new()
+    }
+}
