@@ -279,14 +279,14 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: schema_gatekeeper::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: schema_gatekeeper::migrate,
-        },
-        Migration {
             id: attentions::lifecycle::MIGRATION_ID.into(),
             legacy_version: None,
             apply: attentions::lifecycle::migrate,
+        },
+        Migration {
+            id: schema_gatekeeper::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: schema_gatekeeper::migrate,
         },
         Migration {
             id: "20261118_0918_board_runtime_epoch_run_finished".into(),
