@@ -54,9 +54,9 @@ pub use retention::{
     RetentionPolicy,
 };
 pub use service::{
-    CancelOutcome, ChatBackend, ChatError, ChatPush, ChatService, ConnectionStatus, DELTA_PUBLISH_INTERVAL,
-    EnginePromptDelivery, EnginePromptTurnEnd, EnginePromptWaitReason, EngineWithdrawal, HostEndpoint, ReturnedDraft,
-    ServiceConfig, ServiceTuning, StalePromptFilter, WriteHook,
+    CancelOutcome, ChatActivitySnapshot, ChatBackend, ChatError, ChatPush, ChatService, ConnectionStatus,
+    DELTA_PUBLISH_INTERVAL, EnginePromptDelivery, EnginePromptTurnEnd, EnginePromptWaitReason, EngineWithdrawal,
+    HostEndpoint, ReturnedDraft, ServiceConfig, ServiceTuning, StalePromptFilter, WriteHook,
 };
 pub use snapshot::{
     DEFAULT_SNAPSHOT_INTERVAL_RECORDS, RecoveryResult, ReducerSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotCursor,

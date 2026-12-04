@@ -646,6 +646,9 @@ pub fn build_agent_host_launch_command(
     )
 }
 
+/// Bound on probing `claude-agent-acp --version` for upgrade detection.
+const ADAPTER_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Parse a `major.minor.patch` semver tuple (accepting an optional leading `v`
 /// and optional `-prerelease` / `+build` suffix).
 pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
@@ -659,6 +662,89 @@ pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
         return None;
     }
     Some((major, minor, patch))
+}
+
+/// Parse an ACP adapter version using Boss's `-boss.<N>` patch ordering:
+/// `0.110.0 < 0.110.0-boss.1 < 0.110.0-boss.2 < 0.111.0`.
+///
+/// Fails closed (`None`) on unknown suffixes (such as `-rc.1` or `+build`),
+/// malformed numeric components, or `-boss.0`.
+pub fn parse_adapter_version_key(version: &str) -> Option<(u64, u64, u64, u64)> {
+    let trimmed = version.trim();
+    let normalized = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    if normalized.is_empty() || normalized.contains('+') {
+        return None;
+    }
+    let (core, boss_patch) = match normalized.split_once('-') {
+        None => (normalized, 0u64),
+        Some((core, suffix)) => {
+            let patch_str = suffix.strip_prefix("boss.")?;
+            if patch_str.is_empty() || !patch_str.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let patch = patch_str.parse::<u64>().ok()?;
+            if patch == 0 {
+                return None;
+            }
+            (core, patch)
+        }
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, boss_patch))
+}
+
+/// Parse `claude-agent-acp --version` stdout, returning the first token that
+/// matches Boss's adapter version grammar (stripping any leading `v`).
+pub fn parse_adapter_version(stdout: &str) -> Option<String> {
+    let line = stdout.lines().find(|line| !line.trim().is_empty())?.trim();
+    for token in line.split_whitespace() {
+        let normalized = token.strip_prefix('v').unwrap_or(token);
+        if parse_adapter_version_key(normalized).is_some() {
+            return Some(normalized.to_owned());
+        }
+    }
+    None
+}
+
+/// Probe the configured (or bundled) `claude-agent-acp` binary for its
+/// version via `--version`. Best-effort and silent on any failure.
+pub async fn probe_installed_adapter_version(adapter_cmd: Option<&[String]>) -> Option<String> {
+    let (program, args) = resolve_adapter_command(
+        adapter_cmd,
+        boss_engine_worker_bin::resolve_claude_agent_acp_from_process,
+    )
+    .ok()?;
+    let output = tokio::time::timeout(
+        ADAPTER_VERSION_PROBE_TIMEOUT,
+        tokio::process::Command::new(&program)
+            .args(&args)
+            .arg("--version")
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_adapter_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Returns the installed adapter version only when it is strictly newer than
+/// `running` under Boss's `-boss.<N>` patch ordering. Fails closed (`None`) on
+/// missing versions, equal versions, downgrades, or unknown suffixes.
+pub fn coordinator_adapter_update_available(running: Option<&str>, installed: Option<&str>) -> Option<String> {
+    let running_key = parse_adapter_version_key(running?)?;
+    let installed_raw = installed?.trim();
+    let installed_normalized = installed_raw.strip_prefix('v').unwrap_or(installed_raw);
+    let installed_key = parse_adapter_version_key(installed_normalized)?;
+    (installed_key > running_key).then(|| installed_normalized.to_owned())
 }
 
 /// Build the `initialize` JSON-RPC request (`id: 1`): protocol v1, no `fs`, no
@@ -1479,3 +1565,78 @@ mod tests;
 #[cfg(test)]
 #[path = "chat_adapter_tests.rs"]
 mod adapter_tests;
+
+#[cfg(test)]
+mod adapter_version_tests {
+    use super::*;
+
+    #[test]
+    fn adapter_version_ordering_handles_boss_patch_suffixes_and_fails_closed() {
+        assert_eq!(
+            coordinator_adapter_update_available(Some("0.110.0"), Some("0.110.0-boss.1")).as_deref(),
+            Some("0.110.0-boss.1")
+        );
+        assert_eq!(
+            coordinator_adapter_update_available(Some("0.110.0-boss.1"), Some("0.110.0-boss.2")).as_deref(),
+            Some("0.110.0-boss.2")
+        );
+        assert_eq!(
+            coordinator_adapter_update_available(Some("0.110.0-boss.2"), Some("0.111.0")).as_deref(),
+            Some("0.111.0")
+        );
+        assert_eq!(
+            coordinator_adapter_update_available(Some("0.110.0-boss.2"), Some("0.110.0-boss.10")).as_deref(),
+            Some("0.110.0-boss.10")
+        );
+        // Equal or downgrade -> None (fail closed)
+        assert_eq!(
+            coordinator_adapter_update_available(Some("0.110.0-boss.2"), Some("0.110.0-boss.2")),
+            None
+        );
+        assert_eq!(
+            coordinator_adapter_update_available(Some("0.110.0-boss.2"), Some("0.110.0-boss.1")),
+            None
+        );
+        assert_eq!(
+            coordinator_adapter_update_available(Some("0.110.0-boss.1"), Some("0.110.0")),
+            None
+        );
+        assert_eq!(
+            coordinator_adapter_update_available(Some("0.111.0"), Some("0.110.0-boss.9")),
+            None
+        );
+        // Unknown suffixes or malformed -> None (fail closed)
+        assert_eq!(
+            coordinator_adapter_update_available(Some("0.110.0"), Some("0.110.0-rc.1")),
+            None
+        );
+        assert_eq!(
+            coordinator_adapter_update_available(Some("0.110.0-rc.1"), Some("0.111.0")),
+            None
+        );
+        assert_eq!(
+            coordinator_adapter_update_available(Some("0.110.0"), Some("0.110.0-boss.0")),
+            None
+        );
+        assert_eq!(
+            coordinator_adapter_update_available(Some("0.110.0"), Some("0.110.0+build.1")),
+            None
+        );
+        assert_eq!(coordinator_adapter_update_available(None, Some("0.111.0")), None);
+        assert_eq!(coordinator_adapter_update_available(Some("0.110.0"), None), None);
+    }
+
+    #[test]
+    fn parse_adapter_version_extracts_valid_tokens() {
+        assert_eq!(
+            parse_adapter_version("0.110.0-boss.1\n").as_deref(),
+            Some("0.110.0-boss.1")
+        );
+        assert_eq!(
+            parse_adapter_version("claude-agent-acp v0.110.0-boss.2\n").as_deref(),
+            Some("0.110.0-boss.2")
+        );
+        assert_eq!(parse_adapter_version("0.110.0-rc.1\n"), None);
+        assert_eq!(parse_adapter_version(""), None);
+    }
+}

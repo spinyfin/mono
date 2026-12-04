@@ -240,6 +240,30 @@ impl Default for ServiceTuning {
     }
 }
 
+/// Point-in-time snapshot of coordinator chat activity for idle detection and
+/// upgrade checks.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ChatActivitySnapshot {
+    /// True when the service is connected to `boss-agent-host` and caught up
+    /// (`ConnectionStatus::Live`).
+    pub is_live: bool,
+    /// Current reduced ACP connection phase.
+    pub phase: boss_protocol::CoordinatorChatConnectionPhase,
+    /// True when an ACP `session_id` has been established.
+    pub has_session: bool,
+    /// True when a coordinator turn is currently in flight.
+    pub has_active_turn: bool,
+    /// Number of prompts currently waiting in the turn queue (queued or
+    /// dispatched awaiting wire echo).
+    pub queued_prompts: usize,
+    /// Number of running coordinator subagents (native `Agent` items with
+    /// `Running` status plus legacy `pending_background_launches`).
+    pub running_subagents: usize,
+    /// Version reported by the ACP adapter in `initialize.agentInfo.version`.
+    pub agent_version: Option<String>,
+}
+
 /// What a service needs to start.
 pub struct ServiceConfig {
     /// The generation's directory, created by
@@ -488,6 +512,28 @@ impl ChatService {
     /// streamed. Always answers, even while the host is away.
     pub async fn fetch(&self, after_seq: u64) -> Result<Box<CoordinatorChatFetchOutcome>, ChatError> {
         self.ask(|reply| Command::Fetch { after_seq, reply }).await
+    }
+
+    /// Snapshot of current connection liveness, phase, session presence, active
+    /// turn, queued prompts, running coordinator subagents, and ACP adapter
+    /// version.
+    pub async fn activity_snapshot(&self) -> Result<ChatActivitySnapshot, ChatError> {
+        self.ask(|reply| Command::ActivitySnapshot { reply }).await
+    }
+
+    /// Appends a durable system notice to `intent.jsonl`, projects it into the
+    /// conversation, and publishes it to subscribers.
+    pub async fn append_notice(
+        &self,
+        notice_kind: boss_protocol::CoordinatorChatNoticeKind,
+        text: impl Into<String>,
+    ) -> Result<boss_protocol::CoordinatorChatItem, ChatError> {
+        self.ask(|reply| Command::AppendNotice {
+            notice_kind,
+            text: text.into(),
+            reply,
+        })
+        .await?
     }
 
     /// Publishes what is waiting, writes a last snapshot and stops. Returns

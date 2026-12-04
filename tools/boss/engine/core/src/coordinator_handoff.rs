@@ -102,12 +102,18 @@ impl CoordinatorStartReason {
             Self::RecreateWithoutHandoff(CoordinatorRecreateReason::OperatorReset) => {
                 "the operator reset the coordinator without waiting for a fresh handoff"
             }
+            Self::RecreateWithoutHandoff(CoordinatorRecreateReason::AutoUpgrade) => {
+                "the engine automatically upgraded the previous coordinator without waiting for a fresh handoff"
+            }
             Self::Recreate(CoordinatorRecreateReason::ModelMismatch) => {
                 "the operator confirmed replacing the previous coordinator to change its model"
             }
             Self::Recreate(CoordinatorRecreateReason::OperatorReset) => {
                 "the operator explicitly reset the coordinator (typically to pick up a Claude Code update or \
                  clear context)"
+            }
+            Self::Recreate(CoordinatorRecreateReason::AutoUpgrade) => {
+                "the engine automatically upgraded the previous coordinator while it was idle"
             }
         }
     }
@@ -120,11 +126,15 @@ impl CoordinatorStartReason {
             Self::RecreateWithoutHandoff(CoordinatorRecreateReason::OperatorReset) => {
                 "recreate_operator_reset_without_handoff"
             }
+            Self::RecreateWithoutHandoff(CoordinatorRecreateReason::AutoUpgrade) => {
+                "recreate_auto_upgrade_without_handoff"
+            }
             Self::FirstCreation => "first_creation",
             Self::SessionMissing => "session_missing",
             Self::PaneDead => "pane_dead",
             Self::Recreate(CoordinatorRecreateReason::ModelMismatch) => "recreate_model_mismatch",
             Self::Recreate(CoordinatorRecreateReason::OperatorReset) => "recreate_operator_reset",
+            Self::Recreate(CoordinatorRecreateReason::AutoUpgrade) => "recreate_auto_upgrade",
         }
     }
 
@@ -135,11 +145,15 @@ impl CoordinatorStartReason {
             "pane_dead" => Some(Self::PaneDead),
             "recreate_model_mismatch" => Some(Self::Recreate(CoordinatorRecreateReason::ModelMismatch)),
             "recreate_operator_reset" => Some(Self::Recreate(CoordinatorRecreateReason::OperatorReset)),
+            "recreate_auto_upgrade" => Some(Self::Recreate(CoordinatorRecreateReason::AutoUpgrade)),
             "recreate_model_mismatch_without_handoff" => {
                 Some(Self::RecreateWithoutHandoff(CoordinatorRecreateReason::ModelMismatch))
             }
             "recreate_operator_reset_without_handoff" => {
                 Some(Self::RecreateWithoutHandoff(CoordinatorRecreateReason::OperatorReset))
+            }
+            "recreate_auto_upgrade_without_handoff" => {
+                Some(Self::RecreateWithoutHandoff(CoordinatorRecreateReason::AutoUpgrade))
             }
             _ => None,
         }
@@ -652,7 +666,9 @@ mod tests {
             CoordinatorStartReason::SessionMissing,
             CoordinatorStartReason::PaneDead,
             CoordinatorStartReason::Recreate(CoordinatorRecreateReason::OperatorReset),
+            CoordinatorStartReason::Recreate(CoordinatorRecreateReason::AutoUpgrade),
             CoordinatorStartReason::RecreateWithoutHandoff(CoordinatorRecreateReason::ModelMismatch),
+            CoordinatorStartReason::RecreateWithoutHandoff(CoordinatorRecreateReason::AutoUpgrade),
         ] {
             assert_eq!(
                 CoordinatorStartReason::from_audit_label(reason.audit_label()),

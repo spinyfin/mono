@@ -134,6 +134,11 @@ pub struct AttachCoordinatorPaneInput {
     /// distinguish those and must never render an "up to date" state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator_update_available_version: Option<String>,
+    /// The installed `claude-agent-acp` adapter version, present only when it
+    /// is newer than the version the running chat session initialized with.
+    /// `None` covers "no upgrade available", terminal backend, and "can't tell".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_adapter_update_available_version: Option<String>,
     /// Which backend runs inside the coordinator pane. Defaults to
     /// [`CoordinatorBackend::Terminal`] when omitted by an older engine.
     #[serde(default)]
@@ -478,6 +483,7 @@ mod tests {
             tmux_program: "/opt/homebrew/bin/tmux".into(),
             tmux_socket_path: "/state/boss/tmux.sock".into(),
             coordinator_update_available_version: None,
+            coordinator_adapter_update_available_version: None,
             backend: CoordinatorBackend::Terminal,
         });
         let json = serde_json::to_string(&request).unwrap();
@@ -485,6 +491,10 @@ mod tests {
         assert!(json.contains("\"backend\":\"terminal\""));
         assert!(
             !json.contains("coordinator_update_available_version"),
+            "None must be omitted, not serialized as null: {json}"
+        );
+        assert!(
+            !json.contains("coordinator_adapter_update_available_version"),
             "None must be omitted, not serialized as null: {json}"
         );
         assert_eq!(serde_json::from_str::<EngineToAppRequest>(&json).unwrap(), request);
@@ -507,10 +517,12 @@ mod tests {
             tmux_program: "/opt/homebrew/bin/tmux".into(),
             tmux_socket_path: "/state/boss/tmux.sock".into(),
             coordinator_update_available_version: Some("2.2.0".into()),
+            coordinator_adapter_update_available_version: Some("0.110.0-boss.2".into()),
             backend: CoordinatorBackend::Chat,
         });
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("\"coordinator_update_available_version\":\"2.2.0\""));
+        assert!(json.contains("\"coordinator_adapter_update_available_version\":\"0.110.0-boss.2\""));
         assert!(json.contains("\"backend\":\"chat\""));
         assert_eq!(serde_json::from_str::<EngineToAppRequest>(&json).unwrap(), request);
     }

@@ -198,10 +198,17 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                             )
                             .await;
                         } else {
-                            crate::app::sessions::refresh_coordinator_update_available(
+                            let pending = crate::app::sessions::refresh_coordinator_update_available(
                                 coordinator_supervisor_state.clone(),
                                 &active_tmux,
-                                record,
+                                record.clone(),
+                            )
+                            .await;
+                            crate::app::coordinator_auto_upgrade::maybe_trigger_idle_auto_upgrade(
+                                &coordinator_supervisor_state,
+                                &tmux,
+                                &record,
+                                &pending,
                             )
                             .await;
                         }

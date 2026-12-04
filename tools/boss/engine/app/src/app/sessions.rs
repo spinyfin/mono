@@ -296,6 +296,21 @@ pub(super) async fn refresh_coordinator_pid(
     }
 }
 
+async fn running_adapter_version(
+    server_state: &ServerState,
+    record: &boss_work_db::CoordinatorTmuxRecord,
+) -> Option<String> {
+    if record.backend != boss_protocol::CoordinatorBackend::Chat {
+        return None;
+    }
+    server_state
+        .live_coordinator_chat_service()?
+        .activity_snapshot()
+        .await
+        .ok()
+        .and_then(|snap| snap.agent_version)
+}
+
 pub(super) async fn request_coordinator_attachment(
     server_state: Arc<ServerState>,
     tmux: &boss_tmux::Tmux,
@@ -314,12 +329,12 @@ pub(super) async fn request_coordinator_attachment(
     // registered but not yet acknowledged this spawn token). That last one
     // repeats indefinitely whenever the app keeps failing to attach —
     // exactly the degraded state where the engine can least afford an
-    // extra subprocess every pass. The *installed* claude version can
+    // extra subprocess every pass. The *installed* claude/adapter versions can
     // change at any time (an upgrade), so this cache exists purely to
     // rate-limit that retry loop, not to assert the value is immutable —
     // `attach_coordinator_to_registered_app` clears it on every genuine
     // attach entry point so registration always re-probes.
-    let cached_installed_version = {
+    let cached_installed_versions = {
         let cache = server_state
             .coordinator_installed_version_cache
             .lock()
@@ -327,31 +342,47 @@ pub(super) async fn request_coordinator_attachment(
         cache
             .as_ref()
             .filter(|entry| entry.spawn_token == record.spawn_token)
-            .map(|entry| entry.installed_version.clone())
+            .map(|entry| (entry.installed_version.clone(), entry.installed_adapter_version.clone()))
     };
-    let installed_claude_version = match cached_installed_version {
+    let (installed_claude_version, installed_adapter_version) = match cached_installed_versions {
         Some(installed) => installed,
         None => {
-            let probed = boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe
+            let probed_claude = boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe
                 .probe()
                 .await;
+            let probed_adapter = if record.backend == boss_protocol::CoordinatorBackend::Chat {
+                boss_engine_runtime::coordinator_tmux::probe_installed_adapter_version(
+                    server_state.coordinator_acp_adapter_cmd.as_deref(),
+                )
+                .await
+            } else {
+                None
+            };
             *server_state
                 .coordinator_installed_version_cache
                 .lock()
                 .expect("coordinator installed-version cache mutex poisoned") =
                 Some(CoordinatorInstalledVersionCacheEntry {
                     spawn_token: record.spawn_token.clone(),
-                    installed_version: probed.clone(),
+                    installed_version: probed_claude.clone(),
+                    installed_adapter_version: probed_adapter.clone(),
                     probed_at: Instant::now(),
                     advertised_update_available_version: None,
+                    advertised_adapter_update_available_version: None,
                 });
-            probed
+            (probed_claude, probed_adapter)
         }
     };
+    let running_adapter = running_adapter_version(&server_state, &record).await;
     let coordinator_update_available_version = boss_engine_runtime::coordinator_tmux::coordinator_update_available(
         &record,
         installed_claude_version.as_deref(),
     );
+    let coordinator_adapter_update_available_version =
+        boss_engine_runtime::coordinator_tmux::coordinator_adapter_update_available(
+            running_adapter.as_deref(),
+            installed_adapter_version.as_deref(),
+        );
     match server_state
         .send_to_app(
             EngineToAppRequest::AttachCoordinatorPane(boss_protocol::AttachCoordinatorPaneInput {
@@ -361,6 +392,7 @@ pub(super) async fn request_coordinator_attachment(
                 tmux_program,
                 tmux_socket_path,
                 coordinator_update_available_version: coordinator_update_available_version.clone(),
+                coordinator_adapter_update_available_version: coordinator_adapter_update_available_version.clone(),
                 backend: record.backend,
             }),
             Duration::from_secs(5),
@@ -380,6 +412,7 @@ pub(super) async fn request_coordinator_attachment(
                 .filter(|entry| entry.spawn_token == record.spawn_token)
             {
                 entry.advertised_update_available_version = coordinator_update_available_version;
+                entry.advertised_adapter_update_available_version = coordinator_adapter_update_available_version;
             }
             tracing::info!("attached app Boss pane to coordinator tmux session");
         }
@@ -392,18 +425,18 @@ pub(super) async fn request_coordinator_attachment(
 }
 
 /// Re-probe an already attached coordinator at a deliberately low cadence.
-/// `claude` upgrades happen at most a few times a week, so one short version
-/// process every [`COORDINATOR_UPDATE_CHECK_INTERVAL`] per attached session is
-/// enough to surface an update without turning the supervisor's 10-second
-/// health check into recurring process churn. Re-using
+/// `claude` and adapter upgrades happen at most a few times a week, so one
+/// short version probe every [`COORDINATOR_UPDATE_CHECK_INTERVAL`] per
+/// attached session is enough to surface an update without turning the
+/// supervisor's 10-second health check into recurring process churn. Re-using
 /// `request_coordinator_attachment` pushes the same pane descriptor the app
-/// already renders, but only after the optional banner value changed; `Some`
-/// to `None` clears a banner after a downgrade or reset.
+/// already renders, but only after either optional banner value changed;
+/// `Some` to `None` clears a banner after a downgrade or reset.
 pub(super) async fn refresh_coordinator_update_available(
     server_state: Arc<ServerState>,
     tmux: &boss_tmux::Tmux,
     record: boss_work_db::CoordinatorTmuxRecord,
-) {
+) -> super::coordinator_auto_upgrade::PendingCoordinatorUpgrade {
     let existing_entry = server_state
         .coordinator_installed_version_cache
         .lock()
@@ -418,21 +451,37 @@ pub(super) async fn refresh_coordinator_update_available(
     // self-healing on the very next 10s supervisor pass instead of being
     // deferred by a full interval alongside the probe.
     let should_probe = coordinator_update_probe_due(existing_entry.as_ref(), &record.spawn_token);
-    let freshly_probed = if should_probe {
-        let probed = boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe
+    let (freshly_probed_claude, freshly_probed_adapter) = if should_probe {
+        let probed_claude = boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe
             .probe()
             .await;
+        let probed_adapter = if record.backend == boss_protocol::CoordinatorBackend::Chat {
+            boss_engine_runtime::coordinator_tmux::probe_installed_adapter_version(
+                server_state.coordinator_acp_adapter_cmd.as_deref(),
+            )
+            .await
+        } else {
+            None
+        };
         tracing::info!(
             spawn_token = %record.spawn_token,
-            installed_version = ?probed,
+            installed_version = ?probed_claude,
+            installed_adapter_version = ?probed_adapter,
             "coordinator update probe ran",
         );
-        Some(probed)
+        (Some(probed_claude), Some(probed_adapter))
     } else {
-        None
+        (None, None)
     };
 
-    let decision = refresh_decision(existing_entry.as_ref(), &record, freshly_probed);
+    let running_adapter = running_adapter_version(&server_state, &record).await;
+    let decision = refresh_decision(
+        existing_entry.as_ref(),
+        &record,
+        running_adapter.as_deref(),
+        freshly_probed_claude,
+        freshly_probed_adapter,
+    );
     if decision.should_push {
         tracing::info!(
             spawn_token = %record.spawn_token,
@@ -440,6 +489,10 @@ pub(super) async fn refresh_coordinator_update_available(
                 .as_ref()
                 .and_then(|entry| entry.advertised_update_available_version.as_deref()),
             advertised = ?decision.update_available_version,
+            previous_adapter_advertised = ?existing_entry
+                .as_ref()
+                .and_then(|entry| entry.advertised_adapter_update_available_version.as_deref()),
+            adapter_advertised = ?decision.adapter_update_available_version,
             "coordinator update availability changed; pushing to app",
         );
     }
@@ -456,13 +509,28 @@ pub(super) async fn refresh_coordinator_update_available(
         .expect("coordinator installed-version cache mutex poisoned") = Some(CoordinatorInstalledVersionCacheEntry {
         spawn_token: record.spawn_token.clone(),
         installed_version: decision.installed_version,
+        installed_adapter_version: decision.installed_adapter_version,
         probed_at,
-        advertised_update_available_version: existing_entry.and_then(|entry| entry.advertised_update_available_version),
+        advertised_update_available_version: existing_entry
+            .as_ref()
+            .and_then(|entry| entry.advertised_update_available_version.clone()),
+        advertised_adapter_update_available_version: existing_entry
+            .and_then(|entry| entry.advertised_adapter_update_available_version),
     });
+
+    let pending = super::coordinator_auto_upgrade::PendingCoordinatorUpgrade {
+        claude: record
+            .launched_claude_version
+            .clone()
+            .zip(decision.update_available_version),
+        adapter: running_adapter.zip(decision.adapter_update_available_version),
+    };
 
     if decision.should_push {
         request_coordinator_attachment(server_state, tmux, record).await;
     }
+
+    pending
 }
 
 fn coordinator_update_probe_due(cache: Option<&CoordinatorInstalledVersionCacheEntry>, spawn_token: &str) -> bool {
@@ -473,33 +541,50 @@ fn coordinator_update_probe_due(cache: Option<&CoordinatorInstalledVersionCacheE
 
 /// Pure decision core of [`refresh_coordinator_update_available`]: given the
 /// cached entry (if any, already filtered to this spawn token), the
-/// coordinator record, and this pass's fresh probe result (`None` when the
-/// probe was not yet due), determines the installed version to carry
-/// forward, the banner value this pass would advertise, and whether that
-/// advertised value needs to be pushed again.
+/// coordinator record, the running adapter version (if any), and this pass's
+/// fresh probe results (`None` when the probe was not yet due), determines the
+/// installed versions to carry forward, the banner values this pass would
+/// advertise, and whether either advertised value needs to be pushed again.
 struct RefreshDecision {
     installed_version: Option<String>,
+    installed_adapter_version: Option<String>,
     update_available_version: Option<String>,
+    adapter_update_available_version: Option<String>,
     should_push: bool,
 }
 
 fn refresh_decision(
     existing_entry: Option<&CoordinatorInstalledVersionCacheEntry>,
     record: &boss_work_db::CoordinatorTmuxRecord,
-    freshly_probed: Option<Option<String>>,
+    running_adapter_version: Option<&str>,
+    freshly_probed_claude: Option<Option<String>>,
+    freshly_probed_adapter: Option<Option<String>>,
 ) -> RefreshDecision {
-    let installed_version = match freshly_probed {
+    let installed_version = match freshly_probed_claude {
         Some(probed) => probed,
         None => existing_entry.and_then(|entry| entry.installed_version.clone()),
     };
+    let installed_adapter_version = match freshly_probed_adapter {
+        Some(probed) => probed,
+        None => existing_entry.and_then(|entry| entry.installed_adapter_version.clone()),
+    };
     let advertised_update_available_version =
         existing_entry.and_then(|entry| entry.advertised_update_available_version.clone());
+    let advertised_adapter_update_available_version =
+        existing_entry.and_then(|entry| entry.advertised_adapter_update_available_version.clone());
     let update_available_version =
         boss_engine_runtime::coordinator_tmux::coordinator_update_available(record, installed_version.as_deref());
-    let should_push = advertised_update_available_version != update_available_version;
+    let adapter_update_available_version = boss_engine_runtime::coordinator_tmux::coordinator_adapter_update_available(
+        running_adapter_version,
+        installed_adapter_version.as_deref(),
+    );
+    let should_push = advertised_update_available_version != update_available_version
+        || advertised_adapter_update_available_version != adapter_update_available_version;
     RefreshDecision {
         installed_version,
+        installed_adapter_version,
         update_available_version,
+        adapter_update_available_version,
         should_push,
     }
 }
@@ -530,7 +615,7 @@ mod update_available_tests {
 
         // No cache entry yet (nothing advertised): a due probe that finds the
         // upgrade must push.
-        let decision = refresh_decision(None, &older, Some(Some("2.1.238".to_owned())));
+        let decision = refresh_decision(None, &older, None, Some(Some("2.1.238".to_owned())), None);
         assert_eq!(decision.installed_version.as_deref(), Some("2.1.238"));
         assert_eq!(decision.update_available_version.as_deref(), Some("2.1.238"));
         assert!(decision.should_push, "the changed value is pushed to show the banner");
@@ -538,12 +623,20 @@ mod update_available_tests {
         let advertised_shown = CoordinatorInstalledVersionCacheEntry {
             spawn_token: "token".to_owned(),
             installed_version: Some("2.1.238".to_owned()),
+            installed_adapter_version: None,
             probed_at: Instant::now(),
             advertised_update_available_version: shown.clone(),
+            advertised_adapter_update_available_version: None,
         };
         // A downgrade back to the launched version clears the banner and must
         // still push, since the advertised value changes from Some to None.
-        let clearing = refresh_decision(Some(&advertised_shown), &older, Some(Some("2.1.237".to_owned())));
+        let clearing = refresh_decision(
+            Some(&advertised_shown),
+            &older,
+            None,
+            Some(Some("2.1.237".to_owned())),
+            None,
+        );
         assert_eq!(clearing.installed_version.as_deref(), Some("2.1.237"));
         assert_eq!(clearing.update_available_version, None);
         assert!(clearing.should_push, "the clear is another push-worthy transition");
@@ -554,11 +647,31 @@ mod update_available_tests {
             ..advertised_shown
         };
         // Repeating an unchanged clear on a later pass emits no redundant push.
-        let repeat_clear = refresh_decision(Some(&advertised_cleared), &older, Some(Some("2.1.237".to_owned())));
+        let repeat_clear = refresh_decision(
+            Some(&advertised_cleared),
+            &older,
+            None,
+            Some(Some("2.1.237".to_owned())),
+            None,
+        );
         assert!(
             !repeat_clear.should_push,
             "repeating an unchanged clear emits no redundant update"
         );
+
+        // An adapter-only upgrade triggers a push even when claude is unchanged.
+        let adapter_upgrade = refresh_decision(
+            Some(&advertised_cleared),
+            &older,
+            Some("0.110.0-boss.1"),
+            None,
+            Some(Some("0.110.0-boss.2".to_owned())),
+        );
+        assert_eq!(
+            adapter_upgrade.adapter_update_available_version.as_deref(),
+            Some("0.110.0-boss.2")
+        );
+        assert!(adapter_upgrade.should_push, "adapter upgrade must trigger push");
     }
 
     #[test]
@@ -570,12 +683,14 @@ mod update_available_tests {
         let unacked = CoordinatorInstalledVersionCacheEntry {
             spawn_token: "token".to_owned(),
             installed_version: Some("2.1.238".to_owned()),
+            installed_adapter_version: None,
             probed_at: Instant::now(),
             advertised_update_available_version: None,
+            advertised_adapter_update_available_version: None,
         };
         // No fresh probe this pass (not due yet) — the comparison must still
         // recompute from the cached installed version and push again.
-        let decision = refresh_decision(Some(&unacked), &older, None);
+        let decision = refresh_decision(Some(&unacked), &older, None, None, None);
         assert_eq!(
             decision.installed_version.as_deref(),
             Some("2.1.238"),
@@ -602,8 +717,10 @@ mod update_available_tests {
         let recent = CoordinatorInstalledVersionCacheEntry {
             spawn_token: "token".to_owned(),
             installed_version: Some("2.1.237".to_owned()),
+            installed_adapter_version: None,
             probed_at: Instant::now(),
             advertised_update_available_version: None,
+            advertised_adapter_update_available_version: None,
         };
         assert!(
             !coordinator_update_probe_due(Some(&recent), "token"),
@@ -748,10 +865,9 @@ pub(super) async fn handle_recreate_coordinator(ctx: Dispatch, req: FrontendRequ
     // the original `request_id`.
     boss_task_scope::spawn(async move {
         let _in_flight = ResetInFlight(server_state.coordinator_reset_in_flight.clone());
-        CoordinatorReset::builder()
+        let _ = CoordinatorReset::builder()
             .server_state(server_state)
-            .sink(sink)
-            .request_id(request_id)
+            .reply((sink, request_id))
             .tmux(tmux)
             .working_directory(working_directory)
             .expected_spawn_token(expected_spawn_token)
@@ -763,6 +879,39 @@ pub(super) async fn handle_recreate_coordinator(ctx: Dispatch, req: FrontendRequ
     });
 }
 
+/// Engine-initiated automatic idle upgrade, reusing [`CoordinatorReset`] end
+/// to end with `require_fresh_handoff = true` so delivery failure or a missing
+/// fresh handoff aborts cleanly without force-killing the running session.
+pub(super) async fn run_auto_upgrade_reset(
+    server_state: Arc<ServerState>,
+    tmux: boss_tmux::Tmux,
+    working_directory: std::path::PathBuf,
+    expected_spawn_token: String,
+    post_upgrade_notice: String,
+) -> bool {
+    if server_state
+        .coordinator_reset_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        tracing::info!("coordinator auto-upgrade skipped: a coordinator reset is already in progress");
+        return false;
+    }
+    let _in_flight = ResetInFlight(server_state.coordinator_reset_in_flight.clone());
+    CoordinatorReset::builder()
+        .server_state(server_state)
+        .tmux(tmux)
+        .working_directory(working_directory)
+        .expected_spawn_token(expected_spawn_token)
+        .reason(boss_protocol::CoordinatorRecreateReason::AutoUpgrade)
+        .force_without_handoff(false)
+        .require_fresh_handoff(true)
+        .post_upgrade_notice(post_upgrade_notice)
+        .build()
+        .run()
+        .await
+}
+
 /// Clears the in-flight reset flag however the detached reset ends.
 struct ResetInFlight(Arc<AtomicBool>);
 
@@ -772,31 +921,45 @@ impl Drop for ResetInFlight {
     }
 }
 
-/// Everything the detached tail of `handle_recreate_coordinator` needs.
+/// Everything the detached tail of `handle_recreate_coordinator` (and automatic
+/// idle coordinator upgrades) needs.
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct CoordinatorReset {
     server_state: Arc<ServerState>,
-    sink: Arc<SessionSink>,
-    request_id: String,
+    reply: Option<(Arc<SessionSink>, String)>,
     tmux: boss_tmux::Tmux,
     working_directory: std::path::PathBuf,
     expected_spawn_token: String,
     reason: boss_protocol::CoordinatorRecreateReason,
     force_without_handoff: bool,
+    /// When true (automatic idle upgrades), abort without force-killing if
+    /// no fresh handoff was written during grace.
+    #[builder(default)]
+    require_fresh_handoff: bool,
+    /// Optional one-line system notice appended to the new chat session after
+    /// a successful replacement.
+    post_upgrade_notice: Option<String>,
 }
 
 impl CoordinatorReset {
-    async fn run(self) {
+    fn send_error(reply: Option<&(Arc<SessionSink>, String)>, message: String) {
+        if let Some((sink, request_id)) = reply {
+            send_response(sink, request_id, FrontendEvent::Error { message });
+        }
+    }
+
+    async fn run(self) -> bool {
         let Self {
             server_state,
-            sink,
-            request_id,
+            reply,
             tmux,
             working_directory,
             expected_spawn_token,
             reason,
             force_without_handoff,
+            require_fresh_handoff,
+            post_upgrade_notice,
         } = self;
         let legacy_tmux =
             boss_tmux::Tmux::for_legacy_label_server_with_runner(tmux.program().to_path_buf(), tmux.runner()).ok();
@@ -823,16 +986,31 @@ impl CoordinatorReset {
             {
                 Ok(fresh) => fresh,
                 Err(error) => {
-                    send_response(
-                        &sink,
-                        &request_id,
-                        FrontendEvent::Error {
-                            message: format!("recreate_coordinator: {error:#}"),
-                        },
+                    tracing::warn!(
+                        spawn_token = %expected_spawn_token,
+                        ?reason,
+                        error = %format!("{error:#}"),
+                        "coordinator reset aborted before replacement"
                     );
-                    return;
+                    Self::send_error(reply.as_ref(), format!("recreate_coordinator: {error:#}"));
+                    return false;
                 }
             };
+            if require_fresh_handoff && !fresh_handoff {
+                boss_engine_runtime::audit::record_event(
+                    "coordinator_auto_upgrade_aborted",
+                    &serde_json::json!({
+                        "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
+                        "spawn_token": expected_spawn_token,
+                        "reason": "no_fresh_handoff",
+                    }),
+                );
+                tracing::warn!(
+                    spawn_token = %expected_spawn_token,
+                    "coordinator auto-upgrade aborted: no fresh handoff was written; leaving running session untouched"
+                );
+                return false;
+            }
             // Take the recreation lock before sending the missing-handoff warning:
             // a restart that is then refused as busy must never have been announced.
             let _guard = match boss_engine_runtime::coordinator_tmux::reset_handoff::acquire_lifecycle_lock(
@@ -844,26 +1022,17 @@ impl CoordinatorReset {
             {
                 Ok(guard) => guard,
                 Err(error) => {
-                    send_response(
-                        &sink,
-                        &request_id,
-                        FrontendEvent::Error {
-                            message: format!("recreate_coordinator: {error:#}"),
-                        },
-                    );
-                    return;
+                    Self::send_error(reply.as_ref(), format!("recreate_coordinator: {error:#}"));
+                    return false;
                 }
             };
             if !fresh_handoff && !force_without_handoff {
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::Error {
-                        message: format!(
-                            "Coordinator reset: no fresh handoff was written within {}s (or the coordinator's turn ended without one). Restarting with potentially missing context.",
-                            server_state.coordinator_handoff_timeout.as_secs()
-                        ),
-                    },
+                Self::send_error(
+                    reply.as_ref(),
+                    format!(
+                        "Coordinator reset: no fresh handoff was written within {}s (or the coordinator's turn ended without one). Restarting with potentially missing context.",
+                        server_state.coordinator_handoff_timeout.as_secs()
+                    ),
                 );
             }
             // Capture the outgoing coordinator session's final turns before
@@ -895,7 +1064,21 @@ impl CoordinatorReset {
             .await;
             if let Ok(outcome) = &result {
                 match outcome.chat_service.clone() {
-                    Some(service) => server_state.install_coordinator_chat_service(service, &_guard).await,
+                    Some(service) => {
+                        server_state
+                            .install_coordinator_chat_service(service.clone(), &_guard)
+                            .await;
+                        if let Some(notice_text) = post_upgrade_notice
+                            && let Err(error) = service
+                                .append_notice(boss_protocol::CoordinatorChatNoticeKind::Info, notice_text)
+                                .await
+                        {
+                            tracing::warn!(
+                                %error,
+                                "coordinator auto-upgrade succeeded but failed to append system notice"
+                            );
+                        }
+                    }
                     None => server_state.clear_coordinator_chat_service().await,
                 }
             }
@@ -918,18 +1101,16 @@ impl CoordinatorReset {
             // session being replaced did, so this attach always targets `tmux`.
             Ok(outcome) => {
                 // Correlated completion so the app settles its retry ledger.
-                send_response(&sink, &request_id, FrontendEvent::CoordinatorRecreated);
-                request_coordinator_attachment(server_state, &tmux, outcome.record).await
+                if let Some((sink, request_id)) = &reply {
+                    send_response(sink, request_id, FrontendEvent::CoordinatorRecreated);
+                }
+                request_coordinator_attachment(server_state, &tmux, outcome.record).await;
+                true
             }
             Err(error) => {
                 let reason = format!("{error:#}");
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::Error {
-                        message: format!("recreate_coordinator: {reason}"),
-                    },
-                )
+                Self::send_error(reply.as_ref(), format!("recreate_coordinator: {reason}"));
+                false
             }
         }
     }

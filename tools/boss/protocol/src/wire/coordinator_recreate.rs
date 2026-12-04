@@ -23,4 +23,7 @@ pub enum CoordinatorRecreateReason {
     /// a newer `claude` binary, clear accumulated context, or apply an
     /// environment change. Never triggered automatically.
     OperatorReset,
+    /// An automatic engine-initiated upgrade triggered while the coordinator
+    /// chat session was idle.
+    AutoUpgrade,
 }
