@@ -1628,23 +1628,11 @@ pub mod app_server {
         /// Spawn `codex app-server --listen stdio://`, handshake, call `method`,
         /// then kill the child process group. Returns the JSON-RPC `result` payload.
         pub fn request(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, Error> {
-            self.request_with_on_spawn(method, params, |_| {})
+            self.request_with_lifecycle(method, params, |_| {}, || {})
         }
 
-        /// Like [`Self::request`], notifying `on_spawn` with the child's pid
-        /// (also its process-group id on Unix) as soon as it is spawned.
-        pub fn request_with_on_spawn(
-            &self,
-            method: &str,
-            params: serde_json::Value,
-            on_spawn: impl FnOnce(u32),
-        ) -> Result<serde_json::Value, Error> {
-            self.request_with_lifecycle(method, params, on_spawn, || {})
-        }
-
-        /// Like [`Self::request_with_on_spawn`], but invalidates external cancellation
-        /// handles before cleanup can reap the child and release its process-group id.
-        /// `before_reap` runs on every cleanup path after a successful spawn.
+        /// Like [`Self::request`], with spawn notification and cancellation handle
+        /// invalidation before any cleanup can reap the child.
         pub fn request_with_lifecycle(
             &self,
             method: &str,
@@ -1659,18 +1647,7 @@ pub mod app_server {
         /// Like [`Self::request`], but keeps `configWarning` notifications and
         /// a bounded stderr tail so a refusal can name Codex's actual cause.
         pub fn request_session(&self, method: &str, params: serde_json::Value) -> Result<Session, Error> {
-            self.request_session_with_on_spawn(method, params, |_| {})
-        }
-
-        /// Like [`Self::request_session`], notifying `on_spawn` with the child's
-        /// pid (also its process-group id on Unix) as soon as it is spawned.
-        pub fn request_session_with_on_spawn(
-            &self,
-            method: &str,
-            params: serde_json::Value,
-            on_spawn: impl FnOnce(u32),
-        ) -> Result<Session, Error> {
-            self.request_session_with_lifecycle(method, params, on_spawn, || {})
+            self.request_session_with_lifecycle(method, params, |_| {}, || {})
         }
 
         fn request_session_with_lifecycle(

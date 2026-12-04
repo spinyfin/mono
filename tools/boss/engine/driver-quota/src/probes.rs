@@ -222,6 +222,25 @@ pub mod codex {
     use crate::DriverQuotaProbe;
     use crate::parse::{parse_codex_rate_limits, unavailable};
 
+    fn is_display_auth_error(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        lower.contains("auth") || lower.contains("login") || lower.contains("sign in")
+    }
+
+    #[test]
+    fn display_preserves_auth_error_classification() {
+        for message in [
+            "Unauthorized",
+            "invalid auth token",
+            "login required",
+            "missing auth.json",
+            "sign in to continue",
+        ] {
+            assert!(is_display_auth_error(message), "{message}");
+        }
+        assert!(!is_display_auth_error("connection refused"));
+    }
+
     fn is_auth_error(message: &str) -> bool {
         let lower = message.to_ascii_lowercase();
         [
@@ -302,7 +321,7 @@ pub mod codex {
                     format!("`{}` is not installed or not on PATH", program.display()),
                 ),
                 Ok(Err(AppServerError::Rpc { message, .. })) => {
-                    let kind = if is_auth_error(&message) {
+                    let kind = if is_display_auth_error(&message) {
                         DriverQuotaFailureKind::NotAuthenticated
                     } else {
                         DriverQuotaFailureKind::ProbeFailed

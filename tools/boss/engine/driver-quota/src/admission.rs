@@ -194,20 +194,17 @@ pub fn claude(stdout: &str) -> AdmissionOutcome {
             return unknown();
         };
         if v["type"] == "rate_limit_event" && v["rate_limit_info"]["status"] == "rejected" {
-            return AdmissionOutcome::Exhausted {
+            result = AdmissionOutcome::Exhausted {
                 resets_at_epoch_s: v["rate_limit_info"]["resetsAt"].as_i64(),
             };
         }
-        if v["type"] == "result" {
-            result = if v["subtype"] == "success"
-                && v["is_error"] == false
-                && v["num_turns"].as_u64().is_some_and(|n| n > 0)
-                && v["usage"]["output_tokens"].as_u64().is_some_and(|n| n > 0)
-            {
-                AdmissionOutcome::Verified
-            } else {
-                unknown()
-            };
+        if v["type"] == "result"
+            && v["subtype"] == "success"
+            && v["is_error"] == false
+            && v["num_turns"].as_u64().is_some_and(|n| n > 0)
+            && v["usage"]["output_tokens"].as_u64().is_some_and(|n| n > 0)
+        {
+            return AdmissionOutcome::Verified;
         }
         match v["error"].as_str().or_else(|| v["error"]["type"].as_str()) {
             Some("authentication_error" | "authentication_failed") => {
@@ -271,7 +268,9 @@ fn grok_quota_error(body: &str) -> bool {
 pub fn grok(status: u16, body: &str, retry_after_epoch_s: Option<i64>) -> AdmissionOutcome {
     match status {
         401 | 403 => return AdmissionOutcome::Failed(AdmissionFailure::Authentication),
-        429 if retry_after_epoch_s.is_some() || grok_quota_error(body) => {
+        429 if retry_after_epoch_s.is_some_and(|at| at.saturating_sub(crate::now_epoch_s()) > 900)
+            || grok_quota_error(body) =>
+        {
             return AdmissionOutcome::Exhausted {
                 resets_at_epoch_s: retry_after_epoch_s,
             };

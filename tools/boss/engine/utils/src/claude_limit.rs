@@ -20,9 +20,31 @@ pub fn classify(text: &str) -> Option<LimitKind> {
     ]) || (lower.contains("quota") && !rate)
     {
         Some(LimitKind::QuotaExhausted)
-    } else if rate || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| s == "429") {
+    } else if rate
+        || lower
+            .split(|c: char| {
+                c.is_ascii_whitespace()
+                    || matches!(c, ':' | ',' | '.' | ';' | '=' | '"' | '[' | ']' | '{' | '}' | '(' | ')')
+            })
+            .any(|s| s == "429")
+    {
         Some(LimitKind::RateLimit)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_tokens_preserve_dispatch_boundaries() {
+        for text in ["line-429", "/tmp/429/x", "v1_429"] {
+            assert_eq!(classify(text), None);
+        }
+        for text in ["HTTP 429", "status:429", "(429)", "status=429"] {
+            assert_eq!(classify(text), Some(LimitKind::RateLimit));
+        }
     }
 }

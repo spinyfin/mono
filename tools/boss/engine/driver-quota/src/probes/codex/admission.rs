@@ -30,8 +30,8 @@ impl CodexQuotaProbe {
         let started = Instant::now();
         let program = self.program.clone();
         let timeout = self.timeout;
-        let state = std::sync::Arc::new(std::sync::Mutex::new((false, None)));
-        let guard = CancelGroup(state.clone());
+        let state = crate::admission_cancel::CancelHandle::default();
+        let guard = state.guard();
         let result = tokio::task::spawn_blocking(move || {
             AppServer {
                 program,
@@ -47,17 +47,8 @@ impl CodexQuotaProbe {
             .request_with_lifecycle(
                 METHOD_RATE_LIMITS,
                 serde_json::json!({}),
-                |pid| {
-                    let mut state = state.lock().unwrap();
-                    if state.0 {
-                        #[cfg(unix)]
-                        boss_command_runner::kill_process_group(pid);
-                    }
-                    state.1 = Some(pid);
-                },
-                || {
-                    state.lock().unwrap().1 = None;
-                },
+                |pid| state.on_spawn(pid),
+                || state.before_reap(),
             )
         })
         .await;
@@ -78,42 +69,11 @@ impl CodexQuotaProbe {
     }
 }
 
-struct CancelGroup(std::sync::Arc<std::sync::Mutex<(bool, Option<u32>)>>);
-impl Drop for CancelGroup {
-    fn drop(&mut self) {
-        let mut state = self.0.lock().unwrap();
-        state.0 = true;
-        if let Some(pid) = state.1 {
-            #[cfg(unix)]
-            boss_command_runner::kill_process_group(pid);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Stdio;
 
-    fn alive(pid: &str) -> bool {
-        std::process::Command::new("/bin/kill")
-            .args(["-0", pid])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    }
-
-    async fn assert_gone(path: &std::path::Path) {
-        let pid = std::fs::read_to_string(path).unwrap();
-        for _ in 0..250 {
-            if !alive(pid.trim()) {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(!alive(pid.trim()), "descendant survived probe cleanup");
-    }
+    use crate::admission_transport_tests::assert_gone;
 
     #[tokio::test]
     async fn hung_launcher_descendant_is_killed_by_deadline() {

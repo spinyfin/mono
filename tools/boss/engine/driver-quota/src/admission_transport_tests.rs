@@ -412,3 +412,23 @@ async fn codex_transport_rejects_matching_groups_without_windows() {
         assert_eq!(report.requests, 1);
     }
 }
+
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+pub(crate) async fn assert_gone(path: &std::path::Path) {
+    let pid = std::fs::read_to_string(path).unwrap();
+    for _ in 0..250 {
+        if !alive(pid.trim()) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!alive(pid.trim()), "descendant survived probe cleanup");
+}

@@ -341,3 +341,27 @@ fn codex_matching_groups_without_windows_are_unknown() {
         assert_eq!(codex(&value, "unrelated-model"), AdmissionOutcome::Verified);
     }
 }
+
+#[test]
+fn short_grok_throttle_is_not_exhaustion() {
+    let now = crate::now_epoch_s();
+    for seconds in [5, 900] {
+        assert_eq!(grok(429, "{}", Some(now + seconds)), unknown());
+    }
+    assert!(matches!(
+        grok(429, "{}", Some(now + 3600)),
+        AdmissionOutcome::Exhausted { .. }
+    ));
+    assert!(matches!(
+        grok(429, r#"{"error":{"code":"quota_exceeded"}}"#, Some(now + 5)),
+        AdmissionOutcome::Exhausted { .. }
+    ));
+}
+
+#[test]
+fn claude_completed_inference_wins_over_rejected_window() {
+    let rejected = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","overageStatus":"allowed","isUsingOverage":true}}"#;
+    let success = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":1}}"#;
+    assert_eq!(claude(&format!("{rejected}\n{success}")), AdmissionOutcome::Verified);
+    assert_eq!(claude(&format!("{success}\n{rejected}")), AdmissionOutcome::Verified);
+}
