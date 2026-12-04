@@ -127,7 +127,9 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
         textView.delegate = context.coordinator
         textView.isRichText = false
         textView.importsGraphics = false
-        textView.registerForDraggedTypes([.fileURL, .png, .tiff])
+        textView.registerForDraggedTypes(
+            [.fileURL, .png, .tiff] + CoordinatorChatHEIF.types.map { NSPasteboard.PasteboardType($0.identifier) }
+        )
         textView.allowsUndo = true
         textView.drawsBackground = false
         textView.font = .systemFont(ofSize: 13)
