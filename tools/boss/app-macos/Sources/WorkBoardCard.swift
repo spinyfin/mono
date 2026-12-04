@@ -96,6 +96,7 @@ struct WorkBoardCardItem: View {
     var isRequestingMerge = false
     @Environment(\.openWindow) private var openWindow
     @State private var showingDeleteConfirmation = false
+    @FocusState private var isCardFocused: Bool
 
     var body: some View {
         let isFrontierHighlighted = snapshot.isFrontierHighlighted
@@ -212,12 +213,24 @@ struct WorkBoardCardItem: View {
             // column render rebuilds every card body. Closures stay
             // intentionally outside `==`.
             .equatable()
+            // Restore system focus effects within the content: only the outer
+            // card focus surface uses our custom rounded indicator.
+            .focusEffectDisabled(false)
             // A containing Button flattens its label, hiding the card's nested
             // merge, terminal and review controls from accessibility clients.
             .contentShape(Rectangle())
             .onTapGesture(perform: selectCard)
             .focusable(interactions: .activate)
+            .focused($isCardFocused)
             .focusEffectDisabled()
+            .overlay {
+                if isCardFocused {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.accentColor, lineWidth: 3)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             .onKeyPress(.space) { selectCard(); return .handled }
             .onKeyPress(.return) { selectCard(); return .handled }
             .buttonStyle(.plain)

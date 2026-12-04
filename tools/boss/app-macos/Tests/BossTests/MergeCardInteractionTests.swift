@@ -74,6 +74,9 @@ final class MergeCardInteractionTests: XCTestCase {
         }
     }
 
+    // Covers footer action routing and selection only: an accessibility press
+    // does not reproduce mouse or keyboard focus. Verify the rounded keyboard
+    // indicator and footer focus effects visually in an interactive window.
     func testDesignDocButtonClickDoesNotSelectCard() throws {
         _ = NSApplication.shared.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
                                          with: NSNumber(value: true), with: "AXEnhancedUserInterface")
