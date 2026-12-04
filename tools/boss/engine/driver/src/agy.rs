@@ -93,6 +93,7 @@ pub use transcript::BackgroundTaskCorrelation;
 
 static AGY_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: "agy",
+    harness: crate::HARNESS_AGY,
     label: "Antigravity",
     binary: "agy",
     // Workspace-local leaf used only as the descriptor's config-dir name.
@@ -799,6 +800,8 @@ mod tests {
         let driver = AgyDriver::default();
         let d = driver.descriptor();
         assert_eq!(d.name, "agy");
+        assert_eq!(d.harness, crate::HARNESS_AGY);
+        assert!(d.is_agy_harness());
         assert_eq!(d.label, "Antigravity");
         assert_eq!(d.binary, "agy");
         assert_eq!(d.config_dir, ".agy");

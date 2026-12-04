@@ -51,12 +51,21 @@ impl Default for DriverRegistry {
         drivers.insert("grok", Arc::new(GrokDriver::default()));
         drivers.insert("agy", Arc::new(AgyDriver::default()));
         for (slug, driver) in &drivers {
+            refuse_empty_harness(slug, driver.as_ref());
             refuse_stdout_jsonl_ingress(slug, driver.as_ref());
             refuse_one_turn_per_process(slug, driver.as_ref());
             refuse_inconsistent_interrupt_declaration(slug, driver.as_ref());
         }
         Self { drivers }
     }
+}
+
+fn refuse_empty_harness(slug: &str, driver: &dyn AgentDriver) {
+    assert!(
+        !driver.descriptor().harness.is_empty(),
+        "driver '{slug}' declared an empty harness in its DriverDescriptor; every registered \
+         driver must declare the CLI harness it runs on",
+    );
 }
 
 /// Registration-time guard for the discontinued engine-spawned
@@ -199,6 +208,18 @@ impl DriverRegistry {
     /// while reading as driver-agnostic.
     pub fn slugs(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.drivers.keys().copied()
+    }
+
+    /// Every registered slug whose [`crate::DriverDescriptor::harness`] equals
+    /// `harness`, in deterministic sorted order.
+    pub fn slugs_for_harness(&self, harness: &str) -> Vec<&'static str> {
+        let mut slugs: Vec<&'static str> = self
+            .drivers
+            .iter()
+            .filter_map(|(&slug, driver)| driver.descriptor().uses_harness(harness).then_some(slug))
+            .collect();
+        slugs.sort_unstable();
+        slugs
     }
 
     /// Clone of the registered driver for `slug`, or [`UnknownDriverSlug`]
@@ -827,5 +848,52 @@ mod tests {
     fn refuse_one_turn_per_process_allows_persistent() {
         let driver = StubDriver::new(stub_descriptor(), CapabilitySet::new([Capability::Spawn]));
         refuse_one_turn_per_process("stub", &driver);
+    }
+
+    #[test]
+    fn built_in_drivers_declare_expected_harnesses_and_predicates() {
+        let reg = default_registry();
+        for (slug, expected_harness) in [
+            ("claude", crate::HARNESS_CLAUDE),
+            ("codex", crate::HARNESS_CODEX),
+            ("grok", crate::HARNESS_GROK),
+            ("agy", crate::HARNESS_AGY),
+        ] {
+            let driver = reg.require(slug).unwrap_or_else(|e| panic!("{slug}: {e}"));
+            let descriptor = driver.descriptor();
+            assert_eq!(descriptor.harness, expected_harness, "{slug}");
+            assert!(descriptor.uses_harness(expected_harness), "{slug}");
+            assert_eq!(
+                descriptor.is_agy_harness(),
+                expected_harness == crate::HARNESS_AGY,
+                "{slug}"
+            );
+        }
+        assert_eq!(reg.slugs_for_harness(crate::HARNESS_AGY), vec!["agy"]);
+    }
+
+    #[test]
+    fn slugs_for_harness_returns_every_slug_sharing_the_agy_harness() {
+        let reg = default_registry().with_driver(
+            "agy-harness-alias",
+            Arc::new(crate::test_support::AgyHarnessAliasDriver::new("agy-harness-alias")),
+        );
+        let agy_slugs = reg.slugs_for_harness(crate::HARNESS_AGY);
+        assert_eq!(agy_slugs, vec!["agy", "agy-harness-alias"]);
+        for slug in agy_slugs {
+            let driver = reg.require(slug).unwrap();
+            let d = driver.descriptor();
+            assert!(d.is_agy_harness(), "{slug}");
+            assert_eq!(d.binary, crate::HARNESS_AGY, "{slug}");
+            assert_eq!(
+                crate::transcript_store::durable_transcript_namespace(d),
+                crate::transcript_store::AGY_TRANSCRIPT_DRIVER,
+                "{slug}",
+            );
+            assert!(
+                driver.transcript_containment_root("exec_harness_test").is_ok(),
+                "{slug}"
+            );
+        }
     }
 }

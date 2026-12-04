@@ -666,6 +666,7 @@ mod tests {
                 fan_out,
                 descriptor: crate::driver::DriverDescriptor {
                     name: "stub-stdout-driver",
+                    harness: "stub-stdout-driver",
                     label: "Stub stdout-JSONL driver",
                     binary: "stub",
                     config_dir: ".stub",

@@ -168,6 +168,7 @@ fn claude_model_belongs_to_driver(model: &str) -> bool {
 
 static CLAUDE_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: DRIVER_SLUG_CLAUDE,
+    harness: crate::HARNESS_CLAUDE,
     label: "Claude Code",
     binary: "claude",
     config_dir: ".claude",

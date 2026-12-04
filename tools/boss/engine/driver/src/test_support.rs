@@ -396,6 +396,7 @@ impl Drop for CodexAuthSourcePathOverride {
 pub fn stub_descriptor() -> DriverDescriptor {
     DriverDescriptor {
         name: "stub",
+        harness: "stub",
         label: "Stub Driver",
         binary: "stub",
         config_dir: ".stub",
@@ -596,6 +597,108 @@ impl AgentDriver for StubDriver {
     }
     fn worker_process_lifetime(&self) -> WorkerProcessLifetime {
         self.worker_process_lifetime
+    }
+}
+
+/// Test driver that delegates all Antigravity-harness behaviour to
+/// [`crate::AgyDriver`] while presenting a distinct routable slug (`name`).
+///
+/// Lets registry-driven tests assert that every Antigravity-harness-keyed
+/// consumer resolves by [`DriverDescriptor::harness`] rather than matching the
+/// literal `"agy"` slug.
+pub struct AgyHarnessAliasDriver {
+    descriptor: DriverDescriptor,
+    inner: crate::AgyDriver,
+}
+
+impl AgyHarnessAliasDriver {
+    pub fn new(slug: &'static str) -> Self {
+        let inner = crate::AgyDriver::default();
+        let mut descriptor = inner.descriptor().clone();
+        descriptor.name = slug;
+        descriptor.label = slug;
+        Self { descriptor, inner }
+    }
+}
+
+#[async_trait]
+impl AgentDriver for AgyHarnessAliasDriver {
+    fn descriptor(&self) -> &DriverDescriptor {
+        &self.descriptor
+    }
+    fn capabilities(&self) -> CapabilitySet {
+        self.inner.capabilities()
+    }
+    fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
+        self.inner.spawn_invocation(request)
+    }
+    async fn provision_workspace(
+        &self,
+        workspace: &Path,
+        prompt_text: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Option<DriverRuntimeState>> {
+        self.inner.provision_workspace(workspace, prompt_text, run_id).await
+    }
+    async fn teardown_workspace(
+        &self,
+        workspace: Option<&Path>,
+        run_id: &str,
+        runtime_state: Option<&DriverRuntimeState>,
+    ) -> anyhow::Result<()> {
+        self.inner.teardown_workspace(workspace, run_id, runtime_state).await
+    }
+    async fn write_permission_config(
+        &self,
+        input: &PermissionInput,
+        dest_dir: &Path,
+    ) -> anyhow::Result<PermissionArtifacts> {
+        self.inner.write_permission_config(input, dest_dir).await
+    }
+    fn progress_fidelity(&self) -> ProgressFidelity {
+        self.inner.progress_fidelity()
+    }
+    fn progress_ingress_kind(&self) -> ProgressIngressKind {
+        self.inner.progress_ingress_kind()
+    }
+    fn progress_observation_wiring(&self, config: &ProgressObservationConfig) -> ProgressIngress {
+        self.inner.progress_observation_wiring(config)
+    }
+    fn normalize_progress_event(&self, raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
+        self.inner.normalize_progress_event(raw)
+    }
+    fn turn_boundary(&self, event: &WorkerEvent) -> Option<TurnEnd> {
+        self.inner.turn_boundary(event)
+    }
+    fn tool_use_interception_wiring(&self, config: &ToolUseInterceptionConfig) -> ToolUseInterceptionWiring {
+        self.inner.tool_use_interception_wiring(config)
+    }
+    fn agent_rules_preamble(&self, checkleft_pinned: bool) -> String {
+        self.inner.agent_rules_preamble(checkleft_pinned)
+    }
+    fn transcript_path_for_session(&self, raw: &serde_json::Value) -> Option<String> {
+        self.inner.transcript_path_for_session(raw)
+    }
+    fn transcript_session(&self) -> Option<Box<dyn crate::TranscriptSessionNormalizer>> {
+        self.inner.transcript_session()
+    }
+    fn transcript_containment_root(&self, run_id: &str) -> anyhow::Result<Option<std::path::PathBuf>> {
+        self.inner.transcript_containment_root(run_id)
+    }
+    fn normalize_transcript_entry(&self, raw: serde_json::Value) -> serde_json::Value {
+        self.inner.normalize_transcript_entry(raw)
+    }
+    fn extract_error_from_transcript(&self, lines: &[serde_json::Value]) -> Option<String> {
+        self.inner.extract_error_from_transcript(lines)
+    }
+    fn classify_error(&self, raw_output: &str) -> WorkerErrorClass {
+        self.inner.classify_error(raw_output)
+    }
+    fn structured_output_fallback(&self, kind: StructuredOutputKind, text: &str) -> Vec<FallbackCandidate> {
+        self.inner.structured_output_fallback(kind, text)
+    }
+    fn worker_process_lifetime(&self) -> WorkerProcessLifetime {
+        self.inner.worker_process_lifetime()
     }
 }
 

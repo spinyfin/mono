@@ -541,6 +541,27 @@ mod launch_options_tests {
         }
         // Agy has no instruction channel, so its launch line never carries it.
         assert_eq!(worker_launch_options("agy", true, &treated_arms), Default::default());
+        // Every registered driver whose harness is Antigravity (including a
+        // synthetic second slug sharing that harness) has no instruction channel.
+        let registry = crate::driver::DriverRegistry::default().with_driver(
+            "agy-harness-alias",
+            std::sync::Arc::new(crate::driver::test_support::AgyHarnessAliasDriver::new(
+                "agy-harness-alias",
+            )),
+        );
+        for slug in registry.slugs_for_harness(crate::driver::HARNESS_AGY) {
+            let driver = registry.require(slug).expect("registered slug");
+            assert!(
+                !crate::runner::prompt::harness_has_worker_instruction_channel(driver.descriptor().harness),
+                "{slug} (harness={}) must not report a worker instruction channel",
+                driver.descriptor().harness,
+            );
+            assert_eq!(
+                worker_launch_options(slug, true, &treated_arms),
+                Default::default(),
+                "{slug}"
+            );
+        }
         // The retired prompt-placement key no longer treats anything.
         assert_eq!(
             worker_launch_options(

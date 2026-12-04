@@ -12,6 +12,21 @@ use boss_protocol::{DriverQuotaFailureKind, DriverQuotaOutcome};
 /// [`DriverQuotaProbe`] that runs the driver's scoped `agy --print /usage`.
 pub(crate) struct AgyQuotaProbe;
 
+impl AgyQuotaProbe {
+    /// CLI harness this probe executes (`agy --print /usage`).
+    ///
+    /// [`DriverQuotaProbe::driver`] remains the allowance-keyed quota entry
+    /// slug (`DRIVER_SLUG_AGY`), while the underlying probe process serves
+    /// every driver running on the Antigravity harness.
+    #[cfg(test)]
+    pub(crate) const HARNESS: &'static str = boss_engine_driver::HARNESS_AGY;
+
+    #[cfg(test)]
+    pub(crate) fn serves_harness(harness: &str) -> bool {
+        harness == Self::HARNESS
+    }
+}
+
 #[async_trait]
 impl DriverQuotaProbe for AgyQuotaProbe {
     fn driver(&self) -> &'static str {

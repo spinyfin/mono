@@ -509,6 +509,17 @@ pub struct ModelMenu {
     pub model_belongs_to_driver: fn(&str) -> bool,
 }
 
+/// Underlying CLI harness identifiers for [`DriverDescriptor::harness`].
+///
+/// A harness names the CLI binary, hook/transcript dialect, and isolated home
+/// layout. Multiple routable driver slugs may share one harness (for instance
+/// separate quota groups exposed by the same CLI), so harness-keyed behaviour
+/// keys on [`DriverDescriptor::harness`] rather than on [`DriverDescriptor::name`].
+pub const HARNESS_CLAUDE: &str = "claude";
+pub const HARNESS_CODEX: &str = "codex";
+pub const HARNESS_GROK: &str = "grok";
+pub const HARNESS_AGY: &str = "agy";
+
 /// Static data-half of a driver: binary, file layout, display labels, and model/effort menu.
 /// The behavioural half is the `AgentDriver` trait methods.
 #[derive(bon::Builder, Debug, Clone)]
@@ -517,6 +528,10 @@ pub struct DriverDescriptor {
     /// Canonical slug in `tasks.driver` and CLI `--driver` flag
     /// (e.g. `"claude"`, `"copilot"`, `"codex"`).
     pub name: &'static str,
+    /// Non-persisted CLI harness identifier (e.g. [`HARNESS_CLAUDE`],
+    /// [`HARNESS_CODEX`], [`HARNESS_GROK`], [`HARNESS_AGY`]). Multiple
+    /// routable slugs may share one harness.
+    pub harness: &'static str,
     /// Human-readable label for UI and logs (e.g. `"Claude Code"`).
     pub label: &'static str,
     /// Binary name to invoke (e.g. `"claude"`, `"copilot"`).
@@ -532,6 +547,18 @@ pub struct DriverDescriptor {
     pub initial_prompt_filename: &'static str,
     /// Per-driver model and effort menu (design §1.4 / §Mix-and-match).
     pub model_menu: ModelMenu,
+}
+
+impl DriverDescriptor {
+    /// Whether this driver runs on the named CLI harness.
+    pub fn uses_harness(&self, harness: &str) -> bool {
+        self.harness == harness
+    }
+
+    /// Whether this driver runs on the Antigravity (`agy`) CLI harness.
+    pub fn is_agy_harness(&self) -> bool {
+        self.uses_harness(HARNESS_AGY)
+    }
 }
 
 /// Per-[`TaskKind`] (and, where the [`ExecutionKind`] carries information the

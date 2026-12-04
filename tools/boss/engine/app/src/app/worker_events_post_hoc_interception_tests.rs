@@ -11,6 +11,7 @@ use serde_json::json;
 fn descriptor(name: &'static str) -> DriverDescriptor {
     DriverDescriptor {
         name,
+        harness: name,
         label: name,
         binary: name,
         config_dir: ".stub",

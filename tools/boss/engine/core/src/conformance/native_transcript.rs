@@ -1,4 +1,4 @@
-//! Per-driver native-dialect transcript fixtures for post-hoc normalize.
+//! Per-harness native-dialect transcript fixtures for post-hoc normalize.
 //!
 //! The completion-suite test that iterates every registered driver feeds each
 //! slug a **canonical** entry (the shape `normalize_transcript_entry` is
@@ -7,15 +7,21 @@
 //! shape. A driver registered without a working normalizer would pass the
 //! canonical test and still drop markers on real runs.
 //!
-//! This module holds one native-dialect fixture per registry slug and asserts:
-//! 1. every registered slug has a fixture (fails closed on a new driver);
-//! 2. normalizing that fixture through the registered driver surfaces a
-//!    well-formed `[blocked]` marker as assistant text.
+//! This module holds one native-dialect fixture per CLI harness
+//! ([`crate::driver::DriverDescriptor::harness`]) and asserts:
+//! 1. every registered driver's harness has a fixture (fails closed on a new harness);
+//! 2. normalizing that fixture through each registered driver surfaces a
+//!    well-formed `[blocked]` marker as assistant text;
+//! 3. every driver whose harness is [`crate::driver::HARNESS_AGY`] resolves
+//!    each Antigravity-harness-keyed behaviour in the engine.
 //!
-//! Add a fixture when registering a new driver. There is no default; missing
-//! coverage is a hard test failure.
+//! Add a fixture when registering a driver on a new harness. There is no
+//! default; missing coverage is a hard test failure.
 
-use crate::driver::DriverRegistry;
+use std::sync::Arc;
+
+use crate::driver::test_support::AgyHarnessAliasDriver;
+use crate::driver::{DriverRegistry, HARNESS_AGY, HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_GROK};
 use crate::driver_transcript::parse_transcript_with_driver;
 use crate::transcript_markdown::{TranscriptEvent, TranscriptEventKind};
 
@@ -25,14 +31,15 @@ const BLOCKED_MARKER: &str = "[blocked] reason=\"native-dialect fixture needs a 
 /// [`BLOCKED_MARKER`]. Byte-for-byte what the CLI wrote.
 const AGY_BLOCKED_MARKER_CAPTURE: &str = include_str!(env!("AGY_BLOCKED_MARKER_CAPTURE"));
 
-/// Native-dialect JSONL for `slug` carrying [`BLOCKED_MARKER`] as the worker's
-/// final answer, in the shape that driver's on-disk transcript actually uses.
+/// Native-dialect JSONL for `harness` carrying [`BLOCKED_MARKER`] as the
+/// worker's final answer, in the shape that harness's on-disk transcript
+/// actually uses.
 ///
-/// `None` means the slug has no fixture yet — the registry-coverage test fails
-/// on that slug rather than silently skipping it.
-fn native_blocked_marker_jsonl(slug: &str) -> Option<String> {
-    match slug {
-        "claude" => Some(format!(
+/// `None` means the harness has no fixture yet — the registry-coverage test
+/// fails on any driver using that harness rather than silently skipping it.
+fn native_blocked_marker_jsonl(harness: &str) -> Option<String> {
+    match harness {
+        HARNESS_CLAUDE => Some(format!(
             concat!(
                 r#"{{"type":"user","message":{{"content":[{{"type":"text","text":"do the work"}}]}}}}"#,
                 "\n",
@@ -41,7 +48,7 @@ fn native_blocked_marker_jsonl(slug: &str) -> Option<String> {
             ),
             marker = serde_json::to_string(BLOCKED_MARKER).unwrap(),
         )),
-        "codex" => Some(format!(
+        HARNESS_CODEX => Some(format!(
             concat!(
                 r#"{{"type":"session_meta","payload":{{"id":"session-fixture"}}}}"#,
                 "\n",
@@ -58,7 +65,7 @@ fn native_blocked_marker_jsonl(slug: &str) -> Option<String> {
         // stamped on every hook payload as `transcriptPath`). Shape matches
         // the pane-viability spike samples under
         // tools/boss/docs/investigations/ghostty-grok-pane-viability-artifacts/.
-        "grok" => Some(format!(
+        HARNESS_GROK => Some(format!(
             concat!(
                 r#"{{"timestamp":0,"method":"session/update","params":{{"sessionId":"fixture","update":{{"sessionUpdate":"user_message_chunk","content":{{"type":"text","text":"do the work"}}}}}}}}"#,
                 "\n",
@@ -73,7 +80,7 @@ fn native_blocked_marker_jsonl(slug: &str) -> Option<String> {
         // carries the marker text too, so the assertion below proves it is the
         // *model's* row that surfaces as assistant text. The driver's own
         // `agy/testdata/` captures hold the other row shapes.
-        "agy" => Some(AGY_BLOCKED_MARKER_CAPTURE.to_owned()),
+        HARNESS_AGY => Some(AGY_BLOCKED_MARKER_CAPTURE.to_owned()),
         _ => None,
     }
 }
@@ -88,17 +95,72 @@ fn assistant_texts(events: &[TranscriptEvent]) -> Vec<String> {
         .collect()
 }
 
+fn assert_every_agy_harness_driver_resolves_harness_behaviours(registry: &DriverRegistry) {
+    let agy_slugs = registry.slugs_for_harness(HARNESS_AGY);
+    assert!(
+        !agy_slugs.is_empty(),
+        "expected at least one driver registered with harness {HARNESS_AGY:?}",
+    );
+    let binaries = crate::host_capability_probe::registered_driver_binaries_in(registry);
+    for slug in agy_slugs {
+        let driver = registry
+            .require(slug)
+            .unwrap_or_else(|err| panic!("registered slug must resolve: {slug}: {err}"));
+        let descriptor = driver.descriptor();
+        assert!(descriptor.is_agy_harness(), "{slug} must satisfy is_agy_harness()");
+        assert_eq!(descriptor.binary, HARNESS_AGY, "{slug} must invoke the agy binary");
+
+        // Durable transcript store namespace matches the Antigravity harness.
+        assert_eq!(
+            crate::driver::transcript_store::durable_transcript_namespace(descriptor),
+            crate::driver::transcript_store::AGY_TRANSCRIPT_DRIVER,
+            "{slug} durable transcript namespace must follow the agy harness",
+        );
+
+        // Antigravity quota probe covers the driver's harness.
+        assert!(
+            crate::agy_quota_probe::AgyQuotaProbe::serves_harness(descriptor.harness),
+            "{slug} must be served by AgyQuotaProbe's harness",
+        );
+
+        // Host capability binary probe maps this slug to the `agy` binary.
+        assert!(
+            binaries.contains(&(slug, HARNESS_AGY)),
+            "{slug} must appear in host capability binary probes with binary {HARNESS_AGY:?}; got {binaries:?}",
+        );
+
+        // Native-dialect transcript conformance resolves by harness and surfaces [blocked].
+        let jsonl = native_blocked_marker_jsonl(descriptor.harness).unwrap_or_else(|| {
+            panic!(
+                "{slug} (harness={}) must resolve a native transcript fixture",
+                descriptor.harness
+            )
+        });
+        let texts = assistant_texts(&parse_transcript_with_driver(Some(driver.as_ref()), &jsonl));
+        assert!(
+            texts.iter().any(|text| text.contains(BLOCKED_MARKER)),
+            "driver {slug}: normalizing its native dialect must surface the [blocked] marker; got {texts:?}",
+        );
+    }
+}
+
 #[test]
 fn every_registered_driver_has_a_native_dialect_normalize_fixture() {
-    let mut missing: Vec<&str> = DriverRegistry::default()
+    let registry = DriverRegistry::default();
+    let mut missing: Vec<(&str, &str)> = registry
         .slugs()
-        .filter(|slug| native_blocked_marker_jsonl(slug).is_none())
+        .filter_map(|slug| {
+            let harness = registry.require(slug).expect("registered slug").descriptor().harness;
+            native_blocked_marker_jsonl(harness)
+                .is_none()
+                .then_some((slug, harness))
+        })
         .collect();
     missing.sort_unstable();
     assert!(
         missing.is_empty(),
         "registered driver(s) {missing:?} have no native-dialect blocked-marker fixture in \
-         conformance::native_transcript; add one when registering a new driver so marker \
+         conformance::native_transcript; add one when registering a new harness so marker \
          detection is proven against the shape actually written on disk, not only the \
          post-normalize canonical shape",
     );
@@ -106,16 +168,18 @@ fn every_registered_driver_has_a_native_dialect_normalize_fixture() {
 
 #[test]
 fn every_registered_driver_surfaces_blocked_marker_from_its_native_dialect() {
-    for slug in DriverRegistry::default().slugs() {
-        let jsonl = native_blocked_marker_jsonl(slug).unwrap_or_else(|| {
+    let registry = DriverRegistry::default();
+    for slug in registry.slugs() {
+        let driver = registry
+            .require(slug)
+            .unwrap_or_else(|err| panic!("registered slug must resolve: {slug}: {err}"));
+        let harness = driver.descriptor().harness;
+        let jsonl = native_blocked_marker_jsonl(harness).unwrap_or_else(|| {
             panic!(
-                "driver {slug} has no native-dialect fixture — \
+                "driver {slug} (harness={harness}) has no native-dialect fixture — \
                  every_registered_driver_has_a_native_dialect_normalize_fixture should have failed first"
             )
         });
-        let driver = DriverRegistry::default()
-            .require(slug)
-            .unwrap_or_else(|err| panic!("registered slug must resolve: {slug}: {err}"));
         let texts = assistant_texts(&parse_transcript_with_driver(Some(driver.as_ref()), &jsonl));
         assert!(
             texts.iter().any(|text| text.contains(BLOCKED_MARKER)),
@@ -123,4 +187,19 @@ fn every_registered_driver_surfaces_blocked_marker_from_its_native_dialect() {
              as assistant text; got {texts:?}",
         );
     }
+}
+
+#[test]
+fn every_agy_harness_driver_in_registry_resolves_harness_behaviours() {
+    assert_every_agy_harness_driver_resolves_harness_behaviours(&DriverRegistry::default());
+
+    let with_second_slug = DriverRegistry::default().with_driver(
+        "agy-harness-alias",
+        Arc::new(AgyHarnessAliasDriver::new("agy-harness-alias")),
+    );
+    assert_eq!(
+        with_second_slug.slugs_for_harness(HARNESS_AGY),
+        vec!["agy", "agy-harness-alias"],
+    );
+    assert_every_agy_harness_driver_resolves_harness_behaviours(&with_second_slug);
 }

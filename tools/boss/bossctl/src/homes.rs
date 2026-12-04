@@ -152,8 +152,9 @@ pub async fn grok_homes_sweep(
 }
 
 /// `bossctl agy-homes sweep` — on-demand reclaim of recorded Boss-owned
-/// Antigravity run-container trees past retention. Never scans `~/.gemini`.
-/// Mirrors [`grok_homes_sweep`].
+/// Antigravity-harness run-container trees past retention across every driver
+/// slug sharing that harness. Never scans `~/.gemini`. Mirrors
+/// [`grok_homes_sweep`].
 pub async fn agy_homes_sweep(
     json: bool,
     state_root: Option<PathBuf>,
@@ -168,7 +169,7 @@ pub async fn agy_homes_sweep(
     );
     let outcome = boss_engine::agy_home_retention_sweep::run_one_pass_with_policy(&db, &policy, dry_run).await;
     print_home_sweep(
-        "agy",
+        boss_engine::driver::HARNESS_AGY,
         json,
         dry_run,
         older_than_days,

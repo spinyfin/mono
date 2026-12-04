@@ -212,7 +212,7 @@ impl ServerState {
         else {
             return false;
         };
-        if driver.descriptor().name != "agy" {
+        if !tracks_agy_background_tasks(driver.as_ref()) {
             return false;
         }
         let transcript_path = self
@@ -451,5 +451,47 @@ impl ServerState {
                 }
             }
         })
+    }
+}
+
+/// Whether live-background-task transcript scanning applies to `driver`.
+///
+/// Keyed on the CLI harness rather than the routable driver slug: every driver
+/// running on the Antigravity harness writes the same `brain/` transcript
+/// schema and needs unmatched-background-task suppression for hung-worker
+/// detection.
+pub(crate) fn tracks_agy_background_tasks(driver: &dyn boss_engine_driver::AgentDriver) -> bool {
+    driver.descriptor().is_agy_harness()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use boss_engine_driver::test_support::AgyHarnessAliasDriver;
+    use boss_engine_driver::{DriverRegistry, HARNESS_AGY};
+
+    use super::tracks_agy_background_tasks;
+
+    #[test]
+    fn every_agy_harness_driver_tracks_background_tasks() {
+        let registry = DriverRegistry::default().with_driver(
+            "agy-harness-alias",
+            Arc::new(AgyHarnessAliasDriver::new("agy-harness-alias")),
+        );
+        let agy_slugs = registry.slugs_for_harness(HARNESS_AGY);
+        assert!(
+            agy_slugs.len() >= 2,
+            "expected at least the built-in agy driver plus the synthetic alias, got {agy_slugs:?}"
+        );
+        for slug in registry.slugs() {
+            let driver = registry.require(slug).expect("registered slug");
+            assert_eq!(
+                tracks_agy_background_tasks(driver.as_ref()),
+                driver.descriptor().is_agy_harness(),
+                "driver {slug} (harness={}) background-task gate must follow harness, not slug",
+                driver.descriptor().harness,
+            );
+        }
     }
 }
