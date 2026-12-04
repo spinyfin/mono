@@ -2095,7 +2095,7 @@ mod tests {
             else {
                 panic!("expected task")
             };
-            assert!(readiness.merge_queue_state.is_none());
+            assert_eq!(readiness.merge_queue_state.as_deref(), Some(RESOLVING_MERGE_CONFLICT));
         }
 
         end_intent(&db, &intent.id);
@@ -2128,8 +2128,8 @@ mod tests {
 
         // A handed-off attempt from before this request cannot project it.
         let (db, product, id, attempt) = fixture(true);
-        let intent = db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
         hand_off_to_revision(&db, &id, &attempt);
+        let intent = db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
         db.connect()
             .unwrap()
             .execute(
@@ -2146,7 +2146,7 @@ mod tests {
         db.connect()
             .unwrap()
             .execute(
-                "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure' WHERE id = ?1",
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure', merge_queue_state = NULL WHERE id = ?1",
                 [&id],
             )
             .unwrap();
@@ -2157,13 +2157,11 @@ mod tests {
             let (db, product, id, attempt) = fixture(true);
             record_earlier_intent(&db, &id);
             hand_off_to_revision(&db, &id, &attempt);
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE conflict_resolutions SET status = ?2 WHERE id = ?1",
-                    params![attempt, status],
-                )
-                .unwrap();
+            if status == "failed" {
+                db.mark_conflict_resolution_failed(&attempt, status).unwrap();
+            } else {
+                db.mark_conflict_resolution_abandoned(&attempt, status).unwrap();
+            }
             assert_merging(&db, &product, &id, false, status);
         }
         let (db, product, id, _) = fixture(true);
