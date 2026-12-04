@@ -1549,6 +1549,23 @@ pub(crate) fn attach_task_derived_projections_traced(
     task: &mut Task,
     trace: &mut boss_metrics::population_timing::PopulationTrace,
 ) -> Result<()> {
+    attach_task_projections_with_merge_presentation(conn, task, trace, true)
+}
+
+pub(crate) fn attach_task_merge_readiness(
+    conn: &Connection,
+    task: &mut Task,
+    trace: &mut boss_metrics::population_timing::PopulationTrace,
+) -> Result<()> {
+    attach_task_projections_with_merge_presentation(conn, task, trace, false)
+}
+
+fn attach_task_projections_with_merge_presentation(
+    conn: &Connection,
+    task: &mut Task,
+    trace: &mut boss_metrics::population_timing::PopulationTrace,
+    present_merging: bool,
+) -> Result<()> {
     let (mut tasks, mut chores) = load_chain_slices_for_projection(conn, task)?;
     trace.set_items(tasks.len() + chores.len());
     tasks = attach_revision_projections(tasks, &chores);
@@ -1587,7 +1604,9 @@ pub(crate) fn attach_task_derived_projections_traced(
         }
     }
     // review_section is classified from the projected status and queue state.
-    crate::merge_conflict_merging::project(conn, &mut tasks, &mut chores);
+    if present_merging {
+        crate::merge_conflict_merging::project(conn, &mut tasks, &mut chores);
+    }
     // Reads `ai_review_state`, so it must follow attach_ai_review_state.
     attach_review_section(&mut tasks, &mut chores);
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, &mut chores) {
@@ -1613,7 +1632,9 @@ pub(crate) fn attach_task_derived_projections_traced(
     // Single-item reads and mutation replies must agree with board snapshots.
     // Applied to the caller's task too, because copy_derived_projection_fields
     // copies only derived flags, not the projected status or queue state.
-    crate::merge_conflict_merging::project(conn, std::slice::from_mut(task), &mut []);
+    if present_merging {
+        crate::merge_conflict_merging::project(conn, std::slice::from_mut(task), &mut []);
+    }
     Ok(())
 }
 

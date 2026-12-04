@@ -487,14 +487,9 @@ fn resolving_revision_detail(existing: Option<&str>) -> String {
     detail.to_string()
 }
 
-/// Whether the live merge request of `task` still has a conflict-resolution
-/// attempt, handed off to a revision, that is still unresolved: the attempt
-/// is pending or running (it stays so after the revision lands, until the
-/// resolved PR signal retires it) or its revision can still change the PR.
-/// Once the attempt is retired the engine owns re-arming the merge and the
-/// card must read as ordinary review so it can. Failed or abandoned
-/// attempts and attempts from an earlier request do not count.
-fn has_live_conflict_revision(conn: &Connection, task: &Task) -> bool {
+/// A handed-off repair belongs to this active request even after success.
+/// Failed or abandoned attempts and attempts from earlier requests do not count.
+fn has_handed_off_conflict_for_intent(conn: &Connection, task: &Task) -> bool {
     let Some(pr_url) = task.pr_url.as_deref() else {
         return false;
     };
@@ -503,10 +498,7 @@ fn has_live_conflict_revision(conn: &Connection, task: &Task) -> bool {
          JOIN merge_intents i ON i.work_item_id = a.work_item_id AND i.pr_url = a.pr_url AND i.status = 'active'
          WHERE a.work_item_id = ?1 AND a.pr_url = ?2
            AND a.revision_task_id IS NOT NULL AND a.revision_task_id != ''
-           AND (a.status IN ('pending', 'running')
-                OR EXISTS(SELECT 1 FROM tasks r WHERE r.id = a.revision_task_id
-                          AND r.status IN ('todo', 'active', 'blocked') AND r.deleted_at IS NULL))
-           AND a.status NOT IN ('failed', 'abandoned', 'deferred', 'predicted')
+           AND a.status IN ('pending', 'running', 'succeeded')
            AND CAST(a.created_at AS INTEGER) >= CAST(i.created_at AS INTEGER))",
         params![task.id, pr_url],
         |row| row.get(0),
@@ -541,7 +533,7 @@ pub(crate) fn project(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]
                 .merge_intent
                 .as_ref()
                 .is_some_and(|intent| intent.status == boss_protocol::MERGE_INTENT_ACTIVE)
-            && has_live_conflict_revision(conn, task);
+            && has_handed_off_conflict_for_intent(conn, task);
         if task.merge_queue_state.as_deref() == Some(RESOLVING_MERGE_CONFLICT) && conflict_blocked {
             task.status = TaskStatus::InReview;
             task.blocked_reason = None;
@@ -1952,14 +1944,6 @@ mod tests {
         db.set_conflict_resolution_revision_task_id(attempt, &revision.id)
             .unwrap();
         db.clear_chore_blocked_merge_conflict(id, PR).unwrap();
-        // The intent may predate the attempt by a second; the attempt belongs to it.
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE merge_intents SET created_at = '0' WHERE work_item_id = ?1",
-                [id],
-            )
-            .unwrap();
         revision.id
     }
 
@@ -1978,10 +1962,19 @@ mod tests {
         );
     }
 
+    fn record_earlier_intent(db: &WorkDb, id: &str) -> boss_protocol::MergeIntent {
+        let intent = db.record_merge_intent(id, PR, Some("old-head")).unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE merge_intents SET created_at = '0' WHERE id = ?1", [&intent.id])
+            .unwrap();
+        intent
+    }
+
     #[test]
     fn live_merge_intent_keeps_the_card_in_merging_through_the_conflict_revision_handoff() {
         let (db, product, id, attempt) = fixture(true);
-        let intent = db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
+        let intent = record_earlier_intent(&db, &id);
         let revision = hand_off_to_revision(&db, &id, &attempt);
 
         // The real post-unblock row: in review, no blocked reason, no queue state.
@@ -2005,6 +1998,22 @@ mod tests {
                 .contains("Resolving conflicts")
         );
 
+        db.clear_resolved_pr_signal(&id, PR, false).unwrap();
+        assert_eq!(
+            db.get_conflict_resolution(&attempt).unwrap().unwrap().status,
+            "succeeded"
+        );
+        for status in ["in_review", "done", "archived"] {
+            set_revision_status(&db, &revision, status);
+            assert_merging(&db, &product, &id, true, &format!("retired attempt, revision {status}"));
+            let (WorkItem::Task(readiness) | WorkItem::Chore(readiness)) =
+                db.get_work_item_for_merge_readiness(&id).unwrap()
+            else {
+                panic!("expected task")
+            };
+            assert!(readiness.merge_queue_state.is_none());
+        }
+
         end_intent(&db, &intent.id);
         assert_merging(&db, &product, &id, false, "intent ended");
     }
@@ -2018,7 +2027,7 @@ mod tests {
 
         // Intent no longer active.
         let (db, product, id, attempt) = fixture(true);
-        let intent = db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
+        let intent = record_earlier_intent(&db, &id);
         hand_off_to_revision(&db, &id, &attempt);
         assert_merging(&db, &product, &id, true, "baseline");
         db.end_merge_intent(
@@ -2033,10 +2042,36 @@ mod tests {
         .unwrap();
         assert_merging(&db, &product, &id, false, "intent lapsed");
 
+        // A handed-off attempt from before this request cannot project it.
+        let (db, product, id, attempt) = fixture(true);
+        let intent = db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
+        hand_off_to_revision(&db, &id, &attempt);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET created_at = '9999999999' WHERE id = ?1",
+                [&intent.id],
+            )
+            .unwrap();
+        assert_merging(&db, &product, &id, false, "attempt before intent");
+
+        // An unrelated block remains authoritative even during a live request.
+        let (db, product, id, attempt) = fixture(true);
+        record_earlier_intent(&db, &id);
+        hand_off_to_revision(&db, &id, &attempt);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        assert_merging(&db, &product, &id, false, "other blocked reason");
+
         // Attempt that failed, or never handed off to a revision.
         for status in ["failed", "abandoned"] {
             let (db, product, id, attempt) = fixture(true);
-            db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
+            record_earlier_intent(&db, &id);
             hand_off_to_revision(&db, &id, &attempt);
             db.connect()
                 .unwrap()
@@ -2048,7 +2083,7 @@ mod tests {
             assert_merging(&db, &product, &id, false, status);
         }
         let (db, product, id, _) = fixture(true);
-        db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
+        record_earlier_intent(&db, &id);
         db.clear_chore_blocked_merge_conflict(&id, PR).unwrap();
         db.stop_merge_conflict_resolution(&id, "manual_abandon").unwrap();
         assert_merging(&db, &product, &id, false, "no revision handoff");

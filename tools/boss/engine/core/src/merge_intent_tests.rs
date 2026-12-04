@@ -2195,3 +2195,48 @@ async fn definitive_repair_review_rolls_back_if_ending_the_request_fails() {
         "the review decision must roll back with the failed ending"
     );
 }
+
+#[tokio::test]
+async fn retired_conflict_revision_stays_merging_while_settlement_rearms() {
+    let f = fixture(APPROVED);
+    let id = &f.candidate.work_item_id;
+    f.request_accepted(APPROVED);
+    f.attempt_ended();
+    let attempt =
+        f.db.insert_conflict_resolution(
+            ConflictResolutionInsertInput::builder()
+                .product_id(&f.candidate.product_id)
+                .work_item_id(id)
+                .pr_url(PR)
+                .pr_number(42)
+                .head_branch("feature")
+                .base_branch("main")
+                .head_sha_before(APPROVED)
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    let revision = f.revision(&format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}{}", attempt.id));
+    f.db.set_conflict_resolution_revision_task_id(&attempt.id, &revision.id)
+        .unwrap();
+    f.deliver_pushing(&revision, FIXED);
+    f.probe(FIXED, "success");
+    f.db.clear_resolved_pr_signal(id, PR, false).unwrap();
+    assert_eq!(
+        f.db.get_conflict_resolution(&attempt.id).unwrap().unwrap().status,
+        "succeeded"
+    );
+    assert_eq!(f.task().merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    let (WorkItem::Task(ready) | WorkItem::Chore(ready)) = f.db.get_work_item_for_merge_readiness(id).unwrap() else {
+        panic!("expected task")
+    };
+    assert_eq!(ready.review_section, Some(ReviewSection::Ready));
+    // CI still gates re-arming even while the card remains in Merging.
+    f.probe(FIXED, "in_progress");
+    f.settle().await;
+    assert!(f.github.merges().is_empty());
+    assert_eq!(f.task().merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    f.probe(FIXED, "success");
+    f.settle().await;
+    assert_eq!(f.github.merges(), [FIXED]);
+}

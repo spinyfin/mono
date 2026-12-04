@@ -1507,6 +1507,16 @@ impl WorkDb {
     }
 
     pub fn get_work_item(&self, id: &str) -> Result<WorkItem> {
+        self.get_work_item_with_merge_presentation(id, true)
+    }
+
+    /// Internal merge readiness retains every derived review gate, but excludes
+    /// the Merging presentation of a standing conflict-repair request.
+    pub fn get_work_item_for_merge_readiness(&self, id: &str) -> Result<WorkItem> {
+        self.get_work_item_with_merge_presentation(id, false)
+    }
+
+    fn get_work_item_with_merge_presentation(&self, id: &str, present_merging: bool) -> Result<WorkItem> {
         let conn = self.connect()?;
         match classify_id(id)? {
             ItemKind::Product => query_product(&conn, id)?
@@ -1540,7 +1550,12 @@ impl WorkDb {
                 // path propagates a projection failure: a read has no
                 // committed write to protect, so an error beats serving a row
                 // the client would take for truth.
-                attach_task_derived_projections(&conn, &mut task, "get_work_item")?;
+                if present_merging {
+                    attach_task_derived_projections(&conn, &mut task, "get_work_item")?;
+                } else {
+                    let mut trace = boss_metrics::population_timing::PopulationTrace::disabled();
+                    crate::revision_helpers::attach_task_merge_readiness(&conn, &mut task, &mut trace)?;
+                }
                 Ok(task_to_item(task))
             }
             // Answer-agent executions bind a comment id, but comments are not
