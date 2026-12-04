@@ -15,7 +15,7 @@ The contested property is **which unit Boss routes, exhausts and accounts when A
 1. **Representation.** One routable driver slug per Antigravity quota group. `agy` keeps the Gemini group. A new slug `agy-3p` (label "Antigravity · Claude/GPT") dispatches only models from the "Claude and GPT models" group. Both run the same driver code and the same harness.
 2. **Models.** The v1 menu is Claude Sonnet 5.5 and Claude Opus 5.5, each at `low`, `medium` and `high`. All six IDs have now executed with matching native identity, both ID-only and with matching effort flags. Overall registration qualification remains incomplete. No GPT model is dispatched in v1. A model Antigravity does not offer is refused, never substituted.
 3. **Traffic.** `agy-3p` is a fifth explicit share in the driver traffic split, 0% on fresh and migrated installs. Pins reach it at 0%. Absorbing Claude Code's work while Claude Code is quota-limited happens only in proportion to the share the repo owner funds; there is no automatic spill-over in v1.
-4. **Quota.** Built on mono#4184, not beside it. Subject to measured consumption independence, the single Antigravity `/usage` read fans out into two per-driver quota entries, one per group, so existing windows, holds, recovery, notices and effective routing apply to each. The four-bucket capture proves the schema, not independence.
+4. **Quota.** Built on mono#4184, not beside it. Subject to measured consumption independence before registration, the single Antigravity `/usage` read fans out into two per-driver quota entries, one per group, so existing windows, holds, recovery, notices and effective routing apply to each. Bracketed captures confirm both Sonnet 5.5 and Opus 5.5 spend `3p-weekly` and `3p-5h` (with real future reset timestamps once spent), while concurrent Gemini activity confounded the Gemini-bucket delta; a quiet-account check (or conservative gating of `agy-3p` on every potentially consumed allowance) remains a prerequisite before registration.
 5. **Accounting.** Runs are attributed to driver `agy-3p` plus the observed model id. Usage is tokens in the classes Antigravity reports, never dollars and never credits. `agy-3p` is its own experiment population: neither `claude` nor `agy`.
 6. **Qualification.** Claude captures now support the observed launcher, rules, permission, transcript, usage and Stop paths. They are documented evidence, not yet implementation regression fixtures or full registration qualification. The capture ledger gates the code; an end-to-end ledger on a real isolated engine informs the repo owner's decision to fund the share.
 
@@ -180,7 +180,7 @@ It would not apply to pinned work under any design: a pin that waits is an exist
 
 Each window appears under exactly the entry whose dispatch it gates, and is flagged `applies_to_dispatch` there. mono#4184's parser rule ("flag buckets whose id starts with `gemini-`") becomes a bucket-prefix-to-entry mapping; an unrecognised group stays visible under `agy` as display-only and is logged, so a new provider group cannot silently gate dispatch. A probe failure or malformed read fans out to both entries. Both entries carry the same observation time, and the per-driver freshness rule applies to each.
 
-Before registration, bracket each Sonnet and Opus run with complete readings of every bucket fraction and reset time, keep reset windows unchanged, wait for reporting to settle and exclude concurrent account activity as an explanation. A tiny turn with no rounded change is inconclusive; a reset or concurrent worker traffic invalidates causal attribution. If Claude demonstrably consumes both groups, gate its dispatch on every consumed allowance and amend the independence invariant before registration. Shared authentication failure affects both routes regardless of quota independence. Keep the existing lazy-read, freshness, recovery and hold semantics.
+Bracketed captures on Antigravity 1.5.23 confirm that both Sonnet 5.5 and Opus 5.5 decrement `3p-weekly` and `3p-5h` and transition both buckets from `1970-01-01T00:00:00Z` to real future reset timestamps. However, concurrent Gemini worker traffic ran on the shared account during those brackets, so zero auxiliary Gemini consumption is not yet established. **Before registration**, either run a quiet-account bracketed check (idle drift control plus Gemini-only and Claude-only brackets with reporting settled and no concurrent Gemini sessions) to confirm independence, or conservatively gate `agy-3p` dispatch on every potentially consumed allowance (carrying `gemini-weekly` and `gemini-5h` as flagged windows on `agy-3p` as well) and amend the independence invariant. Shared authentication failure affects both routes regardless of quota independence. Keep the existing lazy-read, freshness, recovery and hold semantics.
 
 The recapture brackets both families and includes repeated readings. Third-party fractions decline and then hold steady, but Gemini also moves, including between families when no capture model turn ran. Reset timestamps remain unchanged. This active-account sample establishes neither independence nor coupling; no dispatch-gating change is justified by those deltas. A controlled interval is still required before registering independent allowances. Do not exhaust quota to force evidence.
 
@@ -252,7 +252,7 @@ No entry funds allocated traffic. The new slug is registered at 0%; a fresh inst
 
 ## Risks / open questions
 
-- **Cross-group consumption.** If a Claude-model run also spends Gemini quota (for example through auxiliary calls), a hold could land on the wrong slug. The capture study measures it. If the groups are coupled, the `agy-3p` entry additionally carries the Gemini windows as flagged windows, which mono#4184's model already expresses. A wrongly attributed failed-run hold self-heals through the existing re-probe interval.
+- **Cross-group consumption.** If a Claude-model run also spends Gemini quota (for example through auxiliary calls), a hold could land on the wrong slug. The capture study confirmed `3p-weekly` and `3p-5h` spend, but concurrent Gemini worker traffic on the shared account confounded the Gemini-bucket delta, so zero auxiliary Gemini spend is not yet proven. Resolving independence via a quiet-account check — or conservatively carrying `gemini-*` as flagged windows on `agy-3p` (which mono#4184's model already expresses) and amending the independence invariant — is a prerequisite before registration. A wrongly attributed failed-run hold self-heals through the existing re-probe interval.
 - **Missing five-hour bucket.** The older fixture has no `3p-5h`; the current live capture does. An absent bucket means unknown/not reported, never full allowance and not by itself a malformed read.
 - **Error wording.** Claude-group quota and overload messages remain unrecorded after the recapture. An unrecognised message means no hold and repeated failing dispatch. Capture genuine errors when encountered; do not exhaust quota to provoke one or classify permission denials as provider errors.
 - **Harness sweep misses a site.** A literal slug comparison left behind degrades `agy-3p` silently. Mitigated by the registry-driven test, not by review alone.
@@ -296,10 +296,11 @@ Likely changed files:
 - `tools/boss/engine/driver/src/agy/progression_probe.rs`
 - `tools/boss/engine/driver/src/agy/quota.rs`
 - `tools/boss/engine/driver/src/agy/probe_capture.rs`
-- `tools/boss/docs/investigations/agy-claude-model-qualification.md` (new; redacted evidence embedded in the document)
+- `tools/boss/engine/driver/src/agy/probe_isolation.rs`
+- `tools/boss/docs/investigations/agy-claude-model-qualification.md` (new; all redacted artifacts embedded in the document)
 - `tools/boss/docs/designs/route-work-to-antigravity-s-claude-and-gpt-models-with-their-own-quota-and-accounting.md`
 
-Estimated size: ~17 files / ~1,100 changed lines
+Estimated size: ~13 files / ~1,400 changed lines
 
 Effort hint: medium
 
@@ -441,13 +442,14 @@ Scope: in-scope
 
 ### Register `agy-3p` as a traffic share at 0%
 
-Register the driver and add the fifth share to the split: struct field, bucket order (appended last), renormalisation, validation text, stored-setting migration, `bossctl` flags, and the app's split model so a five-share payload decodes. Tests pin that a fresh install and a migrated four-share setting both read 0, that no existing bucket assignment moves, that a pin reaches the driver at 0%, and that conflict resolution and CI remediation stay Claude-only. The pull request states that allocated traffic remains off until the repo owner funds the share, while pins can reach the registered driver immediately.
+Register the driver and add the fifth share to the split: struct field, bucket order (appended last), renormalisation, validation text, stored-setting migration, `bossctl` flags, and the app's split model so a five-share payload decodes. Because registration makes `agy-3p` reachable by pins immediately, confirm before registering that the quiet-account quota-independence check is recorded (or record the conservative decision to gate `agy-3p` on both `3p-*` and `gemini-*` windows and amend the independence invariant). Tests pin that a fresh install and a migrated four-share setting both read 0, that no existing bucket assignment moves, that a pin reaches the driver at 0%, and that conflict resolution and CI remediation stay Claude-only. The pull request states that allocated traffic remains off until the repo owner funds the share, while pins can reach the registered driver immediately.
 
 Major deliverables:
 
 1. Registry entry and fifth split share with migration.
 2. `bossctl` flag and the app's split model.
 3. Allocation tests for zero share, pins, capabilities and bucket stability.
+4. Recorded resolution of the pre-registration quota-independence prerequisite (quiet-account bracketed check ruling out auxiliary Gemini spend, or conservative gating on every potentially consumed allowance).
 
 Likely changed files:
 
@@ -480,9 +482,10 @@ Extends the quota window model that mono#4184 put on `main`. Map each `/usage` b
 
 Major deliverables:
 
-1. Bucket-to-entry fan-out and entry order, on mono#4184's window model.
-2. Per-slug independence tests through `record_quota_snapshot` and effective routing.
-3. Settings quota row for `agy-3p` and the updated quota doc.
+1. Bucket-to-entry fan-out and entry order, on mono#4184's window model (gating `agy-3p` on `3p-*` only if quiet-account independence is confirmed, or on both `3p-*` and `gemini-*` if coupling is observed or unconfirmed).
+2. Quiet-account bracketed `/usage` verification (idle drift control plus Gemini-only and Claude-only brackets with no concurrent Gemini sessions) if not already recorded before registration.
+3. Per-slug independence tests through `record_quota_snapshot` and effective routing.
+4. Settings quota row for `agy-3p` and the updated quota doc.
 
 Likely changed files:
 
