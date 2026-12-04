@@ -56,6 +56,17 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
     // more variants (`control_verbs_test` aborted with `has overflowed
     // its stack`).
     let dispatch_fut: Pin<Box<dyn Future<Output = ()> + Send>> = match request {
+        r if gatekeeper::is_event_mutation(&r)
+            && ctx.server_state.classify_peer(ctx.peer_pid) == PeerClass::BackgroundCoordinator =>
+        {
+            boss_engine_utils::heap_future::on_heap(|| gatekeeper::handle(ctx, r))
+        }
+        r @ (FrontendRequest::ResolveGatekeeperEvent { .. }
+        | FrontendRequest::GetGatekeeperDigest { .. }
+        | FrontendRequest::GetGatekeeperEvent { .. }
+        | FrontendRequest::WriteGatekeeperNotes { .. }) => {
+            boss_engine_utils::heap_future::on_heap(|| gatekeeper::handle(ctx, r))
+        }
         r @ FrontendRequest::AbandonCiRemediation { .. } => {
             Box::pin(ci_remediation::handle_abandon_ci_remediation(ctx, r))
         }

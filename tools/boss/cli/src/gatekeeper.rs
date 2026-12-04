@@ -1,0 +1,328 @@
+//! Inspect and resolve the engine's background question evaluations.
+use crate::{CliError, RunContext, connect_for_work, print_entity, unexpected_event};
+use boss_protocol::{
+    FrontendEvent, FrontendRequest, GatekeeperResolution, OperatorAnswer, OperatorAnswerType, OperatorQuestion,
+};
+use clap::{Args, Subcommand, ValueEnum};
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum GatekeeperCommand {
+    Resolve(ResolveArgs),
+    Digest {
+        #[arg(long = "product-id")]
+        product: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    Show {
+        event: String,
+    },
+    Notes {
+        #[command(subcommand)]
+        command: NotesCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum NotesCommand {
+    Show,
+    Write {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        gatekeeper_event: String,
+        #[arg(long)]
+        spawn_token: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Outcome {
+    Answer,
+    PushBack,
+    ReBrief,
+    Forward,
+    RaiseCard,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ResolveArgs {
+    event: String,
+    #[arg(long)]
+    outcome: Outcome,
+    #[arg(long)]
+    summary: String,
+    /// Yes/no, or an existing multiple-choice option label verbatim.
+    #[arg(long)]
+    answer: Option<String>,
+    #[arg(long)]
+    feedback: Option<String>,
+    #[arg(long)]
+    brief_file: Option<std::path::PathBuf>,
+    #[arg(long)]
+    question: Option<String>,
+    #[arg(long)]
+    explanation_file: Option<std::path::PathBuf>,
+    #[arg(long = "on-item", value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
+    work_item: Option<String>,
+    #[arg(long)]
+    complete_on_yes: bool,
+    /// A JSON OperatorAnswerType for a new card; defaults to yes/no.
+    /// Forwarded cards always retain their stored answer type and bindings.
+    #[arg(long)]
+    answer_type_file: Option<std::path::PathBuf>,
+}
+
+fn read_file(path: &std::path::Path) -> Result<String, CliError> {
+    std::fs::read_to_string(path).map_err(|error| CliError::usage(format!("Cannot read {}: {error}", path.display())))
+}
+
+fn required<T>(value: Option<T>, flag: &str) -> Result<T, CliError> {
+    value.ok_or_else(|| CliError::usage(format!("This outcome requires --{flag}.")))
+}
+
+impl ResolveArgs {
+    fn request(self) -> Result<FrontendRequest, CliError> {
+        let resolution = match self.outcome {
+            Outcome::Answer => {
+                let answer = self.answer.map(|value| match value.as_str() {
+                    "yes" => OperatorAnswer::YesNo { value: true },
+                    "no" => OperatorAnswer::YesNo { value: false },
+                    _ => OperatorAnswer::MultipleChoice { value },
+                });
+                GatekeeperResolution::Answer { answer }
+            }
+            Outcome::PushBack => GatekeeperResolution::PushBack {
+                feedback: required(self.feedback, "feedback")?,
+            },
+            Outcome::ReBrief => GatekeeperResolution::ReBrief {
+                description: read_file(&required(self.brief_file, "brief-file")?)?,
+            },
+            Outcome::Forward | Outcome::RaiseCard => {
+                let text = required(self.question, "question")?;
+                let explanation = read_file(&required(self.explanation_file, "explanation-file")?)?;
+                if matches!(self.outcome, Outcome::Forward) {
+                    if self.answer_type_file.is_some() || self.complete_on_yes || self.work_item.is_some() {
+                        return Err(CliError::usage(
+                            "Forward rewrites only the question and explanation; existing answer bindings are immutable.",
+                        ));
+                    }
+                    GatekeeperResolution::Forward { text, explanation }
+                } else {
+                    let answer_type = self
+                        .answer_type_file
+                        .map(|path| {
+                            serde_json::from_str::<OperatorAnswerType>(&read_file(&path)?)
+                                .map_err(|error| CliError::usage(format!("Invalid answer type: {error}")))
+                        })
+                        .transpose()?
+                        .unwrap_or(OperatorAnswerType::YesNo);
+                    let question = OperatorQuestion {
+                        text,
+                        explanation,
+                        answer_type,
+                    };
+                    boss_protocol::validate_gatekeeper_card(&question).map_err(CliError::usage)?;
+                    GatekeeperResolution::RaiseCard {
+                        on_item: required(self.work_item, "on-item")?,
+                        question: Box::new(question),
+                        complete_item_on_yes: self.complete_on_yes,
+                    }
+                }
+            }
+        };
+        Ok(FrontendRequest::ResolveGatekeeperEvent {
+            event_id: self.event,
+            decision_summary: self.summary,
+            resolution,
+        })
+    }
+}
+
+pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<(), CliError> {
+    let notes_only = matches!(
+        command,
+        GatekeeperCommand::Notes {
+            command: NotesCommand::Show
+        }
+    );
+    let request = match command {
+        GatekeeperCommand::Resolve(args) => args.request()?,
+        GatekeeperCommand::Digest { product, limit } => FrontendRequest::GetGatekeeperDigest {
+            product_id: product,
+            limit: Some(limit),
+        },
+        GatekeeperCommand::Show { event } => FrontendRequest::GetGatekeeperEvent { event_id: event },
+        GatekeeperCommand::Notes {
+            command: NotesCommand::Show,
+        } => FrontendRequest::GetGatekeeperDigest {
+            product_id: None,
+            limit: Some(1),
+        },
+        GatekeeperCommand::Notes {
+            command:
+                NotesCommand::Write {
+                    file,
+                    gatekeeper_event,
+                    spawn_token,
+                },
+        } => FrontendRequest::WriteGatekeeperNotes {
+            event_id: gatekeeper_event,
+            spawn_token,
+            body: read_file(&file)?,
+        },
+    };
+    let mut client = connect_for_work(ctx).await?;
+    let value = match client.send_request(&request).await.map_err(CliError::internal)? {
+        FrontendEvent::GatekeeperEvent { detail } => serde_json::to_value(detail).map_err(CliError::internal)?,
+        FrontendEvent::GatekeeperDigest { digest } => {
+            if notes_only {
+                serde_json::json!({"notes": digest.notes})
+            } else {
+                serde_json::to_value(digest).map_err(CliError::internal)?
+            }
+        }
+        FrontendEvent::GatekeeperNotesWritten => serde_json::json!({"written": true}),
+        FrontendEvent::GatekeeperRejected { message, .. } => return Err(CliError::usage(message)),
+        FrontendEvent::GatekeeperSupersededByOperator { .. } => {
+            return Err(CliError::usage(
+                "A human or interactive coordinator edit superseded this event.",
+            ));
+        }
+        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
+            return Err(CliError::application(message));
+        }
+        FrontendEvent::WorkerTierDenied { denial } => return Err(CliError::application(denial.message)),
+        other => return Err(unexpected_event("gatekeeper", &other)),
+    };
+    print_entity(ctx, &value, || {
+        println!("{}", serde_json::to_string_pretty(&value).expect("JSON value"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse(arguments: &[&str]) -> GatekeeperCommand {
+        let cli = crate::commands::Cli::try_parse_from(arguments).unwrap();
+        let crate::commands::Commands::Gatekeeper { command } = cli.command else {
+            panic!("gatekeeper command")
+        };
+        command
+    }
+
+    #[test]
+    fn resolution_and_read_verbs_parse_their_public_arguments() {
+        let GatekeeperCommand::Resolve(args) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_event",
+            "--outcome",
+            "answer",
+            "--summary",
+            "Linked prerequisite",
+        ]) else {
+            panic!("resolve")
+        };
+        assert!(matches!(
+            args.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::Answer { answer: None },
+                ..
+            }
+        ));
+        let GatekeeperCommand::Resolve(args) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_event",
+            "--outcome",
+            "answer",
+            "--summary",
+            "Evidence supplied",
+            "--answer",
+            "yes",
+        ]) else {
+            panic!("resolve")
+        };
+        assert!(matches!(
+            args.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::Answer {
+                    answer: Some(OperatorAnswer::YesNo { value: true })
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "boss",
+                "gatekeeper",
+                "digest",
+                "--product-id",
+                "prod_example",
+                "--limit",
+                "5"
+            ]),
+            GatekeeperCommand::Digest { limit: 5, .. }
+        ));
+        assert!(matches!(
+            parse(&["boss", "gatekeeper", "show", "gk_event"]),
+            GatekeeperCommand::Show { .. }
+        ));
+        assert!(matches!(
+            parse(&["boss", "gatekeeper", "notes", "show"]),
+            GatekeeperCommand::Notes {
+                command: NotesCommand::Show
+            }
+        ));
+    }
+
+    #[test]
+    fn file_input_and_forward_binding_restrictions_are_checked_before_rpc() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "Replacement brief").unwrap();
+        let GatekeeperCommand::Resolve(args) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_event",
+            "--outcome",
+            "re-brief",
+            "--summary",
+            "Evidence supplied",
+            "--brief-file",
+            file.path().to_str().unwrap(),
+        ]) else {
+            panic!("resolve")
+        };
+        assert!(
+            matches!(args.request().unwrap(), FrontendRequest::ResolveGatekeeperEvent { resolution: GatekeeperResolution::ReBrief { description }, .. } if description == "Replacement brief")
+        );
+        let GatekeeperCommand::Resolve(args) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_event",
+            "--outcome",
+            "forward",
+            "--summary",
+            "Human decision",
+            "--question",
+            "Continue?",
+            "--explanation-file",
+            file.path().to_str().unwrap(),
+            "--complete-on-yes",
+        ]) else {
+            panic!("resolve")
+        };
+        assert!(
+            args.request()
+                .unwrap_err()
+                .to_string()
+                .contains("bindings are immutable")
+        );
+    }
+}

@@ -6,7 +6,7 @@ fn pid() -> libc::pid_t {
 }
 
 /// Send from a real child, using the same kernel peer lookup as the listener.
-async fn child_requests(state: Arc<ServerState>, requests: &[Value]) -> Vec<Value> {
+pub(super) async fn child_requests(state: Arc<ServerState>, requests: &[Value]) -> Vec<Value> {
     child_requests_with_identity(state, requests, true).await
 }
 
@@ -58,7 +58,7 @@ async fn child_requests_with_identity(state: Arc<ServerState>, requests: &[Value
 
 /// Compare all durable rows, including audit, questions, dependency and config
 /// tables, rather than merely checking the principal task after a refusal.
-fn snapshot(state: &ServerState) -> Vec<String> {
+pub(super) fn snapshot(state: &ServerState) -> Vec<String> {
     let conn = state.work_db.connect().unwrap();
     let mut names = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
@@ -89,7 +89,7 @@ fn snapshot(state: &ServerState) -> Vec<String> {
     result
 }
 
-fn forbidden(product: &str, project: &str, item: &str) -> Vec<Value> {
+pub(super) fn forbidden(product: &str, project: &str, item: &str) -> Vec<Value> {
     let chore = json!({"product_id": product, "name": "Injected", "priority": "critical"});
     let task = json!({"product_id": product, "project_id": project, "name": "Injected", "priority": "critical"});
     vec![

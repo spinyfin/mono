@@ -842,6 +842,16 @@ pub enum FrontendRequest {
         filter: crate::FindingDispositionFilter,
     },
 
+    GetGatekeeperDigest {
+        product_id: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+
+    GetGatekeeperEvent {
+        event_id: String,
+    },
+
     /// Full details for one registered host, including all capabilities.
     /// Replies with [`FrontendEvent::HostResult`] or
     /// [`FrontendEvent::Error`] when the id is unknown.
@@ -2204,6 +2214,12 @@ pub enum FrontendRequest {
         execution_ids: Vec<String>,
     },
 
+    ResolveGatekeeperEvent {
+        event_id: String,
+        decision_summary: String,
+        resolution: crate::GatekeeperResolution,
+    },
+
     /// Read-only: resolve a project's design-doc pointer into the
     /// structured [`ResolveProjectDesignDocOutput`] the UI consumes.
     /// Engine-side this is `WorkDb::resolve_project_design_doc`
@@ -2952,4 +2968,9 @@ pub enum FrontendRequest {
     /// returned vector mirrors cube's view, optionally annotated with
     /// the engine's own knowledge of which leases back which executions.
     WorkspacePoolSummary,
+    WriteGatekeeperNotes {
+        event_id: String,
+        spawn_token: String,
+        body: String,
+    },
 }

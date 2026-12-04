@@ -671,6 +671,7 @@ mod tests {
     }
 
     fn drop_audit_ledger(conn: &rusqlite::Connection) {
+        crate::schema_gatekeeper_guard::drop_for_upgrade_test(conn);
         crate::progression_candidates::drop_views(conn).unwrap();
         crate::merge_intent_audit::drop_for_upgrade_test(conn);
         for property in [

@@ -7,6 +7,10 @@ impl ServerState {
     #[cfg(test)]
     pub fn set_bg_coordinator_pid(&self, pid: Option<libc::pid_t>) {
         *self.bg_coordinator_pid.lock().expect("background pid mutex poisoned") = pid;
+        *self
+            .bg_coordinator_event
+            .lock()
+            .expect("background event mutex poisoned") = None;
     }
 
     pub fn current_bg_coordinator_pid(&self) -> Option<libc::pid_t> {
@@ -40,6 +44,18 @@ impl ServerState {
             WorkerTierDenialReason::HumanOnly
         } else if background {
             if background_read(request) {
+                return None;
+            }
+            if matches!(peer, PeerClass::BackgroundCoordinator)
+                && gatekeeper::is_event_mutation(request)
+                && self
+                    .bg_coordinator_event
+                    .lock()
+                    .expect("background event mutex poisoned")
+                    .is_some()
+                && !critical_write(request)
+                && !matches!(request, R::RequestExecution { input } if input.force || input.bypass_dispatch_pause)
+            {
                 return None;
             }
             // These boundaries remain closed even after audited event mutations
@@ -100,7 +116,9 @@ fn background_read(request: &FrontendRequest) -> bool {
     use FrontendRequest as R;
     matches!(
         request,
-        R::CommentsBannerState { .. }
+        R::GetGatekeeperDigest { .. }
+            | R::GetGatekeeperEvent { .. }
+            | R::CommentsBannerState { .. }
             | R::CommentsGet { .. }
             | R::CommentsList { .. }
             | R::FindWorkItemsByPr { .. }

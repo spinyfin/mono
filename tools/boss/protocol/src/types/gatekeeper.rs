@@ -7,6 +7,127 @@
 
 use serde::{Deserialize, Serialize};
 
+/// A resolution can change presentation, but cannot replace a stored answer's
+/// options or bound actions. Raising a new card is a separate operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GatekeeperResolution {
+    Answer {
+        /// Omit only when an audited dependency link has handled a bare blocker.
+        #[serde(default)]
+        answer: Option<super::proposal::OperatorAnswer>,
+    },
+    PushBack {
+        feedback: String,
+    },
+    ReBrief {
+        description: String,
+    },
+    Forward {
+        text: String,
+        explanation: String,
+    },
+    RaiseCard {
+        on_item: String,
+        question: Box<super::proposal::OperatorQuestion>,
+        #[serde(default)]
+        complete_item_on_yes: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatekeeperEventDetail {
+    pub event: GatekeeperEvent,
+    pub actions: Vec<GatekeeperAction>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatekeeperDigest {
+    pub events: Vec<GatekeeperEventDetail>,
+    pub notes: String,
+}
+
+/// Stable refusals for authenticated background requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatekeeperRefusal {
+    EventRequired,
+    SupersededByOperator,
+    Scope,
+    CreationLimit,
+    HumanOnly,
+    InvalidResolution,
+}
+
+/// Validate rewritten cards at the wire boundary as well as in the CLI.
+pub fn validate_gatekeeper_card(question: &super::proposal::OperatorQuestion) -> Result<(), String> {
+    use super::proposal::OperatorAnswerType;
+    question.answer_type.validate_for_creation()?;
+    if question.text.trim().is_empty() || question.text.chars().count() > 500 || question.text.contains(['\n', '\r']) {
+        return Err("The question must be one nonempty line of at most 500 characters.".into());
+    }
+    if let Some((_, message)) = crate::question_internal_id_error(question) {
+        return Err(message);
+    }
+    let visible = format!(
+        "{}\n{}",
+        question.text,
+        crate::explanation_user_facing_text(&question.explanation)
+    );
+    if let Some(phrase) = crate::owner_handoff_wording(&visible) {
+        return Err(format!("The card asks the human to do coordinator work: {phrase}"));
+    }
+    let buttons = match &question.answer_type {
+        OperatorAnswerType::MultipleChoice { choices, .. } => choices.clone(),
+        OperatorAnswerType::CreatePrerequisiteTask {
+            option_labels: Some(labels),
+            ..
+        } => {
+            let (yes, no) = labels.headings();
+            vec![
+                yes.trim_end_matches(':').to_owned(),
+                no.trim_end_matches(':').to_owned(),
+            ]
+        }
+        OperatorAnswerType::PerItemChoice { .. } => {
+            return Err("Per-item owner cards cannot be rewritten by the gatekeeper.".into());
+        }
+        _ => vec!["Yes".into(), "No".into()],
+    };
+    for button in &buttons {
+        if crate::owner_voiced_label(button).is_some() || crate::owner_handoff_wording(button).is_some() {
+            return Err("Button labels must describe outcomes, not a promise by the human.".into());
+        }
+    }
+    let mut headings = vec!["Context:".to_owned()];
+    headings.extend(buttons.iter().map(|button| format!("{button}:")));
+    headings.push("Recommendation:".to_owned());
+    let lines: Vec<_> = question.explanation.lines().map(str::trim).collect();
+    let mut cursor = 0;
+    for (index, heading) in headings.iter().enumerate() {
+        while lines.get(cursor) == Some(&"") {
+            cursor += 1;
+        }
+        if lines.get(cursor) != Some(&heading.as_str()) {
+            return Err(format!(
+                "The explanation requires a {heading} section in order, including a consequence for each button."
+            ));
+        }
+        cursor += 1;
+        let start = cursor;
+        while cursor < lines.len() && !headings.iter().any(|h| h == lines[cursor]) && lines[cursor] != "Details:" {
+            cursor += 1;
+        }
+        if !lines[start..cursor].iter().any(|line| !line.is_empty()) {
+            return Err(format!("{heading} must have a consequence or explanation."));
+        }
+        if index + 1 == headings.len() && cursor < lines.len() && lines[cursor] != "Details:" {
+            return Err("The explanation repeats a decision section.".into());
+        }
+    }
+    Ok(())
+}
+
 /// `tasks.blocked_reason` stamped while a worker question or declared blocker
 /// is held pending background coordinator evaluation. Invisible to Kanban
 /// `Needs Attention` and `work.decisions`; held by `task_accepts_execution`
@@ -277,6 +398,8 @@ impl std::str::FromStr for GatekeeperDisposition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GatekeeperActionKind {
+    ResolveEvent,
+    WriteNotes,
     UpdateBrief,
     UpdateEffort,
     ProbeLiveWorker,
@@ -292,6 +415,8 @@ pub enum GatekeeperActionKind {
 
 impl GatekeeperActionKind {
     pub const ALL: &'static [Self] = &[
+        Self::ResolveEvent,
+        Self::WriteNotes,
         Self::UpdateBrief,
         Self::UpdateEffort,
         Self::ProbeLiveWorker,
@@ -307,6 +432,8 @@ impl GatekeeperActionKind {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ResolveEvent => "resolve_event",
+            Self::WriteNotes => "write_notes",
             Self::UpdateBrief => "update_brief",
             Self::UpdateEffort => "update_effort",
             Self::ProbeLiveWorker => "probe_live_worker",
@@ -333,6 +460,8 @@ impl std::str::FromStr for GatekeeperActionKind {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
+            "resolve_event" => Ok(Self::ResolveEvent),
+            "write_notes" => Ok(Self::WriteNotes),
             "update_brief" => Ok(Self::UpdateBrief),
             "update_effort" => Ok(Self::UpdateEffort),
             "probe_live_worker" => Ok(Self::ProbeLiveWorker),

@@ -297,6 +297,12 @@ pub(crate) fn live_variants() -> impl Iterator<Item = &'static str> {
 /// module docs.
 pub fn request_contract(request: &FrontendRequest) -> RequestContract {
     match request {
+        R::GetGatekeeperDigest { .. } | R::GetGatekeeperEvent { .. } => {
+            bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+        }
+        R::ResolveGatekeeperEvent { .. } | R::WriteGatekeeperNotes { .. } => {
+            ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+        }
         R::RecheckWorkerLiveness { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         // Payload-dependent: the duplicate guard is off under `force_duplicate`.
         // Worker/progression do not follow that flag.

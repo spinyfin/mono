@@ -727,3 +727,4 @@ async fn publish_output_citing_the_origin_pr_first_binds_the_pr_on_the_execution
 }
 
 mod background_confinement;
+mod gatekeeper_adversarial;

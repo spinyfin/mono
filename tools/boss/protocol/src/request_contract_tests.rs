@@ -4,6 +4,51 @@ use crate::{
     ProposalKind, WorkItemPatch,
 };
 
+#[test]
+fn gatekeeper_requests_are_coordinator_only_and_writes_are_not_replayed() {
+    let reads = [
+        FrontendRequest::GetGatekeeperDigest {
+            product_id: None,
+            limit: None,
+        },
+        FrontendRequest::GetGatekeeperEvent {
+            event_id: "gk_one".into(),
+        },
+    ];
+    let writes = [
+        FrontendRequest::WriteGatekeeperNotes {
+            event_id: "gk_one".into(),
+            spawn_token: "secret".into(),
+            body: "notes".into(),
+        },
+        FrontendRequest::ResolveGatekeeperEvent {
+            event_id: "gk_one".into(),
+            decision_summary: "repair".into(),
+            resolution: crate::GatekeeperResolution::ReBrief {
+                description: "updated".into(),
+            },
+        },
+    ];
+    for request in reads.iter().chain(writes.iter()) {
+        assert_eq!(
+            worker_progression(request),
+            (WorkerAccess::Coordinator, ProgressionAccess::Deny)
+        );
+    }
+    for request in reads {
+        assert_eq!(
+            replay_admission(&request),
+            (ReplayContract::Always, AdmissionLane::Bulk)
+        );
+    }
+    for request in writes {
+        assert_eq!(
+            replay_admission(&request),
+            (ReplayContract::Never, AdmissionLane::Ordered)
+        );
+    }
+}
+
 fn replay_admission(request: &FrontendRequest) -> (ReplayContract, AdmissionLane) {
     let contract = request_contract(request);
     (contract.replay, contract.admission)
