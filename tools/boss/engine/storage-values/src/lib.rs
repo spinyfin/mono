@@ -1,6 +1,9 @@
 //! Owned values and pure shared policy needed by engine storage and its services.
 //! Database mapping, service orchestration, and I/O remain in their service owners.
 
+mod experiment_enrolment;
+pub use experiment_enrolment::{Enrolment, experiment_enrolment};
+
 use serde::{Deserialize, Serialize};
 
 pub mod attention_kinds;

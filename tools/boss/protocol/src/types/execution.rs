@@ -875,6 +875,12 @@ pub struct RequestExecutionInput {
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct WorkExecution {
+    /// Recorded experiments, populated by execution RPC read projections.
+    /// Boxed to keep `WorkExecution` (and `FrontendEvent` variants carrying it)
+    /// off the async stack in debug/fastbuild test frames.
+    #[serde(default)]
+    #[builder(default)]
+    pub experiments: Box<crate::ExecutionExperiments>,
     pub id: String,
     pub work_item_id: String,
     /// The task this execution should be filed under in a task-scoped

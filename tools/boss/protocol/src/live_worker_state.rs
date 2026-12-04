@@ -168,6 +168,9 @@ pub struct WorkItemBinding {
 /// and a frontend-socket push.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LiveWorkerState {
+    /// Recorded launch arms and separate family cost-report attribution.
+    #[serde(default)]
+    pub experiments: crate::ExecutionExperiments,
     pub slot_id: u8,
     /// Engine-assigned durable persona, independent of the capacity slot.
     /// Remote workers retain a display-only ` (Remote)` host qualifier.
@@ -535,6 +538,7 @@ impl LiveWorkerState {
         Self {
             slot_id,
             name: placeholder_worker_name(&run_id),
+            experiments: Default::default(),
             run_id,
             model: model.into(),
             shell_pid,
@@ -766,6 +770,7 @@ mod tests {
             host_id: Some("local".into()),
             started_at: Some("2026-05-06T11:58:00Z".into()),
             viewer_attach_error: Some("app refused slot 1: busy".into()),
+            experiments: Default::default(),
         };
         let json = serde_json::to_string(&original).unwrap();
         let parsed: LiveWorkerState = serde_json::from_str(&json).unwrap();
@@ -839,6 +844,7 @@ mod tests {
             host_id: None,
             started_at: None,
             viewer_attach_error: None,
+            experiments: Default::default(),
         };
         let json = serde_json::to_string(&original).unwrap();
         let parsed: LiveWorkerState = serde_json::from_str(&json).unwrap();

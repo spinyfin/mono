@@ -15,7 +15,25 @@ impl ServerState {
     /// Reads the stored queued-card order; it is recomputed only where it can
     /// change ([`Self::refresh_queued_dispatch`]), not on every live-worker push.
     pub(super) fn live_worker_board_snapshot(&self) -> FrontendEvent {
-        let states = self.live_worker_states_snapshot();
+        let mut states = self.live_worker_states_snapshot();
+        let ids: Vec<_> = states
+            .iter()
+            .map(|s| s.execution_id.as_deref().unwrap_or(&s.run_id))
+            .collect();
+        match self
+            .work_db
+            .execution_experiments(&ids, &super::executions::experiment_applicable_drivers)
+        {
+            Ok(experiments) => {
+                for state in &mut states {
+                    state.experiments = experiments
+                        .get(state.execution_id.as_deref().unwrap_or(&state.run_id))
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
+            Err(err) => tracing::warn!(?err, "could not read recorded worker experiments"),
+        }
         let doing_sections = classify_doing_sections(&self.work_db, &states);
         let queued_dispatch = self.published_queued_dispatch.lock().unwrap().clone();
         FrontendEvent::WorkerLiveStatesList {

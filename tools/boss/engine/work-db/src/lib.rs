@@ -946,7 +946,9 @@ pub mod event_publish;
 mod exec_status_helpers;
 mod exec_tail;
 mod execution_bookmarks;
+mod execution_experiments;
 mod execution_launch_config;
+pub use execution_experiments::LaunchPromptView;
 mod launch_evidence;
 pub use launch_evidence::{
     LAUNCH_PROMPT_RETENTION_SECS, LaunchEvidenceInput, LaunchEvidenceSummary, LaunchPrompt, StoredLaunchEvidence,

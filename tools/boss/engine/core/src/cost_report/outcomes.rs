@@ -92,81 +92,11 @@ pub const MIN_COMPARABLE_FAMILIES_PER_ARM: u64 = 15;
 
 const TREATMENT: &str = "treatment";
 const CONTROL: &str = "control";
-const STOPPED: &str = "stopped";
-const NOT_APPLICABLE: &str = "not_applicable";
 
-/// Where one family stands for one experiment.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Enrolment<'a> {
-    /// Every launched execution recorded a valid arm set without this key.
-    NotEnrolled,
-    /// No execution recorded this key, and at least one launch had missing or
-    /// unreadable arm data (or no execution launched before merge).
-    NotRecorded,
-    /// Launched while the experiment was running, on a driver outside the
-    /// experiment's applicable drivers (or every launch recorded
-    /// `not_applicable`).
-    NotApplicable,
-    /// Every launched execution recorded this one arm.
-    Arm(&'a str),
-    /// Launched executions recorded different arms, or some recorded this key
-    /// while another recorded none.
-    Mixed,
-    /// Some execution recorded `stopped`.
-    Stopped,
-}
+use boss_engine_storage_values::{Enrolment, experiment_enrolment};
 
 fn enrolment<'a>(family: &'a FamilyOutcomeRecord, applicable_drivers: Option<&[&str]>) -> Enrolment<'a> {
-    let mut recorded = family.launch_arms.iter().filter_map(|arm| match arm {
-        RecordedLaunchArm::Arm(value) => Some(value.as_str()),
-        RecordedLaunchArm::NotEnrolled | RecordedLaunchArm::NotRecorded => None,
-    });
-    let Some(first) = recorded.next() else {
-        if !family.launch_arms.is_empty()
-            && family
-                .launch_arms
-                .iter()
-                .all(|arm| matches!(arm, RecordedLaunchArm::NotEnrolled))
-        {
-            return Enrolment::NotEnrolled;
-        }
-        return Enrolment::NotRecorded;
-    };
-    if let Some(drivers) = applicable_drivers {
-        let applicable = family
-            .first_driver
-            .as_deref()
-            .is_some_and(|driver| drivers.contains(&driver));
-        if !applicable {
-            return Enrolment::NotApplicable;
-        }
-    }
-    if family
-        .launch_arms
-        .iter()
-        .all(|arm| matches!(arm, RecordedLaunchArm::Arm(value) if value == NOT_APPLICABLE))
-    {
-        return Enrolment::NotApplicable;
-    }
-    if family
-        .launch_arms
-        .iter()
-        .any(|arm| matches!(arm, RecordedLaunchArm::Arm(value) if value == STOPPED))
-    {
-        return Enrolment::Stopped;
-    }
-    // Everything launched must have recorded the arm the family enrolled in;
-    // a launch that recorded nothing for the experiment is as mixed as one that
-    // recorded the other arm.
-    if family
-        .launch_arms
-        .iter()
-        .all(|arm| matches!(arm, RecordedLaunchArm::Arm(value) if value == first))
-    {
-        Enrolment::Arm(first)
-    } else {
-        Enrolment::Mixed
-    }
+    experiment_enrolment(&family.launch_arms, family.first_driver.as_deref(), applicable_drivers)
 }
 
 /// Fold the families of `experiment` (or every family, when `None`) into

@@ -188,6 +188,7 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::ListHosts
             | R::ListLiveStatusDisabledSlots
             | R::TailRunTranscript { .. }
+            | R::GetExecutionLaunchPrompt { .. }
             | R::GetEngineVersion
             | R::GetEngineHealth
             | R::GetEnginePoolConfig

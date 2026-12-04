@@ -5,7 +5,7 @@
 //! this enum actually needs.
 
 use super::*;
-use crate::ExperimentListEntry;
+use crate::{ExperimentListEntry, LaunchPromptState, LaunchPromptSummary};
 
 // Every payload must explicitly select reviewed pass-through or a typed hook.
 // Revisit worker exposure whenever a payload changes; passthrough is not a
@@ -164,6 +164,15 @@ pub enum FrontendEvent {
     TaskRuntimeResult { runtime: TaskRuntime },
     #[worker(transform = execution_result)]
     ExecutionResult { execution: WorkExecution },
+    /// Reply for [`FrontendRequest::GetExecutionLaunchPrompt`]. `prompt` is
+    /// present only when `state` is `recorded`.
+    #[worker(passthrough)]
+    ExecutionLaunchPrompt {
+        execution_id: String,
+        state: LaunchPromptState,
+        launch: Option<LaunchPromptSummary>,
+        prompt: Option<String>,
+    },
     #[worker(transform = execution_created)]
     ExecutionCreated { execution: WorkExecution },
     #[worker(transform = execution_requested)]

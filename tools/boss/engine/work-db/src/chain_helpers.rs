@@ -179,6 +179,55 @@ pub(crate) fn experiment_family_root(conn: &Connection, kind: &ExecutionKind, wo
     chain_root(conn, work_item_id)
 }
 
+/// Batched [`experiment_family_root`]: resolves every `(kind, work_item_id)` in
+/// at most two statements (one comparison lookup for any `PrReviewGuide` rows,
+/// plus one [`chain_roots`] walk). Returned roots are positionally aligned with
+/// `items`.
+pub(crate) fn experiment_family_roots(conn: &Connection, items: &[(ExecutionKind, &str)]) -> Result<Vec<String>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let guide_ids: Vec<&str> = items
+        .iter()
+        .filter(|(kind, _)| *kind == ExecutionKind::PrReviewGuide)
+        .map(|(_, id)| *id)
+        .collect();
+    let mut comparison_roots: HashMap<String, String> = HashMap::new();
+    if !guide_ids.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT c.id, s.root_task_id
+             FROM pr_review_guide_source_comparisons c
+             JOIN pr_review_guide_source_series s ON s.id = c.series_id
+             WHERE c.id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = stmt.query_map([id_array(&guide_ids)], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (comparison_id, root_task_id) = row?;
+            comparison_roots.insert(comparison_id, root_task_id);
+        }
+    }
+    let start_ids: Vec<String> = items
+        .iter()
+        .map(|(kind, work_item_id)| {
+            if *kind == ExecutionKind::PrReviewGuide {
+                comparison_roots
+                    .get(*work_item_id)
+                    .cloned()
+                    .unwrap_or_else(|| (*work_item_id).to_owned())
+            } else {
+                (*work_item_id).to_owned()
+            }
+        })
+        .collect();
+    let roots = chain_roots(conn, &start_ids)?;
+    Ok(start_ids
+        .into_iter()
+        .map(|id| roots.get(&id).cloned().unwrap_or(id))
+        .collect())
+}
+
 /// Flip every `in_review` revision whose chain root is `chain_root_id`
 /// to `done`.  Called from `mark_chore_pr_merged` so that when the
 /// parent PR merges all in-review revisions finish in the same

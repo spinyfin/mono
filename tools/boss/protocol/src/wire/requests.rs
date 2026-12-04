@@ -803,6 +803,16 @@ pub enum FrontendRequest {
         id: String,
     },
 
+    /// The exact launch prompt a worker execution was handed, as persisted at
+    /// launch, with the launch's recorded experiment outcomes. Read-only;
+    /// backs `bossctl agents prompt`. `launch_id` omitted selects the newest
+    /// launch. Replies with [`FrontendEvent::ExecutionLaunchPrompt`].
+    GetExecutionLaunchPrompt {
+        execution_id: String,
+        #[serde(default)]
+        launch_id: Option<i64>,
+    },
+
     /// PR-family outcomes per arm of one token experiment, or for every
     /// family when `experiment` is omitted, plus the list of registered
     /// experiments and where each stands. Read-only; backs

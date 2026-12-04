@@ -632,6 +632,7 @@ pub(crate) fn map_execution(row: &Row<'_>) -> rusqlite::Result<WorkExecution> {
     let status_raw: String = row.get(3)?;
     let status = parse_text_column::<ExecutionStatus>(3, &status_raw)?;
     Ok(WorkExecution {
+        experiments: Default::default(),
         id: row.get(0)?,
         work_item_id: row.get(1)?,
         owning_task_id: None,

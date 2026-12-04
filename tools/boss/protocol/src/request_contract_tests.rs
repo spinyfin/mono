@@ -369,3 +369,19 @@ fn liveness_recheck_is_replayable_but_ordered_and_runtime_only() {
         (WorkerAccess::Runtime, ProgressionAccess::Deny)
     );
 }
+
+#[test]
+fn execution_launch_prompt_is_a_runtime_only_bulk_read() {
+    let request = FrontendRequest::GetExecutionLaunchPrompt {
+        execution_id: "exec_1".into(),
+        launch_id: None,
+    };
+    assert_eq!(
+        replay_admission(&request),
+        (ReplayContract::Always, AdmissionLane::Bulk)
+    );
+    assert_eq!(
+        worker_progression(&request),
+        (WorkerAccess::Runtime, ProgressionAccess::Deny)
+    );
+}

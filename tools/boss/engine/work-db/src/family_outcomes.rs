@@ -702,33 +702,94 @@ fn read_launch_arms(
     roots: &[&str],
     experiment: &str,
 ) -> Result<HashMap<String, Vec<RecordedLaunchArm>>> {
-    let ids = query_ensure::id_array(roots);
-    let mut arms: HashMap<String, Vec<RecordedLaunchArm>> = HashMap::new();
-    for join in [task_execution_join("e"), guide_execution_join("e")] {
-        let mut stmt = conn.prepare(&format!(
-            "{} SELECT roots.cycle_root_id, e.experiment_arms
-             FROM roots
-             JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
-             {join}
-             WHERE {LAUNCHED} AND {BEFORE_MERGE}",
-            family_cte_of_bound_roots()
-        ))?;
-        let rows = stmt.query_map([&ids], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
-        for row in rows {
-            let (root, text) = row?;
-            let arm = match text.as_deref().and_then(execution_launch_config::parse_arm_set) {
-                None => RecordedLaunchArm::NotRecorded,
-                Some(set) => match set.get(experiment) {
-                    Some(arm) => RecordedLaunchArm::Arm(arm.clone()),
-                    None => RecordedLaunchArm::NotEnrolled,
-                },
-            };
-            arms.entry(root).or_default().push(arm);
+    Ok(read_launch_arm_sets(conn, roots)?
+        .into_iter()
+        .map(|(root, family)| {
+            let arms = family
+                .launches
+                .into_iter()
+                .map(|launch| launch.arm(experiment))
+                .collect();
+            (root, arms)
+        })
+        .collect())
+}
+
+pub(crate) struct FamilyLaunches {
+    pub first_driver: Option<String>,
+    pub launches: Vec<LaunchArmSet>,
+}
+
+pub(crate) struct LaunchArmSet {
+    pub execution_id: String,
+    pub started: i64,
+    pub arms: Option<std::collections::BTreeMap<String, String>>,
+}
+
+impl LaunchArmSet {
+    pub(crate) fn arm(&self, key: &str) -> RecordedLaunchArm {
+        match &self.arms {
+            None => RecordedLaunchArm::NotRecorded,
+            Some(set) => match set.get(key) {
+                Some(arm) => RecordedLaunchArm::Arm(arm.clone()),
+                None => RecordedLaunchArm::NotEnrolled,
+            },
         }
     }
-    Ok(arms)
+}
+
+/// Shared launch population, ledger `first_driver`, and merge cutoff for cost
+/// reports and run status, evaluated in one CTE statement.
+pub(crate) fn read_launch_arm_sets(conn: &Connection, roots: &[&str]) -> Result<HashMap<String, FamilyLaunches>> {
+    if roots.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = query_ensure::id_array(roots);
+    let task_join = task_execution_join("e");
+    let guide_join = guide_execution_join("e");
+    let mut stmt = conn.prepare(&format!(
+        "{} SELECT roots.cycle_root_id, e.experiment_arms, e.id,
+                   CAST(COALESCE(e.started_at, e.created_at) AS INTEGER), o.first_driver
+         FROM roots
+         JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
+         {task_join}
+         WHERE {LAUNCHED} AND {BEFORE_MERGE}
+         UNION ALL
+         SELECT roots.cycle_root_id, e.experiment_arms, e.id,
+                CAST(COALESCE(e.started_at, e.created_at) AS INTEGER), o.first_driver
+         FROM roots
+         JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
+         {guide_join}
+         WHERE {LAUNCHED} AND {BEFORE_MERGE}",
+        family_cte_of_bound_roots()
+    ))?;
+    let rows = stmt.query_map([&ids], |row| {
+        let text: Option<String> = row.get(1)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(4)?,
+            LaunchArmSet {
+                execution_id: row.get(2)?,
+                started: row.get(3)?,
+                arms: text.as_deref().and_then(execution_launch_config::parse_arm_set),
+            },
+        ))
+    })?;
+    let mut families: HashMap<String, FamilyLaunches> = HashMap::new();
+    for row in rows {
+        let (root, first_driver, launch) = row?;
+        let entry = families.entry(root).or_insert_with(|| FamilyLaunches {
+            first_driver,
+            launches: Vec::new(),
+        });
+        entry.launches.push(launch);
+    }
+    for family in families.values_mut() {
+        family
+            .launches
+            .sort_by(|a, b| (a.started, &a.execution_id).cmp(&(b.started, &b.execution_id)));
+    }
+    Ok(families)
 }
 
 /// True when some launched execution of `root`'s family, other than

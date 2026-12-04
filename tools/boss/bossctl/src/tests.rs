@@ -38,6 +38,7 @@ fn live(slot: u8, run: &str) -> LiveWorkerState {
         host_id: None,
         started_at: None,
         viewer_attach_error: None,
+        experiments: Default::default(),
     }
 }
 
