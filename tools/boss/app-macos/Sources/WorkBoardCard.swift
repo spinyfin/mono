@@ -206,16 +206,31 @@ struct WorkBoardCardItem: View {
                     model.setDepBadgeHover(hovering ? task.id : nil)
                 },
                 onOpenAutomation: { model.openSourceAutomation(for: task) },
-                onRevisionBadgeHover: { hovering in
+                onRevisionBadgeHover: task.hasInProgressRevision ? { hovering in
                     model.setRevisionBadgeHover(hovering ? task.id : nil)
-                },
-                onRevisionBadgeTap: revealActiveRevision,
+                } : nil,
+                onRevisionBadgeTap: task.hasInProgressRevision ? {
+                    guard let revision = model.mostRecentActiveRevision(forParentID: task.id) else {
+                        model.workErrorMessage = "Couldn't find the in-progress revision for \(task.name) — it may have just finished or been deleted."
+                        return
+                    }
+                    switch model.revealWorkCard(revision.id, productID: revision.productID) {
+                    case .revealed, .deferred:
+                        break
+                    case .unreachable(let reason):
+                        model.workErrorMessage = "Couldn't reveal the in-progress revision for \(task.name): \(reason)"
+                    }
+                } : nil,
                 onGrantCiFixAttempt: popover.onGrantCiFixAttempt,
                 onStartAIReview: { target in
                     model.startAIReview(target: target)
                 },
                 mergeActions: mergeActions,
                 onRevealPrerequisite: { prereq in
+                    if prereq.workItemID.hasPrefix("proj_") {
+                        model.revealProject(prereq.workItemID, productID: prereq.productID)
+                        return
+                    }
                     switch model.revealWorkCard(prereq.workItemID, productID: prereq.productID) {
                     case .revealed, .deferred:
                         break

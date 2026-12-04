@@ -67,6 +67,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "inProgressRevisionStatus",
         "blockedStatusSummary",
         "blockedPrerequisites",
+        "blockState",
         "revisionBlockState",
         "hasInProgressCiFixRevision",
         "hasAttachments",
@@ -693,6 +694,34 @@ final class WorkCardSnapshotTests: XCTestCase {
                 }
             ),
             Case(
+                name: "blockState",
+                context: backlog,
+                base: {
+                    var t = Self.makeTask(id: "task_1")
+                    t.status = "blocked"
+                    return t
+                },
+                mutate: {
+                    var t = $0
+                    t.blockState = WorkItemBlockState(
+                        summary: "Blocked: needs attention",
+                        needsHumanAction: true,
+                        details: [],
+                        prerequisites: [
+                            WorkBlockedPrerequisite(
+                                workItemID: "task_prereq",
+                                productID: "prod_1",
+                                prURL: "https://github.com/spinyfin/mono/pull/4255",
+                                summary: "Waiting for PR #4255 to merge: Fix",
+                                humanActionLabel: "needs your merge",
+                                needsHumanAction: true
+                            ),
+                        ]
+                    )
+                    return t
+                }
+            ),
+            Case(
                 name: "revisionBlockState",
                 context: review,
                 base: {
@@ -704,7 +733,7 @@ final class WorkCardSnapshotTests: XCTestCase {
                 },
                 mutate: {
                     var t = $0
-                    t.revisionBlockState = WorkRevisionBlockState(
+                    t.revisionBlockState = WorkItemBlockState(
                         summary: "Revision: needs attention",
                         needsHumanAction: true,
                         details: [],

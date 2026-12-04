@@ -450,6 +450,21 @@ extension ChatViewModel {
         return true
     }
 
+    /// Navigate to a project in the kanban board (used by project prerequisite
+    /// links in card status popovers). Switches product when needed, clears
+    /// narrowing search/chore filters, and filters the board to `projectID`.
+    func revealProject(_ projectID: String, productID: String) {
+        setNavigationMode(.work, refreshWorkOnEntry: false)
+        clearWorkFiltersForReveal()
+        if currentSelectedProductID != productID {
+            selectWorkProduct(productID)
+        } else {
+            refreshWork()
+        }
+        selectedProjectFilterIDs = [projectID]
+        persistProjectFilterIDs()
+    }
+
     /// Reset every board filter that could hide a reveal target other than
     /// the project filter, which `reconcileProjectFilterForReveal` handles.
     /// Each assignment is a no-op when the filter is already in its neutral

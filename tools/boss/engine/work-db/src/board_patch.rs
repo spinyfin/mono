@@ -234,9 +234,6 @@ pub(super) fn attach_board_derivations(
     // in-progress revision, CI green, no merge conflict). Must run
     // after attach_in_progress_revision_flag and merge_blocking::attach.
     attach_ready_for_review_flag(&mut tasks, chores);
-    // Derive unmet prerequisite summaries and revision block states after
-    // revision projections, merge-blocking, and ready_for_review are set.
-    crate::blocked_prerequisites::attach(conn, &mut tasks, chores, caller);
 
     // review_section is classified from the projected status and queue state.
     crate::merge_conflict_merging::project(conn, &mut tasks, chores);
@@ -246,6 +243,10 @@ pub(super) fn attach_board_derivations(
     // ai_review_state, so it must run after all three attaches above.
     // merge_popover::attach must run first: the card summary reads merge_popover_status.
     attach_review_section(conn, &mut tasks, chores);
+    // Derive unmet prerequisite summaries and block states after revision
+    // projections, merge-blocking, ready_for_review, AI review state, and
+    // merge-conflict-merging projections are all attached.
+    crate::blocked_prerequisites::attach(conn, &mut tasks, chores, caller);
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, chores) {
         tracing::warn!(?err, "{caller}: failed to attach pr_updated_at; ignoring");
     }
