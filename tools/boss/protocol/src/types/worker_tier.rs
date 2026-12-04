@@ -46,6 +46,8 @@ pub enum WorkerTierDenialReason {
     /// proposal kind that is not enabled for progression, or a target
     /// outside the neighbourhood captured when the session started.
     ProgressionScope,
+    HumanOnly,
+    BackgroundEventRequired,
 }
 
 impl WorkerTierDenialReason {
@@ -54,6 +56,8 @@ impl WorkerTierDenialReason {
         WorkerTierDenialReason::RuntimeIsolation,
         WorkerTierDenialReason::CoordinatorOnly,
         WorkerTierDenialReason::ProgressionScope,
+        WorkerTierDenialReason::HumanOnly,
+        WorkerTierDenialReason::BackgroundEventRequired,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -62,6 +66,8 @@ impl WorkerTierDenialReason {
             WorkerTierDenialReason::RuntimeIsolation => "runtime_isolation",
             WorkerTierDenialReason::CoordinatorOnly => "coordinator_only",
             WorkerTierDenialReason::ProgressionScope => "progression_scope",
+            WorkerTierDenialReason::HumanOnly => "human_only",
+            WorkerTierDenialReason::BackgroundEventRequired => "background_event_required",
         }
     }
 }
@@ -159,6 +165,8 @@ impl WorkerTierDenialReason {
             }
             WorkerTierDenialReason::CoordinatorOnly => "this is a coordinator/app verb",
             WorkerTierDenialReason::ProgressionScope => "outside what a progression session is permitted to do",
+            WorkerTierDenialReason::HumanOnly => "this action requires the human",
+            WorkerTierDenialReason::BackgroundEventRequired => "background mutations require an audited active event",
         }
     }
 }

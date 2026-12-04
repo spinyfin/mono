@@ -29,6 +29,9 @@ pub enum PeerClass {
     Worker { run_id: String },
     /// A registered progression pane, confined regardless of the worker flag.
     Progression { run_id: String },
+    /// Descendant of the engine-owned unattended coordinator root. Worker and
+    /// progression registrations take precedence, regardless of feature flags.
+    BackgroundCoordinator,
     /// Everything else: the macOS app, the Boss pane, a plain terminal, a
     /// connection with no local peer pid at all.
     ///
@@ -48,7 +51,7 @@ impl PeerClass {
     pub fn worker_run_id(&self) -> Option<&str> {
         match self {
             PeerClass::Worker { run_id } | PeerClass::Progression { run_id } => Some(run_id),
-            PeerClass::Other => None,
+            PeerClass::BackgroundCoordinator | PeerClass::Other => None,
         }
     }
 
@@ -79,7 +82,7 @@ impl ServerState {
     ) -> Option<WorkerTierDenial> {
         let permitted = match peer_class {
             PeerClass::Progression { run_id } => self.work_db.check_progression_scope(run_id, target).is_ok(),
-            PeerClass::Worker { .. } | PeerClass::Other => false,
+            PeerClass::Worker { .. } | PeerClass::BackgroundCoordinator | PeerClass::Other => false,
         };
         if permitted {
             return None;
@@ -253,6 +256,12 @@ impl ServerState {
         match self.worker_registry.lookup_classified_with_ancestor_walk(peer_pid) {
             Some((run_id, true)) => PeerClass::Progression { run_id },
             Some((run_id, false)) => PeerClass::Worker { run_id },
+            None if self
+                .current_bg_coordinator_pid()
+                .is_some_and(|pid| is_descendant_of_any(peer_pid, &[pid])) =>
+            {
+                PeerClass::BackgroundCoordinator
+            }
             None => PeerClass::Other,
         }
     }
@@ -277,7 +286,7 @@ impl ServerState {
         let tier = match peer_class {
             PeerClass::Progression { .. } => RpcTier::Progression,
             PeerClass::Worker { .. } if self.feature_flags.is_enabled("worker_rpc_tier") => RpcTier::Worker,
-            PeerClass::Worker { .. } | PeerClass::Other => return None,
+            PeerClass::Worker { .. } | PeerClass::BackgroundCoordinator | PeerClass::Other => return None,
         };
         boss_engine_worker_policy::verb_decision(tier, request)
             .denial()

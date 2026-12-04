@@ -320,6 +320,8 @@ pub enum StatusActor {
     Engine,
     Boothby,
     Progression,
+    #[serde(rename = "bg_coordinator")]
+    BgCoordinator,
 }
 
 impl StatusActor {
@@ -329,6 +331,7 @@ impl StatusActor {
         StatusActor::Engine,
         StatusActor::Boothby,
         StatusActor::Progression,
+        StatusActor::BgCoordinator,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -338,6 +341,7 @@ impl StatusActor {
             StatusActor::Engine => LAST_STATUS_ACTOR_ENGINE,
             StatusActor::Boothby => LAST_STATUS_ACTOR_BOOTHBY,
             StatusActor::Progression => LAST_STATUS_ACTOR_PROGRESSION,
+            StatusActor::BgCoordinator => "bg_coordinator",
         }
     }
 
@@ -359,7 +363,11 @@ impl StatusActor {
     pub fn is_engine_cascade(self) -> bool {
         match self {
             StatusActor::Engine => true,
-            StatusActor::Human | StatusActor::Boss | StatusActor::Boothby | StatusActor::Progression => false,
+            StatusActor::Human
+            | StatusActor::Boss
+            | StatusActor::Boothby
+            | StatusActor::Progression
+            | StatusActor::BgCoordinator => false,
         }
     }
 }
@@ -379,8 +387,9 @@ impl std::str::FromStr for StatusActor {
             LAST_STATUS_ACTOR_ENGINE => Ok(StatusActor::Engine),
             LAST_STATUS_ACTOR_BOOTHBY => Ok(StatusActor::Boothby),
             LAST_STATUS_ACTOR_PROGRESSION => Ok(StatusActor::Progression),
+            "bg_coordinator" => Ok(StatusActor::BgCoordinator),
             other => Err(format!(
-                "unknown status actor `{other}`; expected one of: human, boss, engine, boothby, progression"
+                "unknown status actor `{other}`; expected one of: human, boss, engine, boothby, progression, bg_coordinator"
             )),
         }
     }
