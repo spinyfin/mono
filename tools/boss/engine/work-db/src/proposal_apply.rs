@@ -744,13 +744,14 @@ fn apply_effort_escalation(
         body,
     )?;
     if background_coordinator_enabled {
-        let _ = crate::gatekeeper::ingress_live_signal_in_tx(
+        let ingress = crate::gatekeeper::ingress_live_signal_in_tx(
             tx,
             execution_id,
             Some(proposal_id),
             boss_protocol::GatekeeperTriggerKind::EffortEscalation,
             payload_json,
         )?;
+        tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
     }
     Ok(outcome)
 }
@@ -784,13 +785,14 @@ fn apply_blocked(
         body,
     )?;
     if background_coordinator_enabled {
-        let _ = crate::gatekeeper::ingress_live_signal_in_tx(
+        let ingress = crate::gatekeeper::ingress_live_signal_in_tx(
             tx,
             execution_id,
             Some(proposal_id),
             boss_protocol::GatekeeperTriggerKind::LiveBlocked,
             payload_json,
         )?;
+        tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
     }
     Ok(outcome)
 }
@@ -1339,8 +1341,27 @@ fn apply_run_done(
             let is_confirmation = super::finding_confirmation::is_confirmation_decision(question);
             // Non-worker engine gates (finding confirmation, over-limit split, conflict
             // mismatch) bypass the background coordinator unchanged.
-            if background_coordinator_enabled && !is_confirmation {
-                let _ = crate::gatekeeper::ingress_operator_question_in_tx(
+            let canonical = if background_coordinator_enabled && !is_confirmation {
+                let task = query_task(tx, &execution.work_item_id)?.context("asking item missing")?;
+                if super::pr_flow::question_parkable(&task, execution.kind) {
+                    super::question_dedup::find_matching_open_question(tx, &task, question, &dedup_payload)?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(canonical_id) = canonical {
+                super::question_dedup::link_to_existing_question(
+                    tx,
+                    &canonical_id,
+                    &execution.work_item_id,
+                    execution_id,
+                    proposal_id,
+                    question,
+                )?;
+            } else if background_coordinator_enabled && !is_confirmation {
+                let ingress = crate::gatekeeper::ingress_operator_question_in_tx(
                     tx,
                     execution_id,
                     proposal_id,
@@ -1348,6 +1369,7 @@ fn apply_run_done(
                     payload_json,
                     question_worker,
                 )?;
+                tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
             } else {
                 let allow_dedup = !is_confirmation;
                 match super::pr_flow::insert_question_with_liveness(

@@ -24,7 +24,7 @@ pub type CancelHook = Arc<dyn Fn(&GatekeeperPromotionSummary) + Send + Sync>;
 pub type PromotedHook = Arc<dyn Fn(&GatekeeperPromotionSummary) + Send + Sync>;
 
 fn default_available() -> AvailabilityCheck {
-    Arc::new(|| true)
+    Arc::new(|| false)
 }
 
 #[derive(bon::Builder)]
@@ -39,6 +39,7 @@ pub struct GatekeeperTimeoutSweep {
     pub is_available: AvailabilityCheck,
     pub on_cancel: Option<CancelHook>,
     pub on_promoted: Option<PromotedHook>,
+    pub publisher: Option<Arc<dyn boss_execution_contracts::ExecutionPublisher>>,
 }
 
 struct SweepOutcome(usize);
@@ -62,7 +63,7 @@ pub fn spawn_loop(sweep: GatekeeperTimeoutSweep) -> tokio::task::JoinHandle<()> 
         let sweep = sweep.clone();
         async move {
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
-            SweepOutcome(sweep.run_pass(now))
+            SweepOutcome(sweep.run_pass(now).await)
         }
     })
 }
@@ -71,16 +72,16 @@ impl GatekeeperTimeoutSweep {
     /// Boot-time crash recovery: promote overdue events (or all active events
     /// if `background_coordinator` is disabled / unavailable) and return any
     /// surviving `queued` / `evaluating` rows for dispatch or turn adoption.
-    pub fn run_startup_reconciliation(&self, now_epoch: i64) -> GatekeeperStartupReconciliation {
+    pub async fn run_startup_reconciliation(&self, now_epoch: i64) -> GatekeeperStartupReconciliation {
         if !self.is_gatekeeper_active() {
             let promoted = match self.work_db.promote_all_active_gatekeeper_events_unavailable() {
                 Ok(promoted) => promoted,
                 Err(err) => {
-                    tracing::error!(?err, "gatekeeper startup recovery: unavailable promotion failed");
+                    tracing::warn!(?err, "gatekeeper startup recovery: unavailable promotion failed");
                     return GatekeeperStartupReconciliation::default();
                 }
             };
-            self.notify_promoted(&promoted);
+            self.notify_promoted(&promoted).await;
             return GatekeeperStartupReconciliation {
                 promoted,
                 surviving_queued: Vec::new(),
@@ -95,11 +96,11 @@ impl GatekeeperTimeoutSweep {
         ) {
             Ok(reconciliation) => reconciliation,
             Err(err) => {
-                tracing::error!(?err, "gatekeeper startup recovery: failed to reconcile active events");
+                tracing::warn!(?err, "gatekeeper startup recovery: failed to reconcile active events");
                 return GatekeeperStartupReconciliation::default();
             }
         };
-        self.notify_promoted(&reconciliation.promoted);
+        self.notify_promoted(&reconciliation.promoted).await;
         if !reconciliation.surviving_queued.is_empty() || !reconciliation.surviving_evaluating.is_empty() {
             tracing::info!(
                 surviving_queued = reconciliation.surviving_queued.len(),
@@ -112,7 +113,7 @@ impl GatekeeperTimeoutSweep {
 
     /// Execute one sweep pass at `now_epoch`. Returns the number of events
     /// promoted to passthrough.
-    pub fn run_pass(&self, now_epoch: i64) -> usize {
+    pub async fn run_pass(&self, now_epoch: i64) -> usize {
         let promoted = if !self.is_gatekeeper_active() {
             match self.work_db.promote_all_active_gatekeeper_events_unavailable() {
                 Ok(promoted) => promoted,
@@ -134,7 +135,7 @@ impl GatekeeperTimeoutSweep {
                 }
             }
         };
-        self.notify_promoted(&promoted);
+        self.notify_promoted(&promoted).await;
         promoted.len()
     }
 
@@ -142,8 +143,19 @@ impl GatekeeperTimeoutSweep {
         self.feature_flags.is_enabled("background_coordinator") && (self.is_available)()
     }
 
-    fn notify_promoted(&self, promoted: &[GatekeeperPromotionSummary]) {
+    async fn notify_promoted(&self, promoted: &[GatekeeperPromotionSummary]) {
         for summary in promoted {
+            if let (Some(publisher), Some((attention, group))) = (&self.publisher, &summary.question_attention) {
+                publisher
+                    .publish_frontend_event_on_product(
+                        &group.product_id,
+                        boss_protocol::FrontendEvent::AttentionCreated {
+                            attention: attention.clone(),
+                            group: group.clone(),
+                        },
+                    )
+                    .await;
+            }
             if let Some(on_cancel) = &self.on_cancel {
                 on_cancel(summary);
             }
@@ -184,6 +196,10 @@ mod tests {
     }
 
     fn seed_pending_question(db: &WorkDb) -> (String, String, String) {
+        seed_question(db, false)
+    }
+
+    fn seed_question(db: &WorkDb, unparkable: bool) -> (String, String, String) {
         let product = create_product(db);
         let chore = create_active_chore(db, &product, "Pending gatekeeper item");
         let exec = db
@@ -198,6 +214,12 @@ mod tests {
             .unwrap();
         db.start_execution_run(&exec.id, "w", "s", "lease", "ws", "/tmp/ws")
             .unwrap();
+        if unparkable {
+            db.connect()
+                .unwrap()
+                .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&chore])
+                .unwrap();
+        }
         let q = test_question();
         let payload = serde_json::to_string(&RunDoneProposalPayload {
             outcome: RunDoneOutcome::Blocked,
@@ -238,8 +260,8 @@ mod tests {
         flags
     }
 
-    #[test]
-    fn timeout_sweep_promotes_overdue_queued_and_evaluating_events_to_open_cards() {
+    #[tokio::test]
+    async fn timeout_sweep_promotes_overdue_queued_and_evaluating_events_to_open_cards() {
         let (dir, db) = open_db();
         let db = Arc::new(db);
         let flags = flags_with_gatekeeper(&dir);
@@ -258,24 +280,34 @@ mod tests {
         let sweep = GatekeeperTimeoutSweep::builder()
             .work_db(db.clone())
             .feature_flags(flags.clone())
+            .is_available(Arc::new(|| true))
             .on_cancel(Arc::new(move |_| {
                 cancels_cb.fetch_add(1, Ordering::SeqCst);
             }))
             .build();
 
         // Within queued deadline: remains queued & invisible on board.
-        assert_eq!(sweep.run_pass(created_at + GATEKEEPER_QUEUED_DEADLINE_SECS - 1), 0);
+        assert_eq!(
+            sweep.run_pass(created_at + GATEKEEPER_QUEUED_DEADLINE_SECS - 1).await,
+            0
+        );
         assert!(load_task(&db, &chore).operator_question.is_none());
 
         // Move into evaluating: past queued deadline (180s) does NOT time out evaluating (300s).
         db.mark_gatekeeper_event_evaluating(&event_id, Some("tok-1"))
             .unwrap()
             .unwrap();
-        assert_eq!(sweep.run_pass(created_at + GATEKEEPER_QUEUED_DEADLINE_SECS + 10), 0);
+        assert_eq!(
+            sweep.run_pass(created_at + GATEKEEPER_QUEUED_DEADLINE_SECS + 10).await,
+            0
+        );
         assert!(load_task(&db, &chore).operator_question.is_none());
 
         // At evaluation deadline (300s): atomically promotes to open card with provenance.
-        assert_eq!(sweep.run_pass(created_at + GATEKEEPER_EVALUATION_DEADLINE_SECS), 1);
+        assert_eq!(
+            sweep.run_pass(created_at + GATEKEEPER_EVALUATION_DEADLINE_SECS).await,
+            1
+        );
         assert_eq!(cancels.load(Ordering::SeqCst), 1);
 
         let task = load_task(&db, &chore);
@@ -295,8 +327,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn disabling_flag_or_unavailable_coordinator_promotes_active_events_immediately() {
+    #[tokio::test]
+    async fn disabling_flag_or_unavailable_coordinator_promotes_active_events_immediately() {
         let (dir, db) = open_db();
         let db = Arc::new(db);
         let flags = flags_with_gatekeeper(&dir);
@@ -311,7 +343,7 @@ mod tests {
             .build();
 
         // Unavailable coordinator fails open immediately even at t = 0.
-        assert_eq!(sweep.run_pass(0), 1);
+        assert_eq!(sweep.run_pass(0).await, 1);
         let ev1_after = db.get_gatekeeper_event(&ev1).unwrap().unwrap();
         assert_eq!(
             ev1_after.disposition,
@@ -327,7 +359,7 @@ mod tests {
         available.store(true, Ordering::SeqCst);
         let (chore2, _e2, ev2) = seed_pending_question(&db);
         flags.set("background_coordinator", false).unwrap();
-        assert_eq!(sweep.run_pass(0), 1);
+        assert_eq!(sweep.run_pass(0).await, 1);
         let ev2_after = db.get_gatekeeper_event(&ev2).unwrap().unwrap();
         assert_eq!(
             ev2_after.disposition,
@@ -336,8 +368,8 @@ mod tests {
         assert!(load_task(&db, &chore2).operator_question.is_some());
     }
 
-    #[test]
-    fn startup_reconciliation_promotes_expired_and_retains_unexpired_events() {
+    #[tokio::test]
+    async fn startup_reconciliation_promotes_expired_and_retains_unexpired_events() {
         let (dir, db) = open_db();
         let db = Arc::new(db);
         let flags = flags_with_gatekeeper(&dir);
@@ -363,8 +395,9 @@ mod tests {
         let sweep = GatekeeperTimeoutSweep::builder()
             .work_db(db.clone())
             .feature_flags(flags)
+            .is_available(Arc::new(|| true))
             .build();
-        let rec = sweep.run_startup_reconciliation(now);
+        let rec = sweep.run_startup_reconciliation(now).await;
 
         assert_eq!(rec.promoted.len(), 1);
         assert_eq!(rec.promoted[0].event_id, ev_old);
@@ -374,5 +407,95 @@ mod tests {
 
         assert!(load_task(&db, &chore_old).operator_question.is_some());
         assert!(load_task(&db, &chore_fresh).operator_question.is_none());
+    }
+    #[tokio::test]
+    async fn unparkable_timeout_publishes_attention_after_commit_at_startup_and_on_tick() {
+        for startup in [false, true] {
+            let workspace = tempfile::tempdir().unwrap();
+            let (dir, db, _, chore, exec) = boss_engine_completion::tests::fixture(workspace.path());
+            let flags = flags_with_gatekeeper(&dir);
+            db.connect()
+                .unwrap()
+                .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&chore])
+                .unwrap();
+            let payload =
+                serde_json::json!({ "outcome": "blocked", "summary": "Fixture decision", "question": test_question() });
+            let applied = db
+                .submit_worker_proposal_with_apply_flags(
+                    SubmitWorkerProposalInput {
+                        execution_id: &exec,
+                        work_item_id: &chore,
+                        kind: ProposalKind::RunDone,
+                        payload_json: &payload.to_string(),
+                        idempotency_key: "completion-timeout",
+                    },
+                    ProposalApplyFlags {
+                        pr_created_proposals_seam: false,
+                        background_coordinator: true,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(applied.proposal.state, boss_protocol::ProposalState::Applied);
+            let harness = boss_engine_completion::tests::TestHarness::new(
+                db.clone(),
+                boss_engine_completion::tests::StubPrDetector::ok(None),
+            );
+            let outcome = harness
+                .handler
+                .with_feature_flags(flags.clone())
+                .finalize_declared_run_done(&exec, RunDoneOutcome::Blocked)
+                .await;
+            assert!(matches!(
+                outcome,
+                boss_engine_completion::StopOutcome::RunDoneDeclaredWithoutDelivery { .. }
+            ));
+            assert!(!db.get_execution(&exec).unwrap().status.is_live());
+            let event_id = db.get_active_gatekeeper_event_for_item(&chore).unwrap().unwrap().id;
+            let publisher = Arc::new(crate::test_support::RecordingPublisher::default());
+            let sweep = GatekeeperTimeoutSweep::builder()
+                .work_db(db.clone())
+                .feature_flags(flags)
+                .is_available(Arc::new(|| true))
+                .publisher(publisher.clone())
+                .build();
+            let created: i64 = db
+                .get_gatekeeper_event(&event_id)
+                .unwrap()
+                .unwrap()
+                .created_at
+                .parse()
+                .unwrap();
+            if startup {
+                assert_eq!(sweep.run_startup_reconciliation(created + 180).await.promoted.len(), 1);
+            } else {
+                assert_eq!(sweep.run_pass(created + 180).await, 1);
+            }
+            let events = publisher.typed_events.lock().await;
+            assert_eq!(events.len(), 1);
+            let (product, boss_protocol::FrontendEvent::AttentionCreated { attention, group }) = &events[0] else {
+                panic!("expected AttentionCreated");
+            };
+            assert_eq!(product, &load_task(&db, &chore).product_id);
+            assert_eq!(product, &group.product_id);
+            assert_eq!(db.list_attentions_for_group(&group.id).unwrap()[0].id, attention.id);
+            assert_eq!(sweep.run_pass(created + 181).await, 0);
+        }
+    }
+    #[tokio::test]
+    async fn missing_availability_probe_fails_open_without_waiting_for_deadline() {
+        let (dir, db) = open_db();
+        let db = Arc::new(db);
+        let flags = flags_with_gatekeeper(&dir);
+        let (_, _, event_id) = seed_pending_question(&db);
+        let sweep = GatekeeperTimeoutSweep::builder()
+            .work_db(db.clone())
+            .feature_flags(flags)
+            .build();
+        assert_eq!(sweep.run_pass(0).await, 1);
+        assert_eq!(
+            db.get_gatekeeper_event(&event_id).unwrap().unwrap().disposition,
+            Some(GatekeeperDisposition::PassthroughUnavailable)
+        );
     }
 }

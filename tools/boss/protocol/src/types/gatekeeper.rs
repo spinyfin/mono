@@ -14,53 +14,37 @@ use serde::{Deserialize, Serialize};
 /// the gatekeeper.
 pub const BLOCKED_REASON_AWAITING_GATEKEEPER: &str = "awaiting_gatekeeper";
 
-/// Calibrated per-execution cap on live non-terminal gatekeeper turns
-/// (`boss propose blocked` / `effort-escalation` and Stop fallback markers).
+/// Per-execution cap on live non-terminal gatekeeper turns.
 ///
-/// Calibration (isolated fixture baseline; production snapshot unavailable in
-/// worker sandbox): a normal execution raises 0–1 live signals; allowing 2
-/// autonomous live turns gives 2× headroom for a genuine effort escalation plus
-/// a follow-up blocker while bounding single-run churn. The 3rd live signal in
-/// one execution records the attention item and pauses auto-nudges as usual
-/// without waking the background coordinator again.
+/// Reproducible isolated baseline: run the work-db test
+/// `isolated_fixture_baseline_measures_gatekeeper_threshold_margins`.
+/// Its explicit virtual-clock workload has 12 items/executions (four direct
+/// completions, four single questions, four one-retry sequences), 12 question
+/// rows, 18 proposals and 36 status-audit rows. Measured fixture peaks are one
+/// live signal/execution, one retry before completion, two questions/item/hour,
+/// and 45 seconds/evaluation. These are synthetic workload measurements, not
+/// production distributions or measured model performance; no dispatcher is
+/// required to reproduce them. The fixture service times are 15/30/45 seconds.
+/// This cap supplies 2x the fixture live-signal peak.
 pub const DEFAULT_MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION: u32 = 2;
 
-/// Calibrated cross-run ping-pong cap per work item (or PR revision chain):
-/// consecutive `gatekeeper_events` resolved autonomously (`answered`,
-/// `pushed_back`, `re_briefed`) without an intervening completed run or human
-/// `operator_questions` answer.
-///
-/// Calibration (isolated fixture baseline aligned with
-/// `ORPHAN_REDISPATCH_CHURN_GUARD_CONSECUTIVE_THRESHOLD = 3`): after 2
-/// autonomous bounces without forward progress, the 3rd question fails open
-/// (`passthrough_loop_cap`) so a worker-coordinator loop cannot burn unbounded
-/// attempts and the human sees the question immediately.
+/// Consecutive autonomous-resolution cap: 2x the isolated fixture's one retry
+/// before a completed run resets the sequence. The next question fails open.
 pub const DEFAULT_MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS: u32 = 2;
 
-/// Calibrated rolling hourly storm cap per work item.
-///
-/// Calibration (isolated fixture baseline aligned with
-/// `CHURN_GUARD_THRESHOLD = 3` per 3600s): normal single-item question volume
-/// is 1–2 events per hour; setting the storm cap at 4 events per 3600s leaves
-/// 2× margin above normal bursts while guaranteeing that a runaway retry loop
-/// fails open (`passthrough_rate_limit`) without invoking the LLM.
+/// Hourly storm cap: 2x the isolated fixture peak of two questions/item/hour.
 pub const DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR: u32 = 4;
 
 /// Rolling window (seconds) for [`DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR`].
 pub const GATEKEEPER_STORM_WINDOW_SECS: i64 = 60 * 60;
 
-/// Calibrated queued-state fail-open deadline (seconds from `created_at`).
-///
-/// Calibration: healthy single-turn gatekeeper evaluation takes ~15–45s; a
-/// 180s queued deadline provides 4× headroom for a 4-item burst queued behind
-/// an active turn while still surfacing degraded stalls within 3 minutes.
+/// Queued deadline: four fixture peak service times (4 x 45 = 180 seconds),
+/// allowing a full storm-cap burst to drain serially before fail-open.
 pub const DEFAULT_GATEKEEPER_QUEUED_DEADLINE_SECS: i64 = 180;
 
-/// Calibrated evaluating-state fail-open deadline (seconds from `created_at`).
-///
-/// Calibration: 300s total budget gives >6× headroom above a 45s multi-tool
-/// evaluation turn before atomically promoting the stored question to an open
-/// human card (`passthrough_timeout`).
+/// Evaluating deadline: 255 seconds of buffer above the 45-second fixture
+/// peak (6.67x total). Real model latency must be assessed during acceptance;
+/// this fixture establishes deterministic policy margins, not latency claims.
 pub const DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS: i64 = 300;
 
 /// Cadence (seconds) of `gatekeeper_timeout_sweep`.

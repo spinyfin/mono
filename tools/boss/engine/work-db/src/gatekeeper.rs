@@ -46,10 +46,13 @@ pub enum GatekeeperIngressOutcome {
         operator_question_id: Option<String>,
     },
     /// Non-terminal live signal (`live_blocked` / `effort_escalation`) reached
-    /// the per-execution live-turn cap or found an active event already in
-    /// flight for the item. The attention item pausing auto-nudges is still
+    /// the per-execution live-turn cap. The attention item pausing auto-nudges is still
     /// recorded, and the worker is not dropped.
     LiveSignalCapped,
+    /// The work item no longer exists.
+    TaskMissing,
+    /// An active event already covers this work item.
+    AlreadyActive,
 }
 
 /// Summary of one `gatekeeper_events` row atomically promoted to passthrough.
@@ -374,8 +377,8 @@ fn ingress_cap_passthrough_disposition(
 ///   original_question_json, gatekeeper_event_id)`.
 /// - Unparkable task within caps: inserts `gatekeeper_events(queued,
 ///   unparkable_question)` with the validated question preserved in
-///   `original_payload_json` (no Notifications fallback yet; timeout/fail-open
-///   files the fallback attention if unresolved).
+///   `original_payload_json` and a withdrawn typed question row; timeout/fail-open
+///   files the fallback attention if unresolved.
 /// - Unparkable task at storm cap or loop cap: inserts
 ///   `gatekeeper_events(passthrough, unparkable_question, ...)` so the caller's
 ///   existing unparkable attention fallback fires immediately.
@@ -392,8 +395,8 @@ pub(crate) fn ingress_operator_question_in_tx(
         .validate_for_creation()
         .map_err(anyhow::Error::msg)?;
     let execution = query_execution(conn, execution_id).require("execution", execution_id)?;
-    let Some(task) = query_task(conn, &execution.work_item_id)? else {
-        return Ok(GatekeeperIngressOutcome::LiveSignalCapped);
+    let Some(task) = query_task(conn, &execution.work_item_id)?.filter(|task| task.deleted_at.is_none()) else {
+        return Ok(GatekeeperIngressOutcome::TaskMissing);
     };
     let parkable = super::pr_flow::question_parkable(&task, execution.kind);
     let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -403,6 +406,12 @@ pub(crate) fn ingress_operator_question_in_tx(
     let event_id = next_id("gk");
 
     if !parkable {
+        // Keep the typed answer contract even when the task cannot hold an open card.
+        super::pr_flow::insert_question_with_liveness(conn, execution_id, proposal_id, question, worker, None)?;
+        let question_id: String = conn.query_row(
+            "SELECT id FROM operator_questions WHERE execution_id = ?1 AND proposal_id = ?2 ORDER BY created_at DESC, id DESC LIMIT 1",
+            params![execution_id, proposal_id], |row| row.get(0),
+        )?;
         if let Some(disposition) = cap_disposition {
             let event = GatekeeperEvent::builder()
                 .id(event_id.clone())
@@ -410,6 +419,7 @@ pub(crate) fn ingress_operator_question_in_tx(
                 .product_id(task.product_id.clone())
                 .execution_id(execution_id)
                 .proposal_id(proposal_id)
+                .operator_question_id(question_id.clone())
                 .trigger_kind(GatekeeperTriggerKind::UnparkableQuestion)
                 .original_payload_json(original_payload_json)
                 .task_snapshot_updated_at(task.updated_at.clone())
@@ -420,10 +430,14 @@ pub(crate) fn ingress_operator_question_in_tx(
                 .resolved_at(now)
                 .build();
             insert_gatekeeper_event_row(conn, &event)?;
+            conn.execute(
+                "UPDATE operator_questions SET gatekeeper_event_id = ?2 WHERE id = ?1",
+                params![question_id, event_id],
+            )?;
             return Ok(GatekeeperIngressOutcome::Passthrough {
                 event_id,
                 disposition,
-                operator_question_id: None,
+                operator_question_id: Some(question_id),
             });
         }
 
@@ -434,6 +448,7 @@ pub(crate) fn ingress_operator_question_in_tx(
             .product_id(task.product_id.clone())
             .execution_id(execution_id)
             .proposal_id(proposal_id)
+            .operator_question_id(question_id.clone())
             .trigger_kind(GatekeeperTriggerKind::UnparkableQuestion)
             .original_payload_json(original_payload_json)
             .task_snapshot_updated_at(task.updated_at.clone())
@@ -442,9 +457,13 @@ pub(crate) fn ingress_operator_question_in_tx(
             .created_at(now)
             .build();
         insert_gatekeeper_event_row(conn, &event)?;
+        conn.execute(
+            "UPDATE operator_questions SET gatekeeper_event_id = ?2 WHERE id = ?1",
+            params![question_id, event_id],
+        )?;
         return Ok(GatekeeperIngressOutcome::Queued {
             event_id,
-            operator_question_id: None,
+            operator_question_id: Some(question_id),
         });
     }
 
@@ -554,7 +573,7 @@ pub(crate) fn ingress_declared_blocked_in_tx(
     diagnostic: &str,
 ) -> Result<GatekeeperIngressOutcome> {
     let Some(task) = query_task(conn, work_item_id)?.filter(|t| t.deleted_at.is_none()) else {
-        return Ok(GatekeeperIngressOutcome::LiveSignalCapped);
+        return Ok(GatekeeperIngressOutcome::TaskMissing);
     };
     let proposal_id: Option<String> = conn
         .query_row(
@@ -638,7 +657,7 @@ pub(crate) fn ingress_live_signal_in_tx(
     );
     let execution = query_execution(conn, execution_id).require("execution", execution_id)?;
     let Some(task) = query_task(conn, &execution.work_item_id)?.filter(|t| t.deleted_at.is_none()) else {
-        return Ok(GatekeeperIngressOutcome::LiveSignalCapped);
+        return Ok(GatekeeperIngressOutcome::TaskMissing);
     };
 
     let live_turns = live_gatekeeper_turns_for_execution_in_tx(conn, execution_id)?;
@@ -655,7 +674,7 @@ pub(crate) fn ingress_live_signal_in_tx(
         |row| row.get(0),
     )?;
     if has_active {
-        return Ok(GatekeeperIngressOutcome::LiveSignalCapped);
+        return Ok(GatekeeperIngressOutcome::AlreadyActive);
     }
 
     let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -824,10 +843,27 @@ fn promote_gatekeeper_event_passthrough_in_tx(
             stage_task_board_change(pending, tx, &event.work_item_id)?;
         }
         GatekeeperTriggerKind::UnparkableQuestion => {
+            let stored_json: Option<String> = if let Some(id) = &event.operator_question_id {
+                tx.query_row(
+                    "SELECT COALESCE(original_question_json, question_json) FROM operator_questions WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            let question = if let Some(json) = stored_json {
+                Some(serde_json::from_str::<OperatorQuestion>(&json)?)
+            } else {
+                // Events written before typed unparkable rows were retained still fail open.
+                serde_json::from_str::<serde_json::Value>(&event.original_payload_json)
+                    .ok()
+                    .and_then(|payload| payload.get("question").cloned())
+                    .and_then(|value| serde_json::from_value::<OperatorQuestion>(value).ok())
+            };
             if let Some(task) = query_task(tx, &event.work_item_id)?.filter(|t| t.deleted_at.is_none())
-                && let Ok(payload) = serde_json::from_str::<serde_json::Value>(&event.original_payload_json)
-                && let Some(q_val) = payload.get("question")
-                && let Ok(question) = serde_json::from_value::<OperatorQuestion>(q_val.clone())
+                && let Some(question) = question
             {
                 question_attention = Some(crate::attentions::worker_questions::create_in_tx(
                     tx,
@@ -1017,8 +1053,7 @@ impl WorkDb {
         Ok(Some(updated))
     }
 
-    /// Record a terminal resolution on an active gatekeeper event (used by
-    /// tests and the upcoming `ResolveGatekeeperEvent` RPC).
+    /// Record a terminal resolution on an active gatekeeper event.
     pub fn mark_gatekeeper_event_resolved(
         &self,
         event_id: &str,

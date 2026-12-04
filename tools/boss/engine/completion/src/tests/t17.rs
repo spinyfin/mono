@@ -706,3 +706,127 @@ async fn background_coordinator_routes_bare_declared_blocked_and_stop_signals_in
         boss_protocol::GatekeeperTriggerKind::DeclaredBlocked
     );
 }
+
+#[tokio::test]
+async fn question_completion_preserves_flag_off_cap_and_timeout_paths() {
+    for (enabled, capped, unparkable) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, product_id, chore_id, execution_id) = fixture(workspace.path());
+        let flags = flags_on(workspace.path());
+        flags.set("background_coordinator", enabled).unwrap();
+        if unparkable {
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+                    rusqlite::params![chore_id, OWN_PR],
+                )
+                .unwrap();
+        }
+        if capped {
+            for n in 0..boss_protocol::DEFAULT_MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS {
+                db.connect().unwrap().execute(
+                    "INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, trigger_kind, original_payload_json, task_snapshot_updated_at, task_description_sha256, state, disposition, created_at, resolved_at) VALUES (?1, ?2, ?3, ?4, 'operator_question', '{}', '1', 'sha', 'resolved', 'answered', ?5, ?5)",
+                    rusqlite::params![format!("gk_prior_{n}"), chore_id, product_id, execution_id, (n + 1).to_string()],
+                ).unwrap();
+            }
+        }
+        let question = boss_protocol::OperatorQuestion {
+            text: "Approve changing the configuration default?".into(),
+            answer_type: boss_protocol::OperatorAnswerType::YesNo,
+            explanation: "Context:\nThe default needs a decision.\nYes:\nChange the default.\nNo:\nKeep the current default.\nRecommendation:\nI recommend Yes because the new default handles the fixture.".into(),
+        };
+        let payload =
+            serde_json::json!({ "outcome": "blocked", "summary": "Configuration decision", "question": question });
+        let applied = db
+            .submit_worker_proposal_with_apply_flags(
+                crate::work::SubmitWorkerProposalInput {
+                    execution_id: &execution_id,
+                    work_item_id: &chore_id,
+                    kind: boss_protocol::ProposalKind::RunDone,
+                    payload_json: &payload.to_string(),
+                    idempotency_key: "question",
+                },
+                crate::work::ProposalApplyFlags {
+                    pr_created_proposals_seam: false,
+                    background_coordinator: enabled,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied.proposal.state, boss_protocol::ProposalState::Applied);
+        let TestHarness { handler, publisher, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+        let handler = handler.with_feature_flags(flags);
+        let outcome = handler
+            .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Blocked)
+            .await;
+        assert!(
+            matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }),
+            "{outcome:?}"
+        );
+        assert!(!db.get_execution(&execution_id).unwrap().status.is_live());
+        let stored = db.list_operator_questions(&chore_id).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].question.text, question.text);
+        assert_eq!(stored[0].question.answer_type, question.answer_type);
+        assert_eq!(stored[0].question.explanation, question.explanation);
+        let waiting = enabled && !capped;
+        if waiting {
+            let event = db.get_active_gatekeeper_event_for_item(&chore_id).unwrap().unwrap();
+            if !unparkable {
+                assert_eq!(
+                    task_row(&db, &chore_id).blocked_reason.as_deref(),
+                    Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
+                );
+                assert!(task_row(&db, &chore_id).operator_question.is_none());
+            }
+            let created: i64 = event.created_at.parse().unwrap();
+            let promoted = db.promote_overdue_gatekeeper_events(created + 180, 180, 300).unwrap();
+            assert_eq!(promoted.len(), 1);
+            assert_eq!(
+                promoted[0].disposition,
+                boss_protocol::GatekeeperDisposition::PassthroughTimeout
+            );
+            if unparkable {
+                assert!(promoted[0].question_attention.is_some());
+            }
+        }
+        if unparkable {
+            assert_eq!(task_row(&db, &chore_id).status, boss_protocol::TaskStatus::InReview);
+            let count: i64 = db
+                .connect()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM attention_groups WHERE grouping_key = ?1",
+                    [format!("worker_question|{execution_id}")],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+            if capped {
+                assert!(
+                    publisher
+                        .typed_events
+                        .lock()
+                        .await
+                        .iter()
+                        .any(|(_, event)| matches!(event, boss_protocol::FrontendEvent::AttentionCreated { .. }))
+                );
+            }
+        } else {
+            let task = task_row(&db, &chore_id);
+            assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+            assert_eq!(task.operator_question.unwrap().text, question.text);
+            assert!(
+                !publisher.events.lock().await.is_empty(),
+                "completion must publish the terminal transition"
+            );
+        }
+    }
+}

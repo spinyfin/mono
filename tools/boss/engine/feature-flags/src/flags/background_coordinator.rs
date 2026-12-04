@@ -13,7 +13,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     description: "Route worker questions, bare declared-blocked runs, and live worker_blocked / \
          effort_escalation signals through the unattended background coordinator gatekeeper before \
          showing human question cards on Kanban Needs Attention. DEFAULT OFF: ships inert until \
-         end-to-end acceptance completes and the repo owner enables it. Kill switch: set false to \
+         end-to-end acceptance completes and the flag is enabled. Kill switch: set false to \
          immediately fail open any active pending_gatekeeper questions to open human cards and \
          restore direct worker-to-human question routing.",
     category: "coordinator",

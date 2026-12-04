@@ -536,6 +536,7 @@ fn shareable_open_candidates(conn: &Connection, asking_task: &Task) -> Result<Ve
          FROM operator_questions oq
          JOIN tasks t ON t.id = oq.work_item_id
          WHERE oq.status = 'open'
+           AND oq.complete_item_on_yes = 0
            AND oq.work_item_id <> ?1
            AND oq.conflict_resolution_id IS NULL
            AND NOT EXISTS (
@@ -832,7 +833,9 @@ pub(super) fn apply_item_answer_in_tx(
             )?;
             effect.prerequisite_work_item_id = Some(linked.id);
         }
-        (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo) if question.complete_item_on_yes => {
+        (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo)
+            if question.complete_item_on_yes && ctx.is_canonical =>
+        {
             // Coordinator-raised external-action card on a prerequisite chore:
             // confirming completes the chore and cascades dependent unblock
             // without spawning a no-op worker.
