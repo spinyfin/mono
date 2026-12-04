@@ -524,8 +524,9 @@ struct AutomationPauseToolbarButton: View {
                 Text(AutomationPauseControl.caption(isPaused: isPaused))
                     .font(.caption.weight(.semibold))
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .frame(minHeight: 24)
             .background(labelBackground)
             .foregroundStyle(isPaused ? Color.white : Color.secondary)
             .overlay(labelOverlay)
@@ -583,7 +584,6 @@ struct ToolbarCountBadge: View {
             .padding(.horizontal, 4)
             .padding(.vertical, 1)
             .background(Capsule().fill(fill))
-            .offset(x: 9, y: -7)
             .fixedSize()
     }
 }
@@ -595,12 +595,17 @@ struct NotificationsToolbarButton: View {
     private var count: Int { model.openAttentionGroupCount }
 
     var body: some View {
+        let badge = BackgroundWorkToolbarChrome.badgeText(count: count)
         Button {
             openWindow(id: "attentions")
         } label: {
             Image(systemName: count > 0 ? "bell.badge" : "bell")
+                .padding(.top, badge != nil ? 4 : 0)
+                .padding(.bottom, badge != nil ? 4 : 0)
+                .padding(.trailing, badge != nil ? 16 : 0)
+                .frame(minHeight: 24)
                 .overlay(alignment: .topTrailing) {
-                    if let badge = BackgroundWorkToolbarChrome.badgeText(count: count) {
+                    if let badge {
                         ToolbarCountBadge(text: badge, fill: Color.red)
                     }
                 }
