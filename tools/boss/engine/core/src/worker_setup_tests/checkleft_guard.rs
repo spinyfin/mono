@@ -59,6 +59,44 @@ fn reviewer_and_triage_workers_omit_checkleft_push_guard() {
 }
 
 #[test]
+fn standard_worker_omits_checkleft_push_guard_only_when_skip_option_set() {
+    let input = sample_input();
+    let control: serde_json::Value = serde_json::from_str(&render_settings_json_with_options(
+        &input,
+        &ClaudeDriver,
+        &crate::driver::LaunchOptions::default(),
+    ))
+    .unwrap();
+    assert!(
+        checkleft_push_guard_command(&control).is_some(),
+        "default/control launch options must arm the checkleft push guard",
+    );
+
+    let treated: serde_json::Value = serde_json::from_str(&render_settings_json_with_options(
+        &input,
+        &ClaudeDriver,
+        &crate::driver::LaunchOptions {
+            skip_prepush_checkleft_gate: true,
+            ..crate::driver::LaunchOptions::default()
+        },
+    ))
+    .unwrap();
+    assert!(
+        checkleft_push_guard_command(&treated).is_none(),
+        "skip_prepush_checkleft_gate must omit the checkleft push guard",
+    );
+    // Other PreToolUse safety guards (e.g. path guard) must remain armed.
+    let pre_tool_use = treated["hooks"]["PreToolUse"].as_array().unwrap();
+    assert!(
+        pre_tool_use
+            .iter()
+            .filter_map(|e| e["hooks"][0]["command"].as_str())
+            .any(|c| c.contains(PATH_GUARD_SCRIPT_NAME)),
+        "omitting the checkleft push guard must leave the path guard armed",
+    );
+}
+
+#[test]
 fn remote_workers_omit_checkleft_push_guard() {
     // Remote SSH workers skip the push guard: the gate script is never
     // shipped to the remote host (same reason the path guard is dropped).

@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 use super::support::ENV_MUTEX;
-use crate::app::checkleft_gate::{resolve_checkleft_bin, resolve_checkleft_bin_with_env, run_checkleft_gate_impl};
+use crate::app::checkleft_gate::{
+    SKIP_CHECKLEFT_GATE_ENV, SKIP_CHECKLEFT_GATE_VALUE, resolve_checkleft_bin, resolve_checkleft_bin_with_env,
+    run_checkleft_gate, run_checkleft_gate_impl, run_checkleft_gate_with_mode, should_skip_checkleft_gate_from_env,
+};
 use crate::app::errors::CubeError;
 
 /// Run a freshly written script through `/bin/sh`.
@@ -434,5 +437,112 @@ fn checkleft_gate_env_override_wins_over_a_present_repobin() {
     assert!(
         !argv_out.exists(),
         "repobin must never be invoked once CUBE_CHECKLEFT_BIN is set",
+    );
+}
+
+#[test]
+fn checkleft_gate_enforced_by_default_and_fails_closed_on_invalid_skip_mode() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // Absent, empty, truthy-looking, case-mismatched, padded, and non-UTF-8
+    // values must all fail closed (never skip the gate).
+    assert!(!should_skip_checkleft_gate_from_env(None));
+    for bogus in [
+        "",
+        "0",
+        "1",
+        "true",
+        "yes",
+        "skip",
+        "CI_AS_CHECKLEFT",
+        "ci_as_checkleft ",
+        " ci_as_checkleft",
+    ] {
+        assert!(
+            !should_skip_checkleft_gate_from_env(Some(OsStr::new(bogus))),
+            "bogus value {bogus:?} must fail closed",
+        );
+    }
+    let non_utf8 = OsStr::from_bytes(b"ci_as_checkleft\xff");
+    assert!(
+        !should_skip_checkleft_gate_from_env(Some(non_utf8)),
+        "non-UTF-8 value must fail closed",
+    );
+    assert!(should_skip_checkleft_gate_from_env(Some(OsStr::new(
+        SKIP_CHECKLEFT_GATE_VALUE
+    ))));
+
+    // Verify end-to-end enforcement when mode is absent or bogus.
+    let dir = TempDir::new().unwrap();
+    write_fake_checkleft(dir.path(), 1, "error[lint]: must block");
+    let checkleft = through_sh(Some(vec![dir.path().join("bin").join("checkleft")]));
+
+    for mode in [None, Some(OsStr::new("")), Some(OsStr::new("1")), Some(non_utf8)] {
+        let err = run_checkleft_gate_with_mode(dir.path(), mode, None, |_| checkleft.clone())
+            .expect_err("gate must fail closed and block when treatment mode is absent or invalid");
+        let CubeError::InvalidArgument(msg) = err else {
+            panic!("expected InvalidArgument, got {err:?}");
+        };
+        assert!(msg.contains("error[lint]"), "expected checkleft findings: {msg}");
+    }
+}
+
+#[test]
+fn checkleft_gate_skipped_only_with_exact_treatment_mode_without_resolving_binary() {
+    use std::ffi::OsStr;
+
+    let dir = TempDir::new().unwrap();
+    let result = run_checkleft_gate_with_mode(dir.path(), Some(OsStr::new(SKIP_CHECKLEFT_GATE_VALUE)), None, |_| {
+        panic!("skipping the gate must not probe or resolve a checkleft binary")
+    });
+    assert!(
+        result.is_ok(),
+        "gate must skip cleanly when exact treatment mode is passed: {result:?}",
+    );
+}
+
+#[test]
+fn checkleft_gate_reads_process_env_var_fail_closed() {
+    let dir = TempDir::new().unwrap();
+    write_fake_checkleft(dir.path(), 1, "error[lint]: blocked from env");
+    let checkleft_bin = dir.path().join("bin").join("checkleft");
+
+    let _lock = ENV_MUTEX.lock().unwrap();
+    let orig_bin = std::env::var_os("CUBE_CHECKLEFT_BIN");
+    let orig_skip = std::env::var_os(SKIP_CHECKLEFT_GATE_ENV);
+
+    unsafe {
+        std::env::set_var("CUBE_CHECKLEFT_BIN", &checkleft_bin);
+        std::env::remove_var(SKIP_CHECKLEFT_GATE_ENV);
+    }
+    let default_res = run_checkleft_gate(dir.path(), None);
+
+    unsafe {
+        std::env::set_var(SKIP_CHECKLEFT_GATE_ENV, "1");
+    }
+    let bogus_res = run_checkleft_gate(dir.path(), None);
+
+    unsafe {
+        std::env::set_var(SKIP_CHECKLEFT_GATE_ENV, SKIP_CHECKLEFT_GATE_VALUE);
+    }
+    let treated_res = run_checkleft_gate(dir.path(), None);
+
+    unsafe {
+        match &orig_bin {
+            Some(v) => std::env::set_var("CUBE_CHECKLEFT_BIN", v),
+            None => std::env::remove_var("CUBE_CHECKLEFT_BIN"),
+        }
+        match &orig_skip {
+            Some(v) => std::env::set_var(SKIP_CHECKLEFT_GATE_ENV, v),
+            None => std::env::remove_var(SKIP_CHECKLEFT_GATE_ENV),
+        }
+    }
+
+    assert!(default_res.is_err(), "unset env var must enforce gate");
+    assert!(bogus_res.is_err(), "invalid env var must fail closed and enforce gate");
+    assert!(
+        treated_res.is_ok(),
+        "exact treatment env var must skip gate: {treated_res:?}",
     );
 }

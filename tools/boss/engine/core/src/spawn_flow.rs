@@ -145,6 +145,9 @@ const WORKER_EXTRA_ENV_ALLOWLIST: &[&str] = &[
     boss_engine_worker_bin::WORKER_BIN_DIR_ENV,
     "CUBE_LEASE_ID",
     "CUBE_REPO",
+    // Set only on treated `ci_as_checkleft` worker runs so cube skips its
+    // pre-push checkleft gate for that run only (CI enforces checkleft).
+    crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV,
 ];
 
 /// Value forced into `EDITOR`/`VISUAL`/`GIT_EDITOR`/`JJ_EDITOR` for

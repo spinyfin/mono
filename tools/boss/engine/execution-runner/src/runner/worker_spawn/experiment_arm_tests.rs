@@ -1412,7 +1412,6 @@ async fn ci_as_build_ships_off_and_is_held_behind_the_other_worker_prompt_experi
     let all = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     assert_eq!(all.get(CI_AS_BUILD_EXPERIMENT), Some(ExperimentArm::Treatment));
 }
-
 #[tokio::test]
 async fn treated_reviewer_records_worker_kind_exclusion() {
     let workspace = tempfile::tempdir().unwrap();
@@ -1813,4 +1812,113 @@ async fn treated_standard_worker_prompt_view_contains_inserted_directive_and_app
         &control_view.launch.expect("control summary").applications[TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT];
     assert!(!control_outcome.applied);
     assert_eq!(control_outcome.reason.as_deref(), Some("control"));
+}
+
+const CI_AS_CHECKLEFT_HEADING: &str = "## CI is your checkleft gate";
+
+#[tokio::test]
+async fn ci_as_checkleft_reaches_the_prompt_only_when_treated_in_an_eligible_repo() {
+    let key = crate::feature_flags::flags::ci_as_checkleft::KEY;
+
+    let eligible = tempfile::tempdir().unwrap();
+    std::fs::write(eligible.path().join("MODULE.bazel"), "").unwrap();
+    std::fs::create_dir(eligible.path().join(".buildkite")).unwrap();
+    std::fs::write(eligible.path().join("CHECKS.yaml"), "checks: []\n").unwrap();
+
+    let no_checks = tempfile::tempdir().unwrap();
+    std::fs::write(no_checks.path().join("MODULE.bazel"), "").unwrap();
+    std::fs::create_dir(no_checks.path().join(".buildkite")).unwrap();
+
+    let untreated = compose_ci_as_build(None, eligible.path()).await;
+    assert_eq!(untreated.prompt_text.matches(CI_AS_CHECKLEFT_HEADING).count(), 0);
+
+    let mut treated_arms = ExperimentArmSet::new();
+    treated_arms.insert(key, ExperimentArm::Treatment);
+    let treated = compose_ci_as_build(Some(treated_arms.clone()), eligible.path()).await;
+    assert_eq!(treated.prompt_text.matches(CI_AS_CHECKLEFT_HEADING).count(), 1);
+    assert_eq!(
+        treated.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"ci_as_checkleft":"treatment"}"#)
+    );
+    assert_eq!(
+        treated.applications.get(key),
+        Some(&crate::work::TreatmentApplication::Applied)
+    );
+
+    // Treated, but repo has no CHECKS.yaml/CHECKS.toml: prompt is control.
+    let ineligible = compose_ci_as_build(Some(treated_arms), no_checks.path()).await;
+    assert_eq!(ineligible.prompt_text.matches(CI_AS_CHECKLEFT_HEADING).count(), 0);
+    assert_eq!(
+        ineligible.applications.get(key),
+        Some(&crate::work::TreatmentApplication::NotApplied(
+            "worker_kind_or_repository".into()
+        ))
+    );
+
+    for (arm, recorded) in [
+        (ExperimentArm::Control, r#"{"ci_as_checkleft":"control"}"#),
+        (ExperimentArm::Stopped, r#"{"ci_as_checkleft":"stopped"}"#),
+    ] {
+        let mut arms = ExperimentArmSet::new();
+        arms.insert(key, arm);
+        let composed = compose_ci_as_build(Some(arms), eligible.path()).await;
+        assert_eq!(composed.prompt_text, untreated.prompt_text, "{arm:?}");
+        assert_eq!(
+            composed.spawn_config.experiment_arms.as_deref(),
+            Some(recorded),
+            "{arm:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ci_as_checkleft_ships_off_and_is_held_behind_other_worker_prompt_experiments() {
+    use crate::feature_flags::{
+        BLOCKING_WAITS_EXPERIMENT, CI_AS_BUILD_EXPERIMENT, CI_FIX_DETAILED_BRIEF_EXPERIMENT, FeatureFlagsStore,
+        TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
+    };
+    use crate::runner::experiment_arms::resolve_launch_experiment_arms;
+    use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
+    use crate::work::experiment_bucket;
+
+    let key = crate::feature_flags::flags::ci_as_checkleft::KEY;
+    let split_flag = crate::feature_flags::flags::ci_as_checkleft::AB_SPLIT_FLAG;
+
+    let (_db_dir, db) = open_db();
+    let flags_dir = tempfile::tempdir().unwrap();
+    let flags = FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml"));
+    flags.load().unwrap();
+    let product = create_product(&db);
+    let task = create_test_chore(&db, product, "ci as checkleft split");
+    let execution = create_ready_chore_execution(&db, &task.id);
+
+    flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
+    assert!(resolve_launch_experiment_arms(&flags, &db, &execution, "claude").is_empty());
+
+    // Cannot run at the same time as any earlier worker-prompt experiment,
+    // including ci_as_build.
+    for holder in [
+        BLOCKING_WAITS_EXPERIMENT,
+        TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+        CI_AS_BUILD_EXPERIMENT,
+        CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+    ] {
+        flags.set(holder, true).unwrap();
+        flags.set(key, true).unwrap();
+        let held = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
+        assert_eq!(held.get(key), None, "{holder} must hold {key}");
+        flags.set(holder, false).unwrap();
+    }
+
+    let split = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
+    let expected = if experiment_bucket(&task.id, key) < 50 {
+        ExperimentArm::Treatment
+    } else {
+        ExperimentArm::Control
+    };
+    assert_eq!(split.get(key), Some(expected));
+
+    flags.set(split_flag, false).unwrap();
+    let all = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
+    assert_eq!(all.get(key), Some(ExperimentArm::Treatment));
 }

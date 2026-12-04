@@ -1305,8 +1305,14 @@ impl AgentDriver for ClaudeDriver {
     /// Names "claude hooks" as the observability mechanism and is distinct
     /// from the driver-agnostic body that follows it.
     fn agent_rules_preamble(&self, checkleft_pinned: bool) -> String {
-        CLAUDE_AGENT_RULES_PREAMBLE_TEMPLATE
-            .replace("{checkleft}", crate::checkleft_preamble_sentence(checkleft_pinned))
+        self.agent_rules_preamble_with_options(checkleft_pinned, &LaunchOptions::default())
+    }
+
+    fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
+        CLAUDE_AGENT_RULES_PREAMBLE_TEMPLATE.replace(
+            "{checkleft}",
+            crate::checkleft_preamble_sentence_for_options(checkleft_pinned, options.skip_prepush_checkleft_gate),
+        )
     }
 
     fn transcript_path_for_session(&self, raw: &serde_json::Value) -> Option<String> {

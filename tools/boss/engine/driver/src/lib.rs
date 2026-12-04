@@ -1981,6 +1981,13 @@ pub struct LaunchOptions {
     /// (see `worker_launch_options` in `runner/pane_spawn.rs` and
     /// `driver_has_worker_instruction_channel` in `runner/prompt/tool_use.rs`).
     pub worker_output_directive: Option<&'static str>,
+    /// Skip the local pre-push checkleft gate (`ci_as_checkleft` experiment):
+    /// omit the PreToolUse checkleft push guard, update the generated agent
+    /// rules preamble so it does not require pre-push `checkleft run`, and
+    /// export [`CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV`] on the worker so cube's
+    /// push path skips the gate for this run only. `false` (the default) keeps
+    /// every pre-push checkleft gate enforced.
+    pub skip_prepush_checkleft_gate: bool,
 }
 
 /// Driver-neutral inputs for the [`Capability::Spawn`] capability. Every
@@ -2845,6 +2852,17 @@ macro_rules! agent_rules_preamble {
     };
 }
 
+/// Environment variable set on treated `ci_as_checkleft` worker runs to tell
+/// `cube`'s push path to skip its pre-push checkleft gate for that run only.
+/// Kept in lockstep with `SKIP_CHECKLEFT_GATE_ENV` in
+/// `tools/cube/src/app/checkleft_gate.rs`.
+pub const CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV: &str = "CUBE_SKIP_PREPUSH_CHECKLEFT_GATE";
+
+/// Exact token value exported under [`CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV`]
+/// for treated `ci_as_checkleft` runs. Kept in lockstep with
+/// `SKIP_CHECKLEFT_GATE_VALUE` in `tools/cube/src/app/checkleft_gate.rs`.
+pub const CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE: &str = "ci_as_checkleft";
+
 /// Source of the deterministic pre-push checkleft gate (PreToolUse hook).
 pub const CHECKLEFT_PUSH_GUARD_SCRIPT: &str = include_str!("checkleft_push_guard.py");
 
@@ -2862,6 +2880,33 @@ pub fn checkleft_preamble_sentence(checkleft_pinned: bool) -> &'static str {
          entry point with no flags (whatever `checkleft` resolves to on PATH here); use\n\
          its all-checks mode only in CI, when modifying checkleft itself, or with a\n\
          strong stated justification."
+    }
+}
+
+/// [`checkleft_preamble_sentence`] with the `ci_as_checkleft` option applied.
+/// When `skip_prepush_checkleft_gate` is `false`, returns the control sentence
+/// byte-for-byte. When `true`, instructs the worker not to run a pre-push
+/// `checkleft run` (CI enforces checkleft on every push; individual checks may
+/// still be run locally while fixing a specific lint failure).
+pub fn checkleft_preamble_sentence_for_options(
+    checkleft_pinned: bool,
+    skip_prepush_checkleft_gate: bool,
+) -> &'static str {
+    if !skip_prepush_checkleft_gate {
+        return checkleft_preamble_sentence(checkleft_pinned);
+    }
+    if checkleft_pinned {
+        "Do NOT run a pre-push `bin/checkleft run` before pushing: CI runs checkleft\n\
+         on every push for this run. Wait for CI after pushing and fix any checkleft\n\
+         failures in the same session; you may still run individual checks locally\n\
+         while fixing a specific lint failure (use `bin/checkleft --all` only when\n\
+         modifying checkleft itself or with a strong stated justification)."
+    } else {
+        "Do NOT run a pre-push `checkleft run` before pushing: CI runs checkleft on\n\
+         every push for this run. Wait for CI after pushing and fix any checkleft\n\
+         failures in the same session; you may still run individual checks locally\n\
+         while fixing a specific lint failure (use its all-checks mode only when\n\
+         modifying checkleft itself or with a strong stated justification)."
     }
 }
 

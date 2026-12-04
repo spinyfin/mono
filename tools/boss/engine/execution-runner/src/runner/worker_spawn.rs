@@ -1237,6 +1237,7 @@ pub async fn compose_worker_spawn(
     let terse_worker_output =
         experiment_arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT);
     let ci_as_build = experiment_arms.is_treated(crate::feature_flags::CI_AS_BUILD_EXPERIMENT);
+    let ci_as_checkleft = experiment_arms.is_treated(crate::feature_flags::flags::ci_as_checkleft::KEY);
     let ci_fix_standard_tier = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
     let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
@@ -1809,6 +1810,7 @@ pub async fn compose_worker_spawn(
                 .maybe_bazel_workspace(bazel_workspace)
                 .remote_workspace(remote_workspace)
                 .ci_as_build(ci_as_build)
+                .ci_as_checkleft(ci_as_checkleft)
                 .ci_fix_detailed_brief(ci_fix_detailed_brief)
                 .build(),
             &mut applications,

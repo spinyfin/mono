@@ -303,6 +303,16 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Outcome so far:** none.
 - **Decision:** none. Compare median time to ready (first poll that saw the PR ready for review) and tokens per merged family per arm, within one driver only.
 
+<a id="ci_as_checkleft"></a>
+
+### `ci_as_checkleft`
+
+- **Lane:** `worker_prompt` (registered after `blocking_waits`, `terse_worker_output_instructions`, `ci_as_build`, and `ci_fix_detailed_brief`, so it is held while any of them is on and cannot run concurrently with `ci_as_build`).
+- **What it is:** in local repositories with Buildkite CI and `CHECKS.yaml`/`CHECKS.toml`, treated Standard workers skip the pre-push `checkleft run` gate (cube push gate, PreToolUse push guard, and rules/prompt requirements) and wait on CI in the same run, treating CI's checkleft findings like local lint output until green. See [`token-experiments.md`](token-experiments.md#ci_as_checkleft).
+- **Status:** registered, `off` (ships inert). The owner switches `ci_as_checkleft` on to start a split.
+- **Outcome so far:** none.
+- **Decision:** none. Compare median time to ready (first poll that saw the PR ready for review) and tokens per merged family per arm, within one driver only.
+
 ## Not yet registered
 
 ### Open pull requests

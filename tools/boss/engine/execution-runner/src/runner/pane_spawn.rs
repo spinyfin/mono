@@ -404,6 +404,34 @@ fn worker_launch_options(
     worker_launch_options_in(crate::driver::DriverRegistry::shared(), driver, standard_worker, arms)
 }
 
+fn worker_launch_options_for_run(
+    driver: &str,
+    kind: &ExecutionKind,
+    workspace_path: &Path,
+    arms: &crate::feature_flags::ExperimentArmSet,
+) -> crate::driver::LaunchOptions {
+    let standard_worker = matches!(
+        crate::worker_setup::worker_kind_for_execution(kind),
+        crate::worker_setup::WorkerKind::Standard
+    );
+    let mut options = worker_launch_options(driver, standard_worker, arms);
+    options.skip_prepush_checkleft_gate = super::prompt::ci_as_checkleft::active(arms, kind, workspace_path, false);
+    options
+}
+
+/// Apply the per-run cube checkleft-gate env directive to `plan_env`.
+/// Treated runs export the exact opt-out token; control and other runs leave
+/// the launch line byte-for-byte unchanged (`spawn_flow`'s strict worker env
+/// allowlist never inherits `CUBE_SKIP_PREPUSH_CHECKLEFT_GATE` from the host).
+fn apply_checkleft_gate_env(plan_env: &mut Vec<crate::driver::EnvDirective>, skip_prepush_checkleft_gate: bool) {
+    if skip_prepush_checkleft_gate {
+        plan_env.push(crate::driver::EnvDirective::Set(
+            crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV.to_owned(),
+            crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE.to_owned(),
+        ));
+    }
+}
+
 fn worker_launch_options_in(
     registry: &crate::driver::DriverRegistry,
     driver: &str,
@@ -421,6 +449,7 @@ fn worker_launch_options_in(
             && super::prompt::driver_has_worker_instruction_channel_in(registry, driver)
             && arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT))
         .then_some(super::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE),
+        skip_prepush_checkleft_gate: false,
     }
 }
 
@@ -665,6 +694,115 @@ mod launch_options_tests {
                 assert!(treated.contains(&format!("'{directive}'")), "{driver}: {treated}");
             }
         }
+    }
+
+    #[test]
+    fn ci_as_checkleft_sets_launch_option_and_env_only_for_eligible_treated_standard_runs() {
+        use super::{apply_checkleft_gate_env, worker_launch_options_for_run};
+        use crate::driver::{
+            CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV, CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE, EnvDirective,
+        };
+        use boss_protocol::ExecutionKind;
+
+        let eligible_yaml = tempfile::tempdir().unwrap();
+        std::fs::create_dir(eligible_yaml.path().join(".buildkite")).unwrap();
+        std::fs::write(eligible_yaml.path().join("CHECKS.yaml"), "checks: []\n").unwrap();
+
+        let eligible_toml = tempfile::tempdir().unwrap();
+        std::fs::create_dir(eligible_toml.path().join(".buildkite")).unwrap();
+        std::fs::write(eligible_toml.path().join("CHECKS.toml"), "checks = []\n").unwrap();
+
+        let no_buildkite = tempfile::tempdir().unwrap();
+        std::fs::write(no_buildkite.path().join("CHECKS.yaml"), "checks: []\n").unwrap();
+
+        let no_checks = tempfile::tempdir().unwrap();
+        std::fs::create_dir(no_checks.path().join(".buildkite")).unwrap();
+
+        let key = crate::feature_flags::flags::ci_as_checkleft::KEY;
+        let treated = arms_for(key, ExperimentArm::Treatment);
+
+        for driver in ["claude", "codex", "grok", "agy"] {
+            for dir in [eligible_yaml.path(), eligible_toml.path()] {
+                for kind in [
+                    ExecutionKind::TaskImplementation,
+                    ExecutionKind::ChoreImplementation,
+                    ExecutionKind::RevisionImplementation,
+                    ExecutionKind::ConflictResolution,
+                    ExecutionKind::ProjectDesign,
+                    ExecutionKind::InvestigationImplementation,
+                ] {
+                    assert!(
+                        worker_launch_options_for_run(driver, &kind, dir, &treated).skip_prepush_checkleft_gate,
+                        "{driver} {kind:?} in eligible repo must skip pre-push checkleft gate",
+                    );
+                }
+            }
+        }
+
+        // Control, stopped, not_applicable, and unrecorded arms fail closed.
+        for arm in [
+            ExperimentArm::Control,
+            ExperimentArm::Stopped,
+            ExperimentArm::NotApplicable,
+        ] {
+            assert!(
+                !worker_launch_options_for_run(
+                    "claude",
+                    &ExecutionKind::ChoreImplementation,
+                    eligible_yaml.path(),
+                    &arms_for(key, arm)
+                )
+                .skip_prepush_checkleft_gate,
+                "{arm:?} must keep pre-push checkleft gate enforced",
+            );
+        }
+        assert!(
+            !worker_launch_options_for_run(
+                "claude",
+                &ExecutionKind::ChoreImplementation,
+                eligible_yaml.path(),
+                &ExperimentArmSet::new()
+            )
+            .skip_prepush_checkleft_gate
+        );
+
+        // Ineligible workspaces fail closed.
+        for ineligible in [no_buildkite.path(), no_checks.path()] {
+            assert!(
+                !worker_launch_options_for_run("claude", &ExecutionKind::ChoreImplementation, ineligible, &treated)
+                    .skip_prepush_checkleft_gate
+            );
+        }
+
+        // Non-Standard kinds and legacy CiRemediation fail closed.
+        for kind in [
+            ExecutionKind::PrReview,
+            ExecutionKind::AutomationTriage,
+            ExecutionKind::AnswerAgent,
+            ExecutionKind::PrReviewGuide,
+            ExecutionKind::Progression,
+            ExecutionKind::CiRemediation,
+        ] {
+            assert!(
+                !worker_launch_options_for_run("claude", &kind, eligible_yaml.path(), &treated)
+                    .skip_prepush_checkleft_gate,
+                "{kind:?} must never skip pre-push checkleft gate",
+            );
+        }
+
+        // Env directive sets exact token on treatment and leaves control untouched.
+        let mut treated_env = Vec::new();
+        apply_checkleft_gate_env(&mut treated_env, true);
+        assert_eq!(
+            treated_env,
+            vec![EnvDirective::Set(
+                CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV.to_owned(),
+                CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE.to_owned(),
+            )]
+        );
+        let mut control_env = Vec::new();
+        apply_checkleft_gate_env(&mut control_env, false);
+        assert!(control_env.is_empty());
     }
 }
 
@@ -1459,6 +1597,22 @@ impl ExecutionRunner for PaneSpawnRunner {
             git_store: git_store_guard_script,
         } = spawner.install_guard_scripts(&worker_kind, &execution.id)?;
 
+        // Resolve per-run launch options from the recorded experiment arms
+        // before wiring permission hooks so treated `ci_as_checkleft` runs
+        // omit the PreToolUse checkleft push guard for every driver.
+        let experiment_arms = spawn_config
+            .experiment_arms
+            .as_deref()
+            .and_then(|text| crate::feature_flags::ExperimentArmSet::decode(text).ok())
+            .unwrap_or_default();
+        let launch_options =
+            worker_launch_options_for_run(&spawn_config.driver, &execution.kind, workspace_path, &experiment_arms);
+        let checkleft_guard_script = if launch_options.skip_prepush_checkleft_gate {
+            None
+        } else {
+            checkleft_guard_script
+        };
+
         // Permission artifacts (Codex: hooks + trust attest into CODEX_HOME;
         // Claude: empty — settings still come from worker_setup).
         let permission_input = crate::driver::PermissionInput {
@@ -1497,16 +1651,6 @@ impl ExecutionRunner for PaneSpawnRunner {
             })?;
         pre_pane.permission_config = permission_config_began.elapsed();
 
-        let experiment_arms = spawn_config
-            .experiment_arms
-            .as_deref()
-            .and_then(|text| crate::feature_flags::ExperimentArmSet::decode(text).ok())
-            .unwrap_or_default();
-        let launch_options = worker_launch_options(
-            &spawn_config.driver,
-            matches!(worker_kind, crate::worker_setup::WorkerKind::Standard),
-            &experiment_arms,
-        );
         super::worker_spawn::application::decision(
             &mut applications,
             crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
@@ -1536,6 +1680,7 @@ impl ExecutionRunner for PaneSpawnRunner {
             },
             &launch_options,
         );
+        apply_checkleft_gate_env(&mut spawn_plan.env, launch_options.skip_prepush_checkleft_gate);
         // Merge permission-policy env (e.g. Codex CODEX_HOME) without
         // duplicating keys the spawn plan already set.
         for (key, value) in &permission_artifacts.env {
@@ -1718,6 +1863,12 @@ impl ExecutionRunner for PaneSpawnRunner {
                             boss_engine_worker_bin::WORKER_BIN_DIR_ENV.to_owned(),
                             worker_bin_dir.display().to_string(),
                         ));
+                        if launch_options.skip_prepush_checkleft_gate {
+                            env.push((
+                                crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV.to_owned(),
+                                crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE.to_owned(),
+                            ));
+                        }
                         env
                     })
                     .maybe_title_summary(title_summary)

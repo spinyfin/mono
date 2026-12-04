@@ -1712,7 +1712,8 @@ mod tests {
                 BLOCKING_WAITS_EXPERIMENT,
                 TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
                 CI_AS_BUILD_EXPERIMENT,
-                CI_FIX_DETAILED_BRIEF_EXPERIMENT
+                CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+                crate::flags::ci_as_checkleft::KEY,
             ]
         );
         assert!(
@@ -2565,5 +2566,81 @@ mod tests {
         );
         assert_eq!(experiment_run_predicate(DELTA_REREVIEW_EXPERIMENT), None);
         assert_eq!(experiment_run_predicate("unregistered_key"), None);
+    }
+
+    #[test]
+    fn ci_as_checkleft_ships_off_and_queues_behind_every_earlier_worker_prompt_experiment() {
+        let key = crate::flags::ci_as_checkleft::KEY;
+        let split_flag = crate::flags::ci_as_checkleft::AB_SPLIT_FLAG;
+        let position = |k: &str| EXPERIMENT_REGISTRY.iter().position(|spec| spec.key == k).unwrap();
+        for earlier in [
+            BLOCKING_WAITS_EXPERIMENT,
+            TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+            CI_AS_BUILD_EXPERIMENT,
+            CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+        ] {
+            assert!(
+                position(earlier) < position(key),
+                "{earlier} must precede {key} in worker_prompt lane"
+            );
+        }
+        let spec = EXPERIMENT_REGISTRY
+            .iter()
+            .find(|spec| spec.key == key)
+            .expect("ci_as_checkleft is registered");
+        assert_eq!(spec.lane, Some(ExperimentLane::WorkerPrompt));
+        assert!(spec.requires.is_empty());
+        assert!(spec.splits);
+        assert_eq!(ab_split_flag_name(spec.key), split_flag);
+        assert_eq!(spec.focus.applicable_drivers, ApplicableDrivers::All);
+        assert_eq!(spec.focus.primary_stage, "filed_work");
+
+        // Default off: nothing is assigned until the repo owner switches it on.
+        let (_tmp, store) = store();
+        assert_eq!(store.experiment_state(key), ExperimentState::Off);
+        assert!(!store.resolve_experiment_arms(|_| 10).is_treated(key));
+
+        // Alone in the lane it runs its split.
+        store.set(key, true).unwrap();
+        assert_eq!(store.experiment_state(key), ExperimentState::Split);
+
+        // Every earlier worker-prompt experiment (including ci_as_build) holds
+        // the lane against it so they cannot run simultaneously.
+        for holder in [
+            CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+            CI_AS_BUILD_EXPERIMENT,
+            TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+            BLOCKING_WAITS_EXPERIMENT,
+        ] {
+            store.set(holder, true).unwrap();
+            assert_eq!(store.experiment_state(key), ExperimentState::Held { holder });
+            assert_eq!(store.resolve_experiment_arms(|_| 10).get(key), None);
+        }
+        for holder in [
+            BLOCKING_WAITS_EXPERIMENT,
+            TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+            CI_AS_BUILD_EXPERIMENT,
+            CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+        ] {
+            store.set(holder, false).unwrap();
+        }
+
+        // The split flag defaults on; turning it off treats every family.
+        assert_eq!(
+            store.resolve_experiment_arms(|_| 10).get(key),
+            Some(ExperimentArm::Treatment)
+        );
+        assert_eq!(
+            store.resolve_experiment_arms(|_| 90).get(key),
+            Some(ExperimentArm::Control)
+        );
+        store.set(split_flag, false).unwrap();
+        assert_eq!(store.experiment_state(key), ExperimentState::All);
+        assert_eq!(
+            store.resolve_experiment_arms(|_| 90).get(key),
+            Some(ExperimentArm::Treatment)
+        );
+        store.set(key, false).unwrap();
+        assert_eq!(store.experiment_state(key), ExperimentState::Off);
     }
 }
