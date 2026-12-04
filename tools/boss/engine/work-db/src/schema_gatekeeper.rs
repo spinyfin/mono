@@ -274,9 +274,10 @@ pub(super) fn migrate_preserve_questions(conn: &Connection) -> Result<()> {
         "DROP TRIGGER IF EXISTS operator_questions_task_override;
          CREATE TRIGGER operator_questions_task_override
          AFTER UPDATE OF status, blocked_reason, deleted_at ON tasks
-         WHEN NEW.deleted_at IS NOT OLD.deleted_at
-           OR NEW.status IS NOT OLD.status
-           OR NEW.blocked_reason IS NOT OLD.blocked_reason
+         WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
+           AND (NEW.deleted_at IS NOT OLD.deleted_at
+             OR NEW.status IS NOT OLD.status
+             OR NEW.blocked_reason IS NOT OLD.blocked_reason)
          BEGIN
              UPDATE operator_questions
              SET status = 'withdrawn', withdrawn_reason = CASE
@@ -298,9 +299,10 @@ pub(super) fn migrate_preserve_questions(conn: &Connection) -> Result<()> {
          DROP TRIGGER IF EXISTS gatekeeper_events_task_override;
          CREATE TRIGGER gatekeeper_events_task_override
          AFTER UPDATE OF status, blocked_reason, deleted_at ON tasks
-         WHEN NEW.deleted_at IS NOT OLD.deleted_at
-           OR NEW.status IS NOT OLD.status
-           OR NEW.blocked_reason IS NOT OLD.blocked_reason
+         WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
+           AND (NEW.deleted_at IS NOT OLD.deleted_at
+             OR NEW.status IS NOT OLD.status
+             OR NEW.blocked_reason IS NOT OLD.blocked_reason)
          BEGIN
              UPDATE gatekeeper_events
              SET state = 'resolved',
