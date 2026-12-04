@@ -392,14 +392,64 @@ fn handoff_wording(question: &OperatorQuestion) -> Option<String> {
 
 /// Whether the question offers an option the engine carries out without a
 /// bound change: the item-local dispositions.
-fn offers_item_disposition(question: &OperatorQuestion) -> bool {
+fn offers_item_disposition_answer_type(answer_type: &OperatorAnswerType) -> bool {
     matches!(
-        &question.answer_type,
+        answer_type,
         OperatorAnswerType::MultipleChoice { options, .. }
             if options
                 .iter()
                 .any(|opt| matches!(opt.disposition, ChoiceDisposition::Archive | ChoiceDisposition::Park))
     )
+}
+
+fn offers_item_disposition(question: &OperatorQuestion) -> bool {
+    offers_item_disposition_answer_type(&question.answer_type)
+}
+
+/// Whether choosing a `ChoiceDisposition::Resume` option on a progression
+/// question should directly resume and re-dispatch the item (setting
+/// `autostart = true` and minting a continuation execution) rather than merely
+/// restoring the pre-question stuck snapshot.
+///
+/// Applies when the owner chose `ChoiceDisposition::Resume` on a card with no
+/// `--on-answer` board actions and the question is an action/disposition card
+/// (Criterion 1 `HumanOnlyAction`, Criterion 2 `VerbsExhausted`, an item-local
+/// `Park`/`Archive` disposition card, or a direct card without a `run_done`
+/// proposal). Policy-only Criterion 3 multiple-choice questions and unbound
+/// "keep waiting" alternatives on cards that bind `--on-answer` to another
+/// option continue to return the decision to progression without launching a
+/// worker.
+pub(crate) fn resume_disposition_starts_item(
+    conn: &Connection,
+    proposal_id: &str,
+    question: &boss_protocol::OperatorQuestionView,
+    disposition: Option<ChoiceDisposition>,
+) -> Result<bool> {
+    if disposition != Some(ChoiceDisposition::Resume) {
+        return Ok(false);
+    }
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM worker_proposals
+             WHERE id = ?1 AND kind = 'run_done'",
+            [proposal_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        return Ok(true);
+    };
+    let Ok(actions) = boss_protocol::run_done_answer_actions(&payload) else {
+        return Ok(false);
+    };
+    if !actions.is_empty() {
+        return Ok(false);
+    }
+    let asks_for_an_action = matches!(
+        boss_protocol::run_done_question_criterion(&payload),
+        Some(ProgressionQuestionCriterion::HumanOnlyAction | ProgressionQuestionCriterion::VerbsExhausted)
+    );
+    Ok(asks_for_an_action || offers_item_disposition_answer_type(&question.answer_type))
 }
 
 /// Whether any answer to `question` is one the engine carries out: a bound

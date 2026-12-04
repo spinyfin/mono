@@ -76,6 +76,8 @@ pub struct DepUnblockSweepOutcome {
     /// `waiting_dependency` execution was promoted to `ready` (Part B
     /// recovery sweep).
     pub rows_stuck_promoted: usize,
+    /// Number of satisfied same-chain prior-revision `blocks` edges cleared.
+    pub same_chain_edges_cleared: usize,
 }
 
 impl crate::sweep_loop::SweepOutcome for DepUnblockSweepOutcome {
@@ -91,6 +93,7 @@ impl crate::sweep_loop::SweepOutcome for DepUnblockSweepOutcome {
             rows_evaluated = self.rows_evaluated,
             rows_unblocked = self.rows_unblocked,
             rows_stuck_promoted = self.rows_stuck_promoted,
+            same_chain_edges_cleared = self.same_chain_edges_cleared,
             longest_stale_secs = self.longest_stale_secs,
             "dep-unblock sweep: pass complete",
         );
@@ -117,7 +120,7 @@ pub fn spawn_loop(
         async move {
             let outcome = run_one_pass(work_db.as_ref()).await;
             DEP_UNBLOCK_LONGEST_STALE_SECONDS.set(&metrics, outcome.longest_stale_secs as i64);
-            if outcome.rows_unblocked > 0 || outcome.rows_stuck_promoted > 0 {
+            if outcome.rows_unblocked > 0 || outcome.rows_stuck_promoted > 0 || outcome.same_chain_edges_cleared > 0 {
                 kick_fn();
             }
             outcome
@@ -129,6 +132,19 @@ pub fn spawn_loop(
 /// log or assert in tests.
 pub async fn run_one_pass(work_db: &WorkDb) -> DepUnblockSweepOutcome {
     let mut outcome = DepUnblockSweepOutcome::default();
+
+    match work_db.reconcile_same_chain_revision_edges() {
+        Ok((edges_cleared, unblocked)) => {
+            outcome.same_chain_edges_cleared = edges_cleared;
+            outcome.rows_unblocked += unblocked;
+        }
+        Err(err) => {
+            tracing::warn!(
+                ?err,
+                "dep-unblock sweep: failed to reconcile same-chain revision edges; continuing"
+            );
+        }
+    }
 
     let candidates = match work_db.list_dependency_blocked_candidates() {
         Ok(c) => c,
@@ -663,6 +679,130 @@ mod tests {
         assert_eq!(
             outcome.rows_stuck_promoted, 0,
             "must not promote while prereq is still todo"
+        );
+    }
+
+    /// Pre-existing stuck same-chain prior-revision `blocks` edges are cleared
+    /// and unblocked on sweep/startup, while `blocks` edges to an unrelated
+    /// chore's open PR are preserved untouched.
+    #[tokio::test]
+    async fn sweep_reconciles_stuck_prior_revision_edge_and_preserves_external_chore_edge() {
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);
+
+        let root_a = create_test_chore(&db, &product_id, "PR A").id;
+        let root_b = create_test_chore(&db, &product_id, "PR B").id;
+        let external_chore = create_test_chore(&db, &product_id, "Other chore open PR").id;
+        {
+            let conn = db.connect().unwrap();
+            for (id, url) in [
+                (&root_a, "https://github.com/test/repo/pull/251"),
+                (&root_b, "https://github.com/test/repo/pull/4242"),
+                (&external_chore, "https://github.com/test/repo/pull/4200"),
+            ] {
+                conn.execute(
+                    "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+                    rusqlite::params![id, url],
+                )
+                .unwrap();
+            }
+        }
+
+        let r_a1 = db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(&root_a)
+                    .description("R1 on PR A")
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        let r_a2 = db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(&root_a)
+                    .description("R2 on PR A")
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+
+        let r_b1 = db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(&root_b)
+                    .description("R1 on PR B")
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        let r_b2 = db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(&root_b)
+                    .description("R2 on PR B")
+                    .depends_on(vec![external_chore.clone()])
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+
+        // Simulate pre-existing stuck state: r_a1 and r_b1 reached in_review
+        // without cascading/deleting their downstream edges.
+        {
+            let conn = db.connect().unwrap();
+            for id in [&r_a1.id, &r_b1.id] {
+                conn.execute(
+                    "UPDATE work_executions SET status = 'completed' WHERE work_item_id = ?1",
+                    [id],
+                )
+                .unwrap();
+                conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [id])
+                    .unwrap();
+            }
+        }
+
+        let outcome = run_one_pass(&db).await;
+        assert_eq!(outcome.same_chain_edges_cleared, 2);
+        assert!(outcome.rows_unblocked >= 1);
+
+        // r_a2 is unblocked with a Ready execution and no remaining edges.
+        let r_a2_execs = db.list_executions(Some(&r_a2.id)).unwrap();
+        assert_eq!(r_a2_execs[0].status, ExecutionStatus::Ready);
+        assert!(
+            db.list_dependencies(boss_protocol::ListDependenciesInput {
+                work_item: r_a2.id.clone(),
+                direction: Some(boss_protocol::DependencyDirection::Prereqs),
+            })
+            .unwrap()
+            .prerequisites
+            .is_empty()
+        );
+
+        // r_b2 had its stale r_b1 edge removed, but keeps its external_chore edge
+        // and stays blocked until external_chore merges.
+        let r_b2_prereqs = db
+            .list_dependencies(boss_protocol::ListDependenciesInput {
+                work_item: r_b2.id.clone(),
+                direction: Some(boss_protocol::DependencyDirection::Prereqs),
+            })
+            .unwrap()
+            .prerequisites;
+        assert_eq!(r_b2_prereqs.len(), 1);
+        assert_eq!(r_b2_prereqs[0].prerequisite_id, external_chore);
+        assert_eq!(
+            db.list_executions(Some(&r_b2.id)).unwrap()[0].status,
+            ExecutionStatus::WaitingDependency
+        );
+
+        // Once external_chore merges, the next pass unblocks r_b2 to Ready too.
+        db.mark_task_done_for_test_no_cascade(&external_chore).unwrap();
+        let outcome2 = run_one_pass(&db).await;
+        assert_eq!(outcome2.rows_unblocked, 1);
+        assert_eq!(
+            db.list_executions(Some(&r_b2.id)).unwrap()[0].status,
+            ExecutionStatus::Ready
         );
     }
 }

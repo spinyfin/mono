@@ -653,19 +653,16 @@ impl WorkDb {
         if let Some(pr_url) = confirmed_merged_pr {
             merge_evidence::record_and_stage(&mut pending, &tx, &task.id, pr_url, &now)?;
         }
-        if new_status != task.status {
-            cascade_dependents_after_prereq_status_change(&mut pending, &tx, &task.id, new_status.as_str(), &now)?;
-            if new_status == TaskStatus::Done {
-                if confirmed_merged_pr.is_some() && matches!(task.kind, TaskKind::Design | TaskKind::DesignPostmortem) {
-                    attentions::lifecycle::resolve_design_doc_question_groups_for_merge_in_tx(&tx, &task, &now)?;
-                } else {
-                    attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
-                        &tx,
-                        &task.id,
-                        attentions::lifecycle::REASON_SOURCE_TASK_DONE,
-                        &now,
-                    )?;
-                }
+        if new_status != task.status && new_status == TaskStatus::Done {
+            if confirmed_merged_pr.is_some() && matches!(task.kind, TaskKind::Design | TaskKind::DesignPostmortem) {
+                attentions::lifecycle::resolve_design_doc_question_groups_for_merge_in_tx(&tx, &task, &now)?;
+            } else {
+                attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+                    &tx,
+                    &task.id,
+                    attentions::lifecycle::REASON_SOURCE_TASK_DONE,
+                    &now,
+                )?;
             }
         }
 
@@ -686,6 +683,10 @@ impl WorkDb {
              WHERE id = ?1",
             params![execution_id, now],
         )?;
+
+        if new_status != task.status {
+            cascade_dependents_after_prereq_status_change(&mut pending, &tx, &task.id, new_status.as_str(), &now)?;
+        }
 
         // Capture the no-op explanation as the run summary if the run
         // hasn't already recorded one.
@@ -1445,9 +1446,16 @@ impl WorkDb {
     /// guards as the verdict-gated variants — only the verdict `EXISTS`
     /// clause is dropped.
     pub fn advance_held_pending_review_task_to_in_review(&self, work_item_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
-        Self::advance_held_pending_review_task_to_in_review_in_tx(&conn, work_item_id, &now)
+        let advanced = Self::advance_held_pending_review_task_to_in_review_in_tx(&tx, work_item_id, &now)?;
+        let mut pending = PendingEvents::new();
+        if advanced {
+            cascade_dependents_after_prereq_status_change(&mut pending, &tx, work_item_id, "in_review", &now)?;
+        }
+        commit_and_publish(tx, pending, &self.event_bus)?;
+        Ok(advanced)
     }
 
     pub fn advance_held_pending_review_task_to_in_review_in_tx(
@@ -1484,14 +1492,21 @@ impl WorkDb {
         work_item_id: &str,
         verdict_source_id: &str,
     ) -> Result<bool> {
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
-        Self::advance_pending_review_task_to_in_review_with_verdict_source_in_tx(
-            &conn,
+        let advanced = Self::advance_pending_review_task_to_in_review_with_verdict_source_in_tx(
+            &tx,
             work_item_id,
             verdict_source_id,
             &now,
-        )
+        )?;
+        let mut pending = PendingEvents::new();
+        if advanced {
+            cascade_dependents_after_prereq_status_change(&mut pending, &tx, work_item_id, "in_review", &now)?;
+        }
+        commit_and_publish(tx, pending, &self.event_bus)?;
+        Ok(advanced)
     }
 
     /// Transaction-scoped body of

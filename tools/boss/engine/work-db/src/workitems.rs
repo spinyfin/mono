@@ -2351,6 +2351,40 @@ impl WorkDb {
         Ok(unblocked)
     }
 
+    /// Reconcile pre-existing `blocks` edges between two revisions on the same
+    /// PR chain whose prerequisite revision has no live or queued writer
+    /// (`!is_live_chain_writer`). Removes only satisfied same-chain
+    /// revision-to-revision edges — never edges to external chores, tasks,
+    /// projects, or other PR chains — and runs auto-unblock on each affected
+    /// dependent. Returns `(edges_cleared, dependents_unblocked)`.
+    pub fn reconcile_same_chain_revision_edges(&self) -> Result<(usize, usize)> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let edges = deps::find_satisfied_same_chain_revision_edges(&tx)?;
+        if edges.is_empty() {
+            return Ok((0, 0));
+        }
+        let now = now_string();
+        let mut pending = PendingEvents::new();
+        let mut edges_cleared = 0usize;
+        let mut dependents = std::collections::BTreeSet::new();
+        for (dependent_id, prerequisite_id) in edges {
+            if deps::delete_edge(&tx, &dependent_id, &prerequisite_id, deps::RELATION_BLOCKS)? {
+                edges_cleared += 1;
+                dependents.insert(dependent_id);
+            }
+        }
+        let mut dependents_unblocked = 0usize;
+        for dependent_id in dependents {
+            stage_task_board_change(&mut pending, &tx, &dependent_id)?;
+            if maybe_engine_unblock_dependent(&mut pending, &tx, &dependent_id, &now)? {
+                dependents_unblocked += 1;
+            }
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok((edges_cleared, dependents_unblocked))
+    }
+
     /// Recovery sweep: find `todo, autostart=true` tasks whose latest execution
     /// is `waiting_dependency`, absent, or a terminal revision converted to a
     /// chore, with all gating prereqs satisfied, then reconcile them to `ready`. Returns the ids of

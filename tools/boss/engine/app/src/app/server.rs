@@ -1513,6 +1513,25 @@ async fn serve_scoped(
 
     post_bind.mark("active_dispatch_reconcile");
 
+    match server_state.work_db.reconcile_same_chain_revision_edges() {
+        Ok((edges_cleared, dependents_unblocked)) if edges_cleared > 0 => {
+            tracing::info!(
+                edges_cleared,
+                dependents_unblocked,
+                "reconciled satisfied same-chain revision dependency edges at startup",
+            );
+        }
+        Ok(_) => {
+            tracing::debug!("no satisfied same-chain revision dependency edges to reconcile at startup");
+        }
+        Err(err) => {
+            tracing::warn!(
+                ?err,
+                "same-chain revision dependency edge reconcile failed at startup; continuing"
+            );
+        }
+    }
+
     // Backfill design_doc_branch / doc_branch for in-review tasks whose PR
     // was detected before engine v1.0.135 (PR #1590). The fix in #1590 made
     // the design detector set the branch when first detecting a PR; tasks

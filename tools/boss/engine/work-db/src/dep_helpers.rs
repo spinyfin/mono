@@ -430,8 +430,9 @@ where
 
 /// Set of work item ids that have at least one `blocks` edge to a
 /// prerequisite that has not reached a satisfied status. `done` and
-/// `archived` satisfy for every work item (Q4 / Q10). Computed via two SQL joins so the helper
-/// does one round-trip regardless of the dependent count.
+/// `archived` satisfy for every work item (Q4 / Q10); revision dependents
+/// additionally evaluate same-chain `in_review`, dead-writer, and conflict
+/// ordering rules through [`deps::gating_prereqs_for`].
 pub fn compute_gated_work_item_ids(conn: &Connection) -> Result<HashSet<String>> {
     let mut ids: HashSet<String> = HashSet::new();
     let mut stmt = conn.prepare(
@@ -442,9 +443,18 @@ pub fn compute_gated_work_item_ids(conn: &Connection) -> Result<HashSet<String>>
            AND t.deleted_at IS NULL
            AND t.status NOT IN ('done', 'archived')",
     )?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-    for row in rows {
-        ids.insert(row?);
+    let task_candidates: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+    for dependent_id in task_candidates {
+        if dependent_id.starts_with("task_") {
+            if !deps::gating_prereqs_for(conn, &dependent_id)?.is_empty() {
+                ids.insert(dependent_id);
+            }
+        } else {
+            ids.insert(dependent_id);
+        }
     }
     let mut stmt = conn.prepare(
         "SELECT DISTINCT d.dependent_id
@@ -767,6 +777,11 @@ pub(crate) fn maybe_engine_unblock_dependent_as_actor(
     now_epoch: &str,
     actor: &str,
 ) -> Result<bool> {
+    if dependent_id.starts_with("task_")
+        && deps::clear_satisfied_same_chain_revision_edges_for_dependent(conn, dependent_id)? > 0
+    {
+        stage_task_board_change(pending, conn, dependent_id)?;
+    }
     let current = match deps::lookup_work_item_status(conn, dependent_id)? {
         Some(s) => s,
         None => return Ok(false),
@@ -926,6 +941,9 @@ pub fn cascade_dependents_after_prereq_status_change(
         return Ok(());
     }
     let dependents = deps::dependents_of(conn, prereq_id, Some("blocks"))?;
+    for cleared_dependent_id in deps::clear_satisfied_same_chain_revision_edges_for_prereq(conn, prereq_id)? {
+        stage_task_board_change(pending, conn, &cleared_dependent_id)?;
+    }
     for edge in dependents {
         maybe_engine_unblock_dependent(pending, conn, &edge.dependent_id, now_epoch)?;
     }

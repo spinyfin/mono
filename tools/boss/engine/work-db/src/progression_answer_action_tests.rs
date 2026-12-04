@@ -1152,3 +1152,96 @@ fn a_change_outside_the_neighbourhood_is_refused_for_the_new_actions_too() {
         assert!(reason.contains(&stranger), "{reason}");
     }
 }
+
+#[test]
+fn answering_resume_disposition_on_progression_action_question_restores_autostart_and_mints_ready_execution() {
+    for (criterion, resume_label) in [
+        ("1", "Resume after fixing checkleft"),
+        ("2", "Retry pushing the branch"),
+    ] {
+        let fx = fx();
+        let root = fx.pr_item("Parent PR", "success");
+        let rev = fx
+            .db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&root)
+                    .description("Address review feedback")
+                    .build(),
+                &fx.checker,
+            )
+            .unwrap();
+        // Simulate first worker start consuming single-shot autostart and failing.
+        fx.sql(&format!(
+            "UPDATE work_executions SET status = 'failed' WHERE work_item_id = '{}';
+             UPDATE tasks SET status = 'blocked', blocked_reason = 'worker_failed', autostart = 0 WHERE id = '{}'",
+            rev.id, rev.id
+        ));
+        assert!(!fx.task(&rev.id).autostart);
+
+        let prog = fx.run(&rev.id, FINGERPRINT, "S13_revision_chain");
+        let asked = done(
+            &fx,
+            &prog,
+            json!({
+                "outcome": "blocked",
+                "summary": "Waiting on external repair before retrying",
+                "criterion": criterion,
+                "question": {
+                    "text": "The checkleft shim failed on this machine. What should happen next?",
+                    "answer_type": {
+                        "kind": "multiple_choice",
+                        "choices": [resume_label, "Park this item"],
+                        "options": [
+                            {"label": resume_label, "disposition": "resume"},
+                            {"label": "Park this item", "disposition": "park"}
+                        ]
+                    },
+                    "explanation": "Context:\nThe revision failed before pushing.\nRecommendation:\nResume once repaired."
+                }
+            }),
+            "ask-resume",
+        );
+        assert_eq!(
+            asked.proposal.state,
+            ProposalState::Applied,
+            "{criterion}: {:?}",
+            asked.proposal.decision_reason
+        );
+        fx.db.finish_progression_declared(&prog).unwrap();
+        assert!(!fx.task(&rev.id).autostart);
+
+        let outcome = answer(
+            &fx,
+            &rev.id,
+            OperatorAnswer::MultipleChoice {
+                value: resume_label.into(),
+            },
+        )
+        .expect("resume answer succeeds");
+
+        assert!(
+            outcome.minted_execution,
+            "{criterion}: resume must mint a ready execution"
+        );
+        let updated = fx.task(&rev.id);
+        assert_eq!(updated.status, TaskStatus::Todo, "{criterion}");
+        assert!(updated.blocked_reason.is_none(), "{criterion}");
+        assert!(updated.autostart, "{criterion}: resume must restore autostart = true");
+        assert!(updated.description.contains(resume_label), "{criterion}");
+
+        let ready: Vec<_> = fx
+            .db
+            .list_executions(Some(&rev.id))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == ExecutionKind::RevisionImplementation && e.status == ExecutionStatus::Ready)
+            .collect();
+        assert_eq!(ready.len(), 1, "{criterion}: expected one Ready revision execution");
+        assert_eq!(
+            fx.db.claim_execution_for_dispatch(&ready[0].id).unwrap(),
+            DispatchClaimOutcome::Won,
+            "{criterion}: minted execution must be immediately claimable"
+        );
+    }
+}
