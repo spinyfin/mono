@@ -117,6 +117,26 @@ rust_test(
 )
 
 rust_test(
+    name = "review_reports_test",
+    size = "small",
+    srcs = ["tests/review_reports.rs"],
+    data = [":bossctl"],
+    edition = "2024",
+    env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "work_wait_test",
     size = "medium",
     srcs = ["tests/work_wait.rs"],
