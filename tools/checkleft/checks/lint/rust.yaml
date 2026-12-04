@@ -12,9 +12,10 @@ include:
 
 # clippy via the rules_rust aspect — bazel runs clippy, checkleft reads the
 # artifacts. This is a `bazel_aspect` invocation: the framework maps the changed
-# .rs files to their owning targets (`same_pkg_direct_rdeps`), builds them with
-# the clippy aspect, then reads the output-group artifacts and projects each
-# diagnostic into a finding.
+# .rs files to their owning rust compile targets (`same_pkg_direct_rdeps`,
+# restricted by `owner_kinds` and dropping testonly library twins), builds them
+# with the clippy aspect, then reads the output-group artifacts and projects
+# each diagnostic into a finding.
 #
 # Why the aspect instead of invoking clippy directly:
 #   - bazel caches the clippy actions: a CI pipeline (or developer) that already
@@ -65,6 +66,22 @@ invocations:
     # Duplicate `crate =` compiles of a library already in this set belong in
     # a twin_test of the default test, not a tag exclusion here.
     test_rdeps_kinds: ["rust_test"]
+    # Clippy only understands rust compile rules. Filegroups and proto_library
+    # rdeps of a changed .rs/.proto file cannot produce clippy artifacts.
+    owner_kinds:
+      - rust_library
+      - rust_binary
+      - rust_proc_macro
+      - rust_shared_library
+      - rust_static_library
+      - rust_test
+    # Fixture rust_library twins (runtime_test_support, work_db_test_support, …)
+    # glob the same srcs as the production library. Clippy of the production
+    # crate plus its crate-inheriting rust_test already covers production code,
+    # #[cfg(test)] modules, and cfg(any(test, feature = "test-support")). A
+    # second Clippy compile of engine-core's fixture twin exhausted the
+    # ten-minute lint budget whenever those sources changed.
+    exclude_testonly_kinds: ["rust_library"]
     # Exit semantics classify the `bazel build` step. With capture_clippy_output
     # the build succeeds even when clippy reports violations, so 0 → findings
     # (read the artifacts); any other exit is a build/operational error.

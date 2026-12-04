@@ -4,7 +4,8 @@ use boss_host_execution::{
     worker::{ExecutionRecord, ObservationConfig, Phase},
 };
 use boss_protocol::{
-    FrontendEvent, PrBodyView, Product, Task, TaskKind, TaskStatus, WorkItemDependencyDetail, WorkerContextBundle,
+    ConflictRecipeView, ConflictRulesView, FrontendEvent, KeepBothRuleView, PrBodyView, Product, Task, TaskKind,
+    TaskStatus, WorkItemDependencyDetail, WorkerContextBundle,
 };
 use boss_protocol_spoke::v1::{self, command, record};
 use boss_spoke_journal::{Journal, Limits};
@@ -408,6 +409,100 @@ async fn context_snapshot_and_hub_reply_keep_revision_and_observation_time() {
     let freshness = String::from_utf8_lossy(&cached.stderr);
     assert!(freshness.contains("cached") && freshness.contains("4567"));
     assert_eq!(success(cached)["title"], "Gateway");
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn conflict_rules_round_trip_caches_reply_and_rejects_mismatched_event() {
+    let root = tempfile::tempdir().unwrap();
+    let execution = execution(root.path());
+    let gateway = open(root.path());
+    save(&gateway, &execution);
+    let socket = root.path().join("worker.sock");
+    let task = server(&gateway, &socket);
+
+    let fetch = tokio::spawn({
+        let socket = socket.clone();
+        async move { cli(&socket, "execution", &["engine", "conflicts", "rules"]).await }
+    });
+    let request = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(request) = records(&gateway).into_iter().find_map(|r| match r.body {
+                Some(record::Body::Request(r)) => Some(r),
+                _ => None,
+            }) {
+                break request;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(request.method, v1::WorkerMethod::ConflictRules as i32);
+
+    // A reply carrying the wrong FrontendEvent variant for ConflictRules is rejected.
+    let mismatched = command(
+        &identity(&execution),
+        command::Body::WorkerReply(v1::WorkerReply {
+            request_id: request.request_id.clone(),
+            code: v1::ResultCode::Ok as i32,
+            result_json: serde_json::to_vec(&FrontendEvent::PrBodyResult {
+                body: PrBodyView {
+                    pr_url: None,
+                    title: None,
+                    body: None,
+                },
+            })
+            .unwrap(),
+            revision: "hub-bad".into(),
+            observed_unix_ms: 4000,
+            reason: String::new(),
+        }),
+    );
+    assert!(gateway.apply(&mismatched).is_err());
+
+    let expected = ConflictRulesView {
+        recipes: vec![ConflictRecipeView {
+            name: "cargo_lock".into(),
+            glob: "**/Cargo.lock".into(),
+            resolve_command: vec!["cargo".into(), "generate-lockfile".into()],
+            verify_command: None,
+            workdir: Some("tools".into()),
+        }],
+        keep_both: vec![KeepBothRuleView {
+            name: "entry_list".into(),
+            glob: "registry.list".into(),
+            format_command: Some(vec!["sort".into(), "{file}".into()]),
+        }],
+    };
+    let reply = command(
+        &identity(&execution),
+        command::Body::WorkerReply(v1::WorkerReply {
+            request_id: request.request_id,
+            code: v1::ResultCode::Ok as i32,
+            result_json: serde_json::to_vec(&FrontendEvent::ConflictRulesResult {
+                rules: expected.clone(),
+            })
+            .unwrap(),
+            revision: "hub-12".into(),
+            observed_unix_ms: 5678,
+            reason: String::new(),
+        }),
+    );
+    gateway.apply(&reply).unwrap();
+
+    let live = fetch.await.unwrap();
+    assert!(String::from_utf8_lossy(&live.stderr).contains("hub-12"));
+    let live_rules: ConflictRulesView = serde_json::from_value(success(live)).unwrap();
+    assert_eq!(live_rules, expected);
+
+    let cached = cli(&socket, "execution", &["engine", "conflicts", "rules"]).await;
+    let freshness = String::from_utf8_lossy(&cached.stderr);
+    assert!(freshness.contains("cached") && freshness.contains("5678"));
+    let cached_rules: ConflictRulesView = serde_json::from_value(success(cached)).unwrap();
+    assert_eq!(cached_rules, expected);
+
     task.abort();
     let _ = task.await;
 }

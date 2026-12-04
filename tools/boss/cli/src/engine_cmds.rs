@@ -815,6 +815,45 @@ pub(crate) async fn run_engine_conflicts_command(
                 other => Err(unexpected_event("conflicts record-producer", &other)),
             }
         }
+        EngineConflictsCommand::Rules => {
+            let run_id = crate::pr::require_run_id()?;
+            let mut client = connect_for_work(ctx).await?;
+            let response = client
+                .send_request(&FrontendRequest::GetConflictRules { run_id })
+                .await
+                .map_err(|err| {
+                    CliError::engine_unavailable(format!(
+                        "boss engine conflicts rules lost the engine connection mid-request: {err}"
+                    ))
+                })?;
+            match response {
+                FrontendEvent::ConflictRulesResult { rules } => print_entity(ctx, &rules, || {
+                    println!(
+                        "{} recipe(s), {} keep-both rule(s)",
+                        rules.recipes.len(),
+                        rules.keep_both.len()
+                    );
+                    for recipe in &rules.recipes {
+                        println!(
+                            "recipe {}: {} -> {}",
+                            recipe.name,
+                            recipe.glob,
+                            recipe.resolve_command.join(" ")
+                        );
+                    }
+                    for rule in &rules.keep_both {
+                        println!("keep-both {}: {}", rule.name, rule.glob);
+                    }
+                }),
+                FrontendEvent::ProposalRejected { error } => {
+                    Err(crate::propose::render_proposal_rejection(None, error))
+                }
+                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
+                    Err(CliError::application(message))
+                }
+                other => Err(unexpected_event("conflicts rules", &other)),
+            }
+        }
         EngineConflictsCommand::Hotspots(args) => {
             let mut client = connect_for_work(ctx).await?;
             let product = resolve_product(&mut client, args.product.clone(), ctx).await?;

@@ -571,6 +571,28 @@ fn bazel_query_set(labels: &[String]) -> String {
         .join(" ")
 }
 
+/// Map changed files to the targets that should receive the aspect.
+///
+/// Always starts from `same_pkg_direct_rdeps` of the files. `owner_kinds`
+/// restricts that set to rule kinds the aspect can lint. `exclude_testonly_kinds`
+/// drops testonly twins (for example a `rust_library` fixture that recompiles
+/// the same srcs as the production library) so they are not Clippy-compiled
+/// alongside the production crate.
+fn aspect_owner_query(files: &[String], aspect: &BazelAspectInvocation) -> String {
+    let inner = format!("same_pkg_direct_rdeps(set({}))", bazel_query_set(files));
+    let mut query = inner.clone();
+    if !aspect.owner_kinds.is_empty() {
+        query = format!("kind(\"{}\", {inner})", aspect.owner_kinds.join("|"));
+    }
+    if !aspect.exclude_testonly_kinds.is_empty() {
+        query = format!(
+            "{query} except attr(testonly, 1, kind(\"{}\", {inner}))",
+            aspect.exclude_testonly_kinds.join("|")
+        );
+    }
+    query
+}
+
 /// Same-package direct rdeps of `targets` whose rule kind matches `kinds`,
 /// regardless of tags (`manual` and `requires-credentials` tests are included).
 /// A test that only needs different env or data than the default test should be
@@ -627,13 +649,10 @@ fn run_bazel_aspect_invocation(
     // 1. Map changed files to the targets that own them. `same_pkg_direct_rdeps`
     //    resolves each source file to the rule(s) listing it in srcs. Files that
     //    bazel does not know (not in any package) would fail the query; tolerate
-    //    partial results via --keep_going (exit 3 = partial success).
-    let set = files
-        .iter()
-        .map(|file| format!("'{}'", file.replace('\'', "")))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let query = format!("same_pkg_direct_rdeps(set({set}))");
+    //    partial results via --keep_going (exit 3 = partial success). Owner-kind
+    //    and testonly-twin filters (when configured) drop targets the aspect
+    //    cannot lint or that recompile the same srcs as a production library.
+    let query = aspect_owner_query(files, aspect);
     let query_args = aspect_query_args(&startup_flags, query);
     let query_output = spawn(context, &bazel, &query_args, &invocation.id)?;
     if !matches!(query_output.exit_code, Some(0) | Some(3)) {

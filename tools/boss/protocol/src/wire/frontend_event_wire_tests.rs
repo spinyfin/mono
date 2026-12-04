@@ -1681,6 +1681,13 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "pr_body_result",
         },
         TagCase {
+            label: "ConflictRulesResult",
+            event: FrontendEvent::ConflictRulesResult {
+                rules: ConflictRulesView::default(),
+            },
+            expected_tag: "conflict_rules_result",
+        },
+        TagCase {
             label: "CoordinatorChatResult",
             event: FrontendEvent::CoordinatorChatResult {
                 outcome: CoordinatorChatOutcome::BackendNotRunning {
@@ -2567,6 +2574,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::WorkerContextResult { .. }
         | FrontendEvent::PrStatusResult { .. }
         | FrontendEvent::PrBodyResult { .. }
+        | FrontendEvent::ConflictRulesResult { .. }
         | FrontendEvent::CoordinatorChatResult { .. }
         | FrontendEvent::CoordinatorHandoffResult { .. }
         | FrontendEvent::CoordinatorHandoffSet { .. }

@@ -7,6 +7,7 @@ use type_imports::*;
 
 mod topics;
 pub use topics::*;
+mod serde_defaults;
 
 mod envelope;
 pub use envelope::{FrontendEventEnvelope, FrontendRequestEnvelope, TaskListQuery, UnpopulatePreservedTask};
@@ -81,7 +82,7 @@ pub enum FrontendRequest {
     AddHost {
         id: String,
         ssh_target: String,
-        #[serde(default = "default_pool_size")]
+        #[serde(default = "serde_defaults::default_pool_size")]
         pool_size: i64,
         #[serde(default)]
         tags: Vec<String>,
@@ -707,6 +708,12 @@ pub enum FrontendRequest {
     /// [`FrontendEvent::WorkError`] when the id is unknown.
     GetConflictResolution {
         attempt_id: String,
+    },
+
+    /// Worker → engine, read-only: configured conflict recipes and keep-both rules.
+    /// Attribution matches [`Self::GetPrBody`]. Replies with [`FrontendEvent::ConflictRulesResult`].
+    GetConflictRules {
+        run_id: String,
     },
 
     /// Read the stored coordinator session handoff (see
@@ -1985,7 +1992,7 @@ pub enum FrontendRequest {
         /// possibly a partial edit or an in-flight build — so a probe that
         /// genuinely can wait for a boundary should say so and let the
         /// worker finish.
-        #[serde(default = "default_probe_interrupt")]
+        #[serde(default = "serde_defaults::default_probe_interrupt")]
         interrupt: bool,
     },
 

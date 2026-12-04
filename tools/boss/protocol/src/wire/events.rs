@@ -1209,6 +1209,10 @@ pub enum FrontendEvent {
     /// as Boss snapshotted it at the start of this execution's run.
     #[worker(passthrough)]
     PrBodyResult { body: PrBodyView },
+    /// Reply for [`FrontendRequest::GetConflictRules`]: the per-path conflict
+    /// rules the engine is configured with (empty when none are configured).
+    #[worker(passthrough)]
+    ConflictRulesResult { rules: ConflictRulesView },
     /// Reply for [`FrontendRequest::CoordinatorChat`].
     #[worker(passthrough)]
     CoordinatorChatResult { outcome: CoordinatorChatOutcome },

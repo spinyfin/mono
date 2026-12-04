@@ -80,6 +80,23 @@ fn clippy_manifest_parses_as_bazel_aspect() {
         vec!["rust_test".to_owned()],
         "lint/rust must set test_rdeps_kinds: [\"rust_test\"] to cover #[cfg(test)] modules"
     );
+    assert_eq!(
+        spec.owner_kinds,
+        vec![
+            "rust_library".to_owned(),
+            "rust_binary".to_owned(),
+            "rust_proc_macro".to_owned(),
+            "rust_shared_library".to_owned(),
+            "rust_static_library".to_owned(),
+            "rust_test".to_owned(),
+        ],
+        "lint/rust must restrict owners to rust compile rules"
+    );
+    assert_eq!(
+        spec.exclude_testonly_kinds,
+        vec!["rust_library".to_owned()],
+        "lint/rust must drop testonly rust_library twins that recompile production srcs"
+    );
 }
 
 #[test]
@@ -113,6 +130,16 @@ invocations:
                 "test_rdeps_kinds must default to empty; got {:?}",
                 spec.test_rdeps_kinds
             );
+            assert!(
+                spec.owner_kinds.is_empty(),
+                "owner_kinds must default to empty; got {:?}",
+                spec.owner_kinds
+            );
+            assert!(
+                spec.exclude_testonly_kinds.is_empty(),
+                "exclude_testonly_kinds must default to empty; got {:?}",
+                spec.exclude_testonly_kinds
+            );
         }
         other => panic!("expected declarative, got {other:?}"),
     }
@@ -136,6 +163,8 @@ invocations:
     mode: batch
     args: ["{{files}}"]
     test_rdeps_kinds: ["rust_test"]
+    owner_kinds: ["rust_library"]
+    exclude_testonly_kinds: ["rust_library"]
     exit:
       "0": ok
       default: error
@@ -143,9 +172,12 @@ invocations:
       kind: passthrough
 "#;
     let err = parse_declarative_check_manifest(manifest).unwrap_err();
+    let message = err.to_string();
     assert!(
-        err.to_string().contains("test_rdeps_kinds"),
-        "error should name the rejected field: {err:#}"
+        message.contains("test_rdeps_kinds")
+            || message.contains("owner_kinds")
+            || message.contains("exclude_testonly_kinds"),
+        "error should name a rejected bazel_aspect-only field: {err:#}"
     );
 }
 
@@ -166,6 +198,8 @@ invocations:
     output_groups: [lint_results]
     artifact_format: json
     test_rdeps_kinds: ["swift_test"]
+    owner_kinds: ["swift_library", "swift_test"]
+    exclude_testonly_kinds: ["swift_library"]
     exit:
       "0": findings
       default: error
@@ -180,6 +214,16 @@ invocations:
                 spec.test_rdeps_kinds,
                 vec!["swift_test".to_owned()],
                 "configured non-rust kind must be stored as-is; no rust hardcoding"
+            );
+            assert_eq!(
+                spec.owner_kinds,
+                vec!["swift_library".to_owned(), "swift_test".to_owned()],
+                "owner_kinds must be stored as-is; no rust hardcoding"
+            );
+            assert_eq!(
+                spec.exclude_testonly_kinds,
+                vec!["swift_library".to_owned()],
+                "exclude_testonly_kinds must be stored as-is; no rust hardcoding"
             );
         }
         other => panic!("expected declarative, got {other:?}"),

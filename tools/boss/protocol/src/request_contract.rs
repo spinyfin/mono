@@ -397,6 +397,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         | R::GetAttentionItem { .. }
         | R::GetDecision { .. }
         | R::GetExecution { .. }
+        | R::GetConflictRules { .. }
         | R::GetPrBody { .. }
         // Product design docs read the product's own repo, already accessible
         // through the worker's shell; this adds no authority over other repos.

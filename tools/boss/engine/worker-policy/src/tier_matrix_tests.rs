@@ -21,6 +21,7 @@ fn progression_allowed_fixtures() -> Vec<FrontendRequest> {
         req(json!({"type": "find_work_items_by_pr", "pr_number": 1})),
         req(json!({"type": "get_attention_group", "id": "a"})),
         req(json!({"type": "get_attention_item", "id": "a"})),
+        req(json!({"type": "get_conflict_rules", "run_id": "e"})),
         req(json!({"type": "get_decision", "id": "d"})),
         req(json!({"type": "get_engine_version"})),
         req(json!({"type": "get_execution", "id": "e"})),

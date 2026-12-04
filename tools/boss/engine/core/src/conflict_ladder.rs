@@ -25,10 +25,10 @@
 //! bounds attempts across changing states.
 
 use boss_deterministic_resolvers::{
-    ConflictRecipesStore, ConflictRules, ConflictedFile, DeclinedFile, FailedFile, RegistryResolution, ResolvedFile,
-    ResolverRegistry,
+    ConflictRecipe, ConflictRecipesStore, ConflictRules, ConflictedFile, DeclinedFile, FailedFile, KeepBothRule,
+    RegistryResolution, ResolvedFile, ResolverRegistry,
 };
-use boss_protocol::FrontendEvent;
+use boss_protocol::{ConflictRecipeView, ConflictRulesView, FrontendEvent, KeepBothRuleView};
 
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
 
@@ -66,25 +66,56 @@ pub(crate) fn load_conflict_rules(work_db: &WorkDb) -> ConflictRules {
     };
     let store = ConflictRecipesStore::new(ConflictRecipesStore::default_path(state_root));
     match store.load_rules() {
-        Ok(rules) => {
-            if !rules.is_empty() {
-                tracing::info!(
-                    path = %store.path().display(),
-                    recipes = rules.recipes.len(),
-                    keep_both_rules = rules.keep_both.len(),
-                    "conflict_ladder: loaded per-path conflict rules for rung 0",
-                );
-            }
-            rules
-        }
+        Ok(rules) => rules,
         Err(err) => {
             tracing::warn!(
                 path = %store.path().display(),
                 error = %format!("{err:#}"),
-                "conflict_ladder: conflict rules file is invalid; rung 0 runs with the built-in resolvers only",
+                "conflict_ladder: conflict rules file is invalid; ignoring all configured rules",
             );
             ConflictRules::default()
         }
+    }
+}
+
+/// The rules [`load_conflict_rules`] reads, in their wire form, for the
+/// worker-facing `GetConflictRules` read. Workers get the same rules rung 0
+/// runs with, from the engine, never from the Boss state directory.
+pub fn conflict_rules_view(work_db: &WorkDb) -> ConflictRulesView {
+    let ConflictRules { recipes, keep_both } = load_conflict_rules(work_db);
+    ConflictRulesView {
+        recipes: recipes
+            .into_iter()
+            .map(
+                |ConflictRecipe {
+                     name,
+                     glob,
+                     resolve_command,
+                     verify_command,
+                     workdir,
+                 }| ConflictRecipeView {
+                    name,
+                    glob,
+                    resolve_command,
+                    verify_command,
+                    workdir,
+                },
+            )
+            .collect(),
+        keep_both: keep_both
+            .into_iter()
+            .map(
+                |KeepBothRule {
+                     name,
+                     glob,
+                     format_command,
+                 }| KeepBothRuleView {
+                    name,
+                    glob,
+                    format_command,
+                },
+            )
+            .collect(),
     }
 }
 
@@ -341,6 +372,13 @@ pub(crate) async fn try_mechanical_rungs(
     attempt: &ConflictResolution,
 ) -> LadderOutcome {
     let rules = load_conflict_rules(work_db);
+    if !rules.is_empty() {
+        tracing::info!(
+            recipes = rules.recipes.len(),
+            keep_both_rules = rules.keep_both.len(),
+            "conflict_ladder: loaded per-path conflict rules for rung 0",
+        );
+    }
     let resolvers = |base_revision: &str| configured_resolvers(&rules, base_revision);
     try_mechanical_rungs_with(work_db, publisher, cube_client, candidate, attempt, &resolvers).await
 }
