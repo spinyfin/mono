@@ -29,7 +29,7 @@ pub(crate) fn initial(arms: &ExperimentArmSet) -> TreatmentApplications {
                     _ => "no_launch_treatment",
                 },
             });
-            (key.to_owned(), TreatmentApplication::NotApplied(reason.to_owned()))
+            (key.to_owned(), TreatmentApplication::not_applied(reason))
         })
         .collect()
 }
@@ -70,7 +70,7 @@ pub(crate) fn for_launch(
                 if arm == ExperimentArm::Treatment && !crate::feature_flags::is_retired_experiment(key) {
                     applications.insert(
                         key.to_owned(),
-                        TreatmentApplication::NotApplied("launch_experiments_unconfigured".into()),
+                        TreatmentApplication::not_applied("launch_experiments_unconfigured"),
                     );
                 }
             }
@@ -82,22 +82,28 @@ pub(crate) fn for_launch(
     }
 }
 
-pub(crate) fn decision(applications: &mut TreatmentApplications, key: &str, applied: bool, reason: &str) {
+pub(crate) fn decision(
+    applications: &mut TreatmentApplications,
+    key: &str,
+    applied: bool,
+    channel: Option<&str>,
+    reason: &str,
+) {
     if let Some(outcome) = applications.get_mut(key) {
         // Preserve assignment-level exclusions. Only treatment draws reach gates.
-        if matches!(outcome, TreatmentApplication::NotApplied(reason) if matches!(reason.as_str(), "control" | "stopped" | "driver_not_applicable"))
+        if matches!(outcome, TreatmentApplication::NotApplied { reason } if matches!(reason.as_str(), "control" | "stopped" | "driver_not_applicable"))
         {
             return;
         }
         if !applied
-            && matches!(outcome, TreatmentApplication::NotApplied(reason) if reason == "launch_experiments_unconfigured")
+            && matches!(outcome, TreatmentApplication::NotApplied { reason } if reason == "launch_experiments_unconfigured")
         {
             return;
         }
         *outcome = if applied {
-            TreatmentApplication::Applied
+            TreatmentApplication::applied(channel)
         } else {
-            TreatmentApplication::NotApplied(reason.to_owned())
+            TreatmentApplication::not_applied(reason)
         };
     }
 }
@@ -108,18 +114,20 @@ pub fn remote_launch_options(applications: &mut TreatmentApplications) {
         applications,
         crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         false,
+        None,
         "remote_launch_options_unsupported",
     );
     // Claude's prompt directive is applied during composition; Codex's option
     // cannot be applied by the remote launcher.
-    if !matches!(
-        applications.get(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT),
-        Some(TreatmentApplication::Applied)
-    ) {
+    if !applications
+        .get(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT)
+        .is_some_and(TreatmentApplication::is_applied)
+    {
         decision(
             applications,
             crate::feature_flags::BLOCKING_WAITS_EXPERIMENT,
             false,
+            None,
             "remote_launch_options_unsupported",
         );
     }
@@ -178,11 +186,12 @@ mod tests {
             &mut applications,
             crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
             false,
+            None,
             "worker_kind",
         );
         assert_eq!(
             applications[crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT],
-            TreatmentApplication::NotApplied("launch_experiments_unconfigured".into())
+            TreatmentApplication::not_applied("launch_experiments_unconfigured")
         );
         assert_eq!(
             db.stored_experiment_arms(&execution.id).unwrap(),
@@ -199,15 +208,18 @@ mod tests {
         remote_launch_options(&mut outcomes);
         assert_eq!(
             outcomes[CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT],
-            TreatmentApplication::NotApplied("remote_launch_options_unsupported".into())
+            TreatmentApplication::not_applied("remote_launch_options_unsupported")
         );
         assert_eq!(
             outcomes[BLOCKING_WAITS_EXPERIMENT],
-            TreatmentApplication::NotApplied("remote_launch_options_unsupported".into())
+            TreatmentApplication::not_applied("remote_launch_options_unsupported")
         );
-        decision(&mut outcomes, BLOCKING_WAITS_EXPERIMENT, true, "");
+        decision(&mut outcomes, BLOCKING_WAITS_EXPERIMENT, true, Some("prompt"), "");
         remote_launch_options(&mut outcomes);
-        assert_eq!(outcomes[BLOCKING_WAITS_EXPERIMENT], TreatmentApplication::Applied);
+        assert_eq!(
+            outcomes[BLOCKING_WAITS_EXPERIMENT],
+            TreatmentApplication::applied(Some("prompt"))
+        );
     }
 
     #[test]
@@ -220,10 +232,10 @@ mod tests {
             let mut arms = ExperimentArmSet::new();
             arms.insert(BLOCKING_WAITS_EXPERIMENT, arm);
             let mut outcomes = initial(&arms);
-            decision(&mut outcomes, BLOCKING_WAITS_EXPERIMENT, true, "");
+            decision(&mut outcomes, BLOCKING_WAITS_EXPERIMENT, true, Some("prompt"), "");
             assert_eq!(
                 outcomes[BLOCKING_WAITS_EXPERIMENT],
-                TreatmentApplication::NotApplied(reason.into())
+                TreatmentApplication::not_applied(reason)
             );
         }
     }

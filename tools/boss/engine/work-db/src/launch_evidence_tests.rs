@@ -29,7 +29,15 @@ fn evidence_preserves_each_launch_and_bounds_prompt_reads() {
         )
         .unwrap();
     let mut applications = TreatmentApplications::new();
-    applications.insert("terse_worker_output".into(), TreatmentApplication::Applied);
+    applications.insert(
+        "terse_worker_output".into(),
+        TreatmentApplication::applied(Some("instructions")),
+    );
+    let options = boss_protocol::LaunchOptionsSummary {
+        lean_environment: true,
+        codex_background_terminal_timeout_ms: Some(900_000),
+        skip_prepush_checkleft_gate: false,
+    };
     let first = db
         .record_launch_evidence(
             &LaunchEvidenceInput::builder()
@@ -40,6 +48,8 @@ fn evidence_preserves_each_launch_and_bounds_prompt_reads() {
                 .arms(r#"{"terse_worker_output":"treatment"}"#)
                 .applications(&applications)
                 .transport("local")
+                .instruction_payload("Be concise between tool calls.")
+                .launch_options(&options)
                 .build(),
         )
         .unwrap();
@@ -64,7 +74,7 @@ fn evidence_preserves_each_launch_and_bounds_prompt_reads() {
         .unwrap();
     applications.insert(
         "terse_worker_output".into(),
-        TreatmentApplication::NotApplied("stopped".into()),
+        TreatmentApplication::not_applied("stopped"),
     );
     let second = db
         .record_launch_evidence(
@@ -135,8 +145,20 @@ fn evidence_preserves_each_launch_and_bounds_prompt_reads() {
     assert_ne!(run.id, second_run.id);
     assert_eq!(
         older[0].applications["terse_worker_output"],
-        TreatmentApplication::Applied
+        TreatmentApplication::applied(Some("instructions"))
     );
+    assert_eq!(
+        older[0].instruction_payload.as_deref(),
+        Some("Be concise between tool calls.")
+    );
+    assert_eq!(older[0].launch_options.as_ref(), Some(&options));
+    assert_eq!(latest[0].instruction_payload, None);
+    assert_eq!(latest[0].launch_options, None);
+    // Legacy applications JSON without a channel still parses cleanly.
+    let legacy: TreatmentApplications =
+        serde_json::from_str(r#"{"a":{"outcome":"applied"},"b":{"outcome":"not_applied","reason":"driver"}}"#).unwrap();
+    assert_eq!(legacy["a"], TreatmentApplication::applied(None));
+    assert_eq!(legacy["b"], TreatmentApplication::not_applied("driver"));
     assert!(db.launch_evidence(&execution.id, None, 101).is_err());
     assert!(db.launch_evidence(&execution.id, None, 0).is_err());
 }

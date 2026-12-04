@@ -36,6 +36,7 @@ pub(super) fn model_override(
         applications,
         CODEX_REVIEW_SOL_EXPERIMENT,
         reason.is_none(),
+        Some("model"),
         reason.unwrap_or_default(),
     );
     Ok(reason.is_none().then_some(crate::driver::codex::SOL_MODEL))

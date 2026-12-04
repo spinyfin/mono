@@ -311,6 +311,7 @@ fn execution_experiments_and_launch_prompt_wire_shape_is_pinned() {
                 crate::ExperimentApplication {
                     applied: true,
                     reason: None,
+                    channel: Some("instructions".into()),
                 },
             )]),
         }),
@@ -340,7 +341,7 @@ fn execution_experiments_and_launch_prompt_wire_shape_is_pinned() {
             "launch": {
                 "launch_id": 42,
                 "applications": {
-                    "terse_worker_output": {"applied": true}
+                    "terse_worker_output": {"applied": true, "channel": "instructions"}
                 }
             },
             "family": {

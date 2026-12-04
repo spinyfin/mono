@@ -159,7 +159,7 @@ async fn execution_rpcs_live_states_and_launch_prompt_handler_serve_recorded_exp
     let mut applications = TreatmentApplications::new();
     applications.insert(
         TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.into(),
-        TreatmentApplication::Applied,
+        TreatmentApplication::applied(Some("instructions")),
     );
     let launch_id = db
         .record_launch_evidence(

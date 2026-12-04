@@ -2855,7 +2855,7 @@ mod delta_rereview_spawn_tests {
             );
             assert_eq!(
                 composed.applications.get(DELTA_REREVIEW_EXPERIMENT),
-                Some(&crate::work::TreatmentApplication::Applied)
+                Some(&crate::work::TreatmentApplication::applied(Some("prompt")))
             );
             let prompt = &composed.prompt_text;
             assert!(prompt.contains("+full_pr_diff_marker();"), "{label}:\n{prompt}");
