@@ -972,7 +972,16 @@ extension EngineClient {
             mode: payload["mode"] as? String,
             model: payload["model"] as? String,
             sessionId: payload["session_id"] as? String,
-            usage: usage
+            usage: usage,
+            apiRetry: (payload["api_retry"] as? [String: Any]).flatMap { retry in
+                guard let attempt = parseCoordinatorUInt64(retry["attempt"]),
+                      let maxRetries = parseCoordinatorUInt64(retry["max_retries"]),
+                      let delay = parseCoordinatorUInt64(retry["retry_delay_ms"]),
+                      let message = retry["message"] as? String else { return nil }
+                return CoordinatorChatApiRetry(
+                    attempt: attempt, maxRetries: maxRetries, retryDelayMs: delay, message: message
+                )
+            }
         )
     }
 

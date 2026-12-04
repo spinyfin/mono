@@ -184,6 +184,15 @@ enum BossCoordinatorChatCapture {
             case .activity: NSSize(width: 420, height: 2000)
             }
         }
+        if CommandLine.arguments.contains("--capture-api-retry") {
+            var state = model.connectionState
+            state.apiRetry = CoordinatorChatApiRetry(
+                attempt: 3, maxRetries: 10, retryDelayMs: 534,
+                message: "Connection dropped (ECONNRESET)"
+            )
+            model.apply(CoordinatorChatTopicEvent(generation: model.generation ?? "fixture", update: .state(state)))
+        }
+
         let captureWindow = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled],

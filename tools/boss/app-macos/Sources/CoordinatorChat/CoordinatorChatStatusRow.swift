@@ -184,6 +184,15 @@ struct CoordinatorChatStatusRow: View {
                 }
             }
 
+            if let retry = model.apiRetryStatus {
+                Label(retry.title, systemImage: "arrow.clockwise")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help("Reported retry delay: \(retry.retryDelayMs) ms")
+                    .accessibilityIdentifier("coordinator-chat-api-retry")
+            }
+
             if let stopError = model.stopErrorMessage {
                 Label(stopError, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption2)

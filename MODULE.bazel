@@ -559,7 +559,7 @@ test_runtime_repository(
 # Rebuild procedure: tools/boss/docs/runbooks/update-ghostty-prebuilt.md
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
-# Maintained native-launch extension, built from pinned upstream source.
+# Maintained launch and retry extensions, built from pinned upstream source.
 acp_source = use_repo_rule("//tools/boss/claude-agent-acp:repositories.bzl", "acp_source")
 
 acp_source(
@@ -567,6 +567,8 @@ acp_source(
     build_file = "//tools/boss/claude-agent-acp:source.BUILD",
     launch = "//tools/boss/claude-agent-acp:native-launch.ts",
     patch = "//tools/boss/claude-agent-acp:native-launch.patch",
+    retry = "//tools/boss/claude-agent-acp:api-retry.ts",
+    retry_patch = "//tools/boss/claude-agent-acp:api-retry.patch",
 )
 
 http_archive(
