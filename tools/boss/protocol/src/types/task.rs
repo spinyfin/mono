@@ -69,6 +69,61 @@ impl MergeBlockingState {
     }
 }
 
+/// One unmet prerequisite blocking a work item or one of its in-progress
+/// revisions, derived by the engine from `work_item_dependencies` and the
+/// prerequisite's current state. Clients render these fields directly without
+/// re-deriving text or actionability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct BlockedPrerequisite {
+    /// Canonical id of the prerequisite work item.
+    pub work_item_id: String,
+    /// Product id owning the prerequisite (for cross-product card navigation).
+    pub product_id: String,
+    /// Prerequisite's bound PR URL, when it has one (for direct PR linking).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    /// Engine-formatted description of what this prerequisite is and what it
+    /// is waiting on (e.g. `"Waiting for PR #4255 to merge: <name>"` or
+    /// `"Waiting for revision R2 (<name>) to finish"`).
+    pub summary: String,
+    /// Short label describing human action needed on this prerequisite, if any
+    /// (e.g. `"needs your merge"`, `"needs your attention"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_action_label: Option<String>,
+    /// True when this prerequisite requires human action to unblock.
+    #[serde(default)]
+    #[builder(default)]
+    pub needs_human_action: bool,
+}
+
+/// Engine-derived block state for a card's in-progress revisions
+/// (`has_in_progress_revision && in_revision_blocked_only`). Summarizes why
+/// the active revision(s) are blocked, including any unmet prerequisites and
+/// non-dependency block reasons, so the card's Revision status popover can
+/// render them without reconstructing revision chains or dependencies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct RevisionBlockState {
+    /// Engine-selected summary for the blocked revision status
+    /// (e.g. `"Revision: waiting for dependencies"` or
+    /// `"Revision: needs attention"`).
+    pub summary: String,
+    /// True when any blocked revision or unmet prerequisite requires human
+    /// action.
+    #[serde(default)]
+    #[builder(default)]
+    pub needs_human_action: bool,
+    /// Non-dependency block details from the blocked revisions in the chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub details: Vec<String>,
+    /// Unmet prerequisites across the blocked revisions in the chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub prerequisites: Vec<BlockedPrerequisite>,
+}
+
 /// Discriminator for the `tasks.status` column. Exhaustive match enforces
 /// that every callsite handles new variants explicitly — adding a new status
 /// here produces a compile error at every status-keyed branch that must
@@ -1358,6 +1413,18 @@ pub struct Task {
     /// never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_blocking_state: Option<MergeBlockingState>,
+
+    /// Unmet prerequisites gating this work item itself, derived by the engine
+    /// from `work_item_dependencies` and prerequisite states. Empty when not
+    /// gated on dependencies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub blocked_prerequisites: Vec<BlockedPrerequisite>,
+
+    /// Engine-derived block state for a card's blocked in-progress revisions.
+    /// `None` when the card has no blocked in-progress revisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_block_state: Option<RevisionBlockState>,
 
     /// Resolved doc-link state for this work item, derived from the
     /// task's own `doc_*` columns. Independent of `kind`: any work item

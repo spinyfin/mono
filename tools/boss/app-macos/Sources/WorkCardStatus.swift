@@ -79,6 +79,7 @@ struct WorkCardStatus: Equatable, Identifiable {
     var builds: [BuildLink] = []
     var linkTitle: String = "Open pull request"
     var workerPersona: String? = nil
+    var prerequisites: [WorkBlockedPrerequisite] = []
 
     private struct ResolvedReview {
         let status: WorkCardStatus
@@ -391,15 +392,49 @@ struct WorkCardStatus: Equatable, Identifiable {
     }
 
     private static func revision(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> Self {
+        let actionable = ["human", "review_feedback", "merge_conflict", "ci_failure_exhausted", "deletion_signoff",
+                          "awaiting_operator_answer", "worker_failed", "spawning_attempt_retired_unsuccessfully"]
+        if task.kind == "revision" && task.status == "blocked" {
+            let needsHuman = task.blockedPrerequisites.contains(where: \.needsHumanAction)
+                || (task.blockedReason.map { actionable.contains($0) } ?? false)
+            let summary: String
+            if needsHuman {
+                summary = "Revision: needs attention"
+            } else if !task.blockedPrerequisites.isEmpty || task.blockedReason == "dependency" {
+                summary = "Revision: waiting for dependencies"
+            } else if let reason = task.blockedReason, !reason.isEmpty {
+                summary = "Revision: blocked"
+            } else {
+                summary = "Revision: blocked; reason not reported as requiring human action"
+            }
+            let detail = (task.blockedDetail?.isEmpty == false ? task.blockedDetail : nil)
+                ?? (task.blockedReason == "dependency" ? nil : task.blockedReason)
+                ?? ""
+            return Self(id: .revision, tone: needsHuman ? .attention : .pending,
+                        symbol: "arrow.triangle.2.circlepath",
+                        summary: summary,
+                        detail: detail, link: pr, prerequisites: task.blockedPrerequisites)
+        }
         let active = pr != nil && task.hasInProgressRevision
         let blocked = active && task.inRevisionBlockedOnly
+        if blocked, let revBlock = task.revisionBlockState {
+            return Self(id: .revision, tone: revBlock.needsHumanAction ? .attention : .pending,
+                        symbol: "arrow.triangle.2.circlepath",
+                        summary: revBlock.summary,
+                        detail: revBlock.details.joined(separator: "\n"),
+                        link: pr,
+                        prerequisites: revBlock.prerequisites)
+        }
         let reasons = context.inReviewRevisions.compactMap(\.blockedReason)
-        let actionable = ["human", "review_feedback", "merge_conflict", "ci_failure_exhausted", "deletion_signoff"]
         let needsHuman = reasons.contains { actionable.contains($0) }
-        let waiting = reasons.contains("dependency") ? "waiting for dependencies" : "blocked; reason not reported as requiring human action"
+            || task.blockedPrerequisites.contains(where: \.needsHumanAction)
+        let waiting = (reasons.contains("dependency") || !task.blockedPrerequisites.isEmpty)
+            ? "waiting for dependencies"
+            : "blocked; reason not reported as requiring human action"
         return Self(id: .revision, tone: blocked ? (needsHuman ? .attention : .pending) : active ? .progress : .neutral,
                     symbol: "arrow.triangle.2.circlepath",
                     summary: blocked ? "Revision: " + (needsHuman ? "needs attention" : waiting) : active ? "Revision: queued or running" : "Revision: none in flight",
-                    detail: reasons.joined(separator: "\n"), link: pr)
+                    detail: reasons.joined(separator: "\n"), link: pr,
+                    prerequisites: blocked ? task.blockedPrerequisites : [])
     }
 }
