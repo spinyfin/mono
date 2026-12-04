@@ -74,6 +74,8 @@ struct WorkCardStatus: Equatable, Identifiable {
     var workerCheck: LiveWorkerStateStore.CheckState? = nil
     var position: Int? = nil
     var detail: String = ""
+    var findingSummary: String? = nil
+    var findingDetails: [String] = []
     var link: URL? = nil
     struct BuildLink: Equatable { let name: String; let url: URL }
     var builds: [BuildLink] = []
@@ -286,9 +288,23 @@ struct WorkCardStatus: Equatable, Identifiable {
                     || blocking.map({ MergeBlockingKind.conveysConflict($0.kind) }) == true {
             result = Self(id: .merge, tone: .attention, symbol: "exclamationmark.triangle.fill", summary: "Merge: conflict needs attention")
         } else if blocking?.kind == MergeBlockingKind.queueRejected || blocking?.kind == MergeBlockingKind.mergeBlocked {
+            let rawReason = blocking?.statusLine ?? "request rejected"
+            let isMergeBlocked = blocking?.kind == MergeBlockingKind.mergeBlocked
+            let isReviewGate = task.mergeIntent?.status == "needs_review"
+                || rawReason.hasPrefix("Review before merging")
+            let defaultHeadline = isMergeBlocked ? "Merge blocked" : "Merge: \(blocking?.badgeLabel ?? "request rejected")"
+            let presentation = MergeGateFindingPresentation.parse(
+                rawText: rawReason,
+                isReviewGate: isReviewGate,
+                defaultHeadline: defaultHeadline
+            )
+            let shortTooltip = presentation.summary.map { "\(presentation.headline) — \($0)" } ?? presentation.headline
             result = Self(id: .merge, tone: task.mergeIntent?.isActive == true ? .progress : .attention,
-                          symbol: "nosign", summary: "Merge: " + (blocking?.statusLine ?? "request rejected"))
-            presentsEndedIntentReason = blocking?.kind == MergeBlockingKind.mergeBlocked
+                          symbol: "nosign", summary: shortTooltip,
+                          popoverTitle: presentation.headline,
+                          findingSummary: presentation.summary,
+                          findingDetails: presentation.details)
+            presentsEndedIntentReason = isMergeBlocked
             presentsBlockingStatusLine = blocking?.kind == MergeBlockingKind.queueRejected
         } else if task.mergeQueueState == "queued" && queue?.isTrunkTerminal != true {
             let position = queue?.position.map { ", position \($0)" } ?? ""
