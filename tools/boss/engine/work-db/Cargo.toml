@@ -19,6 +19,7 @@ boss-engine-attachments = { path = "../attachments" }
 boss-engine-automation-dedup = { path = "../automation-dedup" }
 boss-engine-board-gesture = { path = "../board-gesture" }
 boss-engine-driver = { path = "../driver" }
+boss-engine-driver-pacing = { path = "../driver-pacing" }
 boss-engine-effort = { path = "../effort" }
 boss-engine-proposal-validation = { path = "../proposal-validation" }
 boss-engine-recovery = { path = "../recovery" }

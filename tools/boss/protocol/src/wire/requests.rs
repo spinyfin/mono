@@ -2480,6 +2480,13 @@ pub enum FrontendRequest {
         scope: Option<DispatchPauseScope>,
     },
 
+    /// Override driver pacing. Replies with [`FrontendEvent::DriverTrafficSplitResult`].
+    SetDriverPacingOverride {
+        driver: String,
+        #[serde(default)]
+        override_mode: crate::types::DriverPacingOverride,
+    },
+
     /// Set the driver traffic split: how eligible `standard`-reasoning
     /// implementation work (`task_implementation`, `chore_implementation`,
     /// `revision_implementation`) is allocated four ways between the

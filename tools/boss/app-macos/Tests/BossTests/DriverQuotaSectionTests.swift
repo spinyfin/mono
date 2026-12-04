@@ -32,6 +32,44 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertNil(reading.bindingWindow(now: now, observedAtEpochS: 1000), "unused model group must not block Gemini")
     }
 
+    @MainActor
+    func testCompactSummaryUsesBindingLimitAndEngineWorkerCounts() {
+        let now = Date(timeIntervalSince1970: 1000)
+        let snapshot = BossDriverQuotaCapture.snapshot(now: 1000)
+        let row = DriverQuotaRow(entry: snapshot.entries[0], now: now, checking: true, pacing: snapshot.pacing[0])
+        XCTAssertEqual(row.summaryWindow?.id, "gemini-5h")
+        XCTAssertEqual(row.workersText, "0 of 0 workers")
+        XCTAssertEqual(row.pauseUntil, 7662)
+        XCTAssertTrue(row.statusText.hasPrefix("Paused until "))
+        XCTAssertFalse(row.explanation.contains("ceiling"))
+        XCTAssertFalse(row.explanation.contains("worker-h"))
+        let claude = DriverQuotaRow(entry: DriverQuotaSection.roster(from: snapshot)[1], now: now,
+                                   checking: true, pacing: snapshot.pacing[1])
+        XCTAssertEqual(claude.statusText, "Paced")
+        XCTAssertEqual(claude.workersText, "1 of 2 workers")
+        let pending = DriverQuotaRow(entry: claude.entry, now: now, checking: true)
+        XCTAssertEqual(pending.statusText, "—", "An unread driver must not claim healthy quota")
+    }
+
+    @MainActor
+    func testCompactSummaryUsesPacingWindowBeforeLargestPercentage() {
+        let now = Date(timeIntervalSince1970: 1000)
+        let snapshot = BossDriverQuotaCapture.snapshot(now: 1000)
+        guard case .reading(var reading) = snapshot.entries[0].outcome else { return XCTFail("reading") }
+        reading.windows[0].reading.usedPercent = 90
+        reading.windows[1].reading.usedPercent = 40
+        var pacing = snapshot.pacing[0]
+        pacing.cap = 2
+        pacing.groups[0].cap = 2
+        let entry = DriverQuotaEntry(driver: "agy", observedAtEpochS: 1000, outcome: .reading(reading))
+        let paced = DriverQuotaRow(entry: entry, now: now, checking: false, pacing: pacing)
+        XCTAssertEqual(paced.summaryWindow?.id, "gemini-5h")
+        XCTAssertEqual(paced.statusText, "Paced")
+        let unpaced = DriverQuotaRow(entry: entry, now: now, checking: false)
+        XCTAssertEqual(unpaced.summaryWindow?.id, "gemini-weekly")
+        XCTAssertEqual(reading.displayWindows.count, 4, "All limits remain available")
+    }
+
     func testMultipleWindowWirePayloadAndMalformedExtraWindow() {
         var payload: [String: Any] = ["state": "reading", "used_percent": 26.3,
             "window": ["kind": "weekly"], "source": "fixture",
@@ -379,6 +417,77 @@ final class DriverQuotaSectionTests: XCTestCase {
         let row = DriverQuotaRow(entry: entry, now: now, checking: false)
         let line = row.detailLine(for: reading(percent: 3)) ?? ""
         XCTAssertTrue(line.contains("read "), "a stale row must carry a freshness note: \(line)")
+    }
+
+    func testDecodesPacingStatusAndModelGroupsAndOverrideModes() {
+        let routing = DriverEffectiveRouting.decode(from: [
+            "effective": ["grok": 0, "claude": 60, "codex": 40, "agy": 0],
+            "exclusions": ["agy paced: cap 0"],
+            "all_unavailable": false,
+            "pacing": [
+                [
+                    "driver": "agy",
+                    "cap": 1,
+                    "active_workers": 1,
+                    "override_mode": ["mode": "auto"],
+                    "reason": "Claude / GPT-OSS: 8.0% left over 30m (8.15%/worker-h prior -> cap 1)",
+                    "measured_runs": 4,
+                    "tokens_per_worker_hour": 28_780,
+                    "requests_per_worker_hour_tenths": 30,
+                    "groups": [
+                        [
+                            "id": "claude-5h",
+                            "label": "5h",
+                            "model_group": "Claude / GPT-OSS",
+                            "window_minutes": 300,
+                            "remaining_bps": 800,
+                            "remaining_secs": 1800,
+                            "active_workers": 1,
+                            "cap": 1,
+                            "burn_bps_per_worker_hour": 815,
+                            "reason": "8.0% left over 30m -> cap 1",
+                        ],
+                    ],
+                ],
+                [
+                    "driver": "claude",
+                    "cap": 4,
+                    "active_workers": 2,
+                    "override_mode": ["mode": "cap", "max_workers": 4],
+                    "reason": "Concurrency capped at 4 workers by override",
+                    "measured_runs": 15,
+                    "tokens_per_worker_hour": 325_201,
+                    "requests_per_worker_hour_tenths": 133,
+                ],
+            ],
+        ])
+        XCTAssertEqual(routing.pacing.count, 2)
+        let agy = routing.pacing[0]
+        XCTAssertEqual(agy.capBadgeText, "Cap 1 · 1 active")
+        XCTAssertTrue(agy.isAtOrOverCap)
+        XCTAssertEqual(agy.groups.count, 1)
+        XCTAssertEqual(agy.groups[0].summaryLine, "Claude / GPT-OSS: cap 1 · 1 active")
+        XCTAssertEqual(agy.measuredHistoryLine, "Run history (4 runs): 29k tok/worker-h · 3.0 req/worker-h")
+
+        let claude = routing.pacing[1]
+        XCTAssertEqual(claude.overrideMode, .cap(maxWorkers: 4))
+        XCTAssertEqual(claude.capBadgeText, "Cap 4 · 2 active (override)")
+        XCTAssertFalse(claude.isAtOrOverCap)
+        XCTAssertEqual(claude.measuredHistoryLine, "Run history (15 runs): 325k tok/worker-h · 13.3 req/worker-h")
+
+        var fallbackSnap = DriverQuotaSnapshot.empty
+        fallbackSnap.pacing = [DriverPacingStatus(driver: "codex", cap: nil, activeWorkers: 0, overrideMode: .disabled, reason: "Disabled")]
+        XCTAssertEqual(
+            DriverQuotaSection.resolvedPacing(driver: "claude", routing: routing, quota: fallbackSnap)?.cap,
+            4
+        )
+        XCTAssertEqual(
+            DriverQuotaSection.resolvedPacing(driver: "codex", routing: routing, quota: fallbackSnap)?.capBadgeText,
+            "Uncapped · 0 active (override)"
+        )
+        XCTAssertEqual(DriverPacingOverride.cap(maxWorkers: 6).wireDictionary["max_workers"] as? Int, 6)
+        XCTAssertEqual(DriverPacingOverride.disabled.wireDictionary["mode"] as? String, "disabled")
+        XCTAssertEqual(DriverPacingOverride.auto.wireDictionary["mode"] as? String, "auto")
     }
 
     private func reading(percent: Double) -> DriverQuotaReading {

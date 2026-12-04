@@ -2,8 +2,9 @@
 
 use anyhow::{Context, Result, bail};
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DriverEffectiveRouting,
-    DriverTrafficSplit, FrontendEvent, FrontendRequest,
+    DRIVER_QUOTA_ORDER, DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
+    DriverEffectiveRouting, DriverPacingOverride, DriverPacingStatus, DriverTrafficSplit, FrontendEvent,
+    FrontendRequest,
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -131,6 +132,9 @@ fn render(view: &TrafficSplitView, json: bool) -> Result<String> {
         if view.routing.all_unavailable {
             result["all_unavailable"] = serde_json::Value::Bool(true);
         }
+        if !view.routing.pacing.is_empty() {
+            result["pacing"] = serde_json::to_value(&view.routing.pacing)?;
+        }
         Ok(serde_json::to_string(&result)?)
     } else {
         let mut lines = vec![
@@ -142,21 +146,195 @@ fn render(view: &TrafficSplitView, json: bool) -> Result<String> {
         }
         if view.routing.all_unavailable {
             lines.push(
-                "Effective routing: none — every funded driver is exhausted; new work waits until a quota is available again."
+                "Effective routing: none — every funded driver is exhausted or at its short-window concurrency cap; new work waits until capacity opens."
                     .to_owned(),
             );
         } else if let Some(effective) = view.routing.effective {
             lines.push(
-                "Effective routing (after quota holds; work-kind capabilities and explicit pins can restrict further):"
+                "Effective routing (after quota holds and concurrency pacing; work-kind capabilities and explicit pins can restrict further):"
                     .to_owned(),
             );
             for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
                 lines.push(format!("  {driver}: {}%", effective.share_for(driver).unwrap()));
             }
         }
+        let paced_lines: Vec<String> = view
+            .routing
+            .pacing
+            .iter()
+            .filter(|p| p.cap.is_some() || p.override_mode != DriverPacingOverride::Auto)
+            .map(format_pacing_headline)
+            .collect();
+        if !paced_lines.is_empty() {
+            lines.push("Short-window concurrency pacing:".to_owned());
+            for line in paced_lines {
+                lines.push(format!("  {line}"));
+            }
+        }
         lines.extend(exclusions);
         Ok(lines.join("\n"))
     }
+}
+
+#[derive(Debug, Default, PartialEq, Eq, clap::Args)]
+pub(crate) struct PacingArgs {
+    /// Show calculation reasons, all model groups, and run-history rates.
+    #[arg(long)]
+    pub(crate) details: bool,
+    /// Optional driver slug (`grok`, `claude`, `codex`, `agy`) to inspect or override.
+    pub(crate) driver: Option<String>,
+    /// Override the concurrent worker cap for `<DRIVER>` (`>= 1`).
+    #[arg(long, value_name = "MAX_WORKERS", requires = "driver", conflicts_with_all = ["disable", "auto"])]
+    pub(crate) cap: Option<usize>,
+    /// Disable short-window concurrency pacing for `<DRIVER>`.
+    #[arg(long, requires = "driver", conflicts_with_all = ["cap", "auto"])]
+    pub(crate) disable: bool,
+    /// Restore automatic short-window concurrency pacing for `<DRIVER>`.
+    #[arg(long, requires = "driver", conflicts_with_all = ["cap", "disable"])]
+    pub(crate) auto: bool,
+}
+
+impl PacingArgs {
+    fn validate_and_split(self) -> Result<(Option<String>, Option<DriverPacingOverride>)> {
+        let driver = match self.driver {
+            Some(raw) => {
+                let slug = raw.trim().to_owned();
+                if !DRIVER_QUOTA_ORDER.contains(&slug.as_str()) {
+                    bail!("unknown driver '{slug}'; expected one of grok, claude, codex, agy");
+                }
+                Some(slug)
+            }
+            None => None,
+        };
+        let override_mode = if let Some(max_workers) = self.cap {
+            if max_workers == 0 {
+                bail!("--cap must be at least 1 worker (set share to 0% in traffic-split to stop routing to a driver)");
+            }
+            Some(DriverPacingOverride::Cap { max_workers })
+        } else if self.disable {
+            Some(DriverPacingOverride::Disabled)
+        } else if self.auto {
+            Some(DriverPacingOverride::Auto)
+        } else {
+            None
+        };
+        if override_mode.is_some() && driver.is_none() {
+            bail!("--cap, --disable, and --auto require a <DRIVER> slug");
+        }
+        Ok((driver, override_mode))
+    }
+}
+
+fn format_pacing_headline(status: &DriverPacingStatus) -> String {
+    let workers = status.cap.map_or_else(
+        || "No cap".to_owned(),
+        |cap| format!("{} of {cap} workers", status.active_workers),
+    );
+    let state = match status.cap {
+        Some(0) => {
+            let resume = status
+                .groups
+                .iter()
+                .filter(|g| g.cap == 0)
+                .filter_map(|g| g.resume_at_epoch_s)
+                .max();
+            resume.map_or_else(
+                || "Paused".to_owned(),
+                |epoch| {
+                    format!(
+                        "Paused until {}",
+                        boss_engine_utils::format_local::format_local_epoch(epoch)
+                    )
+                },
+            )
+        }
+        Some(_) => "Paced".to_owned(),
+        None => "OK".to_owned(),
+    };
+    let mode = match status.override_mode {
+        DriverPacingOverride::Auto => "Auto",
+        DriverPacingOverride::Cap { .. } => "Override",
+        DriverPacingOverride::Disabled => "Cap off",
+    };
+    format!("{}: {state} · {workers} · {mode}", status.driver)
+}
+
+fn render_pacing(view: &TrafficSplitView, filter_driver: Option<&str>, json: bool, details: bool) -> Result<String> {
+    let statuses: Vec<&DriverPacingStatus> = view
+        .routing
+        .pacing
+        .iter()
+        .filter(|s| filter_driver.is_none_or(|d| s.driver == d))
+        .collect();
+    if json {
+        let body = serde_json::json!({
+            "pacing": statuses,
+            "configured_split": view.split,
+            "effective_split": view.routing.effective,
+        });
+        return Ok(serde_json::to_string(&body)?);
+    }
+    if statuses.is_empty() {
+        return Ok("No driver pacing state reported by engine.".to_owned());
+    }
+    let mut lines =
+        vec!["Driver pacing (use --details for calculations and run history, --json for all data):".to_owned()];
+    for status in statuses {
+        lines.push(format_pacing_headline(status));
+        if !details {
+            continue;
+        }
+        let configured_share = view.split.share_for(&status.driver).unwrap_or(0);
+        let effective_share = view
+            .routing
+            .effective
+            .and_then(|e| e.share_for(&status.driver))
+            .unwrap_or(0);
+        lines.push(format!("  Share {configured_share}% -> effective {effective_share}%"));
+        lines.push(format!("  {} active workers; {}", status.active_workers, status.reason));
+        if status.measured_runs > 0 {
+            let tok = status
+                .tokens_per_worker_hour
+                .map_or_else(|| "n/a".to_owned(), |v| format!("{v} tok/worker-h"));
+            let req = status
+                .requests_per_worker_hour_tenths
+                .map_or_else(|| "n/a".to_owned(), |v| format!("{:.1} req/worker-h", v as f64 / 10.0));
+            lines.push(format!("  run history ({} runs): {tok}, {req}", status.measured_runs));
+        }
+        for group in &status.groups {
+            let group_name = group.model_group.as_deref().unwrap_or(&group.label);
+            lines.push(format!(
+                "  group {group_name}: cap {} ({} active, {:.1}% left, {:.2}%/worker-h) — {}",
+                group.cap,
+                group.active_workers,
+                group.remaining_bps as f64 / 100.0,
+                group.burn_bps_per_worker_hour as f64 / 100.0,
+                group.reason
+            ));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+pub(crate) async fn run_pacing(socket_path: &Option<String>, json: bool, args: PacingArgs) -> Result<()> {
+    let details = args.details;
+    let (driver_filter, override_mode) = args.validate_and_split()?;
+    let view = match override_mode {
+        Some(mode) => {
+            let driver = driver_filter.clone().expect("validated driver for override");
+            request(
+                socket_path,
+                FrontendRequest::SetDriverPacingOverride {
+                    driver,
+                    override_mode: mode,
+                },
+            )
+            .await?
+        }
+        None => read(socket_path).await?,
+    };
+    println!("{}", render_pacing(&view, driver_filter.as_deref(), json, details)?);
+    Ok(())
 }
 
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, args: TrafficSplitArgs) -> Result<()> {
@@ -206,6 +384,7 @@ mod tests {
                 effective: Some(DriverTrafficSplit::new(0, 100, 0, 0)),
                 exclusions: vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
                 all_unavailable: false,
+                pacing: Vec::new(),
             },
         };
         let text = render(&view, false).unwrap();
@@ -228,6 +407,7 @@ mod tests {
                 effective: None,
                 exclusions: vec!["claude excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
                 all_unavailable: true,
+                pacing: Vec::new(),
             },
         };
         let text = render(&view, false).unwrap();
@@ -476,5 +656,111 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn pacing_subcommand_renders_caps_and_sends_overrides() {
+        assert!(crate::Cli::try_parse_from(["bossctl", "dispatch", "pacing", "--cap", "4"]).is_err());
+        assert!(
+            crate::Cli::try_parse_from(["bossctl", "dispatch", "pacing", "claude", "--cap", "4", "--disable"]).is_err()
+        );
+
+        let status = DriverPacingStatus::builder()
+            .driver("claude")
+            .cap(2)
+            .active_workers(1)
+            .reason("62.0% of Current session left over 3h00m (8.15%/worker-h prior -> cap 2)")
+            .measured_runs(15)
+            .tokens_per_worker_hour(325_201)
+            .requests_per_worker_hour_tenths(133)
+            .build();
+        let view = TrafficSplitView {
+            split: DriverTrafficSplit::new(0, 60, 40, 0),
+            routing: DriverEffectiveRouting {
+                effective: Some(DriverTrafficSplit::new(0, 60, 40, 0)),
+                exclusions: Vec::new(),
+                all_unavailable: false,
+                pacing: vec![status.clone()],
+            },
+        };
+        let text = render_pacing(&view, None, false, true).unwrap();
+        assert!(text.contains("claude: Paced · 1 of 2 workers · Auto"));
+        let compact = render_pacing(&view, None, false, false).unwrap();
+        assert!(!compact.contains("worker-h"));
+        assert!(!compact.contains(&status.reason));
+        assert!(compact.contains("--details"));
+        assert!(text.contains("325201 tok/worker-h"));
+        assert!(text.contains("13.3 req/worker-h"));
+        let json: serde_json::Value = serde_json::from_str(&render_pacing(&view, None, true, false).unwrap()).unwrap();
+        assert_eq!(json["pacing"][0]["cap"], 2);
+
+        // Zero cap fails client-side before touching any socket.
+        let missing = Some("/tmp/bossctl-never-opened-pacing.sock".to_owned());
+        let err = run_pacing(
+            &missing,
+            false,
+            PacingArgs {
+                details: false,
+                driver: Some("claude".to_owned()),
+                cap: Some(0),
+                disable: false,
+                auto: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("at least 1 worker"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("pacing.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let line = BufReader::new(reader).lines().next_line().await.unwrap().unwrap();
+            let request: boss_protocol::FrontendRequestEnvelope = serde_json::from_str(&line).unwrap();
+            let FrontendRequest::SetDriverPacingOverride { driver, override_mode } = request.payload else {
+                panic!("expected SetDriverPacingOverride, got {:?}", request.payload);
+            };
+            assert_eq!(driver, "claude");
+            assert_eq!(override_mode, DriverPacingOverride::Cap { max_workers: 4 });
+            let event = boss_protocol::FrontendEventEnvelope::response(
+                request.request_id,
+                FrontendEvent::DriverTrafficSplitResult {
+                    split: DriverTrafficSplit::new(0, 60, 40, 0),
+                    routing: DriverEffectiveRouting {
+                        effective: Some(DriverTrafficSplit::new(0, 60, 40, 0)),
+                        exclusions: Vec::new(),
+                        all_unavailable: false,
+                        pacing: vec![
+                            DriverPacingStatus::builder()
+                                .driver("claude")
+                                .cap(4)
+                                .active_workers(1)
+                                .override_mode(DriverPacingOverride::Cap { max_workers: 4 })
+                                .reason("Operator override caps concurrency at 4 workers")
+                                .build(),
+                        ],
+                    },
+                },
+            );
+            let mut bytes = serde_json::to_vec(&event).unwrap();
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await.unwrap();
+        });
+        run_pacing(
+            &Some(socket.to_string_lossy().into_owned()),
+            false,
+            PacingArgs {
+                details: false,
+                driver: Some("claude".to_owned()),
+                cap: Some(4),
+                disable: false,
+                auto: false,
+            },
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
     }
 }

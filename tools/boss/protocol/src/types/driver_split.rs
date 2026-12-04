@@ -55,6 +55,9 @@ pub struct DriverEffectiveRouting {
     /// True when no funded driver remains allocatable.
     #[serde(default, skip_serializing_if = "crate::types::common::is_false")]
     pub all_unavailable: bool,
+    /// Per-driver short-window concurrency pacing state and reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pacing: Vec<super::DriverPacingStatus>,
 }
 
 /// Default proxy base URL compiled into the Grok CLI.
