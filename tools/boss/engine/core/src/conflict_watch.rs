@@ -452,6 +452,28 @@ pub async fn on_conflict_detected_with(
     if auto_pr_maintenance_disabled(work_db, candidate, &probe.labels) {
         return false;
     }
+    if matches!(
+        work_db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url),
+        Ok(Some(_))
+    ) && crate::merge_conflict_handoff::start_resolution(
+        work_db,
+        &candidate.work_item_id,
+        &candidate.pr_url,
+        &crate::merge_conflict_handoff::ConflictEvidence {
+            confirmed: true,
+            base_branch: probe.base_ref_name.as_deref(),
+        },
+    )
+    .is_some()
+    {
+        publisher
+            .publish_work_item_changed(
+                &candidate.product_id,
+                &candidate.work_item_id,
+                "merge_conflict_resolution_requested",
+            )
+            .await;
+    }
     // Q7: when `auto-rebase-stacked-prs` is already chasing this PR,
     // step aside. Auto-rebase escalation owns the slot until it
     // hits a terminal status; the next conflict-watch sweep will
@@ -2424,7 +2446,7 @@ pub async fn on_resolved(
 }
 
 mod queue_eviction;
-pub(crate) use queue_eviction::on_queue_conflict_eviction;
+pub use queue_eviction::on_queue_conflict_eviction;
 
 #[cfg(test)]
 #[path = "conflict_watch_tests/mod.rs"]

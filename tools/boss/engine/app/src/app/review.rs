@@ -6,6 +6,10 @@
 //! context every handler receives.
 
 use super::review_ci_rebase::surface_ci_rebase_card_detail;
+use super::review_conflict_merge::{
+    ConflictEvidence, TrunkRefusalProbe, handle_blocked_conflict_merge, is_parked_for_conflict, refusal_conflict_probe,
+    refusal_may_be_mergeability, resume_trunk_conflict_resolution, start_conflict_resolution_for_merge,
+};
 use super::*;
 
 mod waiting;
@@ -148,7 +152,11 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                 return;
             }
         };
-        let ci_blocked_reason = if task_status == TaskStatus::InReview {
+        let is_conflict_blocked =
+            task_status == TaskStatus::Blocked && blocked_reason.as_deref() == Some("merge_conflict");
+        let ci_blocked_reason = if is_conflict_blocked {
+            None
+        } else if task_status == TaskStatus::InReview {
             // A previous Merge click may have rebased the PR and pushed, then
             // failed to arm (head-wait timeout, arming error). The pushed rebase
             // abandons the CI remediations, so the next in-flight CI poll can
@@ -284,6 +292,19 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     return;
                 }
             };
+        if is_conflict_blocked {
+            handle_blocked_conflict_merge(
+                &server_state,
+                &work_db,
+                &sink,
+                &request_id,
+                (&product_id, work_item_id, pr_url),
+                mechanism,
+                &confirmed_now,
+            )
+            .await;
+            return;
+        }
         if let Some(ci_blocked_reason) = ci_blocked_reason {
             super::review_ci_rebase::handle_ci_failure_merge_rebase(
                 super::review_ci_rebase::CiFailureMergeRebaseContext {
@@ -324,6 +345,7 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     .always_publish(false)
                     .release_deferred_conflict_on_refusal(true)
                     .kick_reconciler_on_error(false)
+                    .merge_probe(server_state.merge_probe.clone())
                     .recv_instant(recv_instant)
                     .build();
                 // Spawn the GitHub interaction so the main loop isn't blocked.
@@ -404,6 +426,10 @@ pub(super) struct DirectMergeArmRequest {
     /// transition.
     #[builder(default)]
     pub reply_already_sent: bool,
+    /// Reads the PR's base branch when a refusal turns out to be a conflict
+    /// and no rebase recorded it, so the resolution targets the PR's real
+    /// base rather than a guess.
+    pub merge_probe: Option<Arc<dyn MergeProbe>>,
 }
 
 /// Persist confirmation, call `gh pr merge --auto --squash`, record the
@@ -429,6 +455,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
         after_rebase,
         recv_instant,
         reply_already_sent,
+        merge_probe,
     } = req;
     tracing::info!(
         work_item_id = %work_item_id,
@@ -628,18 +655,25 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             }
             tracing::info!(request_id = %request_id, elapsed_ms = publication_started.elapsed().as_secs_f64() * 1000.0, "merge request board publication completed");
         }
-        Err(err) if err.is::<merge_when_ready::WaitingForChecks>() => {
-            let waiting = err
+        Err(err)
+            if err.is::<merge_when_ready::WaitingForChecks>()
+                || err.is::<merge_when_ready::MergeabilityUnsettled>() =>
+        {
+            let head_sha = err
                 .downcast_ref::<merge_when_ready::WaitingForChecks>()
-                .expect("typed waiting result");
-            let _ = work_db.forget_confirmed_merge_revisions(&confirmation);
+                .map(|w| w.head_sha.as_str())
+                .or_else(|| {
+                    err.downcast_ref::<merge_when_ready::MergeabilityUnsettled>()
+                        .map(|u| u.head_sha.as_str())
+                })
+                .expect("typed waiting or unsettled result");
             waiting::accept(
                 &work_db,
                 publisher.as_ref(),
                 &event_bus,
                 (&product_id, &work_item_id, &pr_url),
                 (&sink, &request_id),
-                &waiting.head_sha,
+                (head_sha, &confirmation),
                 reply_already_sent,
             )
             .await;
@@ -652,16 +686,34 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 error = %message,
                 "merge_when_ready: GitHub refused the merge request",
             );
-            // When enabled (the InReview path), a merge request is what a
+            // However the conflict was learned, a Merge gesture never asks the
+            // person to resolve it: the engine starts resolution and keeps the
+            // request standing, so `MergeFailure::Conflict` never reaches the card.
+            let is_conflict = matches!(
+                err.downcast_ref::<merge_when_ready::MergeFailure>(),
+                Some(merge_when_ready::MergeFailure::Conflict)
+            );
+            // Other refusals only start resolution when a conflict was being
+            // held back (the InReview path): a merge request is what a
             // deferred conflict waits for, and GitHub can refuse the request
-            // *because* of that conflict. The request still stands as a human
-            // asking: release the conflict so it is resolved now, and say so.
-            let conflict_released = if release_deferred_conflict_on_refusal {
-                release_deferred_conflict_for_merge(
+            // *because* of that conflict without saying so.
+            let conflict_released = if is_conflict || release_deferred_conflict_on_refusal {
+                let probed_base = match (after_rebase.as_ref(), merge_probe.as_ref()) {
+                    (None, Some(probe)) => probe.probe(&pr_url).await.ok().and_then(|probe| probe.base_ref_name),
+                    _ => None,
+                };
+                start_conflict_resolution_for_merge(
                     &work_db,
                     publisher.as_ref(),
                     &event_bus,
                     (&product_id, &work_item_id, &pr_url),
+                    ConflictEvidence {
+                        confirmed: is_conflict,
+                        base_branch: after_rebase
+                            .as_ref()
+                            .map(|after| after.base_branch.as_str())
+                            .or(probed_base.as_deref()),
+                    },
                 )
                 .await
             } else {
@@ -699,7 +751,11 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                     resolved_at: None,
                 });
             }
-            if conflict_released && let Err(err) = work_db.note_merge_refusal(&work_item_id, &message) {
+            // Conflict resolution owns the standing request without a refusal banner.
+            if conflict_released
+                && !is_conflict
+                && let Err(err) = work_db.note_merge_refusal(&work_item_id, &message)
+            {
                 tracing::warn!(work_item_id = %work_item_id, ?err, "merge_when_ready: could not keep the refusal");
             }
             if kick_reconciler_on_error {
@@ -736,51 +792,6 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             }
         }
     }
-}
-
-/// End the deferral of a merge conflict on `pr_url` because a merge was
-/// requested for it, and wake the merge poller so the resolution starts on
-/// its next pass rather than its next sweep. Returns `true` when a conflict
-/// was being held back. Only the request that GitHub refused needs this: an
-/// accepted one is recorded as a merge intent, which the conflict watcher
-/// already treats as the PR being ready.
-async fn release_deferred_conflict_for_merge(
-    work_db: &WorkDb,
-    publisher: &dyn boss_execution_contracts::ExecutionPublisher,
-    event_bus: &EventBus,
-    (product_id, work_item_id, pr_url): (&str, &str, &str),
-) -> bool {
-    let request = (|| -> anyhow::Result<bool> {
-        let Some(deferral) = work_db.open_conflict_deferral(work_item_id)? else {
-            return Ok(false);
-        };
-        if deferral.pr_url != pr_url {
-            return Ok(false);
-        }
-        work_db.start_merge_conflict_resolution(work_item_id, pr_url, &deferral.base_branch)
-    })();
-    match request {
-        Ok(true) => {}
-        Ok(false) => return false,
-        Err(err) => {
-            tracing::warn!(%work_item_id, ?err, "merge_when_ready: could not retain merge request for resolution");
-            return false;
-        }
-    }
-    if let Err(err) = work_db.end_conflict_deferral(work_item_id, boss_work_db::ConflictDeferralEnd::MergeRequested) {
-        // The durable request also releases deferral on the next watcher pass.
-        tracing::warn!(%work_item_id, %pr_url, ?err, "merge_when_ready: deferred conflict will be released by the poller");
-    }
-    // GitHub refused the submission, so there is no accepted head to record:
-    // the request is for the PR as the merge poller last saw it.
-    remember_merge_request(work_db, work_item_id, pr_url, None);
-    publisher
-        .publish_work_item_changed(product_id, work_item_id, "merge_conflict_resolution_requested")
-        .await;
-    event_bus.publish(Event::PrReconcileRequested {
-        pr_url: pr_url.to_owned(),
-    });
-    true
 }
 
 /// Optional post-rebase tracking recorded after merge is armed.
@@ -994,6 +1005,21 @@ pub(super) async fn handle_trunk_queue_merge(
                         }
                     }
                 }
+                Some(active) if !retire_stale_and_retry && is_parked_for_conflict(&active, &pr_url) => {
+                    // The queue rejected the PR for a conflict and the intent
+                    // is parked. Merge means "get this merged": start or
+                    // await the resolution, or resubmit if it is mergeable.
+                    resume_trunk_conflict_resolution(
+                        &server_state,
+                        &work_db,
+                        &sink,
+                        &request_id,
+                        (&product_id, work_item_id, pr_url),
+                        reply_already_sent,
+                    )
+                    .await;
+                    return;
+                }
                 Some(active) => {
                     // Duplicate click: an intent is already active for this
                     // work item. Never re-submit — repeatedly POSTing the same
@@ -1052,6 +1078,7 @@ pub(super) async fn handle_trunk_queue_merge(
 
     let trunk_client = server_state.trunk_client.clone();
     let event_bus = server_state.event_bus.clone();
+    let server_state_for_submit = server_state.clone();
     tracing::info!(
         %work_item_id,
         %pr_url,
@@ -1134,6 +1161,51 @@ pub(super) async fn handle_trunk_queue_merge(
                 }
             }
             Err(err) => {
+                // The queue can refuse a PR because it conflicts (or while
+                // GitHub's mergeability is still UNKNOWN). That is not an
+                // error to show: park the submission the way a queue eviction
+                // does, keep the request, and hand off to resolution or
+                // durable reconciliation (whose landing resubmits the PR).
+                // Response delivery is independent of conflict handling: when
+                // acceptance was already sent (e.g. post-CI-rebase), only the
+                // duplicate response is suppressed.
+                if !matches!(
+                    err,
+                    boss_trunk_client::TrunkError::Auth(_) | boss_trunk_client::TrunkError::Transport(_)
+                ) {
+                    let probe_verdict = refusal_conflict_probe(&server_state_for_submit, &pr_url).await;
+                    if (probe_verdict == TrunkRefusalProbe::Conflict
+                        || (probe_verdict == TrunkRefusalProbe::Unsettled && refusal_may_be_mergeability(&err)))
+                        && matches!(
+                            work_db.record_trunk_merge_intent_state(
+                                &intent.id,
+                                boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
+                            ),
+                            Ok(true)
+                        )
+                    {
+                        record_after_rebase(&work_db, &work_item_id, &pr_url, after_rebase.as_ref());
+                        tracing::info!(
+                            %work_item_id,
+                            %pr_url,
+                            intent_id = %intent.id,
+                            error = %err,
+                            ?probe_verdict,
+                            outcome = "conflict",
+                            "merge_when_ready: Trunk refused the submission over a conflict or unsettled mergeability; preserving durable continuation",
+                        );
+                        resume_trunk_conflict_resolution(
+                            &server_state_for_submit,
+                            &work_db,
+                            &sink,
+                            &request_id,
+                            (&product_id, work_item_id, pr_url),
+                            reply_already_sent,
+                        )
+                        .await;
+                        return;
+                    }
+                }
                 work_db.observe_merge_lifecycle_detail(
                     &work_item_id,
                     "attempt_failed",

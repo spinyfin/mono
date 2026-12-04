@@ -126,6 +126,7 @@ async fn merge_preflight_failures_are_plain_language() {
 }
 
 mod auto_merge_disabled;
+mod conflict_merge;
 mod plain_refusals;
 
 use std::time::Duration;
@@ -724,6 +725,7 @@ struct FakeDirectMergeExecutor {
     head_sha: String,
     /// When set, GitHub refuses the merge request with this message.
     refusal: Option<String>,
+    failure: Option<boss_engine_runtime::merge_when_ready::MergeFailure>,
 }
 
 impl FakeDirectMergeExecutor {
@@ -732,6 +734,14 @@ impl FakeDirectMergeExecutor {
             calls: std::sync::Mutex::new(Vec::new()),
             head_sha: head_sha.to_owned(),
             refusal: None,
+            failure: None,
+        }
+    }
+
+    fn failing(failure: boss_engine_runtime::merge_when_ready::MergeFailure) -> Self {
+        Self {
+            failure: Some(failure),
+            ..Self::returning("unused-head")
         }
     }
 
@@ -753,6 +763,9 @@ impl Default for FakeDirectMergeExecutor {
 impl boss_engine_runtime::merge_when_ready::DirectMergeExecutor for FakeDirectMergeExecutor {
     async fn execute(&self, pr_url: &str) -> anyhow::Result<boss_engine_runtime::merge_when_ready::DirectMergeSuccess> {
         self.calls.lock().unwrap().push(pr_url.to_owned());
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone().into());
+        }
         if let Some(message) = &self.refusal {
             anyhow::bail!("{message}");
         }
@@ -1128,125 +1141,6 @@ async fn direct_merge_request_marks_task_queued_and_broadcasts() {
     );
 
     server.verify().await;
-}
-
-/// A merge request is what a deferred merge conflict waits for. GitHub can
-/// refuse the request because the PR conflicts, so the refusal must still
-/// release the conflict for resolution (and say so) instead of leaving the
-/// PR unmergeable and unresolved. A PR with nothing deferred gets the
-/// plain error.
-#[tokio::test]
-async fn refused_merge_request_releases_a_deferred_conflict() {
-    let server = MockServer::start().await;
-    let refusal = "Resolve the PR conflicts before merging again.";
-    let direct_executor = Arc::new(FakeDirectMergeExecutor::refusing(refusal));
-    let (state, _temp) =
-        test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(direct_executor.clone()));
-    let product = create_test_product_with_repo(
-        &state.work_db,
-        "deferred-conflict-product",
-        Some("git@github.com:brianduff/flunge.git"),
-    );
-    let in_review = |name: &str, pr: &str| {
-        let chore = create_test_chore_manual(&state.work_db, product.id.clone(), name);
-        state
-            .work_db
-            .update_work_item(
-                &chore.id,
-                WorkItemPatch {
-                    status: Some("in_review".into()),
-                    pr_url: Some(pr.into()),
-                    ..WorkItemPatch::default()
-                },
-            )
-            .unwrap();
-        chore.id
-    };
-    let deferred_pr = "https://github.com/brianduff/flunge/pull/995";
-    let deferred = in_review("deferred-conflict-chore", deferred_pr);
-    let plain = in_review("plain-chore", "https://github.com/brianduff/flunge/pull/996");
-    state
-        .work_db
-        .record_conflict_deferral(
-            boss_work_db::ConflictResolutionInsertInput::builder()
-                .product_id(product.id.clone())
-                .work_item_id(deferred.clone())
-                .pr_url(deferred_pr)
-                .pr_number(995)
-                .head_branch("feature")
-                .base_branch("main")
-                .base_sha_at_trigger("base-1")
-                .head_sha_before("head-1")
-                .build(),
-        )
-        .unwrap();
-
-    let merge_error = |work_item_id: String| {
-        let (state, sink) = (state.clone(), make_session_sink());
-        async move {
-            handle_merge_when_ready(
-                dispatch_ctx(&state, &sink),
-                FrontendRequest::MergeWhenReady {
-                    confirmed_revisions: vec![],
-                    work_item_id,
-                },
-            )
-            .await;
-            let envelope = tokio::time::timeout(Duration::from_secs(2), sink.next())
-                .await
-                .expect("the refusal must be reported")
-                .expect("a response should be enqueued");
-            match envelope.payload {
-                FrontendEvent::WorkError { message } => message,
-                FrontendEvent::MergeWhenReadyAccepted { action, .. } => action,
-                other => panic!("expected a merge response, got {other:?}"),
-            }
-        }
-    };
-
-    // The bus has no replay: subscribe before the request.
-    let mut pr_reconcile_requests = state.event_bus.subscribe(boss_event_bus::TopicFilter::kind(
-        boss_event_bus::EventKind::PrReconcileRequested,
-    ));
-    let message = merge_error(deferred.clone()).await;
-    assert_eq!(message, "resolving_conflicts");
-    match pr_reconcile_requests.recv().await {
-        Some(boss_event_bus::Event::PrReconcileRequested { pr_url }) => assert_eq!(pr_url, deferred_pr),
-        other => panic!("the merge poller must be woken for the released PR, got {other:?}"),
-    }
-    assert!(
-        state.work_db.open_conflict_deferral(&deferred).unwrap().is_none(),
-        "the merge request releases the deferred conflict"
-    );
-    let rows = state
-        .work_db
-        .list_conflict_resolutions(None, &[], Some(&deferred), None)
-        .unwrap();
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].status, boss_work_db::CONFLICT_STATUS_DEFERRAL_ENDED);
-    assert_eq!(rows[0].deferral_end_reason.as_deref(), Some("merge_requested"));
-    // The engine retains the merge request while the conflict watcher
-    // starts resolution on its next pass.
-    let WorkItem::Chore(task) = state.work_db.get_work_item(&deferred).unwrap() else {
-        panic!("expected a chore");
-    };
-    assert_eq!(task.status, TaskStatus::InReview);
-    assert_eq!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
-    assert!(
-        task.merge_intent.as_ref().is_some_and(|intent| intent.is_active()),
-        "a request GitHub refused over the conflict still stands"
-    );
-    let detail = task.merge_queue_detail.unwrap();
-    assert!(detail.contains("Resolving conflicts with main"));
-    let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
-    assert_eq!(detail["refusal"], refusal);
-
-    let message = merge_error(plain).await;
-    assert_eq!(
-        message,
-        "This PR could not be merged; check it on GitHub and try again."
-    );
-    assert_plain_merge_message(&message);
 }
 
 /// The other way a person asks for a deferred conflict: retrying its

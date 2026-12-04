@@ -136,7 +136,38 @@ pub(super) async fn hand_eviction_to_conflict_lane(
         "trunk queue poller: eviction was a merge failure, not a test failure; \
          handed to the conflict lane (no CI attempt consumed)",
     );
-    snap_card_back_to_review(ctx, member, "trunk_queue_merge_failure", outcome).await;
+    let projected_resolving = matches!(
+        remediation,
+        Remediation::RevisionSpawned | Remediation::AlreadyInFlight | Remediation::LeftToConflictSweep
+    ) && matches!(
+        ctx.work_db
+            .active_merge_intent(&member.intent.work_item_id, &member.intent.pr_url),
+        Ok(Some(_))
+    ) && boss_work_db::merge_conflict_handoff::start_resolution(
+        ctx.work_db,
+        &member.intent.work_item_id,
+        &member.intent.pr_url,
+        &boss_work_db::merge_conflict_handoff::ConflictEvidence {
+            confirmed: true,
+            base_branch: Some(&member.intent.target_branch),
+        },
+    )
+    .is_some();
+    if projected_resolving {
+        ctx.publisher
+            .publish_work_item_changed(
+                &member.product_id,
+                &member.intent.work_item_id,
+                "merge_conflict_resolution_requested",
+            )
+            .await;
+    } else if !ctx
+        .work_db
+        .merge_conflict_resolution_requested(&member.intent.work_item_id, &member.intent.pr_url)
+        .unwrap_or(false)
+    {
+        snap_card_back_to_review(ctx, member, "trunk_queue_merge_failure", outcome).await;
+    }
     let title = match colliding_pr {
         Some(pr) => format!("Trunk could not merge this PR: it conflicted with queued PR #{pr}"),
         None => "Trunk could not merge this PR: it conflicts with the target branch".to_owned(),

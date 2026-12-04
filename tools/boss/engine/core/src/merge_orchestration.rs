@@ -43,7 +43,11 @@ pub(super) async fn orchestrate(
             reject_failed_checks(&checks)?;
         }
     }
-    let accepted = command_error::attempt_merge(ready(&probe), |mode| client.merge(pr_url, &head_sha, mode)).await?;
+    let accepted = match command_error::attempt_merge(ready(&probe), |mode| client.merge(pr_url, &head_sha, mode)).await
+    {
+        Ok(accepted) => accepted,
+        Err(failure) => return Err(settle_refusal(client, pr_url, &head_sha, failure).await),
+    };
     if !accepted {
         // A policy refusal alone does not prove checks are pending. Refresh
         // after both commands before promising an engine-owned continuation.
@@ -67,6 +71,44 @@ pub(super) async fn orchestrate(
     Ok(DirectMergeSuccess { head_sha })
 }
 
+/// GitHub computes mergeability lazily, so a probe taken just before the
+/// request can be stale (`UNKNOWN`, or even `MERGEABLE` before a base-branch
+/// move) for a PR that does conflict, and the refusal that follows may not
+/// name the conflict. Ask again once the request has made GitHub settle, so a
+/// conflict is reported as one rather than as a generic refusal the person
+/// cannot act on.
+///
+/// When the fresh state still has not settled the outcome cannot depend on
+/// timing or on a second press: the request is held as a durable pending
+/// request ([`MergeabilityUnsettled`]), which the merge poller reconciles
+/// against the PR's state on every pass, starting conflict resolution if it
+/// turns out to conflict without pausing with a misleading pending-checks
+/// banner.
+async fn settle_refusal(
+    client: &dyn MergeClient,
+    pr_url: &str,
+    head_sha: &str,
+    failure: MergeFailure,
+) -> anyhow::Error {
+    let refusal_may_hide_conflict = matches!(failure, MergeFailure::Other | MergeFailure::BranchRules);
+    if refusal_may_hide_conflict && let Ok(settled) = client.probe(pr_url).await {
+        if is_conflicting(&settled) {
+            return MergeFailure::Conflict.into();
+        }
+        if settled.mergeable == "UNKNOWN" && settled.head_ref_oid == head_sha && settled.state == "OPEN" {
+            return MergeabilityUnsettled {
+                head_sha: head_sha.to_owned(),
+            }
+            .into();
+        }
+    }
+    failure.into()
+}
+
+fn is_conflicting(probe: &MergeProbe) -> bool {
+    probe.mergeable == "CONFLICTING" || probe.merge_state_status == "DIRTY"
+}
+
 async fn verify_waiting_for_checks(client: &dyn MergeClient, pr_url: &str, head_sha: &str) -> Result<bool> {
     let probe = client.probe(pr_url).await?;
     validate_probe(&probe, head_sha)?;
@@ -88,7 +130,7 @@ fn validate_probe(probe: &MergeProbe, head_sha: &str) -> Result<()> {
     if probe.state != "OPEN" {
         return Err(MergeFailure::Closed.into());
     }
-    if probe.mergeable == "CONFLICTING" {
+    if is_conflicting(probe) {
         return Err(MergeFailure::Conflict.into());
     }
     if probe.is_draft {

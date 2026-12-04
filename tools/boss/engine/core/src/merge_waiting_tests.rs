@@ -21,8 +21,8 @@ impl DirectMergeExecutor for Executor {
         if let Some(failure) = self.failure {
             return Err(match failure {
                 "permission" => super::super::MergeFailure::Permission.into(),
+                "conflict" => super::super::MergeFailure::Conflict.into(),
                 "policy" => super::super::MergeFailure::BranchRules.into(),
-                "conflict" => MergeFailure::Conflict.into(),
                 "failed" => MergeFailure::FailedChecks.into(),
                 "other" => super::super::MergeFailure::Other.into(),
                 "ProbeUnavailable" => MergeFailure::ProbeUnavailable.into(),
@@ -233,6 +233,54 @@ async fn changed_or_refused_pr_pauses_visibly() {
         assert!(intent.detail.unwrap().starts_with("Merge paused:"));
         assert_eq!(executor.heads.lock().unwrap().len(), usize::from(case == "permission"));
     }
+}
+
+fn resolving(db: &WorkDb, candidate: &PendingMergeCheck) -> bool {
+    db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+}
+
+fn request_stands(db: &WorkDb, candidate: &PendingMergeCheck) -> bool {
+    db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .is_some()
+}
+
+#[tokio::test]
+async fn a_conflict_seen_while_waiting_starts_resolution_and_keeps_the_request() {
+    let (_dir, db, candidate, executor) = fixture();
+    let mut observed = probe(&candidate, OpenPrStatus::conflict_only());
+    observed.base_ref_name = Some("release".into());
+    for _ in 0..3 {
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    }
+    assert!(resolving(&db, &candidate), "the card enters the resolving state");
+    assert!(request_stands(&db, &candidate), "the request is kept");
+    assert!(executor.heads.lock().unwrap().is_empty());
+    let boss_protocol::WorkItem::Chore(task) = db.get_work_item(&candidate.work_item_id).unwrap() else {
+        panic!("chore");
+    };
+    let detail = task.merge_queue_detail.unwrap();
+    assert!(detail.contains("Resolving conflicts with release"), "{detail}");
+    assert!(!detail.contains("resolve the PR conflicts"), "{detail}");
+}
+
+#[tokio::test]
+async fn a_typed_conflict_refusal_from_the_continuation_starts_resolution_and_keeps_the_request() {
+    // GitHub reads the PR as clean and ready, then refuses the merge for a conflict.
+    let (_dir, db, candidate, mut executor) = fixture();
+    executor.failure = Some("conflict");
+    let observed = probe(&candidate, OpenPrStatus::clean());
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    assert_eq!(executor.heads.lock().unwrap().len(), 1);
+    assert!(resolving(&db, &candidate));
+    assert!(request_stands(&db, &candidate));
+    // The resolution owns the request now: a changed head is not a pause.
+    let mut moved = observed.clone();
+    moved.head_ref_oid = Some("resolved-head".into());
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &moved, &executor).await;
+    assert!(request_stands(&db, &candidate));
+    assert_eq!(executor.heads.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -611,4 +659,278 @@ async fn disabled_repairs_end_a_check_wait_even_if_checks_later_turn_green() {
         );
         assert!(executor.heads.lock().unwrap().is_empty());
     }
+}
+
+/// When a waiting request hands off a conflict to resolution, its waiting
+/// marker is converted to an ordinary standing request so that once resolution
+/// finishes on a new head, the next sweep's `resume_waiting_merge` does not
+/// pause it with "the PR changed".
+#[tokio::test]
+async fn conflict_handoff_from_waiting_request_survives_resolution_on_new_head() {
+    let (_dir, db, candidate, executor) = fixture();
+    let conflicting = probe(&candidate, OpenPrStatus::conflict_only());
+    assert!(
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &conflicting, &executor).await,
+        "first conflict probe hands off to resolution"
+    );
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .expect("standing request stays active");
+    assert_eq!(
+        intent.reason, None,
+        "waiting_for_checks marker must be cleared on handoff"
+    );
+
+    // Resolution finishes on a new head and arms GitHub auto-merge.
+    assert!(
+        db.finish_merge_conflict_resolution(&candidate.work_item_id, &candidate.pr_url, "resolved-head")
+            .unwrap()
+    );
+
+    // Next sweep arrives with a clean probe on the new head.
+    let mut clean_after_fix = probe(&candidate, OpenPrStatus::clean());
+    clean_after_fix.head_ref_oid = Some("resolved-head".into());
+    assert!(!resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &clean_after_fix, &executor).await);
+    let standing = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .expect("request must remain active after resolution lands on a new head");
+    assert!(
+        !standing.detail.as_deref().unwrap_or_default().contains("Merge paused"),
+        "no pause banner should be written, got {:?}",
+        standing.detail
+    );
+    assert!(executor.heads.lock().unwrap().is_empty());
+}
+
+/// An orchestration vague refusal followed by an UNKNOWN refresh yields
+/// `MergeabilityUnsettled`, which keeps the waiting request standing (never
+/// pausing with a misleading pending-checks banner) so a later CONFLICTING
+/// probe hands off to resolution with no second press.
+#[tokio::test]
+async fn unsettled_unknown_refusal_keeps_waiting_request_until_conflict_probe_hands_off() {
+    use std::collections::VecDeque;
+
+    struct ScriptedUnsettledExecutor {
+        steps: Mutex<VecDeque<Result<DirectMergeSuccess>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DirectMergeExecutor for ScriptedUnsettledExecutor {
+        async fn execute(&self, _: &str) -> Result<DirectMergeSuccess> {
+            self.steps.lock().unwrap().pop_front().expect("step")
+        }
+        async fn execute_matching_head(&self, _: &str, _: Option<&str>) -> Result<DirectMergeSuccess> {
+            self.steps.lock().unwrap().pop_front().expect("step")
+        }
+        async fn disarm(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    // Drive `orchestrate` through: stale MERGEABLE probe -> vague Other refusal -> UNKNOWN refresh.
+    struct StaleThenUnknownClient {
+        probes: Mutex<VecDeque<super::super::MergeProbe>>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::orchestration::MergeClient for StaleThenUnknownClient {
+        async fn probe(&self, _: &str) -> Result<super::super::MergeProbe> {
+            Ok(self.probes.lock().unwrap().pop_front().expect("probe"))
+        }
+        async fn checks(&self, _: &str) -> Result<Vec<serde_json::Value>> {
+            Ok(vec![serde_json::json!({ "bucket": "pass" })])
+        }
+        async fn merge(&self, _: &str, _: &str, _: super::super::command_error::MergeMode) -> Result<(), MergeFailure> {
+            Err(MergeFailure::Other)
+        }
+    }
+
+    let client = StaleThenUnknownClient {
+        probes: Mutex::new(VecDeque::from([
+            super::super::MergeProbe::builder()
+                .head_ref_oid("approved-head")
+                .merge_state_status("CLEAN")
+                .mergeable("MERGEABLE")
+                .state("OPEN")
+                .is_draft(false)
+                .build(),
+            super::super::MergeProbe::builder()
+                .head_ref_oid("approved-head")
+                .merge_state_status("BLOCKED")
+                .mergeable("UNKNOWN")
+                .state("OPEN")
+                .is_draft(false)
+                .build(),
+        ])),
+    };
+    let orchestration_err = super::super::orchestration::orchestrate(
+        &client,
+        "https://github.com/example/repo/pull/42",
+        Some("approved-head"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        orchestration_err.is::<MergeabilityUnsettled>(),
+        "expected MergeabilityUnsettled, got {orchestration_err:?}"
+    );
+
+    let (_dir, db, candidate, _) = fixture();
+    let executor = ScriptedUnsettledExecutor {
+        steps: Mutex::new(VecDeque::from([
+            Err(orchestration_err),
+            Err(MergeabilityUnsettled {
+                head_sha: "approved-head".into(),
+            }
+            .into()),
+            Err(MergeabilityUnsettled {
+                head_sha: "approved-head".into(),
+            }
+            .into()),
+            Err(MergeabilityUnsettled {
+                head_sha: "approved-head".into(),
+            }
+            .into()),
+        ])),
+    };
+
+    // Sweep 1: stale clean probe triggers executor -> MergeabilityUnsettled -> request stays standing.
+    let stale_clean = probe(&candidate, OpenPrStatus::clean());
+    for _ in 0..4 {
+        assert!(!resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &stale_clean, &executor).await);
+        assert!(request_stands(&db, &candidate));
+    }
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .expect("waiting request must stay active after UNKNOWN refresh");
+    assert_eq!(intent.reason.as_deref(), Some("waiting_for_checks"));
+    assert_eq!(intent.detail.as_deref(), Some("Will merge when checks pass"));
+
+    // Sweep 2: GitHub settles to CONFLICTING -> hands off to conflict resolution with no second press.
+    let conflicting = probe(&candidate, OpenPrStatus::conflict_only());
+    assert!(resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &conflicting, &executor).await);
+    assert!(resolving(&db, &candidate));
+    assert!(request_stands(&db, &candidate));
+}
+
+/// When a clean cached probe triggers a typed Conflict refusal during
+/// `resume_waiting_merge`, the same sweep pass must not immediately invoke
+/// `resume_merge_after_conflict` using that older clean probe and overwrite
+/// the resolving state with a terminal "Merge paused" failure.
+#[tokio::test]
+async fn full_sweep_preserves_resolving_state_after_waiting_typed_conflict_refusal() {
+    use boss_engine_merge_poller::MergeProbe;
+    use std::sync::Arc;
+
+    struct StaticCleanProbe(PrLifecycleProbe);
+
+    #[async_trait::async_trait]
+    impl MergeProbe for StaticCleanProbe {
+        async fn probe(&self, _pr_url: &str) -> Result<PrLifecycleProbe> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct ConflictExecutor {
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl DirectMergeExecutor for ConflictExecutor {
+        async fn execute(&self, _: &str) -> Result<DirectMergeSuccess> {
+            *self.calls.lock().unwrap() += 1;
+            Err(MergeFailure::Conflict.into())
+        }
+        async fn execute_matching_head(&self, _: &str, _: Option<&str>) -> Result<DirectMergeSuccess> {
+            *self.calls.lock().unwrap() += 1;
+            Err(MergeFailure::Conflict.into())
+        }
+        async fn disarm(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let (_dir, db, candidate, _) = fixture();
+    let executor = Arc::new(ConflictExecutor { calls: Mutex::new(0) });
+    let host =
+        crate::merge_poller_adapters::CoreSweepHost::with_remediation(None).with_merge_executor(executor.clone());
+    let clean_probe = StaticCleanProbe(probe(&candidate, OpenPrStatus::clean()));
+
+    // Run a full sweep pass with the clean cached probe and a Conflict-returning executor.
+    let _ = boss_engine_merge_poller::run_one_pass(&db, &clean_probe, &NoopExecutionPublisher, None, None, Some(&host))
+        .await;
+
+    assert_eq!(
+        *executor.calls.lock().unwrap(),
+        1,
+        "resume_merge_after_conflict must not run in the same sweep after a fresh conflict handoff"
+    );
+    assert!(resolving(&db, &candidate), "card must remain in resolving_conflicts");
+    assert!(
+        request_stands(&db, &candidate),
+        "standing merge request must remain active"
+    );
+    let boss_protocol::WorkItem::Chore(task) = db.get_work_item(&candidate.work_item_id).unwrap() else {
+        panic!("chore");
+    };
+    let detail = task.merge_queue_detail.unwrap_or_default();
+    assert!(
+        detail.contains("Resolving conflicts with"),
+        "expected neutral resolving detail, got {detail}"
+    );
+    assert!(
+        !detail.contains("Merge paused"),
+        "must not write a terminal Merge paused banner, got {detail}"
+    );
+
+    // Even if a later clean sweep invokes `resume_after_conflict`, standing
+    // requests hand off to `settle_after_clean_probe` and keep the request
+    // standing without writing a terminal failure.
+    super::super::resume_after_conflict(&db, &NoopExecutionPublisher, &candidate, executor.as_ref()).await;
+    assert!(request_stands(&db, &candidate));
+    struct EquivalentReview;
+
+    #[async_trait::async_trait]
+    impl boss_engine_merge_intent_review::RepairReview for EquivalentReview {
+        async fn assess(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure>
+        {
+            Ok(boss_engine_merge_intent_review::Decision::Equivalent(
+                "Same behavior".into(),
+            ))
+        }
+    }
+
+    let calls = *executor.calls.lock().unwrap();
+    for _ in 0..4 {
+        super::super::resume_after_conflict(&db, &NoopExecutionPublisher, &candidate, executor.as_ref()).await;
+        crate::merge_intent::settle_after_clean_probe(
+            &db,
+            &NoopExecutionPublisher,
+            &candidate,
+            executor.as_ref(),
+            &EquivalentReview,
+        )
+        .await;
+    }
+    assert_eq!(
+        *executor.calls.lock().unwrap(),
+        calls,
+        "stale clean sweeps must not retry the same conflict generation"
+    );
+    let boss_protocol::WorkItem::Chore(task) = db.get_work_item(&candidate.work_item_id).unwrap() else {
+        panic!("chore");
+    };
+    let detail = task.merge_queue_detail.unwrap_or_default();
+    assert!(
+        !detail.contains("Merge paused"),
+        "typed Conflict in resume_after_conflict must not write a terminal failure, got {detail}"
+    );
 }

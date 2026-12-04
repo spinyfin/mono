@@ -58,12 +58,46 @@ fn retryable_failure(reason: &str) -> QueueConflictHandoff {
     }
 }
 
+/// Project a PR with a standing merge request into the neutral resolving state
+/// when a queue eviction hands it to conflict remediation.
+async fn project_resolving_for_standing_request(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    base_branch: Option<&str>,
+) {
+    if !matches!(
+        work_db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url),
+        Ok(Some(_))
+    ) {
+        return;
+    }
+    let projected = crate::merge_conflict_handoff::start_resolution(
+        work_db,
+        &candidate.work_item_id,
+        &candidate.pr_url,
+        &crate::merge_conflict_handoff::ConflictEvidence {
+            confirmed: true,
+            base_branch,
+        },
+    );
+    if projected.is_some() {
+        publisher
+            .publish_work_item_changed(
+                &candidate.product_id,
+                &candidate.work_item_id,
+                "merge_conflict_resolution_requested",
+            )
+            .await;
+    }
+}
+
 /// Ensure exactly one live conflict remediation exists for a PR the merge
 /// queue evicted for a merge conflict. `probe` supplies the branch names,
 /// SHAs and labels; its mergeability is deliberately not consulted.
 /// `colliding_pr` names the queued sibling PR when Trunk's eviction comment
 /// identified one.
-pub(crate) async fn on_queue_conflict_eviction(
+pub async fn on_queue_conflict_eviction(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
     pr_checker: &dyn PrStateChecker,
@@ -75,7 +109,10 @@ pub(crate) async fn on_queue_conflict_eviction(
         return not_started("automatic PR maintenance is turned off for this PR");
     }
     match work_db.has_live_conflict_revision_for_pr(&candidate.pr_url) {
-        Ok(true) => return QueueConflictHandoff::AlreadyInFlight,
+        Ok(true) => {
+            project_resolving_for_standing_request(work_db, publisher, candidate, probe.base_ref_name.as_deref()).await;
+            return QueueConflictHandoff::AlreadyInFlight;
+        }
         Ok(false) => {}
         Err(err) => {
             tracing::warn!(
@@ -123,6 +160,7 @@ pub(crate) async fn on_queue_conflict_eviction(
     .await;
     match outcome {
         ConflictSpawn::Spawned => {
+            project_resolving_for_standing_request(work_db, publisher, candidate, probe.base_ref_name.as_deref()).await;
             tracing::info!(
                 work_item_id = %candidate.work_item_id,
                 pr_url = %candidate.pr_url,

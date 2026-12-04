@@ -667,6 +667,106 @@ async fn readiness_alone_never_creates_or_ends_a_request() {
     );
 }
 
+fn park_trunk_intent_for_conflict(f: &Fixture) {
+    f.db.set_product_merge_mechanism(&f.candidate.product_id, Some("trunk_queue"))
+        .unwrap();
+    f.db.insert_trunk_merge_intent(
+        crate::work::TrunkMergeIntentInsertInput::builder()
+            .work_item_id(f.candidate.work_item_id.clone())
+            .pr_url(PR)
+            .pr_number(42)
+            .repo("example/repo")
+            .target_branch("main")
+            .initial_trunk_state(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+            .build(),
+    )
+    .unwrap()
+    .expect("the first intent for the item");
+}
+
+/// Trunk rejected the PR for a conflict and nothing is resolving it any
+/// more; the PR reads mergeable. The request must not stay parked behind
+/// a queue entry that will never be resubmitted: it ends by the ordinary
+/// head rule and the parked submission is dropped, so the next Merge
+/// press submits the PR afresh.
+#[tokio::test]
+async fn a_queue_parked_request_with_nothing_resolving_it_ends_in_review() {
+    for (head, status) in [(APPROVED, MERGE_INTENT_LAPSED), (FIXED, MERGE_INTENT_NEEDS_REVIEW)] {
+        let f = fixture(APPROVED);
+        let id = &f.candidate.work_item_id;
+        f.db.record_merge_intent(id, PR, Some(APPROVED)).unwrap();
+        park_trunk_intent_for_conflict(&f);
+        f.probe(head, "success");
+
+        f.settle().await;
+
+        let ended = f.on_card().expect("the ended request stays on the card");
+        assert_eq!(ended.status, status);
+        assert!(f.standing().is_none());
+        assert!(
+            f.db.get_active_trunk_merge_intent(id).unwrap().is_none(),
+            "the parked submission is dropped"
+        );
+    }
+}
+
+/// A Merge press on a queue-parked PR claims the request while it settles
+/// the parked submission. A background settle that lands inside that
+/// window (after the press recorded the request, before it acted on the
+/// parked submission) must leave both alone, and settle normally once the
+/// claim is lifted.
+#[tokio::test]
+async fn a_background_settle_leaves_a_claimed_parked_request_alone() {
+    let f = fixture(APPROVED);
+    let id = &f.candidate.work_item_id;
+    park_trunk_intent_for_conflict(&f);
+    let claimed = f.db.record_claimed_merge_intent(id, PR).unwrap();
+    let guard = track_parked_request_claim(&claimed.id);
+    f.probe(APPROVED, "success");
+
+    // Interleaving point: the background pass runs between the claim and
+    // the press's own settlement of the parked submission while the
+    // in-process guard is held.
+    f.settle().await;
+    assert!(f.standing().is_some(), "the claimed request stands");
+    assert!(
+        f.db.get_active_trunk_merge_intent(id).unwrap().is_some(),
+        "the parked submission the press is resuming is not retired"
+    );
+
+    // The press finishes and lifts the claim; ordinary settlement resumes.
+    drop(guard);
+    assert!(f.db.release_merge_intent_claim(&claimed.id).unwrap());
+    f.settle().await;
+    assert!(f.standing().is_none());
+    assert!(f.db.get_active_trunk_merge_intent(id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_queue_parked_request_is_kept_while_a_resolution_is_live() {
+    let f = fixture(APPROVED);
+    let id = &f.candidate.work_item_id;
+    f.db.record_merge_intent(id, PR, Some(APPROVED)).unwrap();
+    park_trunk_intent_for_conflict(&f);
+    f.db.insert_conflict_resolution(
+        ConflictResolutionInsertInput::builder()
+            .product_id(&f.candidate.product_id)
+            .work_item_id(id)
+            .pr_url(PR)
+            .pr_number(42)
+            .head_branch("feature")
+            .base_branch("main")
+            .head_sha_before(APPROVED)
+            .build(),
+    )
+    .unwrap();
+
+    f.settle().await;
+
+    assert!(f.standing().is_some(), "the resolution's landing resubmits the PR");
+    assert!(f.db.get_active_trunk_merge_intent(id).unwrap().is_some());
+}
+
 #[tokio::test]
 async fn a_live_submission_keeps_the_request_standing() {
     let f = fixture(APPROVED);
@@ -1228,6 +1328,7 @@ async fn a_merge_request_survives_a_conflict_revision_and_a_ci_fix_and_is_merged
         Some(FIXED),
         "retiring the CI fix records the head its fix pushed"
     );
+    crate::merge_when_ready::resume_after_conflict(&f.db, &NoopExecutionPublisher, &f.candidate, &f.github).await;
     f.settle().await;
 
     assert_eq!(
@@ -2239,4 +2340,141 @@ async fn retired_conflict_revision_stays_merging_while_settlement_rearms() {
     f.probe(FIXED, "success");
     f.settle().await;
     assert_eq!(f.github.merges(), [FIXED]);
+}
+
+/// A claimed parked Trunk request whose settlement task died (e.g.
+/// engine restart) is recovered on the next clean probe after DB reopen:
+/// the parked Trunk intent advances to `awaiting_resubmit`, the card shows
+/// `queued`, and the claim is lifted without another Merge press.
+#[tokio::test]
+async fn claimed_parked_trunk_request_recovers_after_db_reopen_on_clean_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    let db = WorkDb::open(db_path.clone()).unwrap();
+    let product = boss_work_db::test_support::create_test_product_named(&db, "Parked claim recovery");
+    let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Recoverable");
+    db.update_work_item(
+        &task.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(PR.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let candidate = PendingMergeCheck {
+        work_item_id: task.id.clone(),
+        product_id: product.id,
+        pr_url: PR.into(),
+    };
+    let claimed = db.record_claimed_merge_intent(&task.id, PR).unwrap();
+    assert_eq!(
+        claimed.reason.as_deref(),
+        Some(crate::work::MERGE_INTENT_CLAIMED_REASON)
+    );
+    db.insert_trunk_merge_intent(
+        crate::work::TrunkMergeIntentInsertInput::builder()
+            .work_item_id(&task.id)
+            .pr_url(PR)
+            .pr_number(42)
+            .repo("example/repo")
+            .target_branch("main")
+            .initial_trunk_state(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+            .build(),
+    )
+    .unwrap()
+    .expect("parked trunk intent");
+    db.update_task_pr_poll_state(
+        &task.id,
+        PrPollStateInput {
+            caller: "merge_intent_reopen_test",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            pr_mergeable_state: "mergeable",
+            pr_head_sha: Some(FIXED),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Simulate engine restart by dropping and reopening the database.
+    drop(db);
+    let reopened = WorkDb::open(db_path).unwrap();
+
+    settle_after_clean_probe(
+        &reopened,
+        &NoopExecutionPublisher,
+        &candidate,
+        &FakeGitHub::default(),
+        &EquivalentReview,
+    )
+    .await;
+
+    let trunk = reopened
+        .get_active_trunk_merge_intent(&task.id)
+        .unwrap()
+        .expect("trunk intent stays active for resubmit");
+    assert_eq!(
+        trunk.last_trunk_state.as_deref(),
+        Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_AWAITING_RESUBMIT),
+        "reconciliation must advance the parked Trunk intent to awaiting_resubmit",
+    );
+    let standing = reopened
+        .active_merge_intent(&task.id, PR)
+        .unwrap()
+        .expect("standing merge request remains active");
+    assert_eq!(standing.reason, None, "claim must be lifted after recovery");
+    let WorkItem::Chore(task) = reopened.get_work_item(&task.id).unwrap() else {
+        panic!("chore");
+    };
+    assert_eq!(task.merge_queue_state.as_deref(), Some("queued"));
+}
+
+#[test]
+fn recovery_cannot_enter_between_claim_commit_and_live_registration() {
+    let f = fixture(APPROVED);
+    let id = &f.candidate.work_item_id;
+    park_trunk_intent_for_conflict(&f);
+    std::thread::scope(|scope| {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (_claim, guard) = record_parked_request_claim_with(&f.db, id, PR, || {
+            assert!(
+                IN_FLIGHT_PARKED_CLAIMS.try_lock().is_err(),
+                "recovery must be excluded even after the durable commit"
+            );
+            assert_eq!(
+                f.db.active_merge_intent(id, PR).unwrap().unwrap().reason.as_deref(),
+                Some(crate::work::MERGE_INTENT_CLAIMED_REASON)
+            );
+            let f = &f;
+            scope.spawn(move || {
+                entered_tx.send(()).unwrap();
+                result_tx
+                    .send(
+                        tokio::runtime::Runtime::new()
+                            .unwrap()
+                            .block_on(settle(&f.db, &f.candidate, &f.github, &EquivalentReview))
+                            .unwrap()
+                            .is_none(),
+                    )
+                    .unwrap();
+            });
+            entered_rx.recv().unwrap();
+            assert!(matches!(
+                result_rx.recv_timeout(std::time::Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+        })
+        .unwrap();
+        assert!(result_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        assert!(
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(settle(&f.db, &f.candidate, &f.github, &EquivalentReview))
+                .unwrap()
+                .is_none()
+        );
+        drop(guard);
+    });
 }

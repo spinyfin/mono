@@ -13,6 +13,9 @@
 //! Repeated submissions without a new repair are bounded by
 //! [`MAX_AUTOMATIC_MERGES`]; new equivalent repairs get a fresh allowance.
 
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
+
 use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::{
     MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
@@ -22,7 +25,9 @@ use boss_protocol::{
 };
 
 use crate::merge_mechanism::MergeMechanism;
-use crate::merge_when_ready::{DirectMergeExecutor, MergeNotAnswered};
+use crate::merge_when_ready::{
+    DirectMergeExecutor, MergeFailure, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks,
+};
 use crate::work::{MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, PendingMergeCheck, WorkDb};
 
 /// How many times the engine resubmits the same head before asking for review.
@@ -94,6 +99,60 @@ impl RemergeBasis {
             Self::Repair => "repair",
         }
     }
+}
+
+/// Claimed parked-request intent IDs whose settlement task is currently
+/// executing in this process. While an ID is in this set, background
+/// reconciliation skips it so it never races the live task. Dropping the
+/// [`ParkedRequestClaimGuard`] (on completion, cancellation, or panic) or
+/// restarting the engine clears the entry so reconciliation recovers it.
+static IN_FLIGHT_PARKED_CLAIMS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// RAII guard keeping `intent_id` registered in [`IN_FLIGHT_PARKED_CLAIMS`]
+/// for the lifetime of an in-process parked-request settlement task.
+pub struct ParkedRequestClaimGuard {
+    intent_id: String,
+}
+
+impl Drop for ParkedRequestClaimGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_PARKED_CLAIMS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.intent_id);
+    }
+}
+
+/// Register `intent_id` as actively being settled by an in-process task.
+pub fn track_parked_request_claim(intent_id: impl Into<String>) -> ParkedRequestClaimGuard {
+    let intent_id = intent_id.into();
+    IN_FLIGHT_PARKED_CLAIMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(intent_id.clone());
+    ParkedRequestClaimGuard { intent_id }
+}
+
+/// Publish a durable claim while excluding background recovery until its live owner is registered.
+pub fn record_parked_request_claim(
+    db: &WorkDb,
+    work_item_id: &str,
+    pr_url: &str,
+) -> anyhow::Result<(String, ParkedRequestClaimGuard)> {
+    record_parked_request_claim_with(db, work_item_id, pr_url, || {})
+}
+
+fn record_parked_request_claim_with(
+    db: &WorkDb,
+    work_item_id: &str,
+    pr_url: &str,
+    after_commit: impl FnOnce(),
+) -> anyhow::Result<(String, ParkedRequestClaimGuard)> {
+    let mut claims = IN_FLIGHT_PARKED_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+    let intent = db.record_claimed_merge_intent(work_item_id, pr_url)?;
+    after_commit();
+    claims.insert(intent.id.clone());
+    Ok((intent.id.clone(), ParkedRequestClaimGuard { intent_id: intent.id }))
 }
 
 /// What to do with a standing request whose item is mergeable again.
@@ -241,6 +300,8 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
 /// What settling a request did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Settled {
+    /// A parked Trunk submission was recovered for resubmission.
+    RecoveredParkedResubmit,
     /// The request ended and the card stays in Review.
     Ended(MergeIntentEnd),
     /// Review progress or a review ending changed the card explanation.
@@ -265,6 +326,13 @@ enum Settled {
 /// A queue-rejection badge can outlive its cause. Settle once the card
 /// would otherwise be Ready, preserving every CI, revision and AI-review gate.
 fn review_section_allows_settle(task: &Task) -> bool {
+    if task.merge_queue_state.as_deref() == Some("resolving_conflicts") {
+        // The standing request keeps the card in Merging while fixes run.
+        // Apply the ordinary Ready gates without that presentation marker.
+        let mut review = task.clone();
+        review.merge_queue_state = None;
+        return crate::work::would_be_ready_without_queue_rejection(&review);
+    }
     match task.review_section {
         Some(ReviewSection::Ready) => true,
         Some(ReviewSection::Blocked)
@@ -280,7 +348,6 @@ fn review_section_allows_settle(task: &Task) -> bool {
     }
 }
 
-///
 /// `executor` requests the merge again when the request still stands. It is
 /// the executor the Merge button uses, so a re-request is the same GitHub
 /// call a person's click makes, pinned to the head that was checked here.
@@ -334,6 +401,20 @@ pub async fn settle_after_clean_probe(
                 .await;
         }
         Ok(None) => {}
+        Ok(Some(Settled::RecoveredParkedResubmit)) => {
+            tracing::info!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                "merge intent: recovered claimed parked Trunk request on clean probe; marked awaiting resubmit",
+            );
+            publisher
+                .publish_work_item_changed(
+                    &candidate.product_id,
+                    &candidate.work_item_id,
+                    "trunk_merge_resubmit_requested",
+                )
+                .await;
+        }
         Err(err) => {
             tracing::warn!(?err, work_item_id = %candidate.work_item_id, "merge intent: could not settle the standing merge request")
         }
@@ -361,6 +442,65 @@ async fn settle(
     else {
         return Ok(None);
     };
+    // A Merge press on a queue-parked PR (or an unsettled Trunk refusal) claims
+    // the request while deciding what the parked submission is waiting for.
+    // While the in-process task is live, leave it alone; if the engine
+    // restarted, the task was cancelled, or GitHub was UNKNOWN when Trunk
+    // refused, recover it here once the PR is mergeable with no live conflict
+    // resolution.
+    if intent.reason.as_deref() == Some(crate::work::MERGE_INTENT_CLAIMED_REASON) {
+        let claims = IN_FLIGHT_PARKED_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+        if claims.contains(&intent.id)
+            || db
+                .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
+                .as_ref()
+                .map(|i| &i.id)
+                != Some(&intent.id)
+        {
+            return Ok(None);
+        }
+        if task.pr_mergeable_state.as_deref() != Some("mergeable") {
+            return Ok(None);
+        }
+        if db
+            .active_conflict_resolution_for_work_item(&candidate.work_item_id)?
+            .is_some()
+            || db.has_live_conflict_revision_for_pr(&candidate.pr_url)?
+        {
+            return Ok(None);
+        }
+        let parked_trunk = db
+            .get_active_trunk_merge_intent(&candidate.work_item_id)?
+            .filter(|trunk| {
+                trunk.last_trunk_state.as_deref() == Some(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+                    && trunk.pr_url == candidate.pr_url
+            });
+        if parked_trunk.is_some() {
+            boss_engine_merge_poller::trunk_merge::mark_trunk_intent_awaiting_resubmit(
+                db,
+                &candidate.work_item_id,
+                &[boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT],
+            );
+            let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json();
+            if let Err(err) = db.set_task_merge_queue_state(&candidate.work_item_id, Some("queued"), Some(&detail)) {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    ?err,
+                    "merge intent: could not show recovered Trunk resubmit as merging",
+                );
+            }
+            let _ = db.release_merge_intent_claim(&intent.id)?;
+            return Ok(Some(Settled::RecoveredParkedResubmit));
+        }
+        let _ = db.release_merge_intent_claim(&intent.id)?;
+        return Ok(None);
+    }
+    if task.merge_queue_state.as_deref() == Some("resolving_conflicts")
+        && (crate::merge_when_ready::conflict_continuation_refused(db, candidate)?
+            || !db.unconfirmed_merge_revisions(&candidate.work_item_id)?.is_empty())
+    {
+        return Ok(None);
+    }
     if !review_section_allows_settle(&task) {
         let reason = match task.blocked_reason.as_deref() {
             Some("merge_conflict") => "waiting_for_conflict_resolution",
@@ -379,10 +519,18 @@ async fn settle(
     }
     // A submission that is still live owns what happens next: GitHub's
     // queue or armed auto-merge, or Trunk's resubmit after an eviction fix.
+    // The exception is a Trunk submission parked for a conflict: it waits for
+    // a resolution, and once nothing is resolving it and the PR reads
+    // mergeable it would otherwise stay parked forever.
+    let trunk = db.get_active_trunk_merge_intent(&candidate.work_item_id)?;
+    let parked_trunk = trunk.filter(|trunk| {
+        trunk.last_trunk_state.as_deref() == Some(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+            && trunk.pr_url == candidate.pr_url
+    });
     if db
         .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
         .is_some()
-        || db.get_active_trunk_merge_intent(&candidate.work_item_id)?.is_some()
+        || (parked_trunk.is_none() && db.get_active_trunk_merge_intent(&candidate.work_item_id)?.is_some())
     {
         observe_wait(db, &candidate.work_item_id, "waiting_for_queue");
         return Ok(None);
@@ -399,6 +547,7 @@ async fn settle(
         || db
             .active_conflict_resolution_for_work_item(&candidate.work_item_id)?
             .is_some()
+        || (parked_trunk.is_some() && db.has_live_conflict_revision_for_pr(&candidate.pr_url)?)
     {
         observe_wait(db, &candidate.work_item_id, "waiting_for_ci_or_conflict_resolution");
         return Ok(None);
@@ -425,7 +574,14 @@ async fn settle(
         }
         Outcome::Return(end) => {
             forget_unanswered_remerges(&intent.id);
-            Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)))
+            let ended = db.end_merge_intent(&intent.id, &end)?;
+            if ended && let Some(parked) = parked_trunk {
+                // The request is over, so the parked submission has nothing
+                // left to wait for. Dropping it lets the next Merge press
+                // submit the PR to the queue afresh.
+                db.retire_trunk_merge_intent(&parked.id, "cancelled")?;
+            }
+            Ok(ended.then_some(Settled::Ended(end)))
         }
         Outcome::Remerge { head, basis } => {
             if intent.approved_head_sha.as_deref() != Some(&head)
@@ -479,6 +635,13 @@ async fn remerge(
     head: String,
     basis: RemergeBasis,
 ) -> anyhow::Result<Option<Settled>> {
+    let resolving = db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)?;
+    let attempt_id = if resolving {
+        db.latest_conflict_attempt_for_work_item(&candidate.work_item_id)?
+            .map(|attempt| attempt.id)
+    } else {
+        None
+    };
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", basis.as_str());
     let result = executor.execute_matching_head(&candidate.pr_url, Some(&head)).await;
     if let Err(err) = &result {
@@ -491,6 +654,19 @@ async fn remerge(
     }
     let accepted = match result {
         Ok(accepted) => accepted,
+        Err(err) if resolving && matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) => {
+            forget_unanswered_remerges(&intent.id);
+            crate::merge_when_ready::note_conflict_continuation_refusal(
+                &candidate.work_item_id,
+                Some(intent.id.clone()),
+                attempt_id,
+            );
+            return Ok(None);
+        }
+        Err(err) if resolving && (err.is::<WaitingForChecks>() || err.is::<MergeabilityUnsettled>()) => {
+            forget_unanswered_remerges(&intent.id);
+            return Ok(None);
+        }
         Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() => {
             // No answer is not a refusal: the request stands and the next
             // settle asks again, until the outage has outlasted the bound.

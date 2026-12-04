@@ -966,6 +966,7 @@ pub use gatekeeper_mutations::GatekeeperMutationResult;
 mod gatekeeper_resolution;
 mod github_api_usage_db;
 mod github_merge_intents;
+pub mod merge_conflict_handoff;
 mod merge_conflict_merging;
 mod schema_gatekeeper;
 mod schema_gatekeeper_guard;
@@ -1223,8 +1224,8 @@ pub use mappers::ConflictResolutionInsertInput;
 pub use mappers::ProducerConflictInsertInput;
 pub use mappers::SpeculativeConflictInsertInput;
 pub use merge_intent::{
-    MergeIntentCiFixDecline, MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, MergeIntentReviewClearance,
-    MergeQueueDeparture,
+    MERGE_INTENT_CLAIMED_REASON, MergeIntentCiFixDecline, MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation,
+    MergeIntentReviewClearance, MergeQueueDeparture,
 };
 // Metrics vocabulary, owned by the metrics framework rather than by
 // `work`. Re-exported here so the `WorkDb::metrics_*` signatures read

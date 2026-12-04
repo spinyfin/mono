@@ -1,0 +1,637 @@
+//! A Merge press on a PR that conflicts starts resolution and keeps the
+//! request standing, whichever signal revealed the conflict.
+
+use async_trait::async_trait;
+use boss_engine_merge_poller::{
+    MergeProbe, OpenPrMergeability, OpenPrStatus, PrLifecycleProbe, PrLifecycleState, PrReviewState,
+};
+use boss_engine_runtime::merge_when_ready::MergeFailure;
+
+use super::*;
+
+const MERGE_REQUESTED: &str = "merge_requested";
+
+/// Answers every probe with one PR state.
+struct FixedMergeProbe(OpenPrMergeability);
+
+#[async_trait]
+impl MergeProbe for FixedMergeProbe {
+    async fn probe(&self, pr_url: &str) -> anyhow::Result<PrLifecycleProbe> {
+        Ok(PrLifecycleProbe::builder()
+            .url(pr_url)
+            .state(PrLifecycleState::Open(OpenPrStatus {
+                mergeability: self.0,
+                ci: boss_engine_merge_poller::OpenPrCiStatus::Clean,
+            }))
+            .base_ref_oid("base-sha")
+            .head_ref_oid("head-after-fix")
+            .head_ref_name("feature")
+            .base_ref_name("main")
+            .labels(Vec::new())
+            .review(PrReviewState::Approved {
+                reviewers: vec!["reviewer".to_owned()],
+            })
+            .build())
+    }
+}
+
+fn state_with(
+    executor: Option<Arc<dyn boss_engine_runtime::merge_when_ready::DirectMergeExecutor>>,
+    probe: Option<Arc<dyn MergeProbe>>,
+    trunk_client: TrunkClient,
+) -> (Arc<ServerState>, tempfile::TempDir) {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = Arc::new(RuntimeConfig::from_parts(
+        boss_engine_runtime::config::WorkConfig::builder()
+            .cwd(temp.path().to_path_buf())
+            .db_path(temp.path().join("state.db"))
+            .build(),
+        None,
+    ));
+    let state = ServerState::new_arc_with_app_pid_and_merge_probe(
+        cfg,
+        None,
+        None,
+        ServerStateOverrides {
+            trunk_client: Some(trunk_client),
+            direct_merge_executor: executor,
+            merge_probe: probe,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    (state, temp)
+}
+
+fn in_review_chore(db: &WorkDb, product_id: &str, name: &str, pr_url: &str) -> String {
+    let chore = create_test_chore_manual(db, product_id.to_owned(), name);
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(pr_url.into()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    chore.id
+}
+
+async fn press_merge(state: &Arc<ServerState>, work_item_id: &str) -> FrontendEvent {
+    let sink = make_session_sink();
+    handle_merge_when_ready(
+        dispatch_ctx(state, &sink),
+        FrontendRequest::MergeWhenReady {
+            confirmed_revisions: vec![],
+            work_item_id: work_item_id.to_owned(),
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), sink.next())
+        .await
+        .expect("the press must be answered")
+        .expect("a response should be enqueued")
+        .payload
+}
+
+fn chore(state: &ServerState, id: &str) -> boss_protocol::Task {
+    let WorkItem::Chore(task) = state.work_db.get_work_item(id).unwrap() else {
+        panic!("expected a chore");
+    };
+    task
+}
+
+fn assert_resolving(event: FrontendEvent) {
+    match event {
+        FrontendEvent::MergeWhenReadyAccepted { action, .. } => assert_eq!(action, "resolving_conflicts"),
+        other => panic!("expected resolution acceptance, got {other:?}"),
+    }
+}
+
+fn assert_accepted(event: FrontendEvent) {
+    match event {
+        FrontendEvent::MergeWhenReadyAccepted { action, .. } => assert_eq!(action, MERGE_REQUESTED),
+        other => panic!("a conflict must start resolution, not be reported: {other:?}"),
+    }
+}
+
+/// A conflict GitHub reports before the request, or in its refusal of it
+/// (including when mergeability was still being computed at the first press),
+/// starts resolution even though nothing was deferred, and keeps the request.
+#[tokio::test]
+async fn a_conflict_refusal_with_nothing_deferred_starts_resolution() {
+    let server = MockServer::start().await;
+    let executor = Arc::new(FakeDirectMergeExecutor::failing(MergeFailure::Conflict));
+    let (state, _temp) = state_with(Some(executor.clone()), None, trunk_client_for(server.uri()));
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "conflict-merge-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+    let pr = "https://github.com/brianduff/flunge/pull/2143";
+    let id = in_review_chore(&state.work_db, &product.id, "conflicting-chore", pr);
+    let mut reconcile = state.event_bus.subscribe(boss_event_bus::TopicFilter::kind(
+        boss_event_bus::EventKind::PrReconcileRequested,
+    ));
+
+    assert_resolving(press_merge(&state, &id).await);
+
+    match reconcile.recv().await {
+        Some(boss_event_bus::Event::PrReconcileRequested { pr_url }) => assert_eq!(pr_url, pr),
+        other => panic!("the merge poller must be woken so resolution starts, got {other:?}"),
+    }
+    let task = chore(&state, &id);
+    assert_eq!(task.status, TaskStatus::InReview);
+    assert_eq!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    assert!(
+        task.merge_intent.as_ref().is_some_and(|intent| intent.is_active()),
+        "the request stands so the merge continues once the conflict is resolved"
+    );
+    let detail = task.merge_queue_detail.expect("a status label");
+    assert!(detail.contains("Resolving conflicts"), "{detail}");
+    assert!(
+        !detail.to_lowercase().contains("resolve the pr conflicts"),
+        "no error banner: {detail}"
+    );
+
+    // Pressing again while it resolves is accepted and keeps one request.
+    assert_resolving(press_merge(&state, &id).await);
+    let task = chore(&state, &id);
+    assert_eq!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    assert!(task.merge_intent.is_some_and(|intent| intent.is_active()));
+    assert_eq!(executor.calls.lock().unwrap().len(), 2);
+}
+
+/// Refusals that are not conflicts stay what they were: reported, with no
+/// resolution started.
+#[tokio::test]
+async fn refusals_that_are_not_conflicts_are_still_reported() {
+    for failure in [
+        MergeFailure::Closed,
+        MergeFailure::Permission,
+        MergeFailure::BranchRules,
+    ] {
+        let server = MockServer::start().await;
+        let executor = Arc::new(FakeDirectMergeExecutor::failing(failure.clone()));
+        let (state, _temp) = state_with(Some(executor), None, trunk_client_for(server.uri()));
+        let product = create_test_product_with_repo(
+            &state.work_db,
+            "non-conflict-product",
+            Some("git@github.com:brianduff/flunge.git"),
+        );
+        let id = in_review_chore(
+            &state.work_db,
+            &product.id,
+            "refused-chore",
+            "https://github.com/brianduff/flunge/pull/2144",
+        );
+
+        match press_merge(&state, &id).await {
+            FrontendEvent::WorkError { message } => {
+                assert!(!message.is_empty(), "{failure:?}");
+            }
+            other => panic!("{failure:?} must still be reported, got {other:?}"),
+        }
+        let task = chore(&state, &id);
+        assert_ne!(
+            task.merge_queue_state.as_deref(),
+            Some("resolving_conflicts"),
+            "{failure:?}"
+        );
+        assert!(task.merge_intent.is_none(), "{failure:?}");
+    }
+}
+
+fn parked_by_conflict(state: &ServerState, name: &str, number: u32) -> (String, String) {
+    let pr = format!("https://github.com/brianduff/flunge/pull/{number}");
+    let (_, id) = seed_trunk_queue_chore(&state.work_db, name, &pr);
+    seed_active_trunk_intent(
+        &state.work_db,
+        &id,
+        &pr,
+        Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+    );
+    (id, pr)
+}
+
+async fn trunk_state_eventually(state: &ServerState, id: &str, want: &str) -> bool {
+    for _ in 0..100 {
+        let current = state
+            .work_db
+            .get_active_trunk_merge_intent(id)
+            .unwrap()
+            .and_then(|intent| intent.last_trunk_state);
+        if current.as_deref() == Some(want) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Trunk rejected the PR for a conflict and the intent is parked. A press
+/// while the PR still conflicts starts resolution and keeps the parked intent
+/// so the resolution's landing resubmits it; it is never answered with "not in
+/// the queue".
+#[tokio::test]
+async fn a_press_on_a_queue_parked_conflict_starts_resolution() {
+    let server = MockServer::start().await;
+    let probe: Arc<dyn MergeProbe> = Arc::new(FixedMergeProbe(OpenPrMergeability::Conflict));
+    let (state, _temp) = state_with(None, Some(probe), trunk_client_for(server.uri()));
+    let (id, pr) = parked_by_conflict(&state, "parked-conflicting", 2145);
+
+    assert_accepted(press_merge(&state, &id).await);
+
+    let attempts = loop_until(|| {
+        state
+            .work_db
+            .list_conflict_resolutions(None, &[], Some(&id), None)
+            .map(|rows| rows.len())
+            .unwrap_or(0)
+            > 0
+    })
+    .await;
+    assert!(attempts, "the conflict lane must be asked for a resolution");
+    let parked = state.work_db.get_active_trunk_merge_intent(&id).unwrap().unwrap();
+    assert_eq!(
+        parked.last_trunk_state.as_deref(),
+        Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+        "the resolution, not the press, resubmits"
+    );
+    assert_eq!(parked.pr_url, pr);
+    assert!(chore(&state, &id).merge_intent.is_some_and(|intent| intent.is_active()));
+}
+
+/// While a conflict revision is already live for a queue-parked PR, a press
+/// projects the neutral resolving position (board position, status label, no
+/// error banner) and keeps the parked Trunk continuation.
+#[tokio::test]
+async fn a_press_on_a_queue_parked_conflict_shows_the_resolving_position() {
+    let server = MockServer::start().await;
+    let (state, _temp) = state_with(None, conflicting_probe(), trunk_client_for(server.uri()));
+    let (id, pr) = parked_by_conflict(&state, "parked-resolving", 2153);
+    let product_id = state.work_db.get_work_item(&id).map(|item| match item {
+        WorkItem::Chore(task) | WorkItem::Task(task) => task.product_id,
+        _ => unreachable!(),
+    });
+    live_conflict_revision(&state, &product_id.unwrap(), &id, &pr, false);
+
+    assert_accepted(press_merge(&state, &id).await);
+
+    assert!(
+        loop_until(|| chore(&state, &id).merge_queue_state.as_deref() == Some("resolving_conflicts")).await,
+        "the card shows the resolving position"
+    );
+    let task = chore(&state, &id);
+    assert_eq!(task.status, TaskStatus::InReview);
+    let detail = task.merge_queue_detail.expect("a status label");
+    assert!(detail.contains("Resolving conflicts"), "{detail}");
+    assert!(!detail.to_lowercase().contains("resolve the pr conflicts"), "{detail}");
+    assert!(task.merge_intent.is_some_and(|intent| intent.is_active()));
+    let parked = state.work_db.get_active_trunk_merge_intent(&id).unwrap().unwrap();
+    assert_eq!(
+        parked.last_trunk_state.as_deref(),
+        Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+    );
+}
+
+async fn loop_until(mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..100 {
+        if done() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// The case from the field: Trunk rejected the PR for a conflict, nothing was
+/// resolving it, and later commits left it mergeable. A press resubmits it to
+/// Trunk instead of reporting that it is not in the queue.
+#[tokio::test]
+async fn a_press_on_a_queue_parked_pr_that_is_mergeable_again_resubmits_it() {
+    let server = MockServer::start().await;
+    let probe: Arc<dyn MergeProbe> = Arc::new(FixedMergeProbe(OpenPrMergeability::Clean));
+    let (state, _temp) = state_with(None, Some(probe), trunk_client_for(server.uri()));
+    let (id, _pr) = parked_by_conflict(&state, "parked-mergeable", 2146);
+
+    assert_accepted(press_merge(&state, &id).await);
+
+    assert!(
+        trunk_state_eventually(
+            &state,
+            &id,
+            boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_AWAITING_RESUBMIT
+        )
+        .await,
+        "the queue poller must be told to submit the PR again"
+    );
+    assert!(
+        chore(&state, &id).merge_intent.is_some_and(|intent| intent.is_active()),
+        "the press is a fresh approval of the PR as it is now"
+    );
+    assert!(
+        state
+            .work_db
+            .list_conflict_resolutions(None, &[], Some(&id), None)
+            .unwrap()
+            .is_empty(),
+        "a PR that no longer conflicts does not get a resolution"
+    );
+}
+
+fn conflicting_probe() -> Option<Arc<dyn MergeProbe>> {
+    Some(Arc::new(FixedMergeProbe(OpenPrMergeability::Conflict)))
+}
+
+fn defer_conflict(state: &ServerState, product_id: &str, work_item_id: &str, pr: &str, number: i64) {
+    state
+        .work_db
+        .record_conflict_deferral(
+            boss_work_db::ConflictResolutionInsertInput::builder()
+                .product_id(product_id.to_owned())
+                .work_item_id(work_item_id.to_owned())
+                .pr_url(pr)
+                .pr_number(number)
+                .head_branch("feature")
+                .base_branch("main")
+                .base_sha_at_trigger("base-1")
+                .head_sha_before("head-1")
+                .build(),
+        )
+        .unwrap();
+}
+
+/// GitHub's typed conflict refusal starts resolution and keeps the request
+/// for a chore with a deferred conflict and for one with nothing deferred.
+/// A deferred conflict is released into the request.
+#[tokio::test]
+async fn a_typed_conflict_refusal_releases_a_deferred_conflict_and_starts_resolution_for_a_plain_chore() {
+    let server = MockServer::start().await;
+    let executor = Arc::new(FakeDirectMergeExecutor::failing(MergeFailure::Conflict));
+    let (state, _temp) = state_with(Some(executor), conflicting_probe(), trunk_client_for(server.uri()));
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "typed-conflict-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+    let deferred_pr = "https://github.com/brianduff/flunge/pull/995";
+    let deferred = in_review_chore(&state.work_db, &product.id, "deferred-conflict-chore", deferred_pr);
+    let plain = in_review_chore(
+        &state.work_db,
+        &product.id,
+        "plain-chore",
+        "https://github.com/brianduff/flunge/pull/996",
+    );
+    defer_conflict(&state, &product.id, &deferred, deferred_pr, 995);
+    let mut reconcile = state.event_bus.subscribe(boss_event_bus::TopicFilter::kind(
+        boss_event_bus::EventKind::PrReconcileRequested,
+    ));
+
+    assert_resolving(press_merge(&state, &deferred).await);
+    match reconcile.recv().await {
+        Some(boss_event_bus::Event::PrReconcileRequested { pr_url }) => assert_eq!(pr_url, deferred_pr),
+        other => panic!("the merge poller must be woken for the released PR, got {other:?}"),
+    }
+    assert!(state.work_db.open_conflict_deferral(&deferred).unwrap().is_none());
+    let rows = state
+        .work_db
+        .list_conflict_resolutions(None, &[], Some(&deferred), None)
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].status, boss_work_db::CONFLICT_STATUS_DEFERRAL_ENDED);
+    assert_eq!(rows[0].deferral_end_reason.as_deref(), Some("merge_requested"));
+
+    assert_resolving(press_merge(&state, &plain).await);
+    for id in [&deferred, &plain] {
+        let task = chore(&state, id);
+        assert_eq!(task.status, TaskStatus::InReview);
+        assert_eq!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
+        assert!(task.merge_intent.as_ref().is_some_and(|intent| intent.is_active()));
+        assert!(
+            task.merge_queue_detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("Resolving conflicts with main"))
+        );
+    }
+    assert!(state.work_db.open_conflict_deferral(&plain).unwrap().is_none());
+}
+
+/// A non-conflict untyped refusal only releases a conflict that was already
+/// being held back; with nothing deferred and a clean probe, the person sees
+/// the refusal.
+#[tokio::test]
+async fn an_untyped_refusal_only_releases_a_deferred_conflict() {
+    let server = MockServer::start().await;
+    let refusal = "GitHub could not complete the merge. Check the PR on GitHub and try again.";
+    let executor = Arc::new(FakeDirectMergeExecutor::refusing(refusal));
+    let (state, _temp) = state_with(
+        Some(executor),
+        Some(Arc::new(FixedMergeProbe(OpenPrMergeability::Clean))),
+        trunk_client_for(server.uri()),
+    );
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "untyped-refusal-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+    let deferred_pr = "https://github.com/brianduff/flunge/pull/997";
+    let deferred = in_review_chore(&state.work_db, &product.id, "deferred", deferred_pr);
+    let plain = in_review_chore(
+        &state.work_db,
+        &product.id,
+        "plain",
+        "https://github.com/brianduff/flunge/pull/998",
+    );
+    defer_conflict(&state, &product.id, &deferred, deferred_pr, 997);
+
+    assert_resolving(press_merge(&state, &deferred).await);
+    let deferred_task = chore(&state, &deferred);
+    assert_eq!(deferred_task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    let detail = deferred_task.merge_queue_detail.expect("a status label");
+    assert!(detail.contains("Resolving conflicts"), "{detail}");
+    let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(detail["refusal"], refusal);
+
+    match press_merge(&state, &plain).await {
+        FrontendEvent::WorkError { message } => assert_eq!(
+            message,
+            "This PR could not be merged; check it on GitHub and try again."
+        ),
+        other => panic!("an untyped non-conflict refusal with nothing deferred is reported, got {other:?}"),
+    }
+    let task = chore(&state, &plain);
+    assert_ne!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    assert!(task.merge_intent.is_none());
+}
+
+fn live_conflict_revision(state: &ServerState, product_id: &str, work_item_id: &str, pr: &str, block: bool) -> String {
+    if block {
+        state
+            .work_db
+            .mark_chore_blocked_merge_conflict(work_item_id, pr)
+            .unwrap();
+    }
+    let attempt = state
+        .work_db
+        .insert_conflict_resolution(
+            boss_work_db::ConflictResolutionInsertInput::builder()
+                .product_id(product_id.to_owned())
+                .work_item_id(work_item_id.to_owned())
+                .pr_url(pr)
+                .pr_number(2150)
+                .head_branch("feature")
+                .base_branch("main")
+                .base_sha_at_trigger("base-1")
+                .head_sha_before("head-1")
+                .build(),
+        )
+        .unwrap()
+        .expect("fresh attempt");
+    let revision = create_test_chore_manual(&state.work_db, product_id.to_owned(), "live conflict revision").id;
+    state
+        .work_db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(revision.clone())
+                .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+                .status(boss_protocol::ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    state
+        .work_db
+        .set_conflict_resolution_revision_task_id(&attempt.id, &revision)
+        .unwrap();
+    assert!(state.work_db.has_live_conflict_revision_for_pr(pr).unwrap());
+    revision
+}
+
+/// A live or queued conflict revision already owns resolution: pressing Merge
+/// attaches the request to it and starts no second one.
+#[tokio::test]
+async fn a_press_while_a_conflict_revision_is_live_does_not_duplicate_it() {
+    let server = MockServer::start().await;
+    let executor = Arc::new(FakeDirectMergeExecutor::failing(MergeFailure::Conflict));
+    let (state, _temp) = state_with(Some(executor), conflicting_probe(), trunk_client_for(server.uri()));
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "live-revision-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+    let pr = "https://github.com/brianduff/flunge/pull/2150";
+    let id = in_review_chore(&state.work_db, &product.id, "live-resolution-chore", pr);
+    let revision = live_conflict_revision(&state, &product.id, &id, pr, true);
+    // The card is back in review while the revision runs (the watcher re-arms it).
+    state
+        .work_db
+        .update_work_item(
+            &id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                ..WorkItemPatch::default()
+            },
+        )
+        .unwrap();
+    let attempts_before = state
+        .work_db
+        .list_conflict_resolutions(None, &[], Some(&id), None)
+        .unwrap();
+
+    assert_resolving(press_merge(&state, &id).await);
+
+    let attempts_after = state
+        .work_db
+        .list_conflict_resolutions(None, &[], Some(&id), None)
+        .unwrap();
+    assert_eq!(attempts_after.len(), attempts_before.len(), "no duplicate attempt");
+    assert_eq!(attempts_after[0].revision_task_id.as_deref(), Some(revision.as_str()));
+    assert!(state.work_db.has_live_conflict_revision_for_pr(pr).unwrap());
+    let task = chore(&state, &id);
+    assert!(task.merge_intent.is_some_and(|intent| intent.is_active()));
+    assert_eq!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
+}
+
+/// A card already blocked on a merge conflict is not "not in review": the
+/// press keeps the request standing and makes sure resolution is running,
+/// whether or not a resolution already exists.
+#[tokio::test]
+async fn a_press_on_a_card_blocked_on_a_merge_conflict_starts_or_joins_resolution() {
+    let server = MockServer::start().await;
+    let (state, _temp) = state_with(None, conflicting_probe(), trunk_client_for(server.uri()));
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "blocked-conflict-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+
+    // No resolution yet.
+    let bare_pr = "https://github.com/brianduff/flunge/pull/2151";
+    let bare = in_review_chore(&state.work_db, &product.id, "blocked-bare", bare_pr);
+    state.work_db.mark_chore_blocked_merge_conflict(&bare, bare_pr).unwrap();
+    assert_accepted(press_merge(&state, &bare).await);
+    let task = chore(&state, &bare);
+    assert_eq!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    assert!(task.merge_intent.is_some_and(|intent| intent.is_active()));
+
+    // A live resolution exists: the request joins it.
+    let live_pr = "https://github.com/brianduff/flunge/pull/2150";
+    let live = in_review_chore(&state.work_db, &product.id, "blocked-live", live_pr);
+    let revision = live_conflict_revision(&state, &product.id, &live, live_pr, true);
+    let before = state
+        .work_db
+        .list_conflict_resolutions(None, &[], Some(&live), None)
+        .unwrap();
+    assert_accepted(press_merge(&state, &live).await);
+    let after = state
+        .work_db
+        .list_conflict_resolutions(None, &[], Some(&live), None)
+        .unwrap();
+    assert_eq!(after.len(), before.len(), "no duplicate attempt");
+    assert_eq!(after[0].revision_task_id.as_deref(), Some(revision.as_str()));
+    assert!(
+        chore(&state, &live)
+            .merge_intent
+            .is_some_and(|intent| intent.is_active())
+    );
+}
+
+/// Trunk can refuse the first submission because the PR conflicts. That is
+/// not an error: the intent is parked for the conflict lane, the request
+/// stands, and the card shows the resolving position.
+#[tokio::test]
+async fn a_trunk_submission_refused_over_a_conflict_is_handed_to_resolution() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/submitPullRequest"))
+        .respond_with(ResponseTemplate::new(422).set_body_string("pull request has merge conflicts"))
+        .mount(&server)
+        .await;
+    let (state, _temp) = state_with(None, conflicting_probe(), trunk_client_for(server.uri()));
+    let pr = "https://github.com/brianduff/flunge/pull/2152";
+    let (_, id) = seed_trunk_queue_chore(&state.work_db, "trunk-first-conflict", pr);
+
+    assert_accepted(press_merge(&state, &id).await);
+
+    assert!(
+        trunk_state_eventually(
+            &state,
+            &id,
+            boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT
+        )
+        .await,
+        "the refused submission is kept as a parked Trunk continuation"
+    );
+    assert!(
+        loop_until(|| !state
+            .work_db
+            .list_conflict_resolutions(None, &[], Some(&id), None)
+            .unwrap()
+            .is_empty())
+        .await,
+        "the conflict lane is asked for a resolution"
+    );
+    assert!(chore(&state, &id).merge_intent.is_some_and(|intent| intent.is_active()));
+}
+
+mod continuation;

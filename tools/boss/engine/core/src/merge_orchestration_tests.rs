@@ -3,6 +3,8 @@ use std::{collections::VecDeque, sync::Mutex};
 
 enum Step {
     Probe(&'static str),
+    /// `(mergeStateStatus, mergeable)`.
+    ProbeMergeable(&'static str, &'static str),
     Checks(&'static str),
     Merge(MergeMode, Result<(), MergeFailure>),
 }
@@ -15,13 +17,15 @@ impl Script {
 #[async_trait]
 impl MergeClient for Script {
     async fn probe(&self, _: &str) -> Result<MergeProbe> {
-        let Step::Probe(status) = self.next() else {
-            panic!("expected probe")
+        let (status, mergeable) = match self.next() {
+            Step::Probe(status) => (status, "MERGEABLE"),
+            Step::ProbeMergeable(status, mergeable) => (status, mergeable),
+            _ => panic!("expected probe"),
         };
         Ok(MergeProbe::builder()
             .head_ref_oid("head")
             .merge_state_status(status)
-            .mergeable("MERGEABLE")
+            .mergeable(mergeable)
             .state("OPEN")
             .is_draft(false)
             .review_decision("APPROVED")
@@ -182,4 +186,112 @@ async fn genuine_push_restriction_does_not_wait() {
             github_output: "GH013: repository rule violations".into()
         })
     );
+}
+
+fn conflict(err: anyhow::Error) -> bool {
+    err.downcast_ref::<MergeFailure>() == Some(&MergeFailure::Conflict)
+}
+
+#[tokio::test]
+async fn a_conflicting_probe_is_reported_as_a_conflict_before_any_merge_call() {
+    for (status, mergeable) in [
+        ("DIRTY", "CONFLICTING"),
+        ("DIRTY", "UNKNOWN"),
+        ("BLOCKED", "CONFLICTING"),
+    ] {
+        let err = run(vec![Step::ProbeMergeable(status, mergeable)]).await.unwrap_err();
+        assert!(conflict(err), "{status}/{mergeable}");
+    }
+}
+
+/// GitHub computes mergeability lazily: the probe before the request can say
+/// `UNKNOWN` for a PR that conflicts, and the refusal may not name the
+/// conflict. The conflict must still be reported as one.
+#[tokio::test]
+async fn an_unsettled_probe_followed_by_a_vague_refusal_is_a_conflict_once_github_settles() {
+    for refusal in [MergeFailure::Other, MergeFailure::BranchRules] {
+        let err = run(vec![
+            Step::ProbeMergeable("BLOCKED", "UNKNOWN"),
+            Step::Checks("pass"),
+            Step::Merge(MergeMode::Auto, Err(refusal.clone())),
+            Step::Merge(MergeMode::Direct, Err(refusal)),
+            Step::ProbeMergeable("DIRTY", "CONFLICTING"),
+        ])
+        .await
+        .unwrap_err();
+        assert!(conflict(err));
+    }
+}
+
+#[tokio::test]
+async fn a_vague_refusal_stays_vague_when_github_settles_without_a_conflict() {
+    let err = run(vec![
+        Step::ProbeMergeable("BLOCKED", "UNKNOWN"),
+        Step::Checks("pass"),
+        Step::Merge(MergeMode::Auto, Err(MergeFailure::Other)),
+        Step::Merge(MergeMode::Direct, Err(MergeFailure::Other)),
+        Step::ProbeMergeable("BLOCKED", "MERGEABLE"),
+    ])
+    .await
+    .unwrap_err();
+    assert_eq!(err.downcast_ref::<MergeFailure>(), Some(&MergeFailure::Other));
+}
+
+/// The probe before the request can be stale in the other direction too:
+/// it reads `MERGEABLE`, a base-branch move makes the PR conflict, and the
+/// refusal does not name it. No second press is needed to find that out.
+#[tokio::test]
+async fn a_stale_mergeable_probe_followed_by_a_vague_refusal_is_a_conflict_once_github_settles() {
+    for refusal in [MergeFailure::Other, MergeFailure::BranchRules] {
+        let err = run(vec![
+            Step::Probe("BLOCKED"),
+            Step::Checks("pass"),
+            Step::Merge(MergeMode::Auto, Err(refusal.clone())),
+            Step::Merge(MergeMode::Direct, Err(refusal)),
+            Step::ProbeMergeable("DIRTY", "CONFLICTING"),
+        ])
+        .await
+        .unwrap_err();
+        assert!(conflict(err));
+    }
+}
+
+#[tokio::test]
+async fn a_vague_refusal_stays_vague_when_the_fresh_state_is_settled_and_clean() {
+    let err = run(vec![
+        Step::Probe("BLOCKED"),
+        Step::Checks("pass"),
+        Step::Merge(MergeMode::Auto, Err(MergeFailure::Other)),
+        Step::Merge(MergeMode::Direct, Err(MergeFailure::Other)),
+        Step::ProbeMergeable("BLOCKED", "MERGEABLE"),
+    ])
+    .await
+    .unwrap_err();
+    assert_eq!(err.downcast_ref::<MergeFailure>(), Some(&MergeFailure::Other));
+}
+
+/// GitHub still has not settled after the refusal: the outcome must not hang
+/// on timing or a second press, so the request is held for the merge poller,
+/// which classifies it against the PR's state on its next passes.
+#[tokio::test]
+async fn an_unsettled_state_after_a_vague_refusal_holds_the_request_for_reconciliation() {
+    for first in ["UNKNOWN", "MERGEABLE"] {
+        let err = run(vec![
+            Step::ProbeMergeable("BLOCKED", first),
+            Step::Checks("pass"),
+            Step::Merge(MergeMode::Auto, Err(MergeFailure::Other)),
+            Step::Merge(MergeMode::Direct, Err(MergeFailure::Other)),
+            Step::ProbeMergeable("BLOCKED", "UNKNOWN"),
+        ])
+        .await
+        .unwrap_err();
+        let unsettled = err
+            .downcast_ref::<MergeabilityUnsettled>()
+            .expect("an unsettled mergeability result");
+        assert!(
+            !err.is::<WaitingForChecks>(),
+            "must not be misclassified as WaitingForChecks"
+        );
+        assert_eq!(unsettled.head_sha, "head");
+    }
 }

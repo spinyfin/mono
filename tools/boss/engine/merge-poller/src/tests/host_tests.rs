@@ -96,8 +96,9 @@ impl ConflictHandling for RecordingHost {
         _: &dyn ExecutionPublisher,
         _: &PendingMergeCheck,
         probe: &PrLifecycleProbe,
-    ) {
+    ) -> bool {
         self.waiting_probes.lock().unwrap().push(probe.state.clone());
+        false
     }
 
     async fn resume_merge_after_conflict(&self, _: &WorkDb, _: &dyn ExecutionPublisher, candidate: &PendingMergeCheck) {

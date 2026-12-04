@@ -650,6 +650,10 @@ fn end_owed_ci_fix(conn: &Connection, work_item_id: &str, pr_url: &str, why: Mer
     end_by_id(conn, &intent.id, &why.end(head))
 }
 
+/// Active-request reason while a Merge press on a queue-parked PR is still
+/// settling the request: background settlement leaves such a request alone.
+pub const MERGE_INTENT_CLAIMED_REASON: &str = "resuming_parked_request";
+
 /// [`WorkDb::record_merge_intent`] inside the caller's transaction, for a
 /// change that must stand or fall with other writes (a person's answer).
 pub(crate) fn record_merge_intent_in_tx(
@@ -728,13 +732,44 @@ impl WorkDb {
         pr_url: &str,
         approved_head_sha: Option<&str>,
     ) -> Result<MergeIntent> {
-        self.record_merge_request(work_item_id, pr_url, approved_head_sha, false, None)
+        self.record_merge_request(work_item_id, pr_url, approved_head_sha, false, None, None)
+    }
+
+    /// [`Self::record_merge_intent`] for a request that a Merge press on a
+    /// queue-parked PR is still settling. The claim is part of the same write
+    /// that records the request, so no background pass can settle the
+    /// request, or the parked submission it resumes, before the press has
+    /// finished. [`Self::release_merge_intent_claim`] lifts it.
+    pub fn record_claimed_merge_intent(&self, work_item_id: &str, pr_url: &str) -> Result<MergeIntent> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recorded = record_merge_intent_in_tx(&tx, work_item_id, pr_url, None)?;
+        tx.execute(
+            "UPDATE merge_intents SET reason = ?2 WHERE id = ?1",
+            params![recorded.id, MERGE_INTENT_CLAIMED_REASON],
+        )?;
+        let intent = query_intent(&tx, "id = ?1", [&recorded.id])?.context("merge intent vanished after insert")?;
+        tx.commit()?;
+        Ok(intent)
+    }
+
+    /// Lift the claim [`Self::record_claimed_merge_intent`] put on a request,
+    /// leaving it an ordinary standing request. Returns whether a claim was lifted.
+    pub fn release_merge_intent_claim(&self, intent_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        Ok(conn.execute(
+            &format!(
+                "UPDATE merge_intents SET reason = NULL
+                 WHERE id = ?1 AND status = '{MERGE_INTENT_ACTIVE}' AND reason = ?2"
+            ),
+            params![intent_id, MERGE_INTENT_CLAIMED_REASON],
+        )? > 0)
     }
 
     /// Hold a merge locally when GitHub cannot queue it. The waiting marker
     /// and approved head commit atomically, so restart cannot lose the request.
     pub fn record_waiting_merge_intent(&self, work_item_id: &str, pr_url: &str, head_sha: &str) -> Result<MergeIntent> {
-        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true, None)
+        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true, None, None)
     }
 
     /// Transfer the precise submission a disarm raced with to a local wait.
@@ -746,7 +781,18 @@ impl WorkDb {
         head_sha: &str,
         github_intent_id: &str,
     ) -> Result<MergeIntent> {
-        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true, Some(github_intent_id))
+        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true, Some(github_intent_id), None)
+    }
+
+    /// Keep the owner's confirmed revisions atomically with a locally waiting request.
+    pub fn record_confirmed_waiting_merge_intent(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        head_sha: &str,
+        confirmation: &str,
+    ) -> Result<MergeIntent> {
+        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true, None, Some(confirmation))
     }
 
     fn record_merge_request(
@@ -756,6 +802,7 @@ impl WorkDb {
         approved_head_sha: Option<&str>,
         waiting: bool,
         rearmed_intent: Option<&str>,
+        confirmation: Option<&str>,
     ) -> Result<MergeIntent> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -788,6 +835,9 @@ impl WorkDb {
         }
         let recorded = record_merge_intent_in_tx(&tx, work_item_id, pr_url, approved_head_sha)?;
         let id = recorded.id;
+        if let Some(request) = confirmation {
+            crate::merge_conflict_merging::link_confirmed_request_to_intent(&tx, request, &id)?;
+        }
         if waiting {
             // A completed mechanical rebase may have handed this request back
             // while checks run. Its old progress text must not hide the wait.
@@ -955,12 +1005,23 @@ impl WorkDb {
                 MergeIntentRearm::Ended
             });
         }
+        let confirmation: Option<String> = tx
+            .query_row(
+                "SELECT json_extract(merge_queue_detail, '$.confirmation_request_id')
+                 FROM tasks WHERE id = ?1 AND pr_url = ?2
+                   AND merge_queue_state = 'resolving_conflicts' AND json_valid(merge_queue_detail)",
+                params![intent.work_item_id, intent.pr_url],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
         crate::github_merge_intents::record_github_merge_intent_in_tx(
             &tx,
             &GithubMergeIntentInsertInput::builder()
                 .work_item_id(&intent.work_item_id)
                 .pr_url(&intent.pr_url)
                 .head_sha(head_sha)
+                .maybe_confirmation_request_id(confirmation)
                 .build(),
             &boss_engine_storage_values::merge_queue_section::queued_no_position_detail(),
         )?;
@@ -1190,8 +1251,27 @@ impl WorkDb {
     pub fn end_merge_intent(&self, intent_id: &str, end: &MergeIntentEnd) -> Result<bool> {
         let caller = std::panic::Location::caller();
         crate::lock_stats::returned((|| {
-            let conn = self.connect()?;
-            end_by_id_at(&conn, intent_id, end, caller)
+            let mut conn = self.connect()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let intent = query_intent(&tx, "id = ?1", [intent_id])?;
+            let ended = end_by_id_at(&tx, intent_id, end, caller)?;
+            if ended && let Some(intent) = intent {
+                let resolving: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND pr_url = ?2
+                     AND merge_queue_state = 'resolving_conflicts')",
+                    params![intent.work_item_id, intent.pr_url],
+                    |row| row.get(0),
+                )?;
+                if resolving {
+                    crate::merge_conflict_merging::stop(
+                        &tx,
+                        &intent.work_item_id,
+                        end.detail.as_deref().unwrap_or(end.reason),
+                    )?;
+                }
+            }
+            tx.commit()?;
+            Ok(ended)
         })())
     }
 }

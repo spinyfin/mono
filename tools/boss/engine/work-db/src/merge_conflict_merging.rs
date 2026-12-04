@@ -74,8 +74,9 @@ pub(crate) fn start(conn: &Connection, id: &str, pr_url: &str, base: &str) -> Re
         None => conn
             .query_row(
                 "SELECT c.request_id FROM merge_confirmed_revisions c
-                 INNER JOIN github_merge_intents i ON i.id = c.intent_id AND i.status = 'active'
-                 WHERE c.work_item_id = ?1 AND c.pr_url = ?2",
+                 WHERE c.work_item_id = ?1 AND c.pr_url = ?2
+                   AND (EXISTS(SELECT 1 FROM github_merge_intents i WHERE i.id = c.intent_id AND i.status = 'active')
+                        OR EXISTS(SELECT 1 FROM merge_intents i WHERE i.id = c.intent_id AND i.status = 'active'))",
                 params![id, pr_url],
                 |row| row.get(0),
             )
@@ -97,7 +98,7 @@ pub(crate) fn start(conn: &Connection, id: &str, pr_url: &str, base: &str) -> Re
     let changed = conn.execute(
         "UPDATE tasks SET merge_queue_state = 'resolving_conflicts', merge_queue_detail = ?3
          WHERE id = ?1 AND pr_url = ?2 AND deleted_at IS NULL
-           AND (status = 'in_review' OR (status = 'blocked' AND blocked_reason = 'merge_conflict'))",
+           AND (status = 'in_review' OR (status = 'blocked' AND blocked_reason IN ('merge_conflict', 'ci_failure', 'ci_failure_exhausted')))",
         params![id, pr_url, detail.to_string()],
     )? > 0;
     if changed {
@@ -114,6 +115,15 @@ fn persist_observed_github_arm(
     prior_head: Option<&str>,
 ) -> Result<()> {
     if !matches!(prior_state, Some("auto_merge_enabled" | "queued")) {
+        return Ok(());
+    }
+    let direct: bool = conn.query_row(
+        "SELECT COALESCE(p.merge_mechanism, 'direct') = 'direct'
+         FROM tasks t JOIN products p ON p.id = t.product_id WHERE t.id = ?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    if !direct {
         return Ok(());
     }
     let already: bool = conn.query_row(
@@ -398,7 +408,8 @@ fn stopped_reason(conn: &Connection, id: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT CASE WHEN json_valid(merge_queue_detail)
-                    THEN COALESCE(json_extract(merge_queue_detail, '$.paused_label'),
+                    THEN COALESCE(json_extract(merge_queue_detail, '$.disarm_reason'),
+                                  json_extract(merge_queue_detail, '$.paused_label'),
                                   json_extract(merge_queue_detail, '$.status_label')) END
              FROM tasks WHERE id = ?1
                AND CASE WHEN json_valid(merge_queue_detail)
@@ -557,6 +568,20 @@ impl WorkDb {
         start(&conn, id, pr_url, base)
     }
 
+    /// Put the card into `resolving_conflicts` and record (or replace) its
+    /// standing merge request in a single transaction. If either write fails,
+    /// neither takes effect.
+    pub fn start_merge_conflict_resolution_with_intent(&self, id: &str, pr_url: &str, base: &str) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !start(&tx, id, pr_url, base)? {
+            return Ok(false);
+        }
+        crate::merge_intent::record_merge_intent_in_tx(&tx, id, pr_url, None)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Keep GitHub's first refusal of the merge request with the standing
     /// request, so a later stop can be diagnosed.
     pub fn note_merge_refusal(&self, id: &str, message: &str) -> Result<bool> {
@@ -604,7 +629,7 @@ impl WorkDb {
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND pr_url = ?2
              AND deleted_at IS NULL AND merge_queue_state = 'resolving_conflicts'
-             AND (status = 'in_review' OR (status = 'blocked' AND blocked_reason = 'merge_conflict')))",
+             AND (status = 'in_review' OR (status = 'blocked' AND blocked_reason IN ('merge_conflict', 'ci_failure', 'ci_failure_exhausted'))))",
             params![id, pr_url],
             |row| row.get(0),
         )?)
@@ -1397,6 +1422,64 @@ mod tests {
     }
 
     #[test]
+    fn a_conflict_revision_disarms_the_attempt_and_keeps_the_confirmed_request() {
+        let (db, product, id, attempt) = fixture(true);
+        let (_, request) = confirmed_open_revision(&db, &product, &id);
+        accept_request(&db, &id, "old-head", &request);
+        let standing = db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
+        db.start_merge_conflict_resolution(&id, PR, "main").unwrap();
+        assert!(db.unconfirmed_merge_revisions(&id).unwrap().is_empty());
+
+        db.set_conflict_resolution_revision_task_id(&attempt, "revision")
+            .unwrap();
+
+        assert!(db.merge_disarm_pending(&id, PR).unwrap());
+        assert_eq!(db.active_merge_intent(&id, PR).unwrap().unwrap().id, standing.id);
+        assert_eq!(
+            card(&db, &product, &id).merge_queue_state.as_deref(),
+            Some(RESOLVING_MERGE_CONFLICT)
+        );
+        assert!(db.unconfirmed_merge_revisions(&id).unwrap().is_empty());
+        assert_eq!(
+            db.merge_stopped_reason(&id).unwrap().as_deref(),
+            Some("Conflict resolution needs a revision")
+        );
+
+        db.complete_merge_disarm(&id, PR).unwrap();
+
+        assert!(!db.merge_disarm_pending(&id, PR).unwrap());
+        assert!(db.unconfirmed_merge_revisions(&id).unwrap().is_empty());
+        assert_eq!(
+            card(&db, &product, &id).merge_queue_state.as_deref(),
+            Some(RESOLVING_MERGE_CONFLICT)
+        );
+
+        assert!(matches!(
+            db.record_merge_intent_rearm(&standing.id, "repaired").unwrap(),
+            crate::MergeIntentRearm::Recorded { automatic_merges: 1 }
+        ));
+        db.start_merge_conflict_resolution(&id, PR, "main").unwrap();
+        assert!(
+            db.unconfirmed_merge_revisions(&id).unwrap().is_empty(),
+            "the confirmation follows the rearmed submission into another conflict"
+        );
+        assert!(
+            db.end_merge_intent(
+                &standing.id,
+                &crate::MergeIntentEnd {
+                    status: boss_protocol::MERGE_INTENT_LAPSED,
+                    reason: boss_protocol::MERGE_INTENT_REASON_ATTEMPT_ENDED,
+                    detail: Some("The request ended".into()),
+                    decided_head_sha: None,
+                },
+            )
+            .unwrap()
+        );
+        assert!(!db.merge_conflict_resolution_requested(&id, PR).unwrap());
+        assert!(db.merge_disarm_pending(&id, PR).unwrap());
+    }
+
+    #[test]
     fn a_confirmation_does_not_carry_over_to_a_rebound_pr() {
         let (db, product, id, _) = fixture(true);
         let (confirmed, _) = confirmed_open_revision(&db, &product, &id);
@@ -2012,7 +2095,7 @@ mod tests {
             else {
                 panic!("expected task")
             };
-            assert!(readiness.merge_queue_state.is_none());
+            assert_eq!(readiness.merge_queue_state.as_deref(), Some(RESOLVING_MERGE_CONFLICT));
         }
 
         end_intent(&db, &intent.id);
@@ -2045,8 +2128,8 @@ mod tests {
 
         // A handed-off attempt from before this request cannot project it.
         let (db, product, id, attempt) = fixture(true);
-        let intent = db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
         hand_off_to_revision(&db, &id, &attempt);
+        let intent = db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
         db.connect()
             .unwrap()
             .execute(
@@ -2063,7 +2146,7 @@ mod tests {
         db.connect()
             .unwrap()
             .execute(
-                "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure' WHERE id = ?1",
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure', merge_queue_state = NULL WHERE id = ?1",
                 [&id],
             )
             .unwrap();
@@ -2074,13 +2157,11 @@ mod tests {
             let (db, product, id, attempt) = fixture(true);
             record_earlier_intent(&db, &id);
             hand_off_to_revision(&db, &id, &attempt);
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE conflict_resolutions SET status = ?2 WHERE id = ?1",
-                    params![attempt, status],
-                )
-                .unwrap();
+            if status == "failed" {
+                db.mark_conflict_resolution_failed(&attempt, status).unwrap();
+            } else {
+                db.mark_conflict_resolution_abandoned(&attempt, status).unwrap();
+            }
             assert_merging(&db, &product, &id, false, status);
         }
         let (db, product, id, _) = fixture(true);

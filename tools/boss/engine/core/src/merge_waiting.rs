@@ -1,6 +1,6 @@
 //! Continue the same approved head through the existing merge poller.
 
-use super::{DirectMergeExecutor, MergeFailure, WaitingForChecks};
+use super::{DirectMergeExecutor, MergeFailure, MergeabilityUnsettled, WaitingForChecks};
 use crate::work::{GithubMergeIntentInsertInput, MergeIntentEnd, PendingMergeCheck, WorkDb};
 use anyhow::Result;
 use boss_execution_contracts::ExecutionPublisher;
@@ -40,23 +40,43 @@ fn github_merge_state_ready(status: &str) -> bool {
     matches!(status.to_ascii_uppercase().as_str(), "CLEAN" | "UNSTABLE" | "HAS_HOOKS")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeOutcome {
+    Unchanged,
+    Progressed,
+    ConflictHandedOff,
+}
+
 /// Every poll includes active merge requests, including after an engine restart.
 /// No timer, cached-readiness decision, or independent retry loop is needed.
+/// Returns `true` when this call newly handed a conflict off to conflict
+/// resolution (so the sweep must not immediately resume the merge using the
+/// same pass's stale clean probe).
 pub async fn resume_waiting_merge(
     db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     executor: &dyn DirectMergeExecutor,
-) {
+) -> bool {
     match resume(db, candidate, probe, executor).await {
-        Ok(true) => {
+        Ok(ResumeOutcome::Progressed) => {
             publisher
                 .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "waiting_merge_progress")
-                .await
+                .await;
+            false
         }
-        Ok(false) => {}
-        Err(err) => tracing::warn!(?err, work_item_id = %candidate.work_item_id, "could not reconcile waiting merge"),
+        Ok(ResumeOutcome::ConflictHandedOff) => {
+            publisher
+                .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "waiting_merge_progress")
+                .await;
+            true
+        }
+        Ok(ResumeOutcome::Unchanged) => false,
+        Err(err) => {
+            tracing::warn!(?err, work_item_id = %candidate.work_item_id, "could not reconcile waiting merge");
+            false
+        }
     }
 }
 
@@ -65,22 +85,22 @@ async fn resume(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     executor: &dyn DirectMergeExecutor,
-) -> Result<bool> {
+) -> Result<ResumeOutcome> {
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
-        return Ok(false);
+        return Ok(ResumeOutcome::Unchanged);
     };
     if intent.reason.as_deref() != Some("waiting_for_checks") {
-        return Ok(false);
+        return Ok(ResumeOutcome::Unchanged);
     }
     if db.is_parked_or_assume_not(&candidate.work_item_id, "continue waiting merge") {
-        return Ok(false);
+        return Ok(ResumeOutcome::Unchanged);
     }
     let PrLifecycleState::Open(open) = &probe.state else {
-        return Ok(false);
+        return Ok(ResumeOutcome::Unchanged);
     };
-    let pause = |detail: String| {
+    let pause = |detail: String| -> Result<ResumeOutcome> {
         forget_streaks(&intent.id);
-        db.end_merge_intent(
+        let changed = db.end_merge_intent(
             &intent.id,
             &MergeIntentEnd {
                 status: MERGE_INTENT_NEEDS_REVIEW,
@@ -88,7 +108,12 @@ async fn resume(
                 detail: Some(detail),
                 decided_head_sha: probe.head_ref_oid.clone(),
             },
-        )
+        )?;
+        Ok(if changed {
+            ResumeOutcome::Progressed
+        } else {
+            ResumeOutcome::Unchanged
+        })
     };
     if matches!(probe.review, PrReviewState::ChangesRequested { .. }) {
         return pause("Merge paused: address the requested review changes, then merge again.".into());
@@ -100,10 +125,34 @@ async fn resume(
             return pause(reason);
         }
         forget_streaks(&intent.id);
-        return db.hold_merge_intent_for_repair(&intent.id);
+        let held = db.hold_merge_intent_for_repair(&intent.id)?;
+        if open.mergeability == OpenPrMergeability::Conflict {
+            return match hand_conflict_to_resolution(db, candidate, probe.base_ref_name.as_deref())? {
+                ResumeOutcome::Unchanged if held => Ok(ResumeOutcome::Progressed),
+                outcome => Ok(outcome),
+            };
+        }
+        return Ok(if held {
+            ResumeOutcome::Progressed
+        } else {
+            ResumeOutcome::Unchanged
+        });
+    }
+    // Once a resolution owns the request its own continuation merges the PR
+    // after the fix; the head will have moved, which is not a reason to pause.
+    if db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)? {
+        return Ok(ResumeOutcome::Unchanged);
+    }
+    // Once accepted by GitHub, its submission record owns subsequent probes
+    // (including when a conflict resolution armed a new head).
+    if db
+        .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
+        .is_some()
+    {
+        return Ok(ResumeOutcome::Unchanged);
     }
     let Some(head) = probe.head_ref_oid.as_deref().filter(|head| !head.is_empty()) else {
-        return Ok(false);
+        return Ok(ResumeOutcome::Unchanged);
     };
     if intent.approved_head_sha.as_deref() != Some(head) {
         if db.merge_intent_repaired_head(&intent, head)? || db.merge_intent_repair_pending(&intent)? {
@@ -111,12 +160,16 @@ async fn resume(
             // before this local wait ever sees the original CI/conflict failure.
             // Its publication receipt and PR diff belong to the repair gate.
             forget_streaks(&intent.id);
-            return db.hold_merge_intent_for_repair(&intent.id);
+            return Ok(if db.hold_merge_intent_for_repair(&intent.id)? {
+                ResumeOutcome::Progressed
+            } else {
+                ResumeOutcome::Unchanged
+            });
         }
         return pause("Merge paused: the PR changed. Review the new commits, then merge again.".into());
     }
     if open.mergeability != OpenPrMergeability::Clean || open.ci != OpenPrCiStatus::Clean {
-        return Ok(false);
+        return Ok(ResumeOutcome::Unchanged);
     }
     // Definite refusals pause now with a plain-language reason.
     let state = probe.raw_merge_state_status.to_ascii_uppercase();
@@ -138,15 +191,8 @@ async fn resume(
             s.unsettled
         });
         if unsettled <= UNSETTLED_SWEEP_LIMIT {
-            return Ok(false);
+            return Ok(ResumeOutcome::Unchanged);
         }
-    }
-    // Once accepted by GitHub, its submission record owns subsequent probes.
-    if db
-        .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
-        .is_some()
-    {
-        return Ok(false);
     }
     // Recheck the durable approval immediately before the external side effect.
     if db
@@ -155,7 +201,7 @@ async fn resume(
         .map(|i| &i.id)
         != Some(&intent.id)
     {
-        return Ok(false);
+        return Ok(ResumeOutcome::Unchanged);
     }
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", "waiting_checks_passed");
     let result = executor.execute_matching_head(&candidate.pr_url, Some(head)).await;
@@ -177,7 +223,7 @@ async fn resume(
                 != Some(&intent.id)
             {
                 db.record_unrecorded_merge_disarm(&candidate.work_item_id, &candidate.pr_url, &success.head_sha, None)?;
-                return Ok(true);
+                return Ok(ResumeOutcome::Progressed);
             }
             db.record_github_merge_intent(
                 GithubMergeIntentInsertInput::builder()
@@ -187,17 +233,56 @@ async fn resume(
                     .build(),
                 &boss_engine_storage_values::merge_queue_section::queued_no_position_detail(),
             )?;
-            Ok(true)
+            Ok(ResumeOutcome::Progressed)
         }
         // The poller saw checks pass and a ready merge state, but GitHub's
         // merge command still reported pending required checks.
         Err(err) if err.is::<WaitingForChecks>() => {
             pause("Merge paused: GitHub still reports pending checks after they passed. Check the PR on GitHub, then merge again.".into())
         }
-        Err(err) if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict | MergeFailure::FailedChecks)) => {
-            if let Some(reason) = repair_unavailable(db, candidate, probe, matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::FailedChecks)))? { return pause(reason); }
+        // GitHub refused with an unclassified error and a fresh probe still
+        // read `mergeable == UNKNOWN`: keep the request standing across
+        // unsettled sweeps so a subsequent `CONFLICTING` probe can hand off to
+        // conflict resolution without losing the request.
+        Err(err) if err.is::<MergeabilityUnsettled>() => {
+            let unsettled = with_streaks(&intent.id, |s| {
+                s.unsettled += 1;
+                s.refusals = 0;
+                s.unsettled
+            });
+            tracing::info!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                unsettled,
+                "mergeability still UNKNOWN after refusal; keeping waiting request active",
+            );
+            Ok(ResumeOutcome::Unchanged)
+        }
+        // GitHub refused for a conflict the probe had not yet shown, or for failed checks.
+        Err(err)
+            if matches!(
+                err.downcast_ref::<MergeFailure>(),
+                Some(MergeFailure::Conflict | MergeFailure::FailedChecks)
+            ) =>
+        {
+            let is_ci_failure = matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::FailedChecks));
+            if let Some(reason) = repair_unavailable(db, candidate, probe, is_ci_failure)? {
+                return pause(reason);
+            }
             forget_streaks(&intent.id);
-            db.hold_merge_intent_for_repair(&intent.id)
+            let held = db.hold_merge_intent_for_repair(&intent.id)?;
+            if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) {
+                match hand_conflict_to_resolution(db, candidate, probe.base_ref_name.as_deref())? {
+                    ResumeOutcome::Unchanged if held => Ok(ResumeOutcome::Progressed),
+                    outcome => Ok(outcome),
+                }
+            } else {
+                Ok(if held {
+                    ResumeOutcome::Progressed
+                } else {
+                    ResumeOutcome::Unchanged
+                })
+            }
         }
         Err(err)
             if matches!(
@@ -231,7 +316,7 @@ async fn resume(
                 );
             }
             tracing::warn!(?err, "temporary merge failure; keeping approved request active");
-            Ok(false)
+            Ok(ResumeOutcome::Unchanged)
         }
     }
 }
@@ -261,6 +346,37 @@ fn repair_unavailable(
     Ok(reason.map(|reason| format!("Merge paused: {reason}. Fix the PR, then merge again.")))
 }
 
+/// Start resolving a conflict on the PR a waiting request is for, converting
+/// the waiting marker into an ordinary standing request in the same write so
+/// the resolution's new head does not later trip the waiting-head guard.
+/// Returns `ConflictHandedOff` when this call newly entered conflict
+/// resolution.
+fn hand_conflict_to_resolution(
+    db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    base_branch: Option<&str>,
+) -> Result<ResumeOutcome> {
+    if db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)? {
+        return Ok(ResumeOutcome::Unchanged);
+    }
+    let handoff = crate::merge_conflict_handoff::start_resolution(
+        db,
+        &candidate.work_item_id,
+        &candidate.pr_url,
+        &crate::merge_conflict_handoff::ConflictEvidence {
+            confirmed: true,
+            base_branch,
+        },
+    );
+    if handoff.is_none() {
+        tracing::warn!(
+            work_item_id = %candidate.work_item_id,
+            "waiting merge: the PR conflicts but the card could not enter conflict resolution",
+        );
+        return Ok(ResumeOutcome::Unchanged);
+    }
+    Ok(ResumeOutcome::ConflictHandedOff)
+}
 #[cfg(test)]
 #[path = "merge_waiting_tests.rs"]
 mod tests;

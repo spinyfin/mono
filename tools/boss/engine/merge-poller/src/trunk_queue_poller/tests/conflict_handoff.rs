@@ -504,3 +504,54 @@ async fn a_sibling_in_queue_conflict_hands_the_colliding_pr_to_the_conflict_lane
     }
     assert_eq!(lane.asked().len(), 1, "dedups across sweeps");
 }
+
+/// When a Trunk conflict eviction occurs on a PR with an accepted standing
+/// merge request, handing it to remediation (RevisionSpawned or AlreadyInFlight)
+/// projects the card into `resolving_conflicts` with a neutral status label
+/// instead of snapping it back to Review. When remediation cannot start
+/// (`NotStarted`), the card still snaps back to Review as before.
+#[tokio::test]
+async fn conflict_eviction_with_standing_request_projects_resolving_state() {
+    for (pr_number, handoff, expect_resolving) in [
+        (2089, QueueConflictHandoff::RevisionSpawned, true),
+        (2090, QueueConflictHandoff::AlreadyInFlight, true),
+        (
+            2091,
+            QueueConflictHandoff::NotStarted {
+                reason: "automatic maintenance is off".to_owned(),
+            },
+            false,
+        ),
+    ] {
+        let (_tmp, db) = crate::test_support::open_db();
+        let (_, task_id) = seed_intent(&db, &format!("eviction-proj-{pr_number}"), pr_number);
+        db.record_merge_intent(&task_id, &pr_url(pr_number), None).unwrap();
+        set_github_mergeable_state(&db, &task_id, "mergeable");
+        let github = github_reads(pr_number, OpenPrStatus::clean());
+        let evidence = conflict_eviction(Some(github));
+        let lane = RecordingLane::answering(handoff);
+        let mut pr = EvictedPr::new(pr_number as u64, evidence, lane);
+
+        let outcome = pr.sweep_through_the_eviction(&db).await;
+        assert_eq!(outcome.merge_side_evictions, 1);
+
+        let (queue_state, queue_detail) = stored_queue_state(&db, &task_id);
+        if expect_resolving {
+            assert_eq!(
+                queue_state.as_deref(),
+                Some("resolving_conflicts"),
+                "PR #{pr_number} must stay in resolving_conflicts instead of snapping back to Review",
+            );
+            let detail = queue_detail.unwrap_or_default();
+            assert!(
+                detail.contains("Resolving conflicts with"),
+                "PR #{pr_number} must have neutral resolving status label, got {detail}",
+            );
+        } else {
+            assert_eq!(
+                queue_state, None,
+                "PR #{pr_number} with NotStarted must snap back to Review",
+            );
+        }
+    }
+}
