@@ -1,4 +1,6 @@
-use crate::*;
+use crate::{
+    ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec,
+};
 
 /// Key of the first terse worker output experiment, which put the directive
 /// in the worker prompt body. Retired in favour of
@@ -22,8 +24,8 @@ pub const TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG: &str = "terse_worker_o
 
 pub const RANK: u32 = 300;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
-            name: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-            description: "Experiment `terse_worker_output_instructions` (lane `worker_prompt`, held behind \
+    name: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+    description: "Experiment `terse_worker_output_instructions` (lane `worker_prompt`, held behind \
              `blocking_waits`); version two of `terse_worker_output`, which put the same directive in the prompt \
              body. Treated Standard workers are told not to narrate, announce next steps, or recap between tool \
              calls while preserving PR titles/bodies, commit messages, requested documents, required structured \
@@ -37,36 +39,37 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
              off, and is held back while an earlier-registered experiment in the `worker_prompt` lane \
              (`blocking_waits`) is on. DEFAULT OFF: ships inert. Kill switch: set false and the next launch gets \
              today's prompt and launch line; a worker already running keeps the ones it started with.",
-            category: EXPERIMENT_FLAG_CATEGORY,
-            default_enabled: false,
-            capability_id: None,
-        };
+    category: EXPERIMENT_FLAG_CATEGORY,
+    default_enabled: false,
+    capability_id: None,
+};
 
-pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[
-(310, FeatureFlagSpec {
-            name: TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG,
-            description: "Run `terse_worker_output_instructions` as an A/B experiment on half of PR families, chosen by a \
+pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
+    310,
+    FeatureFlagSpec {
+        name: TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG,
+        description: "Run `terse_worker_output_instructions` as an A/B experiment on half of PR families, chosen by a \
              stable hash of the PR family and the experiment key. A work item and all of its revisions, reviews and \
              guides share one arm. On: half of families are treated and the rest are control. Off: every family is \
              treated. Has no effect while `terse_worker_output_instructions` is off. DEFAULT ON, so switching \
              `terse_worker_output_instructions` on starts the split; turn this off to treat every family.",
-            category: EXPERIMENT_FLAG_CATEGORY,
-            default_enabled: true,
-            capability_id: None,
-        }),
-];
+        category: EXPERIMENT_FLAG_CATEGORY,
+        default_enabled: true,
+        capability_id: None,
+    },
+)];
 
 pub const EXPERIMENT_PRIORITY: u32 = 130;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
-        key: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-        lane: Some(ExperimentLane::WorkerPrompt),
-        requires: &[],
-        splits: true,
-        focus: ExperimentFocus {
-            guardrail: Some(GuardrailSample::Families),
-            qualification_source: QualificationSource::PrimaryStage,
-            primary_stage: "filed_work",
-            applicable_drivers: ApplicableDrivers::All,
-            run_predicate: None,
-        },
-    };
+    key: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+    lane: Some(ExperimentLane::WorkerPrompt),
+    requires: &[],
+    splits: true,
+    focus: ExperimentFocus {
+        guardrail: Some(GuardrailSample::Families),
+        qualification_source: QualificationSource::PrimaryStage,
+        primary_stage: "filed_work",
+        applicable_drivers: ApplicableDrivers::All,
+        run_predicate: None,
+    },
+};

@@ -483,7 +483,7 @@ For `investigation_routing`, health uses the launch resolver's recorded, arm-ind
 ## Adding an experiment
 
 1. Create one `tools/boss/engine/feature-flags/src/flags/<key>.rs` file declaring the key constants, `RANK`/`SPEC`, and `COMPANIONS` (including `<key>_ab_split` when it splits). Use category `experiments`, with `<key>` off by default and its split companion on by default. See [Adding a flag and experiment companions](../engine/feature-flags/README.md#adding-a-flag) for the per-file format and automatic collection.
-2. In that same file, declare `EXPERIMENT_PRIORITY` and `EXPERIMENT`: key, lane, required flags, whether it splits, and its `primary_stage` (the pipeline stage it is expected to move; a test checks the name is a real stage). Lower priority wins a lane; ties break by key. Tests check that the experiment and flag registries agree.
+2. In that same file, declare `EXPERIMENT_PRIORITY` and `EXPERIMENT`: key, lane, required flags, whether it splits, and its `focus` (the primary pipeline stage, applicable drivers, and optional run predicate; tests validate the stage). Lower priority wins a lane; ties break by key. Tests check that the experiment and flag registries agree.
 3. Read the arm where the behaviour is decided. A prompt or launch change reads it from the arm set the runner resolved before composing, and turns it into a plain option, so the composer and the drivers never see an experiment key. A policy decision (skip a review, admit a post-merge review) resolves the family's arm with the same function and the same family id.
 4. Add a section to this page: what it changes, how its effect is read, its guardrail, and when to stop it early. Say in the pull request that it ships inert and which flag makes it live.
 

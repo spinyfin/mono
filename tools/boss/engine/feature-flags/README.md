@@ -75,7 +75,7 @@ re-exported automatically at the crate root; no central export list is needed.
 alongside or instead of `SPEC`:
 
 ```rust
-use crate::{ExperimentLane, ExperimentSpec, FeatureFlagSpec};
+use crate::{ApplicableDrivers, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec};
 
 pub const KEY: &str = "your_experiment";
 pub const EXPERIMENT_PRIORITY: u32 = 15; // lower wins a lane first
@@ -84,7 +84,11 @@ pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
     lane: Some(ExperimentLane::WorkerPrompt),
     requires: &[],
     splits: true,
-    primary_stage: "filed_work", // must name a pipeline stage; see usage-report
+    focus: ExperimentFocus {
+        primary_stage: "filed_work", // must name a pipeline stage; see usage-report
+        applicable_drivers: ApplicableDrivers::All,
+        run_predicate: None,
+    },
 };
 // Companion flags (e.g. the `_ab_split` flag), each with a rank.
 pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[/* ... */];

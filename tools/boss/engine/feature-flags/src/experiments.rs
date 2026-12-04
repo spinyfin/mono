@@ -1381,7 +1381,7 @@ mod tests {
         );
         // Turning the old flag on is inert: it names no registered experiment.
         assert_eq!(
-            experiment_state(EXPERIMENTS, TERSE_WORKER_OUTPUT_EXPERIMENT, &|_| true),
+            experiment_state(&EXPERIMENTS, TERSE_WORKER_OUTPUT_EXPERIMENT, &|_| true),
             ExperimentState::Off
         );
         // A subsequent launch no longer delivers the retired directive.
