@@ -1082,7 +1082,7 @@ impl WorkDb {
         pr_number: i64,
         pr_url: &str,
         findings: &[ConsolidatedFinding],
-    ) -> Result<Task> {
+    ) -> Result<(Task, Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>)> {
         anyhow::ensure!(
             !findings.is_empty(),
             "scope-gate decision requires at least one finding"
@@ -1091,7 +1091,7 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(existing) = live_task_for_created_via(&tx, &created_via)? {
-            return Ok(existing);
+            return Ok((existing, Vec::new()));
         }
         let ids = canonical_finding_ids(findings);
         // The work item that owns the PR is the cycle root; fall back to the
@@ -1179,7 +1179,7 @@ impl WorkDb {
         park_decision_chore(&tx, &chore.id, &question_text)?;
         let parked = query_task(&tx, &chore.id)?.context("missing scope-gate chore after park")?;
         tx.commit()?;
-        Ok(parked)
+        Ok((parked, Vec::new()))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1193,6 +1193,7 @@ impl WorkDb {
         findings: &[ConsolidatedFinding],
     ) -> Result<Task> {
         self.raise_review_scope_gate_decision(origin, cycle_root_id, proposal_id, pr_number, pr_url, findings)
+            .map(|(task, _)| task)
     }
 
     pub(crate) fn answer_review_scope_gate_in_tx(

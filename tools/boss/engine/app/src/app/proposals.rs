@@ -1233,8 +1233,12 @@ impl Accepted {
                 })
                 .await;
                 match created {
-                    Ok(Ok(Some(_))) => publisher.kick_scheduler(),
-                    Ok(Ok(None)) => {}
+                    Ok(Ok(applied)) => {
+                        publisher.publish_attention_batch(&applied.attentions).await;
+                        if applied.remediation_id.is_some() {
+                            publisher.kick_scheduler();
+                        }
+                    }
                     Ok(Err(error)) => {
                         tracing::warn!(?error, "submit_proposal: review-verdict apply failed; sweep will retry",)
                     }

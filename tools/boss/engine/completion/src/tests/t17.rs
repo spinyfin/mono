@@ -830,3 +830,110 @@ async fn question_completion_preserves_flag_off_cap_and_timeout_paths() {
         }
     }
 }
+
+fn publication_question() -> boss_protocol::OperatorQuestion {
+    boss_protocol::OperatorQuestion {
+        text: "Change the configuration default?".into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+        explanation: "Context:\nChoose the default.\nYes:\nChange it.\nNo:\nKeep it.\nRecommendation:\nKeep it.".into(),
+    }
+}
+
+#[tokio::test]
+async fn committed_attention_batch_publishes_every_payload_on_its_product() {
+    let workspace = tempdir().unwrap();
+    let publisher = RecordingPublisher::default();
+    let mut attentions = Vec::new();
+    let mut fixtures = Vec::new();
+    for _ in 0..2 {
+        let fixture = fixture(workspace.path());
+        let (_, db, _, _, execution_id) = &fixture;
+        let result = db
+            .record_worker_awaiting_operator_answer(execution_id, "decision", &publication_question())
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.attentions.len(), 1);
+        let count: i64 = db
+            .connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM attentions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "the returned attention is committed before publication");
+        attentions.extend(result.attentions);
+        fixtures.push(fixture);
+    }
+    publisher.publish_attention_batch(&attentions).await;
+    let events = publisher.typed_events.lock().await;
+    assert_eq!(events.len(), 2);
+    for ((product, event), (attention, group)) in events.iter().zip(&attentions) {
+        assert_eq!(product, &group.product_id);
+        let boss_protocol::FrontendEvent::AttentionCreated {
+            attention: published_attention,
+            group: published_group,
+        } = event
+        else {
+            panic!("expected an attention event");
+        };
+        assert_eq!(published_attention, attention);
+        assert_eq!(published_group, group);
+    }
+}
+
+#[tokio::test]
+async fn worker_question_rollback_suppresses_publication_and_retry_publishes_once() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+    let TestHarness { handler, publisher, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let execution = db.get_execution(&execution_id).unwrap();
+    let question = publication_question();
+    // The failure-history update follows attention insertion in the transaction.
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_failure_history BEFORE UPDATE ON work_runs
+        BEGIN SELECT RAISE(ABORT, 'reject failure history'); END;",
+        )
+        .unwrap();
+    assert!(
+        !handler
+            .finalize_worker_failure_or_question(
+                &execution,
+                "decision",
+                Some(&question),
+                WorkerFailureBasis::DeclaredBlocked
+            )
+            .await
+    );
+    assert!(publisher.typed_events.lock().await.is_empty());
+    assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+    let count: i64 = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM attentions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0, "the failed transaction rolls back its attention");
+    db.connect()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_failure_history")
+        .unwrap();
+    for _ in 0..2 {
+        assert!(
+            handler
+                .finalize_worker_failure_or_question(
+                    &execution,
+                    "decision",
+                    Some(&question),
+                    WorkerFailureBasis::DeclaredBlocked
+                )
+                .await
+        );
+    }
+    let events = publisher.typed_events.lock().await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(_, event)| matches!(event, boss_protocol::FrontendEvent::AttentionCreated { .. }))
+            .count(),
+        1
+    );
+}

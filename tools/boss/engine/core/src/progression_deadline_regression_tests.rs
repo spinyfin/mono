@@ -120,7 +120,7 @@ async fn declaration_committed_after_observation_wins_deadline_transaction() {
         .finish_progression_at_deadline(&execution, "progression-run-timeout")
         .unwrap()
         .unwrap();
-    assert_eq!(completed.status, ExecutionStatus::Completed);
+    assert_eq!(completed.execution.status, ExecutionStatus::Completed);
     assert_eq!(
         db.progression_disposition(&execution).unwrap(),
         Some(boss_protocol::ProgressionDisposition::NoAction)

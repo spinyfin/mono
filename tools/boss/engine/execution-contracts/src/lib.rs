@@ -207,6 +207,20 @@ pub trait ExecutionPublisher: Send + Sync {
     /// payload, not just a "refetch" hint.
     async fn publish_frontend_event_on_product(&self, product_id: &str, event: FrontendEvent);
 
+    /// Publish every attention returned by a committed database write.
+    async fn publish_attention_batch(&self, attentions: &[(boss_protocol::Attention, boss_protocol::AttentionGroup)]) {
+        for (attention, group) in attentions {
+            self.publish_frontend_event_on_product(
+                &group.product_id,
+                FrontendEvent::AttentionCreated {
+                    attention: attention.clone(),
+                    group: group.clone(),
+                },
+            )
+            .await;
+        }
+    }
+
     /// Nudge the execution scheduler to drain its ready queue. Called
     /// by the merge-poller's conflict-detection path after inserting a
     /// `conflict_resolution` execution so the worker is dispatched

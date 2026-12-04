@@ -1899,6 +1899,7 @@ async fn serve_scoped(
             .work_db(server_state.work_db.clone())
             .live_states(server_state.live_worker_states.clone())
             .coordinator(server_state.execution_coordinator.clone())
+            .publisher(server_state.publisher.clone())
             .pane_releaser(progression_pane_releaser)
             .hold_registry(server_state.hold_registry.clone())
             .dispatch_events(server_state.dispatch_events.clone())
@@ -2124,6 +2125,7 @@ async fn serve_scoped(
         server_state.dispatch_events.clone(),
         verdict_sweep::DEFAULT_INTERVAL,
         verdict_sweep::ReviewVerdictExperiments::new(server_state.feature_flags.clone()),
+        server_state.publisher.clone(),
     );
 
     // Periodic attention-reconcile sweep: lowers failure signals whose
@@ -2403,6 +2405,7 @@ async fn serve_scoped(
         Arc::new(move || coord_for_progression.kick()),
         server_state.feature_flags.clone(),
         server_state.progression_launch_backoff.clone(),
+        server_state.publisher.clone(),
         spoke_installation::progression_network_probe(&server_state),
     );
     let _progression_backoff_health_handle = server_state.spawn_progression_backoff_health_broadcaster();

@@ -197,6 +197,9 @@ pub struct NetworkGate<P> {
 /// What one gate pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq, bon::Builder)]
 pub struct NetworkGateOutcome {
+    #[builder(default)]
+    /// Attentions from committed writes, for post-commit frontend publication.
+    pub attentions: Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
     /// Candidates an agent may be spent on this pass: everything the gate
     /// examined and is not handling itself.
     #[builder(default)]
@@ -943,6 +946,7 @@ impl Apply {
                     }
                     NetworkRetryOutcome::BudgetExhausted { retries_used } => {
                         let question = self.work_db.escalate_network_failure(&observation, retries_used)?;
+                        outcome.attentions.extend(question.attentions);
                         outcome.asked += 1;
                         tracing::info!(
                             work_item_id = %item,

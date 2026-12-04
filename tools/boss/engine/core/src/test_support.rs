@@ -261,6 +261,7 @@ pub fn apply_review_verdict(
         },
         &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
     )
+    .map(|applied| applied.remediation_id)
 }
 
 pub fn apply_pending_review_verdicts(

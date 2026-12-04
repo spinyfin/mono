@@ -874,7 +874,7 @@ impl WorkDb {
         } else {
             false
         };
-        let mut question_attention = None;
+        let mut attentions = Vec::new();
         if !auto_applied {
             if let Some(question) = auto_split {
                 let proposal_id: String = tx.query_row(
@@ -901,7 +901,7 @@ impl WorkDb {
                 query_task(&tx, &work_item_id)?.filter(|task| task.deleted_at.is_none()),
                 fallback_question,
             ) {
-                question_attention = Some(super::attentions::worker_questions::create_in_tx(
+                attentions.push(super::attentions::worker_questions::create_in_tx(
                     &tx,
                     &task,
                     execution_id,
@@ -977,7 +977,7 @@ impl WorkDb {
         cascade_dependents_if_worker_failed(&mut pending, &tx, &work_item_id, &now)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(Some(WorkerFailureCompletion {
-            question_attention,
+            attentions,
             execution: updated_execution,
             work_item: task.map(task_to_item),
             released_lease_id: original_lease_id,

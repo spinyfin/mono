@@ -86,6 +86,7 @@ struct AwakeWatch {
 #[builder(on(String, into))]
 pub struct ProgressionTimeoutSweep {
     pub work_db: Arc<WorkDb>,
+    pub publisher: Option<Arc<dyn boss_execution_contracts::ExecutionPublisher>>,
     pub live_states: Arc<LiveWorkerStateRegistry>,
     pub coordinator: Arc<ExecutionCoordinator>,
     pub pane_releaser: Arc<dyn WorkerPaneReleaser>,
@@ -261,6 +262,9 @@ impl ProgressionTimeoutSweep {
                 // Another finalizer owns teardown and its terminal grace.
                 return Ok(false);
             };
+            if let Some(publisher) = &self.publisher {
+                publisher.publish_attention_batch(&finalized.attentions).await;
+            }
             {
                 use crate::dispatch_events::{DispatchEvent, Outcome, Stage};
                 self.dispatch_events
@@ -269,7 +273,7 @@ impl ProgressionTimeoutSweep {
                             .with_work_item(&execution.work_item_id)
                             .with_details(serde_json::json!({
                                 "reason": "progression_run_timeout", "elapsed_secs": elapsed_secs,
-                                "timeout_secs": timeout_secs, "execution_status": finalized.status,
+                                "timeout_secs": timeout_secs, "execution_status": finalized.execution.status,
                             })),
                     )
                     .await;

@@ -736,21 +736,36 @@ impl WorkerCompletionHandler {
         let teardown = self.begin_teardown(&execution.id);
         let (finished, failed) = match failure {
             Some(error_text) => (
-                self.work_db.fail_progression_execution(&execution.id, &error_text),
+                self.work_db
+                    .fail_progression_execution(&execution.id, &error_text)
+                    .map(|result| {
+                        result.map(|execution| boss_work_db::ProgressionCompletion {
+                            execution,
+                            attentions: Vec::new(),
+                        })
+                    }),
                 true,
             ),
             None => match self.work_db.progression_disposition(&execution.id) {
                 Ok(Some(_)) => (self.work_db.finish_progression_declared(&execution.id), false),
                 Ok(None) => (
                     self.work_db
-                        .fail_progression_execution(&execution.id, PROGRESSION_NO_DISPOSITION),
+                        .fail_progression_execution(&execution.id, PROGRESSION_NO_DISPOSITION)
+                        .map(|result| {
+                            result.map(|execution| boss_work_db::ProgressionCompletion {
+                                execution,
+                                attentions: Vec::new(),
+                            })
+                        }),
                     true,
                 ),
                 Err(err) => (Err(err), false),
             },
         };
         match finished {
-            Ok(Some(_)) => {}
+            Ok(Some(completion)) => {
+                self.publisher.publish_attention_batch(&completion.attentions).await;
+            }
             Ok(None) => tracing::debug!(
                 execution_id = %execution.id,
                 "progression finalise: execution already terminal; nothing to do",

@@ -147,7 +147,7 @@ fn flag_on_routes_question_to_pending_gatekeeper_holds_dispatch_and_progression_
         .record_worker_awaiting_operator_answer(&exec_id, "worker blocked", &q)
         .unwrap()
         .unwrap();
-    assert!(completion.question_attention.is_none());
+    assert!(completion.attentions.is_empty());
 
     // Task is held in awaiting_gatekeeper and invisible on open_operator_questions.
     let task = load_task(&db, &chore.id);
@@ -235,7 +235,7 @@ fn unparkable_question_queues_in_gatekeeper_and_falls_back_to_attention_on_timeo
         .unwrap()
         .unwrap();
     // Gatekeeper owns it — no Notifications attention filed yet.
-    assert!(completion.question_attention.is_none());
+    assert!(completion.attentions.is_empty());
     let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
     assert_eq!(event.trigger_kind, GatekeeperTriggerKind::UnparkableQuestion);
     assert!(event.operator_question_id.is_some());
@@ -725,9 +725,13 @@ fn unparkable_typed_answers_survive_cap_and_timeout_passthrough() {
             .unwrap()
             .unwrap();
         let (attention, _) = if capped {
-            completion.question_attention.expect("immediate cap fallback")
+            completion
+                .attentions
+                .into_iter()
+                .next()
+                .expect("immediate cap fallback")
         } else {
-            assert!(completion.question_attention.is_none());
+            assert!(completion.attentions.is_empty());
             db.promote_overdue_gatekeeper_events(i64::MAX / 2, 180, 300)
                 .unwrap()
                 .remove(0)

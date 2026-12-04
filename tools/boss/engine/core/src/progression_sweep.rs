@@ -153,6 +153,9 @@ pub fn launch_backoff_health_issue(backoff: &ProgressionLaunchBackoff, now_epoch
 /// Counters from one sweep pass.
 #[derive(Debug, Default, PartialEq, Eq, bon::Builder)]
 pub struct ProgressionSweepOutcome {
+    #[builder(default)]
+    /// Attentions from committed writes, for post-commit frontend publication.
+    pub attentions: Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
     /// Executions minted: one per candidate the view named.
     #[builder(default)]
     pub minted: usize,
@@ -227,6 +230,7 @@ pub fn spawn_loop(
     kick_fn: Arc<dyn Fn() + Send + Sync>,
     feature_flags: Arc<crate::feature_flags::FeatureFlagsStore>,
     launch_backoff: Arc<LaunchBackoffSignal>,
+    publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>,
 ) -> tokio::task::JoinHandle<()> {
     spawn_loop_with_host_probe(
         work_db,
@@ -234,6 +238,7 @@ pub fn spawn_loop(
         kick_fn,
         feature_flags,
         launch_backoff,
+        publisher,
         Arc::new(|_, _| Box::pin(async { Err(crate::progression_network_gate::HostProbeFailure::Unavailable) })),
     )
 }
@@ -244,6 +249,7 @@ pub fn spawn_loop_with_host_probe(
     kick_fn: Arc<dyn Fn() + Send + Sync>,
     feature_flags: Arc<crate::feature_flags::FeatureFlagsStore>,
     launch_backoff: Arc<LaunchBackoffSignal>,
+    publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>,
     host_probe: crate::progression_network_gate::HostProbe,
 ) -> tokio::task::JoinHandle<()> {
     spawn_loop_with_gate(
@@ -252,6 +258,7 @@ pub fn spawn_loop_with_host_probe(
         kick_fn,
         feature_flags,
         launch_backoff,
+        publisher,
         Arc::new(NetworkGate::<SystemProber>::system().with_host_probe(host_probe)),
     )
 }
@@ -264,6 +271,7 @@ pub fn spawn_loop_with_gate<P: Prober + 'static>(
     kick_fn: Arc<dyn Fn() + Send + Sync>,
     feature_flags: Arc<crate::feature_flags::FeatureFlagsStore>,
     launch_backoff: Arc<LaunchBackoffSignal>,
+    publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>,
     gate: Arc<NetworkGate<P>>,
 ) -> tokio::task::JoinHandle<()> {
     let raised_signals = Arc::new(std::sync::Mutex::new(Vec::<NetworkSignal>::new()));
@@ -278,6 +286,7 @@ pub fn spawn_loop_with_gate<P: Prober + 'static>(
             let initialized = initialized.clone();
             let launch_backoff = launch_backoff.clone();
             let gate = gate.clone();
+            let publisher = publisher.clone();
             let raised_signals = raised_signals.clone();
             async move {
                 use std::sync::atomic::Ordering;
@@ -325,6 +334,7 @@ pub fn spawn_loop_with_gate<P: Prober + 'static>(
                     }
                     changed
                 };
+                publisher.publish_attention_batch(&outcome.attentions).await;
                 let changed = launch_backoff.send_if_modified(|published| {
                     let changed = *published != outcome.launch_backoff;
                     if changed {
@@ -431,6 +441,7 @@ pub async fn run_gated_pass<P: Prober + 'static>(
             ProgressionSweepOutcome::default()
         }
     };
+    outcome.attentions.extend(gated.attentions);
     outcome.network_retried = gated.retried;
     outcome.network_held = gated.held;
     outcome.network_asked = gated.asked;
@@ -466,6 +477,7 @@ fn run_one_pass_blocking(
         );
     }
     for question in &mint.asked {
+        outcome.attentions.extend(question.attentions.iter().cloned());
         outcome.asked += 1;
         tracing::info!(
             work_item_id = %question.work_item_id,
@@ -673,6 +685,7 @@ mod tests {
                 Arc::new(|| {}),
                 store,
                 signal.clone(),
+                Arc::new(boss_execution_contracts::NoopExecutionPublisher),
             );
             tokio::time::timeout(Duration::from_secs(10), changes.changed())
                 .await
@@ -807,6 +820,7 @@ mod tests {
             kick.clone(),
             off,
             launch_backoff_signal(),
+            Arc::new(boss_execution_contracts::NoopExecutionPublisher),
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
         handle.abort();
@@ -821,6 +835,7 @@ mod tests {
             kick,
             on,
             launch_backoff_signal(),
+            Arc::new(boss_execution_contracts::NoopExecutionPublisher),
         );
         for _ in 0..100 {
             // The kick follows the mint, so wait for both before aborting.
@@ -851,6 +866,7 @@ mod tests {
             Arc::new(|| {}),
             on,
             launch_backoff_signal(),
+            Arc::new(boss_execution_contracts::NoopExecutionPublisher),
         );
         for _ in 0..100 {
             if !progression_runs(&db, &id).is_empty() {
@@ -871,7 +887,14 @@ mod tests {
             .cooldown_secs(11 * 3600)
             .build();
         let (_flags_dir, off) = flags(false);
-        let handle = spawn_loop(db.clone(), settings, Arc::new(|| {}), off, launch_backoff_signal());
+        let handle = spawn_loop(
+            db.clone(),
+            settings,
+            Arc::new(|| {}),
+            off,
+            launch_backoff_signal(),
+            Arc::new(boss_execution_contracts::NoopExecutionPublisher),
+        );
         for _ in 0..100 {
             if db.get_metadata(METADATA_KEY_COOLDOWN_SECS).unwrap().as_deref() == Some("39600") {
                 break;
