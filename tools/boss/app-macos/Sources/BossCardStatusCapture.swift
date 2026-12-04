@@ -232,6 +232,29 @@ enum BossCardStatusCapture {
             showsTerminalButton: true, showsMergeWhenReady: true
         )
 
+        // 6. Long post-conflict-resolution merge gate finding (#4027 shape).
+        let longFinding = """
+        Review before merging: The repaired patch diverges from the approved patch in two behavioral respects after conflict resolution. (1) `operator_question_flags_require_a_complete_question_and_typed_answer` now rejects an empty `--explanation-file` path instead of reading from standard input when the worker invokes `bossctl_propose_done_with_question`, which breaks legacy callers that pass `-` or rely on `stdin_fallback_reader`. (2) `progression_verbs_pin_their_wire_shapes` drops the fallback branch for `merge_blocking_state` when `decided_head_sha` differs from `approved_head_sha`, causing `work_board_card_status_projection` to omit the conflict-cleared notice on `in_review` cards. Missing tests: `operator_question_flags_require_a_complete_question_and_typed_answer_stdin`, `progression_verbs_pin_their_wire_shapes_fallback`, `merge_blocking_state_preserves_conflict_cleared_footer`. (tools/boss/engine/core/src/merge_intent.rs, tools/boss/engine/core/src/operator_question_flags.rs, tools/boss/engine/work-db/src/merge_blocking.rs, tools/boss/protocol/src/progression_verbs.rs)
+        """
+        var longGate = baseTask(id: "mp-6", name: "Long merge-gate finding (#4027 shape)", number: 4027)
+        longGate.aiReviewState = "not_reviewed"
+        longGate.mergeIntent = WorkMergeIntent(
+            status: "needs_review",
+            approvedHeadSha: "97039ca1234",
+            decidedHeadSha: "8d2a3561234",
+            detail: longFinding
+        )
+        longGate.mergeBlockingState = WorkMergeBlockingState(
+            kind: MergeBlockingKind.mergeBlocked,
+            badgeLabel: "Merge blocked",
+            statusLine: longFinding,
+            tooltip: longFinding
+        )
+        let longGateContext = WorkCardSnapshotContext(
+            column: .review, projectName: "Boss", showsConflictClearedBadge: true,
+            showsTerminalButton: true, showsMergeWhenReady: true
+        )
+
         let defaultContext = WorkCardSnapshotContext(
             column: .review, projectName: "Boss", showsTerminalButton: true, showsMergeWhenReady: true
         )
@@ -241,6 +264,7 @@ enum BossCardStatusCapture {
             ("3. Stale review (older head)", WorkCardSnapshot.build(task: stale, context: defaultContext)),
             ("4. No review signal (unknown)", WorkCardSnapshot.build(task: unknown, context: defaultContext)),
             ("5. Conflict cleared; waiting for AI review reservation", WorkCardSnapshot.build(task: waitingReview, context: waitingContext)),
+            ("6. Long merge-gate finding (collapsed & expanded)", WorkCardSnapshot.build(task: longGate, context: longGateContext)),
         ]
     }
 
@@ -249,7 +273,7 @@ enum BossCardStatusCapture {
         let items = mergePopoverFixtures()
         let view = VStack(alignment: .leading, spacing: 18) {
             Text("Kanban card & Merge status popover review states").font(.title2.bold())
-            ForEach(Array(items.enumerated()), id: \.offset) { _, pair in
+            ForEach(Array(items.enumerated()), id: \.offset) { index, pair in
                 let (heading, snap) = pair
                 let mergeStatus = snap.statuses.first { $0.id == .merge }!
                 HStack(alignment: .top, spacing: 20) {
@@ -268,15 +292,27 @@ enum BossCardStatusCapture {
                                 )
                         )
                         .padding(.top, 20)
+                    if index == items.count - 1 {
+                        WorkCardStatusPopoverContent(status: mergeStatus, detailsExpanded: true)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color(nsColor: .controlBackgroundColor))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                                    )
+                            )
+                            .padding(.top, 20)
+                    }
                 }
             }
             Spacer(minLength: 0)
         }
         .padding(24)
-        .frame(width: 760, height: 1140, alignment: .topLeading)
+        .frame(width: 1140, height: 1580, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 760, height: 1140),
+            contentRect: NSRect(x: 0, y: 0, width: 1140, height: 1580),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.contentView = NSHostingView(rootView: view)
