@@ -77,10 +77,11 @@ alongside or instead of `SPEC`:
 ```rust
 use crate::{ApplicableDrivers, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec};
 
-pub const KEY: &str = "your_experiment";
+pub const YOUR_EXPERIMENT_EXPERIMENT: &str = "your_experiment";
+pub const YOUR_EXPERIMENT_AB_SPLIT_FLAG: &str = "your_experiment_ab_split";
 pub const EXPERIMENT_PRIORITY: u32 = 15; // lower wins a lane first
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
-    key: KEY,
+    key: YOUR_EXPERIMENT_EXPERIMENT,
     lane: Some(ExperimentLane::WorkerPrompt),
     requires: &[],
     splits: true,
@@ -100,9 +101,13 @@ by key) and
 `primary_stage` must name a known pipeline stage; usage-report tests enforce this.
 
 Per-file modules are public under `boss_feature_flags::flags`. Declare constants
-such as `KEY` in the same file and import them downstream as
-`boss_feature_flags::flags::your_experiment::KEY`. No shared root export list
-needs editing; existing root exports remain available for compatibility.
+with entry-specific names such as `YOUR_EXPERIMENT_EXPERIMENT` and
+`YOUR_EXPERIMENT_AB_SPLIT_FLAG` in the same file. Exported string and treatment
+constant names must be unique across `src/flags/`, because they are automatically
+re-exported at the crate root. Import them downstream as
+`boss_feature_flags::YOUR_EXPERIMENT_EXPERIMENT` or through
+`boss_feature_flags::flags::your_experiment::YOUR_EXPERIMENT_EXPERIMENT`. No shared
+root export list needs editing; existing root exports remain available for compatibility.
 
 **2. Check it at the consumer site.** Anywhere the engine wants to
 gate optional behaviour:

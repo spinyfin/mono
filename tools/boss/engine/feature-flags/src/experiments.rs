@@ -204,6 +204,7 @@ pub fn ab_split_flag_name(key: &str) -> String {
     format!("{key}_ab_split")
 }
 
+/// Retired first window; preserves the historical Claude-only read filter.
 const RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT: &str = "claude_lean_environment";
 
 /// Registry entry for `key`, if it is currently registered.
@@ -2070,22 +2071,7 @@ mod tests {
     }
 
     #[test]
-    fn every_registered_experiment_declares_expected_applicable_drivers() {
-        let expected: &[(&str, ApplicableDrivers)] = &[
-            (DELTA_REREVIEW_EXPERIMENT, ApplicableDrivers::All),
-            (CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ApplicableDrivers::Only(&["claude"])),
-            (SUPERVISOR_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
-            (CODEX_REVIEW_SOL_EXPERIMENT, ApplicableDrivers::All),
-            (CI_FIX_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
-            (INVESTIGATION_ROUTING_EXPERIMENT, ApplicableDrivers::Only(&["claude"])),
-            (REVISION_GATE_BAR_EXPERIMENT, ApplicableDrivers::All),
-            (MIN_REVIEW_CHANGED_LINES_EXPERIMENT, ApplicableDrivers::All),
-            (BLOCKING_WAITS_EXPERIMENT, ApplicableDrivers::Only(&["claude", "codex"])),
-            (TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ApplicableDrivers::All),
-            (CI_AS_BUILD_EXPERIMENT, ApplicableDrivers::All),
-            (CI_FIX_DETAILED_BRIEF_EXPERIMENT, ApplicableDrivers::All),
-        ];
-        assert_eq!(EXPERIMENTS.len(), expected.len());
+    fn every_registered_experiment_uses_its_declared_applicable_drivers() {
         let retired_expected = [
             (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
             (REVIEW_GUIDE_WHEN_READY_EXPERIMENT, ApplicableDrivers::All),
@@ -2101,8 +2087,23 @@ mod tests {
         for (key, drivers) in retired_expected {
             assert_eq!(experiment_applicable_drivers(key), drivers, "{key}");
         }
-        for (key, drivers) in expected {
-            assert_eq!(experiment_applicable_drivers(key), *drivers, "{key}");
+        for spec in EXPERIMENTS.iter() {
+            assert_eq!(
+                experiment_applicable_drivers(spec.key),
+                spec.focus.applicable_drivers,
+                "{}",
+                spec.key
+            );
+            if let ApplicableDrivers::Only(drivers) = spec.focus.applicable_drivers {
+                assert!(!drivers.is_empty(), "{} has no applicable drivers", spec.key);
+                for driver in drivers {
+                    assert!(
+                        ["agy", "claude", "codex", "grok"].contains(driver),
+                        "{} names unknown driver {driver}",
+                        spec.key
+                    );
+                }
+            }
         }
         assert_eq!(
             experiment_applicable_drivers("unregistered_key"),

@@ -98,18 +98,13 @@ pub mod flags {
 /// site with [`FeatureFlagsStore::is_enabled`]. Derefs to `[FeatureFlagSpec]`,
 /// so callers use it as a slice (`REGISTRY.iter()`, `.len()`).
 pub static REGISTRY: std::sync::LazyLock<Vec<FeatureFlagSpec>> =
-    std::sync::LazyLock::new(|| rank_flags(flags::GENERATED, flags::GENERATED_COMPANIONS, &[]));
+    std::sync::LazyLock::new(|| rank_flags(flags::GENERATED, flags::GENERATED_COMPANIONS));
 
-fn rank_flags(
-    generated: &[(u32, FeatureFlagSpec)],
-    companions: &[&[(u32, FeatureFlagSpec)]],
-    legacy: &[(u32, FeatureFlagSpec)],
-) -> Vec<FeatureFlagSpec> {
+fn rank_flags(generated: &[(u32, FeatureFlagSpec)], companions: &[&[(u32, FeatureFlagSpec)]]) -> Vec<FeatureFlagSpec> {
     let mut ranked = generated.to_vec();
     for entries in companions {
         ranked.extend_from_slice(entries);
     }
-    ranked.extend_from_slice(legacy);
     ranked.sort_by(|(rank_a, a), (rank_b, b)| rank_a.cmp(rank_b).then_with(|| a.name.cmp(b.name)));
     ranked.into_iter().map(|(_, spec)| spec).collect()
 }
@@ -584,8 +579,11 @@ mod tests {
         };
         let ranked = rank_flags(
             &[(7, flag("zeta")), (3, flag("first"))],
-            &[&[(7, flag("alpha"))], &[(7, flag("gamma"))]],
-            &[(7, flag("beta")), (9, flag("last"))],
+            &[
+                &[(7, flag("alpha"))],
+                &[(7, flag("gamma"))],
+                &[(7, flag("beta")), (9, flag("last"))],
+            ],
         );
         let names: Vec<&str> = ranked.iter().map(|spec| spec.name).collect();
         assert_eq!(names, ["first", "alpha", "beta", "gamma", "zeta", "last"]);
