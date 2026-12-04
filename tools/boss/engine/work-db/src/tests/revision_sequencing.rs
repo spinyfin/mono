@@ -510,3 +510,52 @@ fn dedicated_conflict_revision_liveness_preserves_waiting_review_and_parked_sema
     );
 }
 
+#[test]
+fn retired_absorbed_attempt_does_not_reserve_pr_but_live_dedicated_worker_does() {
+    for dedicated in [false, true] {
+        let (db, root) = setup();
+        let pr = "https://github.com/spinyfin/mono/pull/42";
+        let findings = revision(&db, &root, dedicated);
+        let input = |head: &str| crate::ConflictResolutionInsertInput {
+            product_id: findings.product_id.clone(),
+            work_item_id: root.clone(),
+            pr_url: pr.into(),
+            pr_number: 42,
+            head_branch: "feature".into(),
+            base_branch: "main".into(),
+            base_sha_at_trigger: Some("base-1".into()),
+            head_sha_before: Some(head.into()),
+        };
+        let attempt = db.insert_conflict_resolution(input("head-1")).unwrap().unwrap();
+        db.set_conflict_resolution_revision_task_id(&attempt.id, &findings.id)
+            .unwrap();
+        assert!(db.has_live_conflict_revision_for_pr(pr).unwrap());
+        if dedicated {
+            // Retiring an attempt alone must not release a dedicated worker.
+            db.mark_conflict_resolution_succeeded_at_rung(&attempt.id, None, 3)
+                .unwrap();
+        } else {
+            assert!(matches!(
+                db.clear_resolved_pr_signal(&root, pr, false).unwrap(),
+                crate::ClearResolvedSignal::Applied(_)
+            ));
+        }
+        assert_eq!(
+            db.get_conflict_resolution(&attempt.id).unwrap().unwrap().status,
+            "succeeded"
+        );
+        assert_eq!(db.has_live_conflict_revision_for_pr(pr).unwrap(), dedicated);
+        if !dedicated {
+            assert_eq!(
+                db.absorbable_revision_for_work_item(&root).unwrap().as_deref(),
+                Some(findings.id.as_str())
+            );
+            let fresh = db.insert_conflict_resolution(input("head-2")).unwrap().unwrap();
+            db.set_conflict_resolution_revision_task_id(&fresh.id, &findings.id)
+                .unwrap();
+            assert_ne!(fresh.id, attempt.id);
+            assert!(db.has_live_conflict_revision_for_pr(pr).unwrap());
+        }
+    }
+}
+

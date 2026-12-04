@@ -100,15 +100,19 @@ impl WorkDb {
     }
 
     /// A revision that is genuinely running or queued owns resolution for its
-    /// PR even if its attempt ended, whatever its task status (a `blocked`
+    /// PR even if its attempt ended when it is a dedicated conflict revision.
+    /// Absorbing normal revisions own only pending or running attempts.
+    /// This is independent of task status (a `blocked`
     /// task can still own a running execution). A revision whose executions
     /// have all finished does not: counting it would suppress conflict
     /// handling for the PR indefinitely.
     pub fn has_live_conflict_revision_for_pr(&self, pr_url: &str) -> Result<bool> {
         let revisions: Vec<String> = {
             self.query_vec(
-                "SELECT DISTINCT revision_task_id FROM conflict_resolutions
-                 WHERE pr_url = ?1 AND revision_task_id IS NOT NULL",
+                "SELECT DISTINCT cr.revision_task_id FROM conflict_resolutions cr
+                 JOIN tasks t ON t.id = cr.revision_task_id
+                 WHERE cr.pr_url = ?1 AND cr.revision_task_id IS NOT NULL
+                   AND (cr.status IN ('pending', 'running') OR t.created_via LIKE 'merge-conflict:%')",
                 params![pr_url],
                 |row| row.get(0),
             )?
