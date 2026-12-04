@@ -95,6 +95,18 @@ pub async fn on_queue_conflict_eviction(
     probe: &PrLifecycleProbe,
     colliding_pr: Option<u64>,
 ) -> QueueConflictHandoff {
+    on_queue_conflict_eviction_with_notifier(work_db, publisher, pr_checker, candidate, probe, colliding_pr, None).await
+}
+
+pub(crate) async fn on_queue_conflict_eviction_with_notifier(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    colliding_pr: Option<u64>,
+    live_worker_notifier: Option<&dyn super::LiveWorkerNotifier>,
+) -> QueueConflictHandoff {
     if super::auto_pr_maintenance_disabled(work_db, candidate, &probe.labels) {
         return not_started("automatic PR maintenance is turned off for this PR");
     }
@@ -145,7 +157,11 @@ pub async fn on_queue_conflict_eviction(
         candidate,
         probe,
         &attempt,
-        colliding_pr,
+        super::ConflictRevisionSpawnOptions {
+            use_small_agent_profile: false,
+            colliding_pr,
+            live_worker_notifier,
+        },
     )
     .await;
     match outcome {

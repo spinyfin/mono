@@ -411,7 +411,15 @@ fn queue_eviction_attempt_is_not_retired_while_restarted_in_review_absorbing_rev
     db.set_conflict_resolution_revision_task_id(&attempt.id, &findings.id)
         .unwrap();
 
-    // A clean PR-head probe before the newly queued writer runs must NOT retire the attempt.
+    // A clean PR-head probe before the newly queued writer runs must NOT retire the attempt —
+    // neither via `clear_resolved_pr_signal` nor via `retire_stale_pending_conflict_attempts`
+    // (which `retire_moot_conflict_revisions` calls on every clean mergeability sweep).
+    assert_eq!(
+        db.retire_stale_pending_conflict_attempts(&root, true).unwrap(),
+        0,
+        "stale-pending cleanup must treat the restarted in_review absorbing revision as live"
+    );
+    assert!(db.has_live_conflict_revision_for_pr(pr).unwrap());
     let retired = db.clear_resolved_pr_signal(&root, pr, false).unwrap();
     assert!(
         matches!(retired, crate::ClearResolvedSignal::Nothing),
@@ -419,6 +427,16 @@ fn queue_eviction_attempt_is_not_retired_while_restarted_in_review_absorbing_rev
     );
     let still_active = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
     assert_eq!(still_active.status, "pending");
+    assert_eq!(still_active.revision_task_id.as_deref(), Some(findings.id.as_str()));
+    assert!(db.conflict_attempt_holds_live_worker(&still_active).unwrap());
+    assert_eq!(
+        db.active_conflict_resolution_for_work_item(&root)
+            .unwrap()
+            .as_ref()
+            .map(|a| a.id.as_str()),
+        Some(attempt.id.as_str()),
+        "attempt must remain active and linked so the completion gate still applies"
+    );
 
     // Once the queued writer completes, the clean probe can retire the attempt.
     db.connect()

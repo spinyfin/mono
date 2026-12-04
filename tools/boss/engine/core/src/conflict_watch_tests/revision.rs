@@ -451,6 +451,18 @@ async fn detection_absorbs_conflict_into_pending_findings_revision_without_minti
     );
 }
 
+#[derive(Default)]
+struct RecordingLiveWorkerNotifier {
+    delivered: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait::async_trait]
+impl LiveWorkerNotifier for RecordingLiveWorkerNotifier {
+    async fn notify_live_worker(&self, execution_id: &str, text: String) {
+        self.delivered.lock().unwrap().push((execution_id.to_owned(), text));
+    }
+}
+
 #[tokio::test]
 async fn detection_absorbs_conflict_into_running_findings_revision_and_recovers_if_it_fails() {
     let dir = tempdir().unwrap();
@@ -469,6 +481,7 @@ async fn detection_absorbs_conflict_into_running_findings_revision_and_recovers_
             &checker,
         )
         .unwrap();
+    let running_exec_id = db.list_executions(Some(&findings.id)).unwrap()[0].id.clone();
     db.connect()
         .unwrap()
         .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&findings.id])
@@ -482,14 +495,19 @@ async fn detection_absorbs_conflict_into_running_findings_revision_and_recovers_
         .unwrap();
 
     let pub_ = Arc::new(RecordingPublisher::default());
+    let notifier = RecordingLiveWorkerNotifier::default();
     assert!(
-        on_conflict_detected(
+        on_conflict_detected_with_options(
             &db,
             pub_.as_ref(),
-            None,
             &checker,
             &candidate(&product, &chore, pr),
             &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-1"),
+            ConflictDetectOptions {
+                remediation: ConflictRemediationMode::Disabled,
+                deferral: boss_feature_flags::ConflictDeferralArm::Off,
+                live_worker_notifier: Some(&notifier),
+            },
         )
         .await
     );
@@ -499,6 +517,29 @@ async fn detection_absorbs_conflict_into_running_findings_revision_and_recovers_
         .unwrap()
         .expect("active conflict attempt");
     assert_eq!(attempt.revision_task_id.as_deref(), Some(findings.id.as_str()));
+
+    // The running absorbing worker must receive a non-interrupting mid-run rebase notice
+    // and remain running (not failed) so it can resolve the conflict in the same pass.
+    let delivered = notifier.delivered.lock().unwrap().clone();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "expected one mid-run conflict notice: {delivered:?}"
+    );
+    assert_eq!(delivered[0].0, running_exec_id);
+    assert!(delivered[0].1.contains("[merge-conflict]"), "{}", delivered[0].1);
+    assert!(
+        delivered[0].1.contains("workspace local-rebase --pr 3402"),
+        "{}",
+        delivered[0].1
+    );
+    assert!(delivered[0].1.contains("pr update"), "{}", delivered[0].1);
+    assert!(delivered[0].1.contains("MERGEABLE"), "{}", delivered[0].1);
+    assert_eq!(
+        db.get_execution(&running_exec_id).unwrap().status,
+        boss_protocol::ExecutionStatus::Running,
+        "delivering the mid-run notice must leave the running execution live"
+    );
 
     let count_revisions = || -> Vec<String> {
         let conn = db.connect().unwrap();
@@ -615,6 +656,7 @@ async fn absorption_returns_deferred_when_attempt_stamp_fails() {
         ConflictRevisionSpawnOptions {
             use_small_agent_profile: false,
             colliding_pr: None,
+            live_worker_notifier: None,
         },
     )
     .await;
@@ -697,4 +739,102 @@ async fn queue_eviction_absorbs_into_pending_findings_revision_without_spawning_
         vec![findings.id],
         "queue eviction must absorb into the pending findings revision instead of spawning a duplicate"
     );
+}
+
+#[tokio::test]
+async fn blocked_dependency_absorbing_revision_does_not_churn_attempts_across_repeated_conflict_polls() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/3407";
+    let (product, chore) = make_in_review(&db, "C-blocked-dep-absorb", pr);
+    let checker = open_checker();
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let findings = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&chore)
+                .description("Address PR review findings")
+                .created_via("pr_review:verdict_blocked_dep")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency' WHERE id = ?1",
+            [&findings.id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'waiting_dependency' WHERE work_item_id = ?1",
+            [&findings.id],
+        )
+        .unwrap();
+
+    assert_eq!(
+        db.absorbable_revision_for_work_item(&chore).unwrap().as_deref(),
+        Some(findings.id.as_str())
+    );
+
+    let notifier = RecordingLiveWorkerNotifier::default();
+    assert!(
+        on_conflict_detected_with_options(
+            &db,
+            pub_.as_ref(),
+            &checker,
+            &candidate(&product, &chore, pr),
+            &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-1"),
+            ConflictDetectOptions {
+                remediation: ConflictRemediationMode::Disabled,
+                deferral: boss_feature_flags::ConflictDeferralArm::Off,
+                live_worker_notifier: Some(&notifier),
+            },
+        )
+        .await
+    );
+    assert!(
+        notifier.delivered.lock().unwrap().is_empty(),
+        "queued/blocked absorbing revisions must not receive a mid-run live-worker nudge"
+    );
+
+    let first_attempt = db
+        .active_conflict_resolution_for_work_item(&chore)
+        .unwrap()
+        .expect("active conflict attempt must be linked to blocked:dependency revision");
+    assert_eq!(first_attempt.status, "pending");
+    assert_eq!(first_attempt.revision_task_id.as_deref(), Some(findings.id.as_str()));
+    assert!(db.has_live_conflict_revision_for_pr(pr).unwrap());
+    assert!(db.conflict_attempt_holds_live_worker(&first_attempt).unwrap());
+    assert_eq!(db.retire_stale_pending_conflict_attempts(&chore, true).unwrap(), 0);
+
+    // Repeated conflicting polls (both same head and moved head) must keep the
+    // single linked attempt alive instead of superseding and churning rows.
+    for head in ["head-1", "head-2", "head-3"] {
+        assert!(
+            !on_conflict_detected(
+                &db,
+                pub_.as_ref(),
+                None,
+                &checker,
+                &candidate(&product, &chore, pr),
+                &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), head),
+            )
+            .await,
+            "repeat poll at {head} must be an idempotent no-op while blocked:dependency absorbing revision is queued"
+        );
+    }
+
+    let attempts = db.list_conflict_resolutions(None, &[], Some(&chore), None).unwrap();
+    assert_eq!(
+        attempts.len(),
+        1,
+        "blocked:dependency absorbing revision must not churn conflict_resolutions rows: {attempts:?}"
+    );
+    assert_eq!(attempts[0].id, first_attempt.id);
+    assert_eq!(attempts[0].status, "pending");
+    assert_eq!(attempts[0].revision_task_id.as_deref(), Some(findings.id.as_str()));
 }

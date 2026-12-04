@@ -165,16 +165,23 @@ pub trait ConflictRemediationJob: Send + Sync {
     ) -> RemediationDisposition;
 }
 
+/// Late-bound handles wired once the execution coordinator and server state exist.
+#[derive(Clone, Default)]
+pub(crate) struct RemediationLateBindings {
+    pub(crate) host_adapters: Arc<OnceLock<Arc<dyn HostAdapterProvider>>>,
+    pub(crate) live_worker_notifier: Arc<OnceLock<Arc<dyn conflict_watch::LiveWorkerNotifier>>>,
+}
+
 /// Production job: the escalation ladder, plus the worker-revision spawn the
 /// ladder falls through to.
 pub struct LadderRemediationJob {
     work_db: Arc<WorkDb>,
     publisher: Arc<dyn ExecutionPublisher>,
     cube_client: Arc<dyn CubeClient>,
-    /// Late-bound: the host adapters exist only once the execution
-    /// coordinator is built, after this job. A failed workspace on a remote
-    /// host is probed through its adapter, never this engine's own Cube.
-    host_adapters: Arc<OnceLock<Arc<dyn HostAdapterProvider>>>,
+    /// Late-bound: host adapters (for probing remote workspace refusals) and
+    /// live-worker notifier (for mid-run conflict notices on running absorbing
+    /// revisions) are installed after this job is constructed.
+    late_bindings: RemediationLateBindings,
     /// Checked immediately before the fall-through revision spawn.
     /// Deliberately the **live** checker rather than the detection pass's
     /// `StaticPrStateChecker(Open)` snapshot: minutes elapse between the
@@ -191,20 +198,21 @@ impl LadderRemediationJob {
             work_db,
             publisher,
             cube_client,
-            host_adapters: Arc::new(OnceLock::new()),
+            late_bindings: RemediationLateBindings::default(),
             pr_checker: Arc::new(GhPrStateChecker),
         }
     }
 
-    /// Share the slot the production wiring fills with the host adapters.
-    pub fn host_adapter_slot(&self) -> Arc<OnceLock<Arc<dyn HostAdapterProvider>>> {
-        Arc::clone(&self.host_adapters)
+    /// Share the late-bound slots the production wiring fills with host adapters
+    /// and the live-worker notifier.
+    pub(crate) fn late_bindings(&self) -> RemediationLateBindings {
+        self.late_bindings.clone()
     }
 
     /// Install the host adapters used to probe a remote host's refusal.
     #[cfg(test)]
     pub fn with_host_adapters(self, provider: Arc<dyn HostAdapterProvider>) -> Self {
-        let _ = self.host_adapters.set(provider);
+        let _ = self.late_bindings.host_adapters.set(provider);
         self
     }
 
@@ -316,7 +324,7 @@ impl ConflictRemediationJob for LadderRemediationJob {
                 &self.work_db,
                 self.publisher.as_ref(),
                 self.cube_client.as_ref(),
-                self.host_adapters.get().map(|hosts| hosts.as_ref()),
+                self.late_bindings.host_adapters.get().map(|hosts| hosts.as_ref()),
                 &candidate,
                 &attempt,
                 &probe,
@@ -431,7 +439,11 @@ impl ConflictRemediationJob for LadderRemediationJob {
                     &candidate,
                     &probe,
                     &attempt,
-                    use_small_agent_profile,
+                    conflict_watch::ConflictRevisionSpawnOptions {
+                        use_small_agent_profile,
+                        colliding_pr: None,
+                        live_worker_notifier: self.late_bindings.live_worker_notifier.get().map(Arc::as_ref),
+                    },
                 )
                 .await;
                 tracing::info!(
