@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 import SwiftUI
 import os
@@ -723,7 +724,7 @@ final class WorkCardStatusTests: XCTestCase {
         assertNoBodyLineRepeatsTitle(revision)
     }
 
-    func testWorkerPopoverHeaderResolvesKnownAvatarAndFallsBackForUnknown() {
+    func testPopoverHeaderAvatarResolvesKnownWorkerAndFallsBackForUnknownAndNonWorker() throws {
         let task = task()
         let nog = WorkerLiveState(
             name: "Nog", slotId: 1, runId: "worker-nog", model: "gemini-4-neon-medium",
@@ -733,7 +734,9 @@ final class WorkCardStatusTests: XCTestCase {
         )
         let nogStatus = status(task, .worker, context: .init(column: .doing, liveState: nog))
         XCTAssertEqual(nogStatus.workerPersona, "Nog")
-        XCTAssertNotNil(TrekPortraitGrid.cell(forPersona: "Nog"))
+        let resolvedAvatar = try XCTUnwrap(WorkCardStatusPopoverContent.headerAvatar(for: nogStatus))
+        let expectedPortrait = try XCTUnwrap(TrekIconAssets.portrait(forPersona: "Nog"))
+        XCTAssertTrue(resolvedAvatar === expectedPortrait)
 
         let unknown = WorkerLiveState(
             name: "UnknownWorker", slotId: 2, runId: "worker-unknown", model: "gemini-4-neon-medium",
@@ -743,6 +746,64 @@ final class WorkCardStatusTests: XCTestCase {
         )
         let unknownStatus = status(task, .worker, context: .init(column: .doing, liveState: unknown))
         XCTAssertEqual(unknownStatus.workerPersona, "UnknownWorker")
-        XCTAssertNil(TrekPortraitGrid.cell(forPersona: "UnknownWorker"))
+        XCTAssertNil(WorkCardStatusPopoverContent.headerAvatar(for: unknownStatus))
+
+        let idleWorkerStatus = status(task, .worker, context: .init(column: .review))
+        XCTAssertNil(idleWorkerStatus.workerPersona)
+        XCTAssertNil(WorkCardStatusPopoverContent.headerAvatar(for: idleWorkerStatus))
+
+        let nonWorkerWithPersona = WorkCardStatus(
+            id: .ci, tone: .good, symbol: "checkmark.circle", summary: "CI: passed",
+            workerPersona: "Nog"
+        )
+        XCTAssertNil(WorkCardStatusPopoverContent.headerAvatar(for: nonWorkerWithPersona))
+    }
+
+    func testWorkerPopoverContentRendersKnownAvatarAndFallsBackToGlyphForUnknown() throws {
+        func renderPopover(_ status: WorkCardStatus) throws -> Data {
+            let host = NSHostingView(
+                rootView: WorkCardStatusPopoverContent(status: status)
+                    .background(Color(nsColor: .windowBackgroundColor))
+            )
+            host.appearance = NSAppearance(named: .aqua)
+            host.frame = NSRect(origin: .zero, size: host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            XCTAssertGreaterThan(rep.pixelsWide, 100)
+            XCTAssertGreaterThan(rep.pixelsHigh, 20)
+            return try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        }
+
+        let task = task()
+        let nog = WorkerLiveState(
+            name: "Nog", slotId: 1, runId: "worker-nog", model: "gemini-4-neon-medium",
+            shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil,
+            activity: .working, liveStatus: "Running Python analysis", liveStatusAt: nil,
+            recoveryStatus: nil, tmuxHosted: true
+        )
+        let nogStatus = status(task, .worker, context: .init(column: .doing, liveState: nog))
+        var nogWithoutPersona = nogStatus
+        nogWithoutPersona.workerPersona = nil
+        XCTAssertNotEqual(
+            try renderPopover(nogStatus),
+            try renderPopover(nogWithoutPersona),
+            "Known worker popover must visibly render the portrait instead of the generic symbol"
+        )
+
+        let unknown = WorkerLiveState(
+            name: "UnknownWorker", slotId: 2, runId: "worker-unknown", model: "gemini-4-neon-medium",
+            shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil,
+            activity: .working, liveStatus: "Working", liveStatusAt: nil,
+            recoveryStatus: nil, tmuxHosted: true
+        )
+        let unknownStatus = status(task, .worker, context: .init(column: .doing, liveState: unknown))
+        var unknownWithoutPersona = unknownStatus
+        unknownWithoutPersona.workerPersona = nil
+        XCTAssertEqual(
+            try renderPopover(unknownStatus),
+            try renderPopover(unknownWithoutPersona),
+            "Unknown worker popover must fall back to the generic symbol"
+        )
     }
 }

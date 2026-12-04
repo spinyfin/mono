@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 extension WorkCardStatus.Tone {
@@ -157,11 +158,14 @@ struct WorkCardStatusDetail: View {
         status.workerCheck == .checking ? "Worker" : status.popoverTitle ?? status.summary
     }
 
+    static func headerAvatar(for status: WorkCardStatus) -> NSImage? {
+        guard status.id == .worker, let persona = status.workerPersona else { return nil }
+        return TrekIconAssets.portrait(forPersona: persona)
+    }
+
     @ViewBuilder
     private var popoverHeader: some View {
-        if status.id == .worker,
-           let persona = status.workerPersona,
-           let nsImage = TrekIconAssets.portrait(forPersona: persona) {
+        if let nsImage = Self.headerAvatar(for: status) {
             HStack(alignment: .center, spacing: 8) {
                 Image(nsImage: nsImage)
                     .resizable()
@@ -169,6 +173,7 @@ struct WorkCardStatusDetail: View {
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 24, height: 24)
                     .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .accessibilityHidden(true)
                 Text(headerTitle)
                     .font(.headline)
                     .foregroundStyle(status.tone.color)
