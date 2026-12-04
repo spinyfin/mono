@@ -44,14 +44,15 @@ final class CoordinatorChatFollowFixture {
     private var seq: UInt64 = 100
     private var reply = ""
 
-    init() {
-        let history = (1...20).map { index in
+    init(historyCount: Int = 20) {
+        let history = (1...historyCount).map { index in
             CoordinatorChatItem(id: "history-\(index)", seq: UInt64(index), updatedSeq: UInt64(index), tsMs: 0,
                 kind: .message(CoordinatorChatMessageItem(
                     role: .coordinator, text: "Earlier reply \(index)\n\nMore conversation history.",
                     clientMessageId: nil, messageId: nil, sender: nil
                 )))
         }
+        seq = UInt64(historyCount) + 100
         model.appSessionRegistered()
         model.loadFixture(items: history)
         model.sendMessage = { _, _, _ in "fixture-send" }
@@ -109,11 +110,19 @@ final class CoordinatorChatFollowFixture {
     }
 
     static func scrollUp(in view: NSView) throws {
+        try scroll(in: view, pixels: 300)
+    }
+
+    static func scroll(in view: NSView, pixels: Int32, phase: Int64 = 0, momentum: Int64 = 0) throws {
         guard let scroll = findScroll(in: view),
               let cgEvent = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                                    wheel1: 300, wheel2: 0, wheel3: 0),
-              let event = NSEvent(cgEvent: cgEvent) else {
+                                    wheel1: pixels, wheel2: 0, wheel3: 0) else {
             throw NSError(domain: "CoordinatorChatFollowCapture", code: 1)
+        }
+        cgEvent.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+        cgEvent.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentum)
+        guard let event = NSEvent(cgEvent: cgEvent) else {
+            throw NSError(domain: "CoordinatorChatFollowCapture", code: 2)
         }
         scroll.scrollWheel(with: event)
     }

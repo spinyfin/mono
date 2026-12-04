@@ -15,12 +15,19 @@ import SwiftUI
 /// usage and Stop, and the composer.
 struct CoordinatorChatPanel: View {
     @ObservedObject var model: CoordinatorChatModel
+    private let scrollMetrics: CoordinatorChatScrollMetrics?
 
-    @State private var follow = CoordinatorChatFollowState()
+    @State private var scrollPosition = ScrollPosition(edge: .bottom)
+    @StateObject private var follow: CoordinatorChatFollowState
 
-    private static let bottomAnchorID = "coordinator-chat-bottom"
+    init(model: CoordinatorChatModel, scrollMetrics: CoordinatorChatScrollMetrics? = nil) {
+        self.model = model
+        self.scrollMetrics = scrollMetrics
+        _follow = StateObject(wrappedValue: CoordinatorChatFollowState(metrics: scrollMetrics))
+    }
 
     var body: some View {
+        let _ = scrollMetrics?.bodyEvaluations += 1
         VStack(spacing: 0) {
             if let revealError = model.revealErrorMessage {
                 revealErrorBanner(revealError)
@@ -65,106 +72,109 @@ struct CoordinatorChatPanel: View {
 
     private var conversationList: some View {
         let waitingAgentIds = Set(model.waitingAgents.map(\.sessionId))
-        return ScrollViewReader { proxy in
-            ZStack(alignment: .bottomTrailing) {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(model.transcriptItems) { item in
-                            CoordinatorChatItemRow(
-                                item: item,
-                                agentItems: model.agentDescendants(of: item),
-                                peerAgent: model.peerAgent(for: item),
-                                coordinatorIsWaiting: item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false,
-                                generation: model.generation,
-                                permissionAnswer: permissionAnswer(for: item),
-                                canAnswerPermission: canAnswerPermission(for: item),
-                                onAnswerPermission: { requestId, optionId in
-                                    model.answerPermission(requestId: requestId, optionId: optionId)
-                                }
-                            )
+        return ZStack(alignment: .bottomTrailing) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(model.transcriptItems) { item in
+                        CoordinatorChatItemRow(
+                            item: item,
+                            agentItems: model.agentDescendants(of: item),
+                            peerAgent: model.peerAgent(for: item),
+                            coordinatorIsWaiting: item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false,
+                            generation: model.generation,
+                            permissionAnswer: permissionAnswer(for: item),
+                            canAnswerPermission: canAnswerPermission(for: item),
+                            onAnswerPermission: { requestId, optionId in
+                                model.answerPermission(requestId: requestId, optionId: optionId)
+                            }
+                        )
+                        .equatable()
+                        .id(item.id)
+                    }
+
+                    if let streaming = model.streamingDisplay {
+                        CoordinatorChatStreamingRow(display: streaming)
                             .equatable()
-                            .id(item.id)
-                        }
-
-                        if let streaming = model.streamingDisplay {
-                            CoordinatorChatStreamingRow(display: streaming)
-                                .equatable()
-                                .id("streaming-\(streaming.itemId)")
-                        }
-
-                        ForEach(model.outgoing) { message in
-                            CoordinatorChatOutgoingRow(
-                                message: message,
-                                queuedLabel: model.queuedMessageLabel,
-                                onRetry: { model.retrySend(clientMessageId: message.clientMessageId) },
-                                onEdit: { model.editFailedSend(clientMessageId: message.clientMessageId) },
-                                onDismiss: { model.dismissFailedSend(clientMessageId: message.clientMessageId) }
-                            )
-                            .id("outgoing-\(message.clientMessageId)")
-                        }
-
-                        if let failureReason = model.failureReason {
-                            failureStateCard(reason: failureReason)
-                                .id("coordinator-chat-failure")
-                        }
-
-                        Color.clear
-                            .frame(height: 1)
-                            .id(Self.bottomAnchorID)
+                            .id("streaming-\(streaming.itemId)")
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .textSelection(.enabled)
-                .defaultScrollAnchor(.bottom, for: .initialOffset)
-                .defaultScrollAnchor(follow.shouldFollowLayout ? .bottom : nil, for: .sizeChanges)
-                .onScrollGeometryChange(for: CoordinatorChatScrollGeometry.self) {
-                    CoordinatorChatScrollGeometry($0)
-                } action: { previous, geometry in
-                    follow.geometryChanged(geometry)
-                    // Lazy rows and the cleared composer can finish measuring
-                    // after a send's scrollTo. Follow their actual layout too.
-                    if follow.shouldFollowLayout, !geometry.isAtBottom,
-                       previous.contentSize != geometry.contentSize || previous.containerSize != geometry.containerSize {
-                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+
+                    ForEach(model.outgoing) { message in
+                        CoordinatorChatOutgoingRow(
+                            message: message,
+                            queuedLabel: model.queuedMessageLabel,
+                            onRetry: { model.retrySend(clientMessageId: message.clientMessageId) },
+                            onEdit: { model.editFailedSend(clientMessageId: message.clientMessageId) },
+                            onDismiss: { model.dismissFailedSend(clientMessageId: message.clientMessageId) }
+                        )
+                        .id("outgoing-\(message.clientMessageId)")
+                    }
+
+                    if let failureReason = model.failureReason {
+                        failureStateCard(reason: failureReason)
+                            .id("coordinator-chat-failure")
                     }
                 }
-                .onScrollPhaseChange { _, phase, context in
-                    let geometry = CoordinatorChatScrollGeometry(context.geometry)
-                    follow.phaseChanged(phase, geometry: geometry)
-                    // Content may have grown while a gesture paused following.
-                    if phase == .idle, follow.isFollowing, !geometry.isAtBottom {
-                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                    }
-                }
-                .onChange(of: model.scrollVersion, initial: true) { _, _ in
-                    guard follow.shouldFollowLayout else { return }
-                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                }
-                .onChange(of: model.sendScrollVersion) { _, _ in
-                    follow.pinToBottom()
-                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                }
-
-                if !follow.isFollowing {
-                    Button {
-                        follow.pinToBottom()
-                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                    } label: {
-                        Label("Jump to latest", systemImage: "arrow.down.to.line")
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
-                    .padding(12)
-                    .help("Scroll to the latest coordinator activity and resume tail-follow")
-                    .accessibilityIdentifier("coordinator-chat-jump-to-latest")
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .textSelection(.enabled)
+            .scrollPosition($scrollPosition)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(follow.shouldFollowLayout ? .bottom : nil, for: .sizeChanges)
+            .onScrollGeometryChange(for: CoordinatorChatScrollGeometry.self) {
+                CoordinatorChatScrollGeometry($0)
+            } action: { previous, geometry in
+                scrollMetrics?.geometryCallbacks += 1
+                follow.geometryChanged(geometry)
+                // Lazy rows and the cleared composer can finish measuring
+                // after a send's scrollTo. Follow their actual layout too.
+                if follow.shouldFollowLayout, !geometry.isAtBottom,
+                   previous.contentSize != geometry.contentSize || previous.containerSize != geometry.containerSize {
+                    scrollToBottom()
                 }
             }
+            .onScrollPhaseChange { _, phase, context in
+                let geometry = CoordinatorChatScrollGeometry(context.geometry)
+                follow.phaseChanged(phase, geometry: geometry)
+                // Content may have grown while a gesture paused following.
+                if phase == .idle, follow.isFollowing, !geometry.isAtBottom {
+                    scrollToBottom()
+                }
+            }
+            .onChange(of: model.scrollVersion, initial: true) { _, _ in
+                guard follow.shouldFollowLayout else { return }
+                scrollToBottom()
+            }
+            .onChange(of: model.sendScrollVersion) { _, _ in
+                follow.pinToBottom()
+                scrollToBottom()
+            }
+
+            if !follow.isFollowing {
+                Button {
+                    follow.pinToBottom()
+                    scrollToBottom()
+                } label: {
+                    Label("Jump to latest", systemImage: "arrow.down.to.line")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+                .padding(12)
+                .help("Scroll to the latest coordinator activity and resume tail-follow")
+                .accessibilityIdentifier("coordinator-chat-jump-to-latest")
+            }
         }
+    }
+
+    private func scrollToBottom() {
+        scrollMetrics?.scrollCommands += 1
+        // Target the document edge, not a lazy row whose cached frame can
+        // still precede the newly measured bottom after re-pinning.
+        scrollPosition.scrollTo(edge: .bottom)
     }
 
     private func permissionAnswer(for item: CoordinatorChatItem) -> CoordinatorChatPermissionAnswerState? {
