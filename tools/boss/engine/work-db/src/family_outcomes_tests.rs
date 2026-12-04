@@ -1236,3 +1236,27 @@ fn experiment_read_loads_open_family_runs_and_recorded_experiment_matches() {
             .contains_key(&merged_run.id)
     );
 }
+
+#[test]
+fn experiment_reads_unpublished_and_deleted_families_with_original_arms() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (unpublished, _) = family(&db, &product, "unpublished", Some(ALPHA_TREATED));
+    let (deleted, _) = family(&db, &product, "deleted", Some(r#"{"alpha":"control"}"#));
+    sql(&db, "UPDATE tasks SET pr_url=NULL WHERE id=?1", [&unpublished.id]);
+    sql(&db, "UPDATE tasks SET deleted_at='9' WHERE id=?1", [&deleted.id]);
+    let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
+    assert_eq!(records.len(), 2);
+    for (root, reason, arm) in [
+        (&unpublished.id, "no_pr", "treatment"),
+        (&deleted.id, "deleted", "control"),
+    ] {
+        let record = records.iter().find(|r| &r.family_root == root).unwrap();
+        assert_eq!(record.exclusion.as_deref(), Some(reason));
+        assert_eq!(record.launch_arms, vec![RecordedLaunchArm::Arm(arm.into())]);
+        assert!(record.runs.is_empty());
+    }
+    let roots = read_family_outcomes_for_roots(&db.connect().unwrap(), &[&unpublished.id, &deleted.id], false).unwrap();
+    assert_eq!(roots.len(), 2);
+    assert!(roots.iter().all(|r| r.exclusion.is_some()));
+}

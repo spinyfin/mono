@@ -340,10 +340,10 @@ pub fn experiment_spec(key: &str) -> Option<ExperimentSpec> {
 
 /// Applicable drivers declared for a key in the complete experiment registry.
 pub fn experiment_applicable_drivers(key: &str) -> ApplicableDrivers {
-    if key == RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT {
-        return ApplicableDrivers::Only(&["claude"]);
-    }
-    experiment_spec(key).map_or(ApplicableDrivers::All, |spec| spec.focus.applicable_drivers)
+    experiment_spec(key)
+        .map(|spec| spec.focus.applicable_drivers)
+        .or_else(|| retired_experiment(key).map(|spec| spec.applicable_drivers))
+        .unwrap_or(ApplicableDrivers::All)
 }
 
 /// Run-level predicate declared for a key in the complete experiment registry.
@@ -544,6 +544,8 @@ pub enum RetiredExperimentOutcome {
 /// experiment <key>` still reports recorded arms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetiredExperiment {
+    /// Drivers affected by the historical treatment; used when reading old arms.
+    pub applicable_drivers: ApplicableDrivers,
     /// The key that was registered while the experiment ran.
     pub key: &'static str,
     /// UTC calendar day the experiment closed (`YYYY-MM-DD`).
@@ -561,36 +563,42 @@ pub struct RetiredExperiment {
 pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
     RetiredExperiment {
         key: BATCHED_SEARCH_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::All,
         on: "2026-12-01",
         outcome: RetiredExperimentOutcome::Dropped,
         successor: None,
     },
     RetiredExperiment {
         key: WORKER_AUTOCOMPACT_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::Only(&["claude"]),
         on: "2026-12-01",
         outcome: RetiredExperimentOutcome::Adopted,
         successor: None,
     },
     RetiredExperiment {
         key: TERSE_WORKER_OUTPUT_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::All,
         on: "2026-12-02",
         outcome: RetiredExperimentOutcome::Restarted,
         successor: Some(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
     },
     RetiredExperiment {
         key: RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::Only(&["claude"]),
         on: "2026-12-03",
         outcome: RetiredExperimentOutcome::Restarted,
         successor: Some(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
     },
     RetiredExperiment {
         key: REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::All,
         on: "2026-12-03",
         outcome: RetiredExperimentOutcome::Adopted,
         successor: None,
     },
     RetiredExperiment {
         key: POST_MERGE_REVIEW_SLIM_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::All,
         on: "2026-12-03",
         outcome: RetiredExperimentOutcome::Adopted,
         successor: None,
@@ -2378,6 +2386,21 @@ mod tests {
             (CI_FIX_DETAILED_BRIEF_EXPERIMENT, ApplicableDrivers::All),
         ];
         assert_eq!(EXPERIMENTS.len(), expected.len());
+        let retired_expected = [
+            (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
+            (REVIEW_GUIDE_WHEN_READY_EXPERIMENT, ApplicableDrivers::All),
+            (POST_MERGE_REVIEW_SLIM_EXPERIMENT, ApplicableDrivers::All),
+            (BATCHED_SEARCH_EXPERIMENT, ApplicableDrivers::All),
+            (WORKER_AUTOCOMPACT_EXPERIMENT, ApplicableDrivers::Only(&["claude"])),
+            (
+                RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
+                ApplicableDrivers::Only(&["claude"]),
+            ),
+        ];
+        assert_eq!(RETIRED_EXPERIMENTS.len(), retired_expected.len());
+        for (key, drivers) in retired_expected {
+            assert_eq!(experiment_applicable_drivers(key), drivers, "{key}");
+        }
         for (key, drivers) in expected {
             assert_eq!(experiment_applicable_drivers(key), *drivers, "{key}");
         }
