@@ -203,6 +203,7 @@ fn load_and_reconcile_exhaustion(conn: &Connection) -> Result<BTreeMap<String, D
 
 /// Drivers still usable for this probe, plus the subset of `drivers` that
 /// are excluded by an unexpired exhaustion entry. The probe owner stays available.
+#[derive(Debug)]
 pub(crate) struct AvailableDrivers<'a> {
     pub available: Vec<&'a str>,
     pub exhausted: Vec<String>,
