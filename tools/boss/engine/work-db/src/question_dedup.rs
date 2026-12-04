@@ -743,6 +743,15 @@ pub(super) fn apply_item_answer_in_tx(
     };
     let timestamp = ctx.answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
     let suppress_start = ctx.suppress_start || ctx.background_admission;
+    let answered = crate::operator_disposition::ExecutableChoice {
+        task,
+        question: &question.question,
+        choice: "",
+        now: ctx.now,
+        answered_at: &ctx.answered_at,
+        suppress_start,
+        attribution,
+    };
     match (ctx.chosen, &question.question.answer_type) {
         // The engine's own question when progression ran out of attempts.
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. }) if ladder_question => {
@@ -886,6 +895,16 @@ pub(super) fn apply_item_answer_in_tx(
         {
             archive_reason = Some(value.clone());
         }
+        (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
+            if crate::operator_disposition::is_executable_choice_disposition(ctx.disposition) =>
+        {
+            crate::operator_disposition::apply_executable_choice_in_tx(tx, pending, answered.with_choice(value))?
+                .apply_to(
+                    &mut effect.minted_execution,
+                    &mut effect.dispatch_work_item_id,
+                    &mut effect.touched_work_item_ids,
+                );
+        }
         (OperatorAnswer::PerItemChoice { choices }, OperatorAnswerType::PerItemChoice { .. })
             if ctx.is_canonical && crate::review_scope_gate::is_scope_gate_item(task) =>
         {
@@ -907,16 +926,7 @@ pub(super) fn apply_item_answer_in_tx(
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
             if ctx.disposition == Some(ChoiceDisposition::Park) =>
         {
-            let block = choice_block(&question.question, value, &timestamp);
-            effect.touched_work_item_ids = crate::operator_disposition::park_answer_in_tx(
-                tx,
-                pending,
-                task,
-                &question.question,
-                &block,
-                ctx.now,
-                attribution,
-            )?;
+            effect.touched_work_item_ids = answered.with_choice(value).park_in_tx(tx, pending)?;
         }
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
             if proposal_id == crate::finding_confirmation::RECOVERED_REVIEW_PROPOSAL

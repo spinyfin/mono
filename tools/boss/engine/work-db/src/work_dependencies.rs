@@ -110,6 +110,104 @@ pub fn delete_edge(conn: &Connection, dependent_id: &str, prerequisite_id: &str,
     Ok(removed)
 }
 
+/// True when this `blocks` edge should no longer exist. An edge is stale only
+/// when an end is a stored cycle member and either its prerequisite is
+/// done/archived or the two ends are a pull-request owner (or a follow-up of
+/// that pull request) and a revision of the same chain, which can never both
+/// wait on each other. An acyclic owner/revision edge is intentional (for
+/// example a conflict revision held behind a live root writer) and is kept.
+/// Ordinary finished waits outside a stored cycle stay on disk so a later
+/// regression can re-gate.
+pub(crate) fn edge_is_stale(conn: &Connection, dependent_id: &str, prerequisite_id: &str) -> Result<bool> {
+    if !cycle::any_member(conn, &[dependent_id, prerequisite_id])? {
+        return Ok(false);
+    }
+    if is_same_chain_owner_revision_pair(conn, dependent_id, prerequisite_id)? {
+        return Ok(true);
+    }
+    let Some(status) = lookup_work_item_status_for_gating(conn, prerequisite_id)? else {
+        return Ok(false);
+    };
+    Ok(status_satisfies(&status))
+}
+
+/// Drop `blocks` edges touching `work_item_id` that are finished waits or a
+/// same-chain owner↔revision cycle. Rebuilds cycle membership once when a
+/// dropped edge was a stored member. Returns how many rows were deleted.
+pub fn drop_stale_blocks_edges(conn: &Connection, work_item_id: &str) -> Result<usize> {
+    let mut drop = Vec::new();
+    for edge in list_edges_touching(conn, work_item_id)? {
+        if edge.relation != RELATION_BLOCKS {
+            continue;
+        }
+        if edge_is_stale(conn, &edge.dependent_id, &edge.prerequisite_id)? {
+            drop.push((edge.dependent_id, edge.prerequisite_id));
+        }
+    }
+    if drop.is_empty() {
+        return Ok(0);
+    }
+    let mut member_ids: Vec<&str> = Vec::new();
+    for (dependent, prerequisite) in &drop {
+        member_ids.push(dependent);
+        member_ids.push(prerequisite);
+    }
+    let rebuild = cycle::any_member(conn, &member_ids)?;
+    let mut deleted = 0usize;
+    for (dependent, prerequisite) in &drop {
+        let rows = conn.execute(
+            "DELETE FROM work_item_dependencies
+             WHERE dependent_id = ?1 AND prerequisite_id = ?2 AND relation = ?3",
+            params![dependent, prerequisite, RELATION_BLOCKS],
+        )?;
+        if rows > 0 {
+            deleted += 1;
+            tracing::info!(
+                dependent_id = %dependent,
+                prerequisite_id = %prerequisite,
+                "engine: dropped stale blocks edge (finished prerequisite or same-chain owner/revision cycle)"
+            );
+        }
+    }
+    if rebuild && deleted > 0 {
+        cycle::rebuild_members(conn)?;
+    }
+    Ok(deleted)
+}
+
+/// One end is a revision; the other is that revision's chain root or a
+/// follow-up of the same chain (`origin_task_short_id` matches the root).
+fn is_same_chain_owner_revision_pair(conn: &Connection, a: &str, b: &str) -> Result<bool> {
+    let a_kind = lookup_work_item_kind(conn, a)?;
+    let b_kind = lookup_work_item_kind(conn, b)?;
+    let (revision, other) = match (a_kind.as_deref(), b_kind.as_deref()) {
+        (Some("revision"), other_kind) if other_kind != Some("revision") => (a, b),
+        (other_kind, Some("revision")) if other_kind != Some("revision") => (b, a),
+        _ => return Ok(false),
+    };
+    let root = crate::chain_root(conn, revision)?;
+    if other == root {
+        return Ok(true);
+    }
+    followup_of_root(conn, other, &root)
+}
+
+fn followup_of_root(conn: &Connection, id: &str, root_id: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM tasks followup
+            JOIN tasks root ON root.id = ?2
+            WHERE followup.id = ?1
+              AND followup.kind <> 'revision'
+              AND followup.origin_task_short_id IS NOT NULL
+              AND followup.origin_task_short_id = root.short_id
+         )",
+        params![id, root_id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
 /// All edges that name `work_item_id` as either endpoint. Useful
 /// when a row is being deleted and the engine needs to cascade
 /// edge cleanup (Q10: deleted prerequisite drops edges).
@@ -376,14 +474,12 @@ fn dead_same_chain_revision_writer(
 /// `maybe_engine_unblock_dependent` and the dep-unblock sweep re-evaluate
 /// this predicate.
 pub fn gating_prereqs_for(conn: &Connection, work_item_id: &str) -> Result<Vec<String>> {
-    let (cyclic, prerequisites, dependent_kind) = cycle::prerequisites(conn, work_item_id)?;
+    let (_, prerequisites, dependent_kind) = cycle::prerequisites(conn, work_item_id)?;
     // Membership is stored on edge writes. This read is an indexed lookup plus
     // the item's own `blocks` rows, not a whole-graph CTE.
-    // A structural cycle is never satisfied by archived/dead writers. Keep the
-    // dispatcher and unblock sweep gated until the graph is explicitly repaired.
-    if cyclic {
-        return Ok(prerequisites);
-    }
+    // A done or archived prerequisite never gates, even inside a stored cycle;
+    // a live cycle member still gates. Finished waits inside a stored cycle are
+    // dropped so the cycle stops being reported.
     let mut gating = Vec::new();
     for prerequisite_id in prerequisites {
         // Conflict fixes wait for writers to stop, not for their successful
@@ -489,7 +585,8 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE tasks (
                 id TEXT PRIMARY KEY, name TEXT, kind TEXT NOT NULL DEFAULT 'chore',
-                parent_task_id TEXT, status TEXT NOT NULL, deleted_at TEXT
+                parent_task_id TEXT, status TEXT NOT NULL, deleted_at TEXT,
+                short_id INTEGER, origin_task_short_id INTEGER
             );
             CREATE TABLE work_item_dependencies (
                 dependent_id     TEXT NOT NULL,
@@ -733,5 +830,148 @@ mod tests {
             vec!["task_missing".to_owned()],
             "an edge naming a row that doesn't exist at all must still gate"
         );
+    }
+
+    #[test]
+    fn gating_prereqs_for_excludes_a_done_prereq() {
+        let conn = fresh_db();
+        conn.execute(
+            "INSERT INTO tasks (id, kind, status, deleted_at) VALUES ('task_dependent', 'chore', 'todo', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, kind, status, deleted_at) VALUES ('task_prereq', 'chore', 'done', NULL)",
+            [],
+        )
+        .unwrap();
+        insert_edge(&conn, "task_dependent", "task_prereq", RELATION_BLOCKS, "1").unwrap();
+        assert!(
+            gating_prereqs_for(&conn, "task_dependent").unwrap().is_empty(),
+            "a done prerequisite must not gate its dependent"
+        );
+    }
+
+    #[test]
+    fn gating_prereqs_for_excludes_a_done_prereq_even_on_a_cycle() {
+        let conn = fresh_db();
+        conn.execute(
+            "INSERT INTO tasks (id, kind, status, deleted_at) VALUES
+             ('task_a', 'chore', 'todo', NULL),
+             ('task_b', 'chore', 'done', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO work_item_dependencies
+             (dependent_id, prerequisite_id, relation, created_at)
+             VALUES ('task_a', 'task_b', 'blocks', '1'), ('task_b', 'task_a', 'blocks', '1')",
+            [],
+        )
+        .unwrap();
+        cycle::rebuild_members(&conn).unwrap();
+        assert!(
+            gating_prereqs_for(&conn, "task_a").unwrap().is_empty(),
+            "a done cycle member must not keep gating dispatch"
+        );
+        assert_eq!(
+            gating_prereqs_for(&conn, "task_b").unwrap(),
+            vec!["task_a".to_owned()],
+            "a live cycle member still gates the other side"
+        );
+    }
+
+    #[test]
+    fn drop_stale_blocks_edges_keeps_ordinary_finished_waits() {
+        let conn = fresh_db();
+        conn.execute_batch(
+            "INSERT INTO tasks (id, kind, status, deleted_at) VALUES
+             ('task_dependent', 'chore', 'todo', NULL),
+             ('task_done', 'chore', 'done', NULL),
+             ('task_archived', 'chore', 'archived', NULL),
+             ('task_live', 'chore', 'todo', NULL)",
+        )
+        .unwrap();
+        insert_edge(&conn, "task_dependent", "task_done", RELATION_BLOCKS, "1").unwrap();
+        insert_edge(&conn, "task_dependent", "task_archived", RELATION_BLOCKS, "1").unwrap();
+        insert_edge(&conn, "task_dependent", "task_live", RELATION_BLOCKS, "1").unwrap();
+        assert_eq!(drop_stale_blocks_edges(&conn, "task_dependent").unwrap(), 0);
+        assert!(
+            query_edge(&conn, "task_dependent", "task_done", RELATION_BLOCKS)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            query_edge(&conn, "task_dependent", "task_archived", RELATION_BLOCKS)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            query_edge(&conn, "task_dependent", "task_live", RELATION_BLOCKS)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn drop_stale_blocks_edges_removes_finished_cycle_members() {
+        let conn = fresh_db();
+        conn.execute_batch(
+            "INSERT INTO tasks (id, kind, status, deleted_at) VALUES
+             ('task_a', 'chore', 'todo', NULL),
+             ('task_b', 'chore', 'done', NULL)",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at)
+             VALUES ('task_a', 'task_b', 'blocks', '1'), ('task_b', 'task_a', 'blocks', '1')",
+        )
+        .unwrap();
+        cycle::rebuild_members(&conn).unwrap();
+        assert!(drop_stale_blocks_edges(&conn, "task_a").unwrap() >= 1);
+        assert!(
+            query_edge(&conn, "task_a", "task_b", RELATION_BLOCKS)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn drop_stale_blocks_edges_breaks_an_owner_revision_cycle() {
+        let conn = fresh_db();
+        conn.execute_batch(
+            "INSERT INTO tasks (id, kind, status, deleted_at, short_id, origin_task_short_id, parent_task_id) VALUES
+             ('task_root', 'chore', 'in_review', NULL, 1, NULL, NULL),
+             ('task_revision', 'revision', 'todo', NULL, 2, NULL, 'task_root'),
+             ('task_followup', 'followup', 'todo', NULL, 3, 1, NULL)",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at)
+             VALUES ('task_followup', 'task_revision', 'blocks', '1'),
+                    ('task_revision', 'task_followup', 'blocks', '1'),
+                    ('task_root', 'task_revision', 'blocks', '1')",
+        )
+        .unwrap();
+        cycle::rebuild_members(&conn).unwrap();
+        assert!(cycle::any_member(&conn, &["task_followup", "task_revision", "task_root"]).unwrap());
+        assert!(drop_stale_blocks_edges(&conn, "task_followup").unwrap() >= 2);
+        assert!(
+            query_edge(&conn, "task_followup", "task_revision", RELATION_BLOCKS)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            query_edge(&conn, "task_revision", "task_followup", RELATION_BLOCKS)
+                .unwrap()
+                .is_none()
+        );
+        assert!(drop_stale_blocks_edges(&conn, "task_root").unwrap() >= 1);
+        assert!(
+            query_edge(&conn, "task_root", "task_revision", RELATION_BLOCKS)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!cycle::any_member(&conn, &["task_followup", "task_revision", "task_root"]).unwrap());
     }
 }

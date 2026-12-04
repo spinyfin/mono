@@ -681,9 +681,11 @@ pub(crate) struct RunDoneArgs {
     choices: Vec<String>,
 
     /// Engine-executable disposition for each `--choices` entry, in the same
-    /// order: one of `resume`, `archive`, or `park`. Required with
-    /// `--answer-type multiple-choice` so option behaviour is structured data
-    /// rather than inferred from label wording.
+    /// order: `resume`, `archive`, `park`, `remove_dependency`, `restart`,
+    /// `archive_revision`, or `retry_ci`. Required with `--answer-type
+    /// multiple-choice` so option behaviour is structured data rather than
+    /// inferred from label wording. Pair `remove_dependency` and
+    /// `archive_revision` with `--choice-targets`.
     #[arg(
         long,
         num_args = 1..,
@@ -697,6 +699,13 @@ pub(crate) struct RunDoneArgs {
     /// matching `--choices` in order (pass `""` for options without one).
     #[arg(long, num_args = 1.., value_name = "ADDENDUM", requires = "answer_type")]
     choice_addendums: Vec<String>,
+
+    /// Target work-item id for each `--choices` entry, in the same order
+    /// (pass `""` for options that do not need one). Required for
+    /// `remove_dependency` (the prerequisite to drop) and `archive_revision`
+    /// (the revision to retire).
+    #[arg(long, num_args = 1.., value_name = "ID", requires = "answer_type")]
+    choice_targets: Vec<String>,
 
     /// Progression agents only, and required there: which of the four numbered
     /// reasons for asking the owner this question meets (1 the action is
@@ -1284,6 +1293,7 @@ fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protoc
     let choices = args.choices.clone();
     let dispositions = args.dispositions.clone();
     let choice_addendums = args.choice_addendums.clone();
+    let choice_targets = args.choice_targets.clone();
     let explanation = resolve_explanation_source(&args.explanation_source)?;
     let prerequisite_name = args.prerequisite_name.clone();
     let prerequisite_brief = args.prerequisite_brief.clone();
@@ -1327,10 +1337,13 @@ fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protoc
         }
     };
     if answer_type != Some("multiple-choice")
-        && (!choices.is_empty() || !dispositions.is_empty() || !choice_addendums.is_empty())
+        && (!choices.is_empty()
+            || !dispositions.is_empty()
+            || !choice_addendums.is_empty()
+            || !choice_targets.is_empty())
     {
         return Err(CliError::usage(
-            "--choices, --dispositions, and --choice-addendums only apply to --answer-type multiple-choice",
+            "--choices, --dispositions, --choice-addendums, and --choice-targets only apply to --answer-type multiple-choice",
         ));
     }
     if answer_type != Some("create-prerequisite-task") && file_count_bypass.is_some() {
@@ -1343,7 +1356,7 @@ fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protoc
     }
     let existing_id = nonempty_flag(prerequisite_id);
     let existing_pr = nonempty_flag(prerequisite_pr);
-    match answer_type {
+    let built = match answer_type {
         None => Ok(None),
         Some("yes-no" | "multiple-choice")
             if prerequisite_name.is_some()
@@ -1370,6 +1383,13 @@ fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protoc
                     choices.len()
                 )));
             }
+            if !choice_targets.is_empty() && choice_targets.len() != choices.len() {
+                return Err(CliError::usage(format!(
+                    "--choice-targets count ({}) must match --choices count ({})",
+                    choice_targets.len(),
+                    choices.len()
+                )));
+            }
             let mut options = Vec::with_capacity(choices.len());
             for (idx, (raw_label, raw_disposition)) in choices.into_iter().zip(dispositions).enumerate() {
                 let disposition = raw_disposition
@@ -1381,13 +1401,19 @@ fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protoc
                     .map(|raw| raw.trim())
                     .filter(|trimmed| !trimmed.is_empty())
                     .map(str::to_owned);
+                let target = choice_targets
+                    .get(idx)
+                    .map(|raw| raw.trim())
+                    .filter(|trimmed| !trimmed.is_empty())
+                    .map(str::to_owned);
                 options.push(boss_protocol::OperatorChoiceOption {
                     disposition,
                     label: raw_label.trim().to_owned(),
                     addendum,
+                    target,
                 });
             }
-            boss_protocol::OperatorAnswerType::validate_options(&options)
+            boss_protocol::OperatorAnswerType::validate_worker_options(&options)
                 .map_err(|message| CliError::usage(format!("--choices: {message}")))?;
             Ok(question.map(|text| boss_protocol::OperatorQuestion {
                 text,
@@ -1477,7 +1503,11 @@ fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protoc
             }))
         }
         Some(other) => Err(CliError::usage(format!("unsupported --answer-type `{other}`"))),
+    };
+    if let Ok(Some(question)) = &built {
+        question.validate_no_cli_instructions().map_err(CliError::usage)?;
     }
+    built
 }
 
 fn nonempty_flag(value: Option<String>) -> Option<String> {

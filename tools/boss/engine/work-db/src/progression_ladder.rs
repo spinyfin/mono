@@ -1028,7 +1028,11 @@ pub(crate) fn answer_in_tx(
     match disposition {
         boss_protocol::ChoiceDisposition::Resume
         | boss_protocol::ChoiceDisposition::ForceMerge
-        | boss_protocol::ChoiceDisposition::RewriteOntoBase => {
+        | boss_protocol::ChoiceDisposition::RewriteOntoBase
+        | boss_protocol::ChoiceDisposition::RemoveDependency
+        | boss_protocol::ChoiceDisposition::Restart
+        | boss_protocol::ChoiceDisposition::ArchiveRevision
+        | boss_protocol::ChoiceDisposition::RetryCi => {
             tx.execute(
                 "UPDATE progression_ladder
                  SET reset_at = CAST(?2 AS INTEGER),

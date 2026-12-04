@@ -250,6 +250,14 @@ fn conflict_revision_waits_for_root_writer_but_not_read_only_review() {
             db.get_execution(&root_exec.id).unwrap().status,
             ExecutionStatus::Running
         );
+        // The stuck-wait sweep must not read the deliberate revision -> root
+        // writer gate as stale: it is acyclic, so it stays until the root stops.
+        db.promote_todo_autostart_stuck_executions().unwrap();
+        assert_eq!(execution(&db, &conflict).status, expected);
+        let edge_survives = deps::query_edge(&db.connect().unwrap(), &conflict.id, &root, deps::RELATION_BLOCKS)
+            .unwrap()
+            .is_some();
+        assert_eq!(edge_survives, kind != "pr_review");
     }
 }
 
