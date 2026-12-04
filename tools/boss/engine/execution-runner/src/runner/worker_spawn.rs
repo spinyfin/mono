@@ -1278,12 +1278,6 @@ pub async fn compose_worker_spawn(
         .map(|kind| crate::structured_output::default_path_string(&execution.id, kind));
     let bookmark_recovery = work_db.bookmark_recovery(&execution.id)?;
     let restore_report = work_db.execution_restore_report(&execution.id)?;
-    application::decision(
-        &mut applications,
-        crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-        false,
-        "worker_kind",
-    );
     let prompt_text = if execution.kind == ExecutionKind::AutomationTriage {
         match work_db.get_automation(&execution.work_item_id) {
             Ok(Some(automation)) => {
@@ -1658,6 +1652,12 @@ pub async fn compose_worker_spawn(
             };
             let prompt = match report_destination.as_ref() {
                 Some((ReviewBatchMemberRole::Supervisor, _, destination)) => {
+                    application::decision(
+                        &mut applications,
+                        crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
+                        false,
+                        "supervisor_role",
+                    );
                     let reports = load_batch_leaf_reports(work_db, &cycle_root_id, &destination.batch_id)
                         .context("loading accepted leaf reports for supervisor prompt")?;
                     let mut configured_roles = work_db
@@ -1675,6 +1675,12 @@ pub async fn compose_worker_spawn(
                     )
                 }
                 Some((ReviewBatchMemberRole::PostMergeReviewer, _, destination)) => {
+                    application::decision(
+                        &mut applications,
+                        crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
+                        false,
+                        "review_phase",
+                    );
                     crate::pr_review::render_post_merge_reviewer_initial_prompt(
                         &review_brief,
                         destination,
@@ -1725,21 +1731,40 @@ pub async fn compose_worker_spawn(
                         &reviewer_repo_slug,
                     )
                 }
-                Some((_, false, destination)) => crate::pr_review::render_batch_reviewer_initial_prompt(
-                    &review_brief,
-                    destination,
-                    scope,
-                    pr_review_context.as_ref(),
-                    &reviewer_repo_slug,
-                ),
-                None => crate::pr_review::render_reviewer_initial_prompt(
-                    &review_brief,
-                    pr_url,
-                    &crate::structured_output::default_path_string(&execution.id, StructuredOutputKind::ReviewResult),
-                    scope,
-                    pr_review_context.as_ref(),
-                    &reviewer_repo_slug,
-                ),
+                Some((_, false, destination)) => {
+                    application::decision(
+                        &mut applications,
+                        crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
+                        false,
+                        "review_round",
+                    );
+                    crate::pr_review::render_batch_reviewer_initial_prompt(
+                        &review_brief,
+                        destination,
+                        scope,
+                        pr_review_context.as_ref(),
+                        &reviewer_repo_slug,
+                    )
+                }
+                None => {
+                    application::decision(
+                        &mut applications,
+                        crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
+                        false,
+                        "review_round",
+                    );
+                    crate::pr_review::render_reviewer_initial_prompt(
+                        &review_brief,
+                        pr_url,
+                        &crate::structured_output::default_path_string(
+                            &execution.id,
+                            StructuredOutputKind::ReviewResult,
+                        ),
+                        scope,
+                        pr_review_context.as_ref(),
+                        &reviewer_repo_slug,
+                    )
+                }
             };
             with_bazel_caching_rule(prompt)
         }
@@ -1965,11 +1990,13 @@ pub async fn compose_worker_spawn(
     );
     spawn_config.worker_output_channel =
         super::prompt::worker_output_channel(terse_worker_output, &spawn_config.driver, &execution.kind);
+    let standard_worker =
+        crate::worker_setup::worker_kind_for_execution(&execution.kind) == crate::worker_setup::WorkerKind::Standard;
     application::decision(
         &mut applications,
         crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
         spawn_config.worker_output_channel.is_some(),
-        "worker_kind_or_driver",
+        if standard_worker { "driver" } else { "worker_kind" },
     );
     let prompt_text = match prompt_addendum_to_prepend(&execution.kind, spawn_config.prompt_addendum) {
         Some(addendum) => format!("{}\n\n{}", addendum, prompt_text),

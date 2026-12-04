@@ -601,6 +601,85 @@ async fn writes_initial_prompt_to_workspace_dot_claude() {
     );
 }
 
+#[tokio::test]
+async fn terse_worker_output_records_applied_and_persists_prompt_placement() {
+    use crate::driver::TERSE_WORKER_OUTPUT_DIRECTIVE;
+    use crate::feature_flags::{
+        FeatureFlagsStore, TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+        TOKEN_EXPERIMENTS_FLAG,
+    };
+    use crate::work::{CreateExecutionInput, LaunchPrompt, StoredLaunchEvidence, TreatmentApplication};
+
+    let workspace = TempDir::new().unwrap();
+    let (spawner, weak, cfg, work_db) = spawn_test_env(&workspace);
+    let flags = Arc::new(FeatureFlagsStore::new(workspace.path().join("feature-flags.toml")));
+    flags.load().unwrap();
+    flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
+    flags.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, true).unwrap();
+    flags
+        .set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG, false)
+        .unwrap();
+
+    let product = create_test_product(&work_db);
+    let chore = work_db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Terse launch evidence")
+                .driver("claude")
+                .build(),
+        )
+        .unwrap();
+    let execution = work_db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .cube_lease_id("lease-1")
+                .workspace_path(workspace.path().to_string_lossy())
+                .build(),
+        )
+        .unwrap();
+
+    let runner = PaneSpawnRunner::new(cfg, work_db.clone(), flags);
+    bind_runner(&runner, weak, &spawner);
+    runner
+        .run_execution(
+            "worker-1",
+            &execution,
+            &WorkItem::Chore(chore),
+            workspace.path(),
+            Some("change-1"),
+        )
+        .await
+        .unwrap();
+
+    let StoredLaunchEvidence::Recorded(records) = work_db.launch_evidence(&execution.id, None, 1).unwrap() else {
+        panic!("missing launch evidence");
+    };
+    assert_eq!(
+        records[0].applications.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+        Some(&TreatmentApplication::Applied),
+        "expected Applied outcome"
+    );
+    let LaunchPrompt::Text(persisted_prompt) = work_db
+        .launch_prompt(&execution.id, records[0].launch_id, 1024 * 1024)
+        .unwrap()
+    else {
+        panic!("missing persisted launch prompt");
+    };
+    assert!(
+        !persisted_prompt.contains(TERSE_WORKER_OUTPUT_DIRECTIVE),
+        "claude carries the directive on its launch line, not in launch_prompt"
+    );
+    let launch_script = std::fs::read_to_string(workspace.path().join(".boss").join("initial-input.sh")).unwrap();
+    assert!(
+        launch_script.contains(TERSE_WORKER_OUTPUT_DIRECTIVE),
+        "expected directive in claude launch script: {launch_script}"
+    );
+}
+
 /// A GitHub that serves one fixed `BOSS.md` at one fixed sha.
 struct FixedBossMd {
     sha: &'static str,
