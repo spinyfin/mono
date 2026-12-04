@@ -23,6 +23,7 @@ use crate::{Result, collect_rows};
 
 pub(crate) const MIGRATION_ID: &str = "20261202_1800_merge_blocking_board_journal";
 pub(crate) const QUEUE_DEPARTURES_MIGRATION_ID: &str = "20261202_2200_github_queue_departures";
+pub(crate) const CI_REMEDIATIONS_BOARD_JOURNAL_MIGRATION_ID: &str = "20261204_1845_ci_remediations_board_journal";
 
 /// GitHub merge-queue dequeue cause stored independently of a Boss merge request.
 const GITHUB_DEQUEUE_FAILED_CHECKS: &str = "failed_checks";
@@ -81,6 +82,12 @@ pub(super) fn migrate_github_queue_departures(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Journal `ci_remediations` into `board_changes` so incremental board
+/// projections stay fresh when CI repair state changes.
+pub(super) fn migrate_ci_remediations_board_journal(conn: &Connection) -> Result<()> {
+    install_journal_triggers(conn)
+}
+
 /// Record a GitHub merge-queue departure for this PR. Newer events replace
 /// older ones; an older replay is ignored.
 pub(crate) fn persist_github_queue_departure(
@@ -130,8 +137,8 @@ fn github_dequeue_is(reason: Option<&str>, expected: &str) -> bool {
     reason.is_some_and(|value| value.eq_ignore_ascii_case(expected))
 }
 
-/// Item-scoped board_changes for Trunk intents and conflict-resolution rows
-/// that `load_signals` reads. Named `board_changes_*` so
+/// Item-scoped board_changes for Trunk intents, conflict-resolution rows, and
+/// CI remediation rows that board derivations read. Named `board_changes_*` so
 /// `board_projection_schema::refine_triggers` recreates them.
 pub(super) fn install_journal_triggers(conn: &Connection) -> Result<()> {
     if table_exists(conn, "trunk_merge_intents")? {
@@ -177,6 +184,29 @@ pub(super) fn install_journal_triggers(conn: &Connection) -> Result<()> {
              AFTER DELETE ON conflict_resolutions BEGIN
              INSERT INTO board_changes(item_id, source)
              SELECT OLD.work_item_id, 'conflict_resolutions' WHERE OLD.work_item_id IS NOT NULL;
+             END;",
+        )?;
+    }
+    if table_exists(conn, "ci_remediations")? {
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS board_changes_ci_remediations_INSERT
+             AFTER INSERT ON ci_remediations BEGIN
+             INSERT INTO board_changes(item_id, source)
+             SELECT NEW.work_item_id, 'ci_remediations' WHERE NEW.work_item_id IS NOT NULL;
+             END;
+             CREATE TRIGGER IF NOT EXISTS board_changes_ci_remediations_UPDATE
+             AFTER UPDATE OF work_item_id, pr_url, head_sha_at_trigger, status, failure_reason ON ci_remediations BEGIN
+             INSERT INTO board_changes(item_id, source)
+             SELECT value, 'ci_remediations' FROM (
+               WITH affected(value) AS (
+                 SELECT OLD.work_item_id UNION SELECT NEW.work_item_id
+               ) SELECT value FROM affected
+             ) WHERE value IS NOT NULL;
+             END;
+             CREATE TRIGGER IF NOT EXISTS board_changes_ci_remediations_DELETE
+             AFTER DELETE ON ci_remediations BEGIN
+             INSERT INTO board_changes(item_id, source)
+             SELECT OLD.work_item_id, 'ci_remediations' WHERE OLD.work_item_id IS NOT NULL;
              END;",
         )?;
     }
@@ -426,6 +456,42 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
             last_dequeue_reason.as_deref(),
             fix_owed_since,
         );
+    }
+    if table_exists(conn, "ci_remediations")? {
+        let rebounce_sql = format!(
+            "SELECT cr.work_item_id, cr.pr_url, cr.head_sha_at_trigger, cr.before_commit_sha, t.pr_head_sha
+             FROM ci_remediations cr
+             JOIN tasks t ON t.id = cr.work_item_id
+             WHERE cr.work_item_id IN ({placeholders})
+               AND cr.failure_kind = 'merge_queue_rebounce'
+               AND cr.status IN ('pending', 'running')"
+        );
+        let mut stmt = conn.prepare(&rebounce_sql)?;
+        let rebounce_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?)?;
+        for (id, pr_url, head_sha_at_trigger, before_commit_sha, pr_head_sha) in rebounce_rows {
+            if pr_by_id.get(id.as_str()).copied() != Some(pr_url.as_str()) {
+                continue;
+            }
+            let trigger_head = crate::merge_queue_rebounce_pr_head(head_sha_at_trigger.trim());
+            let head_matches = pr_head_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|cur| {
+                    cur == trigger_head || before_commit_sha.as_deref() == Some(head_sha_at_trigger.as_str())
+                });
+            if head_matches {
+                result.entry(id).or_default().has_github_ci_eviction = true;
+            }
+        }
     }
 
     Ok(result)
@@ -1343,5 +1409,43 @@ mod tests {
             resolving.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
             Some(MERGE_BLOCKING_KIND_RESOLVING_CONFLICT)
         );
+
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE conflict_resolutions SET status = 'succeeded' WHERE id = 'crz_warm'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        set_pr_fields(&db, &chore_id, "success", "mergeable");
+        let _ = card();
+
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO ci_remediations
+                 (id, work_item_id, product_id, pr_url, pr_number, head_branch,
+                  head_sha_at_trigger, attempt_kind, consumes_budget, failed_checks,
+                  failure_kind, status, created_at)
+             VALUES ('cir_warm', ?1, ?2, ?3, 2143, 'feat', 'mq:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'fix', 1, '[]',
+                     'merge_queue_rebounce', 'running', '101')",
+            rusqlite::params![chore_id, product_id, PR],
+        )
+        .unwrap();
+        drop(conn);
+        let rebounced = card();
+        assert_eq!(
+            rebounced.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+            Some(MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI)
+        );
+
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE ci_remediations SET status = 'abandoned', failure_reason = 'merge_queue_trigger_superseded' WHERE id = 'cir_warm'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let retired = card();
+        assert_eq!(retired.merge_blocking_state, None);
     }
 }

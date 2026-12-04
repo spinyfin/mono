@@ -286,6 +286,80 @@ pub(crate) fn classify_ci(leaves: &[serde_json::Value], combined_state: Option<&
 pub(crate) struct CiClassification {
     pub status: OpenPrCiStatus,
     pub outstanding_names: Vec<String>,
+    pub checks: Vec<boss_observation_contracts::PrHeadCheck>,
+}
+
+fn leaf_to_pr_head_check(name: String, leaf: &serde_json::Value) -> boss_observation_contracts::PrHeadCheck {
+    let target_url = leaf
+        .get("targetUrl")
+        .and_then(|v| v.as_str())
+        .or_else(|| leaf.get("detailsUrl").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    match normalize_leaf(leaf) {
+        LeafVerdict::Pass => {
+            let raw_conclusion = leaf
+                .get("conclusion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let status_label = match raw_conclusion.as_str() {
+                "SKIPPED" => "skipped",
+                "NEUTRAL" => "neutral",
+                _ => "passed",
+            }
+            .to_owned();
+            boss_observation_contracts::PrHeadCheck {
+                name,
+                state: "passed".to_owned(),
+                status_label,
+                conclusion: None,
+                target_url,
+            }
+        }
+        LeafVerdict::InFlight => {
+            let raw_status = leaf
+                .get("status")
+                .and_then(|v| v.as_str())
+                .or_else(|| leaf.get("state").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let status_label = match raw_status.as_str() {
+                "IN_PROGRESS" => "running",
+                "QUEUED" | "WAITING" | "REQUESTED" => "queued",
+                "EXPECTED" => "expected",
+                _ => "pending",
+            }
+            .to_owned();
+            boss_observation_contracts::PrHeadCheck {
+                name,
+                state: "pending".to_owned(),
+                status_label,
+                conclusion: None,
+                target_url,
+            }
+        }
+        LeafVerdict::Fail { conclusion } => {
+            let status_label = match conclusion.to_ascii_uppercase().as_str() {
+                "TIMED_OUT" => "timed out",
+                "CANCELLED" => "cancelled",
+                "ACTION_REQUIRED" => "action required",
+                "STARTUP_FAILURE" => "startup failure",
+                "STALE" => "stale",
+                "ERROR" => "error",
+                _ => "failed",
+            }
+            .to_owned();
+            boss_observation_contracts::PrHeadCheck {
+                name,
+                state: "failed".to_owned(),
+                status_label,
+                conclusion: Some(conclusion),
+                target_url,
+            }
+        }
+    }
 }
 
 pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Option<&str>) -> CiClassification {
@@ -294,31 +368,42 @@ pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Opt
     // A historical failure can follow a newer success in the API array.
     // Prefer run timestamps; retain array order only for undated legacy data.
     let mut by_name: BTreeMap<String, &serde_json::Value> = BTreeMap::new();
+    let mut all_by_name: BTreeMap<String, &serde_json::Value> = BTreeMap::new();
     for leaf in leaves {
-        // `isRequired` defaults to `true` when missing; only filter
-        // out the explicit `false`.
-        let required = leaf.get("isRequired").and_then(|v| v.as_bool()).unwrap_or(true);
-        if !required {
-            continue;
-        }
         let Some(name) = leaf_check_name(leaf) else {
             continue;
         };
         if name.starts_with(TRUNK_QUEUE_CHECK_NAME_PREFIX) {
             continue;
         }
-        if by_name.get(name).is_none_or(|old| {
-            let new_time = leaf_timestamp(leaf);
-            let old_time = leaf_timestamp(old);
-            match (new_time.is_empty(), old_time.is_empty()) {
-                (true, false) => matches!(normalize_leaf(leaf), LeafVerdict::InFlight),
-                (false, true) => !matches!(normalize_leaf(old), LeafVerdict::InFlight),
-                _ => new_time >= old_time,
-            }
-        }) {
+        let newer = |existing: Option<&&serde_json::Value>| {
+            existing.is_none_or(|old| {
+                let new_time = leaf_timestamp(leaf);
+                let old_time = leaf_timestamp(old);
+                match (new_time.is_empty(), old_time.is_empty()) {
+                    (true, false) => matches!(normalize_leaf(leaf), LeafVerdict::InFlight),
+                    (false, true) => !matches!(normalize_leaf(old), LeafVerdict::InFlight),
+                    _ => new_time >= old_time,
+                }
+            })
+        };
+        if newer(all_by_name.get(name)) {
+            all_by_name.insert(name.to_owned(), leaf);
+        }
+        // `isRequired` defaults to `true` when missing; only filter
+        // out the explicit `false` for merge-gating classification.
+        let required = leaf.get("isRequired").and_then(|v| v.as_bool()).unwrap_or(true);
+        if !required {
+            continue;
+        }
+        if newer(by_name.get(name)) {
             by_name.insert(name.to_owned(), leaf);
         }
     }
+    let checks: Vec<boss_observation_contracts::PrHeadCheck> = all_by_name
+        .into_iter()
+        .map(|(name, leaf)| leaf_to_pr_head_check(name, leaf))
+        .collect();
 
     let mut failures: Vec<RequiredCheckFailure> = Vec::new();
     let mut outstanding_names: Vec<String> = Vec::new();
@@ -360,6 +445,7 @@ pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Opt
         return CiClassification {
             status: OpenPrCiStatus::Failing { failures },
             outstanding_names: Vec::new(),
+            checks,
         };
     }
     // Only InFlight when no terminal failure has occurred yet.
@@ -367,6 +453,7 @@ pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Opt
         return CiClassification {
             status: OpenPrCiStatus::InFlight,
             outstanding_names,
+            checks,
         };
     }
     // No check-run data in the rollup. Consult the legacy commit-status
@@ -381,6 +468,7 @@ pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Opt
                 return CiClassification {
                     status: OpenPrCiStatus::InFlight,
                     outstanding_names: Vec::new(),
+                    checks,
                 };
             }
             _ => {}
@@ -389,6 +477,7 @@ pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Opt
     CiClassification {
         status: OpenPrCiStatus::Clean,
         outstanding_names: Vec::new(),
+        checks,
     }
 }
 
@@ -579,4 +668,138 @@ pub(crate) fn classify_state(
         OpenPrMergeability::Clean
     };
     PrLifecycleState::Open(OpenPrStatus { mergeability, ci })
+}
+
+/// Derive the `ci_required_state` string from a probe's CI status.
+pub(crate) fn ci_state_str(ci: &OpenPrCiStatus) -> &'static str {
+    match ci {
+        OpenPrCiStatus::Clean => "success",
+        OpenPrCiStatus::InFlight => "in_progress",
+        OpenPrCiStatus::Failing { .. } => "fail",
+    }
+}
+
+/// Derive the `pr_mergeable_state` string from a probe's raw GitHub
+/// mergeability (mono#2303). This is the *only* signal that reflects
+/// whether the PR's head actually merges cleanly into its base — CI status
+/// and merge-queue/auto-merge arming are both silent on that question, so a
+/// client must not infer mergeability from either of them.
+pub fn mergeable_state_str(mergeability: OpenPrMergeability) -> &'static str {
+    match mergeability {
+        OpenPrMergeability::Clean => "mergeable",
+        OpenPrMergeability::Conflict => "conflicting",
+        OpenPrMergeability::Unknown => "unknown",
+    }
+}
+
+/// Failing-only [`poll_ci_detail`] (no outstanding in-flight names): a list of
+/// `{"name": "...", "conclusion": "..."}` objects for failing checks.
+/// Returns `None` when there are none so we don't write `"[]"` to the DB.
+#[cfg(test)]
+pub(crate) fn ci_detail_json(ci: &OpenPrCiStatus) -> Option<String> {
+    poll_ci_detail(ci, &[])
+}
+
+/// Persist failing-check names, or the names of still-running required
+/// checks when CI is in flight. `outstanding` is ignored unless `ci` is
+/// [`OpenPrCiStatus::InFlight`].
+pub(crate) fn poll_ci_detail(ci: &OpenPrCiStatus, outstanding: &[String]) -> Option<String> {
+    match ci {
+        OpenPrCiStatus::Failing { failures } => {
+            if failures.is_empty() {
+                return None;
+            }
+            let items: Vec<serde_json::Value> = failures
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "name": f.name,
+                        "conclusion": f.conclusion,
+                    })
+                })
+                .collect();
+            serde_json::to_string(&items).ok()
+        }
+        OpenPrCiStatus::InFlight => {
+            let items: Vec<serde_json::Value> = outstanding
+                .iter()
+                .map(|name| name.trim())
+                .filter(|name| !name.is_empty())
+                .map(|name| serde_json::json!({ "name": name }))
+                .collect();
+            if items.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&items).ok()
+            }
+        }
+        OpenPrCiStatus::Clean => None,
+    }
+}
+
+/// Build a compact JSON detail blob for reviewer logins. Returns `None`
+/// when the list is empty.
+pub(crate) fn review_detail_json(reviewers: &[String]) -> Option<String> {
+    if reviewers.is_empty() {
+        return None;
+    }
+    serde_json::to_string(reviewers).ok()
+}
+
+pub(crate) fn pr_head_check_to_json(check: &boss_observation_contracts::PrHeadCheck) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".to_owned(), serde_json::Value::String(check.name.clone()));
+    obj.insert("state".to_owned(), serde_json::Value::String(check.state.clone()));
+    obj.insert(
+        "status_label".to_owned(),
+        serde_json::Value::String(check.status_label.clone()),
+    );
+    if let Some(conclusion) = &check.conclusion {
+        obj.insert("conclusion".to_owned(), serde_json::Value::String(conclusion.clone()));
+    }
+    if let Some(target_url) = &check.target_url {
+        obj.insert("target_url".to_owned(), serde_json::Value::String(target_url.clone()));
+    }
+    serde_json::Value::Object(obj)
+}
+
+pub(crate) fn poll_ci_detail_with_checks(
+    ci: &OpenPrCiStatus,
+    outstanding: &[String],
+    pr_checks: &[boss_observation_contracts::PrHeadCheck],
+) -> Option<String> {
+    if !pr_checks.is_empty() {
+        let items: Vec<serde_json::Value> = pr_checks.iter().map(pr_head_check_to_json).collect();
+        return serde_json::to_string(&items).ok();
+    }
+    poll_ci_detail(ci, outstanding)
+}
+
+pub(crate) fn queue_failure_detail_json(
+    failed_checks: &str,
+    raw_pr_head_ci_state: &str,
+    pr_checks: &[boss_observation_contracts::PrHeadCheck],
+) -> Option<String> {
+    let mut out: Vec<serde_json::Value> = pr_checks.iter().map(pr_head_check_to_json).collect();
+    let queue_items = match serde_json::from_str::<serde_json::Value>(failed_checks) {
+        Ok(serde_json::Value::Array(items)) if !items.is_empty() => items,
+        _ => vec![serde_json::json!({
+            "name": "merge queue",
+            "conclusion": "FAILURE",
+        })],
+    };
+    for mut item in queue_items {
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert(
+                "surface".to_owned(),
+                serde_json::Value::String("merge_queue".to_owned()),
+            );
+            obj.insert(
+                "pr_head_ci_state".to_owned(),
+                serde_json::Value::String(raw_pr_head_ci_state.to_owned()),
+            );
+        }
+        out.push(item);
+    }
+    serde_json::to_string(&out).ok()
 }

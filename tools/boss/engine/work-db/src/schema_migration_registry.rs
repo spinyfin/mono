@@ -319,6 +319,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: ci_merge_rebase::migrate,
         },
         Migration {
+            id: merge_blocking::CI_REMEDIATIONS_BOARD_JOURNAL_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: merge_blocking::migrate_ci_remediations_board_journal,
+        },
+        Migration {
             id: ci_repair_outcomes::MIGRATION_ID.into(),
             legacy_version: None,
             apply: ci_repair_outcomes::migrate,

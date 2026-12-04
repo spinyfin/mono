@@ -178,6 +178,10 @@ extension ChatViewModel {
                 invalidationClass: invalidationClass
             )
         case .workRuntimePatch(let productId, let cards, let absent, let isComplete, let requestID, let revision):
+            if liveWorkerStates.finishPRCheck(requestID: requestID) {
+                handleDirectRuntimePatch(productID: productId, cards: cards, absent: absent, isComplete: isComplete, revision: revision)
+                return
+            }
             handleWorkRuntimePatch(productID: productId, cards: cards, absent: absent, isComplete: isComplete, requestID: requestID, revision: revision)
         case .productsList(let products):
             selectionHistory.pruneProducts(validIDs: Set(products.filter { $0.status != "archived" }.map(\.id)))
@@ -256,6 +260,7 @@ extension ChatViewModel {
             handleWorkItemRefused(id: id, code: code, message: message, suggestedAction: suggestedAction, requestId: requestId)
         case .workError(let message, let requestId):
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
+            if liveWorkerStates.finishPRCheck(requestID: requestId, error: message) { return }
             if settleMergeRequestError(message: message, requestID: requestId) { return }
             if let requestId, reviewGuideOpenRequests.remove(requestId) != nil {
                 appendSystemMessage("Review guide open: \(message)")
@@ -403,6 +408,7 @@ extension ChatViewModel {
         case .error(let message, let requestId):
             if let requestId { reviewTerminalVM.fail(message, requestID: requestId) }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
+            if liveWorkerStates.finishPRCheck(requestID: requestId, error: message) { return }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
@@ -1083,5 +1089,56 @@ extension ChatViewModel {
     /// fan-out) can be asserted without booting a real engine.
     func applyEventForTest(_ event: EngineEvent) {
         handle(event)
+    }
+
+    func handleDirectRuntimePatch(
+        productID: String,
+        cards: [WorkRuntimePatchCard],
+        absent: [String],
+        isComplete: Bool,
+        revision: UInt64?
+    ) {
+        guard productID == currentSelectedProductID else { return }
+        let fence = boardReadFences[productID] ?? BoardReadFence()
+        guard revision.map({ $0 >= fence.revision }) ?? true,
+              isComplete,
+              absent.allSatisfy({ task(withID: $0) == nil })
+        else {
+            refetchBoard(productID: productID)
+            return
+        }
+        var patched: [(task: WorkTask, isChore: Bool, runtime: WorkTaskRuntime)] = []
+        for card in cards {
+            let task: WorkTask
+            let isChore: Bool
+            switch card.item {
+            case .task(let value): (task, isChore) = (value, false)
+            case .chore(let value): (task, isChore) = (value, true)
+            case .product, .project:
+                refetchBoard(productID: productID)
+                return
+            }
+            guard task.productID == productID, card.runtime.workItemID == task.id,
+                  !Self.runtimePatchChangesBoardStructure(previous: self.task(withID: task.id), patched: task, isChore: isChore)
+            else {
+                refetchBoard(productID: productID)
+                return
+            }
+            patched.append((task, isChore, card.runtime))
+        }
+        for card in patched where self.task(withID: card.task.id) != card.task {
+            applyIncrementalTaskUpdate(card.task, isChore: card.isChore)
+        }
+        var runtimes = taskRuntimesByID
+        var runtimesChanged = false
+        for card in patched where runtimes[card.runtime.workItemID] != card.runtime {
+            runtimes[card.runtime.workItemID] = card.runtime
+            runtimesChanged = true
+        }
+        if runtimesChanged {
+            taskRuntimesByID = runtimes
+        }
+        reconcileOptimisticOverrides(from: patched.map(\.task))
+        noteBoardRevision(revision, productID: productID)
     }
 }

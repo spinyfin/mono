@@ -16,6 +16,8 @@ final class LiveWorkerStateStore: ObservableObject {
     }
     @Published private(set) var checksByRunID: [String: CheckState] = [:]
     private var checkRequests: [String: String] = [:]
+    @Published private(set) var prChecksByTaskID: [String: CheckState] = [:]
+    private var prCheckRequests: [String: String] = [:]
 
     @discardableResult
     func recheck(_ status: WorkCardStatus, send: (String, String) -> Bool) -> String? {
@@ -39,6 +41,31 @@ final class LiveWorkerStateStore: ObservableObject {
     func finishCheck(requestID: String?, error: String? = nil) -> Bool {
         guard let requestID, let runID = checkRequests.removeValue(forKey: requestID) else { return false }
         checksByRunID[runID] = error.map(CheckState.failed)
+        return true
+    }
+
+    @discardableResult
+    func recheckPR(_ status: WorkCardStatus, send: (String, String) -> Bool) -> String? {
+        guard status.id == .ci, let taskID = status.workItemID,
+              prChecksByTaskID[taskID] != .checking else { return nil }
+        let requestID = UUID().uuidString
+        prCheckRequests[requestID] = taskID
+        prChecksByTaskID[taskID] = .checking
+        guard send(taskID, requestID) else {
+            finishPRCheck(requestID: requestID, error: "Engine unavailable. Click to try again.")
+            return nil
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(20))
+            self?.finishPRCheck(requestID: requestID, error: "Check refresh did not respond. Click to try again.")
+        }
+        return requestID
+    }
+
+    @discardableResult
+    func finishPRCheck(requestID: String?, error: String? = nil) -> Bool {
+        guard let requestID, let taskID = prCheckRequests.removeValue(forKey: requestID) else { return false }
+        prChecksByTaskID[taskID] = error.map(CheckState.failed)
         return true
     }
 
@@ -105,6 +132,9 @@ final class LiveWorkerStateStore: ObservableObject {
         for requestID in Array(checkRequests.keys) {
             finishCheck(requestID: requestID, error: "Engine disconnected. Click to try again.")
         }
+        for requestID in Array(prCheckRequests.keys) {
+            finishPRCheck(requestID: requestID, error: "Engine disconnected. Click to try again.")
+        }
         if !feedUnavailable {
             feedUnavailable = true
         }
@@ -115,8 +145,19 @@ final class LiveWorkerStateStore: ObservableObject {
 extension ChatViewModel {
     @discardableResult
     func recheckWorker(_ status: WorkCardStatus) -> String? {
-        liveWorkerStates.recheck(status) { runID, requestID in
+        if status.id == .ci {
+            return recheckPRChecks(status)
+        }
+        return liveWorkerStates.recheck(status) { runID, requestID in
             engine.sendLine(["type": "recheck_worker_liveness", "run_id": runID],
+                            reportIfDisconnected: false, envelopeRequestId: requestID) != nil
+        }
+    }
+
+    @discardableResult
+    func recheckPRChecks(_ status: WorkCardStatus) -> String? {
+        liveWorkerStates.recheckPR(status) { taskID, requestID in
+            engine.sendLine(["type": "recheck_pr_checks", "work_item_id": taskID],
                             reportIfDisconnected: false, envelopeRequestId: requestID) != nil
         }
     }

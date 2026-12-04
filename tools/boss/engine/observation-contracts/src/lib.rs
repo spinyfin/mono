@@ -132,6 +132,22 @@ pub struct PrLifecycleProbe {
     /// so Review-lane captions can name the outstanding checks.
     #[builder(default)]
     pub outstanding_required_checks: Vec<String>,
+    /// All checks observed on the PR's current head commit (passed, failed, and
+    /// queued/running), with status label and build URL.
+    #[builder(default)]
+    pub pr_checks: Vec<PrHeadCheck>,
+}
+
+/// One status check or check run observed on the PR's current head commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrHeadCheck {
+    pub name: String,
+    /// `"passed"` | `"failed"` | `"pending"`
+    pub state: String,
+    /// Human-readable status (`"passed"`, `"skipped"`, `"failed"`, `"running"`, `"queued"`, …).
+    pub status_label: String,
+    pub conclusion: Option<String>,
+    pub target_url: Option<String>,
 }
 
 impl PrLifecycleProbe {

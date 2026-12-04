@@ -188,7 +188,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetIdea { .. } => Box::pin(ideas::handle_get_idea(ctx, r)),
         r @ FrontendRequest::GetPrBody { .. } => Box::pin(pr_status::handle_get_pr_body(ctx, r)),
         r @ FrontendRequest::GetProductDesignDoc { .. } => Box::pin(design_docs::handle_get_product_design_doc(ctx, r)),
-        r @ FrontendRequest::GetPrStatus { .. } => Box::pin(pr_status::handle_get_pr_status(ctx, r)),
+        r @ FrontendRequest::GetPrStatus { .. } => {
+            boss_engine_utils::heap_future::on_heap(|| pr_status::handle_get_pr_status(ctx, r))
+        }
         r @ FrontendRequest::GetReviewGuideContent { .. } => {
             Box::pin(review_guide::handle_get_review_guide_content(ctx, r))
         }
@@ -280,6 +282,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::ListRuns { .. } => Box::pin(executions::handle_list_runs(ctx, r)),
         r @ FrontendRequest::ListTasks { .. } => Box::pin(work_items::handle_list_tasks(ctx, r)),
         r @ FrontendRequest::ListRevisions { .. } => Box::pin(work_items::handle_list_revisions(ctx, r)),
+        r @ FrontendRequest::RecheckPrChecks { .. } => {
+            boss_engine_utils::heap_future::on_heap(|| pr_status::handle_recheck_pr_checks(ctx, r))
+        }
         r @ FrontendRequest::RecheckWorkerLiveness { .. } => Box::pin(panes::handle_recheck_worker_liveness(ctx, r)),
         r @ FrontendRequest::ListWorkerLiveStates => Box::pin(panes::handle_list_worker_live_states(ctx, r)),
         r @ FrontendRequest::ListTmuxWorkerStatuses => Box::pin(panes::handle_list_tmux_worker_statuses(ctx, r)),
