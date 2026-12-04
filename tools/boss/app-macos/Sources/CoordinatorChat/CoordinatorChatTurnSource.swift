@@ -14,6 +14,29 @@ struct CoordinatorChatTurnSource: Equatable {
             || (boundary.agentInitiated && boundary.origin == nil)
     }
 
+    static func isPendingOrigin(_ boundary: CoordinatorChatTurnBoundaryItem) -> Bool {
+        boundary.origin == nil
+    }
+
+    init(peerMessage: CoordinatorChatMessageItem, agent: CoordinatorChatAgentItem? = nil) {
+        var payload: [String: Any] = [
+            "name": agent?.name ?? peerMessage.sender ?? "",
+            "body": peerMessage.text,
+        ]
+        if let agentId = agent?.sessionId {
+            payload["agentId"] = agentId
+        }
+        let detail = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
+            .flatMap { String(data: $0, encoding: .utf8) }
+        self.init(boundary: CoordinatorChatTurnBoundaryItem(
+            agentInitiated: true,
+            error: nil,
+            origin: .peer,
+            stopReason: nil,
+            originDetail: detail
+        ))
+    }
+
     init(boundary: CoordinatorChatTurnBoundaryItem) {
         let raw = boundary.originDetail ?? ""
         let fields = raw.data(using: .utf8)
@@ -32,12 +55,15 @@ struct CoordinatorChatTurnSource: Equatable {
             fields["server"] as? String,
             fields["from"] as? String,
         ].compactMap(Self.nonEmpty).first
-        let description = summary ?? senderName ?? rawDescription
-        let hasAgentId = fields["agentId"] != nil || fields["agent_id"] != nil
+        let titleName = summary ?? senderName
+        let hasAgentId = fields["agentId"] != nil || fields["agent_id"] != nil || fields["toolCallId"] != nil
+        let sourceStatus = Self.tag("status", in: rawBody)
+            ?? Self.nonEmpty(fields["status"] as? String)
+            ?? Self.nonEmpty(fields["agentStatus"] as? String)
+
         if fields["handback"] as? Bool == true || isTaskNotificationEnvelope {
-            let status = Self.tag("status", in: rawBody)
             let action: String
-            switch status {
+            switch sourceStatus {
             case "completed": action = "finished"
             case "failed": action = "failed"
             case "stopped", "cancelled", "killed": action = "stopped"
@@ -46,26 +72,29 @@ struct CoordinatorChatTurnSource: Equatable {
             let isAgent = fields["handback"] as? Bool == true || hasAgentId
                 || Self.tag("task-type", in: rawBody) == "local_agent"
             let subject = isAgent ? "Background agent" : "Background task"
-            label = description.map { "\(subject) \(action): \($0)" } ?? "\(subject) \(action)"
+            label = titleName.map { "\(subject) \(action): \($0)" } ?? "\(subject) \(action)"
             isRecognized = true
         } else if boundary.origin == .taskNotification {
             if hasAgentId {
                 let action: String
-                switch boundary.stopReason {
+                switch sourceStatus {
                 case "completed": action = "finished"
                 case "failed": action = "failed"
                 case "stopped", "cancelled", "killed": action = "stopped"
                 default: action = "notification"
                 }
-                label = description.map { "Background agent \(action): \($0)" } ?? "Background agent \(action)"
+                label = titleName.map { "Background agent \(action): \($0)" } ?? "Background agent \(action)"
                 isRecognized = true
             } else {
-                label = description.map { "Background task notification: \($0)" } ?? "Background task notification"
-                isRecognized = description != nil
+                label = titleName.map { "Background task notification: \($0)" } ?? "Background task notification"
+                isRecognized = titleName != nil
             }
-        } else if let name = senderName ?? rawDescription {
+        } else if let name = senderName {
             label = hasAgentId ? "Report from background agent: \(name)" : "Message from \(name)"
             isRecognized = true
+        } else if boundary.agentInitiated && boundary.origin == nil {
+            label = "Background task"
+            isRecognized = false
         } else {
             label = "Message from another agent"
             isRecognized = false
@@ -111,19 +140,36 @@ struct CoordinatorChatTurnSource: Equatable {
         let candidates = [
             fields["agentId"] as? String,
             fields["agent_id"] as? String,
+            fields["toolCallId"] as? String,
             fields["runId"] as? String,
             Self.tag("task-id", in: body),
             Self.tag("tool-use-id", in: body),
             fields["name"] as? String,
             fields["sender"] as? String,
             Self.nonInternalProducer(fields["producer"] as? String),
-            fields["description"] as? String,
         ].compactMap(Self.nonEmpty)
         for candidate in candidates {
             if let agent = agents.first(where: { $0.sessionId == candidate || $0.name == candidate }) {
-                fields["name"] = agent.name
-                fields["agentId"] = agent.sessionId
-                return true
+                var changed = false
+                if fields["name"] as? String != agent.name {
+                    fields["name"] = agent.name
+                    changed = true
+                }
+                if fields["agentId"] as? String != agent.sessionId {
+                    fields["agentId"] = agent.sessionId
+                    changed = true
+                }
+                let terminalStatus: String? = switch agent.status {
+                case .completed: "completed"
+                case .failed: "failed"
+                case .stopped: "stopped"
+                case .running, .unknown: nil
+                }
+                if let terminalStatus, fields["agentStatus"] as? String != terminalStatus {
+                    fields["agentStatus"] = terminalStatus
+                    changed = true
+                }
+                return changed
             }
         }
         return false
@@ -228,7 +274,7 @@ struct CoordinatorChatTurnSource: Equatable {
     }
 
     static func logUnrecognized(_ boundary: CoordinatorChatTurnBoundaryItem) {
-        guard isExternal(boundary), !Self(boundary: boundary).isRecognized else { return }
+        guard isExternal(boundary), !isPendingOrigin(boundary), !Self(boundary: boundary).isRecognized else { return }
         // Content stays private in unified logging; no raw reports in public logs.
         Logger(subsystem: "dev.spinyfin.bossmacapp", category: "coordinator-chat")
             .warning("Unrecognized agent message source: \(boundary.originDetail ?? "missing source metadata", privacy: .private)")

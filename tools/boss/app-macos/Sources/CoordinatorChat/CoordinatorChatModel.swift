@@ -495,19 +495,33 @@ final class CoordinatorChatModel: ObservableObject {
 
     @Published private(set) var generation: String? {
         didSet {
-            if generation != oldValue { loggedUnrecognizedSourceIds.removeAll() }
+            if generation != oldValue {
+                loggedUnrecognizedSourceIds.removeAll()
+                checkedExternalBoundaryVersions.removeAll()
+            }
         }
     }
     @Published private(set) var items: [CoordinatorChatItem] = [] {
         didSet {
-            if items.isEmpty { loggedUnrecognizedSourceIds.removeAll() }
-            let transcript = buildTranscriptItems()
-            cachedTranscriptItems = transcript
-            logUnrecognizedSources(in: transcript)
+            if items.isEmpty {
+                loggedUnrecognizedSourceIds.removeAll()
+                checkedExternalBoundaryVersions.removeAll()
+            }
+            cachedTranscriptItems = nil
+            cachedKnownAgentsByIdentity = nil
+            if hasUncheckedResolvedExternalBoundary() {
+                logUnrecognizedSources(in: transcriptItems)
+            }
         }
     }
     private var cachedTranscriptItems: [CoordinatorChatItem]?
+    private var cachedKnownAgentsByIdentity: [String: CoordinatorChatAgentItem]?
     private var loggedUnrecognizedSourceIds: Set<String> = []
+    private var checkedExternalBoundaryVersions: [String: UInt64] = [:]
+    private(set) var transcriptBuildCount = 0
+
+    /// Injectable sink for unrecognized inbound source diagnostics (defaults to OSLog).
+    var onUnrecognizedSource: (CoordinatorChatTurnBoundaryItem) -> Void = CoordinatorChatTurnSource.logUnrecognized
 
     /// Items rendered in the transcript list. Context-usage updates are
     /// internal telemetry (surfaced in the status footer via `state.usage`)
@@ -519,7 +533,32 @@ final class CoordinatorChatModel: ObservableObject {
         return transcript
     }
 
+    /// Resolves the known background agent for a standalone `.peer` message so
+    /// it uses the same "Report from background agent:" wording as a merged turn.
+    func peerAgent(for item: CoordinatorChatItem) -> CoordinatorChatAgentItem? {
+        guard case let .message(message) = item.kind,
+              message.role == .peer,
+              let sender = message.sender?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sender.isEmpty
+        else { return nil }
+        return knownAgentsByIdentity()[sender]
+    }
+
+    private func knownAgentsByIdentity() -> [String: CoordinatorChatAgentItem] {
+        if let cachedKnownAgentsByIdentity { return cachedKnownAgentsByIdentity }
+        var map: [String: CoordinatorChatAgentItem] = [:]
+        for agent in items.compactMap(\.agent) {
+            map[agent.sessionId] = agent
+            if map[agent.name] == nil {
+                map[agent.name] = agent
+            }
+        }
+        cachedKnownAgentsByIdentity = map
+        return map
+    }
+
     private func buildTranscriptItems() -> [CoordinatorChatItem] {
+        transcriptBuildCount += 1
         let agents = items.compactMap(\.agent)
         let agentIds = Set(agents.map(\.sessionId))
         let visible = items.filter { item in
@@ -530,14 +569,26 @@ final class CoordinatorChatModel: ObservableObject {
         return CoordinatorChatTurnSource.transcript(visible, agents: agents)
     }
 
+    private func hasUncheckedResolvedExternalBoundary() -> Bool {
+        items.contains { item in
+            guard case let .turnBoundary(boundary) = item.kind,
+                  CoordinatorChatTurnSource.isExternal(boundary),
+                  !CoordinatorChatTurnSource.isPendingOrigin(boundary)
+            else { return false }
+            return checkedExternalBoundaryVersions[item.id] != item.updatedSeq
+        }
+    }
+
     private func logUnrecognizedSources(in transcript: [CoordinatorChatItem]) {
         for item in transcript {
             guard case let .turnBoundary(boundary) = item.kind,
-                  CoordinatorChatTurnSource.isExternal(boundary)
+                  CoordinatorChatTurnSource.isExternal(boundary),
+                  !CoordinatorChatTurnSource.isPendingOrigin(boundary)
             else { continue }
+            checkedExternalBoundaryVersions[item.id] = item.updatedSeq
             let source = CoordinatorChatTurnSource(boundary: boundary)
             if !source.isRecognized, loggedUnrecognizedSourceIds.insert(item.id).inserted {
-                CoordinatorChatTurnSource.logUnrecognized(boundary)
+                onUnrecognizedSource(boundary)
             }
         }
     }
@@ -1542,14 +1593,19 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     private func applyItem(_ item: CoordinatorChatItem) {
-        if let existingIndex = items.firstIndex(where: { $0.id == item.id }) {
-            let existing = items[existingIndex]
+        var updated = items
+        if let existingIndex = updated.firstIndex(where: { $0.id == item.id }) {
+            let existing = updated[existingIndex]
             guard item.updatedSeq >= existing.updatedSeq else { return }
-            items[existingIndex] = item
+            updated[existingIndex] = item
         } else {
-            items.append(item)
-            items.sort(by: Self.itemOrder)
+            let appendsInOrder = updated.last.map { Self.itemOrder($0, item) } ?? true
+            updated.append(item)
+            if !appendsInOrder {
+                updated.sort(by: Self.itemOrder)
+            }
         }
+        items = updated
         lastSeq = max(lastSeq, item.updatedSeq)
         reconcileDeliveredSends()
         reconcilePermissionAnswers()

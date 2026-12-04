@@ -207,9 +207,10 @@ final class CoordinatorChatSourceRenderingTests: XCTestCase {
 
         let taskSource = CoordinatorChatTurnSource(boundary: try boundary("bg-turn", in: model))
         XCTAssertFalse(taskSource.label.contains("session-task"))
-        XCTAssertEqual(taskSource.label, "Background task notification: BACKGROUND-DONE-58")
+        XCTAssertFalse(taskSource.label.contains("BACKGROUND-DONE-58"))
+        XCTAssertEqual(taskSource.label, "Background task notification")
         XCTAssertEqual(taskSource.content, "BACKGROUND-DONE-58")
-        XCTAssertTrue(taskSource.isRecognized)
+        XCTAssertFalse(taskSource.isRecognized)
         try render(taskSource)
 
         let peerSource = CoordinatorChatTurnSource(boundary: try boundary("peer-turn", in: model))
@@ -218,7 +219,7 @@ final class CoordinatorChatSourceRenderingTests: XCTestCase {
         XCTAssertTrue(peerSource.isRecognized)
         try render(peerSource)
 
-        // When a known background agent matches runId, correlate its name and keep the description as content.
+        // When a known native completed agent matches runId, correlate its name and outcome.
         let knownAgent = CoordinatorChatItem(id: "bg-agent", seq: 0, updatedSeq: 0, tsMs: 500,
             kind: .agent(CoordinatorChatAgentItem(sessionId: "0mwxrt7l2-63594418", name: "Run background echo",
                 status: .completed, parentSessionId: nil, endedTsMs: 1500, latestActivity: nil)))
@@ -229,6 +230,33 @@ final class CoordinatorChatSourceRenderingTests: XCTestCase {
         XCTAssertEqual(correlatedSource.content, "BACKGROUND-DONE-58")
         XCTAssertTrue(correlatedSource.isRecognized)
 
+        // Exact reducer output for testdata/background_agent_turn.jsonl: Agent tool-call item
+        // plus merged origin_detail carrying toolCallId, agentId, name, and description.
+        let launchTool = CoordinatorChatItem(id: "tool-20", seq: 20, updatedSeq: 26, tsMs: 1000,
+            kind: .toolCall(CoordinatorChatToolCallItem(
+                toolCallId: "toolu_01Gn6NL2R1tvsumQYQx4uKrk", blockedByAutoMode: false, status: .completed,
+                title: "Run background echo", toolKind: .think,
+                input: #"{"description":"Run background echo","prompt":"MARKER_SUBAGENT_PROMPT","run_in_background":true}"#,
+                nonExecutionKind: nil, output: "Async agent launched successfully.", parentToolCallId: nil,
+                toolName: "Agent")))
+        let reducerCorrelatedKind = try XCTUnwrap(client.parseCoordinatorChatItemKind([
+            "type": "turn_boundary",
+            "agent_initiated": true,
+            "origin": "task_notification",
+            "stop_reason": "completed",
+            "origin_detail": #"{"agentId":"toolu_01Gn6NL2R1tvsumQYQx4uKrk","description":"BACKGROUND-DONE-58","kind":"task-notification","name":"Run background echo","producer":"session-task","runId":"0mwxrt7l2-63594418","toolCallId":"toolu_01Gn6NL2R1tvsumQYQx4uKrk"}"#,
+        ]))
+        let reducerCorrelatedBoundary = CoordinatorChatItem(id: "turn-40", seq: 40, updatedSeq: 41, tsMs: 2000,
+            kind: reducerCorrelatedKind)
+        let fixtureModel = CoordinatorChatModel()
+        fixtureModel.loadFixture(items: [launchTool, reply1, reducerCorrelatedBoundary])
+        let fixtureSource = CoordinatorChatTurnSource(boundary: try boundary("turn-40", in: fixtureModel))
+        XCTAssertEqual(fixtureSource.label, "Background agent notification: Run background echo")
+        XCTAssertFalse(fixtureSource.label.contains("BACKGROUND-DONE-58"))
+        XCTAssertEqual(fixtureSource.content, "BACKGROUND-DONE-58")
+        XCTAssertTrue(fixtureSource.isRecognized)
+        try render(fixtureSource)
+
         // An internal producer without a description or correlated agent falls back to plain wording and logs as unrecognized.
         let bareSessionTask = CoordinatorChatTurnSource(boundary: CoordinatorChatTurnBoundaryItem(
             agentInitiated: true, error: nil, origin: .taskNotification, stopReason: "completed",
@@ -236,6 +264,144 @@ final class CoordinatorChatSourceRenderingTests: XCTestCase {
         XCTAssertEqual(bareSessionTask.label, "Background task notification")
         XCTAssertFalse(bareSessionTask.label.contains("session-task"))
         XCTAssertFalse(bareSessionTask.isRecognized)
+    }
+
+    func testBackgroundAgentActionUsesAgentOutcomeNotCoordinatorStopReason() throws {
+        // Completed agent whose coordinator response was stopped -> still "finished".
+        let completedAgent = CoordinatorChatItem(id: "a1", seq: 1, updatedSeq: 1, tsMs: 1000,
+            kind: .agent(CoordinatorChatAgentItem(sessionId: "sess-done", name: "Run tests",
+                status: .completed, parentSessionId: nil, endedTsMs: 1500, latestActivity: nil)))
+        let stoppedCoordinatorBoundary = CoordinatorChatItem(id: "b1", seq: 2, updatedSeq: 2, tsMs: 2000,
+            kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(agentInitiated: true, error: nil,
+                origin: .taskNotification, stopReason: "stopped",
+                originDetail: #"{"kind":"task-notification","agentId":"sess-done","description":"All tests passed"}"#)))
+        let model1 = CoordinatorChatModel()
+        model1.loadFixture(items: [completedAgent, stoppedCoordinatorBoundary])
+        let source1 = CoordinatorChatTurnSource(boundary: try boundary("b1", in: model1))
+        XCTAssertEqual(source1.label, "Background agent finished: Run tests")
+        XCTAssertEqual(source1.content, "All tests passed")
+
+        // Failed agent whose coordinator response completed normally -> still "failed".
+        let failedAgent = CoordinatorChatItem(id: "a2", seq: 1, updatedSeq: 1, tsMs: 1000,
+            kind: .agent(CoordinatorChatAgentItem(sessionId: "sess-fail", name: "Build release",
+                status: .failed, parentSessionId: nil, endedTsMs: 1500, latestActivity: nil)))
+        let completedCoordinatorBoundary = CoordinatorChatItem(id: "b2", seq: 2, updatedSeq: 2, tsMs: 2000,
+            kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(agentInitiated: true, error: nil,
+                origin: .taskNotification, stopReason: "completed",
+                originDetail: #"{"kind":"task-notification","agentId":"sess-fail","description":"Compile error"}"#)))
+        let model2 = CoordinatorChatModel()
+        model2.loadFixture(items: [failedAgent, completedCoordinatorBoundary])
+        let source2 = CoordinatorChatTurnSource(boundary: try boundary("b2", in: model2))
+        XCTAssertEqual(source2.label, "Background agent failed: Build release")
+        XCTAssertEqual(source2.content, "Compile error")
+    }
+
+    func testUnrecognizedSourceLogSkipsProvisionalNilOriginAndLogsLateUnknownOnce() {
+        var logged: [CoordinatorChatTurnBoundaryItem] = []
+        let model = CoordinatorChatModel()
+        model.onUnrecognizedSource = { logged.append($0) }
+
+        // Provisional nil-origin boundary must not log or consume the slot.
+        model.apply(CoordinatorChatTopicEvent(generation: "gen-1", update: .item(CoordinatorChatItem(
+            id: "turn-1", seq: 10, updatedSeq: 10, tsMs: 1000,
+            kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(
+                agentInitiated: true, error: nil, origin: nil, stopReason: "completed",
+                originDetail: #"{"description":"Pending output"}"#))))))
+        XCTAssertTrue(logged.isEmpty)
+
+        // Late genuinely unknown payload on the same id logs once with the real shape.
+        model.apply(CoordinatorChatTopicEvent(generation: "gen-1", update: .item(CoordinatorChatItem(
+            id: "turn-1", seq: 10, updatedSeq: 11, tsMs: 1000,
+            kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(
+                agentInitiated: true, error: nil, origin: .unknown, stopReason: "completed",
+                originDetail: #"{"kind":"future-channel","opaque":true}"#))))))
+        XCTAssertEqual(logged.count, 1)
+        XCTAssertEqual(logged[0].origin, .unknown)
+        XCTAssertEqual(logged[0].originDetail, #"{"kind":"future-channel","opaque":true}"#)
+
+        // Subsequent unrelated items do not re-log turn-1.
+        model.apply(CoordinatorChatTopicEvent(generation: "gen-1", update: .item(CoordinatorChatItem(
+            id: "msg-12", seq: 12, updatedSeq: 12, tsMs: 1200,
+            kind: .message(CoordinatorChatMessageItem(role: .coordinator, text: "Follow-up",
+                clientMessageId: nil, messageId: nil, sender: nil))))))
+        XCTAssertEqual(logged.count, 1)
+
+        // Provisional nil-origin followed by a late recognized payload produces zero warnings.
+        model.apply(CoordinatorChatTopicEvent(generation: "gen-1", update: .item(CoordinatorChatItem(
+            id: "turn-2", seq: 20, updatedSeq: 20, tsMs: 2000,
+            kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(
+                agentInitiated: true, error: nil, origin: nil, stopReason: "completed",
+                originDetail: #"{"description":"Done"}"#))))))
+        XCTAssertEqual(logged.count, 1)
+        model.apply(CoordinatorChatTopicEvent(generation: "gen-1", update: .item(CoordinatorChatItem(
+            id: "turn-2", seq: 20, updatedSeq: 21, tsMs: 2000,
+            kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(
+                agentInitiated: true, error: nil, origin: .peer, stopReason: "completed",
+                originDetail: #"{"kind":"peer","name":"Build check","body":"Ready"}"#))))))
+        XCTAssertEqual(logged.count, 1)
+    }
+
+    func testDescriptionOnlyOriginDetailIsNeverUsedAsSenderName() {
+        let pendingSource = CoordinatorChatTurnSource(boundary: CoordinatorChatTurnBoundaryItem(
+            agentInitiated: true, error: nil, origin: nil, stopReason: "completed",
+            originDetail: #"{"description":"BACKGROUND-DONE-58"}"#))
+        XCTAssertEqual(pendingSource.label, "Background task")
+        XCTAssertEqual(pendingSource.content, "BACKGROUND-DONE-58")
+        XCTAssertFalse(pendingSource.isRecognized)
+
+        let peerDescriptionOnly = CoordinatorChatTurnSource(boundary: CoordinatorChatTurnBoundaryItem(
+            agentInitiated: true, error: nil, origin: .peer, stopReason: "completed",
+            originDetail: #"{"kind":"peer","description":"BACKGROUND-DONE-58"}"#))
+        XCTAssertEqual(peerDescriptionOnly.label, "Message from another agent")
+        XCTAssertEqual(peerDescriptionOnly.content, "BACKGROUND-DONE-58")
+        XCTAssertFalse(peerDescriptionOnly.isRecognized)
+    }
+
+    func testStandaloneNativeAgentReportUsesSameWordingAsMergedReport() throws {
+        let agent = CoordinatorChatItem(id: "agent-1", seq: 1, updatedSeq: 1, tsMs: 1000,
+            kind: .agent(CoordinatorChatAgentItem(sessionId: "build-check", name: "Check build configuration",
+                status: .completed, parentSessionId: nil, endedTsMs: 2000, latestActivity: nil)))
+        let standaloneReport = CoordinatorChatItem(id: "peer-2", seq: 2, updatedSeq: 2, tsMs: 2000,
+            kind: .message(CoordinatorChatMessageItem(role: .peer, text: "Bazel build is clean.",
+                clientMessageId: nil, messageId: nil, sender: "Check build configuration")))
+        let externalPeer = CoordinatorChatItem(id: "peer-3", seq: 3, updatedSeq: 3, tsMs: 3000,
+            kind: .message(CoordinatorChatMessageItem(role: .peer, text: "External note.",
+                clientMessageId: nil, messageId: nil, sender: "Review session")))
+        let model = CoordinatorChatModel()
+        model.loadFixture(items: [agent, standaloneReport, externalPeer])
+
+        let resolvedAgent = model.peerAgent(for: standaloneReport)
+        XCTAssertEqual(resolvedAgent?.sessionId, "build-check")
+        guard case let .message(reportMsg) = standaloneReport.kind,
+              case let .message(externalMsg) = externalPeer.kind
+        else { return XCTFail("Expected peer message items") }
+
+        let agentSource = CoordinatorChatTurnSource(peerMessage: reportMsg, agent: resolvedAgent)
+        XCTAssertEqual(agentSource.label, "Report from background agent: Check build configuration")
+        XCTAssertEqual(agentSource.content, "Bazel build is clean.")
+        try render(agentSource, hasResponse: false)
+
+        XCTAssertNil(model.peerAgent(for: externalPeer))
+        let externalSource = CoordinatorChatTurnSource(peerMessage: externalMsg, agent: nil)
+        XCTAssertEqual(externalSource.label, "Message from Review session")
+        XCTAssertEqual(externalSource.content, "External note.")
+    }
+
+    func testAppendingOrdinaryItemsDoesNotRebuildTranscriptEagerly() {
+        let model = CoordinatorChatModel()
+        let initialBuilds = model.transcriptBuildCount
+        for seq in UInt64(1)...UInt64(5) {
+            model.apply(CoordinatorChatTopicEvent(generation: "gen-1", update: .item(CoordinatorChatItem(
+                id: "msg-\(seq)", seq: seq, updatedSeq: seq, tsMs: seq * 1000,
+                kind: .message(CoordinatorChatMessageItem(role: .coordinator, text: "Message \(seq)",
+                    clientMessageId: nil, messageId: nil, sender: nil))))))
+        }
+        XCTAssertEqual(model.transcriptBuildCount, initialBuilds)
+        XCTAssertEqual(model.transcriptItems.count, 5)
+        XCTAssertEqual(model.transcriptBuildCount, initialBuilds + 1)
+        // Second read hits cache without rebuilding.
+        XCTAssertEqual(model.transcriptItems.count, 5)
+        XCTAssertEqual(model.transcriptBuildCount, initialBuilds + 1)
     }
 
     func testDedupDoesNotMisattributeAgentAReportToAgentBIdOnlyOrigin() throws {

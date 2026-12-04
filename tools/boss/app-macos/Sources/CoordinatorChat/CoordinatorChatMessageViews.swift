@@ -11,6 +11,7 @@ import Textual
 struct CoordinatorChatItemRow: View, @MainActor Equatable {
     let item: CoordinatorChatItem
     var agentItems: [CoordinatorChatItem] = []
+    var peerAgent: CoordinatorChatAgentItem? = nil
     var coordinatorIsWaiting = false
     var generation: String? = nil
     /// This app's in-flight or failed answer to the item's permission request.
@@ -24,6 +25,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         guard lhs.item == rhs.item
             && lhs.agentItems == rhs.agentItems
+            && lhs.peerAgent == rhs.peerAgent
             && lhs.coordinatorIsWaiting == rhs.coordinatorIsWaiting
             && lhs.generation == rhs.generation
             && lhs.permissionAnswer == rhs.permissionAnswer
@@ -39,6 +41,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
         case let .message(message):
             CoordinatorChatMessageCard(
                 message: message,
+                peerAgent: peerAgent,
                 generation: generation
             )
         case let .turnBoundary(boundary):
@@ -80,6 +83,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
 
 private struct CoordinatorChatMessageCard: View {
     let message: CoordinatorChatMessageItem
+    var peerAgent: CoordinatorChatAgentItem? = nil
     var generation: String? = nil
 
     var body: some View {
@@ -132,9 +136,10 @@ private struct CoordinatorChatMessageCard: View {
             )
 
         case .peer:
-            CoordinatorChatTurnSourceView(source: CoordinatorChatTurnSource(boundary:
-                CoordinatorChatTurnBoundaryItem(agentInitiated: true, error: nil, origin: .peer,
-                    stopReason: nil, originDetail: peerDetail)), hasResponse: false)
+            CoordinatorChatTurnSourceView(
+                source: CoordinatorChatTurnSource(peerMessage: message, agent: peerAgent),
+                hasResponse: false
+            )
 
         case .unknown:
             VStack(alignment: .leading, spacing: 6) {
@@ -166,11 +171,6 @@ private struct CoordinatorChatMessageCard: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(tint)
         }
-    }
-
-    private var peerDetail: String? {
-        (try? JSONSerialization.data(withJSONObject: ["name": message.sender ?? "", "body": message.text], options: [.sortedKeys]))
-            .flatMap { String(data: $0, encoding: .utf8) }
     }
 }
 

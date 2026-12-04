@@ -140,6 +140,15 @@ pub(crate) struct PendingClientRequest {
     pub(crate) detail: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingBackgroundLaunch {
+    pub(crate) tool_call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TurnOriginTracker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,6 +159,8 @@ pub(crate) struct TurnOriginTracker {
     pub(crate) current_turn_origin_detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_turn_boundary_idx: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pending_background_launches: Vec<PendingBackgroundLaunch>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1195,6 +1206,7 @@ impl ConversationReducer {
             ),
         });
         self.items.indices.tool.insert(tool_call_id, idx);
+        self.track_background_agent_launch(idx, call.raw_input.as_ref(), meta);
         delta.upserted_item_ids.push(item_id);
     }
 
@@ -1301,6 +1313,7 @@ impl ConversationReducer {
                 item.updated_seq = record.seq;
                 delta.upserted_item_ids.push(item.id.clone());
             }
+            self.track_background_agent_launch(idx, update.fields.raw_input.as_ref(), meta);
             return;
         }
 
@@ -1389,6 +1402,7 @@ impl ConversationReducer {
             ),
         });
         self.items.indices.tool.insert(tool_call_id, idx);
+        self.track_background_agent_launch(idx, update.fields.raw_input.as_ref(), meta);
         delta.upserted_item_ids.push(item_id);
     }
 
@@ -1420,26 +1434,37 @@ impl ConversationReducer {
         if let Some(source) = meta.get("_claude/origin") {
             let origin_kind = source.get("kind").and_then(Value::as_str).unwrap_or("unknown");
             let origin = map_turn_origin(origin_kind);
-            let sanitized = self.sanitize_origin_value(source);
+            let mut sanitized = self.sanitize_origin_value(source);
             if origin == CoordinatorChatTurnOrigin::Unknown {
                 tracing::warn!(origin_kind = %self.redactor.redact_str(origin_kind), "Unrecognized coordinator turn source");
             }
             if self.has_active_turn() {
                 if !self.wire.turns.current_turn_origin_from_intent {
+                    if origin == CoordinatorChatTurnOrigin::TaskNotification {
+                        self.correlate_background_launch(&mut sanitized);
+                    }
                     self.wire.turns.current_turn_origin = Some(origin);
                     let merged = merge_origin_detail(self.wire.turns.current_turn_origin_detail.as_deref(), &sanitized);
                     self.wire.turns.current_turn_origin_detail = Some(merged);
                 }
             } else if let Some(idx) = self.wire.turns.last_turn_boundary_idx
-                && let Some(item) = self.items.items.get_mut(idx)
-                && let CoordinatorChatItemKind::TurnBoundary(boundary) = &mut item.kind
-                && boundary.origin.is_none()
+                && matches!(
+                    self.items.items.get(idx).map(|item| &item.kind),
+                    Some(CoordinatorChatItemKind::TurnBoundary(boundary)) if boundary.origin.is_none()
+                )
             {
-                boundary.origin = Some(origin);
-                let merged = merge_origin_detail(boundary.origin_detail.as_deref(), &sanitized);
-                boundary.origin_detail = Some(merged);
-                item.updated_seq = record.seq;
-                delta.upserted_item_ids.push(item.id.clone());
+                if origin == CoordinatorChatTurnOrigin::TaskNotification {
+                    self.correlate_background_launch(&mut sanitized);
+                }
+                if let Some(item) = self.items.items.get_mut(idx)
+                    && let CoordinatorChatItemKind::TurnBoundary(boundary) = &mut item.kind
+                {
+                    boundary.origin = Some(origin);
+                    let merged = merge_origin_detail(boundary.origin_detail.as_deref(), &sanitized);
+                    boundary.origin_detail = Some(merged);
+                    item.updated_seq = record.seq;
+                    delta.upserted_item_ids.push(item.id.clone());
+                }
             }
         }
 

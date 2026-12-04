@@ -98,7 +98,160 @@ fn older_projections_replay_to_recover_discarded_source_details() {
     assert_eq!(fields["producer"], "session-task");
     assert_eq!(fields["runId"], "0mwxrt7l2-63594418");
     assert_eq!(fields["description"], "BACKGROUND-DONE-58");
+    assert_eq!(fields["name"], "Run background echo");
+    assert_eq!(fields["toolCallId"], "toolu_01Gn6NL2R1tvsumQYQx4uKrk");
+    assert_eq!(fields["agentId"], "toolu_01Gn6NL2R1tvsumQYQx4uKrk");
     assert_eq!(recovered.reducer.items(), live.items());
+}
+
+#[test]
+fn background_launch_correlation_handles_concurrent_launches_and_snapshot_recovery() {
+    use crate::snapshot::{UnsentDispatchPolicy, recover_from_slices};
+
+    let mut reducer = ConversationReducer::new(CredentialRedactor::new(TEST_SECRET));
+    let launch_a = update_record(
+        1,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tool-a",
+            "name": "Agent",
+            "title": "Run audit",
+            "kind": "think",
+            "status": "pending",
+            "rawInput": { "description": format!("Audit {TEST_SECRET}"), "run_in_background": true }
+        }),
+    );
+    let launch_b = update_record(
+        2,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tool-b",
+            "name": "Agent",
+            "title": "Check lint",
+            "kind": "think",
+            "status": "pending",
+            "rawInput": { "description": "Check lint", "run_in_background": true }
+        }),
+    );
+    reducer.apply_record(&launch_a);
+    reducer.apply_record(&launch_b);
+
+    // Snapshot while both launches are pending, then restore and continue.
+    let snap_bytes = serde_json::to_vec(&reducer.snapshot()).unwrap();
+    let tail = vec![
+        // Ambiguous session-task without matching id must not guess between A and B.
+        update_record(
+            3,
+            json!({
+                "sessionUpdate": "async_task_spawned",
+                "asyncTaskId": "turn-ambiguous",
+                "taskType": "turn",
+                "description": "OUTPUT-X"
+            }),
+        ),
+        update_record(
+            4,
+            json!({
+                "sessionUpdate": "async_task_state_update",
+                "asyncTaskId": "turn-ambiguous",
+                "state": "completed"
+            }),
+        ),
+        update_record(
+            5,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 100,
+                "size": 1000,
+                "_meta": { "_claude/origin": { "kind": "task-notification", "producer": "session-task", "runId": "unknown-run" } }
+            }),
+        ),
+        // Exact match on tool-use-id correlates launch B and removes it from pending.
+        update_record(
+            6,
+            json!({
+                "sessionUpdate": "async_task_spawned",
+                "asyncTaskId": "turn-b",
+                "taskType": "turn",
+                "description": "LINT-OK"
+            }),
+        ),
+        update_record(
+            7,
+            json!({
+                "sessionUpdate": "async_task_state_update",
+                "asyncTaskId": "turn-b",
+                "state": "completed"
+            }),
+        ),
+        update_record(
+            8,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 110,
+                "size": 1000,
+                "_meta": { "_claude/origin": { "kind": "task-notification", "producer": "session-task", "tool-use-id": "tool-b" } }
+            }),
+        ),
+        // Now only launch A remains, so the next session-task correlates with A (redacted).
+        update_record(
+            9,
+            json!({
+                "sessionUpdate": "async_task_spawned",
+                "asyncTaskId": "turn-a",
+                "taskType": "turn",
+                "description": "AUDIT-OK"
+            }),
+        ),
+        update_record(
+            10,
+            json!({
+                "sessionUpdate": "async_task_state_update",
+                "asyncTaskId": "turn-a",
+                "state": "completed"
+            }),
+        ),
+        update_record(
+            11,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 120,
+                "size": 1000,
+                "_meta": { "_claude/origin": { "kind": "task-notification", "producer": "session-task", "runId": "late-run" } }
+            }),
+        ),
+    ];
+    let mut all_records = vec![launch_a, launch_b];
+    all_records.extend(tail);
+    let recovered = recover_from_slices(
+        &all_records,
+        &[],
+        Some(&snap_bytes),
+        CredentialRedactor::new(TEST_SECRET),
+        DEFAULT_TOOL_TEXT_LIMIT,
+        UnsentDispatchPolicy::ReconcileNow,
+    );
+    let boundaries: Vec<serde_json::Value> = recovered
+        .reducer
+        .items()
+        .iter()
+        .filter_map(|item| match &item.kind {
+            CoordinatorChatItemKind::TurnBoundary(b) => b
+                .origin_detail
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(boundaries.len(), 3);
+    assert!(boundaries[0].get("agentId").is_none());
+    assert!(boundaries[0].get("name").is_none());
+    assert_eq!(boundaries[1]["agentId"], "tool-b");
+    assert_eq!(boundaries[1]["name"], "Check lint");
+    assert_eq!(boundaries[1]["description"], "LINT-OK");
+    assert_eq!(boundaries[2]["agentId"], "tool-a");
+    assert_eq!(boundaries[2]["name"], format!("Audit {REDACTED_PLACEHOLDER}"));
+    assert_eq!(boundaries[2]["description"], "AUDIT-OK");
 }
 
 #[test]
