@@ -16,35 +16,28 @@ pub const BLOCKED_REASON_AWAITING_GATEKEEPER: &str = "awaiting_gatekeeper";
 
 /// Per-execution cap on live non-terminal gatekeeper turns.
 ///
-/// Reproducible isolated baseline: run the work-db test
-/// `isolated_fixture_baseline_measures_gatekeeper_threshold_margins`.
-/// Its explicit virtual-clock workload has 12 items/executions (four direct
-/// completions, four single questions, four one-retry sequences), 12 question
-/// rows, 18 proposals and 36 status-audit rows. Measured fixture peaks are one
-/// live signal/execution, one retry before completion, two questions/item/hour,
-/// and 45 seconds/evaluation. These are synthetic workload measurements, not
-/// production distributions or measured model performance; no dispatcher is
-/// required to reproduce them. The fixture service times are 15/30/45 seconds.
-/// This cap supplies 2x the fixture live-signal peak.
+/// Provisional design default (2). Not derived from observed production data:
+/// the work-db test `synthetic_workload_stays_within_gatekeeper_caps_on_real_schema`
+/// only checks that a small synthetic workload fits under the cap, and holds the
+/// measurement queries that can later be pointed at a snapshot of real data.
 pub const DEFAULT_MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION: u32 = 2;
 
-/// Consecutive autonomous-resolution cap: 2x the isolated fixture's one retry
-/// before a completed run resets the sequence. The next question fails open.
+/// Consecutive autonomous-resolution cap: a provisional design default (2). The
+/// next question after that many autonomous resolutions fails open.
 pub const DEFAULT_MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS: u32 = 2;
 
-/// Hourly storm cap: 2x the isolated fixture peak of two questions/item/hour.
+/// Hourly storm cap: a provisional design default (4 events per item per hour).
 pub const DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR: u32 = 4;
 
 /// Rolling window (seconds) for [`DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR`].
 pub const GATEKEEPER_STORM_WINDOW_SECS: i64 = 60 * 60;
 
-/// Queued deadline: four fixture peak service times (4 x 45 = 180 seconds),
-/// allowing a full storm-cap burst to drain serially before fail-open.
+/// Queued deadline (seconds): a provisional design default, sized so a full
+/// storm-cap burst can drain serially before fail-open. Not a measured value.
 pub const DEFAULT_GATEKEEPER_QUEUED_DEADLINE_SECS: i64 = 180;
 
-/// Evaluating deadline: 255 seconds of buffer above the 45-second fixture
-/// peak (6.67x total). Real model latency must be assessed during acceptance;
-/// this fixture establishes deterministic policy margins, not latency claims.
+/// Evaluating deadline (seconds): a provisional design default. Real model
+/// latency must be assessed during acceptance; it is not measured here.
 pub const DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS: i64 = 300;
 
 /// Cadence (seconds) of `gatekeeper_timeout_sweep`.

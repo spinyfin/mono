@@ -2546,9 +2546,38 @@ pub(super) enum QuestionInsertOutcome {
     Opened(String),
     /// The item was linked to an existing open canonical question with this id.
     Linked(String),
-    /// The item could not park on the question (a withdrawn audit row may have
-    /// been recorded when the task exists).
-    NotParkable,
+    /// The item could not park on the question. Carries the id of the withdrawn
+    /// audit row when the task exists, so callers need no follow-up lookup.
+    NotParkable(Option<String>),
+}
+
+/// Link `question` onto an existing open canonical question when the item can
+/// park and a matching one exists. Returns the canonical id when linked.
+pub(super) fn try_link_to_canonical_question(
+    conn: &Connection,
+    task: &Task,
+    parkable: bool,
+    execution_id: &str,
+    proposal_id: &str,
+    question: &OperatorQuestion,
+    dedup_payload: &serde_json::Value,
+) -> Result<Option<String>> {
+    if !parkable {
+        return Ok(None);
+    }
+    let Some(canonical_id) = crate::question_dedup::find_matching_open_question(conn, task, question, dedup_payload)?
+    else {
+        return Ok(None);
+    };
+    crate::question_dedup::link_to_existing_question(
+        conn,
+        &canonical_id,
+        &task.id,
+        execution_id,
+        proposal_id,
+        question,
+    )?;
+    Ok(Some(canonical_id))
 }
 
 /// Persist the pre-transaction observation, rechecking durable eligibility.
@@ -2577,23 +2606,15 @@ pub(super) fn insert_question_with_liveness(
     // surface where this decision can be answered. The row is `open` only when
     // the item can actually park on it (see `record_worker_failure_or_question`).
     let Some(task) = query_task(conn, &execution.work_item_id)? else {
-        return Ok(QuestionInsertOutcome::NotParkable);
+        return Ok(QuestionInsertOutcome::NotParkable(None));
     };
     // Open only when the item can actually park on the question. Shared with
     // over-limit auto-split so a helper execution cannot wipe a domain hold.
     let parkable = question_parkable(&task, execution.kind);
-    if parkable
-        && let Some(payload) = dedup_payload
-        && let Some(canonical_id) = crate::question_dedup::find_matching_open_question(conn, &task, question, payload)?
+    if let Some(payload) = dedup_payload
+        && let Some(canonical_id) =
+            try_link_to_canonical_question(conn, &task, parkable, execution_id, proposal_id, question, payload)?
     {
-        crate::question_dedup::link_to_existing_question(
-            conn,
-            &canonical_id,
-            &task.id,
-            execution_id,
-            proposal_id,
-            question,
-        )?;
         return Ok(QuestionInsertOutcome::Linked(canonical_id));
     }
     let stuck_classification = if task.blocked_reason.is_some() || task.dispatch_failed_reason.is_some() {
@@ -2629,7 +2650,7 @@ pub(super) fn insert_question_with_liveness(
     Ok(if parkable {
         QuestionInsertOutcome::Opened(question_id)
     } else {
-        QuestionInsertOutcome::NotParkable
+        QuestionInsertOutcome::NotParkable(Some(question_id))
     })
 }
 

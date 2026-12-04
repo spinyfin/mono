@@ -407,11 +407,11 @@ pub(crate) fn ingress_operator_question_in_tx(
 
     if !parkable {
         // Keep the typed answer contract even when the task cannot hold an open card.
-        super::pr_flow::insert_question_with_liveness(conn, execution_id, proposal_id, question, worker, None)?;
-        let question_id: String = conn.query_row(
-            "SELECT id FROM operator_questions WHERE execution_id = ?1 AND proposal_id = ?2 ORDER BY created_at DESC, id DESC LIMIT 1",
-            params![execution_id, proposal_id], |row| row.get(0),
-        )?;
+        let super::pr_flow::QuestionInsertOutcome::NotParkable(Some(question_id)) =
+            super::pr_flow::insert_question_with_liveness(conn, execution_id, proposal_id, question, worker, None)?
+        else {
+            anyhow::bail!("unparkable question for execution {execution_id} was not retained as a withdrawn row");
+        };
         if let Some(disposition) = cap_disposition {
             let event = GatekeeperEvent::builder()
                 .id(event_id.clone())
@@ -843,25 +843,24 @@ fn promote_gatekeeper_event_passthrough_in_tx(
             stage_task_board_change(pending, tx, &event.work_item_id)?;
         }
         GatekeeperTriggerKind::UnparkableQuestion => {
-            let stored_json: Option<String> = if let Some(id) = &event.operator_question_id {
-                tx.query_row(
-                    "SELECT COALESCE(original_question_json, question_json) FROM operator_questions WHERE id = ?1",
-                    [id],
-                    |row| row.get(0),
-                )
-                .optional()?
-            } else {
-                None
+            // The typed row is retained at ingress; it can only be missing if the item or
+            // its question rows were removed while the event was in flight.
+            let stored_json: Option<String> = match &event.operator_question_id {
+                Some(id) => tx
+                    .query_row(
+                        "SELECT COALESCE(original_question_json, question_json) FROM operator_questions WHERE id = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .optional()?,
+                None => None,
             };
-            let question = if let Some(json) = stored_json {
-                Some(serde_json::from_str::<OperatorQuestion>(&json)?)
-            } else {
-                // Events written before typed unparkable rows were retained still fail open.
-                serde_json::from_str::<serde_json::Value>(&event.original_payload_json)
-                    .ok()
-                    .and_then(|payload| payload.get("question").cloned())
-                    .and_then(|value| serde_json::from_value::<OperatorQuestion>(value).ok())
-            };
+            if stored_json.is_none() {
+                tracing::warn!(event_id = %event.id, "unparkable gatekeeper event has no stored question; nothing to surface");
+            }
+            let question = stored_json
+                .map(|json| serde_json::from_str::<OperatorQuestion>(&json))
+                .transpose()?;
             if let Some(task) = query_task(tx, &event.work_item_id)?.filter(|t| t.deleted_at.is_none())
                 && let Some(question) = question
             {

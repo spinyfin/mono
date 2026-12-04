@@ -819,73 +819,78 @@ fn flag_on_same_as_links_before_gatekeeper_ingress() {
     assert_eq!(linked_to, canonical_id);
 }
 
-#[test]
-fn isolated_fixture_baseline_measures_gatekeeper_threshold_margins() {
-    // A deterministic workload model, not a claim about production traffic or LLM latency.
-    // Twelve independent items: four finish directly, four ask once, four retry once.
-    // Virtual evaluation service times exercise 15/30/45-second turns without sleeping.
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE operator_questions (item INTEGER, execution INTEGER, created_at INTEGER, answered_at INTEGER);
-         CREATE TABLE worker_proposals (execution INTEGER, kind TEXT, created_at INTEGER, resolved_at INTEGER);
-         CREATE TABLE task_status_audit (item INTEGER, status TEXT, created_at INTEGER);",
-    )
+/// Measurement queries over the real engine schema. They read only
+/// `gatekeeper_events`, so the same text can be pointed at a read-only snapshot
+/// of a live database to replace the synthetic workload below.
+const PEAK_EVENTS_PER_EXECUTION_SQL: &str =
+    "SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(*) n FROM gatekeeper_events GROUP BY execution_id)";
+const PEAK_EVENTS_PER_ITEM_HOUR_SQL: &str = "SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(*) n FROM gatekeeper_events GROUP BY work_item_id, CAST(created_at AS INTEGER) / 3600)";
+const PEAK_AUTONOMOUS_RESOLUTIONS_PER_ITEM_SQL: &str = "SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(*) n FROM gatekeeper_events WHERE state = 'resolved' GROUP BY work_item_id)";
+
+fn submit_live_blocked(db: &WorkDb, exec_id: &str, chore_id: &str, key: &str) {
+    let payload = serde_json::to_string(&BlockedProposalPayload {
+        reason: "Waiting on clarification".to_owned(),
+    })
     .unwrap();
-    for item in 0..12 {
-        let questions = item / 4;
-        conn.execute("INSERT INTO task_status_audit VALUES (?1, 'active', 0)", [item])
-            .unwrap();
-        for turn in 0..questions {
-            let start = turn * 60;
-            let duration = [15, 30, 45][(item % 3) as usize];
-            conn.execute(
-                "INSERT INTO operator_questions VALUES (?1, ?2, ?3, ?4)",
-                params![item, item, start, start + duration],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO worker_proposals VALUES (?1, 'run_done', ?2, ?3)",
-                params![item, start, start + duration],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO task_status_audit VALUES (?1, 'blocked', ?2)",
-                params![item, start],
-            )
-            .unwrap();
-        }
-        if item % 2 == 1 {
-            conn.execute("INSERT INTO worker_proposals VALUES (?1, 'blocked', 0, 15)", [item])
-                .unwrap();
-        }
-        conn.execute("INSERT INTO task_status_audit VALUES (?1, 'done', 180)", [item])
+    db.submit_worker_proposal_with_apply_flags(
+        SubmitWorkerProposalInput {
+            execution_id: exec_id,
+            work_item_id: chore_id,
+            kind: ProposalKind::Blocked,
+            payload_json: &payload,
+            idempotency_key: key,
+        },
+        ProposalApplyFlags {
+            pr_created_proposals_seam: false,
+            background_coordinator: true,
+        },
+    )
+    .unwrap()
+    .unwrap();
+}
+
+#[test]
+fn synthetic_workload_stays_within_gatekeeper_caps_on_real_schema() {
+    // A small synthetic workload driven through the real ingress path and stored in the
+    // real `gatekeeper_events` table. It is NOT an observed production distribution: it
+    // shows that the provisional caps admit an ordinary workload and gives the measurement
+    // queries above a home that can later target a snapshot of real data. The deadline
+    // constants are design defaults and are not measured here.
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+
+    let asker = create_test_chore(&db, product.id.clone(), "Single question");
+    let asker_exec = start_chore_execution(&db, &asker.id);
+    submit_run_done_question(
+        &db,
+        &asker_exec,
+        &asker.id,
+        &sample_question("Which option?"),
+        true,
+        "q-1",
+    );
+    let ev = db.get_active_gatekeeper_event_for_item(&asker.id).unwrap().unwrap();
+    db.mark_gatekeeper_event_resolved(&ev.id, GatekeeperDisposition::Answered, Some("answered"), None)
+        .unwrap();
+
+    let blocker = create_test_chore(&db, product.id, "Two live blockers");
+    let blocker_exec = start_chore_execution(&db, &blocker.id);
+    for key in ["blk-1", "blk-2"] {
+        submit_live_blocked(&db, &blocker_exec, &blocker.id, key);
+        let ev = db.get_active_gatekeeper_event_for_item(&blocker.id).unwrap().unwrap();
+        db.mark_gatekeeper_event_resolved(&ev.id, GatekeeperDisposition::Answered, Some("clarified"), None)
             .unwrap();
     }
-    let counts: (i64, i64, i64) = conn.query_row(
-        "SELECT (SELECT COUNT(*) FROM operator_questions), (SELECT COUNT(*) FROM worker_proposals), (SELECT COUNT(*) FROM task_status_audit)", [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).unwrap();
-    let (live_peak, hourly_peak, retry_peak, evaluation_peak): (u32, u32, u32, i64) = conn.query_row(
-        "SELECT
-          (SELECT MAX(n) FROM (SELECT COUNT(*) n FROM worker_proposals WHERE kind = 'blocked' GROUP BY execution)),
-          (SELECT MAX(n) FROM (SELECT COUNT(*) n FROM operator_questions GROUP BY item, created_at / 3600)),
-          (SELECT MAX(n) - 1 FROM (SELECT COUNT(*) n FROM operator_questions q WHERE NOT EXISTS (SELECT 1 FROM task_status_audit a WHERE a.item = q.item AND a.status = 'done' AND a.created_at < q.created_at) GROUP BY item)),
-          (SELECT MAX(resolved_at - created_at) FROM worker_proposals)", [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ).unwrap();
-    assert_eq!(counts, (12, 18, 36));
-    assert_eq!((live_peak, hourly_peak, retry_peak, evaluation_peak), (1, 2, 1, 45));
-    assert_eq!(MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION, live_peak * 2);
-    assert_eq!(MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS, retry_peak * 2);
-    assert_eq!(MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR, hourly_peak * 2);
-    assert_eq!(
-        GATEKEEPER_QUEUED_DEADLINE_SECS,
-        evaluation_peak * i64::from(MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR)
-    );
-    assert_eq!(GATEKEEPER_EVALUATION_DEADLINE_SECS - evaluation_peak, 255);
-    eprintln!(
-        "isolated fixture baseline: 12 items/executions, questions/proposals/audits={counts:?}; live/hourly/retry/evaluation peaks={live_peak}/{hourly_peak}/{retry_peak}/{evaluation_peak}s; margins=2x/2x/2x, queue=4x, evaluation=+255s"
-    );
+
+    let conn = db.connect().unwrap();
+    let peak = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, u32>(0)).unwrap();
+    let per_execution = peak(PEAK_EVENTS_PER_EXECUTION_SQL);
+    let per_item_hour = peak(PEAK_EVENTS_PER_ITEM_HOUR_SQL);
+    let autonomous = peak(PEAK_AUTONOMOUS_RESOLUTIONS_PER_ITEM_SQL);
+    assert_eq!((per_execution, per_item_hour, autonomous), (2, 2, 2));
+    assert!(MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION >= per_execution);
+    assert!(MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR >= per_item_hour);
+    assert!(MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS >= autonomous);
 }
 
 #[test]

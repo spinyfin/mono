@@ -1341,25 +1341,29 @@ fn apply_run_done(
             let is_confirmation = super::finding_confirmation::is_confirmation_decision(question);
             // Non-worker engine gates (finding confirmation, over-limit split, conflict
             // mismatch) bypass the background coordinator unchanged.
-            let canonical = if background_coordinator_enabled && !is_confirmation {
-                let task = query_task(tx, &execution.work_item_id)?.context("asking item missing")?;
-                if super::pr_flow::question_parkable(&task, execution.kind) {
-                    super::question_dedup::find_matching_open_question(tx, &task, question, &dedup_payload)?
-                } else {
-                    None
-                }
+            let canonical = if background_coordinator_enabled
+                && !is_confirmation
+                && let Some(task) = query_task(tx, &execution.work_item_id)?
+            {
+                let parkable = super::pr_flow::question_parkable(&task, execution.kind);
+                super::pr_flow::try_link_to_canonical_question(
+                    tx,
+                    &task,
+                    parkable,
+                    execution_id,
+                    proposal_id,
+                    question,
+                    &dedup_payload,
+                )?
             } else {
                 None
             };
             if let Some(canonical_id) = canonical {
-                super::question_dedup::link_to_existing_question(
-                    tx,
-                    &canonical_id,
-                    &execution.work_item_id,
+                tracing::debug!(
                     execution_id,
-                    proposal_id,
-                    question,
-                )?;
+                    canonical_question_id = %canonical_id,
+                    "deduplicated operator question onto existing canonical question",
+                );
             } else if background_coordinator_enabled && !is_confirmation {
                 let ingress = crate::gatekeeper::ingress_operator_question_in_tx(
                     tx,
@@ -1390,7 +1394,7 @@ fn apply_run_done(
                             "deduplicated operator question onto existing canonical question",
                         );
                     }
-                    super::pr_flow::QuestionInsertOutcome::NotParkable => {}
+                    super::pr_flow::QuestionInsertOutcome::NotParkable(_) => {}
                 }
             }
         }
