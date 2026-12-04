@@ -266,3 +266,18 @@ fn ci_fix_revisions_are_excluded_from_investigation_routing() {
         assert_eq!(treated.model_source, ModelResolutionSource::DesignInvestigationTier);
     }
 }
+
+#[test]
+fn routing_evidence_distinguishes_effort_only_treatment_and_noop() {
+    for (level, expected) in [(EffortLevel::Large, None), (EffortLevel::Max, Some("effort_unchanged"))] {
+        let input = SpawnResolutionInput::builder()
+            .task_driver("claude")
+            .kind(&TaskKind::Design)
+            .effort_level(level)
+            .investigation_routing(true)
+            .build();
+        let mut reason = Some("not_evaluated");
+        resolve_spawn_config_in_with_evidence(&DriverRegistry::default(), &input, &mut reason).unwrap();
+        assert_eq!(reason, expected);
+    }
+}

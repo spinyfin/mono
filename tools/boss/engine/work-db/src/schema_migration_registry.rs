@@ -431,6 +431,11 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: "20261203_0643_execution_launch_evidence".into(),
+            legacy_version: None,
+            apply: launch_evidence::migrate,
+        },
+        Migration {
             id: "20261118_0258_execution_launch_failed".into(),
             legacy_version: None,
             apply: |conn| {

@@ -41,6 +41,7 @@ impl SpawnComposer for Composer {
             boss_engine_runtime::hub_spawn::ComposeRemoteSpawn::builder()
                 .db(&self.db)
                 .worker_id(input.worker_id)
+                .record_launch_evidence(input.record_launch_evidence)
                 .host_id(&input.assignment.host_id)
                 .execution(input.execution)
                 .item(input.work_item)
@@ -261,29 +262,16 @@ mod tests {
     async fn production_composer_composes_a_spawn_when_host_paths_are_set() {
         let workspace = tempfile::tempdir().unwrap();
         let db = WorkDb::open(workspace.path().join("work.db")).unwrap();
-        let execution = boss_protocol::WorkExecution::builder()
-            .id("exec_compose")
-            .work_item_id("task-compose")
-            .kind(boss_protocol::ExecutionKind::ChoreImplementation)
-            .status(boss_protocol::ExecutionStatus::Running)
-            .repo_remote_url("git@github.com:org/repo.git")
-            .workspace_path(workspace.path().to_string_lossy())
-            .created_at("2026-05-15T00:00:00Z")
-            .build();
-        let item = boss_protocol::WorkItem::Chore(
-            boss_protocol::Task::builder()
-                .id("task-compose")
-                .product_id("prod")
-                .kind(boss_protocol::TaskKind::Chore)
-                .name("Compose")
-                .description("Compose a remote spawn.")
-                .status(boss_protocol::TaskStatus::Todo)
-                .created_at("2026-05-15T00:00:00Z")
-                .updated_at("2026-05-15T00:00:00Z")
-                .driver("claude")
-                .effort_level(boss_protocol::EffortLevel::Small)
-                .build(),
-        );
+        let product = boss_work_db::test_support::create_test_product(&db);
+        let mut task = boss_work_db::test_support::create_test_chore(&db, &product.id, "Compose");
+        task.driver = Some("claude".into());
+        task.effort_level = Some(boss_protocol::EffortLevel::Small);
+        task.description = "Compose a remote spawn.".into();
+        let mut execution = boss_work_db::test_support::create_ready_chore_execution(&db, &task.id);
+        execution.status = boss_protocol::ExecutionStatus::Running;
+        execution.repo_remote_url = "git@github.com:org/repo.git".into();
+        execution.workspace_path = Some(workspace.path().to_string_lossy().into_owned());
+        let item = boss_protocol::WorkItem::Chore(task);
         let assignment = boss_work_db::SpokeAssignment {
             execution_id: execution.id.clone(),
             assignment_generation: 1,

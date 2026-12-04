@@ -76,6 +76,11 @@ pub async fn run_one_pass(work_db: &WorkDb) -> ExecutionRetentionSweepOutcome {
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "worker proposal retention failed"),
     }
+    match work_db.prune_launch_prompts(now_epoch, boss_work_db::LAUNCH_PROMPT_RETENTION_SECS) {
+        Ok(pruned) if pruned > 0 => tracing::info!(pruned, "dropped old launch prompt bodies; metadata kept"),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "launch prompt retention failed"),
+    }
     prune_spoke_commands(work_db, now_epoch);
     reclaim_spoke_custody(work_db, now_epoch);
 

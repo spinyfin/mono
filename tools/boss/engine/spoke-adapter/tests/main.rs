@@ -302,6 +302,7 @@ async fn a_spawn_timeout_is_uncertain_and_a_retry_never_starts_a_second_worker()
             .filter(|c| matches!(c.body, Some(command::Body::Spawn(_))))
             .count();
         assert_eq!(spawns, 1, "the retry reused the stored command");
+        assert_eq!(*fx.compositions.lock().unwrap(), vec![true, false]);
         assert_eq!(
             fx.db
                 .open_spoke_assignment_for_pane_pid(HOST, 4242)

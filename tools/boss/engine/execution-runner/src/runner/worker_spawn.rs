@@ -3,6 +3,7 @@
 //! PR review context and diffs for the `pr_review` path.
 
 use std::path::Path;
+pub mod application;
 
 mod codex_review_sol;
 
@@ -45,6 +46,9 @@ use super::work_item::{followup_pr_backlink_for_work_item, work_item_created_via
 /// [`compose_worker_spawn`].
 pub struct ComposedWorkerSpawn {
     pub prompt_text: String,
+    pub applications: crate::work::TreatmentApplications,
+    /// Assignment evidence, unknown when an unconfigured remote launch has no history.
+    pub evidence_arms: Option<String>,
     pub spawn_config: SpawnConfig,
     /// The designated structured-output path actually rendered into
     /// `prompt_text`, when this execution has one. `None` either because the
@@ -635,12 +639,31 @@ fn load_batch_leaf_reports(
 ///
 /// `codex_review_model` is present only for a treated Codex Light/Standard
 /// pre-merge leaf. It overrides the model without changing persisted effort.
+#[cfg(test)]
 fn resolve_batch_reviewer_spawn(
     registry: &crate::driver::DriverRegistry,
     member: &ReviewBatchMember,
     work_item_kind: Option<&TaskKind>,
     supervisor_standard_tier: bool,
     codex_review_model: Option<&str>,
+) -> anyhow::Result<SpawnConfig> {
+    resolve_batch_reviewer_spawn_with_evidence(
+        registry,
+        member,
+        work_item_kind,
+        supervisor_standard_tier,
+        codex_review_model,
+        &mut Default::default(),
+    )
+}
+
+fn resolve_batch_reviewer_spawn_with_evidence(
+    registry: &crate::driver::DriverRegistry,
+    member: &ReviewBatchMember,
+    work_item_kind: Option<&TaskKind>,
+    supervisor_standard_tier: bool,
+    codex_review_model: Option<&str>,
+    applications: &mut crate::work::TreatmentApplications,
 ) -> anyhow::Result<SpawnConfig> {
     let effort = member.provider_effort.parse::<EffortLevel>().map_err(|error| {
         anyhow::anyhow!(
@@ -653,8 +676,20 @@ fn resolve_batch_reviewer_spawn(
     } else {
         effort
     };
+    application::decision(
+        applications,
+        crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT,
+        false,
+        "review_role",
+    );
     let model = codex_review_model.unwrap_or_else(|| match registry.get(member.requested_driver.as_str()) {
         Some(driver) if supervisor_standard_tier && member.role == ReviewBatchMemberRole::Supervisor => {
+            application::decision(
+                applications,
+                crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT,
+                true,
+                "",
+            );
             (driver.descriptor().model_menu.review_model_for_tier)(ReviewModelTier::Balanced)
         }
         _ => member.resolved_model.as_str(),
@@ -735,6 +770,7 @@ fn resolve_main_pool_spawn_config(
     params: &MainPoolSpawnParams<'_>,
     ci_fix_standard_tier: bool,
     investigation_routing: bool,
+    applications: &mut crate::work::TreatmentApplications,
 ) -> anyhow::Result<SpawnConfig> {
     // The `ci_fix_standard_tier` treatment: a no-evidence CI-fix revision is
     // minted with `ReasoningMode::Investigation` (whereas a CI-fix revision
@@ -743,13 +779,20 @@ fn resolve_main_pool_spawn_config(
     // the launch record and the executed tier in lockstep across flag flips and
     // kill-switch stops on retry — the same invariant `supervisor_standard_tier`
     // upholds.
-    let (effective_reasoning, effective_effort) = if ci_fix_standard_tier
+    let ci_fix_applied = ci_fix_standard_tier
         && run_matches_experiment_predicate(
             crate::feature_flags::ExperimentRunPredicate::CiFixNoFailingCheck,
             &params.execution.kind,
             work_item_created_via(params.work_item),
             params.row_reasoning,
-        ) {
+        );
+    application::decision(
+        applications,
+        crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT,
+        ci_fix_applied,
+        "not_no_evidence_ci_fix",
+    );
+    let (effective_reasoning, effective_effort) = if ci_fix_applied {
         (Some(ReasoningMode::Standard), Some(EffortLevel::Medium))
     } else {
         (params.row_reasoning, params.row_effort)
@@ -803,7 +846,16 @@ fn resolve_main_pool_spawn_config(
         .design_reasoning_effort_xhigh(params.row_design_reasoning_effort_xhigh)
         .investigation_routing(investigation_routing)
         .build();
-    resolve_spawn_config_in(registry, &spawn_input).map_err(|error| anyhow::anyhow!("effort/model resolution: {error}"))
+    let mut routing_reason = Some("not_evaluated");
+    let config = boss_engine_effort::resolve_spawn_config_in_with_evidence(registry, &spawn_input, &mut routing_reason)
+        .map_err(|error| anyhow::anyhow!("effort/model resolution: {error}"))?;
+    application::decision(
+        applications,
+        crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT,
+        routing_reason.is_none(),
+        routing_reason.unwrap_or(""),
+    );
+    Ok(config)
 }
 
 /// The enforced-fixed Astra profile for every `pr_review_guide` execution:
@@ -1148,7 +1200,6 @@ pub async fn compose_worker_spawn(
         .maybe_allocated_driver(allocated_driver.as_deref())
         .build();
     let mut applicability_driver: Option<String> = None;
-    let mut preliminary_main_pool_spawn: Option<(bool, SpawnConfig)> = None;
     let experiment_arms = if let Some(flags) = feature_flags.as_deref() {
         super::experiment_arms::resolve_launch_experiment_arms_with_driver(
             flags,
@@ -1160,10 +1211,14 @@ pub async fn compose_worker_spawn(
                 } else if let Some(member) = batch_member.as_ref() {
                     member.requested_driver.clone()
                 } else {
-                    let config = resolve_main_pool_spawn_config(&registry, &main_pool_params, ci_fix_treated, false)?;
-                    let driver = config.driver.clone();
-                    preliminary_main_pool_spawn = Some((ci_fix_treated, config));
-                    driver
+                    let config = resolve_main_pool_spawn_config(
+                        &registry,
+                        &main_pool_params,
+                        ci_fix_treated,
+                        false,
+                        &mut Default::default(),
+                    )?;
+                    config.driver
                 };
                 applicability_driver = Some(driver.clone());
                 Ok::<_, anyhow::Error>(driver)
@@ -1172,6 +1227,12 @@ pub async fn compose_worker_spawn(
     } else {
         experiment_arms
     };
+    let (evidence_arms, mut applications) = application::for_launch(
+        work_db,
+        &execution.id,
+        &experiment_arms,
+        remote_workspace && feature_flags.is_none() && experiment_arms.is_empty(),
+    )?;
     let blocking_waits = experiment_arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT);
     let terse_worker_output =
         experiment_arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT);
@@ -1217,6 +1278,12 @@ pub async fn compose_worker_spawn(
         .map(|kind| crate::structured_output::default_path_string(&execution.id, kind));
     let bookmark_recovery = work_db.bookmark_recovery(&execution.id)?;
     let restore_report = work_db.execution_restore_report(&execution.id)?;
+    application::decision(
+        &mut applications,
+        crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+        false,
+        "worker_kind",
+    );
     let prompt_text = if execution.kind == ExecutionKind::AutomationTriage {
         match work_db.get_automation(&execution.work_item_id) {
             Ok(Some(automation)) => {
@@ -1620,6 +1687,12 @@ pub async fn compose_worker_spawn(
                     )
                 }
                 Some((_, true, destination)) => {
+                    application::decision(
+                        &mut applications,
+                        crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
+                        true,
+                        "",
+                    );
                     let prior_round = match work_db.latest_prior_pre_merge_review_round(
                         &cycle_root_id,
                         &destination.pr_url,
@@ -1687,7 +1760,7 @@ pub async fn compose_worker_spawn(
         // comparison id (see `WorkDb::create_pr_review_guide_execution`).
         append_bazel_caching_rule(compose_review_guide_prompt(work_db, execution, workspace_path)?)
     } else {
-        compose_execution_prompt(
+        super::prompt::compose_execution_prompt_with_evidence(
             ExecutionPromptParams::builder()
                 .review_signal_checks(review_signal_checks)
                 .execution(execution)
@@ -1713,6 +1786,7 @@ pub async fn compose_worker_spawn(
                 .ci_as_build(ci_as_build)
                 .ci_fix_detailed_brief(ci_fix_detailed_brief)
                 .build(),
+            &mut applications,
         )
     };
     let prompt_text = if matches!(
@@ -1781,24 +1855,21 @@ pub async fn compose_worker_spawn(
         config
     } else {
         match batch_member.as_ref() {
-            Some(member) => resolve_batch_reviewer_spawn(
+            Some(member) => resolve_batch_reviewer_spawn_with_evidence(
                 &registry,
                 member,
                 work_item_kind,
                 supervisor_standard_tier,
-                codex_review_sol::model_override(work_db, member, &experiment_arms)?,
+                codex_review_sol::model_override(work_db, member, &experiment_arms, &mut applications)?,
+                &mut applications,
             )?,
-            None => match preliminary_main_pool_spawn {
-                Some((prelim_ci_fix, config)) if prelim_ci_fix == ci_fix_standard_tier && !investigation_routing => {
-                    config
-                }
-                _ => resolve_main_pool_spawn_config(
-                    &registry,
-                    &main_pool_params,
-                    ci_fix_standard_tier,
-                    investigation_routing,
-                )?,
-            },
+            None => resolve_main_pool_spawn_config(
+                &registry,
+                &main_pool_params,
+                ci_fix_standard_tier,
+                investigation_routing,
+                &mut applications,
+            )?,
         }
     };
     if let Some(applicability_driver) = applicability_driver.as_deref() {
@@ -1879,12 +1950,13 @@ pub async fn compose_worker_spawn(
     // level); this is the single prepend gate.
     // The long-command rule needs the resolved driver, so it is applied here
     // rather than with the rest of the composed brief.
-    let prompt_text =
-        super::prompt::with_blocking_waits_rule(prompt_text, blocking_waits, &spawn_config.driver, &execution.kind);
-    // The terse-output rule rides the driver's instruction channel when it has
-    // one (applied to the launch line at spawn). Only a driver without one
-    // gets it here, at the top of the prompt. Either way the run records
-    // which channel carried it.
+    let prompt_text = super::prompt::with_blocking_waits_evidence(
+        prompt_text,
+        blocking_waits,
+        &spawn_config.driver,
+        &execution.kind,
+        &mut applications,
+    );
     let prompt_text = super::prompt::with_terse_worker_output_rule(
         prompt_text,
         terse_worker_output,
@@ -1893,6 +1965,12 @@ pub async fn compose_worker_spawn(
     );
     spawn_config.worker_output_channel =
         super::prompt::worker_output_channel(terse_worker_output, &spawn_config.driver, &execution.kind);
+    application::decision(
+        &mut applications,
+        crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+        spawn_config.worker_output_channel.is_some(),
+        "worker_kind_or_driver",
+    );
     let prompt_text = match prompt_addendum_to_prepend(&execution.kind, spawn_config.prompt_addendum) {
         Some(addendum) => format!("{}\n\n{}", addendum, prompt_text),
         None => prompt_text,
@@ -1933,6 +2011,8 @@ pub async fn compose_worker_spawn(
 
     Ok(ComposedWorkerSpawn {
         prompt_text,
+        applications,
+        evidence_arms,
         spawn_config,
         embedded_output_path,
     })

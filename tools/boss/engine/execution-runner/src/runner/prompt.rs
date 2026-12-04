@@ -37,9 +37,13 @@ use ci_monitoring::ci_monitoring_directive;
 use conflict_ground_truth::{compose_conflict_ground_truth_fragment, conflict_origin};
 use design::{compose_design_directive, compose_design_postmortem_directive};
 pub(super) use revision_rebase::revision_conflict_notice;
-pub(super) use tool_use::driver_has_worker_instruction_channel_in;
-pub(super) use tool_use::{TERSE_WORKER_OUTPUT_DIRECTIVE, with_terse_worker_output_rule, worker_output_channel};
-use tool_use::{with_long_command_directive, worker_wait_protocol_directive};
+#[cfg(test)]
+pub(super) use tool_use::with_blocking_waits_rule;
+use tool_use::worker_wait_protocol_directive;
+pub(super) use tool_use::{
+    TERSE_WORKER_OUTPUT_DIRECTIVE, driver_has_worker_instruction_channel_in, with_blocking_waits_evidence,
+    with_terse_worker_output_rule, worker_output_channel,
+};
 
 #[derive(bon::Builder)]
 pub(super) struct ExecutionPromptParams<'a> {
@@ -228,22 +232,20 @@ pub(super) fn structured_output_env_vars(
 }
 
 pub(super) fn compose_execution_prompt(params: ExecutionPromptParams<'_>) -> String {
-    with_bazel_caching_rule(compose_execution_prompt_body(params))
+    compose_execution_prompt_with_evidence(params, &mut Default::default())
 }
 
-/// The long-command rule for a treated Claude Standard worker. Claude is the
-/// only driver whose session is resumed when a background command exits, and
-/// only Standard workers run the long builds the rule is about; every other
-/// driver or kind, and every control launch, gets `prompt` back unchanged.
-pub(super) fn with_blocking_waits_rule(prompt: String, treated: bool, driver: &str, kind: &ExecutionKind) -> String {
-    if treated && driver == "claude" && worker_kind_for_execution(kind) == WorkerKind::Standard {
-        with_long_command_directive(prompt)
-    } else {
-        prompt
-    }
+pub(super) fn compose_execution_prompt_with_evidence(
+    params: ExecutionPromptParams<'_>,
+    applications: &mut crate::work::TreatmentApplications,
+) -> String {
+    with_bazel_caching_rule(compose_execution_prompt_body(params, applications))
 }
 
-fn compose_execution_prompt_body(params: ExecutionPromptParams<'_>) -> String {
+fn compose_execution_prompt_body(
+    params: ExecutionPromptParams<'_>,
+    applications: &mut crate::work::TreatmentApplications,
+) -> String {
     let ExecutionPromptParams {
         review_signal_checks,
         execution,
@@ -277,6 +279,12 @@ fn compose_execution_prompt_body(params: ExecutionPromptParams<'_>) -> String {
     let ci_as_build = ci_as_build
         && worker_kind_for_execution(&execution.kind) == WorkerKind::Standard
         && ci_as_build::eligible(workspace_path, bazel_workspace, remote_workspace);
+    super::worker_spawn::application::decision(
+        applications,
+        crate::feature_flags::CI_AS_BUILD_EXPERIMENT,
+        ci_as_build,
+        "worker_kind_or_repository",
+    );
     // Phase 9 #29: ci_remediation has its own templated prompt — embed
     // the engine-collected log excerpt, the failing-check set, and the
     // attempt-kind-specific playbook (rebase-first for `fix`, just the

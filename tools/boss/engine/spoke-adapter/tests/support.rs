@@ -654,10 +654,11 @@ impl HostAdapter for LegacyAdapter {
     }
 }
 
-struct Composer;
+struct Composer(Arc<Mutex<Vec<bool>>>);
 #[async_trait]
 impl SpawnComposer for Composer {
-    async fn compose(&self, _: SpawnInput<'_>) -> anyhow::Result<ComposedSpawn> {
+    async fn compose(&self, input: SpawnInput<'_>) -> anyhow::Result<ComposedSpawn> {
+        self.0.lock().unwrap().push(input.record_launch_evidence);
         Ok(ComposedSpawn {
             spawn: Spawn {
                 driver_id: "claude".into(),
@@ -679,6 +680,7 @@ impl SpawnComposer for Composer {
 
 #[derive(bon::Builder)]
 pub struct Fixture {
+    pub compositions: Arc<Mutex<Vec<bool>>>,
     pub db: Arc<WorkDb>,
     pub signals: Arc<PromptSignals>,
     pub stop_submissions: Arc<AtomicU64>,
@@ -799,15 +801,17 @@ impl Fixture {
             std::sync::atomic::AtomicBool::new(true),
             std::sync::atomic::AtomicUsize::new(0),
         ));
+        let compositions = Arc::new(Mutex::new(Vec::new()));
         let provider = SpokeHostAdapterProvider::new(
             Arc::new(LegacyProvider(Arc::clone(&legacy))),
             manager.clone(),
             Arc::clone(&db),
-            Arc::new(Composer),
+            Arc::new(Composer(Arc::clone(&compositions))),
             config,
             signals.clone(),
         );
         Self::builder()
+            .compositions(compositions)
             .signals(signals)
             .stop_submissions(stop_submissions)
             .db(db)

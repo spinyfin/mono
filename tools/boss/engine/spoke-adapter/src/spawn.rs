@@ -53,6 +53,9 @@ pub struct ComposedSpawn {
 
 #[derive(bon::Builder)]
 pub struct SpawnInput<'a> {
+    /// Replayed commands retain their original evidence, even if policy changed.
+    #[builder(default = true)]
+    pub record_launch_evidence: bool,
     pub worker_id: &'a str,
     pub execution: &'a WorkExecution,
     pub work_item: &'a WorkItem,
@@ -235,6 +238,7 @@ impl SpokeHostAdapter {
             .compose(
                 SpawnInput::builder()
                     .worker_id(worker_id)
+                    .record_launch_evidence(!had_stored)
                     .execution(execution)
                     .work_item(work_item)
                     .assignment(&assignment)

@@ -2853,6 +2853,10 @@ mod delta_rereview_spawn_tests {
                 0,
                 "{label}: must not fetch old-head compare diff"
             );
+            assert_eq!(
+                composed.applications.get(DELTA_REREVIEW_EXPERIMENT),
+                Some(&crate::work::TreatmentApplication::Applied)
+            );
             let prompt = &composed.prompt_text;
             assert!(prompt.contains("+full_pr_diff_marker();"), "{label}:\n{prompt}");
             assert!(!prompt.contains("+stale_compare_diff_marker();"), "{label}:\n{prompt}");

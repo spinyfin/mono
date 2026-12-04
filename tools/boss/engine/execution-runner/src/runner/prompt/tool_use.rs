@@ -1,6 +1,42 @@
 //! How a worker is taught to use its tools: declaring a wait on a long-running
 //! job.
 
+use super::{ExecutionKind, WorkerKind, worker_kind_for_execution};
+
+#[cfg(test)]
+pub(in crate::runner) fn with_blocking_waits_rule(
+    prompt: String,
+    treated: bool,
+    driver: &str,
+    kind: &ExecutionKind,
+) -> String {
+    with_blocking_waits_evidence(prompt, treated, driver, kind, &mut Default::default())
+}
+
+/// Apply and record the Claude Standard-worker prompt rule at the same gate.
+/// Codex's launch option is recorded separately by the pane launcher.
+pub(in crate::runner) fn with_blocking_waits_evidence(
+    prompt: String,
+    treated: bool,
+    driver: &str,
+    kind: &ExecutionKind,
+    applications: &mut crate::work::TreatmentApplications,
+) -> String {
+    let standard = worker_kind_for_execution(kind) == WorkerKind::Standard;
+    let applied = treated && driver == "claude" && standard;
+    crate::runner::worker_spawn::application::decision(
+        applications,
+        crate::feature_flags::BLOCKING_WAITS_EXPERIMENT,
+        applied,
+        if standard { "driver" } else { "worker_kind" },
+    );
+    if applied {
+        with_long_command_directive(prompt)
+    } else {
+        prompt
+    }
+}
+
 /// Teach the worker the structured wait verb so a legitimate background
 /// build/test wait is declared instead of narrated in prose. The produce-a-PR
 /// nudge probe repeats the same command; this prompt copy is the earlier

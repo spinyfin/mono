@@ -571,6 +571,19 @@ async fn writes_initial_prompt_to_workspace_dot_claude() {
     let prompt_path = workspace.path().join(".claude").join("initial-prompt.txt");
     assert!(prompt_path.exists(), "expected {} to exist", prompt_path.display());
     let prompt = std::fs::read_to_string(&prompt_path).unwrap();
+    let db = WorkDb::open(workspace.path().join("state.db")).unwrap();
+    let execution_id = sample_execution_id(workspace.path());
+    let crate::work::StoredLaunchEvidence::Recorded(records) = db.launch_evidence(&execution_id, None, 1).unwrap()
+    else {
+        panic!("missing local launch evidence")
+    };
+    assert_eq!(records[0].transport, "local");
+    assert_eq!(
+        db.launch_prompt(&execution_id, records[0].launch_id, 1024 * 1024)
+            .unwrap(),
+        crate::work::LaunchPrompt::Text(prompt.clone())
+    );
+
     // Spot-check: the prompt should mention the work item title and
     // execution id so the worker actually has its task in hand.
     assert!(prompt.contains("Improve top header"), "prompt missing work item name");

@@ -1250,6 +1250,8 @@ impl ExecutionRunner for PaneSpawnRunner {
         let compose_began = std::time::Instant::now();
         let ComposedWorkerSpawn {
             prompt_text,
+            mut applications,
+            evidence_arms,
             spawn_config,
             embedded_output_path: _,
         } = prepare_worker_spawn(
@@ -1505,6 +1507,24 @@ impl ExecutionRunner for PaneSpawnRunner {
             matches!(worker_kind, crate::worker_setup::WorkerKind::Standard),
             &experiment_arms,
         );
+        super::worker_spawn::application::decision(
+            &mut applications,
+            crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
+            launch_options.lean_environment,
+            "driver",
+        );
+        if spawn_config.driver != "claude" {
+            super::worker_spawn::application::decision(
+                &mut applications,
+                crate::feature_flags::BLOCKING_WAITS_EXPERIMENT,
+                launch_options.codex_background_terminal_timeout_ms.is_some(),
+                if matches!(worker_kind, crate::worker_setup::WorkerKind::Standard) {
+                    "driver"
+                } else {
+                    "worker_kind"
+                },
+            );
+        }
         let mut spawn_plan = driver.spawn_invocation_with_options(
             crate::driver::SpawnRequest {
                 model: &spawn_config.model,
@@ -1663,6 +1683,17 @@ impl ExecutionRunner for PaneSpawnRunner {
             .tmux_worker_host(slot_id, &execution.id)
             .context("local dispatch requires a tmux worker host")?;
 
+        self.work_db.record_launch_evidence(
+            &crate::work::LaunchEvidenceInput::builder()
+                .execution_id(&execution.id)
+                .driver(&spawn_config.driver)
+                .model(&spawn_config.model)
+                .prompt(&prompt_text)
+                .maybe_arms(evidence_arms.as_deref())
+                .applications(&applications)
+                .transport("local")
+                .build(),
+        )?;
         self.work_db.begin_prompt_confirmation(&execution.id)?;
         let pane_start_began = std::time::Instant::now();
         let started = spawner
