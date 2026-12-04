@@ -1799,8 +1799,5 @@ pub(crate) fn render_proposal_rejection(kind: Option<ProposalKind>, error: Propo
 }
 
 #[cfg(test)]
-#[path = "propose/tests.rs"]
-mod choice_tests;
-#[cfg(test)]
 #[path = "propose_tests.rs"]
 mod tests;

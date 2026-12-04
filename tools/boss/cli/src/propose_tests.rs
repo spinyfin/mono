@@ -207,6 +207,50 @@ fn multiple_choice_flags_build_the_typed_question_and_enforce_the_choice_rules()
     };
     assert_eq!(args.choice.as_deref(), Some("Bypass limit"));
     assert!(!args.yes && !args.no);
+    let targeted = payload(&[
+        "--choices",
+        "Remove the wait and start the worker",
+        "Archive this follow-up",
+        "--dispositions",
+        "remove_dependency",
+        "archive",
+        "--choice-targets",
+        "task_prereq",
+        "",
+    ])
+    .unwrap();
+    assert_eq!(
+        targeted["question"]["answer_type"]["options"],
+        serde_json::json!([
+            {
+                "disposition": "remove_dependency",
+                "label": "Remove the wait and start the worker",
+                "target": "task_prereq"
+            },
+            {"disposition": "archive", "label": "Archive this follow-up"}
+        ])
+    );
+    let mut instruct = base;
+    instruct[8] = "Run 'boss task depend rm' on it now, or archive?";
+    assert!(
+        payload_for({
+            let Commands::Propose(args) = Cli::try_parse_from(instruct.iter().chain(&[
+                "--choices",
+                "a",
+                "b",
+                "--dispositions",
+                "resume",
+                "archive",
+            ]))
+            .unwrap()
+            .command
+            else {
+                panic!("expected propose")
+            };
+            args.command.unwrap()
+        })
+        .is_err()
+    );
 }
 
 #[test]
@@ -974,6 +1018,27 @@ fn done_criterion_is_carried_beside_the_typed_payload_and_needs_a_question() {
 }
 
 #[test]
+fn done_same_as_preserves_the_question_reference() {
+    let (_, payload, _) = payload_for(command_for(&[
+        "done",
+        "--outcome",
+        "blocked",
+        "--summary",
+        "Needs host setup",
+        "--question",
+        "Install the host script?",
+        "--answer-type",
+        "yes-no",
+        "--same-as",
+        "oq_existing",
+        "--explanation",
+        "Context:\nHost setup is missing.\nYes:\nResume.\nNo:\nTry another setup.\nRecommendation:\nYes.",
+    ]))
+    .unwrap();
+    assert_eq!(payload["same_as"], "oq_existing");
+}
+
+#[test]
 fn done_on_answer_binds_a_board_change_to_an_answer() {
     let base = [
         "done",
@@ -1199,7 +1264,12 @@ fn payload_for_review_ingress_pins_wire_shapes() {
 
 #[test]
 fn payload_for_finding_disposition_pins_wire_shapes() {
-    for disposition in ["rejected_premise", "not_reproducible", "already_handled"] {
+    for disposition in [
+        "rejected_premise",
+        "not_reproducible",
+        "already_handled",
+        "scope_disposition",
+    ] {
         let (kind, payload, _) = payload_for(command_for(&[
             "finding-disposition",
             "--finding",
