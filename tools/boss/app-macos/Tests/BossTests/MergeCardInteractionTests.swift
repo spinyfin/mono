@@ -56,7 +56,7 @@ final class MergeCardInteractionTests: XCTestCase {
             if let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
                 host.cacheDisplay(in: host.bounds, to: bitmap)
             }
-            let button = try XCTUnwrap(findMergeButton(in: host), "state=\(state)")
+            let button = try XCTUnwrap(findButton(labeled: "Merge when ready", in: host), "state=\(state)")
             let press = NSSelectorFromString("accessibilityPerformPress")
             guard button.responds(to: press) else {
                 XCTFail("Merge control must expose its press action: state=\(state)")
@@ -74,7 +74,50 @@ final class MergeCardInteractionTests: XCTestCase {
         }
     }
 
-    private func findMergeButton(in element: Any) -> NSObject? {
+    func testDesignDocButtonClickDoesNotSelectCard() throws {
+        _ = NSApplication.shared.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+                                         with: NSNumber(value: true), with: "AXEnhancedUserInterface")
+        defer {
+            _ = NSApplication.shared.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+                                             with: NSNumber(value: false), with: "AXEnhancedUserInterface")
+        }
+        let model = ChatViewModel(socketPath: "/tmp/boss-card-doc-\(UUID().uuidString).sock")
+        var task = WorkTask(id: "doc-card", productID: "product", projectID: nil,
+                            kind: "chore", name: "Card with design doc", description: "", status: "in_review",
+                            priority: "medium", ordinal: nil, prURL: "https://github.com/example/repo/pull/2",
+                            deletedAt: nil, createdAt: "", updatedAt: "")
+        task.docLinkState = .broken(reason: "Missing doc")
+        model.choresByProductID = ["product": [task]]
+        let host = NSHostingView(rootView: WorkBoardObservedCard(
+            id: task.id, column: .review, style: .classic, model: model
+        ))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 440),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.frame = NSRect(x: 0, y: 0, width: 320, height: 440)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        host.layoutSubtreeIfNeeded()
+        if let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+        }
+        let button = try XCTUnwrap(findButton(labeled: "Design doc pointer is broken", in: host))
+        let press = NSSelectorFromString("accessibilityPerformPress")
+        guard button.responds(to: press) else {
+            XCTFail("Design doc control must expose its press action")
+            return
+        }
+        typealias Press = @convention(c) (AnyObject, Selector) -> Bool
+        let performPress = unsafeBitCast(button.method(for: press), to: Press.self)
+        XCTAssertTrue(performPress(button, press))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        host.layoutSubtreeIfNeeded()
+        model.presentationUpdates.flush()
+        XCTAssertEqual(model.workErrorMessage, "Doc pointer is broken: Missing doc")
+        XCTAssertNil(model.selectedWorkCardID, "Design doc button must not select the containing card")
+    }
+
+    private func findButton(labeled targetLabel: String, in element: Any) -> NSObject? {
         guard let node = element as? NSObject else { return nil }
         let role: String?
         let label: String?
@@ -89,9 +132,9 @@ final class MergeCardInteractionTests: XCTestCase {
                 ?? property("accessibilityTitle", of: node) as? String
             children = property("accessibilityChildren", of: node) as? [Any] ?? []
         }
-        if role == NSAccessibility.Role.button.rawValue, label == "Merge when ready" { return node }
+        if role == NSAccessibility.Role.button.rawValue, label == targetLabel { return node }
         for child in children {
-            if let button = findMergeButton(in: child) { return button }
+            if let button = findButton(labeled: targetLabel, in: child) { return button }
         }
         return nil
     }

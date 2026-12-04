@@ -216,7 +216,8 @@ struct WorkBoardCardItem: View {
             // merge, terminal and review controls from accessibility clients.
             .contentShape(Rectangle())
             .onTapGesture(perform: selectCard)
-            .focusable()
+            .focusable(interactions: .activate)
+            .focusEffectDisabled()
             .onKeyPress(.space) { selectCard(); return .handled }
             .onKeyPress(.return) { selectCard(); return .handled }
             .buttonStyle(.plain)
