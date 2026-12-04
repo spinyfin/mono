@@ -17,9 +17,12 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use boss_engine::pr_review::SupervisorVerdict;
+use boss_engine::pr_review::{ReviewFindingConfidence, ReviewerReport, SupervisorVerdict};
 use boss_engine::work::{ReviewScopeStatsFilter, ReviewVerdict, is_informative_gate_outcome};
-use boss_protocol::{FrontendEvent, FrontendRequest, ReviewBatch, ReviewBatchMember, ReviewVerdictProposalPayload};
+use boss_protocol::{
+    FrontendEvent, FrontendRequest, ProposalKind, ReviewBatch, ReviewBatchMember, ReviewReportProposalPayload,
+    ReviewVerdictProposalPayload, WorkerProposal,
+};
 use clap::Subcommand;
 
 use super::connect;
@@ -65,16 +68,37 @@ pub(crate) enum ReviewAction {
     /// Show every review-batch/member row for a work item's review cycle:
     /// phase, status, resolved model/driver/effort per role, and timestamps.
     ///
-    /// Read-only, direct-DB (same pattern as `review show`). Answers "what
-    /// actually happened to this PR's automated review" at batch-member
-    /// granularity — which role reported, which retried, which is still
-    /// live — without a hand-rolled `state.db` query.
+    /// Read-only, via `WorkDb::open_read_only` (same pattern as `review show`).
+    /// Answers "what actually happened to this PR's automated review" at
+    /// batch-member granularity — which role reported, which retried, which is
+    /// still live — without a hand-rolled `state.db` query. Pass `--reports`
+    /// to inline each reported member's findings, summary, and coverage (works
+    /// for partial batches while other members are still pending).
     Batches {
         /// Work item id (task/chore). Accepts primary id or friendly
         /// short id; the friendly short-id forms accepted here are
         /// documented on `boss_protocol::work_item_id`.
         #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
         work_item: String,
+        /// Inline each reported member's structured review report under its
+        /// member entry (and include each member's `report` object in `--json`).
+        #[arg(long)]
+        reports: bool,
+        /// Override the Boss state-root directory.
+        #[arg(long)]
+        state_root: Option<PathBuf>,
+    },
+    /// Show the structured report submitted by a single review-batch member,
+    /// addressed by its report proposal id (`prp_…`) or member id (`rvm_…`).
+    ///
+    /// Read-only, via `WorkDb::open_read_only` (same read path as `review show`
+    /// and `review batches`). Works for partial batches (while sibling members
+    /// are still pending) and completed batches. With `--json`, emits the
+    /// stored report object verbatim.
+    Report {
+        /// Review-report proposal id (`prp_…`) or review-batch member id (`rvm_…`).
+        #[arg(value_name = "PROPOSAL_OR_MEMBER_ID")]
+        proposal_or_member_id: String,
         /// Override the Boss state-root directory.
         #[arg(long)]
         state_root: Option<PathBuf>,
@@ -90,6 +114,10 @@ pub(crate) enum ReviewAction {
         /// Maximum number of batches to return.
         #[arg(long, default_value_t = 25)]
         limit: u32,
+        /// Inline each reported member's structured review report under its
+        /// member entry (and include each member's `report` object in `--json`).
+        #[arg(long)]
+        reports: bool,
         /// Override the Boss state-root directory.
         #[arg(long)]
         state_root: Option<PathBuf>,
@@ -278,7 +306,12 @@ pub(crate) fn review_show(json: bool, state_root: Option<PathBuf>, work_item: St
 }
 
 /// `bossctl review batches <work-item>` — see [`ReviewAction::Batches`].
-pub(crate) fn review_batches(json: bool, state_root: Option<PathBuf>, work_item: String) -> Result<()> {
+pub(crate) fn review_batches(
+    json: bool,
+    state_root: Option<PathBuf>,
+    work_item: String,
+    include_reports: bool,
+) -> Result<()> {
     let db = super::open_state_db_read_only(state_root)?;
     let work_item = db
         .resolve_work_item_ref_strict(&work_item)
@@ -296,9 +329,7 @@ pub(crate) fn review_batches(json: bool, state_root: Option<PathBuf>, work_item:
         .context("reading review batches")?;
     let mut rendered = Vec::with_capacity(batches.len());
     for batch in &batches {
-        let members = db
-            .review_batch_members(&batch.id)
-            .with_context(|| format!("reading members for review batch {}", batch.id))?;
+        let members = load_batch_members(&db, &batch.id, include_reports)?;
         let verdict = batch_verdict(&db, batch);
         rendered.push((batch, members, verdict));
     }
@@ -342,17 +373,34 @@ pub(crate) fn review_batches(json: bool, state_root: Option<PathBuf>, work_item:
     Ok(())
 }
 
+/// `bossctl review report <proposal-id | member-id>` — see [`ReviewAction::Report`].
+pub(crate) fn review_report(json: bool, state_root: Option<PathBuf>, id: String) -> Result<()> {
+    let db = super::open_state_db_read_only(state_root)?;
+    let (proposal_id, member, loaded) = resolve_review_report(&db, &id)?;
+
+    if json {
+        println!("{}", serde_json::to_string(&loaded.raw)?);
+        return Ok(());
+    }
+
+    print_standalone_report(&proposal_id, member.as_ref(), &loaded.parsed);
+    Ok(())
+}
+
 /// `bossctl review live-batches` — see [`ReviewAction::LiveBatches`].
-pub(crate) fn review_live_batches(json: bool, state_root: Option<PathBuf>, limit: u32) -> Result<()> {
+pub(crate) fn review_live_batches(
+    json: bool,
+    state_root: Option<PathBuf>,
+    limit: u32,
+    include_reports: bool,
+) -> Result<()> {
     let db = super::open_state_db_read_only(state_root)?;
     let batches = db
         .list_live_review_batches(i64::from(limit))
         .context("reading live review batches")?;
     let mut rendered = Vec::with_capacity(batches.len());
     for batch in &batches {
-        let members = db
-            .review_batch_members(&batch.id)
-            .with_context(|| format!("reading members for review batch {}", batch.id))?;
+        let members = load_batch_members(&db, &batch.id, include_reports)?;
         let verdict = batch_verdict(&db, batch);
         rendered.push((batch, members, verdict));
     }
@@ -515,6 +563,106 @@ pub(crate) fn review_stats(
 /// verdict never looks like an absent one.
 type BatchVerdict = Result<Option<SupervisorVerdict>, String>;
 
+/// A review-batch member's stored report: both the verbatim `report` JSON
+/// value from `ReviewReportProposalPayload` (emitted unchanged under `--json`)
+/// and the typed `ReviewerReport` used for human formatting.
+struct LoadedMemberReport {
+    raw: serde_json::Value,
+    parsed: ReviewerReport,
+}
+
+/// The report a batch member submitted, if any. `Ok(None)` means the member
+/// has not submitted a report yet; `Err` carries why a linked report proposal
+/// could not be read or parsed, so an unreadable report never looks absent.
+type MemberReport = Result<Option<LoadedMemberReport>, String>;
+
+struct RenderedBatchMember {
+    member: ReviewBatchMember,
+    /// `None` when `--reports` was not requested; `Some(...)` when loaded.
+    report: Option<MemberReport>,
+}
+
+fn load_batch_members(
+    db: &boss_engine::work::WorkDb,
+    batch_id: &str,
+    include_reports: bool,
+) -> Result<Vec<RenderedBatchMember>> {
+    let members = db
+        .review_batch_members(batch_id)
+        .with_context(|| format!("reading members for review batch {batch_id}"))?;
+    Ok(members
+        .into_iter()
+        .map(|member| {
+            let report = include_reports.then(|| member_report(db, &member));
+            RenderedBatchMember { member, report }
+        })
+        .collect())
+}
+
+fn parse_member_report_proposal(proposal: &WorkerProposal) -> std::result::Result<LoadedMemberReport, String> {
+    if proposal.kind != ProposalKind::ReviewReport {
+        return Err(format!(
+            "proposal {} has kind {}, expected {}",
+            proposal.id,
+            proposal.kind,
+            ProposalKind::ReviewReport
+        ));
+    }
+    let payload: ReviewReportProposalPayload = serde_json::from_str(&proposal.payload_json)
+        .map_err(|err| format!("parsing report proposal {}: {err}", proposal.id))?;
+    let parsed: ReviewerReport = serde_json::from_value(payload.report.clone())
+        .map_err(|err| format!("parsing report proposal {}: {err}", proposal.id))?;
+    Ok(LoadedMemberReport {
+        raw: payload.report,
+        parsed,
+    })
+}
+
+fn load_member_report(
+    db: &boss_engine::work::WorkDb,
+    proposal_id: &str,
+) -> std::result::Result<LoadedMemberReport, String> {
+    let proposal = db
+        .get_worker_proposal(proposal_id)
+        .map_err(|err| format!("reading report proposal {proposal_id}: {err}"))?;
+    parse_member_report_proposal(&proposal)
+}
+
+fn member_report(db: &boss_engine::work::WorkDb, member: &ReviewBatchMember) -> MemberReport {
+    let Some(proposal_id) = member.report_proposal_id.as_deref() else {
+        return Ok(None);
+    };
+    load_member_report(db, proposal_id).map(Some)
+}
+
+fn resolve_review_report(
+    db: &boss_engine::work::WorkDb,
+    id: &str,
+) -> Result<(String, Option<ReviewBatchMember>, LoadedMemberReport)> {
+    if let Some(member) = db.review_batch_member(id).context("looking up review batch member")? {
+        let Some(proposal_id) = member.report_proposal_id.clone() else {
+            bail!(
+                "review batch member {} ({}, status={}) has not submitted a report yet",
+                member.id,
+                member.role,
+                member.status
+            );
+        };
+        let loaded = load_member_report(db, &proposal_id).map_err(|err| anyhow::anyhow!("{err}"))?;
+        return Ok((proposal_id, Some(member), loaded));
+    }
+
+    if let Some(proposal) = db.find_worker_proposal(id).context("looking up worker proposal")? {
+        let loaded = parse_member_report_proposal(&proposal).map_err(|err| anyhow::anyhow!("{err}"))?;
+        let member = db
+            .review_batch_member_for_report_proposal(&proposal.id)
+            .context("looking up review batch member for report proposal")?;
+        return Ok((proposal.id, member, loaded));
+    }
+
+    bail!("no review batch member or proposal found for id {id}");
+}
+
 fn batch_verdict(db: &boss_engine::work::WorkDb, batch: &ReviewBatch) -> BatchVerdict {
     let Some(proposal_id) = batch.final_verdict_proposal_id.as_deref() else {
         return Ok(None);
@@ -527,6 +675,128 @@ fn batch_verdict(db: &boss_engine::work::WorkDb, batch: &ReviewBatch) -> BatchVe
     serde_json::from_value(payload.verdict)
         .map(Some)
         .map_err(|err| format!("parsing verdict proposal {proposal_id}: {err}"))
+}
+
+fn confidence_label(confidence: &ReviewFindingConfidence) -> &'static str {
+    match confidence {
+        ReviewFindingConfidence::High => "high",
+        ReviewFindingConfidence::Medium => "medium",
+        ReviewFindingConfidence::Low => "low",
+    }
+}
+
+fn format_finding_location(file: &str, location: Option<&str>) -> String {
+    match location.map(str::trim).filter(|loc| !loc.is_empty()) {
+        Some(loc) => format!("{file}:{loc}"),
+        None => file.to_owned(),
+    }
+}
+
+fn format_string_list(items: &[String]) -> String {
+    if items.is_empty() {
+        "(none)".to_owned()
+    } else {
+        items.join(", ")
+    }
+}
+
+fn push_labeled_text(lines: &mut Vec<String>, indent: &str, label: &str, value: &str) {
+    let mut parts = value.lines();
+    match parts.next() {
+        Some(first) => {
+            lines.push(format!("{indent}{label} {first}"));
+            let pad = " ".repeat(label.len() + 1);
+            for rest in parts {
+                lines.push(format!("{indent}{pad}{rest}"));
+            }
+        }
+        None => lines.push(format!("{indent}{label} (none)")),
+    }
+}
+
+/// Human-readable lines for one member's [`ReviewerReport`]: summary, coverage
+/// (files inspected/omitted and limitations), and every finding with severity,
+/// file/location, title, and body fields.
+fn report_lines(report: &ReviewerReport, indent: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    push_labeled_text(&mut lines, indent, "summary:", &report.summary);
+    lines.push(format!("{indent}coverage:"));
+    lines.push(format!(
+        "{indent}  files inspected ({}): {}",
+        report.coverage.files_inspected.len(),
+        format_string_list(&report.coverage.files_inspected),
+    ));
+    lines.push(format!(
+        "{indent}  files omitted ({}): {}",
+        report.coverage.files_omitted.len(),
+        format_string_list(&report.coverage.files_omitted),
+    ));
+    if report.coverage.limitations.is_empty() {
+        lines.push(format!("{indent}  limitations (0): (none)"));
+    } else {
+        lines.push(format!(
+            "{indent}  limitations ({}):",
+            report.coverage.limitations.len()
+        ));
+        let item_indent = format!("{indent}    ");
+        for limitation in &report.coverage.limitations {
+            push_labeled_text(&mut lines, &item_indent, "-", limitation);
+        }
+    }
+    if report.findings.is_empty() {
+        lines.push(format!("{indent}findings (0): (none)"));
+    } else {
+        lines.push(format!("{indent}findings ({}):", report.findings.len()));
+        let detail_indent = format!("{indent}    ");
+        for finding in &report.findings {
+            let id_prefix = finding.id.as_deref().map(|id| format!("{id} ")).unwrap_or_default();
+            let loc = format_finding_location(&finding.file, finding.location.as_deref());
+            lines.push(format!(
+                "{indent}  - [{severity}/{category}, confidence={confidence}] {id_prefix}{loc} — {title}",
+                severity = finding.severity.as_str(),
+                category = finding.category.as_str(),
+                confidence = confidence_label(&finding.confidence),
+                title = finding.title,
+            ));
+            push_labeled_text(&mut lines, &detail_indent, "problem:      ", &finding.problem);
+            push_labeled_text(&mut lines, &detail_indent, "impact:       ", &finding.impact);
+            push_labeled_text(&mut lines, &detail_indent, "suggested fix:", &finding.suggested_fix);
+            push_labeled_text(&mut lines, &detail_indent, "evidence:     ", &finding.static_evidence);
+            if finding.needs_runtime_verification {
+                lines.push(format!("{detail_indent}runtime check: required"));
+            }
+        }
+    }
+    lines
+}
+
+fn print_standalone_report(proposal_id: &str, member: Option<&ReviewBatchMember>, report: &ReviewerReport) {
+    println!(
+        "report {proposal_id} (batch {}, {}, head {})",
+        report.batch_id, report.phase, report.target_sha
+    );
+    println!("  pr:      {}", report.pr_url);
+    if let Some(member) = member {
+        println!(
+            "  member:  {} [{}] attempt={} status={} model={}",
+            member.id, member.role, member.attempt, member.status, member.resolved_model
+        );
+    }
+    for line in report_lines(report, "  ") {
+        println!("{line}");
+    }
+}
+
+fn print_member_report(report: &MemberReport) {
+    match report {
+        Ok(Some(loaded)) => {
+            for line in report_lines(&loaded.parsed, "      ") {
+                println!("{line}");
+            }
+        }
+        Ok(None) => {}
+        Err(err) => println!("      (report unreadable: {err})"),
+    }
 }
 
 /// Human-readable lines for a consolidated verdict: each finding with its id
@@ -572,7 +842,7 @@ fn print_verdict(verdict: &BatchVerdict) {
     }
 }
 
-fn print_batch(batch: &ReviewBatch, members: &[ReviewBatchMember], verdict: &BatchVerdict, cycle_root: Option<&str>) {
+fn print_batch(batch: &ReviewBatch, members: &[RenderedBatchMember], verdict: &BatchVerdict, cycle_root: Option<&str>) {
     println!("batch {} [{}/{}]", batch.id, batch.phase, batch.status);
     if let Some(cycle_root) = cycle_root {
         println!("  cycle root:  {cycle_root}");
@@ -595,10 +865,12 @@ fn print_batch(batch: &ReviewBatch, members: &[ReviewBatchMember], verdict: &Bat
     );
     print_verdict(verdict);
     println!("  members:");
-    for member in members {
+    for entry in members {
+        let member = &entry.member;
         println!(
-            "    [{role}] attempt={attempt} status={status} driver={driver} model={model} effort={effort}",
+            "    [{role}] id={id} attempt={attempt} status={status} driver={driver} model={model} effort={effort}",
             role = member.role,
+            id = member.id,
             attempt = member.attempt,
             status = member.status,
             driver = member.requested_driver,
@@ -613,6 +885,9 @@ fn print_batch(batch: &ReviewBatch, members: &[ReviewBatchMember], verdict: &Bat
             terminal = member.terminal_at.as_deref().unwrap_or("(not yet)"),
             report = member.report_proposal_id.as_deref().unwrap_or("(none)"),
         );
+        if let Some(report) = &entry.report {
+            print_member_report(report);
+        }
     }
 }
 
@@ -624,7 +899,15 @@ fn batch_verdict_json(verdict: &BatchVerdict) -> serde_json::Value {
     }
 }
 
-fn batch_json(batch: &ReviewBatch, members: &[ReviewBatchMember], verdict: &BatchVerdict) -> serde_json::Value {
+fn member_report_json(report: &MemberReport) -> serde_json::Value {
+    match report {
+        Ok(Some(loaded)) => loaded.raw.clone(),
+        Ok(None) => serde_json::Value::Null,
+        Err(err) => serde_json::json!({ "unreadable": err }),
+    }
+}
+
+fn batch_json(batch: &ReviewBatch, members: &[RenderedBatchMember], verdict: &BatchVerdict) -> serde_json::Value {
     serde_json::json!({
         "id": batch.id,
         "cycle_root_id": batch.cycle_root_id,
@@ -644,8 +927,9 @@ fn batch_json(batch: &ReviewBatch, members: &[ReviewBatchMember], verdict: &Batc
     })
 }
 
-fn member_json(member: &ReviewBatchMember) -> serde_json::Value {
-    serde_json::json!({
+fn member_json(entry: &RenderedBatchMember) -> serde_json::Value {
+    let member = &entry.member;
+    let mut value = serde_json::json!({
         "id": member.id,
         "role": member.role,
         "attempt": member.attempt,
@@ -658,7 +942,11 @@ fn member_json(member: &ReviewBatchMember) -> serde_json::Value {
         "updated_at": member.updated_at,
         "terminal_at": member.terminal_at,
         "report_proposal_id": member.report_proposal_id,
-    })
+    });
+    if let (Some(report), Some(obj)) = (&entry.report, value.as_object_mut()) {
+        obj.insert("report".to_owned(), member_report_json(report));
+    }
+    value
 }
 
 /// Whether the head sha a review verdict was recorded against still matches
@@ -892,5 +1180,126 @@ mod tests {
     fn verdict_json_marks_non_informative_outcome() {
         let json = verdict_json_with_informative_flag(&verdict(REVIEW_GATE_OUTCOME_GAVE_UP));
         assert_eq!(json["informative"], serde_json::json!(false));
+    }
+
+    fn sample_report_value() -> serde_json::Value {
+        serde_json::json!({
+            "batch_id": "rvb_42",
+            "pr_url": "https://github.com/org/repo/pull/42",
+            "target_sha": "deadbeef",
+            "phase": "pre_merge",
+            "summary": "Found one bounds defect.\nSecond summary line.",
+            "coverage": {
+                "files_inspected": ["src/lib.rs", "src/review.rs"],
+                "files_omitted": ["generated/schema.rs"],
+                "limitations": ["Static inspection only; tests were not executed."]
+            },
+            "findings": [
+                {
+                    "id": "codex-1",
+                    "severity": "high",
+                    "category": "correctness",
+                    "confidence": "high",
+                    "file": "src/lib.rs",
+                    "location": "42",
+                    "title": "Off-by-one slice index",
+                    "problem": "Indexes items[len] instead of items[len - 1].",
+                    "impact": "Panics at runtime on non-empty input.",
+                    "suggested_fix": "Use items.last().",
+                    "static_evidence": "src/lib.rs line 42 calls items[items.len()].",
+                    "needs_runtime_verification": true
+                },
+                {
+                    "severity": "low",
+                    "category": "readability",
+                    "confidence": "medium",
+                    "file": "src/review.rs",
+                    "title": "Unused helper branch",
+                    "problem": "Dead match arm.",
+                    "impact": "Adds reader confusion.",
+                    "suggested_fix": "Remove dead branch.",
+                    "static_evidence": "src/review.rs match arm is unreachable.",
+                    "needs_runtime_verification": false
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn report_lines_render_summary_coverage_and_findings() {
+        let raw = sample_report_value();
+        let parsed: ReviewerReport = serde_json::from_value(raw).expect("valid report");
+        let rendered = report_lines(&parsed, "  ").join("\n");
+        assert!(rendered.contains("  summary: Found one bounds defect."), "{rendered}");
+        assert!(rendered.contains("           Second summary line."), "{rendered}");
+        assert!(
+            rendered.contains("    files inspected (2): src/lib.rs, src/review.rs"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("    files omitted (1): generated/schema.rs"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("      - Static inspection only; tests were not executed."),
+            "{rendered}"
+        );
+        assert!(
+            rendered
+                .contains("    - [high/correctness, confidence=high] codex-1 src/lib.rs:42 — Off-by-one slice index"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("      problem:       Indexes items[len] instead of items[len - 1]."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("      impact:        Panics at runtime on non-empty input."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("      suggested fix: Use items.last()."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("      evidence:      src/lib.rs line 42 calls items[items.len()]."),
+            "{rendered}"
+        );
+        assert!(rendered.contains("      runtime check: required"), "{rendered}");
+        assert!(
+            rendered.contains("    - [low/readability, confidence=medium] src/review.rs — Unused helper branch"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn report_lines_render_empty_findings_and_empty_coverage() {
+        let mut raw = sample_report_value();
+        raw["coverage"]["files_inspected"] = serde_json::json!([]);
+        raw["coverage"]["files_omitted"] = serde_json::json!([]);
+        raw["coverage"]["limitations"] = serde_json::json!([]);
+        raw["findings"] = serde_json::json!([]);
+        let parsed: ReviewerReport = serde_json::from_value(raw).expect("valid empty report");
+        let rendered = report_lines(&parsed, "  ").join("\n");
+        assert!(rendered.contains("    files inspected (0): (none)"), "{rendered}");
+        assert!(rendered.contains("    files omitted (0): (none)"), "{rendered}");
+        assert!(rendered.contains("    limitations (0): (none)"), "{rendered}");
+        assert!(rendered.contains("  findings (0): (none)"), "{rendered}");
+    }
+
+    #[test]
+    fn member_report_json_emits_verbatim_report_null_or_unreadable() {
+        let raw = sample_report_value();
+        let parsed: ReviewerReport = serde_json::from_value(raw.clone()).expect("valid report");
+        let loaded = LoadedMemberReport {
+            raw: raw.clone(),
+            parsed,
+        };
+        assert_eq!(member_report_json(&Ok(Some(loaded))), raw);
+        assert!(member_report_json(&Ok(None)).is_null());
+        assert_eq!(
+            member_report_json(&Err("corrupt report".to_owned()))["unreadable"],
+            "corrupt report"
+        );
     }
 }
