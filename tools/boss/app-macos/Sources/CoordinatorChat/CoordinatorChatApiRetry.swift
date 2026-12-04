@@ -13,7 +13,7 @@ extension CoordinatorChatModel {
     var apiRetryStatus: CoordinatorChatApiRetry? {
         guard isConnected else { return nil }
         switch connectionState.phase {
-        case .working, .waitingForPermission:
+        case .idle, .working, .waitingForPermission:
             return connectionState.apiRetry
         default:
             return nil

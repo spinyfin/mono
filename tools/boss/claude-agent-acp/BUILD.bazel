@@ -104,8 +104,14 @@ sh_test(
     name = "contract_test",
     size = "small",
     srcs = ["contract_test.sh"],
-    args = ["$(location :contract_binary)"],
-    data = [":contract_binary"],
+    args = [
+        "$(location :contract_binary)",
+        "$(location @claude_agent_acp_source//:src/v1/acp-agent.ts)",
+    ],
+    data = [
+        ":contract_binary",
+        "@claude_agent_acp_source//:src/v1/acp-agent.ts",
+    ],
 )
 
 # Adapter for the opt-in live coordinator chat tests. It is the pinned

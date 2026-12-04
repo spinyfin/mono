@@ -97,6 +97,6 @@ tests. Keep `LICENSE` in sync with upstream. Remove each maintained patch only
 once an upstream release provides the equivalent launch or retry contract.
 
 Existing live coordinator processes are adopted across engine restarts. They
-keep their loaded adapter until the session is reset. After updating Boss, the
-repo owner can use **Reset Coordinator…** to start the patched adapter; new
-coordinator sessions use it automatically.
+keep their loaded adapter until the session is reset. After updating Boss, choose
+**Reset Coordinator…** to start the patched adapter; new coordinator sessions use
+it automatically.

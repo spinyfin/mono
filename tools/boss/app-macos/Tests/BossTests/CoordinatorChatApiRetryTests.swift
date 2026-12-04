@@ -37,8 +37,8 @@ final class CoordinatorChatApiRetryTests: XCTestCase {
         XCTAssertNil(model.apiRetryStatus)
         XCTAssertEqual(model.streamingDisplay?.activeTail, "Recovered")
 
-        // Even an older state containing retry data cannot show it after a turn ends.
-        for phase in ["idle", "failed"] {
+        // Connection states outside a ready session hide retry data.
+        for phase in ["starting", "initializing", "failed"] {
             payload["api_retry"] = [
                 "attempt": 10, "max_retries": 10, "retry_delay_ms": 0, "message": "Timed out"
             ]
@@ -54,6 +54,23 @@ final class CoordinatorChatApiRetryTests: XCTestCase {
         )
         model.apply(CoordinatorChatTopicEvent(generation: "gen", update: .item(error)))
         XCTAssertTrue(model.transcriptItems.contains(error))
+    }
+
+    @MainActor
+    func testAutonomousRetryIsVisibleBeforeTurnOpens() throws {
+        let client = EngineClient(socketPath: "/tmp/unused-autonomous-retry.sock")
+        let model = CoordinatorChatModel()
+        let state = try XCTUnwrap(client.parseCoordinatorChatConnectionState([
+            "phase": ["phase": "idle"],
+            "api_retry": ["attempt": 1, "max_retries": 10, "retry_delay_ms": 0, "message": "Offline"]
+        ]))
+        model.apply(CoordinatorChatTopicEvent(generation: "gen", update: .state(state)))
+        XCTAssertEqual(model.apiRetryStatus?.title, "Retrying (1/10): Offline")
+        XCTAssertTrue(model.transcriptItems.isEmpty)
+        var recovered = state
+        recovered.apiRetry = nil
+        model.apply(CoordinatorChatTopicEvent(generation: "gen", update: .state(recovered)))
+        XCTAssertNil(model.apiRetryStatus)
     }
 
     @MainActor

@@ -19,14 +19,13 @@ impl ConversationReducer {
                     retry.get("maxRetries").and_then(Value::as_u64),
                     retry.get("retryDelayMs").and_then(Value::as_u64),
                 ) {
-                    if self.has_active_turn() {
-                        self.state.api_retry = Some(CoordinatorChatApiRetry {
-                            attempt,
-                            max_retries,
-                            retry_delay_ms,
-                            message,
-                        });
-                    }
+                    // Autonomous work can retry before its first output opens a turn.
+                    self.state.api_retry = Some(CoordinatorChatApiRetry {
+                        attempt,
+                        max_retries,
+                        retry_delay_ms,
+                        message,
+                    });
                 } else {
                     return false;
                 }

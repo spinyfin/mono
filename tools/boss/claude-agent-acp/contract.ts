@@ -1,5 +1,6 @@
 // Compiled against the same patched source/dependencies as the shipped adapter.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { NativeSubagentRuntime, type NativeSubagentSession } from "./native-subagents.js";
 import type { AcpSessionNotification } from "./acp-subagents.js";
 import { NATIVE_SUBAGENT_LAUNCH_MODE_CAPABILITY } from "./native-launch.js";
@@ -493,4 +494,16 @@ console.log("PASS: replay uses persisted launch input and keeps missing input un
   console.log(
     "PASS: API retries and errors emit standard session updates with structured metadata",
   );
+}
+
+// Check the patched production loop as well as the forwarding helper above.
+{
+  const patchedAgentSource = readFileSync(process.argv[2], "utf8");
+  assert.match(patchedAgentSource, /import \{ forwardApiRetry \} from "\.\.\/api-retry\.js"/);
+  assert.match(
+    patchedAgentSource,
+    /if \(reported\) await reported;\s*\/\/[^\n]*\n\s*if \(await forwardApiRetry\(\s*params\.sessionId, message,\s*\(notification\) => this\.client\.sessionUpdate\(notification\),\s*\)\) continue;\s*switch \(message\.type\)/,
+    "the SDK loop must forward retries immediately after reporting, before filters and dispatch",
+  );
+  console.log("PASS: patched SDK message loop forwards API retries before filtering and dispatch");
 }

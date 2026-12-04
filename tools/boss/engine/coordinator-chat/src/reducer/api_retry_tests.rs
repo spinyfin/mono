@@ -130,7 +130,12 @@ fn completion_cancel_and_rpc_failure_clear_retry_but_preserve_terminal_error() {
             )));
         }
         retry(&mut reducer, 11);
-        assert!(reducer.state().api_retry.is_none(), "late retries cannot reopen a turn");
+        if matches!(reducer.state().phase, CoordinatorChatConnectionPhase::Failed { .. }) {
+            assert!(reducer.state().api_retry.is_none());
+        } else {
+            assert_eq!(reducer.state().api_retry.as_ref().unwrap().attempt, 11);
+        }
+        assert!(!reducer.has_active_turn(), "session status must not reopen a turn");
     }
 }
 
@@ -154,4 +159,25 @@ fn terminal_api_error_is_a_transcript_error_not_assistant_text() {
         matches!(&reducer.items()[0].kind, CoordinatorChatItemKind::Notice(notice)
         if notice.notice_kind == CoordinatorChatNoticeKind::Error && notice.text == "Retries exhausted")
     );
+}
+
+#[test]
+fn autonomous_retry_is_session_status_until_first_progress() {
+    let mut reducer = ConversationReducer::new(CredentialRedactor::none());
+    let delta = retry(&mut reducer, 1);
+    assert!(delta.state_changed);
+    assert!(!reducer.has_active_turn());
+    assert!(reducer.items().is_empty());
+    retry(&mut reducer, 2);
+    assert_eq!(reducer.state().api_retry.as_ref().unwrap().attempt, 2);
+    apply(
+        &mut reducer,
+        Direction::FromAgent,
+        json!({
+            "jsonrpc":"2.0", "method":"session/update", "params":{"sessionId":"root", "update":{
+                "sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"Recovered"}
+            }}
+        }),
+    );
+    assert!(reducer.state().api_retry.is_none());
 }
