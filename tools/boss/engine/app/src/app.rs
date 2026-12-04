@@ -905,6 +905,9 @@ struct ServerState {
     transcript_path_cache: Arc<boss_engine_runtime::live_status_loop::TranscriptPathCache>,
     #[builder(default = Arc::new(boss_engine_completion::agy_background_task::BackgroundTaskScanCache::new()))]
     agy_background_tasks: Arc<boss_engine_completion::agy_background_task::BackgroundTaskScanCache>,
+    /// Shared by periodic and on-demand liveness reconciliation.
+    #[builder(default)]
+    hung_workers: std::sync::Mutex<broadcasts::HungWorkerSnapshot>,
     /// Incremental transcript tails and cumulative raw usage per execution.
     /// The dispatcher snapshots these counters to `work_runs` before any
     /// completion gate, preserving spend for runs that become orphaned.

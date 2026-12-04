@@ -241,6 +241,7 @@ extension ChatViewModel {
         case .workItemRefused(let id, let code, let message, let suggestedAction, let requestId):
             handleWorkItemRefused(id: id, code: code, message: message, suggestedAction: suggestedAction, requestId: requestId)
         case .workError(let message, let requestId):
+            if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
             if let requestId, reviewGuideOpenRequests.remove(requestId) != nil {
                 appendSystemMessage("Review guide open: \(message)")
                 return
@@ -386,6 +387,7 @@ extension ChatViewModel {
             if affected.isEmpty { handle(.error(message: message)); return }
             for id in affected { bounceBackAdmissionCheck(taskID: id, message: message) }
         case .error(let message, let requestId):
+            if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
@@ -400,9 +402,10 @@ extension ChatViewModel {
             }
             if handleCoordinatorResetError(message) { return }
             workErrorMessage = message
-        case .workerLiveStatesList(let states, let doingSections, let queuedDispatch):
+        case .workerLiveStatesList(let states, let doingSections, let queuedDispatch, let requestID):
             guard WorkerLiveState.hasUniqueIds(states) else { return }
             liveWorkerStates.update(states: states)
+            liveWorkerStates.finishCheck(requestID: requestID)
             if doingSectionsByID != doingSections {
                 cachedSectionsByColumn[.doing] = nil
                 doingSectionsByID = doingSections

@@ -67,6 +67,9 @@ struct WorkCardStatus: Equatable, Identifiable {
     var tone: Tone
     let symbol: String
     var summary: String
+    var popoverTitle: String? = nil
+    var workerRunID: String? = nil
+    var workerCheck: LiveWorkerStateStore.CheckState? = nil
     var position: Int? = nil
     var detail: String = ""
     var link: URL? = nil
@@ -338,15 +341,19 @@ struct WorkCardStatus: Equatable, Identifiable {
         guard live.activity != .terminated else {
             return Self(id: .worker, tone: .neutral, symbol: "person.crop.circle", summary: "Worker: none running")
         }
-        let needsAttention = live.activity == .errored || live.activity == .waitingForInput
-            || live.activity == .waitOverdue || live.hungSince != nil || live.tmuxHosted == false
+        let needsAttention = live.needsAttention
         let activity = AgentActivityState(runtime: nil, liveState: live).tooltip
         let progress = live.recoveryStatus ?? live.liveStatus ?? live.currentTool
         let identity = "\(live.displayName) · \(live.model)"
-        return Self(id: .worker, tone: needsAttention ? (live.recoveryStatus == nil ? .attention : .pending) : .progress,
+        var result = Self(id: .worker, tone: needsAttention ? (live.recoveryStatus == nil ? .attention : .pending) : .progress,
                     symbol: "person.crop.circle.fill",
                     summary: "Worker: \(identity) — \(activity)" + (progress.map { " · \($0)" } ?? ""),
                     detail: "\(identity)\n\(activity)" + (progress.map { "\n\($0)" } ?? ""))
+        result.popoverTitle = live.hungSince != nil ? "Worker hung"
+            : needsAttention ? "Worker needs attention" : "Worker " + live.activity.label.lowercased()
+        result.workerRunID = live.runId
+        result.workerCheck = needsAttention ? context.workerCheck : nil
+        return result
     }
 
     private static func revision(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> Self {

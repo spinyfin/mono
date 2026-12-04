@@ -352,6 +352,20 @@ The periodic attention reconciler is not a substitute: a snapshot can publish
 a warning between two healthy sweep observations, so its sweep-to-sweep comparison
 need not see the transition. Healthy timestamp-only updates remain deduplicated.
 
+Clicking an attention-state Worker icon sends `recheck_worker_liveness` for
+that execution. The engine reuses process/session death corroboration, declared
+wait reconciliation, and the snapshot's hang classifier against current driver
+progress. The app shows “Checking…” until the correlated reply arrives; unrelated
+pushes do not finish the check. A failed or disconnected check leaves the last
+verdict visible with an inline error until recovery or feed reconnection. Both
+the recheck and the timer reconcile persisted hung attention through the same
+liveness pass. The click itself and pane repaint timestamps are never evidence
+of recovery. Normal progress pushes still clear warnings without a click.
+Transcript output clears a warning only when driver ingress recognizes it as
+semantic progress (for example model output or a completed tool); arbitrary
+transcript text is not a liveness signal. Hook-only drivers do not expose every
+model token, so visible streaming text alone need not clear their warning.
+
 With fresh tool progress the two-hour classifier is healthy; a blocking or
 yielded command is protected even with an old checkpoint. The idle-park sweep
 uses the same reducer's `Working` turn state and defers while it is mid-turn.

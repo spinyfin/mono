@@ -10,7 +10,54 @@
 use super::*;
 use boss_engine_storage_values::attention_kinds::HUNG_WORKER_ATTENTION_KIND;
 
+pub(super) type HungWorkerSnapshot = std::collections::HashMap<String, (String, Option<String>)>;
+
 impl ServerState {
+    /// One liveness pass for both the timer and explicit rechecks. The shared
+    /// snapshot keeps persisted attention transitions consistent across callers.
+    pub(super) async fn refresh_worker_liveness(self: &Arc<Self>) -> Result<bool, tokio::task::JoinError> {
+        let server = Arc::clone(self);
+        let hung_result = tokio::task::spawn_blocking(move || {
+            let mut previous = match server.hung_workers.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    tracing::warn!("hung worker snapshot mutex was poisoned; resetting snapshot");
+                    let mut guard = poisoned.into_inner();
+                    guard.clear();
+                    server.hung_workers.clear_poison();
+                    guard
+                }
+            };
+            server.refresh_hung_workers(&mut previous)
+        })
+        .await;
+        self.sweep_waits_and_combine_liveness(hung_result).await
+    }
+
+    pub(super) async fn sweep_waits_and_combine_liveness(
+        self: &Arc<Self>,
+        hung_result: Result<bool, tokio::task::JoinError>,
+    ) -> Result<bool, tokio::task::JoinError> {
+        let wait_changed = boss_engine_runtime::awaiting_input_status::sweep_declared_waits(
+            &self.live_worker_states,
+            &self.work_db,
+            &self.publisher,
+            &self.live_status_manager,
+            boss_engine_utils::epoch_time::now_epoch_secs(),
+        )
+        .await;
+        match hung_result {
+            Ok(hung_changed) => Ok(hung_changed || !wait_changed.is_empty()),
+            Err(error) => {
+                tracing::warn!(%error, "hung worker refresh task failed; declared-wait sweep still ran");
+                if !wait_changed.is_empty() {
+                    self.broadcast_live_worker_states().await;
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Reconcile warning transitions without changing execution or tool state.
     pub(super) fn refresh_hung_workers(
         &self,
@@ -186,7 +233,7 @@ impl ServerState {
     /// Recompute which runs have a live `agy` background task and publish the
     /// verdicts for [`Self::live_worker_states_snapshot`]. Blocking: it reads
     /// SQLite and transcript files, so callers run it off the async runtime.
-    fn refresh_background_task_verdicts(&self) -> Vec<boss_protocol::LiveWorkerState> {
+    pub(super) fn refresh_background_task_verdicts(&self) -> Vec<boss_protocol::LiveWorkerState> {
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let mut live = std::collections::HashSet::new();
         let states = self.build_live_worker_states(|run_id| {

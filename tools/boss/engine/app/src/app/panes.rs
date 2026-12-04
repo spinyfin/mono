@@ -216,6 +216,33 @@ pub(super) async fn handle_interrupt_worker_pane(ctx: Dispatch, req: FrontendReq
     }
 }
 
+/// Use the same process corroboration, wait reducer and hang classifier as
+/// automatic refreshes. A click is never itself evidence of recovery.
+pub(super) async fn handle_recheck_worker_liveness(ctx: Dispatch, req: FrontendRequest) {
+    let Dispatch {
+        server_state,
+        sink,
+        request_id,
+        ..
+    } = ctx;
+    let FrontendRequest::RecheckWorkerLiveness { run_id } = req else {
+        unreachable!()
+    };
+    server_state.worker_can_refresh(&run_id).await;
+    if let Err(error) = server_state.refresh_worker_liveness().await {
+        send_response(
+            &sink,
+            &request_id,
+            FrontendEvent::WorkError {
+                message: format!("Could not re-check worker: {error}"),
+            },
+        );
+        return;
+    }
+    send_response(&sink, &request_id, server_state.live_worker_board_snapshot());
+    server_state.broadcast_live_worker_states().await;
+}
+
 pub(super) async fn handle_list_worker_live_states(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,

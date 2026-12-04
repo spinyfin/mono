@@ -2013,6 +2013,11 @@ pub enum FrontendRequest {
         run_id: String,
     },
 
+    /// Re-evaluate current pane/driver liveness and return a fresh worker snapshot.
+    RecheckWorkerLiveness {
+        run_id: String,
+    },
+
     /// Append an effort-level escalation event (design §Q5, PR
     /// #370 follow-up). Wire surface used by the sibling
     /// escalation-handler task; this task ships the row format and
@@ -2983,14 +2988,4 @@ mod topic_event_payload;
 pub use topic_event_payload::{PaneCaptureState, TopicEventPayload};
 
 #[cfg(test)]
-mod coordinator_reset_tests;
-#[cfg(test)]
-mod editorial_controls_tests;
-#[cfg(test)]
-mod feature_flags_wire_tests;
-#[cfg(test)]
-mod frontend_event_wire_tests;
-#[cfg(test)]
-mod sorted_request_variants_test;
-#[cfg(test)]
-mod topic_and_envelope_tests;
+mod tests;

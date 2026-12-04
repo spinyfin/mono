@@ -27,6 +27,7 @@ final class WorkCardRenderState: ObservableObject {
     @Published private(set) var value: WorkCardRenderValue?
     private var subscription: AnyCancellable?
     private var lastLiveState: WorkerLiveState?
+    private var lastWorkerCheck: LiveWorkerStateStore.CheckState?
     private var lastReviewers: [WorkerLiveState] = []
     private var style: KanbanBoardStyle
 
@@ -53,7 +54,9 @@ final class WorkCardRenderState: ObservableObject {
         let live = column == .doing ? model.workerLiveState(forTaskID: id) : nil
         let reviewers = (column == .doing || column == .review)
             ? WorkBoardSectionItemsView.reviewWorkers(for: task, index: model.presentationUpdates.reviewersByPR) : []
-        if liveOnly && live == lastLiveState && reviewers == lastReviewers { return }
+        let check = live.flatMap { model.liveWorkerStates.checksByRunID[$0.runId] }
+        if liveOnly && live == lastLiveState && reviewers == lastReviewers && check == lastWorkerCheck { return }
+        lastWorkerCheck = check
         lastLiveState = live
         lastReviewers = reviewers
         let snapshot = model.workCardSnapshot(

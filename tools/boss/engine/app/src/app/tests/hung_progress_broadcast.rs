@@ -173,3 +173,126 @@ async fn model_output_publishes_recovery_without_changing_activity() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn recheck_rpc_keeps_a_silent_warning_and_clears_it_after_progress() {
+    let (state, _dir) = test_server_state();
+    let (execution, item) = spawned_worker_for_item(&state);
+    // Production spawn binds the slot to its owner; attention reconciliation
+    // needs that binding as well as the execution's registry entry.
+    state.live_worker_states.register_spawn(
+        SLOT,
+        &execution,
+        "claude-opus-4-7",
+        4242,
+        Some(boss_protocol::WorkItemBinding {
+            work_item_id: item.clone(),
+            work_item_name: "worker recheck".into(),
+            execution_id: execution.clone(),
+        }),
+    );
+    state
+        .live_worker_states
+        .set_progress_fidelity(SLOT, ProgressFidelity::Rich);
+    state.live_worker_states.seed_semantic_progress(
+        SLOT,
+        &boss_engine_live_worker_state::semantic_progress::SemanticProgressCheckpoint {
+            progress_at: boss_engine_live_worker_state::iso8601_utc(1000),
+            tool_condition: SemanticToolCondition::Idle,
+            turn_condition: SemanticTurnCondition::InTurn,
+        },
+    );
+    for recovered in [false, true] {
+        if recovered {
+            // Recheck reads current driver evidence even before a broadcast.
+            state
+                .live_worker_states
+                .apply_event(SLOT, &WorkerEvent::ModelProgress { session_id: "s".into() });
+        }
+        let sink = make_session_sink();
+        let ctx = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(Arc::new(state.work_db.query_connection().unwrap()))
+            .sink(sink.clone())
+            .session_id("recheck-test")
+            .request_id("recheck")
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        dispatch::dispatch_request(
+            ctx,
+            FrontendRequest::RecheckWorkerLiveness {
+                run_id: execution.clone(),
+            },
+            false,
+        )
+        .await;
+        let fresh = next_worker(&sink).await;
+        assert_eq!(fresh.hung_since.is_none(), recovered);
+        assert_eq!(fresh.activity, boss_protocol::WorkerActivity::Working);
+        let open = state
+            .work_db
+            .list_open_attention_items_of_kind(boss_engine_storage_values::attention_kinds::HUNG_WORKER_ATTENTION_KIND)
+            .unwrap();
+        assert_eq!(
+            open.iter()
+                .any(|attention| attention.work_item_id.as_deref() == Some(&item)),
+            !recovered
+        );
+        // The timer shares the recheck's transition history, so recovery does
+        // not re-open the warning or require another tick to resolve it.
+        assert!(!state.refresh_worker_liveness().await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn refresh_worker_liveness_recovers_from_poisoned_hung_mutex() {
+    let (state, _dir) = test_server_state();
+    let _execution = spawned_worker(&state);
+    let poisoned_state = Arc::clone(&state);
+    let _ = std::thread::spawn(move || {
+        let mut guard = poisoned_state.hung_workers.lock().unwrap();
+        guard.insert("stale-run".into(), ("stale-item".into(), None));
+        panic!("simulate panic while holding hung_workers mutex");
+    })
+    .join();
+    assert!(state.hung_workers.is_poisoned());
+
+    state
+        .refresh_worker_liveness()
+        .await
+        .expect("poisoned hung_workers mutex should recover without panicking");
+    assert!(!state.hung_workers.is_poisoned());
+    assert!(
+        !state.hung_workers.lock().unwrap().contains_key("stale-run"),
+        "poison recovery should clear stale snapshot entries before reconciling"
+    );
+}
+
+#[tokio::test]
+async fn liveness_pass_still_sweeps_declared_waits_when_hung_refresh_fails() {
+    let (state, _dir) = test_server_state();
+    let execution = spawned_worker(&state);
+    state.live_worker_states.apply_event(
+        SLOT,
+        &WorkerEvent::Stop {
+            session_id: "s".into(),
+            stop_hook_active: false,
+            stop_reason: boss_protocol::StopReason::AwaitingInput,
+        },
+    );
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    state
+        .wait_registry
+        .declare(&execution, "build".into(), None, 60, now - 120)
+        .unwrap();
+
+    let hung_err: Result<bool, tokio::task::JoinError> =
+        tokio::task::spawn_blocking(|| -> bool { panic!("simulated hung refresh failure") }).await;
+    assert!(hung_err.is_err());
+
+    let result = state.sweep_waits_and_combine_liveness(hung_err).await;
+    assert!(result.is_err());
+    let live = state.live_worker_states.get(SLOT).unwrap();
+    assert_eq!(live.activity, boss_protocol::WorkerActivity::WaitOverdue);
+}

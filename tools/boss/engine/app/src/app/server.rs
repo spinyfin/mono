@@ -2615,7 +2615,6 @@ async fn serve_scoped(
         let server_clone = Arc::clone(&server_state);
         boss_task_scope::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(10));
-            let mut hung_workers = std::collections::HashMap::new();
             loop {
                 interval.tick().await;
                 let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -2652,37 +2651,14 @@ async fn serve_scoped(
                          (last_event_at aged out — events stream silent after at least one hook)",
                     );
                 }
-                // The sweep reads SQLite and transcript files, so keep it off the
-                // async runtime threads.
-                let hung_changed = {
-                    let server = Arc::clone(&server_clone);
-                    let previous = std::mem::take(&mut hung_workers);
-                    match tokio::task::spawn_blocking(move || {
-                        let mut previous = previous;
-                        let changed = server.refresh_hung_workers(&mut previous);
-                        (changed, previous)
-                    })
-                    .await
-                    {
-                        Ok((changed, previous)) => {
-                            hung_workers = previous;
-                            changed
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "hung-worker sweep did not complete");
-                            false
-                        }
+                let liveness_changed = match server_clone.refresh_worker_liveness().await {
+                    Ok(changed) => changed,
+                    Err(error) => {
+                        tracing::warn!(%error, "worker liveness sweep did not complete");
+                        false
                     }
                 };
-                let wait_changed = boss_engine_runtime::awaiting_input_status::sweep_declared_waits(
-                    &live_worker_states,
-                    &server_clone.work_db,
-                    &server_clone.publisher,
-                    &server_clone.live_status_manager,
-                    now,
-                )
-                .await;
-                if !stalled.is_empty() || !downgraded.is_empty() || hung_changed || !wait_changed.is_empty() {
+                if !stalled.is_empty() || !downgraded.is_empty() || liveness_changed {
                     server_clone.broadcast_live_worker_states().await;
                 }
             }
