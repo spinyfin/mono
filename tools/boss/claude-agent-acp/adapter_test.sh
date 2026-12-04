@@ -12,4 +12,5 @@ response="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params
 [[ "${response}" == *'"version":"0.110.0-boss.2"'* ]]
 [[ "${response}" == *'"protocolVersion":1'* ]]
 [[ "${response}" == *'"nativeSubagentLaunchMode"'* ]]
+[[ "${response}" == *'"sessionContextLimit"'* ]]
 echo 'PASS: standalone adapter version, installed CLI override and ACP initialize'

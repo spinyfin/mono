@@ -285,6 +285,63 @@ final class CoordinatorChatComposerTests: XCTestCase {
         }
     }
 
+    func testClaudeAdapterVerifiedAutoCompactAndRawWindowLimits() {
+        for agent in ["@agentclientprotocol/claude-agent-acp", "claude-agent-acp"] {
+            // Verified auto-compaction threshold renders "used of limit".
+            let autoCompact = CoordinatorChatUsage(
+                size: 367_000,
+                used: 161_000,
+                limitKind: .autoCompact,
+                costAmount: 0.14,
+                costCurrency: "USD",
+                model: "claude-opus-4-6"
+            )
+            let compactSummary = summary(.working, usage: autoCompact, agentName: agent)
+            XCTAssertEqual(compactSummary.contextLabel, "Context 44% · 161k of 367k")
+            XCTAssertFalse(compactSummary.isRawContextWindow)
+            XCTAssertEqual(compactSummary.contextFraction ?? 0, 161_000.0 / 367_000.0, accuracy: 0.0001)
+
+            // Raw context window fallback labels the denominator explicitly as "window".
+            let rawWindow = CoordinatorChatUsage(
+                size: 1_000_000,
+                used: 161_000,
+                limitKind: .contextWindow,
+                costAmount: nil,
+                costCurrency: nil,
+                model: "claude-opus-4-6"
+            )
+            let windowSummary = summary(.working, usage: rawWindow, agentName: agent)
+            XCTAssertEqual(windowSummary.contextLabel, "Context 16% · 161k of 1M window")
+            XCTAssertTrue(windowSummary.isRawContextWindow)
+            XCTAssertEqual(windowSummary.contextFraction ?? 0, 0.161, accuracy: 0.0001)
+
+            // Unreported limit (size == 0) or unrecognized future limitKind stays unreported.
+            let unreported = CoordinatorChatUsage(
+                size: 0,
+                used: 161_000,
+                limitKind: nil,
+                costAmount: nil,
+                costCurrency: nil,
+                model: "claude-opus-4-6"
+            )
+            let unreportedSummary = summary(.working, usage: unreported, agentName: agent)
+            XCTAssertEqual(unreportedSummary.contextLabel, "Context 161k used · effective limit not reported")
+            XCTAssertNil(unreportedSummary.contextFraction)
+
+            let unknownKind = CoordinatorChatUsage(
+                size: 500_000,
+                used: 161_000,
+                limitKind: .unknown,
+                costAmount: nil,
+                costCurrency: nil,
+                model: "claude-opus-4-6"
+            )
+            let unknownSummary = summary(.working, usage: unknownKind, agentName: agent)
+            XCTAssertEqual(unknownSummary.contextLabel, "Context 161k used · effective limit not reported")
+            XCTAssertNil(unknownSummary.contextFraction)
+        }
+    }
+
     func testCompactTokenFormatting() {
         XCTAssertEqual(CoordinatorChatStatusSummary.compactTokens(0), "0")
         XCTAssertEqual(CoordinatorChatStatusSummary.compactTokens(999), "999")

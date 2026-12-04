@@ -36,6 +36,40 @@ enum BossCoordinatorChatCapture {
 
     private static var window: NSWindow?
 
+    private static func fixtureUsage() -> CoordinatorChatUsage {
+        let arg = CommandLine.arguments.first { $0.hasPrefix("--capture-context-limit=") }
+            .map { String($0.dropFirst("--capture-context-limit=".count)) }
+        switch arg {
+        case "window":
+            return CoordinatorChatUsage(
+                size: 1_000_000,
+                used: 161_042,
+                limitKind: .contextWindow,
+                costAmount: 0.14,
+                costCurrency: "USD",
+                model: "claude-opus-4-6"
+            )
+        case "unreported":
+            return CoordinatorChatUsage(
+                size: 0,
+                used: 161_042,
+                limitKind: nil,
+                costAmount: 0.14,
+                costCurrency: "USD",
+                model: "claude-opus-4-6"
+            )
+        default:
+            return CoordinatorChatUsage(
+                size: 367_000,
+                used: 161_042,
+                limitKind: .autoCompact,
+                costAmount: 0.14,
+                costCurrency: "USD",
+                model: "claude-opus-4-6"
+            )
+        }
+    }
+
     static func start(path: String, scenario: Scenario) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let model = CoordinatorChatModel()
@@ -94,17 +128,11 @@ enum BossCoordinatorChatCapture {
                     supportsAsyncTasks: true,
                     supportsBackgroundSubagents: true,
                     agentName: "claude-agent-acp",
-                    agentVersion: "0.110.0",
+                    agentVersion: "0.110.0-boss.2",
                     mode: "auto",
                     model: "claude-opus-4-6",
                     sessionId: "fixture-session-1",
-                    usage: CoordinatorChatUsage(
-                        size: 200_000,
-                        used: 42_602,
-                        costAmount: 0.14,
-                        costCurrency: "USD",
-                        model: "claude-opus-4-6"
-                    )
+                    usage: fixtureUsage()
                 ),
                 inProgress: CoordinatorChatInProgressMessage(
                     itemId: "msg-38",

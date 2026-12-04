@@ -2,7 +2,8 @@
 
 Boss ships `0.110.0-boss.2`, a maintained patch of upstream
 `agentclientprotocol/claude-agent-acp` v0.110.0. Boss maintains this patch
-to expose authoritative native subagent launch modes and API retry activity.
+to expose authoritative native subagent launch modes, API retry activity, and
+verified session context limits; see the contracts below.
 `MODULE.bazel` pins the source archive
 and Bun 1.4.5 with SHA-256 digests. `repositories.bzl` applies
 `native-launch.patch` and `api-retry.patch`, and downloads runtime dependencies using the exact URLs,
@@ -70,6 +71,36 @@ and shows it below the conversation while a turn is open. Normal message,
 thought, or tool activity clears it, as does turn completion or cancellation.
 A legacy API error without retry fields becomes an error notice in the transcript;
 terminal prompt RPC errors retain their existing error notice and turn boundary.
+
+## Session context limit contract
+
+For AIR clients, the `initialize` response advertises `sessionContextLimit`
+under `_meta.jetbrains.air.capabilities`. Clients use this capability together
+with `_meta["_claude/contextLimit"]` on `usage_update` notifications to
+distinguish runtime-reported session limits from stock `0.110.0`'s unverified
+`size` field (which seeds a hardcoded `1_000_000` default and overwrites
+`getContextUsage` with `result.modelUsage.contextWindow`).
+
+The patched adapter never seeds `size` from a constant or model-name cache. It
+reads `query.getContextUsage({ detail: "summary" })` in the background at
+session start, on model switches, on settings reloads, after local slash
+commands, and at turn boundaries:
+
+- When `isAutoCompactEnabled` is not `false` and `autoCompactThreshold` is a
+  positive number, `usage_update.size` reports `autoCompactThreshold` (the
+  token count where automatic compaction fires) and
+  `_meta["_claude/contextLimit"]` carries `{ "kind": "auto_compact", "window": <rawMaxTokens> }`.
+- When auto-compaction is disabled (`isAutoCompactEnabled === false`) or the
+  CLI omits `autoCompactThreshold` while reporting a positive `rawMaxTokens`
+  (or when `result.modelUsage.contextWindow` arrives before `getContextUsage`
+  settles), `usage_update.size` reports that window and
+  `_meta["_claude/contextLimit"]` carries `{ "kind": "context_window" }`.
+  `result.modelUsage.contextWindow` never overwrites a limit learned from
+  `getContextUsage`.
+- Before any runtime source reports a positive limit for the current model (or
+  if a post-switch read fails), `usage_update.size` is `0` and
+  `_meta["_claude/contextLimit"]` is omitted.
+
 
 ## Validation and maintenance
 
