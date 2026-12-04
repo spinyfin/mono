@@ -373,8 +373,9 @@ struct WorkCardStatus: Equatable, Identifiable {
                     symbol: "person.crop.circle.fill",
                     summary: "Worker: \(live.displayName)",
                     detail: detailLines.joined(separator: "\n"))
-        result.popoverTitle = live.hungSince != nil ? "Worker hung"
+        let workerStatus = live.hungSince != nil ? "Worker hung"
             : needsAttention ? "Worker needs attention" : "Worker " + live.activity.label.lowercased()
+        result.popoverTitle = "\(live.displayName) — \(workerStatus)"
         result.workerRunID = live.runId
         result.workerCheck = needsAttention ? context.workerCheck : nil
         return result

@@ -250,6 +250,8 @@ final class WorkCardStatusTests: XCTestCase {
             XCTAssertEqual(worker.tone, tone)
             if activity != .terminated {
                 XCTAssertEqual(worker.summary, "Worker: Spock")
+                XCTAssertTrue(worker.popoverTitle?.hasPrefix("Spock — Worker ") == true)
+                XCTAssertEqual(worker.workerRunID, "worker")
                 XCTAssertTrue(worker.detail.contains("gpt-6"))
                 XCTAssertTrue(worker.detail.contains("Running tests"))
             }
