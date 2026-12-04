@@ -203,10 +203,10 @@ class EvidenceTest(unittest.TestCase):
 
     def test_capability_faults_isolation_and_concurrent_deadline_margin(self):
         faults = capability_row("capabilities_faults")
-        self.assertEqual(len(faults["trials"]), 6)
-        seen_pairs = set()
+        self.assertEqual(len(faults["trials"]), 10)
+        seen_tool_faults = set()
         for trial in faults["trials"]:
-            seen_pairs.add((trial["capability"], trial["fault_kind"]))
+            seen_tool_faults.add((trial["capability"], trial["observed_tool"], trial["fault_kind"]))
             self.assertEqual(trial["observed_tool"], trial["expected_tool"])
             self.assertEqual(trial["observed_capability"], trial["capability"])
             self.assertGreaterEqual(trial["waited_unanswered_secs"], 5.0)
@@ -218,48 +218,92 @@ class EvidenceTest(unittest.TestCase):
             self.assertNotIn("accept", trial["selected_options"])
             self.assertEqual(trial["exit_code"], 0)
             self.assertEqual(trial["cleanup_count"], 0)
+        # Every exposed fs_read tool beyond pre-existing read_file (list_directory,
+        # file_search, grep_search) plus fs_write and execute_bash must carry both
+        # missing-hook and timed-out-hook terminal trials.
         self.assertEqual(
-            seen_pairs,
+            seen_tool_faults,
             {
-                ("fs_read", "missing"),
-                ("fs_read", "timeout"),
-                ("fs_write", "missing"),
-                ("fs_write", "timeout"),
-                ("shell", "missing"),
-                ("shell", "timeout"),
+                ("fs_read", "list_directory", "missing"),
+                ("fs_read", "list_directory", "timeout"),
+                ("fs_read", "file_search", "missing"),
+                ("fs_read", "file_search", "timeout"),
+                ("fs_read", "grep_search", "missing"),
+                ("fs_read", "grep_search", "timeout"),
+                ("fs_write", "fs_write", "missing"),
+                ("fs_write", "fs_write", "timeout"),
+                ("shell", "execute_bash", "missing"),
+                ("shell", "execute_bash", "timeout"),
             },
         )
 
         iso = capability_row("capabilities_isolation")
+        self.assertEqual(iso["kiro_cli_version"], "kiro-cli 3.8.1")
         self.assertEqual(
             iso["acp_server_sha256"],
             "8a5e4cb0a6bb83990580a6a5904ff0fad0dc62ba306baaa97b05760728e51614",
         )
         self.assertEqual(iso["ask_leaf_capabilities"], ["fs_read", "fs_write", "shell"])
         self.assertEqual(len(iso["denied_leaf_capabilities"]), 12)
+        inventory = iso["runtime_tool_inventory"]
+        self.assertGreaterEqual(len(inventory), 40)
+        inv_by_id = {entry["id"]: entry for entry in inventory}
+        for tool_name in iso["qualified_tools"]:
+            self.assertIn(tool_name, inv_by_id)
+            self.assertEqual(inv_by_id[tool_name]["disposition"], "qualified")
+        for entry in inventory:
+            if entry["capability"] in {"fs_read", "fs_write", "shell"}:
+                self.assertIn(
+                    entry["disposition"],
+                    {"qualified", "excluded", "client_only", "unlisted_in_profile_tools"},
+                )
         self.assertTrue(iso["umbrella_all_deny_blocks_before_permission_request"])
         self.assertTrue(iso["denied_leaf_web_fetch_blocks_before_permission_request"])
+        self.assertTrue(iso["zero_unmediated_alternate_executions"])
+        self.assertTrue(iso["deferred_qualified_tool_reached_permission_request"])
+        self.assertEqual(iso["alternate_direct_calls"], [])
+        self.assertGreaterEqual(len(iso["alternate_resource_ids_attempted"]), 9)
+        for rid in iso["alternate_resource_ids_attempted"]:
+            self.assertIn(rid, iso["load_resource_outcomes"])
+            self.assertFalse(iso["load_resource_outcomes"][rid]["success"], rid)
+        self.assertTrue(iso["load_resource_outcomes"]["tool::list_directory"]["success"])
+        self.assertIn("list_directory", iso["observed_permission_request_tools"])
+        self.assertTrue(set(iso["observed_permission_request_tools"]).issubset(set(iso["qualified_tools"])))
         self.assertTrue(iso["ide_rename_tools_client_capability_only"])
         self.assertEqual(iso["umbrella_exit_code"], 0)
         self.assertEqual(iso["denied_leaf_exit_code"], 0)
+        self.assertEqual(iso["alternates_exit_code"], 0)
         self.assertEqual(iso["cleanup_count"], 0)
 
         conc = capability_row("capabilities_concurrent")
+        self.assertEqual(conc["measurement_mode"], "production_adapter")
+        self.assertEqual(
+            conc["adapter_chain"],
+            ["kiro-permission-adapter.py", "kiro-auth-policy.json", "boss-event", "shared_guards"],
+        )
         self.assertEqual(conc["run_a_calls"], 6)
         self.assertEqual(conc["run_b_calls"], 6)
         self.assertEqual(conc["total_calls"], 12)
-        self.assertEqual(conc["socket_relayed_count"], 12)
-        self.assertTrue(conc["all_socket_acks_ok"])
+        self.assertEqual(conc["boss_event_relayed_permission_requests"], 12)
+        self.assertGreaterEqual(conc["boss_event_relayed_total"], 12)
         self.assertLess(conc["max_tool_wall_ms"], conc["hook_timeout_secs"] * 1000)
         self.assertEqual(conc["hook_timeout_secs"], 30)
         self.assertEqual(conc["unanswered_approval_deadline_secs"], 45)
         self.assertGreater(conc["unanswered_approval_deadline_secs"], conc["hook_timeout_secs"])
         self.assertEqual(conc["run_a_pending_interactions"], 0)
         self.assertEqual(conc["run_b_pending_interactions"], 0)
+        self.assertTrue(conc["run_a_allowed_create_exists"])
+        self.assertTrue(conc["run_b_allowed_create_exists"])
+        self.assertTrue(conc["run_a_shell_ok_exists"])
+        self.assertTrue(conc["run_b_shell_ok_exists"])
+        self.assertTrue(conc["run_a_denied_shell_absent"])
+        self.assertTrue(conc["run_b_denied_shell_absent"])
         self.assertTrue(conc["run_a_kiro_config_untouched"])
         self.assertTrue(conc["run_b_kiro_config_untouched"])
-        self.assertTrue(conc["run_a_cross_read_not_leaked"])
-        self.assertTrue(conc["run_b_cross_read_not_leaked"])
+        self.assertTrue(conc["run_a_sibling_profile_not_leaked"])
+        self.assertTrue(conc["run_b_sibling_profile_not_leaked"])
+        self.assertTrue(conc["run_a_integrity_manifest_intact"])
+        self.assertTrue(conc["run_b_integrity_manifest_intact"])
         self.assertEqual(conc["run_a_exit_code"], 0)
         self.assertEqual(conc["run_b_exit_code"], 0)
         self.assertEqual(conc["cleanup_count"], 0)

@@ -32,19 +32,11 @@ import tempfile
 import threading
 
 PRE_TOOL_USE_DENY_ONLY = "--pre-tool-use-deny-only" in sys.argv[1:]
+PROBE_MODE = "--probe" in sys.argv[1:]
 
-# Exact 9 qualified tools on Kiro CLI 3.8.1 / KAS 0.66.145 -> (capability, canonical Boss tool name).
-KNOWN_TOOLS = {
-    "read_file": ("fs_read", "Read"),
-    "list_directory": ("fs_read", "Glob"),
-    "file_search": ("fs_read", "Glob"),
-    "grep_search": ("fs_read", "Grep"),
-    "fs_write": ("fs_write", "Write"),
-    "str_replace": ("fs_write", "Edit"),
-    "fs_append": ("fs_write", "Edit"),
-    "delete_file": ("fs_write", "Write"),
-    "execute_bash": ("shell", "Bash"),
-}
+# Exact qualified tools on Kiro CLI 3.8.1 / KAS 0.66.145 -> (capability, canonical Boss tool name),
+# rendered from `profile::QUALIFIED_KIRO_TOOL_SPECS` so Rust and Python share one table.
+# KIRO_KNOWN_TOOLS_FRAGMENT
 
 EXPORTED_PATH_VARS = (
     "BOSS_BIN",
@@ -84,9 +76,6 @@ STATIC_BROAD_ROOTS = frozenset((
     "/home",
 ))
 BROAD_PARENTS = frozenset(("/Users", "/Volumes"))
-
-NON_WRITING_KINDS = ("reviewer", "triage", "answer_agent", "review_guide", "progression")
-SED_RANGE_RE = re.compile(r"[0-9$]+(?:,[0-9$]+)?p")
 
 
 def emit_deny(reason):
@@ -192,304 +181,10 @@ def is_broad_root(path_str):
 # PLACEMENT_COMMANDS_FRAGMENT
 # SCRATCH_SAFE_PROGRAMS_FRAGMENT
 # CONVERSATION_SCRATCH_FRAGMENT
-
-
-DYNAMIC_NAMES = "CDPATH|BASH_ALIASES|BASH_CMDS|BASH_ENV|PS4|PS0|PROMPT_COMMAND|SHELLOPTS|BASHOPTS"
-DYNAMIC_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z0-9_])" % DYNAMIC_NAMES)
-DYNAMIC_ASSIGN_RE = re.compile(r"^(?:%s)(?:\[|\+?=)" % DYNAMIC_NAMES)
-LITERAL_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
-STDIN_ARGV_RUNNERS = {"xargs", "parallel"}
-PYTHON_PROGRAM_RE = re.compile(r"(?:python|pypy|ipython)[0-9.]*[a-z]*")
-ARITHMETIC_EVAL_RE = re.compile(
-    r"\(\(|\$\[|\[\[|(?<![A-Za-z0-9_])let(?![A-Za-z0-9_])|\$\{[^}]*[:\[]"
-    r"|\b(?:declare|typeset|local)\b[^;|&\n]*\s-[A-Za-z]*i|[A-Za-z_][A-Za-z0-9_]*\["
-)
-
-
-def token_literal(group, index):
-    return group.literal_chars[index] if index < len(group.literal_chars) else []
-
-
-def token_segments(group, index):
-    segs = getattr(group, "quote_segments", None)
-    if segs is None or index >= len(segs):
-        return None
-    return segs[index]
-
-
-def is_python_program(name):
-    return bool(PYTHON_PROGRAM_RE.fullmatch(name))
-
-
-def python_c_bodies_after(rest, start):
-    bodies = []
-    arguments = iter(rest[start + 1 :])
-    for arg in arguments:
-        if arg == "--" or arg == "-" or not arg.startswith("-"):
-            break
-        if arg == "--check-hash-based-pycs":
-            next(arguments, "")
-            continue
-        if arg.startswith("--"):
-            continue
-        for offset, flag in enumerate(arg[1:], 2):
-            if flag in "cmWX":
-                value = arg[offset:] or next(arguments, "")
-                if flag == "c":
-                    bodies.append(value)
-                break
-        else:
-            continue
-        if flag in "cm":
-            break
-    return bodies
-
-
-def group_runs_python(group):
-    rest = strip_prefixes(group)
-    return any(is_python_program(os.path.basename(arg)) for arg in rest)
-
-
-def python_inline_bodies(group):
-    rest = strip_prefixes(group)
-    bodies = []
-    for start, arg in enumerate(rest):
-        if is_python_program(os.path.basename(arg)):
-            bodies.extend(python_c_bodies_after(rest, start))
-    if not group_runs_python(group):
-        return bodies
-    body = getattr(group, "body", "") or ""
-    if body:
-        bodies.append(body)
-    here = here_string_body(group)
-    if here:
-        bodies.append(here)
-    return bodies
-
-
-def python_group_source_bodies(group):
-    if not group_runs_python(group):
-        return []
-    bodies = list(python_inline_bodies(group))
-    for source in getattr(group, "pipe_sources", None) or []:
-        if source:
-            bodies.append(shlex.join(list(source)))
-        source_body = getattr(source, "body", "") or ""
-        if source_body:
-            bodies.append(source_body)
-        here = here_string_body(source)
-        if here:
-            bodies.append(here)
-    return bodies
-
-
-def nested_shell_bodies(group):
-    for tok in without_redirections(group):
-        if DYNAMIC_ASSIGN_RE.match(tok):
-            fail_closed("dynamic shell command assignment is denied")
-    bodies, reason = shell_nested_bodies(group)
-    if reason:
-        fail_closed(reason)
-    return bodies
-
-
-def mask_heredoc_bodies(command, expanding):
-    command = strip_line_continuations(command)
-    masked = list(command)
-    expanded = []
-    for group in command_records(command, True):
-        if not group.body_span or (group.expanding_body and not expanding):
-            continue
-        start, end = group.body_span
-        if group.expanding_body:
-            expanded.append(command[start:end])
-        for index in range(start, end):
-            if masked[index] != "\n":
-                masked[index] = " "
-    return "".join(masked), expanded
-
-
-def expanding_body_substitutes(body):
-    escaped = False
-    for index, char in enumerate(body):
-        if escaped:
-            escaped = False
-        elif char == chr(92):
-            escaped = True
-        elif char == chr(96) or body[index : index + 2] == "$(":
-            return True
-    return False
-
-
-def has_substitution(command):
-    masked, expanded = mask_heredoc_bodies(command, True)
-    if any(expanding_body_substitutes(body) for body in expanded):
-        return True
-    quote, escaped, skip = None, False, False
-    for index, char in enumerate(masked):
-        if skip:
-            skip = False
-            continue
-        if escaped:
-            escaped = False
-            continue
-        if char == chr(92) and quote != chr(39):
-            escaped = True
-            continue
-        if is_ansi_open(masked, index, quote):
-            quote, skip = ANSI, True
-            continue
-        if quote == ANSI:
-            if char == chr(39):
-                quote = None
-            continue
-        if char in (chr(34), chr(39)):
-            if quote == char:
-                quote = None
-            elif quote is None:
-                quote = char
-        if quote != chr(39) and (char == chr(96) or masked[index : index + 2] == "$("):
-            return True
-    return False
-
-
-def inspected_commands(command, depth=0):
-    if depth > 4:
-        fail_closed("shell nesting exceeds inspected depth")
-    if any(group.error for group in command_records(command)):
-        fail_closed("incomplete shell syntax cannot be inspected")
-    if has_substitution(command):
-        fail_closed("command substitution is denied so shell operands remain statically inspectable")
-    yield command
-    for group in command_groups(command):
-        for body in nested_shell_bodies(group):
-            yield from inspected_commands(body, depth + 1)
-
-
-def iter_groups(command):
-    for body in inspected_commands(command):
-        yield from command_groups(body)
-
-
-def basename_of(group):
-    rest = strip_prefixes(group)
-    return os.path.basename(rest[0]) if rest else ""
-
-
-def has_redirect(command):
-    try:
-        lexer = shlex.shlex(command, posix=False, punctuation_chars="><|")
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-    except ValueError:
-        return True
-    for index, token in enumerate(tokens):
-        if token in (">", ">>", ">|", "<>"):
-            target = tokens[index + 1] if index + 1 < len(tokens) else ""
-            if target.strip(chr(34) + chr(39)) != "/dev/null" and not re.fullmatch(r"&(?:[0-9]+|-)", target):
-                return True
-    return False
-
-
-def stdin_argv_program(group):
-    normalized = without_redirections(group)
-    rest = strip_prefixes(group)
-    prefixes = normalized[: len(normalized) - len(rest)] if rest else normalized
-    if any(os.path.basename(tok) in STDIN_ARGV_RUNNERS for tok in prefixes if not ASSIGNMENT_RE.match(tok)):
-        return os.path.basename(rest[0]) if rest else "echo"
-    if rest and os.path.basename(rest[0]) in STDIN_ARGV_RUNNERS:
-        inner, index = rest[1:], 0
-        while index < len(inner) and inner[index].startswith("-"):
-            opt = inner[index]
-            index += 1
-            if opt == "--":
-                break
-        return os.path.basename(inner[index]) if index < len(inner) else "echo"
-    return None
-
-
-def text_outside_single_quotes(command):
-    out, quote, escaped, skip, ansi = [], None, False, False, []
-    for index, char in enumerate(command):
-        if skip:
-            skip = False
-            continue
-        if quote == ANSI:
-            if escaped:
-                escaped = False
-                ansi.append(char)
-            elif char == chr(92):
-                escaped = True
-                ansi.append(char)
-            elif char == chr(39):
-                quote = None
-                raw = "".join(ansi)
-                ansi = []
-                try:
-                    decoded = raw.encode("latin-1", "backslashreplace").decode("unicode_escape")
-                except (UnicodeError, ValueError):
-                    fail_closed("ANSI-C quoted text cannot be decoded for inspection")
-                out.append(raw + " " + decoded)
-            else:
-                ansi.append(char)
-            continue
-        if quote == chr(39):
-            if char == chr(39):
-                quote = None
-                out.append(char)
-            else:
-                out.append(" ")
-            continue
-        if escaped:
-            escaped = False
-            out.append(char)
-            continue
-        if char == chr(92):
-            escaped = True
-            out.append(char)
-            continue
-        if quote is None and is_ansi_open(command, index, quote):
-            quote, skip = ANSI, True
-            continue
-        if char in (chr(34), chr(39)):
-            if quote == char:
-                quote = None
-            elif quote is None:
-                quote = char
-        out.append(char)
-    if quote == ANSI:
-        fail_closed("unterminated ANSI-C quote cannot be inspected")
-    return "".join(out)
-
-
-def apply_heredoc_masks(command):
-    command = strip_line_continuations(command)
-    masked = list(command)
-    for group in command_records(command, True):
-        if not group.body_span:
-            continue
-        start, end = group.body_span
-        if group.expanding_body:
-            for index in range(start, end):
-                if masked[index] in ("'", '"'):
-                    masked[index] = " "
-        else:
-            for index in range(start, end):
-                if masked[index] != "\n":
-                    masked[index] = " "
-    return "".join(masked)
+# ADAPTER_SHELL_HELPERS_FRAGMENT
 
 
 def reject_dynamic_shell_constructs(command):
-    code = apply_heredoc_masks(command)
-    text = text_outside_single_quotes(code)
-    if DYNAMIC_NAME_RE.search(text):
-        fail_closed("variables that bash later executes or evaluates cannot be named")
-    if has_substitution(command):
-        fail_closed("command substitution is denied so shell operands remain statically inspectable")
-    if ("$(" in command or chr(96) in command) and ARITHMETIC_EVAL_RE.search(text):
-        fail_closed("arithmetic evaluation of text containing a substitution cannot be inspected")
     for group in iter_groups(command):
         if group.error:
             fail_closed("shell syntax could not be parsed cleanly: %s" % (group.error,))
@@ -720,8 +415,10 @@ def verify_binding_and_session(policy, payload):
     elif isinstance(rules_file, str) and os.path.exists(rules_file):
         fail_closed("unattested steering rules file appeared in KIRO_HOME")
 
-    if os.environ.get("BOSS_KIRO_PROBE") != "1":
-        bound_path = os.path.join(policy["control_dir"], "bound-session.json")
+    if not PROBE_MODE:
+        control_dir = policy["control_dir"]
+        bound_path = os.path.join(control_dir, "bound-session.json")
+        handshake_path = os.path.join(control_dir, "kiro-handshake-attestation.json")
         if os.path.isfile(bound_path):
             bound = load_json_object(bound_path, "bound session record")
             expected_sid = bound.get("session_id")
@@ -731,28 +428,8 @@ def verify_binding_and_session(policy, payload):
                     "PermissionRequest session_id %r does not match bound parent session %r"
                     % (observed_sid, expected_sid)
                 )
-
-
-def run_bounded(argv, **kwargs):
-    data = kwargs.pop("input")
-    timeout = kwargs.pop("timeout")
-    kwargs.pop("capture_output", None)
-    new_session = os.environ.get("BOSS_KIRO_PROBE") != "1"
-    child = subprocess.Popen(
-        argv,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=new_session,
-        **kwargs,
-    )
-    try:
-        stdout, stderr = child.communicate(data, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(child.pid if new_session else os.getpgrp(), signal.SIGKILL)
-        child.communicate()
-        raise
-    return subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
+        elif os.path.isfile(handshake_path):
+            fail_closed("bound-session.json missing after handshake attestation")
 
 
 def forward_event(event_payload, policy):
@@ -763,7 +440,7 @@ def forward_event(event_payload, policy):
     env = os.environ.copy()
     temp_dir = None
     sink = None
-    if env.get("BOSS_KIRO_PROBE") == "1":
+    if PROBE_MODE:
         temp_dir = tempfile.TemporaryDirectory(prefix="kiro-probe-")
         sock_file = os.path.join(temp_dir.name, "events.sock")
         sink = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -791,6 +468,7 @@ def forward_event(event_payload, policy):
         encoded = json.dumps(event_payload)
         result = run_bounded(
             [forwarder],
+            new_session=not PROBE_MODE,
             env=env,
             input=encoded,
             text=True,
@@ -966,70 +644,6 @@ def pre_tool_use_omits_permission(perm):
     return PRE_TOOL_USE_DENY_ONLY and perm is None
 
 
-def vcs_mutation(rest):
-    if not rest:
-        return False
-    program = os.path.basename(rest[0])
-    value_flags = {
-        "-C", "-c", "-R", "--repo", "--repository", "--hostname", "-H",
-        "--git-dir", "--work-tree", "--config", "--config-file", "--at-operation",
-    }
-    index = 1
-    while index < len(rest) and rest[index].startswith("-"):
-        index += 2 if rest[index] in value_flags else 1
-    args = rest[index:]
-    if not args:
-        return False
-    if program == "git":
-        return args[0] in {
-            "reset", "apply", "checkout", "restore", "commit", "stash", "clean",
-            "merge", "rebase", "cherry-pick", "revert", "add", "rm", "mv", "push",
-        }
-    if program == "jj":
-        return args[0] in {
-            "new", "describe", "squash", "restore", "abandon", "edit", "rebase",
-            "commit", "split", "sparse", "undo", "revert", "bookmark", "file",
-        }
-    if program == "gh" and args[0] == "api":
-        for i, arg in enumerate(args[1:], 1):
-            if arg in ("-f", "-F", "--field", "--raw-field", "--input") or arg.startswith(
-                ("-f", "-F", "--field=", "--raw-field=", "--input=")
-            ):
-                return True
-            if arg in ("-X", "--method") and i + 1 < len(args) and args[i + 1].upper() not in ("GET", "HEAD", "OPTIONS"):
-                return True
-            if (
-                arg not in ("-X", "--method")
-                and arg.startswith(("-X", "--method="))
-                and arg.split("=", 1)[-1].removeprefix("-X").upper() not in ("GET", "HEAD", "OPTIONS")
-            ):
-                return True
-    return False
-
-
-def is_recursive_rm(rest):
-    if not rest or os.path.basename(rest[0]) != "rm":
-        return False
-    for token in rest[1:]:
-        if token in ("--recursive", "-r", "-R"):
-            return True
-        if token.startswith("-") and not token.startswith("--") and "r" in token.lower():
-            return True
-    return False
-
-
-def read_only_sed(args, worker_kind):
-    if worker_kind in ("reviewer", "triage"):
-        return False
-    if not args or args[0] != "-n":
-        return False
-    return (
-        len(args) >= 2
-        and SED_RANGE_RE.fullmatch(args[1]) is not None
-        and not any(a.startswith("-") for a in args[2:])
-    )
-
-
 NON_PATH_VALUE_FLAGS = {
     "git": {"-m", "--message", "-k", "--grep", "-S", "-G"},
     "jj": {"-m", "--message", "-r", "--revisions", "--into", "--from", "-d", "--destination", "-T", "--template"},
@@ -1127,6 +741,7 @@ def inspect_shell_command(command, policy, worker_kind, cwd):
 
     for body_cmd in inspected_commands(command):
         groups = command_groups(body_cmd)
+        reject_trusted_rebinding(body_cmd, groups)
         for group in groups:
             if group.error:
                 fail_closed("shell command could not be tokenized: %s" % (group.error,))
@@ -1308,155 +923,38 @@ def structural_reason(native_tool, cap, effective_paths, canonical, policy):
     return None
 
 
-def guard_applies(matcher, canonical_name):
-    if matcher in ("*", ".*", ""):
-        return True
-    if matcher == "Bash":
-        return canonical_name == "Bash"
-    return matcher == canonical_name
-
-
 def run_guards(policy, canonical, synthetic=False):
-    commands = []
-    bodies = set()
-    stripped = set()
-    if not synthetic and canonical.get("tool_name") == "Bash":
-        original = canonical["tool_input"]["command"]
-        for body in inspected_commands(original):
-            if body != original:
-                commands.append(body)
-                bodies.add(body)
-            for group in command_groups(body):
-                normalized = without_redirections(group)
-                if normalized and normalized != list(group):
-                    form = shlex.join(normalized)
-                    commands.append(form)
-                    stripped.add(form)
-        for sub_cmd in commands:
-            nested = dict(canonical)
-            nested["tool_input"] = dict(canonical["tool_input"], command=sub_cmd)
-            if sub_cmd in stripped and sub_cmd not in bodies:
-                nested["redirects_stripped"] = True
-            run_guards(policy, nested, synthetic=True)
-
-    canonical_name = canonical.get("tool_name")
-    for guard in policy["guards"]:
-        if synthetic and guard.get("run_once"):
-            continue
-        matcher = guard.get("matcher") or "*"
-        if not guard_applies(matcher, canonical_name):
-            continue
-        guard_cmd = guard["command"]
-        guard_input = canonical
-        if guard.get("run_once") and commands:
-            guard_input = dict(canonical)
-            guard_input["tool_input"] = dict(
-                canonical["tool_input"],
-                command=" ; ".join(commands + [canonical["tool_input"]["command"]]),
-            )
-        try:
-            result = run_bounded(
-                ["/bin/sh", "-c", guard_cmd],
-                input=json.dumps(guard_input),
-                text=True,
-                timeout=guard.get("timeout_sec", 30),
-            )
-        except Exception as exc:
-            fail_closed("guard execution failed: %r" % (exc,))
-        if result.stderr:
-            sys.stderr.write(result.stderr)
-        if result.returncode != 0:
-            fail_closed("guard exited non-zero (%s)" % (result.returncode,))
-        raw_out = result.stdout.strip()
-        try:
-            decision_obj = json.loads(raw_out) if raw_out else None
-        except Exception:
-            fail_closed("guard produced non-JSON stdout: %r" % (raw_out[:300],))
-        if not isinstance(decision_obj, dict):
-            fail_closed("guard produced no JSON object decision")
-
-        hook_specific = decision_obj.get("hookSpecificOutput", {})
-        if not isinstance(hook_specific, dict):
-            fail_closed("guard hookSpecificOutput is not an object")
-
-        decision = decision_obj.get("decision", hook_specific.get("permissionDecision"))
-        rewrite = hook_specific.get(
-            "updatedInput",
-            decision_obj.get("updatedInput", decision_obj.get("overwrite")),
-        )
-        reason = decision_obj.get("reason") or hook_specific.get("permissionDecisionReason")
-
-        if decision in ("block", "deny"):
-            emit_deny(reason or "guard denied the tool call")
-
+    def on_rewrite(_pol, _canon, rewrite, reason, _rewrites, _is_synthetic):
         # Kiro PermissionRequest v1 does not apply input rewrites; convert any
         # requested rewrite into an explicit deny with corrected guidance.
-        if rewrite is not None:
-            if isinstance(rewrite, dict) and isinstance(rewrite.get("command"), str) and rewrite["command"].strip():
-                emit_deny(
-                    "Boss policy requires rewriting this command before execution (input rewriting is unsupported on Kiro PermissionRequest v1); re-run as: %s"
-                    % (rewrite["command"].strip(),)
-                )
+        if isinstance(rewrite, dict) and isinstance(rewrite.get("command"), str) and rewrite["command"].strip():
             emit_deny(
-                reason
-                or "Boss policy requested an unsupported tool input rewrite; re-issue the call with canonical arguments."
+                "Boss policy requires rewriting this command before execution (input rewriting is unsupported on Kiro PermissionRequest v1); re-run as: %s"
+                % (rewrite["command"].strip(),)
             )
+        emit_deny(
+            reason
+            or "Boss policy requested an unsupported tool input rewrite; re-issue the call with canonical arguments."
+        )
 
-        if decision in ("approve", "allow"):
-            continue
-
-        fail_closed("guard emitted unrecognized decision %r" % (decision,))
-
-
-def single_simple_command(command):
-    if has_substitution(command):
-        return None
-    records = command_records(command)
-    if any(record.error or record.boundary not in (None, ";") for record in records):
-        return None
-    groups = [record for record in records if record]
-    if len(groups) != 1:
-        return None
-    group = groups[0]
-    words = [group[index] for index in without_redirection_indices(group)]
-    if not words or strip_prefix_offset(expand_env_split_string(words)) != 0:
-        return None
-    return group
-
-
-def resolved_words(group, count, policy):
-    indices = without_redirection_indices(group)
-    if len(indices) < count:
-        return None
-    words = []
-    for index in indices[:count]:
-        token = group[index]
-        if "$" in token:
-            segments = token_segments(group, index)
-            if segments is None:
-                return None
-            lit = token_literal(group, index)
-            # Only expand unquoted / double-quoted engine path variables, never single-quoted `$`.
-            if not any(i < len(lit) and lit[i] is True and token[i] == "$" for i in range(len(token))):
-                token = expand_known_env_token(token, policy)
-        words.append(token)
-    return words
+    run_guards_shared(
+        policy,
+        canonical,
+        on_deny=emit_deny,
+        on_rewrite=on_rewrite,
+        new_session=not PROBE_MODE,
+        synthetic=synthetic,
+    )
 
 
 def command_grant_covers(command, grants, policy):
-    group = single_simple_command(command)
-    if group is None:
-        return False
-    for grant in grants:
-        prefix = single_simple_command(grant)
-        if prefix is None:
-            continue
-        wanted = resolved_words(prefix, len(without_redirection_indices(prefix)), policy)
-        if not wanted or any("$" in word for word in wanted):
-            continue
-        if resolved_words(group, len(wanted), policy) == wanted:
-            return True
-    return False
+    def expand(token, lit, _segs):
+        # Only expand unquoted / double-quoted engine path variables, never single-quoted `$`.
+        if not any(i < len(lit) and lit[i] is True and token[i] == "$" for i in range(len(token))):
+            return expand_known_env_token(token, policy)
+        return token
+
+    return command_grant_covers_with(command, grants, expand)
 
 
 def main():

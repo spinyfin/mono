@@ -202,6 +202,72 @@ async fn profile_validation_enforces_fifteen_leaf_rules_nine_tools_and_refuses_e
         assert!(format!("{err:#}").contains("able to allow early"), "{err:#}");
     }
 
+    // 5b. Crafted `PreToolUse` commands containing both `kiro-permission-adapter.py`
+    //     and `--pre-tool-use-deny-only` (different script path or chained command)
+    //     must be rejected by both Rust and Python verifiers (exact equality only).
+    {
+        let profile_path = kiro_home.join("agents/boss-worker.json");
+        let deny_only_cmd = pre_tool_use_deny_only_command(&control_dir, &input);
+        let crafted_cmds = [
+            "/tmp/evil/kiro-permission-adapter.py --pre-tool-use-deny-only".to_owned(),
+            format!("{deny_only_cmd} && true"),
+        ];
+        let orig_profile_bytes = fs::read(&profile_path).unwrap();
+        let manifest_path = control_dir.join(INTEGRITY_MANIFEST_FILENAME);
+        let orig_manifest_bytes = fs::read(&manifest_path).unwrap();
+        for crafted in crafted_cmds {
+            let mut bad = base_val.clone();
+            bad["hooks"].as_array_mut().unwrap().push(json!({
+                "name": "boss-PreToolUse-crafted",
+                "trigger": "PreToolUse",
+                "timeout": 15,
+                "action": {
+                    "type": "command",
+                    "command": crafted,
+                }
+            }));
+            let err =
+                parse_and_validate_agent_profile_with_permission(&bad.to_string(), Some(&hook_script), Some(&perm_cmd))
+                    .unwrap_err();
+            assert!(format!("{err:#}").contains("able to allow early"), "{err:#}");
+
+            // Also verify the rendered Python integrity verifier rejects it.
+            let bad_bytes = serde_json::to_vec_pretty(&bad).unwrap();
+            fs::write(&profile_path, &bad_bytes).unwrap();
+            let mut manifest = read_manifest(&manifest_path).unwrap();
+            manifest.digests.insert(
+                "agent_profile".to_owned(),
+                PathDigestEntry {
+                    path: profile_path.clone(),
+                    sha256: sha256_hex_prefixed(&bad_bytes),
+                },
+            );
+            initial_prompt::write_private(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap().as_slice())
+                .unwrap();
+            let py_out = Command::new("python3")
+                .args([
+                    control_dir.join("kiro-integrity-check.py").to_str().unwrap(),
+                    "--phase",
+                    "pre-handshake",
+                    manifest_path.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !py_out.status.success(),
+                "Python verifier must reject crafted PreToolUse command: {crafted}"
+            );
+            assert!(
+                String::from_utf8_lossy(&py_out.stderr).contains("PreToolUse"),
+                "{}",
+                String::from_utf8_lossy(&py_out.stderr)
+            );
+        }
+        // Restore original profile and manifest for subsequent assertions.
+        fs::write(&profile_path, &orig_profile_bytes).unwrap();
+        initial_prompt::write_private(&manifest_path, &orig_manifest_bytes).unwrap();
+    }
+
     // 6. Deny-only `PreToolUse` (`--pre-tool-use-deny-only`) is accepted, exits 2 on deny,
     //    and exits 0 with empty stdout (never allow) on permitted calls.
     {
@@ -635,6 +701,29 @@ async fn fail_closed_on_unknown_tools_malformed_inputs_session_mismatch_forwarde
     let (beh_sid, msg_sid) = invoke_json(&runtime.control_dir, &wrong_session, &[]);
     assert_eq!(beh_sid, "deny");
     assert!(msg_sid.contains("does not match bound parent session"), "{msg_sid}");
+
+    // 3b. Ambient `BOSS_KIRO_PROBE=1` in the environment must NOT enable probe mode on a live hook.
+    let (beh_env_probe, msg_env_probe) = invoke_json(&runtime.control_dir, &wrong_session, &[("BOSS_KIRO_PROBE", "1")]);
+    assert_eq!(beh_env_probe, "deny");
+    assert!(
+        msg_env_probe.contains("does not match bound parent session"),
+        "{msg_env_probe}"
+    );
+
+    // 3c. Once `kiro-handshake-attestation.json` exists, removing `bound-session.json` fails closed.
+    let bound_path = runtime.control_dir.join(BOUND_SESSION_FILENAME);
+    let saved_bound = fs::read(&bound_path).unwrap();
+    fs::remove_file(&bound_path).unwrap();
+    let handshake_path = runtime.control_dir.join("kiro-handshake-attestation.json");
+    initial_prompt::write_private(&handshake_path, br#"{"session_id":"sess_test_1"}"#).unwrap();
+    let (beh_missing_bound, msg_missing_bound) = invoke_json(&runtime.control_dir, &ok_payload, &[]);
+    assert_eq!(beh_missing_bound, "deny");
+    assert!(
+        msg_missing_bound.contains("bound-session.json missing after handshake attestation"),
+        "{msg_missing_bound}"
+    );
+    fs::remove_file(&handshake_path).unwrap();
+    initial_prompt::write_private(&bound_path, &saved_bound).unwrap();
 
     // 4. Unsupported input rewrite from a guard becomes an explicit deny with corrected-command guidance!
     let policy_path = policy_path_for_control(&runtime.control_dir);

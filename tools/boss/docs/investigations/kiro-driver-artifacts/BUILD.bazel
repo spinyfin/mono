@@ -7,10 +7,18 @@ package(default_visibility = ["//visibility:private"])
 sh_binary(
     name = "terminal_probe",
     srcs = ["terminal_probe.sh"],
-    args = ["$(location :terminal_probe.py)"],
+    args = [
+        "$(location :terminal_probe.py)",
+        "--provisioner",
+        "$(location //tools/boss/engine/driver:kiro_provision_probe)",
+        "--boss-event",
+        "$(location //tools/boss/event-shim:boss-event)",
+    ],
     data = [
         "pty_capture.py",
         "terminal_probe.py",
+        "//tools/boss/engine/driver:kiro_provision_probe",
+        "//tools/boss/event-shim:boss-event",
     ],
     tags = ["requires-credentials"],
 )

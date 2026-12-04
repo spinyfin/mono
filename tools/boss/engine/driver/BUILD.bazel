@@ -15,6 +15,7 @@ rust_library(
         "//tools/boss/tmux:blocking_dialog_cases.json",
         "src/codex-tmux.conf",
         "src/initial_prompt.py",
+        "src/adapter_shell_helpers.py",
         "src/agy/adapter.py",
         "src/kiro/adapter.py",
         "src/checkleft_push_guard.py",
@@ -80,6 +81,7 @@ rust_test(
         "//tools/boss/tmux:blocking_dialog_cases.json",
         "src/codex-tmux.conf",
         "src/initial_prompt.py",
+        "src/adapter_shell_helpers.py",
         "src/agy/adapter.py",
         "src/kiro/adapter.py",
         "src/checkleft_push_guard.py",
@@ -229,5 +231,13 @@ rust_binary(
     srcs = ["bin/scoped_bazel_probe.rs"],
     edition = "2024",
     visibility = ["//visibility:private"],
+    deps = [":driver"] + all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "kiro_provision_probe",
+    srcs = ["bin/kiro_provision_probe.rs"],
+    edition = "2024",
+    visibility = ["//tools/boss/docs/investigations/kiro-driver-artifacts:__pkg__"],
     deps = [":driver"] + all_crate_deps(normal = True),
 )

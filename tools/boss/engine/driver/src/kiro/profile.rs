@@ -38,8 +38,10 @@ pub const DEFAULT_PROFILE_MODEL: &str = "claude-sonnet-5.5";
 pub const KIRO_LIFECYCLE_HOOK_TIMEOUT_SECS: u64 = 15;
 
 /// Fixed `PermissionRequest` hook timeout (seconds) recorded from two-session
-/// concurrent qualification (`35`–`119` ms end-to-end turnaround, plus headroom
-/// above `boss-event`'s 12 s socket connect-retry budget).
+/// concurrent production-adapter qualification (`75.0`–`421.0` ms end-to-end
+/// turnaround, `121.0` ms median through `kiro-permission-adapter.py`,
+/// `boss-event`, and the shared guard chain, plus headroom above `boss-event`'s
+/// 12 s socket connect-retry budget).
 pub const KIRO_PERMISSION_HOOK_TIMEOUT_SECS: u64 = 30;
 
 /// Fixed unanswered-approval deadline (seconds) after which an unresolved
@@ -96,18 +98,51 @@ pub const DENIED_LEAF_KIRO_CAPABILITIES: [&str; 12] = [
     "sandbox_network",
 ];
 
+/// Single source of truth for the exact 9 qualified tools on Kiro CLI 3.8.1 / KAS 0.66.145:
+/// `(native_tool_name, kiro_capability, canonical_boss_tool_name)`.
+pub const QUALIFIED_KIRO_TOOL_SPECS: [(&str, &str, &str); 9] = [
+    ("read_file", "fs_read", "Read"),
+    ("list_directory", "fs_read", "Glob"),
+    ("file_search", "fs_read", "Glob"),
+    ("grep_search", "fs_read", "Grep"),
+    ("fs_write", "fs_write", "Write"),
+    ("str_replace", "fs_write", "Edit"),
+    ("fs_append", "fs_write", "Edit"),
+    ("delete_file", "fs_write", "Write"),
+    ("execute_bash", "shell", "Bash"),
+];
+
 /// Exact 9 tools qualified across `fs_read` (4), `fs_write` (4), and `shell` (1).
 pub const QUALIFIED_KIRO_TOOLS: [&str; 9] = [
-    "read_file",
-    "list_directory",
-    "file_search",
-    "grep_search",
-    "fs_write",
-    "str_replace",
-    "fs_append",
-    "delete_file",
-    "execute_bash",
+    QUALIFIED_KIRO_TOOL_SPECS[0].0,
+    QUALIFIED_KIRO_TOOL_SPECS[1].0,
+    QUALIFIED_KIRO_TOOL_SPECS[2].0,
+    QUALIFIED_KIRO_TOOL_SPECS[3].0,
+    QUALIFIED_KIRO_TOOL_SPECS[4].0,
+    QUALIFIED_KIRO_TOOL_SPECS[5].0,
+    QUALIFIED_KIRO_TOOL_SPECS[6].0,
+    QUALIFIED_KIRO_TOOL_SPECS[7].0,
+    QUALIFIED_KIRO_TOOL_SPECS[8].0,
 ];
+
+/// Map a native Kiro tool name to its canonical Boss tool name from [`QUALIFIED_KIRO_TOOL_SPECS`].
+pub fn canonical_kiro_tool_name(native: &str) -> &str {
+    QUALIFIED_KIRO_TOOL_SPECS
+        .iter()
+        .find_map(|&(name, _cap, canonical)| (name == native).then_some(canonical))
+        .unwrap_or(native)
+}
+
+/// Render `KNOWN_TOOLS` Python dict from [`QUALIFIED_KIRO_TOOL_SPECS`] so Rust and
+/// `kiro/adapter.py` cannot drift.
+pub fn render_kiro_known_tools_py() -> String {
+    let mut out = String::from("KNOWN_TOOLS = {\n");
+    for (native, cap, canonical) in QUALIFIED_KIRO_TOOL_SPECS {
+        out.push_str(&format!("    {native:?}: ({cap:?}, {canonical:?}),\n"));
+    }
+    out.push('}');
+    out
+}
 
 /// Auto-injected or interactive tools explicitly excluded from the mediated profile.
 pub const EXCLUDED_KIRO_TOOLS: [&str; 8] = [
@@ -374,7 +409,7 @@ pub fn parse_and_validate_agent_profile_with_permission(
                     .and_then(|a| a.get("command"))
                     .and_then(|c| c.as_str())
                     .unwrap_or("");
-                if pre_tool_use_command_can_allow_early(cmd) {
+                if pre_tool_use_command_can_allow_early(cmd, expected_permission_command) {
                     bail!(
                         "kiro configuration integrity mismatch: hook {name:?} (PreToolUse) is able to allow early and bypass PermissionRequest"
                     );
@@ -595,7 +630,7 @@ pub fn validate_agent_profile_with_permission(
                 saw_permission_request = true;
             }
             "PreToolUse" => {
-                if pre_tool_use_command_can_allow_early(&hook.action.command) {
+                if pre_tool_use_command_can_allow_early(&hook.action.command, expected_permission_command) {
                     bail!(
                         "kiro configuration integrity mismatch: hook {:?} (PreToolUse) is able to allow early and bypass PermissionRequest",
                         hook.name
@@ -683,19 +718,21 @@ pub fn validate_cli_settings_json(raw: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Check whether a `PreToolUse` hook command can allow early (anything other than
-/// Boss's own adapter invoked in `--pre-tool-use-deny-only` mode is refused).
-pub fn pre_tool_use_command_can_allow_early(command: &str) -> bool {
+/// Check whether a `PreToolUse` hook command can allow early.
+///
+/// Only exact equality with the attested deny-only command
+/// (`<expected_permission_command> --pre-tool-use-deny-only`) is permitted on
+/// `PreToolUse`, because that form exits 2 on deny and 0 silently without ever
+/// emitting an allow decision. Any other command — including a different script
+/// path or chained shell command containing the same substrings — is refused.
+pub fn pre_tool_use_command_can_allow_early(command: &str, expected_permission_command: Option<&str>) -> bool {
     if command_can_allow_early_inline(command) {
         return true;
     }
-    // Only Boss's own adapter invoked explicitly with `--pre-tool-use-deny-only`
-    // is permitted on `PreToolUse`, because that flag exits 2 on deny and 0
-    // silently without ever emitting an allow decision.
-    if command.contains("kiro-permission-adapter.py") && command.contains("--pre-tool-use-deny-only") {
-        return false;
-    }
-    true
+    let Some(expected_perm_cmd) = expected_permission_command.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    command != format!("{expected_perm_cmd} --pre-tool-use-deny-only")
 }
 
 fn command_can_allow_early_inline(command: &str) -> bool {

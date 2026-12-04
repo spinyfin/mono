@@ -1579,6 +1579,12 @@ def verify_digests_and_profile(manifest: dict) -> None:
         raise IntegrityError("agent profile must keep resources=[]")
 
     has_auth_policy = "auth_policy" in manifest["digests"]
+    expected_deny_only_cmd = None
+    if has_auth_policy:
+        auth_policy = json.loads(Path(manifest["digests"]["auth_policy"]["path"]).read_text())
+        expected_perm_cmd = auth_policy.get("permission_command")
+        if isinstance(expected_perm_cmd, str) and expected_perm_cmd:
+            expected_deny_only_cmd = f"{expected_perm_cmd} --pre-tool-use-deny-only"
     rules = profile.get("permissions", {}).get("rules", [])
     hooks = profile.get("hooks", [])
     for hook in hooks:
@@ -1588,7 +1594,7 @@ def verify_digests_and_profile(manifest: dict) -> None:
             raise IntegrityError(f"hook {hook.get('name')!r} missing positive top-level timeout")
         if hook.get("trigger") == "PreToolUse":
             cmd = hook.get("action", {}).get("command", "")
-            if not ("kiro-permission-adapter.py" in cmd and "--pre-tool-use-deny-only" in cmd):
+            if expected_deny_only_cmd is None or cmd != expected_deny_only_cmd:
                 raise IntegrityError(f"hook {hook.get('name')!r} uses PreToolUse and could allow early")
 
     if not has_auth_policy:

@@ -614,18 +614,6 @@ impl AgentDriver for KiroDriver {
     }
 }
 
-fn canonical_kiro_tool_name(native: &str) -> &str {
-    match native {
-        "read_file" => "Read",
-        "list_directory" | "file_search" => "Glob",
-        "grep_search" => "Grep",
-        "fs_write" | "delete_file" => "Write",
-        "str_replace" | "fs_append" => "Edit",
-        "execute_bash" => "Bash",
-        other => other,
-    }
-}
-
 fn normalize_kiro_progress_event(raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
     let Some(obj) = raw.as_object() else {
         return boss_protocol::normalize_hook_event(raw);
@@ -652,7 +640,7 @@ fn normalize_kiro_progress_event(raw: &serde_json::Value) -> Result<WorkerEvent,
     let canonical_tool = obj
         .get("canonical_tool_name")
         .and_then(|v| v.as_str())
-        .unwrap_or_else(|| canonical_kiro_tool_name(&native_tool))
+        .unwrap_or_else(|| profile::canonical_kiro_tool_name(&native_tool))
         .to_owned();
     cloned.insert("tool_name".to_owned(), serde_json::Value::String(canonical_tool));
 

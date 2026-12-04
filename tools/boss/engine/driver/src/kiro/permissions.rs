@@ -334,7 +334,11 @@ pub fn expected_authorization_policy(
 }
 
 pub fn rendered_adapter_script() -> String {
-    crate::guard_python::with_conversation_scratch(&crate::guard_python::with_command_tokenizer(ADAPTER_SCRIPT))
+    let with_tools = ADAPTER_SCRIPT.replace(
+        "# KIRO_KNOWN_TOOLS_FRAGMENT",
+        &super::profile::render_kiro_known_tools_py(),
+    );
+    crate::guard_python::with_conversation_scratch(&crate::guard_python::with_command_tokenizer(&with_tools))
 }
 
 /// Install the Kiro `PermissionRequest` adapter, per-run `boss-event` copy,
@@ -517,6 +521,8 @@ pub fn probe_kiro_authorization(control_dir: &Path, timeout: Duration) -> anyhow
         .context("kiro-auth-policy.json missing kiro_home")?;
     let is_review_guide = policy["worker_kind"].as_str() == Some("review_guide");
 
+    let probe_cmd = format!("{cmd} --probe");
+
     let run_probe = |payload: Value| -> anyhow::Result<Value> {
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair()?;
         writer.write_all(payload.to_string().as_bytes())?;
@@ -524,8 +530,7 @@ pub fn probe_kiro_authorization(control_dir: &Path, timeout: Duration) -> anyhow
         let input_fd: std::os::fd::OwnedFd = reader.into();
         let output = boss_command_runner::output_blocking_timeout_in_group(
             Command::new("/bin/sh")
-                .args(["-c", cmd])
-                .env("BOSS_KIRO_PROBE", "1")
+                .args(["-c", &probe_cmd])
                 .env(
                     "BOSS_REVIEW_GUIDE_WORKSPACE",
                     if is_review_guide { workspace } else { "" },
