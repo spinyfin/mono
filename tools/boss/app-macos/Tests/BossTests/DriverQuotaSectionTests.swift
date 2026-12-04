@@ -32,6 +32,44 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertNil(reading.bindingWindow(now: now, observedAtEpochS: 1000), "unused model group must not block Gemini")
     }
 
+    @MainActor
+    func testCompactSummaryUsesBindingLimitAndEngineWorkerCounts() {
+        let now = Date(timeIntervalSince1970: 1000)
+        let snapshot = BossDriverQuotaCapture.snapshot(now: 1000)
+        let row = DriverQuotaRow(entry: snapshot.entries[0], now: now, checking: true, pacing: snapshot.pacing[0])
+        XCTAssertEqual(row.summaryWindow?.id, "gemini-5h")
+        XCTAssertEqual(row.workersText, "0 of 0 workers")
+        XCTAssertEqual(row.pauseUntil, 7662)
+        XCTAssertTrue(row.statusText.hasPrefix("Paused until "))
+        XCTAssertFalse(row.explanation.contains("ceiling"))
+        XCTAssertFalse(row.explanation.contains("worker-h"))
+        let claude = DriverQuotaRow(entry: DriverQuotaSection.roster(from: snapshot)[1], now: now,
+                                   checking: true, pacing: snapshot.pacing[1])
+        XCTAssertEqual(claude.statusText, "Paced")
+        XCTAssertEqual(claude.workersText, "1 of 2 workers")
+        let pending = DriverQuotaRow(entry: claude.entry, now: now, checking: true)
+        XCTAssertEqual(pending.statusText, "—", "An unread driver must not claim healthy quota")
+    }
+
+    @MainActor
+    func testCompactSummaryUsesPacingWindowBeforeLargestPercentage() {
+        let now = Date(timeIntervalSince1970: 1000)
+        let snapshot = BossDriverQuotaCapture.snapshot(now: 1000)
+        guard case .reading(var reading) = snapshot.entries[0].outcome else { return XCTFail("reading") }
+        reading.windows[0].reading.usedPercent = 90
+        reading.windows[1].reading.usedPercent = 40
+        var pacing = snapshot.pacing[0]
+        pacing.cap = 2
+        pacing.groups[0].cap = 2
+        let entry = DriverQuotaEntry(driver: "agy", observedAtEpochS: 1000, outcome: .reading(reading))
+        let paced = DriverQuotaRow(entry: entry, now: now, checking: false, pacing: pacing)
+        XCTAssertEqual(paced.summaryWindow?.id, "gemini-5h")
+        XCTAssertEqual(paced.statusText, "Paced")
+        let unpaced = DriverQuotaRow(entry: entry, now: now, checking: false)
+        XCTAssertEqual(unpaced.summaryWindow?.id, "gemini-weekly")
+        XCTAssertEqual(reading.displayWindows.count, 4, "All limits remain available")
+    }
+
     func testMultipleWindowWirePayloadAndMalformedExtraWindow() {
         var payload: [String: Any] = ["state": "reading", "used_percent": 26.3,
             "window": ["kind": "weekly"], "source": "fixture",

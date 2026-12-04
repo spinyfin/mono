@@ -439,7 +439,7 @@ struct DriverQuotaSection: View {
         } header: {
             Text("Driver Quota")
         } footer: {
-            Text("Provider quota windows and short-window concurrency caps. Traffic split decides allocation; pacing limits concurrent workers within each driver's short-window budget and spills overflow to other funded drivers or waits.")
+            Text("Worker caps help quota last until reset. Extra work waits or uses another eligible driver.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -514,128 +514,161 @@ struct DriverQuotaRow: View {
 
     private static let presetCaps = [1, 2, 4, 6, 8, 12, 16]
 
+    var summaryWindow: DriverQuotaLimit? {
+        guard case .reading(let reading) = entry.outcome else { return nil }
+        if let binding = reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS) {
+            return binding
+        }
+        let group = pacing?.groups.min {
+            $0.cap == $1.cap ? $0.remainingBps < $1.remainingBps : $0.cap < $1.cap
+        }
+        if let group, let window = reading.displayWindows.first(where: { $0.id == group.id }) {
+            return window
+        }
+        let applicable = reading.displayWindows.filter(\.appliesToDispatch)
+        return (applicable.isEmpty ? reading.displayWindows : applicable).max {
+            $0.reading.usedPercent < $1.reading.usedPercent
+        }
+    }
+
+    var pauseUntil: Int? {
+        let quotaReset: Int?
+        if case .reading(let reading) = entry.outcome {
+            quotaReset = reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS)?.reading.resetsAtEpochS
+        } else {
+            quotaReset = nil
+        }
+        let pacingReset = pacing?.cap == 0
+            ? pacing?.groups.filter { $0.cap == 0 }.compactMap(\.resumeAtEpochS).max() : nil
+        return [quotaReset, pacingReset].compactMap { $0 }.max()
+    }
+
+    var statusText: String {
+        if let pauseUntil, pauseUntil > Int(now.timeIntervalSince1970) {
+            return "Paused until \(timeText(pauseUntil))"
+        }
+        if pacing?.cap == 0 { return "Paused" }
+        if case .reading(let reading) = entry.outcome,
+           reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS) != nil { return "Paused" }
+        if case .unavailable(let kind, _) = entry.outcome { return kind.shortLabel }
+        if pacing?.cap != nil { return "Paced" }
+        if pacing != nil { return "OK" }
+        if case .pending = entry.outcome { return "—" }
+        return "OK"
+    }
+
+    var workersText: String {
+        guard let pacing else { return "Workers unknown" }
+        return pacing.cap.map { "\(pacing.activeWorkers) of \($0) workers" } ?? "No cap"
+    }
+
+    var explanation: String {
+        if statusText.hasPrefix("Paused") {
+            let limit = summaryWindow.map { "the \($0.title) limit" } ?? "the current allowance"
+            let resume = pauseUntil.map { " until \(timeText($0))" } ?? " until capacity returns"
+            return "Paused: \(limit) has no capacity for new work. New \(entry.displayName) work waits\(resume) or goes to other eligible drivers."
+        }
+        if let cap = pacing?.cap {
+            return "Up to \(cap) workers can run at once. Additional work waits for capacity or goes to other eligible drivers."
+        }
+        return "No worker cap is currently applied. Provider limits and routing rules still apply."
+    }
+
+    private func timeText(_ epoch: Int) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(epoch))
+        return date.formatted(date: Calendar.current.isDate(date, inSameDayAs: now) ? .omitted : .abbreviated, time: .shortened)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Circle()
                     .fill(DriverSlug(rawValue: entry.driver)?.tint ?? .secondary)
                     .frame(width: 8, height: 8)
-                Text(entry.displayName)
-                    .font(.body.weight(.medium))
-                    .frame(minWidth: 64, alignment: .leading)
-                Spacer()
-                if checking {
-                    ProgressView().controlSize(.small)
-                }
-                switch entry.outcome {
-                case .reading(let reading):
-                    if reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS) != nil {
-                        Label("Blocked", systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                Text(entry.displayName).font(.body.weight(.medium))
+                Text(statusText)
+                    .foregroundStyle(statusText.hasPrefix("Paused") ? .orange : .secondary)
+                Spacer(minLength: 4)
+                Text(workersText).monospacedDigit()
+                overrideMenu
+            }
+            .font(.caption)
+            if case .reading(let reading) = entry.outcome {
+                if let window = summaryWindow { limitView(window) }
+                if reading.displayWindows.count > 1 {
+                    DisclosureGroup("All limits") {
+                        ForEach(reading.displayWindows) { window in limitView(window) }
                     }
-                case .unavailable:
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(entry.outcome.headline(checking: checking))
-                        .font(.body)
-                        .foregroundStyle(.orange)
-                case .pending:
-                    Text(entry.outcome.headline(checking: checking))
-                        .font(.body)
-                        .foregroundStyle(.secondary)
+                    .font(.caption)
                 }
             }
-            switch entry.outcome {
-            case .reading(let reading):
-                if !reading.displayWindows.contains(where: { $0.appliesToDispatch }) {
-                    Text("Quota not reported for models Boss uses")
-                        .font(.caption).foregroundStyle(.orange)
-                }
-                ForEach(reading.displayWindows) { window in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(window.title)
-                            Spacer()
-                            Text("\(window.reading.usedPercentText) used").monospacedDigit()
-                        }.font(.caption)
-                        DriverQuotaBar(usedPercent: window.reading.usedPercent)
-                        if window.id == reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS)?.id {
-                            Text("Binding limit · routing paused")
-                                .font(.caption).foregroundStyle(.orange)
-                        } else if window.exhausted(now: now) {
-                            Text(window.appliesToDispatch ? "Exhausted · awaiting recheck" : "Group exhausted · not used by Boss")
-                                .font(.caption).foregroundStyle(.orange)
-                        }
-                        if let line = detailLine(for: window.reading) {
-                            Text(line).font(.caption).foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }.padding(.top, 4)
-                }
-            case .unavailable(_, let reason):
+            if case .unavailable(_, let reason) = entry.outcome {
                 Text("\(reason) · tried \(observedText)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            case .pending:
-                Text("waiting for the engine")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.orange)
             }
-            if let pacing {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 8) {
-                        Text("Concurrency: \(pacing.capBadgeText)")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(pacing.isAtOrOverCap ? .orange : .primary)
-                            .monospacedDigit()
-                        Spacer()
-                        if let onSelectOverride {
-                            Menu(pacing.overrideMode.menuButtonLabel) {
-                                Button("Automatic (pace to short window)") {
-                                    onSelectOverride(.auto)
-                                }
-                                Divider()
-                                ForEach(Self.presetCaps, id: \.self) { count in
-                                    Button("Cap at \(count) \(count == 1 ? "worker" : "workers")") {
-                                        onSelectOverride(.cap(maxWorkers: count))
-                                    }
-                                }
-                                Divider()
-                                Button("Disable concurrency cap") {
-                                    onSelectOverride(.disabled)
-                                }
+            DisclosureGroup("Details") {
+                VStack(alignment: .leading, spacing: 6) {
+                    if pacing != nil { Text(explanation) }
+                    if let pacing {
+                        Text("\(pacing.activeWorkers) active workers · \(pacing.overrideMode.menuButtonLabel)")
+                        if let history = pacing.measuredHistoryLine {
+                            Text(history.replacingOccurrences(of: "tok/worker-h", with: "tokens per worker-hour")
+                                .replacingOccurrences(of: "req/worker-h", with: "requests per worker-hour"))
+                        }
+                        DisclosureGroup("Calculation") {
+                            Text(pacing.reason)
+                            ForEach(pacing.groups) { group in
+                                Text(group.summaryLine)
+                                Text(group.reason)
                             }
-                            .controlSize(.small)
-                            .fixedSize()
                         }
                     }
-                    Text(pacing.reason)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if pacing.groups.count > 1 {
-                        ForEach(pacing.groups) { group in
-                            Text(group.summaryLine)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
+                    if case .reading(let reading) = entry.outcome {
+                        Text("Read \(observedText) · \(reading.source)")
+                        if !reading.displayWindows.contains(where: \.appliesToDispatch) {
+                            Text("Quota not reported for models Boss uses")
                         }
-                    }
-                    if let history = pacing.measuredHistoryLine {
-                        Text(history)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
+                    } else if case .pending = entry.outcome {
+                        Text("No quota reading yet")
                     }
                 }
-                .padding(.top, 4)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
+            .font(.caption)
         }
-        .padding(.vertical, 2)
-        .accessibilityElement(children: .combine)
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("\(entry.displayName) quota")
-        .accessibilityValue(accessibilityValue)
+    }
+
+    private func limitView(_ window: DriverQuotaLimit) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("\(window.title): \(window.reading.usedPercentText) used\(detailLine(for: window.reading).map { ", \($0)" } ?? "")")
+                .font(.caption).foregroundStyle(.secondary)
+            DriverQuotaBar(usedPercent: window.reading.usedPercent)
+            if !window.appliesToDispatch {
+                Text("Not used by Boss").font(.caption).foregroundStyle(.secondary)
+            } else if window.exhausted(now: now), window.reading.resetsAtEpochS == nil {
+                Text("Awaiting recheck").font(.caption).foregroundStyle(.secondary)
+            }
+        }.padding(.vertical, 2)
+    }
+
+    @ViewBuilder private var overrideMenu: some View {
+        if let pacing, let onSelectOverride {
+            Menu(pacing.overrideMode.menuButtonLabel) {
+                Button("Automatic") { onSelectOverride(.auto) }
+                Divider()
+                ForEach(Self.presetCaps, id: \.self) { count in
+                    Button("Cap at \(count) workers") { onSelectOverride(.cap(maxWorkers: count)) }
+                }
+                Divider()
+                Button("Disable concurrency cap") { onSelectOverride(.disabled) }
+            }
+            .controlSize(.mini)
+            .fixedSize()
+        }
     }
 
     /// Reset clause, when the provider gave one, plus a freshness note only
@@ -646,7 +679,9 @@ struct DriverQuotaRow: View {
     /// `nil` when there is nothing to say beyond the reset clause itself.
     func detailLine(for reading: DriverQuotaReading) -> String? {
         var parts: [String] = []
-        if let resets = reading.resetsText(now: now) { parts.append(resets) }
+        if let reset = reading.resetsAtEpochS {
+            parts.append("\(reset <= Int(now.timeIntervalSince1970) ? "reset" : "resets") \(timeText(reset))")
+        } else if let resets = reading.resetsText(now: now) { parts.append(resets) }
         if isStale { parts.append("read \(observedText)") }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }

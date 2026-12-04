@@ -2499,6 +2499,13 @@ pub enum FrontendRequest {
         scope: Option<DispatchPauseScope>,
     },
 
+    /// Override driver pacing. Replies with [`FrontendEvent::DriverTrafficSplitResult`].
+    SetDriverPacingOverride {
+        driver: String,
+        #[serde(default)]
+        override_mode: crate::types::DriverPacingOverride,
+    },
+
     /// Set the driver traffic split: how eligible `standard`-reasoning
     /// implementation work (`task_implementation`, `chore_implementation`,
     /// `revision_implementation`) is allocated four ways between the
@@ -2523,13 +2530,7 @@ pub enum FrontendRequest {
     /// and therefore reallocates some not-yet-dispatched rows, which is
     /// intended. An explicit `--driver` on a row, or a product's
     /// `default_driver`, always wins over the split.
-    /// Override driver pacing. Replies with [`FrontendEvent::DriverTrafficSplitResult`].
-    SetDriverPacingOverride {
-        driver: String,
-        #[serde(default)]
-        override_mode: crate::types::DriverPacingOverride,
-    },
-
+    /// Replies with [`FrontendEvent::DriverTrafficSplitResult`].
     SetDriverTrafficSplit {
         split: DriverTrafficSplit,
     },

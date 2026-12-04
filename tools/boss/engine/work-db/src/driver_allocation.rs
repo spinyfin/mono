@@ -696,7 +696,13 @@ pub(crate) fn decide_execution_driver_for_probe(
             from_task_pin,
         );
         if pin_honourable {
-            let exhausted = super::driver_exhaustion::available_drivers_with_model(conn, &[driver.as_str()], probe, model_override)?.exhausted;
+            let exhausted = super::driver_exhaustion::available_drivers_with_model(
+                conn,
+                &[driver.as_str()],
+                probe,
+                model_override,
+            )?
+            .exhausted;
             return Ok(ProbeDriverRouting::new(DriverDecision::explicit(driver), exhausted));
         }
         tracing::info!(
@@ -723,19 +729,20 @@ pub(crate) fn decide_execution_driver_for_probe(
     let (eligible, exhausted_drivers): (Vec<&'static str>, Vec<String>) = if funded.is_empty() {
         (eligible, Vec::new())
     } else {
-        let filtered = super::driver_exhaustion::available_drivers_with_model(conn, &funded, probe, model_override).map_err(|err| {
-            if let Some(wait) = err.downcast_ref::<DriverAllocationWait>() {
-                let mut wait = wait.clone();
-                wait.split = Some(split);
-                anyhow::Error::new(wait)
-            } else if let Some(slot_wait) = err.downcast_ref::<crate::DriverPacingSlotWait>() {
-                let mut slot_wait = slot_wait.clone();
-                slot_wait.split = Some(split);
-                anyhow::Error::new(slot_wait)
-            } else {
-                err
-            }
-        })?;
+        let filtered = super::driver_exhaustion::available_drivers_with_model(conn, &funded, probe, model_override)
+            .map_err(|err| {
+                if let Some(wait) = err.downcast_ref::<DriverAllocationWait>() {
+                    let mut wait = wait.clone();
+                    wait.split = Some(split);
+                    anyhow::Error::new(wait)
+                } else if let Some(slot_wait) = err.downcast_ref::<crate::DriverPacingSlotWait>() {
+                    let mut slot_wait = slot_wait.clone();
+                    slot_wait.split = Some(split);
+                    anyhow::Error::new(slot_wait)
+                } else {
+                    err
+                }
+            })?;
         (filtered.available, filtered.exhausted)
     };
     let exclusions = split.zero_share_exclusions_among(&eligible);
