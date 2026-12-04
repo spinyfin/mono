@@ -1576,37 +1576,31 @@ fn in_progress_flag_project_task_root() {
     );
 }
 
+fn make_named_in_review_chore(db: &WorkDb, product_id: &str, name: &str, pr_url: &str) -> String {
+    let chore = create_test_chore_manual(db, product_id.to_owned(), name);
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(pr_url.to_owned()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    chore.id
+}
+
 #[test]
-fn in_progress_ci_fix_flag_distinguishes_ci_and_human_revisions_from_unrelated() {
-    for created_via in ["ci-fix:crm_1", "operator", "mac_app", "cli", "bossctl"] {
-        for status in [TaskStatus::Todo, TaskStatus::Active] {
-            let root = make_bare_task("root", "chore", None, Some("https://gh/pull/7"), "2026-01-01");
-            let mut rev = make_bare_task("r1", "revision", Some("root"), None, "2026-01-02");
-            rev.status = status.clone();
-            rev.created_via = created_via.to_owned();
-            let mut tasks = vec![rev];
-            let mut chores = vec![root];
-            attach_in_progress_revision_flag(&mut tasks, &mut chores);
-            assert!(
-                chores[0].has_in_progress_ci_fix_revision,
-                "{created_via} ({status}) must set has_in_progress_ci_fix_revision"
-            );
-        }
+fn in_progress_ci_fix_flag_rejects_unrelated_human_and_non_human_revisions() {
+    let db = WorkDb::open(":memory:".into()).unwrap();
+    let product_id = make_revision_product(&db, "ci-fix-unrelated");
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
 
-        let root = make_bare_task("root", "chore", None, Some("https://gh/pull/7b"), "2026-01-01");
-        let mut rev = make_bare_task("r1", "revision", Some("root"), None, "2026-01-02");
-        rev.status = TaskStatus::Blocked;
-        rev.created_via = created_via.to_owned();
-        let mut tasks = vec![rev];
-        let mut chores = vec![root];
-        attach_in_progress_revision_flag(&mut tasks, &mut chores);
-        assert!(
-            !chores[0].has_in_progress_ci_fix_revision,
-            "blocked {created_via} must NOT set has_in_progress_ci_fix_revision"
-        );
-    }
-
-    for created_via in [
+    let origins = [
+        "operator",
+        "mac_app",
+        "cli",
+        "bossctl",
         "pr_review:exec_1",
         "pr_review:post_merge:prop_1",
         "merge-conflict:crz_1",
@@ -1615,44 +1609,256 @@ fn in_progress_ci_fix_flag_distinguishes_ci_and_human_revisions_from_unrelated()
         "doc-comment:design:d1",
         "guide-comment:series_1",
         "unknown",
-    ] {
-        for status in [TaskStatus::Todo, TaskStatus::Active] {
-            let root = make_bare_task("root", "chore", None, Some("https://gh/pull/8"), "2026-01-01");
-            let mut rev = make_bare_task("r1", "revision", Some("root"), None, "2026-01-02");
-            rev.status = status.clone();
-            rev.created_via = created_via.to_owned();
-            let mut tasks = vec![rev];
-            let mut chores = vec![root];
-            attach_in_progress_revision_flag(&mut tasks, &mut chores);
-            assert!(chores[0].has_in_progress_revision);
-            assert!(!chores[0].in_revision_blocked_only);
+    ];
+    for (idx, created_via) in origins.iter().enumerate() {
+        for (s_idx, status) in ["todo", "active"].iter().enumerate() {
+            let pr_url = format!("https://github.com/spinyfin/mono/pull/{}", 700 + idx * 2 + s_idx);
+            let root_id =
+                make_named_in_review_chore(&db, &product_id, &format!("Unrelated rev chore {idx}-{s_idx}"), &pr_url);
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET pr_head_sha = 'head-1', ci_required_state = 'fail' WHERE id = ?1",
+                    params![root_id],
+                )
+                .unwrap();
+            let created_via = if created_via.starts_with(boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX) {
+                format!("{created_via}_{s_idx}")
+            } else {
+                (*created_via).to_owned()
+            };
+            let rev = db
+                .create_revision(
+                    CreateRevisionInput::builder()
+                        .parent_task_id(root_id.clone())
+                        .description("Update label text")
+                        .created_via(created_via.clone())
+                        .force_duplicate(true)
+                        .build(),
+                    &checker,
+                )
+                .unwrap();
+            db.connect()
+                .unwrap()
+                .execute("UPDATE tasks SET status = ?2 WHERE id = ?1", params![rev.id, status])
+                .unwrap();
+
+            let tree = db.get_work_tree(&product_id).unwrap();
+            let root = tree.chores.iter().find(|c| c.id == root_id).unwrap();
+            assert!(root.has_in_progress_revision, "{created_via} ({status})");
+            assert!(!root.in_revision_blocked_only, "{created_via} ({status})");
             assert!(
-                !chores[0].has_in_progress_ci_fix_revision,
-                "unrelated revision {created_via} ({status}) must NOT set has_in_progress_ci_fix_revision"
+                !root.has_in_progress_ci_fix_revision,
+                "unrelated revision {created_via} ({status}) without ci_fix intent must NOT set has_in_progress_ci_fix_revision"
             );
         }
     }
 }
 
 #[test]
-fn in_progress_ci_fix_flag_false_when_ci_fix_blocked_and_unrelated_active() {
-    let root = make_bare_task("root", "chore", None, Some("https://gh/pull/9"), "2026-01-01");
-    let mut blocked_ci = make_bare_task("r1", "revision", Some("root"), None, "2026-01-02");
-    blocked_ci.status = TaskStatus::Blocked;
-    blocked_ci.created_via = "ci-fix:crm_1".to_owned();
-    let mut active_review = make_bare_task("r2", "revision", Some("root"), None, "2026-01-03");
-    active_review.status = TaskStatus::Active;
-    active_review.created_via = "pr_review:exec_1".to_owned();
+fn in_progress_ci_fix_flag_matches_human_and_engine_targets_and_rejects_mismatches() {
+    let db = WorkDb::open(":memory:".into()).unwrap();
+    let product_id = make_revision_product(&db, "ci-fix-targets");
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
 
-    let mut tasks = vec![blocked_ci, active_review];
-    let mut chores = vec![root];
-    attach_in_progress_revision_flag(&mut tasks, &mut chores);
+    let chore_flags = |root_id: &str| -> (bool, bool) {
+        let tree = db.get_work_tree(&product_id).unwrap();
+        let from_tree = tree.chores.iter().find(|c| c.id == root_id).unwrap();
+        let from_item = match db.get_work_item(root_id).unwrap() {
+            WorkItem::Chore(t) | WorkItem::Task(t) => t,
+            other => panic!("expected chore, got {other:?}"),
+        };
+        assert_eq!(
+            from_tree.has_in_progress_ci_fix_revision, from_item.has_in_progress_ci_fix_revision,
+            "tree and single-item projections must agree"
+        );
+        (
+            from_tree.has_in_progress_revision,
+            from_tree.has_in_progress_ci_fix_revision,
+        )
+    };
 
-    assert!(chores[0].has_in_progress_revision);
-    assert!(!chores[0].in_revision_blocked_only);
-    assert!(
-        !chores[0].has_in_progress_ci_fix_revision,
-        "a blocked CI-fix plus an active unrelated review revision must keep has_in_progress_ci_fix_revision false"
+    // 1. Explicit human CI-fix revision (active and queued) auto-binds to the
+    //    root's current failing head, goes true on matching head, false when
+    //    blocked, and false when the PR head advances to a new failing head.
+    for (s_idx, status) in ["todo", "active"].iter().enumerate() {
+        let root_id = make_named_in_review_chore(
+            &db,
+            &product_id,
+            &format!("Human ci-fix chore {s_idx}"),
+            &format!("https://github.com/spinyfin/mono/pull/{}", 801 + s_idx),
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_head_sha = 'head-1', ci_required_state = 'fail' WHERE id = ?1",
+                params![root_id],
+            )
+            .unwrap();
+        let rev = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(root_id.clone())
+                    .description("Fix flaky rust test")
+                    .created_via("operator")
+                    .ci_fix(true)
+                    .force_duplicate(true)
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = ?2 WHERE id = ?1", params![rev.id, status])
+            .unwrap();
+        assert_eq!(chore_flags(&root_id), (true, true), "matching human ci_fix ({status})");
+
+        // Blocked CI-fix plus an active unrelated human revision must stay false.
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'blocked' WHERE id = ?1", params![rev.id])
+            .unwrap();
+        let unrelated = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(root_id.clone())
+                    .description("Rename button label")
+                    .created_via("mac_app")
+                    .force_duplicate(true)
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'active' WHERE id = ?1",
+                params![unrelated.id],
+            )
+            .unwrap();
+        assert_eq!(
+            chore_flags(&root_id),
+            (true, false),
+            "blocked ci_fix + active unrelated human revision must stay false"
+        );
+
+        // Restore CI-fix to active, then advance PR head → mismatched head stays false.
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = ?2 WHERE id = ?1", params![rev.id, status])
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_head_sha = 'head-2' WHERE id = ?1",
+                params![root_id],
+            )
+            .unwrap();
+        assert_eq!(
+            chore_flags(&root_id),
+            (true, false),
+            "mismatched PR head must NOT set has_in_progress_ci_fix_revision"
+        );
+    }
+
+    // 2. Engine ci-fix:<attempt> revision matches while its attempt is pending/running
+    //    on the current head (even for pre-migration rows with ci_fix_intent = 0),
+    //    and turns false when the attempt ends or the head advances.
+    let engine_root = make_named_in_review_chore(
+        &db,
+        &product_id,
+        "Engine ci-fix chore",
+        "https://github.com/spinyfin/mono/pull/803",
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'head-eng-1', ci_required_state = 'fail' WHERE id = ?1",
+            params![engine_root],
+        )
+        .unwrap();
+    let attempt = db
+        .insert_ci_remediation(CiRemediationInsertInput {
+            product_id: product_id.clone(),
+            work_item_id: engine_root.clone(),
+            pr_url: "https://github.com/spinyfin/mono/pull/803".into(),
+            pr_number: 803,
+            head_branch: "fix-ci".into(),
+            head_sha_at_trigger: "head-eng-1".into(),
+            attempt_kind: "fix".into(),
+            consumes_budget: 1,
+            failed_checks: "[]".into(),
+            failure_kind: "pr_branch_ci".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .unwrap();
+    let legacy_rev = insert_ci_fix_revision_row(&db, &product_id, &engine_root, &attempt.id);
+    assert_eq!(chore_flags(&engine_root), (true, true), "pending engine ci-fix matches");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE ci_remediations SET status = 'failed' WHERE id = ?1",
+            params![attempt.id],
+        )
+        .unwrap();
+    assert_eq!(
+        chore_flags(&engine_root),
+        (true, false),
+        "ended engine ci-fix attempt must NOT set has_in_progress_ci_fix_revision"
+    );
+    // Human CI-fix explicitly targeting that latest failed attempt on the same head matches,
+    // until a newer attempt supersedes it.
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", params![legacy_rev])
+        .unwrap();
+    let human_after_failed = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(engine_root.clone())
+                .description("Fix the remaining test failure")
+                .created_via("cli")
+                .ci_fix(true)
+                .ci_fix_target_attempt_id(attempt.id.clone())
+                .force_duplicate(true)
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'active' WHERE id = ?1",
+            params![human_after_failed.id],
+        )
+        .unwrap();
+    assert_eq!(
+        chore_flags(&engine_root),
+        (true, true),
+        "human ci_fix targeting latest failed attempt on current head must match"
+    );
+    let newer_attempt = db
+        .insert_ci_remediation(CiRemediationInsertInput {
+            product_id: product_id.clone(),
+            work_item_id: engine_root.clone(),
+            pr_url: "https://github.com/spinyfin/mono/pull/803".into(),
+            pr_number: 803,
+            head_branch: "fix-ci".into(),
+            head_sha_at_trigger: "head-eng-1".into(),
+            attempt_kind: "recheck".into(),
+            consumes_budget: 0,
+            failed_checks: "[]".into(),
+            failure_kind: "pr_branch_ci".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .unwrap();
+    assert_ne!(newer_attempt.id, attempt.id);
+    assert_eq!(
+        chore_flags(&engine_root),
+        (true, false),
+        "human ci_fix targeting superseded attempt must NOT match"
     );
 }
 

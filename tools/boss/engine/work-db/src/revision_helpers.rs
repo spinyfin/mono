@@ -470,25 +470,6 @@ pub(crate) fn attach_revision_projections(mut tasks: Vec<Task>, chores: &[Task])
     tasks
 }
 
-/// Whether a revision's `created_via` origin can address a CI failure on its
-/// parent PR: either an engine-triggered CI-fix revision (`ci-fix:*`) or a
-/// human-filed revision (`operator`, `mac_app`, `cli`, `bossctl`).
-///
-/// Unrelated engine- or comment-triggered revisions (automated PR review,
-/// merge-conflict resolution, review/doc/guide comments, attention/progression,
-/// unknown) return `false` so they never mask a current CI failure or ended
-/// automatic repair as "repair in progress".
-fn is_ci_repair_revision_origin(created_via: &str) -> bool {
-    created_via.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX)
-        || matches!(
-            created_via,
-            "operator"
-                | boss_protocol::CREATED_VIA_MAC_APP
-                | boss_protocol::CREATED_VIA_CLI
-                | boss_protocol::CREATED_VIA_BOSSCTL
-        )
-}
-
 /// Set `has_in_progress_revision = true` on every chain-root task that has
 /// at least one descendant revision that can still change the PR.
 ///
@@ -506,8 +487,9 @@ fn is_ci_repair_revision_origin(created_via: &str) -> bool {
 ///
 /// Also sets `in_revision_blocked_only` when every counted revision for a
 /// root is `blocked`, so the card can show the badge as blocked rather than
-/// as running work, and sets `has_in_progress_ci_fix_revision` when at least
-/// one non-blocked counted revision targets CI (`ci-fix:*` or human-filed).
+/// as running work. `has_in_progress_ci_fix_revision` is populated separately
+/// by [`crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag`]
+/// using structured CI-fix intent and target head/attempt matching.
 pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut [Task]) {
     // Build a compact lookup: id → (kind, parent_task_id) for chain walking.
     let mut lookup: std::collections::HashMap<String, (TaskKind, Option<String>)> = std::collections::HashMap::new();
@@ -532,18 +514,16 @@ pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut 
         None
     }
 
-    // root id → (any open revision not blocked, any non-blocked CI-fix or human revision).
-    let mut open_roots: std::collections::HashMap<String, (bool, bool)> = std::collections::HashMap::new();
+    // root id → whether any open revision is not blocked.
+    let mut open_roots: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     for t in tasks.iter() {
         if t.kind == TaskKind::Revision
             && t.status.can_still_change_pr()
             && let Some(root_id) = walk_to_root(&t.id, &lookup)
         {
             let running = t.status != TaskStatus::Blocked;
-            let ci_fix_running = running && is_ci_repair_revision_origin(&t.created_via);
-            let entry = open_roots.entry(root_id).or_insert((false, false));
-            entry.0 |= running;
-            entry.1 |= ci_fix_running;
+            let entry = open_roots.entry(root_id).or_insert(false);
+            *entry |= running;
         }
     }
 
@@ -553,18 +533,16 @@ pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut 
 
     for task in tasks.iter_mut() {
         if task.kind != TaskKind::Revision
-            && let Some(&(running, ci_fix_running)) = open_roots.get(&task.id)
+            && let Some(&running) = open_roots.get(&task.id)
         {
             task.has_in_progress_revision = true;
             task.in_revision_blocked_only = !running;
-            task.has_in_progress_ci_fix_revision = ci_fix_running;
         }
     }
     for chore in chores.iter_mut() {
-        if let Some(&(running, ci_fix_running)) = open_roots.get(&chore.id) {
+        if let Some(&running) = open_roots.get(&chore.id) {
             chore.has_in_progress_revision = true;
             chore.in_revision_blocked_only = !running;
-            chore.has_in_progress_ci_fix_revision = ci_fix_running;
         }
     }
 }
@@ -1577,6 +1555,12 @@ pub(crate) fn attach_task_derived_projections_traced(
     attach_in_progress_revision_flag(&mut tasks, &mut chores);
     super::board_patch::attach_conflict_deferral(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     crate::merge_blocking::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
+    crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag(
+        conn,
+        &mut tasks,
+        &mut chores,
+        "attach_task_derived_projections",
+    );
     super::auto_stop_notice::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     attach_ready_for_review_flag(&mut tasks, &mut chores);
     if let Err(err) = attach_ai_reviewing_flag(conn, &mut tasks, &mut chores) {
@@ -1855,6 +1839,17 @@ pub fn insert_revision_in_tx(
             .build(),
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_revision_in_tx",
+    )?;
+    crate::github_dequeue_identity::persist_revision_ci_fix_target(
+        conn,
+        &id,
+        &root.id,
+        &created_via,
+        &crate::github_dequeue_identity::RevisionCiFixTarget {
+            ci_fix_intent: input.ci_fix,
+            target_head_sha: input.ci_fix_target_head_sha,
+            target_attempt_id: input.ci_fix_target_attempt_id,
+        },
     )?;
     // `query_task` reads the trailing `parent_task_id` column (via
     // `map_task_with_parent`), so the returned revision row already carries

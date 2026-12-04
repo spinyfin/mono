@@ -810,6 +810,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: review_scope_gate::migrate_scope_chore_bindings,
         },
         Migration {
+            id: crate::github_dequeue_identity::REVISION_CI_FIX_TARGET_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::github_dequeue_identity::migrate_revision_ci_fix_target,
+        },
+        Migration {
             id: run_rows::RUN_CONTEXT_SHAPE_MIGRATION_ID.into(),
             legacy_version: None,
             apply: run_rows::migrate_run_context_shape,

@@ -84,37 +84,54 @@ final class WorkCardStatusTests: XCTestCase {
     }
 
     func testUnrelatedRevisionDoesNotMaskQueueFailureOrStoppedRepair() {
-        // Active or queued review-feedback / merge-conflict revisions set
-        // hasInProgressRevision without setting hasInProgressCiFixRevision.
-        var queueTask = task()
-        queueTask.ciRequiredState = "success"
-        queueTask.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
-            badgeLabel: "CI", statusLine: "CI failed", tooltip: "Current head failed in queue")
-        queueTask.hasInProgressRevision = true
-        queueTask.inRevisionBlockedOnly = false
-        queueTask.hasInProgressCiFixRevision = false
-        let queueResult = status(queueTask, .ci)
-        XCTAssertEqual(queueResult.tone, .attention)
-        XCTAssertTrue(queueResult.summary.contains("needs attention"))
+        // Active or queued unrelated revisions — including unrelated human-filed
+        // revisions (label change, review feedback) and revisions targeting a
+        // mismatched head/attempt — set hasInProgressRevision without setting
+        // hasInProgressCiFixRevision.
+        for label in ["active unrelated human", "queued unrelated human", "mismatched head/attempt"] {
+            var queueTask = task()
+            queueTask.ciRequiredState = "success"
+            queueTask.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
+                badgeLabel: "CI", statusLine: "CI failed", tooltip: "Current head failed in queue")
+            queueTask.hasInProgressRevision = true
+            queueTask.inRevisionBlockedOnly = false
+            queueTask.hasInProgressCiFixRevision = false
+            let queueResult = status(queueTask, .ci)
+            XCTAssertEqual(queueResult.tone, .attention, label)
+            XCTAssertTrue(queueResult.summary.contains("needs attention"), label)
 
-        // Ended or abandoned automatic repair stays red when only an unrelated revision runs.
-        for repairStatus in ["failed", "abandoned"] {
-            var endedTask = task()
-            endedTask.ciRequiredState = "fail"
-            endedTask.hasInProgressRevision = true
-            endedTask.inRevisionBlockedOnly = false
-            endedTask.hasInProgressCiFixRevision = false
-            let stopped = WorkCardSnapshotContext(column: .review, ciRepairStatus: repairStatus)
-            let endedResult = status(endedTask, .ci, context: stopped)
-            XCTAssertEqual(endedResult.tone, .attention, repairStatus)
-            XCTAssertTrue(endedResult.summary.contains("stopped"), repairStatus)
+            // Ended or abandoned automatic repair stays red when no matching CI-fix revision runs.
+            for repairStatus in ["failed", "abandoned"] {
+                var endedTask = task()
+                endedTask.ciRequiredState = "fail"
+                endedTask.hasInProgressRevision = true
+                endedTask.inRevisionBlockedOnly = false
+                endedTask.hasInProgressCiFixRevision = false
+                let stopped = WorkCardSnapshotContext(column: .review, ciRepairStatus: repairStatus)
+                let endedResult = status(endedTask, .ci, context: stopped)
+                XCTAssertEqual(endedResult.tone, .attention, "\(label) / \(repairStatus)")
+                XCTAssertTrue(endedResult.summary.contains("stopped"), "\(label) / \(repairStatus)")
+            }
         }
 
-        // A genuine CI-fix revision turns both cases amber ("repair in progress").
-        queueTask.hasInProgressCiFixRevision = true
-        let repairingResult = status(queueTask, .ci)
-        XCTAssertEqual(repairingResult.tone, .pending)
-        XCTAssertTrue(repairingResult.summary.contains("repair in progress"))
+        // A matching human or engine CI-fix revision turns both cases amber ("repair in progress").
+        var matchingQueue = task()
+        matchingQueue.ciRequiredState = "success"
+        matchingQueue.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
+            badgeLabel: "CI", statusLine: "CI failed", tooltip: "Current head failed in queue")
+        matchingQueue.hasInProgressRevision = true
+        matchingQueue.hasInProgressCiFixRevision = true
+        let repairingQueue = status(matchingQueue, .ci)
+        XCTAssertEqual(repairingQueue.tone, .pending)
+        XCTAssertTrue(repairingQueue.summary.contains("repair in progress"))
+
+        var matchingEnded = task()
+        matchingEnded.ciRequiredState = "fail"
+        matchingEnded.hasInProgressRevision = true
+        matchingEnded.hasInProgressCiFixRevision = true
+        let repairingEnded = status(matchingEnded, .ci, context: .init(column: .review, ciRepairStatus: "failed"))
+        XCTAssertEqual(repairingEnded.tone, .pending)
+        XCTAssertTrue(repairingEnded.summary.contains("repair in progress"))
 
         // Without repair evidence or queue failure, diagnosis-pending stays amber.
         var diagnosisPending = task()

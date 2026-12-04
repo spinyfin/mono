@@ -1083,6 +1083,9 @@ async fn maybe_spawn_ci_revision(
             .description(description)
             .created_via(created_via)
             .reasoning(reasoning)
+            .ci_fix(true)
+            .ci_fix_target_head_sha(attempt.head_sha_at_trigger.clone())
+            .ci_fix_target_attempt_id(attempt.id.clone())
             .build(),
         pr_checker,
     ) {

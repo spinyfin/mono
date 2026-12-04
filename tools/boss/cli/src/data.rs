@@ -697,6 +697,9 @@ pub(crate) async fn run_create_revision(
             .depends_on(depends_on)
             .created_via(boss_protocol::CREATED_VIA_CLI)
             .autostart(!ctx.no_autostart)
+            .ci_fix(args.ci_fix)
+            .maybe_ci_fix_target_head_sha(normalize_non_empty(args.ci_fix_head))
+            .maybe_ci_fix_target_attempt_id(normalize_non_empty(args.ci_fix_attempt))
             .build(),
     )
     .await?;

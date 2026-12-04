@@ -891,13 +891,29 @@ extension EngineClient {
     /// File a revision on `parentTaskId`'s open PR. The worker's deliverable
     /// is a new commit on the parent's PR branch, not a new PR.
     @discardableResult
-    func sendCreateRevision(parentTaskId: String, description: String) -> String? {
-        sendLine([
+    func sendCreateRevision(
+        parentTaskId: String,
+        description: String,
+        ciFix: Bool = false,
+        ciFixTargetHeadSha: String? = nil,
+        ciFixTargetAttemptId: String? = nil
+    ) -> String? {
+        var payload: [String: Any] = [
             "type": "create_revision",
             "parent_task_id": parentTaskId,
             "description": description,
             "created_via": "operator",
-        ])
+        ]
+        if ciFix {
+            payload["ci_fix"] = true
+        }
+        if let ciFixTargetHeadSha, !ciFixTargetHeadSha.isEmpty {
+            payload["ci_fix_target_head_sha"] = ciFixTargetHeadSha
+        }
+        if let ciFixTargetAttemptId, !ciFixTargetAttemptId.isEmpty {
+            payload["ci_fix_target_attempt_id"] = ciFixTargetAttemptId
+        }
+        return sendLine(payload)
     }
 
     func sendRegisterAppSession() {

@@ -1039,6 +1039,10 @@ mod floor_tests {
                 }),
             ),
             (
+                super::super::github_dequeue_identity::REVISION_CI_FIX_TARGET_MIGRATION_ID,
+                Box::new(|c| super::super::github_dequeue_identity::migrate_revision_ci_fix_target(c).unwrap()),
+            ),
+            (
                 super::super::merge_blocking::QUEUE_DEPARTURES_MIGRATION_ID,
                 Box::new(|c| super::super::merge_blocking::migrate_github_queue_departures(c).unwrap()),
             ),
