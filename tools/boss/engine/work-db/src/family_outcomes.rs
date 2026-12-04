@@ -702,11 +702,42 @@ fn read_launch_arms(
     roots: &[&str],
     experiment: &str,
 ) -> Result<HashMap<String, Vec<RecordedLaunchArm>>> {
+    Ok(read_launch_arm_sets(conn, roots)?
+        .into_iter()
+        .map(|(root, launches)| {
+            let arms = launches.into_iter().map(|launch| launch.arm(experiment)).collect();
+            (root, arms)
+        })
+        .collect())
+}
+
+pub(crate) struct LaunchArmSet {
+    pub execution_id: String,
+    pub started: i64,
+    pub driver: Option<String>,
+    pub arms: Option<std::collections::BTreeMap<String, String>>,
+}
+
+impl LaunchArmSet {
+    pub(crate) fn arm(&self, key: &str) -> RecordedLaunchArm {
+        match &self.arms {
+            None => RecordedLaunchArm::NotRecorded,
+            Some(set) => match set.get(key) {
+                Some(arm) => RecordedLaunchArm::Arm(arm.clone()),
+                None => RecordedLaunchArm::NotEnrolled,
+            },
+        }
+    }
+}
+
+/// Shared launch population and merge cutoff for cost reports and run status.
+pub(crate) fn read_launch_arm_sets(conn: &Connection, roots: &[&str]) -> Result<HashMap<String, Vec<LaunchArmSet>>> {
     let ids = query_ensure::id_array(roots);
-    let mut arms: HashMap<String, Vec<RecordedLaunchArm>> = HashMap::new();
+    let mut arms: HashMap<String, Vec<LaunchArmSet>> = HashMap::new();
     for join in [task_execution_join("e"), guide_execution_join("e")] {
         let mut stmt = conn.prepare(&format!(
-            "{} SELECT roots.cycle_root_id, e.experiment_arms
+            "{} SELECT roots.cycle_root_id, e.experiment_arms, e.id,
+                       CAST(COALESCE(e.started_at, e.created_at) AS INTEGER), e.driver
              FROM roots
              JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
              {join}
@@ -714,19 +745,24 @@ fn read_launch_arms(
             family_cte_of_bound_roots()
         ))?;
         let rows = stmt.query_map([&ids], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            let text: Option<String> = row.get(1)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                LaunchArmSet {
+                    execution_id: row.get(2)?,
+                    started: row.get(3)?,
+                    driver: row.get(4)?,
+                    arms: text.as_deref().and_then(execution_launch_config::parse_arm_set),
+                },
+            ))
         })?;
         for row in rows {
-            let (root, text) = row?;
-            let arm = match text.as_deref().and_then(execution_launch_config::parse_arm_set) {
-                None => RecordedLaunchArm::NotRecorded,
-                Some(set) => match set.get(experiment) {
-                    Some(arm) => RecordedLaunchArm::Arm(arm.clone()),
-                    None => RecordedLaunchArm::NotEnrolled,
-                },
-            };
-            arms.entry(root).or_default().push(arm);
+            let (root, launch) = row?;
+            arms.entry(root).or_default().push(launch);
         }
+    }
+    for launches in arms.values_mut() {
+        launches.sort_by(|a, b| (a.started, &a.execution_id).cmp(&(b.started, &b.execution_id)));
     }
     Ok(arms)
 }

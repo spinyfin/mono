@@ -175,6 +175,37 @@ impl WorkDb {
         })
     }
 
+    /// The newest launch's outcomes for each of `ids`, in one read that never
+    /// touches prompt bodies. An execution with no recorded launch is absent.
+    pub fn latest_launch_applications(&self, ids: &[&str]) -> Result<BTreeMap<String, (i64, TreatmentApplications)>> {
+        if ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT execution_id, id, applications FROM worker_launch_evidence
+             WHERE id IN (SELECT MAX(id) FROM worker_launch_evidence
+                          WHERE execution_id IN (SELECT value FROM json_each(?1)) GROUP BY execution_id)",
+        )?;
+        let rows = stmt
+            .query_map([query_ensure::id_array(ids)], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut latest = BTreeMap::new();
+        for (execution_id, launch_id, applications) in rows {
+            // Unreadable outcomes read as missing evidence, not as "applied".
+            if let Ok(applications) = serde_json::from_str(&applications) {
+                latest.insert(execution_id, (launch_id, applications));
+            }
+        }
+        Ok(latest)
+    }
+
     /// Read exactly one prompt, with an explicit byte bound (maximum 16 MiB).
     /// Oversized prompts are errors, never silently truncated history.
     pub fn launch_prompt(&self, execution_id: &str, launch_id: i64, max_bytes: u32) -> Result<LaunchPrompt> {

@@ -10,6 +10,8 @@ pub mod dedup;
 mod dispatch_focus;
 mod doing_section;
 mod engine_app;
+mod execution_experiments;
+pub use execution_experiments::*;
 mod health_wire;
 mod host_registry_wire;
 mod hosted_pane_status;

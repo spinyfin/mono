@@ -592,6 +592,52 @@ fn execution_rows_carry_no_runtime_half_fields() {
 }
 
 #[test]
+fn execution_experiments_are_stripped_for_workers() {
+    let mut with_experiments = execution();
+    *with_experiments.experiments = boss_protocol::ExecutionExperiments {
+        arms: Some(std::collections::BTreeMap::from([(
+            "terse_worker_output".into(),
+            "treatment".into(),
+        )])),
+        launch: Some(boss_protocol::ExperimentLaunch {
+            launch_id: 7,
+            applications: std::collections::BTreeMap::from([(
+                "terse_worker_output".into(),
+                boss_protocol::ExperimentApplication {
+                    applied: true,
+                    reason: None,
+                },
+            )]),
+        }),
+        family: None,
+    };
+
+    for event in [
+        FrontendEvent::ExecutionResult {
+            execution: with_experiments.clone(),
+        },
+        FrontendEvent::ExecutionsList {
+            work_item_id: Some("chore_1".into()),
+            executions: vec![with_experiments],
+        },
+    ] {
+        let after = sanitize_event_for_worker(event);
+        match after {
+            FrontendEvent::ExecutionResult { execution } => {
+                assert_eq!(*execution.experiments, boss_protocol::ExecutionExperiments::default());
+            }
+            FrontendEvent::ExecutionsList { executions, .. } => {
+                assert_eq!(
+                    *executions[0].experiments,
+                    boss_protocol::ExecutionExperiments::default()
+                );
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn execution_host_id_is_stripped_for_workers() {
     let mut placed = execution();
     placed.host_id = Some("zakalwe".into());

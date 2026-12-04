@@ -170,6 +170,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetEnginePoolConfig => Box::pin(engine_meta::handle_get_engine_pool_config(ctx, r)),
         r @ FrontendRequest::GetEngineVersion => Box::pin(engine_meta::handle_get_engine_version(ctx, r)),
         r @ FrontendRequest::GetExecution { .. } => Box::pin(executions::handle_get_execution(ctx, r)),
+        r @ FrontendRequest::GetExecutionLaunchPrompt { .. } => {
+            Box::pin(executions::handle_get_execution_launch_prompt(ctx, r))
+        }
         r @ FrontendRequest::GetHost { .. } => Box::pin(hosts::handle_get_host(ctx, r)),
         r @ FrontendRequest::GetIdea { .. } => Box::pin(ideas::handle_get_idea(ctx, r)),
         r @ FrontendRequest::GetPrBody { .. } => Box::pin(pr_status::handle_get_pr_body(ctx, r)),

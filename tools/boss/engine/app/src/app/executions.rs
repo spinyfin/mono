@@ -313,7 +313,18 @@ pub(super) async fn handle_list_executions(ctx: Dispatch, req: FrontendRequest) 
             "execution history read ready"
         );
         match result {
-            Ok(executions) => {
+            Ok(mut executions) => {
+                let ids: Vec<_> = executions.iter().map(|e| e.id.as_str()).collect();
+                let mut experiments = match work_db.execution_experiments(&ids, &experiment_applicable_drivers) {
+                    Ok(values) => values,
+                    Err(err) => {
+                        send_work_error(&sink, &request_id, &err);
+                        return;
+                    }
+                };
+                for execution in &mut executions {
+                    *execution.experiments = experiments.remove(&execution.id).unwrap_or_default();
+                }
                 send_response(
                     &sink,
                     &request_id,
@@ -371,12 +382,61 @@ pub(super) async fn handle_get_execution(ctx: Dispatch, req: FrontendRequest) {
         unreachable!()
     };
     match work_db.get_execution(&id) {
-        Ok(execution) => {
+        Ok(mut execution) => {
+            match work_db.execution_experiments(&[&execution.id], &experiment_applicable_drivers) {
+                Ok(mut values) => {
+                    *execution.experiments = values.remove(&execution.id).unwrap_or_default();
+                }
+                Err(err) => {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+            }
             send_response(&sink, &request_id, FrontendEvent::ExecutionResult { execution });
         }
         Err(err) => {
             send_work_error(&sink, &request_id, &err);
         }
+    }
+}
+
+/// Drivers an experiment key applies to, so a family's counted arm matches
+/// what `boss cost experiment` reports for it.
+pub(super) fn experiment_applicable_drivers(key: &str) -> Option<&'static [&'static str]> {
+    boss_feature_flags::experiment_applicable_drivers(key).drivers()
+}
+
+/// Largest prompt body one response carries; the launch evidence read fails
+/// loudly rather than truncating a larger one.
+const LAUNCH_PROMPT_MAX_BYTES: u32 = 16 * 1024 * 1024;
+
+/// `GetExecutionLaunchPrompt`: the launch prompt as persisted at launch.
+pub(super) async fn handle_get_execution_launch_prompt(ctx: Dispatch, req: FrontendRequest) {
+    let Dispatch {
+        work_db,
+        sink,
+        request_id,
+        ..
+    } = ctx;
+    let FrontendRequest::GetExecutionLaunchPrompt {
+        execution_id,
+        launch_id,
+    } = req
+    else {
+        unreachable!()
+    };
+    match work_db.launch_prompt_view(&execution_id, launch_id, LAUNCH_PROMPT_MAX_BYTES) {
+        Ok(view) => send_response(
+            &sink,
+            &request_id,
+            FrontendEvent::ExecutionLaunchPrompt {
+                execution_id: view.execution_id,
+                state: view.state,
+                launch: view.launch,
+                prompt: view.prompt,
+            },
+        ),
+        Err(err) => send_work_error(&sink, &request_id, &err),
     }
 }
 

@@ -53,6 +53,8 @@ pub const SANITIZED_EXECUTION_FIELDS: &[&str] = &[
 /// [`SANITIZED_EXECUTION_FIELDS`] are not carried by [`WorkExecution`].
 fn sanitize_execution(mut execution: WorkExecution) -> WorkExecution {
     execution.host_id = None;
+    // A worker must not read which experiment arms it or its siblings drew.
+    *execution.experiments = Default::default();
     execution
 }
 

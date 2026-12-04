@@ -504,6 +504,9 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         | R::ListFeatureFlags
         | R::ListHosts
         | R::ListLiveStatusDisabledSlots
+        // A launch prompt is the full text a worker was given, which is
+        // runtime state like the transcript.
+        | R::GetExecutionLaunchPrompt { .. }
         | R::TailRunTranscript { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 
         // The mediated write API re-derives the caller's execution from the
