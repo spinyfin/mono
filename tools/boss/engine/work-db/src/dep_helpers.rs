@@ -709,18 +709,23 @@ pub(crate) fn add_dependency_edge_in_tx_as_actor(
     let edge = insert_validated_dependency_edge(conn, dependent_id, prerequisite_id, relation, now_epoch)?;
     // A worker that asked "wait for <prerequisite>?" is answered by this edge.
     // Resolve it first: the auto-block below skips an already-blocked dependent.
-    if relation == RELATION_BLOCKS {
-        let _ = crate::prerequisite_edge_resolution::resolve_matching_link_question(
+    let resolved_link_question = if relation == RELATION_BLOCKS {
+        crate::prerequisite_edge_resolution::resolve_matching_link_question(
             conn,
             dependent_id,
             prerequisite_id,
             now_epoch,
             actor,
-        )?;
-    }
+        )?
+    } else {
+        false
+    };
     // Auto-block (Q4): if the new edge introduces a gating prereq, flip
     // the dependent to `blocked` and (defect #2) reap any live worker.
     let reaped = maybe_engine_block_dependent_as_actor(pending, conn, dependent_id, now_epoch, actor)?;
+    if resolved_link_question {
+        crate::prerequisite_question::stamp_answered_waiting(conn, dependent_id)?;
+    }
     Ok((edge, reaped))
 }
 

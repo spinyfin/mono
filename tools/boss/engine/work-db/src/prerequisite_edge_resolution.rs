@@ -62,18 +62,25 @@ pub(crate) fn resolve_matching_link_question(
     if changed != 1 {
         return Ok(false);
     }
-    // Leave `blocked` / `awaiting_operator_answer` so the engine auto-block that
-    // follows re-parks the task as `blocked` / `dependency`.
+    // Leave `blocked` / `awaiting_operator_answer` and restore `autostart = 1`
+    // (cleared when the question parked the task) so the engine auto-block that
+    // follows re-parks the task as `blocked` / `dependency` when gated, or
+    // leaves it dispatchable in `todo` when the prerequisite is already done.
     crate::task_status_audit::execute(
         conn,
         "resolve_matching_link_question",
         actor,
-        "UPDATE tasks SET status = 'todo', blocked_reason = NULL, blocked_detail = NULL
+        "UPDATE tasks SET status = 'todo', blocked_reason = NULL, blocked_detail = NULL,
+         autostart = 1, last_status_actor = ?2, updated_at = ?3
          WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_operator_answer'",
-        [dependent_id],
+        params![dependent_id, actor, now_epoch],
     )?;
     if let Some(task) = query_task(conn, dependent_id)? {
-        crate::prerequisite_question::queue_gated_execution(conn, &task, &record.question)?;
+        if deps::gating_prereqs_for(conn, &task.id)?.is_empty() {
+            crate::prerequisite_question::queue_ready_execution(conn, &task, &record.question)?;
+        } else {
+            crate::prerequisite_question::queue_gated_execution(conn, &task, &record.question)?;
+        }
     }
     tracing::info!(
         work_item_id = dependent_id,

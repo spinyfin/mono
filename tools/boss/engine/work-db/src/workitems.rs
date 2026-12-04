@@ -923,6 +923,12 @@ impl WorkDb {
         // `chore` kind keeps the task dispatchable instead of permanently
         // wedging it.
         let kind_override = pr_number.is_some().then_some(TaskKind::Followup);
+        let pr_owner_id = if source_task.kind == TaskKind::Revision {
+            chain_root(&tx, &source_task.id)?
+        } else {
+            source_task.id.clone()
+        };
+        let depends_on = crate::review_findings_followup::unfinished_origin_dependency(&tx, &pr_owner_id)?;
 
         let new_task = insert_chore_in_tx(
             &tx,
@@ -940,6 +946,7 @@ impl WorkDb {
                 .maybe_kind_override(kind_override)
                 .maybe_origin_task_short_id(source_task.short_id)
                 .maybe_origin_pr_number(pr_number)
+                .depends_on(depends_on)
                 .build(),
         )?;
 

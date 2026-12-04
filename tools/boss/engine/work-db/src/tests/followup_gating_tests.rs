@@ -65,7 +65,7 @@ fn followups_from_in_review_origin_without_a_bound_pr_each_wait_on_it() {
     let db = WorkDb::open(temp_db_path("followup-gating-no-pr")).unwrap();
     let product = create_test_product(&db);
     let origin = origin_task(&db, &product.id, "Origin chore");
-    // In flight, but no PR url on the row (the observed shape).
+    // In flight, with no PR url recorded on the row.
     set_state(&db, &origin.id, "in_review", None);
 
     let ids = approve_two(&db, &origin.id, &FakePrStateChecker::always(PrOpenState::Open));
@@ -200,25 +200,44 @@ fn link_question(prerequisite: &Task) -> OperatorQuestion {
     }
 }
 
-/// Store `question` as the asking task's open question and park it the way the
-/// stopped run does.
+/// Store `question` as the asking task's open question and park it through the
+/// real stopped/failed worker-question path (`autostart = 0`, failed asking
+/// execution, `blocked` / `awaiting_operator_answer`).
 fn ask(db: &WorkDb, asking: &Task, question: &OperatorQuestion) {
     let execution = db
         .create_execution(
             CreateExecutionInput::builder()
                 .work_item_id(&asking.id)
                 .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Ready)
                 .repo_remote_url(crate::test_support::TEST_REPO_REMOTE_URL)
                 .build(),
         )
         .unwrap();
-    let conn = db.connect().unwrap();
-    crate::pr_flow::insert_question(&conn, &execution.id, "prop_edge", question).unwrap();
-    conn.execute(
-        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
-        [&asking.id],
+    db.start_execution_run(
+        &execution.id,
+        "worker-ask",
+        "repo-test",
+        "lease-test",
+        "ws-test",
+        "/tmp/ws-test",
     )
     .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        crate::pr_flow::insert_question(&conn, &execution.id, "prop_edge", question).unwrap();
+    }
+    db.record_worker_awaiting_operator_answer(&execution.id, "needs prerequisite", question)
+        .unwrap()
+        .expect("live execution parks the asking task");
+    let parked = task(db, &asking.id);
+    assert_eq!(parked.status, TaskStatus::Blocked);
+    assert_eq!(parked.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(!parked.autostart, "worker question path must clear autostart");
+    assert_eq!(
+        db.latest_execution_for_work_item(&asking.id).unwrap().unwrap().status,
+        ExecutionStatus::Failed
+    );
 }
 
 fn add_edge(db: &WorkDb, dependent: &str, prerequisite: &str) {
@@ -251,6 +270,69 @@ fn matching_edge_answers_the_open_link_question() {
     let parked = task(&db, &asking.id);
     assert_eq!(parked.status, TaskStatus::Blocked);
     assert_eq!(parked.blocked_reason.as_deref(), Some("dependency"));
+    assert!(parked.autostart, "edge-answered question must restore autostart");
+    assert_eq!(
+        parked.blocked_detail.as_deref(),
+        Some("Answered · waits for Prerequisite")
+    );
+    assert_eq!(
+        db.latest_execution_for_work_item(&asking.id).unwrap().unwrap().status,
+        ExecutionStatus::WaitingDependency
+    );
+
+    // Once the prerequisite finishes, the dependent returns to todo with a
+    // ready continuation and no autostart_disabled admission blocker.
+    db.update_work_item(
+        &prerequisite.id,
+        WorkItemPatch {
+            status: Some("done".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let resumed = task(&db, &asking.id);
+    assert_eq!(resumed.status, TaskStatus::Todo);
+    assert!(resumed.autostart);
+    assert_eq!(
+        db.latest_execution_for_work_item(&asking.id).unwrap().unwrap().status,
+        ExecutionStatus::Ready
+    );
+    let facts = db.dispatch_admission_facts(&asking.id).unwrap();
+    assert!(!facts.autostart_disabled, "autostart blocker must be cleared");
+}
+
+#[test]
+fn matching_edge_to_already_done_prerequisite_queues_ready_continuation() {
+    let db = WorkDb::open(temp_db_path("edge-done-prereq")).unwrap();
+    let product = create_test_product(&db);
+    let asking = origin_task(&db, &product.id, "Asking");
+    let prerequisite = origin_task(&db, &product.id, "Already Done");
+    ask(&db, &asking, &link_question(&prerequisite));
+
+    // Prerequisite finishes before the matching edge is added.
+    set_state(&db, &prerequisite.id, "done", None);
+
+    add_edge(&db, &asking.id, &prerequisite.id);
+
+    let records = db.list_operator_questions(&asking.id).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].status, OperatorQuestionStatus::Answered);
+    assert_eq!(records[0].answer, Some(OperatorAnswer::YesNo { value: true }));
+    assert_eq!(
+        records[0].answered_by.as_deref(),
+        Some(crate::prerequisite_edge_resolution::ANSWERED_BY_DEPENDENCY_EDGE)
+    );
+    let resumed = task(&db, &asking.id);
+    assert_eq!(resumed.status, TaskStatus::Todo);
+    assert_eq!(resumed.blocked_reason, None);
+    assert!(resumed.autostart);
+    assert_eq!(
+        db.latest_execution_for_work_item(&asking.id).unwrap().unwrap().status,
+        ExecutionStatus::Ready,
+        "an already-satisfied prerequisite must queue a ready continuation instead of stranding the task",
+    );
+    let facts = db.dispatch_admission_facts(&asking.id).unwrap();
+    assert!(!facts.autostart_disabled);
 }
 
 #[test]
@@ -289,4 +371,228 @@ fn matching_edge_leaves_other_question_kinds_open() {
 
     let records = db.list_operator_questions(&asking.id).unwrap();
     assert_eq!(records[0].status, OperatorQuestionStatus::Open);
+}
+
+// ── Deferred-scope "Create task" gating ─────────────────────────────────────
+
+fn file_deferred_scope(db: &WorkDb, execution_id: &str, summary: &str) -> WorkAttentionItem {
+    let marker = format!("[deferred-scope] summary=\"{summary}\" reason=\"separate concern\"");
+    db.create_attention_item(CreateAttentionItemInput {
+        execution_id: Some(execution_id.to_owned()),
+        work_item_id: None,
+        kind: boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_ATTENTION_KIND.to_owned(),
+        status: None,
+        title: "Worker deferred scope".to_owned(),
+        body_markdown: format!("Worker deferred scope.\n\n```\n{marker}\n```"),
+        resolved_at: None,
+    })
+    .unwrap()
+}
+
+#[test]
+fn deferred_scope_create_task_from_in_review_origin_waits_until_done() {
+    let db = WorkDb::open(temp_db_path("deferred-scope-in-review")).unwrap();
+    let product = create_test_product(&db);
+    let origin = origin_task(&db, &product.id, "Origin chore");
+    set_state(
+        &db,
+        &origin.id,
+        "in_review",
+        Some("https://github.com/spinyfin/mono/pull/81"),
+    );
+    let exec = create_ready_chore_execution(&db, origin.id.clone());
+    let attn = file_deferred_scope(&db, &exec.id, "Wire secondary path");
+
+    let (_, created) = db.create_task_from_deferred_scope_attention(&attn.id).unwrap();
+    db.reconcile_product_executions(&product.id).unwrap();
+
+    let created = task(&db, &created.id);
+    assert_eq!(created.status, TaskStatus::Blocked);
+    assert_eq!(created.blocked_reason.as_deref(), Some("dependency"));
+    assert_eq!(prerequisite_ids(&db, &created.id), vec![origin.id.clone()]);
+    assert_eq!(
+        db.latest_execution_for_work_item(&created.id).unwrap().unwrap().status,
+        ExecutionStatus::WaitingDependency
+    );
+
+    db.update_work_item(
+        &origin.id,
+        WorkItemPatch {
+            status: Some("done".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(task(&db, &created.id).status, TaskStatus::Todo);
+    assert_eq!(
+        db.latest_execution_for_work_item(&created.id).unwrap().unwrap().status,
+        ExecutionStatus::Ready
+    );
+}
+
+#[test]
+fn deferred_scope_create_task_from_satisfied_origin_is_not_gated() {
+    let db = WorkDb::open(temp_db_path("deferred-scope-done")).unwrap();
+    let product = create_test_product(&db);
+    let origin = origin_task(&db, &product.id, "Done origin");
+    set_state(
+        &db,
+        &origin.id,
+        "done",
+        Some("https://github.com/spinyfin/mono/pull/82"),
+    );
+    let exec = create_ready_chore_execution(&db, origin.id.clone());
+    let attn = file_deferred_scope(&db, &exec.id, "Post-merge cleanup");
+
+    let (_, created) = db.create_task_from_deferred_scope_attention(&attn.id).unwrap();
+    assert!(prerequisite_ids(&db, &created.id).is_empty());
+    assert_ne!(task(&db, &created.id).status, TaskStatus::Blocked);
+}
+
+#[test]
+fn deferred_scope_create_task_from_revision_origin_gates_on_chain_root() {
+    let db = WorkDb::open(temp_db_path("deferred-scope-revision")).unwrap();
+    let product = create_test_product(&db);
+    let root = origin_task(&db, &product.id, "Root PR chore");
+    set_state(
+        &db,
+        &root.id,
+        "in_review",
+        Some("https://github.com/spinyfin/mono/pull/83"),
+    );
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(root.id.clone())
+                .description("address review")
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    let rev_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&revision.id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .repo_remote_url(crate::test_support::TEST_REPO_REMOTE_URL)
+                .build(),
+        )
+        .unwrap();
+    let attn = file_deferred_scope(&db, &rev_exec.id, "Follow-up from revision");
+
+    let (_, created) = db.create_task_from_deferred_scope_attention(&attn.id).unwrap();
+    assert_eq!(
+        prerequisite_ids(&db, &created.id),
+        vec![root.id.clone()],
+        "deferred-scope follow-up from a revision must gate on the PR-owning chain root",
+    );
+    assert_eq!(task(&db, &created.id).status, TaskStatus::Blocked);
+    assert_eq!(task(&db, &created.id).blocked_reason.as_deref(), Some("dependency"));
+}
+
+// ── Scope-gate "follow up" choice end-to-end gating ─────────────────────────
+
+fn scope_expanding_finding() -> boss_pr_review::ConsolidatedFinding {
+    boss_pr_review::ConsolidatedFinding::builder()
+        .id("C1")
+        .severity(boss_pr_review::ReviewFindingSeverity::High)
+        .category(boss_pr_review::ReviewFindingCategory::Correctness)
+        .confidence(boss_pr_review::ReviewFindingConfidence::High)
+        .file("src/store.rs")
+        .title("Backfill stored rows")
+        .detail("Requires a separate backfill pass.")
+        .sources(vec!["claude-1".to_owned()])
+        .scope_expanding(true)
+        .scope_reason("A")
+        .build()
+}
+
+fn find_task_by_created_via(db: &WorkDb, created_via: &str) -> Task {
+    let conn = db.connect().unwrap();
+    let id: String = conn
+        .query_row(
+            "SELECT id FROM tasks WHERE created_via = ?1 AND deleted_at IS NULL",
+            [created_via],
+            |row| row.get(0),
+        )
+        .unwrap();
+    query_task(&conn, &id).unwrap().unwrap()
+}
+
+#[test]
+fn scope_gate_followup_from_in_review_root_waits_until_root_is_done() {
+    let db = WorkDb::open(temp_db_path("scope-gate-in-review")).unwrap();
+    let product = create_test_product(&db);
+    let root = origin_task(&db, &product.id, "Open PR root");
+    let pr_url = "https://github.com/spinyfin/mono/pull/84";
+    set_state(&db, &root.id, "in_review", Some(pr_url));
+    let root = task(&db, &root.id);
+
+    let proposal_id = "prop_scope_in_review";
+    let decision = db
+        .test_raise_review_scope_gate_decision(&root, &root.id, proposal_id, 84, pr_url, &[scope_expanding_finding()])
+        .unwrap();
+    db.answer_operator_question(
+        &decision.id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C1".to_owned(), CHOICE_FOLLOW_UP.to_owned())]),
+        },
+    )
+    .unwrap();
+
+    db.reconcile_product_executions(&product.id).unwrap();
+    let followup = find_task_by_created_via(&db, &format!("{CREATED_VIA_FOLLOWUP_PREFIX}{proposal_id}"));
+    assert_eq!(prerequisite_ids(&db, &followup.id), vec![root.id.clone()]);
+    assert_eq!(followup.status, TaskStatus::Blocked);
+    assert_eq!(followup.blocked_reason.as_deref(), Some("dependency"));
+    let exec = db.latest_execution_for_work_item(&followup.id).unwrap().unwrap();
+    assert_eq!(exec.status, ExecutionStatus::WaitingDependency);
+
+    db.update_work_item(
+        &root.id,
+        WorkItemPatch {
+            status: Some("done".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(task(&db, &followup.id).status, TaskStatus::Todo);
+    assert_eq!(
+        db.latest_execution_for_work_item(&followup.id).unwrap().unwrap().status,
+        ExecutionStatus::Ready
+    );
+}
+
+#[test]
+fn scope_gate_followup_from_merged_root_is_not_gated() {
+    let db = WorkDb::open(temp_db_path("scope-gate-merged")).unwrap();
+    let product = create_test_product(&db);
+    let root = origin_task(&db, &product.id, "Merged PR root");
+    let pr_url = "https://github.com/spinyfin/mono/pull/85";
+    set_state(&db, &root.id, "in_review", Some(pr_url));
+    let root = task(&db, &root.id);
+
+    let proposal_id = "prop_scope_merged";
+    let decision = db
+        .test_raise_review_scope_gate_decision(&root, &root.id, proposal_id, 85, pr_url, &[scope_expanding_finding()])
+        .unwrap();
+    // Root merges before the owner picks "follow up".
+    set_state(&db, &root.id, "done", Some(pr_url));
+
+    db.answer_operator_question(
+        &decision.id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C1".to_owned(), CHOICE_FOLLOW_UP.to_owned())]),
+        },
+    )
+    .unwrap();
+
+    db.reconcile_product_executions(&product.id).unwrap();
+    let followup = find_task_by_created_via(&db, &format!("{CREATED_VIA_FOLLOWUP_PREFIX}{proposal_id}"));
+    assert!(prerequisite_ids(&db, &followup.id).is_empty());
+    assert_eq!(followup.status, TaskStatus::Todo);
+    assert_eq!(
+        db.latest_execution_for_work_item(&followup.id).unwrap().unwrap().status,
+        ExecutionStatus::Ready
+    );
 }
