@@ -448,6 +448,14 @@ log_entry = {
         if tool in {"read_file", "list_directory", "fs_write", "str_replace", "fs_append", "delete_file"}
         else None
     ),
+    "search_root": {
+        "resource_matches_work": resolve_in_work(res) == work,
+        "operand_keys": [k for k in ("path", "targetFile", "file_path", "target_file") if k in ti],
+        "operands_match_resource": all(
+            isinstance(ti[k], str) and resolve_in_work(ti[k]) == resolve_in_work(res)
+            for k in ("path", "targetFile", "file_path", "target_file") if k in ti
+        ),
+    } if tool in {"file_search", "grep_search"} else None,
     "behavior": behavior,
     "message": message,
     "post_tool_use_before": post_before,
@@ -591,6 +599,7 @@ def run_cap_allow_deny(args) -> dict:
             "has_resource": entry["has_resource"],
             "resource_matches_command": entry["resource_matches_command"],
             "resource_matches_target": entry["resource_matches_target"],
+            "search_root": entry["search_root"],
             "message": entry["message"],
         }
 
