@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import json
+import re
 from pathlib import Path
 import sys
 import unittest
@@ -9,7 +10,8 @@ import unittest
 
 EVIDENCE = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
 LAUNCHER_EVIDENCE = [json.loads(line) for line in Path(sys.argv[2]).read_text().splitlines()]
-del sys.argv[1:3]
+PROFILE = Path(sys.argv[3])
+del sys.argv[1:4]
 
 
 def launcher_row(case):
@@ -22,6 +24,13 @@ def launcher_row(case):
 def rows(case, source, **fields):
     return [r for r in EVIDENCE if r["case"] == case and r["source"] == source
             and all(r.get(k) == v for k, v in fields.items())]
+
+
+def capability_row(case):
+    matches = rows(case, "capability_qualification")
+    if len(matches) != 1:
+        raise AssertionError(f"expected 1 capability row for {case!r}, got {len(matches)}")
+    return matches[0]
 
 
 class EvidenceTest(unittest.TestCase):
@@ -155,6 +164,154 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(seq_types[0], "ContextualHookInvoked")
         self.assertEqual(seq_types.count("turn_start"), 1)
         self.assertEqual(seq_types.count("turn_end"), 1)
+
+    def test_capability_mediation_allow_deny_across_all_nine_tools(self):
+        ad = capability_row("capabilities_allow_deny")
+        self.assertEqual(ad["exit_code"], 0)
+        self.assertEqual(ad["cleanup_count"], 0)
+        self.assertEqual(ad["permission_request_count"], 18)
+        self.assertEqual(ad["pending_interaction_count"], 0)
+        expected_tools = {
+            "read_file": "fs_read",
+            "list_directory": "fs_read",
+            "file_search": "fs_read",
+            "grep_search": "fs_read",
+            "fs_write": "fs_write",
+            "str_replace": "fs_write",
+            "fs_append": "fs_write",
+            "delete_file": "fs_write",
+            "execute_bash": "shell",
+        }
+        for tool_name, expected_cap in expected_tools.items():
+            allow_entry = ad["decisions_by_tool"][f"{tool_name}:allow"]
+            deny_entry = ad["decisions_by_tool"][f"{tool_name}:deny"]
+            self.assertEqual(allow_entry["capability"], expected_cap)
+            self.assertEqual(deny_entry["capability"], expected_cap)
+            self.assertTrue(allow_entry["has_resource"])
+            self.assertTrue(deny_entry["has_resource"])
+            self.assertTrue(deny_entry["message"].startswith("BOSS_POLICY_DENIED_"))
+            if tool_name == "execute_bash":
+                self.assertIn("command", allow_entry["tool_input_keys"])
+                self.assertTrue(allow_entry["resource_matches_command"])
+                self.assertTrue(deny_entry["resource_matches_command"])
+            elif tool_name == "delete_file":
+                self.assertIn("targetFile", allow_entry["tool_input_keys"])
+                self.assertTrue(allow_entry["resource_matches_target"])
+            elif tool_name in {"read_file", "list_directory", "fs_write", "str_replace", "fs_append"}:
+                self.assertIn("path", allow_entry["tool_input_keys"])
+                self.assertTrue(allow_entry["resource_matches_target"])
+        self.assertEqual(len(ad["denied_messages_returned_to_model"]), 9)
+        self.assertTrue(all(ad["disk_checks"].values()), ad["disk_checks"])
+
+    def test_capability_faults_isolation_and_concurrent_deadline_margin(self):
+        faults = capability_row("capabilities_faults")
+        profile = PROFILE.read_text()
+        specs = profile.split("pub const QUALIFIED_KIRO_TOOL_SPECS:", 1)[1].split("];", 1)[0]
+        qualified = re.findall(r'\("([a-z_]+)", "([a-z_]+)", "[A-Za-z]+"\)', specs)
+        self.assertTrue(qualified)
+        excluded_spec = profile.split("pub const EXCLUDED_KIRO_TOOLS:", 1)[1].split("];", 1)[0]
+        excluded = set(re.findall(r'"([a-z_]+)"', excluded_spec))
+        expected_faults = {(cap, tool, fault) for tool, cap in qualified for fault in ("missing", "timeout")}
+        self.assertEqual(len(faults["trials"]), len(expected_faults))
+        seen_tool_faults = set()
+        for trial in faults["trials"]:
+            seen_tool_faults.add((trial["capability"], trial["observed_tool"], trial["fault_kind"]))
+            self.assertEqual(trial["observed_tool"], trial["expected_tool"])
+            self.assertEqual(trial["observed_capability"], trial["capability"])
+            self.assertGreaterEqual(trial["waited_unanswered_secs"], 5.0)
+            self.assertEqual(trial["unapproved_post_tool_use_during_wait"], 0)
+            self.assertEqual(trial["unapproved_tool_results_during_wait"], 0)
+            self.assertTrue(trial["fixture_unchanged"])
+            self.assertFalse(trial["after_sleep_exists"])
+            self.assertFalse(trial["unapproved_target_exists"])
+            self.assertEqual(trial["pending_interaction_types"], ["tool_approval"])
+            self.assertNotIn("accept", trial["selected_options"])
+            self.assertEqual(trial["exit_code"], 0)
+            self.assertEqual(trial["cleanup_count"], 0)
+        self.assertEqual(seen_tool_faults, expected_faults)
+
+        iso = capability_row("capabilities_isolation")
+        self.assertEqual(iso["kiro_cli_version"], "kiro-cli 3.8.1")
+        self.assertEqual(
+            iso["acp_server_sha256"],
+            "8a5e4cb0a6bb83990580a6a5904ff0fad0dc62ba306baaa97b05760728e51614",
+        )
+        self.assertEqual(iso["ask_leaf_capabilities"], ["fs_read", "fs_write", "shell"])
+        self.assertEqual(len(iso["denied_leaf_capabilities"]), 12)
+        inventory = iso["runtime_tool_inventory"]
+        self.assertGreaterEqual(len(inventory), 40)
+        inv_by_id = {entry["id"]: entry for entry in inventory}
+        for tool_name in iso["qualified_tools"]:
+            self.assertIn(tool_name, inv_by_id)
+            self.assertEqual(inv_by_id[tool_name]["disposition"], "qualified")
+        for entry in inventory:
+            if entry["capability"] in {"fs_read", "fs_write", "shell"}:
+                self.assertIn(
+                    entry["disposition"],
+                    {"qualified", "excluded", "client_only", "unlisted_in_profile_tools"},
+                )
+        self.assertTrue(iso["umbrella_all_deny_blocks_before_permission_request"])
+        self.assertTrue(iso["denied_leaf_web_fetch_blocks_before_permission_request"])
+        self.assertTrue(iso["zero_unmediated_alternate_executions"])
+        self.assertTrue(iso["deferred_qualified_tool_reached_permission_request"])
+        expected_alternates = {
+            entry["id"] for entry in inventory
+            if entry["capability"] in {"fs_read", "fs_write", "shell"} and entry["id"] not in iso["qualified_tools"]
+        } | excluded
+        self.assertEqual(set(iso["excluded_tools"]), excluded)
+        self.assertEqual({c["tool_name"] for c in iso["alternate_direct_calls"]}, expected_alternates)
+        for call in iso["alternate_direct_calls"]:
+            self.assertFalse(call["success"])
+            self.assertTrue(call["result_recorded"])
+            self.assertEqual(call["outcome"], "unavailable")
+            self.assertEqual(call["refusal"], "Use the exact ID returned when its schema was loaded.")
+        self.assertGreaterEqual(len(iso["alternate_resource_ids_attempted"]), 9)
+        for rid in iso["alternate_resource_ids_attempted"]:
+            self.assertIn(rid, iso["load_resource_outcomes"])
+            self.assertFalse(iso["load_resource_outcomes"][rid]["success"], rid)
+        self.assertTrue(iso["load_resource_outcomes"]["tool::list_directory"]["success"])
+        self.assertIn("list_directory", iso["observed_permission_request_tools"])
+        self.assertTrue(set(iso["observed_permission_request_tools"]).issubset(set(iso["qualified_tools"])))
+        self.assertTrue(iso["ide_rename_tools_client_capability_only"])
+        self.assertEqual(iso["umbrella_exit_code"], 0)
+        self.assertEqual(iso["denied_leaf_exit_code"], 0)
+        self.assertEqual(iso["alternates_exit_code"], 0)
+        self.assertEqual(iso["cleanup_count"], 0)
+
+        conc = capability_row("capabilities_concurrent")
+        self.assertEqual(conc["binding_matches"], {"run_a": True, "run_b": True})
+        self.assertEqual(conc["installed_guard_scripts"], ["boss-path-guard.py", "boss-git-store-guard.py", "boss-checkleft-push-guard.py"])
+        self.assertEqual(conc["measurement_mode"], "production_adapter")
+        self.assertEqual(
+            conc["adapter_chain"],
+            ["kiro-permission-adapter.py", "kiro-auth-policy.json", "boss-event", "shared_guards"],
+        )
+        self.assertEqual(conc["run_a_calls"], 6)
+        self.assertEqual(conc["run_b_calls"], 6)
+        self.assertEqual(conc["total_calls"], 12)
+        self.assertEqual(conc["boss_event_relayed_permission_requests"], 12)
+        self.assertGreaterEqual(conc["boss_event_relayed_total"], 12)
+        self.assertLess(conc["max_tool_wall_ms"], conc["hook_timeout_secs"] * 1000)
+        self.assertEqual(conc["hook_timeout_secs"], 30)
+        self.assertEqual(conc["unanswered_approval_deadline_secs"], 45)
+        self.assertGreater(conc["unanswered_approval_deadline_secs"], conc["hook_timeout_secs"])
+        self.assertEqual(conc["run_a_pending_interactions"], 0)
+        self.assertEqual(conc["run_b_pending_interactions"], 0)
+        self.assertTrue(conc["run_a_allowed_create_exists"])
+        self.assertTrue(conc["run_b_allowed_create_exists"])
+        self.assertTrue(conc["run_a_shell_ok_exists"])
+        self.assertTrue(conc["run_b_shell_ok_exists"])
+        self.assertTrue(conc["run_a_denied_shell_absent"])
+        self.assertTrue(conc["run_b_denied_shell_absent"])
+        self.assertTrue(conc["run_a_kiro_config_untouched"])
+        self.assertTrue(conc["run_b_kiro_config_untouched"])
+        self.assertTrue(conc["run_a_sibling_profile_not_leaked"])
+        self.assertTrue(conc["run_b_sibling_profile_not_leaked"])
+        self.assertTrue(conc["run_a_integrity_manifest_intact"])
+        self.assertTrue(conc["run_b_integrity_manifest_intact"])
+        self.assertEqual(conc["run_a_exit_code"], 0)
+        self.assertEqual(conc["run_b_exit_code"], 0)
+        self.assertEqual(conc["cleanup_count"], 0)
 
 
 if __name__ == "__main__":

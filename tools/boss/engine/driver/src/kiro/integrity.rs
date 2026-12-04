@@ -33,12 +33,15 @@ use serde_json::{Value, json};
 use super::environment::{KiroBinaryIdentity, verify_kas_version_in_log};
 use super::home::{BOSS_WORKER_RULES_FILENAME, KiroRuntimeState, check_private_entry, check_private_tree};
 use super::profile::{
-    AGENT_PROFILE_NAME, KiroWorkerPosture, command_can_allow_early, parse_and_validate_agent_profile,
+    AGENT_PROFILE_NAME, KiroWorkerPosture, command_can_allow_early, parse_and_validate_agent_profile_with_permission,
     validate_cli_settings_json,
 };
 use crate::{SettingsLogCheck, WorkerKind};
 
 pub const HOOK_SCRIPT_FILENAME: &str = "kiro-hook.py";
+pub const PERMISSION_ADAPTER_FILENAME: &str = "kiro-permission-adapter.py";
+pub const AUTH_POLICY_FILENAME: &str = "kiro-auth-policy.json";
+pub const FORWARDER_BINARY_FILENAME: &str = "boss-event";
 pub const INTEGRITY_CHECK_SCRIPT_FILENAME: &str = "kiro-integrity-check.py";
 pub const INTEGRITY_MANIFEST_FILENAME: &str = "kiro-integrity-manifest.json";
 pub const PRE_BRIEF_GATE_FILENAME: &str = "pre-brief-gate.json";
@@ -314,6 +317,20 @@ pub fn write_integrity_artifacts(input: &KiroIntegrityArtifactsInput<'_>) -> any
         digests.insert(name.to_owned(), PathDigestEntry { path, sha256 });
     }
 
+    let adapter_path = input.control_dir.join(PERMISSION_ADAPTER_FILENAME);
+    let policy_path = input.control_dir.join(AUTH_POLICY_FILENAME);
+    let forwarder_path = input.control_dir.join(FORWARDER_BINARY_FILENAME);
+    if adapter_path.exists() || policy_path.exists() || forwarder_path.exists() {
+        for (name, path) in [
+            ("permission_adapter", adapter_path),
+            ("auth_policy", policy_path),
+            ("forwarder", forwarder_path),
+        ] {
+            let sha256 = hash_private_file(&path)?;
+            digests.insert(name.to_owned(), PathDigestEntry { path, sha256 });
+        }
+    }
+
     let rules_file = input.kiro_home.join("steering").join(BOSS_WORKER_RULES_FILENAME);
     let rules_sha256 = if rules_file.exists() {
         Some(hash_private_file(&rules_file)?)
@@ -534,7 +551,47 @@ pub fn verify_digests_and_profile(manifest: &KiroIntegrityManifest) -> anyhow::R
         .get("hook_script")
         .context("kiro integrity manifest missing hook_script entry")?;
     let profile_raw = fs::read_to_string(&profile_entry.path)?;
-    parse_and_validate_agent_profile(&profile_raw, Some(&hook_entry.path))?;
+
+    let expected_perm_cmd = if let Some(policy_entry) = manifest.digests.get("auth_policy") {
+        for exec_key in ["permission_adapter", "forwarder"] {
+            let exec_entry = manifest
+                .digests
+                .get(exec_key)
+                .with_context(|| format!("kiro integrity manifest missing {exec_key} entry"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = fs::metadata(&exec_entry.path)?;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    bail!(
+                        "kiro configuration integrity mismatch: `{exec_key}` ({}) is not executable",
+                        exec_entry.path.display()
+                    );
+                }
+            }
+        }
+        let policy_val: Value = serde_json::from_str(&fs::read_to_string(&policy_entry.path)?)
+            .context("parsing kiro authorization policy")?;
+        let cmd = policy_val
+            .get("permission_command")
+            .and_then(|v| v.as_str())
+            .context("kiro authorization policy missing permission_command")?
+            .to_owned();
+        Some(cmd)
+    } else {
+        None
+    };
+
+    let parsed = parse_and_validate_agent_profile_with_permission(
+        &profile_raw,
+        Some(&hook_entry.path),
+        expected_perm_cmd.as_deref(),
+    )?;
+    if expected_perm_cmd.is_none() && parsed.permissions.rules.iter().any(|r| r.effect == "ask") {
+        bail!(
+            "kiro configuration integrity mismatch: agent profile sets ask capabilities without an attested permission_adapter/auth_policy"
+        );
+    }
 
     let cli_entry = manifest
         .digests
@@ -1435,7 +1492,23 @@ ALL_CAPABILITIES = (
     "web_fetch", "web_search", "mcp", "subagent", "skill", "power",
     "context", "diagnostics", "workflow", "sessions", "code_review", "sandbox_network",
 )
+QUALIFIED_CAPABILITIES = ("fs_read", "fs_write", "shell")
+DENIED_LEAF_CAPABILITIES = (
+    "web_fetch", "web_search", "mcp", "subagent", "skill", "power",
+    "context", "diagnostics", "workflow", "sessions", "code_review", "sandbox_network",
+)
+QUALIFIED_TOOLS = [
+    "read_file", "list_directory", "file_search", "grep_search",
+    "fs_write", "str_replace", "fs_append", "delete_file", "execute_bash",
+]
+EXCLUDED_TOOLS = [
+    "disclose_context", "job_list", "job_cancel",
+    "control_bash_process", "control_pwsh_process", "control_process",
+    "list_processes", "get_process_output",
+]
 LIFECYCLE_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
+MEDIATED_HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd", "PostToolUse")
+PERMISSION_HOOK_TIMEOUT_SECS = 30
 ALLOWED_SERVICE_PREFIXES = (
     "krn:::setting/validation",
     "krn:::setting/cloudMemory",
@@ -1502,30 +1575,87 @@ def verify_digests_and_profile(manifest: dict) -> None:
         raise IntegrityError(f"unexpected agent profile name {profile.get('name')!r}")
     if profile.get("includeMcpJson") is not False or profile.get("includePowers") is not False:
         raise IntegrityError("agent profile must keep includeMcpJson=false and includePowers=false")
-    if profile.get("tools") != [] or profile.get("resources") != []:
-        raise IntegrityError("agent profile must keep tools=[] and resources=[]")
+    if profile.get("resources") != []:
+        raise IntegrityError("agent profile must keep resources=[]")
 
+    has_auth_policy = "auth_policy" in manifest["digests"]
+    expected_deny_only_cmd = None
+    if has_auth_policy:
+        auth_policy = json.loads(Path(manifest["digests"]["auth_policy"]["path"]).read_text())
+        expected_perm_cmd = auth_policy.get("permission_command")
+        if isinstance(expected_perm_cmd, str) and expected_perm_cmd:
+            expected_deny_only_cmd = f"{expected_perm_cmd} --pre-tool-use-deny-only"
     rules = profile.get("permissions", {}).get("rules", [])
-    seen = set()
-    for rule in rules:
-        cap = rule.get("capability")
-        if rule.get("effect") != "deny" or "match" in rule or "exclude" in rule:
-            raise IntegrityError(f"capability {cap!r} is not an unconditional deny")
-        seen.add(cap)
-    missing = [c for c in ALL_CAPABILITIES if c not in seen]
-    if missing or len(seen) != len(ALL_CAPABILITIES):
-        raise IntegrityError(f"agent profile capability set mismatch; missing={missing}")
-
     hooks = profile.get("hooks", [])
-    if len(hooks) != len(LIFECYCLE_EVENTS):
-        raise IntegrityError(f"agent profile hook count mismatch ({len(hooks)})")
-    for hook, event in zip(hooks, LIFECYCLE_EVENTS):
-        if hook.get("trigger") == "PreToolUse":
-            raise IntegrityError(f"hook {hook.get('name')!r} uses PreToolUse and could allow early")
-        if hook.get("trigger") != event or not isinstance(hook.get("timeout"), int) or hook["timeout"] <= 0:
-            raise IntegrityError(f"hook {hook.get('name')!r} invalid trigger or missing top-level timeout")
+    for hook in hooks:
         if "timeout" in hook.get("action", {}):
             raise IntegrityError(f"hook {hook.get('name')!r} places timeout inside action")
+        if not isinstance(hook.get("timeout"), int) or hook["timeout"] <= 0:
+            raise IntegrityError(f"hook {hook.get('name')!r} missing positive top-level timeout")
+        if hook.get("trigger") == "PreToolUse":
+            cmd = hook.get("action", {}).get("command", "")
+            if expected_deny_only_cmd is None or cmd != expected_deny_only_cmd:
+                raise IntegrityError(f"hook {hook.get('name')!r} uses PreToolUse and could allow early")
+
+    if not has_auth_policy:
+        if profile.get("tools") != [] or profile.get("excludedTools", []) != []:
+            raise IntegrityError("unconfigured agent profile must keep tools=[] and excludedTools=[]")
+        seen = set()
+        for rule in rules:
+            cap = rule.get("capability")
+            if rule.get("effect") != "deny" or "match" in rule or "exclude" in rule:
+                raise IntegrityError(f"capability {cap!r} is not an unconditional deny")
+            seen.add(cap)
+        missing = [c for c in ALL_CAPABILITIES if c not in seen]
+        if missing or len(seen) != len(ALL_CAPABILITIES):
+            raise IntegrityError(f"agent profile capability set mismatch; missing={missing}")
+        if len(hooks) != len(LIFECYCLE_EVENTS):
+            raise IntegrityError(f"agent profile hook count mismatch ({len(hooks)})")
+        for hook, event in zip(hooks, LIFECYCLE_EVENTS):
+            if hook.get("trigger") != event:
+                raise IntegrityError(f"hook {hook.get('name')!r} invalid trigger")
+    else:
+        for exec_key in ("permission_adapter", "forwarder"):
+            if exec_key not in manifest["digests"]:
+                raise IntegrityError(f"manifest missing {exec_key}")
+            ep = Path(manifest["digests"][exec_key]["path"])
+            if not os.access(ep, os.X_OK):
+                raise IntegrityError(f"{exec_key} ({ep}) is not executable")
+        auth_policy = json.loads(Path(manifest["digests"]["auth_policy"]["path"]).read_text())
+        expected_perm_cmd = auth_policy.get("permission_command")
+        if profile.get("tools") != QUALIFIED_TOOLS:
+            raise IntegrityError(f"mediated agent profile tools mismatch: {profile.get('tools')!r}")
+        if profile.get("excludedTools") != EXCLUDED_TOOLS:
+            raise IntegrityError(f"mediated agent profile excludedTools mismatch: {profile.get('excludedTools')!r}")
+        seen = {}
+        for rule in rules:
+            cap = rule.get("capability")
+            eff = rule.get("effect")
+            if "match" in rule or "exclude" in rule or cap in seen:
+                raise IntegrityError(f"invalid or duplicate capability rule {cap!r}")
+            if eff == "allow":
+                raise IntegrityError(f"capability {cap!r} uses forbidden allow effect")
+            seen[cap] = eff
+        expected_map = {c: "ask" for c in QUALIFIED_CAPABILITIES}
+        expected_map.update({c: "deny" for c in DENIED_LEAF_CAPABILITIES})
+        if seen != expected_map:
+            raise IntegrityError(f"mediated capability rules mismatch: {seen!r}")
+        if len(hooks) < 6 or len(hooks) > 7:
+            raise IntegrityError(f"mediated agent profile hook count mismatch ({len(hooks)})")
+        for hook, event in zip(hooks[:5], MEDIATED_HOOK_EVENTS):
+            if hook.get("trigger") != event:
+                raise IntegrityError(f"hook {hook.get('name')!r} invalid trigger {hook.get('trigger')!r}")
+        perm_hooks = [h for h in hooks[5:] if h.get("trigger") == "PermissionRequest"]
+        if len(perm_hooks) != 1:
+            raise IntegrityError("mediated agent profile must define exactly one PermissionRequest hook")
+        ph = perm_hooks[0]
+        if (
+            ph.get("name") != "boss-PermissionRequest"
+            or ph.get("timeout") != PERMISSION_HOOK_TIMEOUT_SECS
+            or ph.get("matcher") is not None
+            or ph.get("action", {}).get("command") != expected_perm_cmd
+        ):
+            raise IntegrityError("boss-PermissionRequest hook mismatch against auth_policy")
 
     cli_settings = json.loads(Path(manifest["digests"]["cli_settings"]["path"]).read_text())
     if cli_settings != {"app.disableAutoupdates": True}:

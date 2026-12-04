@@ -156,3 +156,231 @@ Select login method:\n\
         assert!(fake.sent.lock().unwrap().is_empty(), "{kind:?}");
     }
 }
+
+#[tokio::test]
+async fn kiro_rechecks_integrity_and_blocks_approval_dialogs_while_unregistered() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use boss_engine_driver::kiro::{
+        ADMITTED_KAS_VERSION, ADMITTED_KIRO_CLI_VERSION, AGENT_PROFILE_NAME, FALSE_POSITIVE_BUILDER_TOKEN_LOG,
+        KIRO_AUTH_DIR_ENV, KIRO_BIN_ENV, KIRO_HOMES_ENV_TEST_LOCK, KIRO_HOMES_ROOT_ENV, KiroRuntimeState,
+        workspace_root_key,
+    };
+    use boss_engine_driver::{AgentDriver, DriverRegistry, KiroDriver, PermissionInput, WorkerKind};
+
+    assert!(
+        DriverRegistry::default().get("kiro").is_none(),
+        "kiro must stay unregistered in DriverRegistry::default()"
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let host_home = root.path().join("host-home");
+    let workspace = root.path().join("workspace");
+    let homes_root = root.path().join("kiro-homes");
+    let auth_dir = host_home.join("Library/Application Support/kiro-cli");
+    let bin_dir = root.path().join("bin");
+    std::fs::create_dir_all(&auth_dir).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&homes_root).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::write(auth_dir.join("data.sqlite3"), b"placeholder").unwrap();
+
+    let kiro_bin = bin_dir.join("kiro-cli");
+    std::fs::write(
+        &kiro_bin,
+        "#!/usr/bin/env python3\nimport json, sys\nif sys.argv[1:] == ['--version']:\n    print('kiro-cli 3.8.1')\nelif sys.argv[1:2] == ['whoami']:\n    print(json.dumps({'account': {'provider': 'social'}}))\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&kiro_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let boss_event_bin = bin_dir.join("boss-event");
+    std::fs::write(
+        &boss_event_bin,
+        "#!/usr/bin/env python3\nimport sys; sys.stdin.read()\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&boss_event_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run_id = "run-host-exec-kiro";
+    let driver = KiroDriver::default();
+    let state = {
+        let _lock = KIRO_HOMES_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let saved = [
+            ("HOME", std::env::var_os("HOME")),
+            (KIRO_HOMES_ROOT_ENV, std::env::var_os(KIRO_HOMES_ROOT_ENV)),
+            (KIRO_AUTH_DIR_ENV, std::env::var_os(KIRO_AUTH_DIR_ENV)),
+            (KIRO_BIN_ENV, std::env::var_os(KIRO_BIN_ENV)),
+        ];
+        // SAFETY: guarded by `KIRO_HOMES_ENV_TEST_LOCK`.
+        unsafe {
+            std::env::set_var("HOME", &host_home);
+            std::env::set_var(KIRO_HOMES_ROOT_ENV, &homes_root);
+            std::env::set_var(KIRO_AUTH_DIR_ENV, &auth_dir);
+            std::env::set_var(KIRO_BIN_ENV, &kiro_bin);
+        }
+        let provisioned = boss_engine_driver::kiro::provision_kiro_home_with_kind(
+            &workspace,
+            "brief",
+            run_id,
+            boss_engine_driver::ExecutionWorkspaceKind::Cube,
+            false,
+        )
+        .unwrap();
+        let perm_input = PermissionInput::builder()
+            .worker_kind(WorkerKind::Standard)
+            .workspace_path(workspace.clone())
+            .events_socket_path(root.path().join("boss-data/events.sock"))
+            .boss_event_path(boss_event_bin.clone())
+            .run_id(run_id)
+            .lease_id("lease-host-exec")
+            .execution_kind("task_implementation")
+            .is_remote(false)
+            .build();
+        boss_engine_driver::kiro::install_kiro_permissions(&perm_input).unwrap();
+        for (k, prev) in saved.into_iter().rev() {
+            // SAFETY: guarded by `KIRO_HOMES_ENV_TEST_LOCK`.
+            unsafe {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        provisioned
+    };
+    let _ = driver.descriptor();
+
+    let fake = Arc::new(FakeTmux::default());
+    live(&fake);
+    let supervisor = supervisor(root.path(), fake.clone()).await;
+    seed(&supervisor.store, Phase::Alive);
+    update(&supervisor.store, |record| {
+        record.driver_id = "kiro".into();
+        record.runtime_state = Some(state.to_driver_runtime_state());
+    });
+
+    // Before Kiro session + handshake artifacts exist -> NotYetInitialized (`false`).
+    assert!(!permissions::check(&stored(&supervisor.store)).unwrap());
+
+    // Populate session.json, logs, dump, bound-session, and handshake attestation.
+    let ws_canon = std::fs::canonicalize(&state.workspace_path).unwrap();
+    let ws_key = workspace_root_key(std::slice::from_ref(&ws_canon));
+    let session_id = "sess_host_exec_1";
+    let sess_dir = state.kiro_home.join("sessions").join(&ws_key).join(session_id);
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    std::fs::write(
+        sess_dir.join("session.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "id": session_id,
+            "modelId": "claude-sonnet-5.5",
+            "effortLevel": "high",
+            "rootPaths": [ws_canon],
+            "_meta": {"kiro": {"modeId": AGENT_PROFILE_NAME}},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let log_dir = state.kiro_home.join("logs/20261204T000000-1");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let sessions_canon = std::fs::canonicalize(&state.kiro_home).unwrap().join("sessions");
+    std::fs::write(
+        log_dir.join("kiro.log"),
+        format!(
+            "{{\"level\":\"info\",\"message\":\"Initializing persistence at {}\"}}\n\
+             {{\"level\":\"info\",\"message\":\"userAgent.gate.decided {{\\\"customUserAgent\\\":\\\"KiroCLI/{ADMITTED_KIRO_CLI_VERSION} KAS/{ADMITTED_KAS_VERSION}\\\"}}\"}}\n",
+            sessions_canon.display()
+        ),
+    )
+    .unwrap();
+    let chat_log_dir = state.tmp_dir.join("kiro-log");
+    std::fs::create_dir_all(&chat_log_dir).unwrap();
+    std::fs::write(
+        chat_log_dir.join("kiro-chat.log"),
+        format!("{FALSE_POSITIVE_BUILDER_TOKEN_LOG}\nAuto-install disabled; skipping background update check\n"),
+    )
+    .unwrap();
+    let agent_canon = std::fs::canonicalize(state.kiro_home.join("agents/boss-worker.json")).unwrap();
+    let dump_sess = state.dump_dir.join(session_id);
+    std::fs::create_dir_all(&dump_sess).unwrap();
+    std::fs::write(
+        dump_sess.join("0001.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "resolution": {
+                "settings": [],
+                "resources": [{
+                    "type": "agent",
+                    "items": [{
+                        "krn": "krn:user-local::agent/boss-worker.json",
+                        "layer": "user-local",
+                        "standing": {"kind": "active"},
+                        "readFrom": {"uri": format!("file://{}", agent_canon.display())},
+                    }]
+                }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        state.control_dir.join("bound-session.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "session_id": session_id,
+            "workspace_key": ws_key,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        state.control_dir.join("kiro-handshake-attestation.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "session_id": session_id,
+            "cwd": ws_canon,
+            "hook_event_name": "UserPromptSubmit",
+            "blocked": true,
+            "at_unix_ms": 1,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Clean initialized Kiro run -> delivery succeeds.
+    assert!(permissions::check(&stored(&supervisor.store)).unwrap());
+    let ok_res = supervisor
+        .execute(&deliver_command("kiro-ok", DeliveryKind::Answer, "hello"), false, 1)
+        .await;
+    assert_eq!(ok_res.code, ResultCode::Ok as i32, "{}", ok_res.reason);
+    fake.sent.lock().unwrap().clear();
+
+    // Unanswered approval dialog on screen -> rejected by blocking_dialog_markers, zero keys sent!
+    *fake.visible.lock().unwrap() = "Fs Write requires approval\n❯ Allow once\n  Deny once\n  Create deny rule".into();
+    let blocked_res = supervisor
+        .execute(
+            &deliver_command("kiro-approval-dialog", DeliveryKind::Nudge, "never-approve"),
+            false,
+            2,
+        )
+        .await;
+    assert_eq!(blocked_res.code, ResultCode::Rejected as i32, "{}", blocked_res.reason);
+    assert!(
+        blocked_res.reason.contains("requires approval"),
+        "{}",
+        blocked_res.reason
+    );
+    assert!(fake.sent.lock().unwrap().is_empty());
+    *fake.visible.lock().unwrap() = String::new();
+
+    // Tamper with the attested permission adapter -> permission check fails closed and kills session!
+    let KiroRuntimeState { control_dir, .. } = state;
+    let adapter_path = control_dir.join("kiro-permission-adapter.py");
+    let orig = std::fs::read_to_string(&adapter_path).unwrap();
+    std::fs::write(&adapter_path, format!("{orig}\n# tampered\n")).unwrap();
+    let drift_res = supervisor
+        .execute(&deliver_command("kiro-drift", DeliveryKind::Answer, "secret"), false, 3)
+        .await;
+    assert_eq!(drift_res.code, ResultCode::Rejected as i32, "{}", drift_res.reason);
+    assert!(drift_res.reason.contains("digest drift"), "{}", drift_res.reason);
+    assert!(fake.sent.lock().unwrap().is_empty());
+    assert_eq!(stored(&supervisor.store).phase, Phase::Terminal);
+}

@@ -1888,8 +1888,9 @@ def extract_substitutions(source, holders=None, scripts=None, ariths=None, start
 "#, $after) };
 }
 pub const CODEX_COMMAND_TOKENIZER_PY: &str = crate::render_command_tokenizer!("", "");
+pub const ADAPTER_SHELL_HELPERS_PY: &str = include_str!("adapter_shell_helpers.py");
 
-/// Insert the shared tokenizer into a Python source template.
+/// Insert the shared tokenizer and adapter shell-inspection helpers into a Python source template.
 pub fn with_command_tokenizer(template: &str) -> String {
     template
         .replace("# COMMAND_TOKENIZER_FRAGMENT", CODEX_COMMAND_TOKENIZER_PY)
@@ -1897,6 +1898,7 @@ pub fn with_command_tokenizer(template: &str) -> String {
         .replace("# SCRATCH_SAFE_PROGRAMS_FRAGMENT", SCRATCH_SAFE_PROGRAMS_PY)
         .replace("# PLACEMENT_COMMANDS_FRAGMENT", PLACEMENT_COMMANDS_PY)
         .replace("# NESTED_SHELL_BODIES_FRAGMENT", NESTED_SHELL_BODIES_PY)
+        .replace("# ADAPTER_SHELL_HELPERS_FRAGMENT", ADAPTER_SHELL_HELPERS_PY)
 }
 
 #[cfg(test)]
@@ -2256,6 +2258,84 @@ info = parse_placement(['unzip', 'a.zip', '-d/scratch'])
 assert info is not None and '/scratch' in info['dest_tokens'], info
 info = parse_placement(['cp', '-a', '/tmp/tree', '/scratch/'])
 assert info is not None and info['kind'] == 'cp' and info['dest_tokens'] == ['/scratch/'], info
+"#,
+        );
+        let output = std::process::Command::new("python3")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn shared_adapter_shell_helpers_cover_reconciled_policy_rules() {
+        let script = super::with_command_tokenizer(
+            r#"
+import json, os, re, shlex, signal, subprocess, sys
+
+EXPORTED_PATH_VARS = ("BOSS_BIN", "CUBE_BIN", "HOME")
+
+class FailClosed(Exception):
+    pass
+
+def fail_closed(reason):
+    raise FailClosed(reason)
+
+# COMMAND_TOKENIZER_FRAGMENT
+# NESTED_SHELL_BODIES_FRAGMENT
+# ADAPTER_SHELL_HELPERS_FRAGMENT
+
+# Reconciled vcs_mutation: git push and mutating jj file subcommands are mutations;
+# read-only jj file show/list/annotate remain allowed.
+assert vcs_mutation(["git", "push", "origin", "main"])
+assert vcs_mutation(["git", "-C", "/repo", "push"])
+assert not vcs_mutation(["git", "status"])
+assert vcs_mutation(["jj", "file", "track", "foo.rs"])
+assert vcs_mutation(["jj", "file", "untrack", "foo.rs"])
+assert vcs_mutation(["jj", "file", "chmod", "x", "foo.sh"])
+assert vcs_mutation(["jj", "file"])
+assert not vcs_mutation(["jj", "file", "show", "foo.rs"])
+assert not vcs_mutation(["jj", "file", "list"])
+assert not vcs_mutation(["jj", "file", "annotate", "foo.rs"])
+
+# Reconciled has_redirect: fails closed on unclosed quotes / shlex ValueError.
+assert has_redirect("echo hi > out.txt")
+assert not has_redirect("echo hi > /dev/null 2>&1")
+assert has_redirect("echo 'unterminated")
+
+# Shared dynamic text and trusted-variable rebinding checks.
+for dangerous in (
+    "BASH_ENV=/tmp/p.sh echo ok",
+    "PROMPT_COMMAND=id echo ok",
+    "echo $(id)",
+    "BOSS_BIN=/tmp/evil \"$BOSS_BIN\" propose done",
+    "export BOSS_BIN=/tmp/evil; \"$BOSS_BIN\" propose done",
+):
+    try:
+        groups = list(iter_groups(dangerous))
+        reject_trusted_rebinding(dangerous, groups)
+    except FailClosed:
+        pass
+    else:
+        raise AssertionError(f"expected fail_closed for {dangerous!r}")
+
+# Shared read_only_sed and is_recursive_rm.
+assert not read_only_sed(["-n", "1,10p", "file.rs"], "reviewer")
+assert read_only_sed(["-n", "1,10p", "file.rs"], "review_guide")
+assert not read_only_sed(["-n", "1,10p", "-i", "file.rs"], "review_guide")
+assert is_recursive_rm(["rm", "-rf", "/tmp/x"])
+assert not is_recursive_rm(["rm", "/tmp/x"])
+
+# Shared command_grant_covers_with.
+def expand(token, lit, segs):
+    return token.replace("$BOSS_BIN", "/opt/boss")
+assert command_grant_covers_with('"$BOSS_BIN" propose done', ['"$BOSS_BIN" propose'], expand)
+assert not command_grant_covers_with('"$BOSS_BIN" propose done && echo x', ['"$BOSS_BIN" propose'], expand)
 "#,
         );
         let output = std::process::Command::new("python3")

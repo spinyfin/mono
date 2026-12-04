@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::{
-    AgentDriver, AgyDriver, CapabilityResolver, ClaudeDriver, CodexDriver, GrokDriver, ProgressIngressKind,
+    AgentDriver, AgyDriver, CapabilityResolver, ClaudeDriver, CodexDriver, GrokDriver, KiroDriver, ProgressIngressKind,
     WorkerProcessLifetime,
 };
 
@@ -41,6 +41,11 @@ impl std::error::Error for UnknownDriverSlug {}
 /// [`Self::with_driver`] or by extending [`Default`].
 pub struct DriverRegistry {
     drivers: HashMap<&'static str, Arc<dyn AgentDriver>>,
+    /// Drivers known to this binary for guard/integrity/dialog checks on existing
+    /// or isolated executions, but not yet dispatchable (0% production traffic).
+    /// Entries here are intentionally excluded from `get`, `require`, `slugs`,
+    /// and dispatch eligibility, and must be removed once registered in `drivers`.
+    guard_only_drivers: HashMap<&'static str, Arc<dyn AgentDriver>>,
 }
 
 impl Default for DriverRegistry {
@@ -50,13 +55,24 @@ impl Default for DriverRegistry {
         drivers.insert("codex", Arc::new(CodexDriver::default()));
         drivers.insert("grok", Arc::new(GrokDriver::default()));
         drivers.insert("agy", Arc::new(AgyDriver::default()));
+        let mut guard_only_drivers: HashMap<&'static str, Arc<dyn AgentDriver>> = HashMap::new();
+        // Kiro stays at 0% dispatch traffic until driver registration lands;
+        // remove this guard-only entry when `"kiro"` is inserted into `drivers`.
+        guard_only_drivers.insert("kiro", Arc::new(KiroDriver::default()));
         for (slug, driver) in &drivers {
+            assert!(
+                !guard_only_drivers.contains_key(slug),
+                "driver '{slug}' is registered in both `drivers` and `guard_only_drivers`; remove the guard-only entry"
+            );
             refuse_empty_harness(slug, driver.as_ref());
             refuse_stdout_jsonl_ingress(slug, driver.as_ref());
             refuse_one_turn_per_process(slug, driver.as_ref());
             refuse_inconsistent_interrupt_declaration(slug, driver.as_ref());
         }
-        Self { drivers }
+        Self {
+            drivers,
+            guard_only_drivers,
+        }
     }
 }
 
@@ -197,6 +213,13 @@ impl DriverRegistry {
     /// Return the driver for `slug`, or `None` if the slug is unrecognised.
     pub fn get(&self, slug: &str) -> Option<&Arc<dyn AgentDriver>> {
         self.drivers.get(slug)
+    }
+
+    /// Return the driver for `slug` for guard, integrity-recheck, or
+    /// blocking-dialog inspection, including known-but-undispatchable drivers
+    /// kept at 0% dispatch traffic.
+    pub fn get_for_guard(&self, slug: &str) -> Option<&Arc<dyn AgentDriver>> {
+        self.drivers.get(slug).or_else(|| self.guard_only_drivers.get(slug))
     }
 
     /// Every registered slug, in unspecified order.
@@ -940,5 +963,17 @@ mod tests {
                 "{slug}"
             );
         }
+    }
+
+    #[test]
+    fn guard_only_kiro_is_resolvable_for_guards_but_not_dispatch() {
+        let registry = DriverRegistry::default();
+        assert!(registry.get("kiro").is_none());
+        assert!(registry.require("kiro").is_err());
+        assert!(!registry.slugs().any(|s| s == "kiro"));
+        let guard_driver = registry
+            .get_for_guard("kiro")
+            .expect("kiro should be resolvable for guard/integrity checks");
+        assert_eq!(guard_driver.descriptor().name, "kiro");
     }
 }
