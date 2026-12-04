@@ -9,7 +9,7 @@ The engine runs deterministic conflict resolvers (`tools/boss/engine/determinist
 - `MODULE.bazel.lock`, `Cargo.lock` and the other package-manager lockfiles are regenerated with their own tool, starting from the destination's copy. They are never merged.
 - Rust files where both sides inserted whole items or imports at the same spot keep both insertions.
 
-It runs the built-in resolvers only. The per-path rules in `conflict-recipes.toml` (see [keep-both resolution](conflict-keep-both-resolution.md)) live in the Boss state root, which a worker session does not read, so they apply on the engine path only.
+It fetches configured recipes and keep-both rules through the authorized engine API and adds them to the built-in registry. Workers do not read Boss state files. If rules cannot be fetched or validated, the command prints a warning and uses the built-ins.
 
 ## When it runs
 
@@ -21,7 +21,9 @@ cube does not link the resolvers. It runs the session's `boss`, which keeps one 
 
 ## How a stack is resolved
 
-Conflicted commits are resolved from the destination upward, each in its own commit, because `jj git push` refuses a branch that has a conflicted commit anywhere in it. For each commit the command moves the working copy onto it, runs the resolvers on its conflicted files, and lets jj rebase the descendants. A lockfile changed by two commits of the branch is regenerated once in each. The working copy ends on the commit it started on.
+Every commit is checked from the destination upward, including initially clean descendants that can become conflicted when an ancestor is resolved. Each conflicted commit is resolved in place, because `jj git push` refuses a branch that has a conflicted commit anywhere in it. The command lets jj rebase the descendants and scans the entire branch for remaining conflicts before reporting success. A lockfile changed by two commits of the branch is regenerated once in each. The working copy ends on the commit it started on.
+
+All paths are relative to the workspace root, including when invoked from a subdirectory. Change lookups are scoped to the branch ancestry so a divergent variant in another workspace cannot interfere with resolution or rollback.
 
 ## Outcomes
 

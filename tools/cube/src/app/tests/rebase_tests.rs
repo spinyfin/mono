@@ -1257,7 +1257,7 @@ fn local_rebase_hands_conflicts_to_the_worker_session_resolver() {
         cwd.clone(),
         "/bin/boss",
         &RESOLVE_REBASE_ARGS,
-        r#"{"status":"conflicts","resolved":[{"path":"MODULE.bazel.lock"}],"remaining":[{"path":"src/lib.rs"}]}"#,
+        r#"{"status":"conflicts","resolved":[{"path":"MODULE.bazel.lock"}],"remaining":[{"path":"src/lib.rs"}],"rules_warning":"engine unavailable; using built-ins"}"#,
     ));
     commands.push(local_rebase_listing_cmd(&cwd, "dddd conflicts=true\n"));
     let runner = FakeRunner::new(commands);
@@ -1269,6 +1269,11 @@ fn local_rebase_hands_conflicts_to_the_worker_session_resolver() {
     runner.assert_exhausted();
     assert_eq!(result.payload["commits"], "dddd conflicts=true\n");
     assert_eq!(result.payload["mechanical_resolution"]["status"], "conflicts");
+    assert!(result.message.contains("Warning: engine unavailable; using built-ins"));
+    assert_eq!(
+        result.payload["mechanical_resolution"]["rules_warning"],
+        "engine unavailable; using built-ins"
+    );
     assert!(
         result
             .message

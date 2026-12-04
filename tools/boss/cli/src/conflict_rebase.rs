@@ -231,10 +231,8 @@ impl Jj {
 
 /// The path on a `jj resolve --list` line: `<path>    <n>-sided conflict…`.
 fn conflicted_path(line: &str) -> Option<&str> {
-    let end = line.rfind("-sided conflict")?;
-    let before_count = line[..end].trim_end_matches(|c: char| c.is_ascii_digit());
-    let path = before_count.trim_end();
-    (path.len() < before_count.len() && !path.is_empty()).then_some(path)
+    let path = jj_compat::strip_jj_conflict_descriptor(line);
+    (path != line.trim() && !path.is_empty()).then_some(path)
 }
 
 /// Where the working copy was before the walk moved it.
@@ -472,7 +470,8 @@ async fn roll_back(jj: &Jj, touched: &[(String, String)], position: &Position) -
 }
 
 /// What `resolve-rebase` prints.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, bon::Builder)]
+#[builder(on(String, into))]
 struct Report<'a> {
     /// `clean` (nothing was conflicted), `resolved` (every conflict was
     /// resolved mechanically) or `conflicts` (some are left for the caller).
@@ -486,6 +485,8 @@ struct Report<'a> {
     /// Why the resolved files were not recorded. Never fails the command.
     #[serde(skip_serializing_if = "Option::is_none")]
     record_skipped: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules_warning: Option<String>,
 }
 
 pub(crate) async fn run_resolve_rebase_command(
@@ -496,7 +497,16 @@ pub(crate) async fn run_resolve_rebase_command(
         Some(path) => path.clone(),
         None => std::env::current_dir().map_err(CliError::internal)?,
     };
-    let registry = ResolverRegistry::with_builtins_from_base(&args.destination);
+    let (registry, rules_warning) = match fetch_registry(ctx, &args.destination).await {
+        Ok(registry) => (registry, None),
+        Err(reason) => {
+            let warning = format!("Configured conflict rules unavailable ({reason}); using built-in resolvers only.");
+            (
+                ResolverRegistry::with_builtins_from_base(&args.destination),
+                Some(warning),
+            )
+        }
+    };
     let resolution = resolve_rebase_conflicts(&workspace, &args.destination, &registry)
         .await
         .map_err(|failure| CliError::application(describe_failure(&failure)))?;
@@ -514,14 +524,58 @@ pub(crate) async fn run_resolve_rebase_command(
         (false, true) => "resolved",
         (_, false) => "conflicts",
     };
-    let report = Report {
-        status,
-        resolved: &resolution.resolved,
-        remaining: &resolution.remaining,
-        recorded,
-        record_skipped,
-    };
+    let report = Report::builder()
+        .status(status)
+        .resolved(&resolution.resolved)
+        .remaining(&resolution.remaining)
+        .maybe_recorded(recorded)
+        .maybe_record_skipped(record_skipped)
+        .maybe_rules_warning(rules_warning)
+        .build();
     print_entity(ctx, &report, || print_report_human(&report))
+}
+
+async fn fetch_registry(ctx: &RunContext, destination: &str) -> Result<ResolverRegistry, String> {
+    let run_id = crate::pr::require_run_id().map_err(|err| err.to_string())?;
+    let mut client = connect_for_work(ctx).await.map_err(|err| err.to_string())?;
+    let response = client
+        .send_request(&FrontendRequest::GetConflictRules { run_id })
+        .await
+        .map_err(|err| err.to_string())?;
+    registry_from_response(destination, response)
+}
+
+fn registry_from_response(destination: &str, response: FrontendEvent) -> Result<ResolverRegistry, String> {
+    match response {
+        FrontendEvent::ConflictRulesResult { rules } => {
+            let rules = boss_deterministic_resolvers::ConflictRules {
+                recipes: rules
+                    .recipes
+                    .into_iter()
+                    .map(|rule| boss_deterministic_resolvers::ConflictRecipe {
+                        name: rule.name,
+                        glob: rule.glob,
+                        resolve_command: rule.resolve_command,
+                        verify_command: rule.verify_command,
+                        workdir: rule.workdir,
+                    })
+                    .collect(),
+                keep_both: rules
+                    .keep_both
+                    .into_iter()
+                    .map(|rule| boss_deterministic_resolvers::KeepBothRule {
+                        name: rule.name,
+                        glob: rule.glob,
+                        format_command: rule.format_command,
+                    })
+                    .collect(),
+            };
+            ResolverRegistry::with_rules_from_base(destination, &rules).map_err(|err| err.to_string())
+        }
+        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => Err(message),
+        FrontendEvent::ProposalRejected { error } => Err(error.message),
+        other => Err(format!("unexpected conflict rules reply: {other:?}")),
+    }
 }
 
 fn describe_failure(failure: &ResolutionFailure) -> String {
@@ -540,6 +594,9 @@ fn describe_failure(failure: &ResolutionFailure) -> String {
 }
 
 fn print_report_human(report: &Report<'_>) {
+    if let Some(warning) = &report.rules_warning {
+        println!("Warning: {warning}");
+    }
     match report.status {
         "clean" => println!("No conflicted commits; nothing to resolve."),
         "resolved" => println!("Every conflict was resolved mechanically; nothing is left to resolve by hand."),

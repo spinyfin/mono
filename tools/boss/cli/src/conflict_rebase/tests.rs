@@ -16,6 +16,28 @@ use super::*;
 const LOCK: &str = "app.lock";
 const CODE: &str = "code.txt";
 
+#[tokio::test]
+async fn engine_rules_resolve_a_path_without_a_builtin_resolver() {
+    let repo = Rebased::new(&[&[(CODE, "branch\n")]], &[(CODE, "upstream\n")]);
+    let rules = boss_protocol::ConflictRulesView {
+        recipes: vec![boss_protocol::ConflictRecipeView {
+            name: "generated code".into(),
+            glob: CODE.into(),
+            resolve_command: vec!["sh".into(), "-c".into(), "printf 'generated\\n' > code.txt".into()],
+            verify_command: None,
+            workdir: None,
+        }],
+        keep_both: Vec::new(),
+    };
+    let registry = registry_from_response("main", FrontendEvent::ConflictRulesResult { rules }).unwrap();
+    let resolution = resolve_rebase_conflicts(&repo.workspace, "main", &registry)
+        .await
+        .unwrap();
+    assert_eq!(paths(&resolution.resolved), [CODE]);
+    assert!(resolution.remaining.is_empty());
+    assert_eq!(repo.read(CODE), "generated\n");
+}
+
 /// What the fake lockfile resolver does when asked.
 #[derive(Clone, Copy)]
 enum Behaviour {

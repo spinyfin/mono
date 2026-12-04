@@ -2027,8 +2027,10 @@ pub enum FrontendRequest {
     /// conflict, so there is no separate pending/running lifecycle to
     /// track. Replies with [`FrontendEvent::ConflictResolution`].
     ///
-    /// Maps mechanically resolved files to their resolver classes for
-    /// deterministic-rung telemetry; empty for manual resolutions.
+    /// `deterministic_resolvers` maps each conflicted file to the resolver
+    /// class that resolved it, when `boss engine conflicts resolve-rebase`
+    /// resolved the conflict mechanically; the row is then recorded at the
+    /// deterministic rung. Empty when the worker resolved it by hand.
     RecordProducerSideConflict {
         execution_id: String,
         head_branch: String,

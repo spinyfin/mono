@@ -162,6 +162,9 @@ pub(super) fn rebase_at(
             remaining.len(),
             remaining.join(", "),
         );
+        if let Some(warning) = resolution.get("rules_warning").and_then(serde_json::Value::as_str) {
+            resolution_note.push_str(&format!("\nWarning: {warning}"));
+        }
         conflicts = conflict_listing(runner, database_path, cwd, &destination)?;
     }
     RunResult::new(
