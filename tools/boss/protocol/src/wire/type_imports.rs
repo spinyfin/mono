@@ -1,5 +1,5 @@
 //! One `use` per name so rustfmt cannot reflow a shared brace list.
-//! This is `wire.rs`'s import list; prune a name here when `wire.rs` stops using it.
+//! Shared imports for wire submodules (requests, events, etc.); prune names no submodule uses.
 pub(super) use crate::BoardRefusalAction;
 pub(super) use crate::BoardRefusalCode;
 pub(super) use crate::dispatch_focus::DispatchFocusAction;

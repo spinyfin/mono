@@ -216,11 +216,12 @@ pub enum FrontendRequest {
         include_resolved: bool,
     },
 
-    /// Worker-callable: post the read-only answer agent's reply. The engine resolves
-    /// `run_id` (the caller's own `BOSS_RUN_ID`, i.e. `work_executions.id`) to
-    /// its bound comment and the comment's `running` `answer_agent_runs`
-    /// row — the caller cannot target any other comment or run, by
-    /// construction (see `boss comment reply`'s security note). On success:
+    /// Worker-callable: post the read-only answer agent's reply. The engine
+    /// resolves `run_id` (the caller's own `BOSS_RUN_ID`, i.e.
+    /// `work_executions.id`) to its bound comment and the comment's
+    /// `running` `answer_agent_runs` row — the caller cannot target any
+    /// other comment or run, by construction (see `boss comment reply`'s
+    /// security note). On success:
     /// completes the run (`replied`), appends an `entry_kind = 'answer'`
     /// `comment_thread_entries` row, and transitions the comment
     /// `answering → answered`. Errors (unknown run, run not
@@ -867,8 +868,8 @@ pub enum FrontendRequest {
     ///
     /// Identified by the `(repo, path, ref)` triple
     /// [`Self::ListProductDesignDocs`] handed out — `git_ref` is the
-    /// commit sha that listing was read at, so the body returned is the
-    /// one the operator saw listed even if the branch has moved since.
+    /// commit SHA that listing was read at, so the body returned is the
+    /// version returned by the listing even if the branch has moved since.
     /// The engine serves a cached copy immediately when it has one,
     /// then revalidates against GitHub (HTTP conditional request; an
     /// immutable commit SHA skips the network). GitHub remains the
@@ -995,6 +996,7 @@ pub enum FrontendRequest {
     ///
     /// The fields sit flat beside `type`; see [`crate::TokenUsageSeriesRequest`].
     /// Replies with [`FrontendEvent::TokenUsageSeries`].
+    /// Retain until the Over-time view consumes the catalog; see token-usage-window.md §4.
     GetTokenUsageSeries(crate::TokenUsageSeriesRequest),
 
     /// The highest-token-cost runs recorded in `[since_epoch_s,
@@ -1130,7 +1132,7 @@ pub enum FrontendRequest {
         reasoning: Option<crate::ReasoningMode>,
     },
 
-    /// Boss-tier RPC: place an explicit operator hold on the live run
+    /// Boss-tier RPC: place an explicit hold on the live run
     /// `run_id`, exempting it from the idle-park
     /// ([`crate::LiveWorkerState`]'s owning
     /// `WorkerCompletionHandler::nudge_or_park`) and auto-reap
@@ -1482,14 +1484,14 @@ pub enum FrontendRequest {
     /// state on the Agents-tab worker row.
     ListLiveStatusDisabledSlots,
 
-    /// Open and historical operator questions for a task.
+    /// Open and historical questions requiring a decision for a task.
     ListOperatorQuestions {
         id: String,
     },
 
     /// All `planner_runs` audit rows for a project, newest first. Backs
-    /// `boss project plan-runs <project>` — the operator's after-the-fact
-    /// window into auto-populate invocations they could not watch. See
+    /// `boss project plan-runs <project>`, an audit view of auto-populate
+    /// invocations. See
     /// `tools/boss/docs/designs/auto-populate-project-tasks-on-design-pr-merge.md`
     /// §"Durable audit trail". Replies with [`FrontendEvent::PlannerRunsList`].
     ListPlannerRuns {
@@ -1599,9 +1601,9 @@ pub enum FrontendRequest {
         #[serde(default)]
         dep_filter: Option<DependencyFilter>,
         /// When `true`, soft-deleted rows (`deleted_at IS NOT NULL`) are
-        /// included in the result so the operator can find a tombstoned
-        /// task to `restore` it. Defaults to `false` — pre-existing
-        /// callers omit the field and keep the historical live-only view.
+        /// included so a tombstoned task can be found and restored.
+        /// Defaults to `false` — pre-existing callers omit the field and
+        /// keep the historical live-only view.
         #[serde(default)]
         include_deleted: bool,
     },
@@ -2013,10 +2015,9 @@ pub enum FrontendRequest {
         rule_id: Option<String>,
     },
 
-    /// Worker-facing telemetry surface closing the producer-side
-    /// blind spot in `conflict_resolutions`: a normal (non-conflict-resolution)
-    /// worker's own `cube
-    /// workspace rebase` reported `REBASED_WITH_CONFLICTS` mid-task —
+    /// Worker-facing telemetry closes the producer-side blind spot in
+    /// `conflict_resolutions`: a normal (non-conflict-resolution) worker's
+    /// `cube workspace rebase` reported `REBASED_WITH_CONFLICTS` mid-task,
     /// resolved inline and never surfaced to `conflict_watch`. The CLI
     /// surface is `boss engine conflicts record-producer`. The engine
     /// resolves `product_id` / `work_item_id` / any existing `pr_url`
@@ -2033,7 +2034,7 @@ pub enum FrontendRequest {
     },
 
     /// App-only acknowledgement of a destructive coordinator recreate — either
-    /// the model-mismatch prompt or an operator-initiated reset. The expected
+    /// the model-mismatch prompt or a manually initiated reset. The expected
     /// token prevents a delayed confirmation from destroying a coordinator
     /// that recovery (or another confirmed recreate) has already replaced.
     RecreateCoordinator {
@@ -2848,8 +2849,8 @@ pub enum FrontendRequest {
     /// that has no execution yet (i.e. was never released and
     /// dispatched), and deletes the `planner_runs` row itself — clearing
     /// the per-project idempotency gate so a corrected re-plan can run.
-    /// Tasks that already have an execution are preserved, not deleted,
-    /// and reported back so the operator decides what to do with them.
+    /// Tasks that already have an execution are preserved and included
+    /// in the response for explicit follow-up.
     /// Replies with [`FrontendEvent::UnpopulateProjectResult`].
     UnpopulateProject {
         project_id: String,
