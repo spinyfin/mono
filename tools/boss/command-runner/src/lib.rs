@@ -366,6 +366,24 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
+    fn successful_group_run_preserves_detached_descendant() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"]);
+        let mut pgid = None;
+        let output = output_blocking_timeout_in_group(&mut command, Duration::from_secs(10), |pid| {
+            pgid = Some(pid);
+        })
+        .unwrap();
+        let pid = String::from_utf8(output.stdout).unwrap().trim().parse::<i32>().unwrap();
+        // SAFETY: signal zero checks existence without changing the process.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        kill_process_group(pgid.unwrap());
+        assert!(output.status.success());
+        assert!(alive, "successful group run killed its descendant");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn group_lifecycle_invalidates_before_reap_on_success_and_timeout() {
         for script in ["exit 0", "sleep 60 & wait", "sleep 60 & exit 0"] {
             let pid = std::cell::Cell::new(0);

@@ -194,14 +194,7 @@ fn tail_lines_within_bytes(lines: &[&String], max_bytes: usize) -> String {
     picked.join("\n")
 }
 
-pub fn has_status_token(lower: &str, code: &str) -> bool {
-    lower
-        .split(|c: char| {
-            c.is_ascii_whitespace()
-                || matches!(c, ':' | ',' | '.' | ';' | '=' | '"' | '[' | ']' | '{' | '}' | '(' | ')')
-        })
-        .any(|word| word == code)
-}
+pub use boss_engine_utils::has_status_token;
 
 pub fn contains_any(lower: &str, markers: &[&str]) -> bool {
     markers.iter().any(|marker| lower.contains(marker))

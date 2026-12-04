@@ -137,10 +137,11 @@ fn grok_requires_completion_not_billing_or_http_success() {
     for body in ["secret", "{}", r#"{"config":{"creditUsagePercent":0}}"#] {
         assert_eq!(grok(200, body, None), unknown());
     }
+    let reset = crate::now_epoch_s() + 3600;
     assert_eq!(
-        grok(429, "secret", Some(1800000000)),
+        grok(429, "secret", Some(reset)),
         AdmissionOutcome::Exhausted {
-            resets_at_epoch_s: Some(1800000000)
+            resets_at_epoch_s: Some(reset)
         }
     );
     assert_eq!(
@@ -344,16 +345,16 @@ fn codex_matching_groups_without_windows_are_unknown() {
 
 #[test]
 fn short_grok_throttle_is_not_exhaustion() {
-    let now = crate::now_epoch_s();
-    for seconds in [5, 900] {
-        assert_eq!(grok(429, "{}", Some(now + seconds)), unknown());
+    let now = 1_800_000_000;
+    for seconds in [5, EXHAUSTION_HORIZON_S] {
+        assert_eq!(grok_at(now, 429, "{}", Some(now + seconds)), unknown());
     }
     assert!(matches!(
-        grok(429, "{}", Some(now + 3600)),
+        grok_at(now, 429, "{}", Some(now + EXHAUSTION_HORIZON_S + 1)),
         AdmissionOutcome::Exhausted { .. }
     ));
     assert!(matches!(
-        grok(429, r#"{"error":{"code":"quota_exceeded"}}"#, Some(now + 5)),
+        grok_at(now, 429, r#"{"error":{"code":"quota_exceeded"}}"#, Some(now + 5)),
         AdmissionOutcome::Exhausted { .. }
     ));
 }

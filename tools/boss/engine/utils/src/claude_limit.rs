@@ -20,14 +20,7 @@ pub fn classify(text: &str) -> Option<LimitKind> {
     ]) || (lower.contains("quota") && !rate)
     {
         Some(LimitKind::QuotaExhausted)
-    } else if rate
-        || lower
-            .split(|c: char| {
-                c.is_ascii_whitespace()
-                    || matches!(c, ':' | ',' | '.' | ';' | '=' | '"' | '[' | ']' | '{' | '}' | '(' | ')')
-            })
-            .any(|s| s == "429")
-    {
+    } else if rate || crate::has_status_token(&lower, "429") {
         Some(LimitKind::RateLimit)
     } else {
         None

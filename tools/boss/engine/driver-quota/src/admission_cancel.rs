@@ -40,3 +40,30 @@ impl Drop for CancelGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn before_reap_invalidates_guard_without_killing_recorded_group() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let handle = CancelHandle::default();
+        let guard = handle.guard();
+        handle.on_spawn(child.id());
+        assert_eq!(handle.0.lock().unwrap().pgid, Some(child.id()));
+        handle.before_reap();
+        assert_eq!(handle.0.lock().unwrap().pgid, None);
+        drop(guard);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let status = child.try_wait().unwrap();
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(status.is_none(), "invalidated guard killed the recorded group");
+    }
+}

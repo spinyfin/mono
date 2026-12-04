@@ -152,7 +152,11 @@ fn output_with_lifecycle(
     let stdout = drain(&stdout_rx);
     let stderr = drain(&stderr_rx);
     // Keep the child unreaped while draining: its PID still anchors the group.
-    kill(&mut child);
+    if stdout.is_err() || stderr.is_err() {
+        kill(&mut child);
+    } else if let Some(callback) = before_reap.take() {
+        callback();
+    }
     let status = child.wait()?;
     match (stdout, stderr) {
         (Ok(stdout), Ok(stderr)) => Ok(Output { status, stdout, stderr }),

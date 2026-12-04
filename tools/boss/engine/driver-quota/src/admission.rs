@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+const EXHAUSTION_HORIZON_S: i64 = 900;
+
 /// No provider output or credential material is carried in failure values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionFailure {
@@ -236,8 +238,8 @@ pub fn claude(stdout: &str) -> AdmissionOutcome {
             let now = crate::now_epoch_s();
             let (reset, retry) = boss_engine_utils::reset_time::parse_reset_fields(&text, now);
             if kind == boss_engine_utils::claude_limit::LimitKind::QuotaExhausted
-                || retry.is_some_and(|s| s > 900)
-                || reset.is_some_and(|s| s.saturating_sub(now) > 900)
+                || retry.is_some_and(|s| s > EXHAUSTION_HORIZON_S as u64)
+                || reset.is_some_and(|s| s.saturating_sub(now) > EXHAUSTION_HORIZON_S)
             {
                 return AdmissionOutcome::Exhausted {
                     resets_at_epoch_s: reset,
@@ -266,9 +268,13 @@ fn grok_quota_error(body: &str) -> bool {
 
 /// HTTP success alone does not prove an inference completed.
 pub fn grok(status: u16, body: &str, retry_after_epoch_s: Option<i64>) -> AdmissionOutcome {
+    grok_at(crate::now_epoch_s(), status, body, retry_after_epoch_s)
+}
+
+fn grok_at(now: i64, status: u16, body: &str, retry_after_epoch_s: Option<i64>) -> AdmissionOutcome {
     match status {
         401 | 403 => return AdmissionOutcome::Failed(AdmissionFailure::Authentication),
-        429 if retry_after_epoch_s.is_some_and(|at| at.saturating_sub(crate::now_epoch_s()) > 900)
+        429 if retry_after_epoch_s.is_some_and(|at| at.saturating_sub(now) > EXHAUSTION_HORIZON_S)
             || grok_quota_error(body) =>
         {
             return AdmissionOutcome::Exhausted {
