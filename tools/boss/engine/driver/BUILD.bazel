@@ -222,6 +222,24 @@ rust_binary(
     deps = [":driver"] + all_crate_deps(normal = True),
 )
 
+rust_test(
+    name = "agy_probe_cli_test",
+    size = "small",
+    srcs = ["tests/agy_probe_cli_tests.rs"],
+    data = [
+        ":agy_progression_probe",
+        ":agy_quota_probe",
+        ":agy_rules_probe",
+    ],
+    edition = "2024",
+    env = {
+        "AGY_PROGRESSION_PROBE": "$(rootpath :agy_progression_probe)",
+        "AGY_QUOTA_PROBE": "$(rootpath :agy_quota_probe)",
+        "AGY_RULES_PROBE": "$(rootpath :agy_rules_probe)",
+    },
+    deps = ["@mono_crates//:tempfile"],
+)
+
 rust_binary(
     name = "scoped_bazel_probe",
     srcs = ["bin/scoped_bazel_probe.rs"],

@@ -59,6 +59,7 @@ mod turn_end_recovery;
 use progress::AgyProgressSession;
 use transcript::AgyTranscriptSession;
 
+pub mod probe_capture;
 pub mod probe_isolation;
 /// Manual authenticated probe of the verbs a progression run can execute.
 pub mod progression_probe;

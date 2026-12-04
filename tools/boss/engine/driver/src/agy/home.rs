@@ -653,7 +653,10 @@ fn write_private_cli_settings(process_home: &Path, workspace: &Path) -> anyhow::
 /// of this file, and it runs before the CLI starts in the pane. A retry
 /// re-provisions first. After that start, the mode a session runs in comes
 /// from `--settings`, which the CLI never writes back.
-fn restore_private_cli_settings_after_cli_start(process_home: &Path, workspace: &Path) -> anyhow::Result<()> {
+pub(super) fn restore_private_cli_settings_after_cli_start(
+    process_home: &Path,
+    workspace: &Path,
+) -> anyhow::Result<()> {
     validate_private_layout(process_home)?;
     let path = private_cli_settings_path(process_home);
     let rendered = render_private_cli_settings_json(workspace);
@@ -810,7 +813,7 @@ fn assert_working_directory_pre_trusted(source: &str, trusted: &[String], worksp
     Ok(())
 }
 
-fn probe_agy_models(environment: &AgyProcessEnvironment) -> anyhow::Result<()> {
+pub(super) fn probe_agy_models(environment: &AgyProcessEnvironment) -> anyhow::Result<()> {
     let environment = AgyProcessEnvironment::resolve(
         environment.process_home(),
         &environment.log_file().with_file_name("agy-models-probe.log"),
@@ -831,6 +834,11 @@ fn probe_agy_models(environment: &AgyProcessEnvironment) -> anyhow::Result<()> {
                 super::credentials::ERROR_PREFIX
             )
         })?;
+    super::probe_capture::write_output(
+        environment.log_file().parent().context("models evidence directory")?,
+        "models",
+        &output,
+    )?;
     let log = fs::read_to_string(environment.log_file()).unwrap_or_default();
     super::credentials::verify_probe(output.status, &log)
 }

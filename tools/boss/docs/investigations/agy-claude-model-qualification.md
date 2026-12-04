@@ -5,13 +5,13 @@
 - Source baseline: `029d3f8a` on `main`.
 - Live CLI: Antigravity 1.5.23, Darwin arm64; captures at 2026-12-04 00:06–00:07 UTC.
 - Related design: [Antigravity Claude/GPT routing and accounting](../designs/route-work-to-antigravity-s-claude-and-gpt-models-with-their-own-quota-and-accounting.md).
-- Scope: one investigation document; proposed implementation changes are listed below.
+- Scope: evidence record for the capture-readiness investigation; the probe interfaces and routing design now incorporate the amendments described below.
 
 Boss must qualify the Antigravity harness with Claude Sonnet 5.5 and Opus 5.5 before admitting them as another source of capacity. This report separates observations about the existing implementation from evidence of actual Claude execution.
 
 ## Verdict
 
-**Claude is not yet qualified for Boss dispatch.** Authenticated `agy models` lists both Claude families at `low`, `medium` and `high`, and a live `/usage` response includes both third-party windows. However, the unchanged rules probe fails against CLI 1.5.23 because the settings log now includes `V2Migrated:false`; the posture verifier rejects that new shape. Repair and qualify that compatibility boundary before model-specific execution. This document changes no driver registration, traffic share or permission policy.
+**Claude is not yet qualified for Boss dispatch.** Authenticated `agy models` lists both Claude families at `low`, `medium` and `high`, and a live `/usage` response includes both third-party windows. At capture time, the unchanged rules probe failed against CLI 1.5.23 because the settings log included `V2Migrated:false`; the posture verifier rejected that new shape. The separate structural-verifier fix subsequently landed in mono#4219, but no live control or Claude capture has been repeated here after it. The original failed evidence remains unchanged. This document changes no driver registration, traffic share or permission policy.
 
 ## Method and evidence boundaries
 
@@ -29,6 +29,8 @@ All evidence committed by this investigation is embedded in this document. Raw d
 
 ## Probe audit
 
+This table records the source baseline at capture time. The subsequent probe changes are documented immediately below; the historical captures are unchanged.
+
 | Existing component                                                                                                                                 | Observed in source                                                                                                                                                                 | Required change for a reproducible Claude capture                                                                                                                                                  |
 | -------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [Rules entry point](../../engine/driver/bin/agy_rules_probe.rs) and [implementation](../../engine/driver/src/agy/rules_probe.rs)                   | Accept an evidence directory and optional `--scratch`; invoke `-p` without a model. Assert exact canary, zero tool attempts, SessionStart and consistent settings log.             | Accept an explicit model, pass it to the vendor command, and retain requested and observed IDs. Exercise both cube rules-root and scratch layouts for each model.                                  |
@@ -40,6 +42,16 @@ All evidence committed by this investigation is embedded in this document. Raw d
 Adding a model to the quota probe does not make `/usage` a model-consumption test. The response describes the account's groups; attribution requires separate model turns bracketed by quota observations.
 
 The progression verdict distinguishes a command that actually reached its stand-in, a command attempted at PreToolUse but refused, and a command the model never attempted. Preserve that distinction: model reluctance is not evidence that the permission guard denied a command.
+
+### Implemented capture interface
+
+All three diagnostics accept `<new absolute evidence directory> [--model <vendor-id>]`; rules additionally accepts `--scratch` in either option order. Omitting `--model` retains the default-model control. Unknown, repeated or incomplete options and trailing positional arguments fail before creating evidence, including for quota.
+
+The shared isolation still creates a private evidence root, redirects homes/transcripts and clears both test-only skip flags. Production authorization checks, progression stand-ins and worker-environment scrubbing are unchanged. Catalogue retention reuses the existing authenticated `models` check and private-settings restoration; automatic engine quota reads keep their existing no-model interface.
+
+Each diagnostic retains `version.txt`, `binary-sha256.txt`, `models-stdout.txt`, `models-stderr.txt`, `models-exit.txt`, the catalogue authentication log, its vendor command and exit result. `model-selection.json` separates the requested ID from the set of IDs observed in native `PLANNER_RESPONSE` records, with `unobserved`, `observed`, `matched` or `mismatched` status. Rules and progression cannot pass an explicit-model capture without exclusively observing that ID. `/usage` can report no turn, so its identity remains unobserved rather than copying the requested flag into observed evidence. Redacted diagnostic output and native transcript copies survive quota-container cleanup.
+
+Hermetic tests exercise argument rejection, model forwarding, both rules layouts, progression stand-ins/environment isolation, quota deny-all hooks and cleanup. Their synthetic vendor responses are wiring evidence only. No new Claude capture was attempted. The separate CLI 1.5.23 compatibility fix landed in mono#4219 during integration; per-model captures still await a run after it. Tests now exercise the supported `V2Migrated:false` shape and retain failure on an unknown permission field.
 
 ## Parity ledger
 
@@ -59,7 +71,7 @@ The table preserves every row of the design's parity checklist. Source findings 
 | Quota independence    | Not observed; both windows observed             | Not observed; both windows observed             | Full before/after readings for each model with concurrent account activity controlled. The capture below establishes `3p-5h` presence, not independence.                         |
 | Account terms         | Not obtainable from these CLI probes            | Not obtainable from these CLI probes            | Applicable account/subscription terms and the repo owner's assessment; login success does not establish permitted usage.                                                         |
 
-The model-specific rules, progression, adapter, transcript and token rows were not attempted: the unchanged control already failed the posture check, and the probes cannot select a model. No check was skipped and no direct Claude turn was substituted for a guarded probe. The progression executable was built but not run. The existing default-model control is diagnostic evidence only, not either Claude model's result.
+The model-specific rules, progression, adapter, transcript and token rows were not attempted: the unchanged control already failed the posture check, and at capture time the probes could not select a model. Model selection and the separate posture fix are now implemented, but post-fix live evidence is still missing. No check was skipped and no direct Claude turn was substituted for a guarded probe. The progression executable was built but not run against the real CLI. The existing default-model control is diagnostic evidence only, not either Claude model's result.
 
 ## Embedded live artifacts
 
@@ -196,13 +208,13 @@ This is an observed failure of an unchanged diagnostic against the installed ven
 
 ## Design amendments and decisions
 
-These are amendments proposed alongside the [routing design](../designs/route-work-to-antigravity-s-claude-and-gpt-models-with-their-own-quota-and-accounting.md), not edits to its implementation or a claim that the capture gate passed.
+These amendments are applied to the [routing design](../designs/route-work-to-antigravity-s-claude-and-gpt-models-with-their-own-quota-and-accounting.md). They do not implement routing or claim that the capture gate passed.
 
 ### Menu and effort: captured IDs, execution qualification pending
 
 The existing [menu](../../engine/driver/src/agy/model_menu.rs) owns only Gemini families. Its family ceilings and `max`-to-`xhigh` mapping are Gemini evidence. Do not copy those ceilings to Claude or invent unsuffixed IDs from display names.
 
-The authenticated catalogue fixes the candidate families as `claude-sonnet-5-5` and `claude-opus-5-5`, each with exactly `low`, `medium` and `high` suffixes. It lists no unsuffixed Claude IDs, Claude `xhigh`/`max`, or GPT entries. For this catalogue, propose Trivial → low, Small → medium, and Medium/Large/Max → high. This mapping is a policy proposal constrained by the observed ceiling, not tested effort behaviour.
+The authenticated catalogue fixes the candidate families as `claude-sonnet-5-5` and `claude-opus-5-5`, each with exactly `low`, `medium` and `high` suffixes. It lists no unsuffixed Claude IDs, Claude `xhigh`/`max`, or GPT entries. For this catalogue, the design chooses Trivial → low, Small → medium, and Medium/Large/Max → high. This mapping is a policy decision constrained by the observed ceiling, not tested effort behaviour.
 
 Retain Sonnet for standard reasoning and Opus for investigation reasoning within implementation work; no GPT, Fable or Haiku substitution and no design/investigation execution tier in v1. A listed rung proves availability, not that a contradictory `--effort` is handled correctly. Final admission of these six IDs remains gated on model-specific execution captures.
 
@@ -224,6 +236,8 @@ If Claude demonstrably consumes both groups, amend dispatch gating to include ev
 
 ### Adapter, transcript and error changes
 
+The table records the audit baseline. The settings-verifier amendment subsequently landed independently in mono#4219; the recorded failure above is historical evidence, not a claim that the fixed verifier still rejects `V2Migrated:false`.
+
 | Area                                                                                   | Existing contract                                                                                                                                                                                                         | Amendment required by this audit                                                                                                                                                                                                                                                                                                               |
 | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [Settings verifier](../../engine/driver/src/agy/permissions.rs), `verify_settings_log` | Requires the rendered permission fragment to appear literally in each initialized-settings line.                                                                                                                          | CLI 1.5.23 inserts `V2Migrated:false` before the closing permission brace. Investigate its semantics and accept the supported shape structurally while still comparing every allow/deny/ask entry and permission preset. Add captured regression cases and retain failure on dropped rules, changed settings and missing hooks/authentication. |
@@ -241,13 +255,13 @@ Retain `agy-3p` as the proposed quota-group slug, its own experiment population,
 
 Keep usage unpriced by driver before any model-name pricing lookup. Both `boss cost` and the Token Usage app need driver/model rows with unavailable categories shown explicitly. Provider quota fractions are neither token totals nor dollar prices; a CLI `/usage` success does not validate app accounting.
 
-Registration at 0% is **not inert for pinned work**. The design explicitly permits pins at 0%, so ownership rules, capability checks, startup enforcement and the accounting gate must precede registration. A later end-to-end ledger validates the genuine engine path before the repo owner funds allocated traffic. This documentation-only change itself has no runtime effect.
+Registration at 0% is **not inert for pinned work**. The design explicitly permits pins at 0%, so ownership rules, capability checks, startup enforcement and the accounting gate must precede registration. A later end-to-end ledger validates the genuine engine path before the repo owner funds allocated traffic. The probe extension adds diagnostics and evidence retention, without registering a driver or changing traffic.
 
 ## Follow-up implementation and capture work
 
-1. Repair and qualify the CLI 1.5.23 settings-log compatibility in `permissions.rs` with focused verifier tests and a repeat of the unchanged control. Treat `V2Migrated` as a field whose semantics must be understood, not text to strip blindly. This is a separate implementation change, estimated at 3–5 files including evidence.
-2. Extend the three probe interfaces with explicit model selection and argument validation, keeping shared isolation and production authorization intact. Retain authenticated catalogue output, binary version/digest, commands, exit results, per-model transcripts, hooks and full quota responses. Include tests for forwarding, rejected extra arguments and unchanged isolation. Estimated boundary: the six existing probe files, focused tests/build wiring and capture documentation, comfortably below 30 files.
+1. The separate CLI 1.5.23 settings-log compatibility fix landed in mono#4219 with structural comparison and focused verifier tests. Repeat the guarded control after it before model-specific capture; no post-fix live result is recorded here.
+2. Implemented: all three probe interfaces now support explicit model selection and complete argument validation, with retained catalogue/version/digest and model identity evidence. Shared isolation and production authorization remain intact, with focused regression tests.
 3. Run Sonnet and Opus separately in fresh homes for cube rules, scratch rules and progression. Add an isolated production-launcher capture for prompt delivery, interactive permissions and Stop/recovery. Record every unattempted case separately from denial or failure; preserve remaining error/terms gaps instead of fabricating fixtures.
 4. Use the resulting evidence to finalize admission of the captured IDs and effort mapping, consumption mapping, and any adapter/transcript/error changes. Land fixtures with those changes, then apply the design's ownership and accounting prerequisites before driver registration. Keep allocated traffic at 0% until the repo owner enables it.
 
-The probe extension and production changes belong in separate implementation PRs. This report does not substitute for the capture study's passing evidence or the later genuine-engine acceptance ledger.
+The probe extension accompanies this evidence record. The posture compatibility fix and production routing changes remain separate implementation boundaries. This report does not substitute for the capture study's passing evidence or the later genuine-engine acceptance ledger.
