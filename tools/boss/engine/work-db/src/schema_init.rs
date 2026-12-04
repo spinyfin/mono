@@ -1400,6 +1400,10 @@ mod floor_tests {
             Box::new(|c| super::super::review_scope_gate::migrate_review_scope_decisions(c).unwrap()),
         ));
         steps.push((
+            "20261204_2100_finding_decision_explanations",
+            Box::new(|c| super::super::finding_decision::migrate(c).unwrap()),
+        ));
+        steps.push((
             super::super::finding_confirmation::MIGRATION_ID,
             Box::new(|c| super::super::finding_confirmation::migrate(c).unwrap()),
         ));

@@ -33,17 +33,20 @@ pub enum UtilityTask {
     /// Project decomposition into a task graph (`planner.rs`). Rare, slow, and
     /// the one member that legitimately wants a large model.
     Planner,
+    /// Plain-language review finding decisions and recommendations.
+    FindingDecision,
 }
 
 /// Every task, in declaration order. Used by providers that resolve their
 /// whole table up front and by the crate's own coverage tests.
-pub const ALL_TASKS: [UtilityTask; 6] = [
+pub const ALL_TASKS: [UtilityTask; 7] = [
     UtilityTask::LiveStatus,
     UtilityTask::PaneSummary,
     UtilityTask::AttentionsBackstop,
     UtilityTask::CommentIntent,
     UtilityTask::MergeIntentReview,
     UtilityTask::Planner,
+    UtilityTask::FindingDecision,
 ];
 
 impl UtilityTask {
@@ -58,6 +61,7 @@ impl UtilityTask {
             Self::CommentIntent => "comment_intent",
             Self::MergeIntentReview => "merge_intent_review",
             Self::Planner => "planner",
+            Self::FindingDecision => "finding_decision",
         }
     }
 
@@ -69,7 +73,9 @@ impl UtilityTask {
         match self {
             Self::AttentionsBackstop => Some("BOSS_BACKSTOP_API_KEY"),
             Self::CommentIntent => Some("BOSS_INTENT_CLASSIFIER_API_KEY"),
-            Self::LiveStatus | Self::PaneSummary | Self::Planner | Self::MergeIntentReview => None,
+            Self::LiveStatus | Self::PaneSummary | Self::Planner | Self::MergeIntentReview | Self::FindingDecision => {
+                None
+            }
         }
     }
 
@@ -85,6 +91,7 @@ impl UtilityTask {
             Self::CommentIntent => "BOSS_UTILITY_MODEL_COMMENT_INTENT",
             Self::MergeIntentReview => "BOSS_UTILITY_MODEL_MERGE_INTENT_REVIEW",
             Self::Planner => "BOSS_UTILITY_MODEL_PLANNER",
+            Self::FindingDecision => "BOSS_UTILITY_MODEL_FINDING_DECISION",
         }
     }
 
@@ -102,6 +109,7 @@ impl UtilityTask {
             Self::CommentIntent => "claude-haiku-4-5-20251001",
             Self::MergeIntentReview => "claude-sonnet-4-6",
             Self::Planner => "claude-opus-4-8",
+            Self::FindingDecision => "claude-sonnet-4-6",
         }
     }
 }

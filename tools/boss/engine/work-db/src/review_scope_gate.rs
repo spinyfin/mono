@@ -757,12 +757,13 @@ fn insert_scope_question(
         .answer_type
         .validate_for_creation()
         .map_err(anyhow::Error::msg)?;
+    let question_id = next_id("oq");
     conn.execute(
         "INSERT INTO operator_questions
          (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
          VALUES (?1, ?2, ?3, ?4, ?5, 'open', NULL, ?6, 'S8_operator_question')",
         params![
-            next_id("oq"),
+            question_id,
             work_item_id,
             execution_id,
             proposal_id,
@@ -770,6 +771,7 @@ fn insert_scope_question(
             now_string(),
         ],
     )?;
+    super::finding_decision::enqueue(conn, &question_id, question)?;
     Ok(())
 }
 

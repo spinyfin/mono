@@ -526,6 +526,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: family_outcomes::migrate_first_green_at,
         },
         Migration {
+            id: "20261204_2100_finding_decision_explanations".into(),
+            legacy_version: None,
+            apply: finding_decision::migrate,
+        },
+        Migration {
             id: finding_confirmation::MIGRATION_ID.into(),
             legacy_version: None,
             apply: finding_confirmation::migrate,

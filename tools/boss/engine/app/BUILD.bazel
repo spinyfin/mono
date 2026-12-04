@@ -20,6 +20,7 @@ APP_DEPS = [
     "//tools/boss/engine/attachments",
     "//tools/boss/engine/board-gesture",
     "//tools/boss/engine/comment-classifier",
+    "//tools/boss/engine/finding-decision",
     "//tools/boss/engine/completion",
     "//tools/boss/engine/coordinator-chat",
     "//tools/boss/engine/design-docs",
