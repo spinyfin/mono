@@ -222,6 +222,10 @@ struct WorkTask: Identifiable, Hashable {
     /// — there is nothing to reveal in that case. Mirrors
     /// `Task.ai_review_findings_revision_id` on the wire.
     var aiReviewFindingsRevisionId: String? = nil
+    /// HEAD SHA of the PR at the time the most recent AI review pass
+    /// completed; `nil` until at least one pass has finished. Mirrors
+    /// `Task.last_reviewed_sha` on the wire.
+    var lastReviewedSha: String? = nil
     /// `true` when this is a Review-lane card waiting on the user and
     /// nothing else: an open PR with no blocked pill, no `in revision`
     /// badge, all required CI checks green, and no merge conflict with the

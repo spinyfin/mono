@@ -87,34 +87,50 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
             get: { isPresented },
             set: { if !$0 { presented = nil } }
         )) {
-            VStack(alignment: .leading, spacing: 10) {
-                Label(status.summary, systemImage: status.symbol)
-                    .font(.headline)
-                    .foregroundStyle(status.tone.color)
-                if !status.detail.isEmpty && status.detail != status.summary {
-                    Text(status.detail).font(.caption).textSelection(.enabled)
-                }
-                ForEach(status.builds, id: \.url) { build in
-                    Link(build.name, destination: build.url)
-                }
-                if let url = status.link {
-                    Link(status.linkTitle, destination: url)
-                }
-                if status.id == .worker, status.tone != .neutral, let onFocusAgent {
-                    Button("View agent") { presented = nil; onFocusAgent() }
-                }
-                if status.id == .aiReview, let onRevealFindings {
-                    Button("Read findings") { presented = nil; onRevealFindings() }
-                }
-                if status.id == .revision, status.tone != .neutral, let onRevealRevision {
-                    Button("Show revisions") { presented = nil; onRevealRevision() }
-                }
-            }
-            .padding(14)
-            .frame(width: 320, alignment: .leading)
+            WorkCardStatusPopoverContent(
+                status: status,
+                onFocusAgent: onFocusAgent.map { action in { presented = nil; action() } },
+                onRevealFindings: onRevealFindings.map { action in { presented = nil; action() } },
+                onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } }
+            )
         }
         .onHover { hovering in
             if status.id == .revision && status.tone != .neutral { onRevisionHover?(hovering) }
         }
+    }
+}
+
+struct WorkCardStatusPopoverContent: View {
+    let status: WorkCardStatus
+    var onFocusAgent: (() -> Void)? = nil
+    var onRevealFindings: (() -> Void)? = nil
+    var onRevealRevision: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(status.summary, systemImage: status.symbol)
+                .font(.headline)
+                .foregroundStyle(status.tone.color)
+            if !status.detail.isEmpty && status.detail != status.summary {
+                Text(status.detail).font(.caption).textSelection(.enabled)
+            }
+            ForEach(status.builds, id: \.url) { build in
+                Link(build.name, destination: build.url)
+            }
+            if let url = status.link {
+                Link(status.linkTitle, destination: url)
+            }
+            if status.id == .worker, status.tone != .neutral, let onFocusAgent {
+                Button("View agent", action: onFocusAgent)
+            }
+            if status.id == .aiReview, let onRevealFindings {
+                Button("Read findings", action: onRevealFindings)
+            }
+            if status.id == .revision, status.tone != .neutral, let onRevealRevision {
+                Button("Show revisions", action: onRevealRevision)
+            }
+        }
+        .padding(14)
+        .frame(width: 320, alignment: .leading)
     }
 }

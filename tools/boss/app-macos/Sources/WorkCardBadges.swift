@@ -710,6 +710,17 @@ struct PrReviewIndicator: View {
         }
     }
 
+    /// Known GitHub branch-protection review state text, or `nil` when GitHub
+    /// reported no branch-protection verdict (`"unknown"`, empty, or unrecognised).
+    nonisolated var knownTooltipText: String? {
+        switch state {
+        case "required", "approved", "changes_requested":
+            return tooltipText
+        default:
+            return nil
+        }
+    }
+
     nonisolated var tooltipText: String {
         let reviewers = reviewerNames(from: detail)
         switch state {

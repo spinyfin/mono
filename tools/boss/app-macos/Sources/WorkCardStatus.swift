@@ -1,4 +1,62 @@
 import Foundation
+import os
+
+/// Logs PR cards whose Merge status popover falls back to `"Review state unknown"`
+/// because neither an AI review signal nor a GitHub branch-protection review
+/// state is present on the card.
+enum MergePopoverDiagnostics {
+    private static let log = Logger(subsystem: "dev.spinyfin.bossmacapp", category: "merge-popover")
+
+    struct UnknownReviewRecord: Equatable, Sendable {
+        let taskID: String
+        let prURL: String
+        let status: String
+        let aiReviewState: String?
+        let reviewRequiredState: String?
+    }
+
+    private struct Key: Hashable, Sendable {
+        let taskID: String
+        let prURL: String
+    }
+
+    private static let reportedKeys = OSAllocatedUnfairLock(initialState: Set<Key>())
+    private static let observer = OSAllocatedUnfairLock<(@Sendable (UnknownReviewRecord) -> Void)?>(initialState: nil)
+
+    static func setObserverForTesting(_ handler: (@Sendable (UnknownReviewRecord) -> Void)?) {
+        observer.withLock { $0 = handler }
+    }
+
+    static func resetForTesting() {
+        reportedKeys.withLock { $0.removeAll() }
+    }
+
+    static func reportUnknownReviewState(task: WorkTask, pr: URL) {
+        let isFirstReport = reportedKeys.withLock { keys in
+            if keys.count >= 2048 { keys.removeAll() }
+            return keys.insert(Key(taskID: task.id, prURL: pr.absoluteString)).inserted
+        }
+        guard isFirstReport else { return }
+        let record = UnknownReviewRecord(
+            taskID: task.id,
+            prURL: pr.absoluteString,
+            status: task.status,
+            aiReviewState: task.aiReviewState,
+            reviewRequiredState: task.reviewRequiredState
+        )
+        observer.withLock { $0 }?(record)
+        log.notice(
+            """
+            Merge popover review state unknown: no AI or GitHub review signal on card \
+            id=\(task.id, privacy: .public) \
+            pr=\(pr.absoluteString, privacy: .public) \
+            status=\(task.status, privacy: .public) \
+            ai_review_state=\(task.aiReviewState ?? "nil", privacy: .public) \
+            review_required_state=\(task.reviewRequiredState ?? "nil", privacy: .public)
+            """
+        )
+    }
+}
 
 /// The five positions never move. Unknown/missing evidence is neutral, not success.
 struct WorkCardStatus: Equatable, Identifiable {
@@ -16,18 +74,24 @@ struct WorkCardStatus: Equatable, Identifiable {
     var builds: [BuildLink] = []
     var linkTitle: String = "Open pull request"
 
+    private struct ResolvedReview {
+        let status: WorkCardStatus
+        let hasSignal: Bool
+    }
+
     static func build(task: WorkTask, context: WorkCardSnapshotContext) -> [Self] {
         let pr = [task.prURL, task.revisionParentPrUrl].compactMap { raw -> URL? in
             guard let raw, let identity = parseGitHubPRURL(raw) else { return nil }
             return URL(string: "https://github.com/\(identity.org)/\(identity.repo)/pull/\(identity.number)")
         }.first
         let checks = ci(task, context: context, pr: pr)
-        var merging = merge(task, context: context, pr: pr)
+        let aiReview = resolveReview(task, context: context, pr: pr)
+        var merging = merge(task, context: context, pr: pr, aiReview: aiReview)
         if task.mergeQueueState != nil {
-            merging.detail += "\n" + checks.summary + "\n" + checks.detail
+            merging.detail = ([merging.detail, checks.summary, checks.detail].filter { !$0.isEmpty }).joined(separator: "\n")
             merging.builds = checks.builds
         }
-        return [checks, review(task, pr: pr), merging, worker(context), revision(task, context: context, pr: pr)]
+        return [checks, aiReview.status, merging, worker(context), revision(task, context: context, pr: pr)]
     }
 
     private static func ci(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> Self {
@@ -68,21 +132,62 @@ struct WorkCardStatus: Equatable, Identifiable {
         return result
     }
 
-    private static func review(_ task: WorkTask, pr: URL?) -> Self {
+    private static func finishedRevisionSummary(task: WorkTask, context: WorkCardSnapshotContext) -> String? {
+        guard !task.hasInProgressRevision else { return nil }
+        let finished = context.inReviewRevisions.filter { $0.blockedReason == nil }
+        guard !finished.isEmpty else { return nil }
+        return finished.map { $0.revisionSeq.map { "R\($0)" } ?? "revision" }.joined(separator: ", ")
+    }
+
+    private static func resolveReview(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> ResolvedReview {
         var result = Self(id: .aiReview, tone: .neutral, symbol: "checkmark.shield", summary: "AI review: not started")
+        var hasSignal = false
+        let lastReviewedShort = task.lastReviewedSha.flatMap { raw -> String? in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : String(trimmed.prefix(7))
+        }
+        let finishedRevisions = finishedRevisionSummary(task: task, context: context)
         if pr != nil {
             switch task.aiReviewState {
             case "reviewed_all_clear", "reviewed_clean_pending":
+                hasSignal = true
                 // Clean describes review alone, independent of CI, mergeability and revisions.
-                result = Self(id: .aiReview, tone: .good, symbol: "checkmark.shield.fill", summary: "AI review: current head is clean")
+                let summary = finishedRevisions.map { "AI review: current head is clean (addressed by \($0))" }
+                    ?? "AI review: current head is clean"
+                result = Self(id: .aiReview, tone: .good, symbol: "checkmark.shield.fill", summary: summary)
             case "reviewed_with_findings":
-                result = Self(id: .aiReview, tone: .pending, symbol: "exclamationmark.shield.fill",
-                              summary: "AI review: findings, automatic revision flow")
+                hasSignal = true
+                let summary: String
+                if let finishedRevisions {
+                    let base = task.aiReviewBadge.flatMap { $0.label.isEmpty ? nil : $0.label } ?? "AI review: findings"
+                    summary = "\(base), addressed by \(finishedRevisions)"
+                } else {
+                    summary = "AI review: findings, automatic revision flow"
+                }
+                result = Self(id: .aiReview, tone: .pending, symbol: "exclamationmark.shield.fill", summary: summary)
             case "reviewing":
+                hasSignal = true
                 result = Self(id: .aiReview, tone: .progress, symbol: "brain", summary: "AI review: running")
             case "review_queued":
+                hasSignal = true
                 result = Self(id: .aiReview, tone: .progress, symbol: "clock", summary: "AI review: queued")
-            case "not_reviewed", nil:
+            case "stale":
+                hasSignal = true
+                result.summary = lastReviewedShort
+                    .map { "AI review: stale (older head \($0), current head not reviewed)" }
+                    ?? "AI review: stale (older head, current head not reviewed)"
+            case "review_not_required":
+                hasSignal = true
+                if !task.hasInProgressRevision, task.aiReviewBadge?.label == "Findings addressed" {
+                    result.summary = finishedRevisions.map { "AI review: findings addressed by \($0)" }
+                        ?? "AI review: findings addressed"
+                } else if let sha = lastReviewedShort {
+                    result.summary = "AI review: none scheduled on current head (last reviewed \(sha))"
+                } else {
+                    result.summary = "AI review: none scheduled"
+                }
+            case "not_reviewed":
+                hasSignal = true
                 switch task.reviewBlockedCategory {
                 case "review_gave_up", "review_unreviewed_after_reap":
                     result = Self(id: .aiReview, tone: .attention, symbol: "exclamationmark.shield.fill",
@@ -91,28 +196,47 @@ struct WorkCardStatus: Equatable, Identifiable {
                     result = Self(id: .aiReview, tone: .progress, symbol: "clock",
                                   summary: "AI review: replacement pending")
                 default:
-                    if task.aiReviewState == "not_reviewed" {
+                    if !task.hasInProgressRevision, task.aiReviewBadge?.label == "Findings addressed" {
+                        result.summary = finishedRevisions.map { "AI review: findings addressed by \($0)" }
+                            ?? "AI review: findings addressed"
+                    } else if let sha = lastReviewedShort {
+                        result.summary = "AI review: stale (older head \(sha), current head not reviewed)"
+                    } else {
                         result.summary = "AI review: current head not reviewed"
                     }
                 }
-            case "stale":
-                result.summary = "AI review: current head not reviewed"
-            case "review_not_required":
-                result = Self(id: .aiReview, tone: .neutral, symbol: "checkmark.shield", summary: "AI review: none scheduled")
-            default: break
+            default:
+                switch task.reviewBlockedCategory {
+                case "review_gave_up", "review_unreviewed_after_reap":
+                    hasSignal = true
+                    result = Self(id: .aiReview, tone: .attention, symbol: "exclamationmark.shield.fill",
+                                  summary: "AI review: failed without a verdict; needs attention")
+                case "review_readmission_pending":
+                    hasSignal = true
+                    result = Self(id: .aiReview, tone: .progress, symbol: "clock",
+                                  summary: "AI review: replacement pending")
+                default:
+                    if task.aiReviewing {
+                        hasSignal = true
+                        result = Self(id: .aiReview, tone: .progress, symbol: "brain", summary: "AI review: running")
+                    } else if let sha = lastReviewedShort, task.aiReviewState == nil {
+                        hasSignal = true
+                        result.summary = "AI review: stale (older head \(sha), current head not reviewed)"
+                    }
+                }
             }
         }
-        // The wire carries prose but no finding count or stale-head flag. Do not
-        // scrape either from labels, markdown or the tooltip's historical SHA.
+        // The wire carries prose on `aiReviewBadge`, not a numeric finding-count field;
+        // tone and freshness come strictly from `aiReviewState` and `lastReviewedSha`.
         result.detail = [result.summary, task.reviewBlockedReason, task.aiReviewBadge?.tooltip].compactMap { $0 }.joined(separator: "\n")
         if task.aiReviewState == "reviewed_with_findings" {
             result.detail += "\nFinding count is not supplied by the engine."
         }
         result.link = pr
-        return result
+        return ResolvedReview(status: result, hasSignal: hasSignal)
     }
 
-    private static func merge(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> Self {
+    private static func merge(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?, aiReview: ResolvedReview) -> Self {
         let symbol = "arrow.triangle.branch"
         let queue = MergeQueueDetail.parse(task.mergeQueueDetail)
         let blocking = task.mergeBlockingState
@@ -120,7 +244,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             || (context.column == .doing && task.status == "blocked" && task.blockedReason == "merge_conflict")
         var presentsEndedIntentReason = false
         var result = Self(id: .merge, tone: .neutral, symbol: symbol, summary: "Merge: not requested", link: pr)
-        guard pr != nil else {
+        guard let pr else {
             result.summary = "Merge: no pull request"
             result.detail = "Merge has not been requested yet."
             return result
@@ -154,6 +278,14 @@ struct WorkCardStatus: Equatable, Identifiable {
             result.tone = task.hasInProgressRevision ? .pending : .attention
             result.summary = task.hasInProgressRevision ? "Merge: requested changes being revised" : "Merge: reviewer requested changes"
         }
+        // Preserve every requested/ended intent and queue outcome. Only an
+        // unrequested PR uses GitHub's structured conflict signal here.
+        let unrequested = result.summary == "Merge: not requested" && task.mergeIntent == nil
+            && task.mergeQueueState == nil && queue == nil && blocking == nil
+        if unrequested {
+            result.tone = task.prMergeableState == "mergeable" ? .good : .neutral
+            result.summary = task.prMergeableState == "mergeable" ? "Merge: no conflicts" : "Merge: mergeability unknown"
+        }
         // CI-caused rejection belongs to CI alone; an ended intent stays neutral.
         let dequeued = [MergeBlockingKind.queueRejected, MergeBlockingKind.queueRejectedCi, MergeBlockingKind.queueRejectedConflict].contains(blocking?.kind ?? "")
         // merge_blocked projects the ended intent reason used by the summary.
@@ -161,25 +293,36 @@ struct WorkCardStatus: Equatable, Identifiable {
         let blockDetail = presentsEndedIntentReason ? nil : blocking.map { dequeued ? "Dequeued: " + $0.tooltip : $0.tooltip }
         let intentDetail = presentsEndedIntentReason
             ? task.mergeIntent?.popoverDetailLines.joined(separator: "\n") : task.mergeIntent?.popoverText
-        result.detail = [queue?.disarmError, blockDetail, queue?.statusLabel,
-                         queue?.isTrunk == true ? queue?.trunkBadgeText : queue?.displayState,
-                         intentDetail].compactMap { $0 }.joined(separator: "\n")
-        if let enqueuedAt = queue?.enqueuedAt { result.detail += "\nQueued at \(enqueuedAt)" }
+        var detailLines: [String] = unrequested ? ["Merge has not been requested yet."] : []
+        detailLines.append(contentsOf: [
+            queue?.disarmError,
+            blockDetail,
+            queue?.statusLabel,
+            queue?.isTrunk == true ? queue?.trunkBadgeText : queue?.displayState,
+            intentDetail,
+        ].compactMap { $0 }.filter { !$0.isEmpty })
+        if let enqueuedAt = queue?.enqueuedAt {
+            detailLines.append("Queued at \(enqueuedAt)")
+        }
         if WorkBlockedBadge.conflictClearedVisible(forTask: task, cleared: context.showsConflictClearedBadge,
                                                    isResolvingConflicts: resolving) {
-            result.detail += "\nConflict cleared automatically."
+            detailLines.append("Conflict cleared automatically.")
         }
-        if let reviewState = task.reviewRequiredState {
-            result.detail += "\n" + PrReviewIndicator(state: reviewState, detail: task.reviewRequiredDetail).tooltipText
+        let humanReview = task.reviewRequiredState.flatMap {
+            PrReviewIndicator(state: $0, detail: task.reviewRequiredDetail).knownTooltipText
         }
-        // Preserve every requested/ended intent and queue outcome. Only an
-        // unrequested PR uses GitHub's structured conflict signal here.
-        if result.summary == "Merge: not requested" && task.mergeIntent == nil
-            && task.mergeQueueState == nil && queue == nil && blocking == nil {
-            result.tone = task.prMergeableState == "mergeable" ? .good : .neutral
-            result.summary = task.prMergeableState == "mergeable" ? "Merge: no conflicts" : "Merge: mergeability unknown"
-            result.detail = (["Merge has not been requested yet."] + [result.detail].filter { !$0.isEmpty }).joined(separator: "\n")
+        if aiReview.hasSignal {
+            detailLines.append(aiReview.status.summary)
+            if let humanReview {
+                detailLines.append(humanReview)
+            }
+        } else if let humanReview {
+            detailLines.append(humanReview)
+        } else {
+            MergePopoverDiagnostics.reportUnknownReviewState(task: task, pr: pr)
+            detailLines.append("Review state unknown")
         }
+        result.detail = detailLines.joined(separator: "\n")
         result.link = pr
         return result
     }

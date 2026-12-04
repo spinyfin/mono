@@ -99,7 +99,10 @@ final class MergeBlockingBadgeTests: XCTestCase {
         let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
         XCTAssertEqual(merge.tone, .neutral)
         XCTAssertTrue(snapshot.statuses.first { $0.id == .ci }?.summary.contains("failed") == true)
-        XCTAssertEqual(merge.detail, "Dequeued: " + (task.mergeBlockingState?.tooltip ?? ""))
+        XCTAssertEqual(
+            merge.detail,
+            "Dequeued: " + (task.mergeBlockingState?.tooltip ?? "") + "\nReview state unknown"
+        )
         let row = WorkBoardCardStatusRow(statuses: snapshot.statuses)
         let host = NSHostingView(rootView: row)
         XCTAssertGreaterThan(host.fittingSize.width, 0)

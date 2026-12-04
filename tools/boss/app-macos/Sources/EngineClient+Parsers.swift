@@ -268,6 +268,8 @@ extension EngineClient {
             aiReviewState: payload["ai_review_state"] as? String,
             aiReviewBadge: AIReviewBadgePresentation.parse(payload["ai_review_badge"]),
             aiReviewFindingsRevisionId: payload["ai_review_findings_revision_id"] as? String,
+            lastReviewedSha: (payload["last_reviewed_sha"] as? String)
+                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 },
             readyForReview: (payload["ready_for_review"] as? Bool) ?? false,
             reviewSection: (payload["review_section"] as? String).flatMap(ReviewSection.init(rawValue:)),
             // Key presence, not value: a section-aware engine sends `null`
