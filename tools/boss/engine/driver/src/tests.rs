@@ -1165,3 +1165,48 @@ fn tmux_session_config_is_codex_only_and_session_scoped() {
     assert_eq!(tmux_session_config_for("claude"), None);
     assert_eq!(tmux_session_config_for("grok"), None);
 }
+
+#[test]
+fn agent_rules_preamble_with_options_respects_skip_prepush_checkleft_gate_for_every_driver() {
+    let drivers: [&dyn AgentDriver; 4] = [
+        &ClaudeDriver,
+        &CodexDriver::default(),
+        &GrokDriver::default(),
+        &AgyDriver::default(),
+    ];
+    let control_options = LaunchOptions::default();
+    let treated_options = LaunchOptions {
+        skip_prepush_checkleft_gate: true,
+        ..LaunchOptions::default()
+    };
+
+    for driver in drivers {
+        let name = driver.descriptor().name;
+        for pinned in [true, false] {
+            let control = driver.agent_rules_preamble_with_options(pinned, &control_options);
+            assert_eq!(
+                control,
+                driver.agent_rules_preamble(pinned),
+                "{name} (pinned={pinned}): default options must match control preamble byte-for-byte",
+            );
+            assert!(
+                control.contains("For ordinary pre-push validation"),
+                "{name} (pinned={pinned}): control must keep pre-push checkleft instruction:\n{control}",
+            );
+
+            let treated = driver.agent_rules_preamble_with_options(pinned, &treated_options);
+            assert!(
+                !treated.contains("For ordinary pre-push validation"),
+                "{name} (pinned={pinned}): treated must remove pre-push checkleft instruction:\n{treated}",
+            );
+            assert!(
+                treated.contains("Do NOT run a pre-push"),
+                "{name} (pinned={pinned}): treated must tell worker not to run pre-push checkleft:\n{treated}",
+            );
+            assert!(
+                treated.contains("individual checks locally"),
+                "{name} (pinned={pinned}): treated must allow running individual checks locally:\n{treated}",
+            );
+        }
+    }
+}

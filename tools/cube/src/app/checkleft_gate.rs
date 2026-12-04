@@ -1,12 +1,33 @@
 //! The pre-push `checkleft` gate: locate the binary, run it, and refuse the
 //! push when it reports findings.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::app::errors::{CubeError, Result};
 use crate::app::stage::run_stage;
 use crate::command_runner::{CommandInvocation, RealCommandRunner};
+
+/// Environment variable set by the Boss engine on a treated worker run to
+/// opt that run's push path out of the pre-push checkleft gate (the
+/// `ci_as_checkleft` experiment, where CI's checkleft step replaces the local
+/// pre-push gate). Kept in lockstep with
+/// `boss_driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV`.
+pub(super) const SKIP_CHECKLEFT_GATE_ENV: &str = "CUBE_SKIP_PREPUSH_CHECKLEFT_GATE";
+
+/// The sole exact value of [`SKIP_CHECKLEFT_GATE_ENV`] that skips the pre-push
+/// checkleft gate. Any other value — absent, empty, malformed, or non-UTF-8 —
+/// fails closed and enforces the gate. Kept in lockstep with
+/// `boss_driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE`.
+pub(super) const SKIP_CHECKLEFT_GATE_VALUE: &str = "ci_as_checkleft";
+
+/// Whether an explicit treatment mode in [`SKIP_CHECKLEFT_GATE_ENV`] skips
+/// the pre-push checkleft gate. Fail-closed: only the exact token
+/// [`SKIP_CHECKLEFT_GATE_VALUE`] returns `true`.
+pub(super) fn should_skip_checkleft_gate_from_env(value: Option<&OsStr>) -> bool {
+    value.and_then(OsStr::to_str) == Some(SKIP_CHECKLEFT_GATE_VALUE)
+}
 
 /// Upper bound on the `repobin exec checkleft --version` probe, which pays a
 /// cold dispatch-cache miss (a full `bazel build //tools/checkleft:checkleft`)
@@ -60,8 +81,36 @@ const CHECKLEFT_RUN_TIMEOUT: Duration = Duration::from_secs(7200);
 /// `cube pr push`, where the PR already exists and checkleft's own
 /// branch→PR lookup resolves the real description).
 pub(super) fn run_checkleft_gate(cwd: &Path, pr_description: Option<&str>) -> Result<()> {
+    run_checkleft_gate_with_mode(
+        cwd,
+        std::env::var_os(SKIP_CHECKLEFT_GATE_ENV).as_deref(),
+        pr_description,
+        resolve_checkleft_bin,
+    )
+}
+
+/// Gate entry point with an explicit treatment-mode value and binary resolver.
+/// Separated from [`run_checkleft_gate`] so tests can verify fail-closed mode
+/// parsing without mutating process env and confirm that skipping avoids even
+/// probing/building `checkleft`.
+pub(super) fn run_checkleft_gate_with_mode<F>(
+    cwd: &Path,
+    skip_mode: Option<&OsStr>,
+    pr_description: Option<&str>,
+    resolve_bin: F,
+) -> Result<()>
+where
+    F: FnOnce(&Path) -> Option<Vec<PathBuf>>,
+{
+    if should_skip_checkleft_gate_from_env(skip_mode) {
+        eprintln!(
+            "cube: pre-push checkleft gate skipped ({SKIP_CHECKLEFT_GATE_ENV}={SKIP_CHECKLEFT_GATE_VALUE}; \
+             CI enforces checkleft for this run)"
+        );
+        return Ok(());
+    }
     run_stage("running checkleft push-gate", || {
-        run_checkleft_gate_impl(cwd, resolve_checkleft_bin(cwd), pr_description)
+        run_checkleft_gate_impl(cwd, resolve_bin(cwd), pr_description)
     })
 }
 

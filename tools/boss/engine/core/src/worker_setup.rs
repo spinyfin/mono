@@ -231,7 +231,7 @@ pub fn render_settings_json_with_options(
     driver: &dyn AgentDriver,
     options: &crate::driver::LaunchOptions,
 ) -> String {
-    let mut value = settings_value(input, EngineDataDirSandbox::Enabled, driver);
+    let mut value = settings_value(input, EngineDataDirSandbox::Enabled, driver, options);
     if options.lean_environment {
         apply_lean_permission_acknowledgements(&mut value);
     }
@@ -254,7 +254,12 @@ fn apply_lean_permission_acknowledgements(value: &mut serde_json::Value) {
 /// `/tmp/boss-events-<run>.sock`) and `boss_event_path` with the remote
 /// shim (typically the bare `boss-event` resolved on the remote PATH).
 pub fn render_remote_settings_json(input: &WorkerSetupInput, driver: &dyn AgentDriver) -> String {
-    let value = settings_value(input, EngineDataDirSandbox::Disabled, driver);
+    let value = settings_value(
+        input,
+        EngineDataDirSandbox::Disabled,
+        driver,
+        &crate::driver::LaunchOptions::default(),
+    );
     serde_json::to_string_pretty(&value).expect("settings JSON value is always serializable")
 }
 
@@ -288,6 +293,7 @@ fn settings_value(
     input: &WorkerSetupInput,
     sandbox: EngineDataDirSandbox,
     driver: &dyn AgentDriver,
+    options: &crate::driver::LaunchOptions,
 ) -> serde_json::Value {
     // Rich-tier ProgressObservation (design §1.5): the resolved driver wires
     // every hook event to the `boss-event` forwarder (or declares a
@@ -343,7 +349,8 @@ fn settings_value(
             } else {
                 None
             },
-            checkleft_guard_script: if sandbox == EngineDataDirSandbox::Enabled {
+            checkleft_guard_script: if sandbox == EngineDataDirSandbox::Enabled && !options.skip_prepush_checkleft_gate
+            {
                 Some(checkleft_push_guard_script_path())
             } else {
                 None

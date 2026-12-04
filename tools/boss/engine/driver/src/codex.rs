@@ -2444,7 +2444,10 @@ impl AgentDriver for CodexDriver {
             .codex_background_terminal_timeout_ms
             .unwrap_or(CODEX_DEFAULT_POLL_YIELD_MS);
         CODEX_AGENT_RULES_PREAMBLE_TEMPLATE
-            .replace("{checkleft}", crate::checkleft_preamble_sentence(checkleft_pinned))
+            .replace(
+                "{checkleft}",
+                crate::checkleft_preamble_sentence_for_options(checkleft_pinned, options.skip_prepush_checkleft_gate),
+            )
             .replace("{poll_yield_ms}", &poll_yield_ms.to_string())
     }
 

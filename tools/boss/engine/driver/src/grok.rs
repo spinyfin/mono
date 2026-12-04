@@ -732,7 +732,14 @@ impl AgentDriver for GrokDriver {
     }
 
     fn agent_rules_preamble(&self, checkleft_pinned: bool) -> String {
-        GROK_AGENT_RULES_PREAMBLE_TEMPLATE.replace("{checkleft}", crate::checkleft_preamble_sentence(checkleft_pinned))
+        self.agent_rules_preamble_with_options(checkleft_pinned, &LaunchOptions::default())
+    }
+
+    fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
+        GROK_AGENT_RULES_PREAMBLE_TEMPLATE.replace(
+            "{checkleft}",
+            crate::checkleft_preamble_sentence_for_options(checkleft_pinned, options.skip_prepush_checkleft_gate),
+        )
     }
 
     /// Route Boss worker rules to `$GROK_HOME/AGENTS.md` (global scope).
