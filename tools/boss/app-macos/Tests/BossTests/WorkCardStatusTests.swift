@@ -73,16 +73,64 @@ final class WorkCardStatusTests: XCTestCase {
             badgeLabel: "CI", statusLine: "CI failed", tooltip: "Current head failed in queue")
         XCTAssertEqual(status(task, .ci, context: stopped).tone, .attention)
         task.hasInProgressRevision = true
+        task.hasInProgressCiFixRevision = true
         XCTAssertEqual(status(task, .ci, context: stopped).tone, .pending)
+        XCTAssertTrue(status(task, .ci, context: stopped).summary.contains("repair in progress"))
         XCTAssertFalse(status(task, .ci, context: stopped).summary.contains("stopped"))
+        // Blocked CI-fix revision clears hasInProgressCiFixRevision on the engine side.
         task.inRevisionBlockedOnly = true
+        task.hasInProgressCiFixRevision = false
         XCTAssertEqual(status(task, .ci, context: stopped).tone, .attention)
+    }
+
+    func testUnrelatedRevisionDoesNotMaskQueueFailureOrStoppedRepair() {
+        // Active or queued review-feedback / merge-conflict revisions set
+        // hasInProgressRevision without setting hasInProgressCiFixRevision.
+        var queueTask = task()
+        queueTask.ciRequiredState = "success"
+        queueTask.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
+            badgeLabel: "CI", statusLine: "CI failed", tooltip: "Current head failed in queue")
+        queueTask.hasInProgressRevision = true
+        queueTask.inRevisionBlockedOnly = false
+        queueTask.hasInProgressCiFixRevision = false
+        let queueResult = status(queueTask, .ci)
+        XCTAssertEqual(queueResult.tone, .attention)
+        XCTAssertTrue(queueResult.summary.contains("needs attention"))
+
+        // Ended or abandoned automatic repair stays red when only an unrelated revision runs.
+        for repairStatus in ["failed", "abandoned"] {
+            var endedTask = task()
+            endedTask.ciRequiredState = "fail"
+            endedTask.hasInProgressRevision = true
+            endedTask.inRevisionBlockedOnly = false
+            endedTask.hasInProgressCiFixRevision = false
+            let stopped = WorkCardSnapshotContext(column: .review, ciRepairStatus: repairStatus)
+            let endedResult = status(endedTask, .ci, context: stopped)
+            XCTAssertEqual(endedResult.tone, .attention, repairStatus)
+            XCTAssertTrue(endedResult.summary.contains("stopped"), repairStatus)
+        }
+
+        // A genuine CI-fix revision turns both cases amber ("repair in progress").
+        queueTask.hasInProgressCiFixRevision = true
+        let repairingResult = status(queueTask, .ci)
+        XCTAssertEqual(repairingResult.tone, .pending)
+        XCTAssertTrue(repairingResult.summary.contains("repair in progress"))
+
+        // Without repair evidence or queue failure, diagnosis-pending stays amber.
+        var diagnosisPending = task()
+        diagnosisPending.ciRequiredState = "fail"
+        diagnosisPending.hasInProgressRevision = true
+        diagnosisPending.hasInProgressCiFixRevision = false
+        let pendingResult = status(diagnosisPending, .ci)
+        XCTAssertEqual(pendingResult.tone, .pending)
+        XCTAssertTrue(pendingResult.summary.contains("awaiting diagnosis"))
     }
 
     func testExhaustedRepairStaysRedWithRunningRevision() {
         var task = task()
         task.ciRequiredState = "fail"
         task.hasInProgressRevision = true
+        task.hasInProgressCiFixRevision = true
         task.blockedReason = "ci_failure_exhausted"
         let result = status(task, .ci)
         XCTAssertEqual(result.tone, .attention)
@@ -90,6 +138,24 @@ final class WorkCardStatusTests: XCTestCase {
         task.blockedReason = nil
         task.reviewBlockedCategory = "ci_fix_exhausted"
         XCTAssertEqual(status(task, .ci).tone, .attention)
+    }
+
+    func testWireParserReadsHasInProgressCiFixRevision() {
+        let client = EngineClient(socketPath: "/tmp/work-card-status-test.sock")
+        var payload: [String: Any] = [
+            "id": "task_ci_fix_wire",
+            "product_id": "prod_1",
+            "kind": "chore",
+            "name": "Card",
+            "description": "",
+            "status": "in_review",
+            "priority": "medium",
+            "created_at": "2026-12-03",
+            "updated_at": "2026-12-03",
+        ]
+        XCTAssertEqual(client.parseTask(payload)?.hasInProgressCiFixRevision, false)
+        payload["has_in_progress_ci_fix_revision"] = true
+        XCTAssertEqual(client.parseTask(payload)?.hasInProgressCiFixRevision, true)
     }
 
     func testQueuePositionAndCIRejectionAreNotDuplicateMergeFailures() {

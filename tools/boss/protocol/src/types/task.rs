@@ -743,6 +743,18 @@ pub struct Task {
     #[builder(default)]
     pub in_revision_blocked_only: bool,
 
+    /// `true` when at least one non-blocked (`todo` or `active`) descendant
+    /// revision in the chain targets a CI failure — either an engine-triggered
+    /// CI-fix revision (`ci-fix:*`) or a human-filed revision (`operator`,
+    /// `mac_app`, `cli`, `bossctl`). Unrelated revisions (automated PR review,
+    /// merge-conflict, comment-triggered, etc.) do not set this flag, so the
+    /// card's CI indicator never masks a current CI failure or ended automatic
+    /// repair as "repair in progress". Derived projection, not stored; always
+    /// `false` when `has_in_progress_revision` is `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[builder(default)]
+    pub has_in_progress_ci_fix_revision: bool,
+
     /// `true` when this row's own `work_attachments` (or, for a chain-root
     /// task, any direct revision child's own attachments) are non-empty.
     /// Derived projection, not stored — gates the kanban card's screenshot

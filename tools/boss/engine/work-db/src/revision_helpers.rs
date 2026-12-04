@@ -470,6 +470,25 @@ pub(crate) fn attach_revision_projections(mut tasks: Vec<Task>, chores: &[Task])
     tasks
 }
 
+/// Whether a revision's `created_via` origin can address a CI failure on its
+/// parent PR: either an engine-triggered CI-fix revision (`ci-fix:*`) or a
+/// human-filed revision (`operator`, `mac_app`, `cli`, `bossctl`).
+///
+/// Unrelated engine- or comment-triggered revisions (automated PR review,
+/// merge-conflict resolution, review/doc/guide comments, attention/progression,
+/// unknown) return `false` so they never mask a current CI failure or ended
+/// automatic repair as "repair in progress".
+fn is_ci_repair_revision_origin(created_via: &str) -> bool {
+    created_via.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX)
+        || matches!(
+            created_via,
+            "operator"
+                | boss_protocol::CREATED_VIA_MAC_APP
+                | boss_protocol::CREATED_VIA_CLI
+                | boss_protocol::CREATED_VIA_BOSSCTL
+        )
+}
+
 /// Set `has_in_progress_revision = true` on every chain-root task that has
 /// at least one descendant revision that can still change the PR.
 ///
@@ -487,7 +506,8 @@ pub(crate) fn attach_revision_projections(mut tasks: Vec<Task>, chores: &[Task])
 ///
 /// Also sets `in_revision_blocked_only` when every counted revision for a
 /// root is `blocked`, so the card can show the badge as blocked rather than
-/// as running work.
+/// as running work, and sets `has_in_progress_ci_fix_revision` when at least
+/// one non-blocked counted revision targets CI (`ci-fix:*` or human-filed).
 pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut [Task]) {
     // Build a compact lookup: id → (kind, parent_task_id) for chain walking.
     let mut lookup: std::collections::HashMap<String, (TaskKind, Option<String>)> = std::collections::HashMap::new();
@@ -512,15 +532,18 @@ pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut 
         None
     }
 
-    // root id → whether any of its open revisions is running (not blocked).
-    let mut open_roots: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    // root id → (any open revision not blocked, any non-blocked CI-fix or human revision).
+    let mut open_roots: std::collections::HashMap<String, (bool, bool)> = std::collections::HashMap::new();
     for t in tasks.iter() {
         if t.kind == TaskKind::Revision
             && t.status.can_still_change_pr()
             && let Some(root_id) = walk_to_root(&t.id, &lookup)
         {
             let running = t.status != TaskStatus::Blocked;
-            *open_roots.entry(root_id).or_insert(false) |= running;
+            let ci_fix_running = running && is_ci_repair_revision_origin(&t.created_via);
+            let entry = open_roots.entry(root_id).or_insert((false, false));
+            entry.0 |= running;
+            entry.1 |= ci_fix_running;
         }
     }
 
@@ -530,16 +553,18 @@ pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut 
 
     for task in tasks.iter_mut() {
         if task.kind != TaskKind::Revision
-            && let Some(running) = open_roots.get(&task.id)
+            && let Some(&(running, ci_fix_running)) = open_roots.get(&task.id)
         {
             task.has_in_progress_revision = true;
             task.in_revision_blocked_only = !running;
+            task.has_in_progress_ci_fix_revision = ci_fix_running;
         }
     }
     for chore in chores.iter_mut() {
-        if let Some(running) = open_roots.get(&chore.id) {
+        if let Some(&(running, ci_fix_running)) = open_roots.get(&chore.id) {
             chore.has_in_progress_revision = true;
             chore.in_revision_blocked_only = !running;
+            chore.has_in_progress_ci_fix_revision = ci_fix_running;
         }
     }
 }
@@ -1609,6 +1634,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.revision_parent_pr_url = src.revision_parent_pr_url.clone();
     dst.has_in_progress_revision = src.has_in_progress_revision;
     dst.in_revision_blocked_only = src.in_revision_blocked_only;
+    dst.has_in_progress_ci_fix_revision = src.has_in_progress_ci_fix_revision;
     dst.has_attachments = src.has_attachments;
     dst.conflict_resolution_deferred = src.conflict_resolution_deferred;
     dst.merge_blocking_state = src.merge_blocking_state.clone();

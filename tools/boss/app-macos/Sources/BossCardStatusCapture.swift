@@ -95,6 +95,7 @@ enum BossCardStatusCapture {
                     badgeLabel: "CI", statusLine: "Current head failed in queue", tooltip: "Required merge-group checks failed")
             }
             task.hasInProgressRevision = index == 13
+            task.hasInProgressCiFixRevision = index == 13
         }
         return WorkCardSnapshot.build(task: task, context: context)
     }

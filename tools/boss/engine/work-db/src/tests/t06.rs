@@ -1577,6 +1577,86 @@ fn in_progress_flag_project_task_root() {
 }
 
 #[test]
+fn in_progress_ci_fix_flag_distinguishes_ci_and_human_revisions_from_unrelated() {
+    for created_via in ["ci-fix:crm_1", "operator", "mac_app", "cli", "bossctl"] {
+        for status in [TaskStatus::Todo, TaskStatus::Active] {
+            let root = make_bare_task("root", "chore", None, Some("https://gh/pull/7"), "2026-01-01");
+            let mut rev = make_bare_task("r1", "revision", Some("root"), None, "2026-01-02");
+            rev.status = status.clone();
+            rev.created_via = created_via.to_owned();
+            let mut tasks = vec![rev];
+            let mut chores = vec![root];
+            attach_in_progress_revision_flag(&mut tasks, &mut chores);
+            assert!(
+                chores[0].has_in_progress_ci_fix_revision,
+                "{created_via} ({status}) must set has_in_progress_ci_fix_revision"
+            );
+        }
+
+        let root = make_bare_task("root", "chore", None, Some("https://gh/pull/7b"), "2026-01-01");
+        let mut rev = make_bare_task("r1", "revision", Some("root"), None, "2026-01-02");
+        rev.status = TaskStatus::Blocked;
+        rev.created_via = created_via.to_owned();
+        let mut tasks = vec![rev];
+        let mut chores = vec![root];
+        attach_in_progress_revision_flag(&mut tasks, &mut chores);
+        assert!(
+            !chores[0].has_in_progress_ci_fix_revision,
+            "blocked {created_via} must NOT set has_in_progress_ci_fix_revision"
+        );
+    }
+
+    for created_via in [
+        "pr_review:exec_1",
+        "pr_review:post_merge:prop_1",
+        "merge-conflict:crz_1",
+        "attention_conflict_recovery:rev_1",
+        "pr-comment:org/repo#1:2",
+        "doc-comment:design:d1",
+        "guide-comment:series_1",
+        "unknown",
+    ] {
+        for status in [TaskStatus::Todo, TaskStatus::Active] {
+            let root = make_bare_task("root", "chore", None, Some("https://gh/pull/8"), "2026-01-01");
+            let mut rev = make_bare_task("r1", "revision", Some("root"), None, "2026-01-02");
+            rev.status = status.clone();
+            rev.created_via = created_via.to_owned();
+            let mut tasks = vec![rev];
+            let mut chores = vec![root];
+            attach_in_progress_revision_flag(&mut tasks, &mut chores);
+            assert!(chores[0].has_in_progress_revision);
+            assert!(!chores[0].in_revision_blocked_only);
+            assert!(
+                !chores[0].has_in_progress_ci_fix_revision,
+                "unrelated revision {created_via} ({status}) must NOT set has_in_progress_ci_fix_revision"
+            );
+        }
+    }
+}
+
+#[test]
+fn in_progress_ci_fix_flag_false_when_ci_fix_blocked_and_unrelated_active() {
+    let root = make_bare_task("root", "chore", None, Some("https://gh/pull/9"), "2026-01-01");
+    let mut blocked_ci = make_bare_task("r1", "revision", Some("root"), None, "2026-01-02");
+    blocked_ci.status = TaskStatus::Blocked;
+    blocked_ci.created_via = "ci-fix:crm_1".to_owned();
+    let mut active_review = make_bare_task("r2", "revision", Some("root"), None, "2026-01-03");
+    active_review.status = TaskStatus::Active;
+    active_review.created_via = "pr_review:exec_1".to_owned();
+
+    let mut tasks = vec![blocked_ci, active_review];
+    let mut chores = vec![root];
+    attach_in_progress_revision_flag(&mut tasks, &mut chores);
+
+    assert!(chores[0].has_in_progress_revision);
+    assert!(!chores[0].in_revision_blocked_only);
+    assert!(
+        !chores[0].has_in_progress_ci_fix_revision,
+        "a blocked CI-fix plus an active unrelated review revision must keep has_in_progress_ci_fix_revision false"
+    );
+}
+
+#[test]
 fn get_work_tree_has_in_progress_revision() {
     // End-to-end: a todo revision causes the chain root chore to carry the flag.
     let db = WorkDb::open(temp_db_path("in-progress-rev-flag")).unwrap();

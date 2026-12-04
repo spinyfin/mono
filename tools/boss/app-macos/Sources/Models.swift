@@ -169,6 +169,10 @@ struct WorkTask: Identifiable, Hashable {
     /// revision is `blocked` (none is running). Lets the card render the badge
     /// as blocked. Mirrors `in_revision_blocked_only` on the wire.
     var inRevisionBlockedOnly: Bool = false
+    /// `true` when at least one non-blocked descendant revision targets CI
+    /// (`ci-fix:*` or human-filed). Unrelated review or conflict revisions
+    /// leave this `false`. Mirrors `has_in_progress_ci_fix_revision` on the wire.
+    var hasInProgressCiFixRevision: Bool = false
     /// `true` when this row's own attachments (or, for a chain-root task, a
     /// direct revision child's own attachments) are non-empty. Derived
     /// projection, not stored. Gates the kanban card's screenshot-viewer

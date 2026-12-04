@@ -106,10 +106,11 @@ struct WorkCardStatus: Equatable, Identifiable {
                 let exhausted = context.ciFailureBadge?.state == .exhausted || task.blockedReason == "ci_failure_exhausted"
                     || ["ci_transient_exhausted", "ci_fix_exhausted"].contains(task.reviewBlockedCategory ?? "")
                 let queueFailure = task.mergeBlockingState?.kind == MergeBlockingKind.queueRejectedCi
-                let revisionRunning = task.hasInProgressRevision && !task.inRevisionBlockedOnly
+                let ciFixRevisionRunning = task.hasInProgressCiFixRevision
                 let repairEnded = ["failed", "abandoned"].contains(context.ciRepairStatus ?? "")
-                // Exhausted budgets always win: a running revision cannot be shown to target this failure.
-                let repairing = !exhausted && (revisionRunning || (!repairEnded && (context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
+                // Exhausted budgets always win; only an active/queued CI-fix or human-filed
+                // revision (not an unrelated review or conflict revision) counts as repairing.
+                let repairing = !exhausted && (ciFixRevisionRunning || (!repairEnded && (context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
                     || ["ci_transient_retrying", "ci_fix_revision_live"].contains(task.reviewBlockedCategory ?? ""))))
                 let stopped = !repairing && !exhausted && repairEnded
                 // Without repair evidence the failure awaits diagnosis (amber), except a current-head queue failure with no fix.

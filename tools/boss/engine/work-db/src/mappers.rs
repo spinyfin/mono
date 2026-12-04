@@ -337,6 +337,7 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         // Derived; populated after mapping by attach_in_progress_revision_flag.
         has_in_progress_revision: false,
         in_revision_blocked_only: false,
+        has_in_progress_ci_fix_revision: false,
         // Derived; populated after mapping by attach_has_attachments_flag.
         has_attachments: false,
         // Populated by map_task_with_source_automation_id when the SELECT
