@@ -404,16 +404,21 @@ time.sleep(1.5)
 }
 
 /// The launcher's own settings-log admission must accept the CLI 1.5.23 line
-/// (`V2Migrated:false`) and still refuse a changed posture or an unverified
-/// field, matching the engine-side check.
+/// (`V2Migrated:false`) using the tolerated fields supplied by Rust in
+/// `settings-log-check.json`, and still refuse a changed posture, an unverified
+/// field, or any extra field when none are supplied.
 #[test]
 fn launcher_settings_log_compare_is_structural() {
     let temp = tempfile::tempdir().unwrap();
     provision(temp.path(), temp.path(), "private sentinel", &crate::ClaudeDriver).unwrap();
+    let tolerated_json = serde_json::to_string(crate::agy::permissions::TOLERATED_PERMISSION_FIELDS).unwrap();
     let script = r#"
-import importlib.util, sys
+import importlib.util, json, pathlib, sys
 spec = importlib.util.spec_from_file_location("launcher", sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+root = pathlib.Path(sys.argv[2])
+tolerated_raw = json.loads(sys.argv[3])
+tolerated = {(k, v) for k, v in tolerated_raw}
 exp = "permissions=&{Allow:[read_file(/a)] Deny:[write_file(/x) write_file(/y)] Ask:[]}, toolPermission=request-review"
 def line(body): return "I1 x.go:98] CLI settings initialized: " + body
 ok = [exp, exp.replace("Ask:[]}", "Ask:[] V2Migrated:false}")]
@@ -427,9 +432,24 @@ bad = [
     "permissions=garbled",
 ]
 for body in ok:
-    assert m.initialized_mismatch(exp, line(body)) is None, body
+    assert m.initialized_mismatch(exp, line(body), tolerated) is None, body
 for body in bad:
-    assert m.initialized_mismatch(exp, line(body)), body
+    assert m.initialized_mismatch(exp, line(body), tolerated), body
+# Without tolerated fields supplied, extra fields fail closed.
+assert m.initialized_mismatch(exp, line(exp.replace("Ask:[]}", "Ask:[] V2Migrated:false}")))
+# SettingsLogWatcher loads tolerated_permission_fields from settings-log-check.json.
+log_path = root / "agy.log"
+check_path = root / "settings-log-check.json"
+check_path.write_text(json.dumps({
+    "log_path": str(log_path),
+    "expected": exp,
+    "tolerated_permission_fields": tolerated_raw,
+}))
+log_path.write_text(line(exp.replace("Ask:[]}", "Ask:[] V2Migrated:false}")) + "\n")
+watcher = m.SettingsLogWatcher(check_path)
+assert not watcher.poll(0.0)
+assert watcher.initialized
+assert watcher.poll(m.SETTINGS_SETTLE + 1.0)
 print("ok")
 "#;
     let output = boss_command_runner::output_blocking_timeout(
@@ -437,7 +457,9 @@ print("ok")
             .arg("-I")
             .arg("-c")
             .arg(script)
-            .arg(temp.path().join("initial-prompt.py")),
+            .arg(temp.path().join("initial-prompt.py"))
+            .arg(temp.path())
+            .arg(&tolerated_json),
         Duration::from_secs(15),
     )
     .unwrap();

@@ -668,6 +668,12 @@ fn write_permission_config_renders_settings_over_the_provisioned_trust_only_file
             "control dir must not be trusted: {kind:?} {trusted:?}"
         );
         assert_eq!(json["permissions"].get("allow").is_some(), is_deny_by_default(kind));
+        let log_check = read_json(&control_dir_for_run(&run_id).unwrap().join("settings-log-check.json"));
+        assert_eq!(
+            log_check["tolerated_permission_fields"],
+            serde_json::json!(TOLERATED_PERMISSION_FIELDS),
+            "settings-log-check.json must carry the Rust tolerated fields list: {kind:?}"
+        );
         // The file passes the same validation the post-spawn check applies.
         parse_rendered(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         // Idempotent.

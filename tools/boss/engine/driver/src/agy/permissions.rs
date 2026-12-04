@@ -682,6 +682,7 @@ pub fn write_session_settings(input: &PermissionInput) -> anyhow::Result<Permiss
         serde_json::to_string(&serde_json::json!({
             "log_path": super::home::log_file_for_run(&input.run_id)?,
             "expected": expected_initialized_fragment(&settings),
+            "tolerated_permission_fields": TOLERATED_PERMISSION_FIELDS,
             "require": [HOOKS_LOADED_LINE, super::credentials::AUTHENTICATED],
             "authentication": super::credentials::AUTHENTICATED,
             "forbid": [HOOKS_UNPARSEABLE_LINE, HOOKS_NONE_LOADED_LINE],
@@ -745,7 +746,7 @@ fn expected_initialized_fragment(settings: &SessionSettings) -> String {
 /// effective Allow/Deny/Ask lists still equal the rendered ones. Any other
 /// value, or any other unknown field, is refused rather than ignored: a field
 /// we have not examined could change what the lists mean.
-const TOLERATED_PERMISSION_FIELDS: &[(&str, &str)] = &[("V2Migrated", "false")];
+pub(crate) const TOLERATED_PERMISSION_FIELDS: &[(&str, &str)] = &[("V2Migrated", "false")];
 
 /// The structured content of one `CLI settings initialized` line.
 #[derive(Debug, PartialEq, Eq)]
