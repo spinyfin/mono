@@ -886,9 +886,10 @@ async fn initial_input_types_a_short_fixed_line_sourcing_the_workspace_script() 
     // construction site.
     assert!(
         script.starts_with(&format!(
-            "{}{}unset ANTHROPIC_API_KEY; {}python3 -I .claude/initial-prompt.py claude",
+            "{}{}unset ANTHROPIC_API_KEY; unset {}; {}python3 -I .claude/initial-prompt.py claude",
             path_prepend_clause("BOSS_BIN_DIR"),
             path_prepend_clause(boss_engine_worker_bin::WORKER_BIN_DIR_ENV),
+            crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV,
             boss_engine_worker_bin::environment::shell_environment_clause(
                 &crate::worker_setup::worker_settings_dir()
                     .join("bin")
@@ -896,7 +897,7 @@ async fn initial_input_types_a_short_fixed_line_sourcing_the_workspace_script() 
             ),
         )),
         "expected the initial-input script to re-prepend BOSS_BIN_DIR then the worker launcher \
-             dir, unset ANTHROPIC_API_KEY, and invoke claude, got: {script:?}",
+             dir, unset ANTHROPIC_API_KEY and CUBE_SKIP_PREPUSH_CHECKLEFT_GATE, and invoke claude, got: {script:?}",
     );
     // A fresh install must never lower worker priority implicitly.
     assert!(
@@ -1068,9 +1069,10 @@ async fn untagged_row_spawn_matches_engine_default() {
     assert_eq!(
         script,
         format!(
-            "{}{}unset ANTHROPIC_API_KEY; {}python3 -I .claude/initial-prompt.py claude --model {} --disallowedTools=AskUserQuestion --permission-mode auto --settings '{}' --autocompact 200k\n",
+            "{}{}unset ANTHROPIC_API_KEY; unset {}; {}python3 -I .claude/initial-prompt.py claude --model {} --disallowedTools=AskUserQuestion --permission-mode auto --settings '{}' --autocompact 200k\n",
             path_prepend_clause("BOSS_BIN_DIR"),
             path_prepend_clause(boss_engine_worker_bin::WORKER_BIN_DIR_ENV),
+            crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV,
             boss_engine_worker_bin::environment::shell_environment_clause(
                 &crate::worker_setup::worker_settings_dir()
                     .join("bin")
@@ -1079,7 +1081,7 @@ async fn untagged_row_spawn_matches_engine_default() {
             crate::driver::ClaudeDriver.descriptor().model_menu.engine_default,
             settings_path.display(),
         ),
-        "untagged row should re-prepend BOSS_BIN_DIR then the worker launcher dir to PATH, then spawn with the engine default model, --permission-mode auto (Opus), --settings <worker file>, and no --effort",
+        "untagged row should re-prepend BOSS_BIN_DIR then the worker launcher dir to PATH, unset ANTHROPIC_API_KEY and CUBE_SKIP_PREPUSH_CHECKLEFT_GATE, then spawn with the engine default model, --permission-mode auto (Opus), --settings <worker file>, and no --effort",
     );
 
     // No addendum prepended — the existing implementation framing

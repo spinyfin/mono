@@ -404,31 +404,81 @@ fn worker_launch_options(
     worker_launch_options_in(crate::driver::DriverRegistry::shared(), driver, standard_worker, arms)
 }
 
-fn worker_launch_options_for_run(
-    driver: &str,
-    kind: &ExecutionKind,
-    workspace_path: &Path,
-    arms: &crate::feature_flags::ExperimentArmSet,
-) -> crate::driver::LaunchOptions {
-    let standard_worker = matches!(
-        crate::worker_setup::worker_kind_for_execution(kind),
-        crate::worker_setup::WorkerKind::Standard
-    );
-    let mut options = worker_launch_options(driver, standard_worker, arms);
-    options.skip_prepush_checkleft_gate = super::prompt::ci_as_checkleft::active(arms, kind, workspace_path, false);
-    options
+/// Per-run launch wiring derived once from the recorded `experiment_arms` and
+/// composition-time `applications` decisions.
+#[derive(Debug, PartialEq, Eq)]
+struct RunLaunchWiring {
+    launch_options: crate::driver::LaunchOptions,
+    checkleft_guard_script: Option<PathBuf>,
+    checkleft_gate_env: crate::driver::EnvDirective,
 }
 
-/// Apply the per-run cube checkleft-gate env directive to `plan_env`.
-/// Treated runs export the exact opt-out token; control and other runs leave
-/// the launch line byte-for-byte unchanged (`spawn_flow`'s strict worker env
-/// allowlist never inherits `CUBE_SKIP_PREPUSH_CHECKLEFT_GATE` from the host).
-fn apply_checkleft_gate_env(plan_env: &mut Vec<crate::driver::EnvDirective>, skip_prepush_checkleft_gate: bool) {
+/// Build the per-run cube checkleft-gate env directive for `spawn_plan.env`.
+///
+/// Treated runs export the exact opt-out token after shell init so cube (and
+/// any managed git `pre-push` hook) skips the local pre-push gate. Non-treated
+/// runs (control, stopped, ineligible, undecodable) explicitly unset the
+/// variable after shell init so an ambient token in the tmux server or user
+/// shell profile cannot survive and disable the gate.
+///
+/// This is the sole env injection path for `CUBE_SKIP_PREPUSH_CHECKLEFT_GATE`:
+/// cube and git hooks run as children of the worker agent launched by
+/// `assemble_worker_command`, which renders `spawn_plan.env` right before
+/// execing the agent.
+fn checkleft_gate_env_directive(skip_prepush_checkleft_gate: bool) -> crate::driver::EnvDirective {
     if skip_prepush_checkleft_gate {
-        plan_env.push(crate::driver::EnvDirective::Set(
+        crate::driver::EnvDirective::Set(
             crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV.to_owned(),
             crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE.to_owned(),
-        ));
+        )
+    } else {
+        crate::driver::EnvDirective::Unset(crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV.to_owned())
+    }
+}
+
+/// Resolve per-run launch options, PreToolUse checkleft guard wiring, and the
+/// checkleft-gate env directive from the recorded experiment arms and
+/// composition-time treatment applications.
+///
+/// Reads `ci_as_checkleft`'s recorded decision from `applications` rather than
+/// re-probing the workspace on disk, so prompt composition and spawn-time
+/// enforcement gates can never diverge. Fails closed (logs a warning, keeps
+/// the guard, unsets the env var) if `experiment_arms_encoded` fails to decode.
+fn resolve_run_launch_wiring(
+    driver: &str,
+    worker_kind: &crate::worker_setup::WorkerKind,
+    experiment_arms_encoded: Option<&str>,
+    applications: &crate::work::TreatmentApplications,
+    checkleft_guard_script: Option<PathBuf>,
+) -> RunLaunchWiring {
+    let (experiment_arms, arms_decoded_ok) = match experiment_arms_encoded {
+        Some(text) => match crate::feature_flags::ExperimentArmSet::decode(text) {
+            Ok(arms) => (arms, true),
+            Err(error) => {
+                tracing::warn!(
+                    driver,
+                    ?error,
+                    "failed to decode experiment_arms for spawn; failing closed to default launch options",
+                );
+                (crate::feature_flags::ExperimentArmSet::default(), false)
+            }
+        },
+        None => (crate::feature_flags::ExperimentArmSet::default(), true),
+    };
+    let standard_worker = matches!(worker_kind, crate::worker_setup::WorkerKind::Standard);
+    let mut launch_options = worker_launch_options(driver, standard_worker, &experiment_arms);
+    let skip_prepush_checkleft_gate = arms_decoded_ok && super::prompt::ci_as_checkleft::applied(applications);
+    launch_options.skip_prepush_checkleft_gate = skip_prepush_checkleft_gate;
+    let checkleft_guard_script = if skip_prepush_checkleft_gate {
+        None
+    } else {
+        checkleft_guard_script
+    };
+    let checkleft_gate_env = checkleft_gate_env_directive(skip_prepush_checkleft_gate);
+    RunLaunchWiring {
+        launch_options,
+        checkleft_guard_script,
+        checkleft_gate_env,
     }
 }
 
@@ -697,112 +747,275 @@ mod launch_options_tests {
     }
 
     #[test]
-    fn ci_as_checkleft_sets_launch_option_and_env_only_for_eligible_treated_standard_runs() {
-        use super::{apply_checkleft_gate_env, worker_launch_options_for_run};
+    fn resolve_run_launch_wiring_drops_guard_and_sets_env_only_when_applied() {
+        use super::{render_env_directive, resolve_run_launch_wiring};
         use crate::driver::{
             CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV, CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE, EnvDirective,
         };
-        use boss_protocol::ExecutionKind;
+        use crate::work::{TreatmentApplication, TreatmentApplications};
+        use crate::worker_setup::WorkerKind;
+        use std::path::PathBuf;
+
+        let key = crate::feature_flags::flags::ci_as_checkleft::KEY;
+        let guard = Some(PathBuf::from("/tmp/settings/checkleft-guard.sh"));
+        let treated_arms = arms_for(key, ExperimentArm::Treatment).encode();
+        let control_arms = arms_for(key, ExperimentArm::Control).encode();
+        let stopped_arms = arms_for(key, ExperimentArm::Stopped).encode();
+
+        let applied: TreatmentApplications = [(key.to_owned(), TreatmentApplication::Applied)].into_iter().collect();
+        let control_apps: TreatmentApplications =
+            [(key.to_owned(), TreatmentApplication::NotApplied("control".into()))]
+                .into_iter()
+                .collect();
+        let ineligible_apps: TreatmentApplications = [(
+            key.to_owned(),
+            TreatmentApplication::NotApplied("worker_kind_or_repository".into()),
+        )]
+        .into_iter()
+        .collect();
+
+        // Treated runs across every driver (including non-Claude Codex/Grok/Agy)
+        // drop the PreToolUse checkleft guard and export the exact opt-out token.
+        for driver in ["claude", "codex", "grok", "agy"] {
+            let wiring = resolve_run_launch_wiring(
+                driver,
+                &WorkerKind::Standard,
+                Some(&treated_arms),
+                &applied,
+                guard.clone(),
+            );
+            assert!(
+                wiring.launch_options.skip_prepush_checkleft_gate,
+                "{driver}: treated run must set skip_prepush_checkleft_gate",
+            );
+            assert_eq!(
+                wiring.checkleft_guard_script, None,
+                "{driver}: treated run must drop checkleft_guard_script",
+            );
+            assert_eq!(
+                wiring.checkleft_gate_env,
+                EnvDirective::Set(
+                    CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV.to_owned(),
+                    CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE.to_owned(),
+                ),
+                "{driver}: treated run must export exact skip token",
+            );
+        }
+
+        // Control, stopped, ineligible, unrecorded, and undecodable-arm runs
+        // keep the PreToolUse guard and explicitly unset the skip env var.
+        let empty_apps = TreatmentApplications::default();
+        let non_treated_cases: Vec<(&str, Option<&str>, &TreatmentApplications)> = vec![
+            ("control", Some(&control_arms), &control_apps),
+            ("stopped", Some(&stopped_arms), &control_apps),
+            ("ineligible", Some(&treated_arms), &ineligible_apps),
+            ("unrecorded", None, &empty_apps),
+            // Corrupt experiment_arms fails closed even if applications says Applied.
+            ("undecodable", Some("{not-valid-json"), &applied),
+        ];
+
+        for (label, encoded_arms, apps) in &non_treated_cases {
+            for driver in ["claude", "codex", "grok", "agy"] {
+                let wiring =
+                    resolve_run_launch_wiring(driver, &WorkerKind::Standard, *encoded_arms, apps, guard.clone());
+                assert!(
+                    !wiring.launch_options.skip_prepush_checkleft_gate,
+                    "{label}/{driver}: must fail closed",
+                );
+                assert_eq!(
+                    wiring.checkleft_guard_script, guard,
+                    "{label}/{driver}: must keep checkleft_guard_script",
+                );
+                assert_eq!(
+                    wiring.checkleft_gate_env,
+                    EnvDirective::Unset(CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV.to_owned()),
+                    "{label}/{driver}: must explicitly unset skip env var",
+                );
+            }
+        }
+
+        // Seed an inherited CUBE_SKIP_PREPUSH_CHECKLEFT_GATE=ci_as_checkleft
+        // token (simulating a tmux server or shell profile leak) and verify the
+        // rendered shell directive clears it for control, ineligible, and
+        // undecodable launches while preserving it for treated launches.
+        #[cfg(unix)]
+        {
+            use std::process::Command;
+
+            for (label, encoded_arms, apps) in [
+                ("control", Some(control_arms.as_str()), &control_apps),
+                ("ineligible", Some(treated_arms.as_str()), &ineligible_apps),
+                ("undecodable", Some("{not-valid-json"), &applied),
+            ] {
+                let wiring =
+                    resolve_run_launch_wiring("codex", &WorkerKind::Standard, encoded_arms, apps, guard.clone());
+                let script = format!(
+                    "{}printf '%s' \"${{{}:-}}\"",
+                    render_env_directive(&wiring.checkleft_gate_env),
+                    CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV,
+                );
+                let out = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&script)
+                    .env(
+                        CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV,
+                        CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE,
+                    )
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{label}: sh failed");
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    "",
+                    "{label}: inherited token must be cleared by rendered unset directive",
+                );
+            }
+
+            let treated_wiring = resolve_run_launch_wiring(
+                "codex",
+                &WorkerKind::Standard,
+                Some(&treated_arms),
+                &applied,
+                guard.clone(),
+            );
+            let script = format!(
+                "{}printf '%s' \"${{{}:-}}\"",
+                render_env_directive(&treated_wiring.checkleft_gate_env),
+                CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV,
+            );
+            let out = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&script)
+                .env_remove(CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "treated: sh failed");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE,
+            );
+        }
+    }
+
+    #[test]
+    fn ci_as_checkleft_wiring_reads_composition_decision_without_reprobing() {
+        use super::resolve_run_launch_wiring;
+        use crate::pr_template::PrTemplateSet;
+        use crate::runner::prompt::{ExecutionPromptParams, compose_execution_prompt_with_evidence};
+        use crate::runner::worker_spawn::application;
+        use crate::work::WorkItem;
+        use crate::worker_setup::worker_kind_for_execution;
+        use boss_protocol::{ExecutionKind, ExecutionStatus, Task, TaskKind, TaskStatus, WorkExecution};
+        use std::path::PathBuf;
+
+        let key = crate::feature_flags::flags::ci_as_checkleft::KEY;
+        let treated_set = arms_for(key, ExperimentArm::Treatment);
+        let treated_encoded = treated_set.encode();
+        let guard = Some(PathBuf::from("/tmp/settings/checkleft-guard.sh"));
+        let templates = PrTemplateSet::default();
 
         let eligible_yaml = tempfile::tempdir().unwrap();
         std::fs::create_dir(eligible_yaml.path().join(".buildkite")).unwrap();
         std::fs::write(eligible_yaml.path().join("CHECKS.yaml"), "checks: []\n").unwrap();
 
-        let eligible_toml = tempfile::tempdir().unwrap();
-        std::fs::create_dir(eligible_toml.path().join(".buildkite")).unwrap();
-        std::fs::write(eligible_toml.path().join("CHECKS.toml"), "checks = []\n").unwrap();
-
-        let no_buildkite = tempfile::tempdir().unwrap();
-        std::fs::write(no_buildkite.path().join("CHECKS.yaml"), "checks: []\n").unwrap();
-
         let no_checks = tempfile::tempdir().unwrap();
         std::fs::create_dir(no_checks.path().join(".buildkite")).unwrap();
 
-        let key = crate::feature_flags::flags::ci_as_checkleft::KEY;
-        let treated = arms_for(key, ExperimentArm::Treatment);
+        let task = Task::builder()
+            .id("task_checkleft_wiring")
+            .product_id("prod_1")
+            .name("test")
+            .description("test")
+            .kind(TaskKind::Task)
+            .status(TaskStatus::Active)
+            .created_at("2026-01-01T00:00:00Z")
+            .updated_at("2026-01-01T00:00:00Z")
+            .build();
+        let work_item = WorkItem::Task(task);
+        let make_exec = |kind: ExecutionKind| {
+            WorkExecution::builder()
+                .id("exec_checkleft_wiring")
+                .work_item_id("task_checkleft_wiring")
+                .repo_remote_url("https://github.com/org/repo")
+                .kind(kind)
+                .status(ExecutionStatus::Running)
+                .created_at("2026-01-01T00:00:00Z")
+                .build()
+        };
 
-        for driver in ["claude", "codex", "grok", "agy"] {
-            for dir in [eligible_yaml.path(), eligible_toml.path()] {
-                for kind in [
-                    ExecutionKind::TaskImplementation,
-                    ExecutionKind::ChoreImplementation,
-                    ExecutionKind::RevisionImplementation,
-                    ExecutionKind::ConflictResolution,
-                    ExecutionKind::ProjectDesign,
-                    ExecutionKind::InvestigationImplementation,
-                ] {
-                    assert!(
-                        worker_launch_options_for_run(driver, &kind, dir, &treated).skip_prepush_checkleft_gate,
-                        "{driver} {kind:?} in eligible repo must skip pre-push checkleft gate",
-                    );
-                }
-            }
-        }
-
-        // Control, stopped, not_applicable, and unrecorded arms fail closed.
-        for arm in [
-            ExperimentArm::Control,
-            ExperimentArm::Stopped,
-            ExperimentArm::NotApplicable,
-        ] {
-            assert!(
-                !worker_launch_options_for_run(
-                    "claude",
-                    &ExecutionKind::ChoreImplementation,
-                    eligible_yaml.path(),
-                    &arms_for(key, arm)
-                )
-                .skip_prepush_checkleft_gate,
-                "{arm:?} must keep pre-push checkleft gate enforced",
-            );
-        }
-        assert!(
-            !worker_launch_options_for_run(
-                "claude",
-                &ExecutionKind::ChoreImplementation,
-                eligible_yaml.path(),
-                &ExperimentArmSet::new()
-            )
-            .skip_prepush_checkleft_gate
+        // Eligible Standard run: composition records Applied; even if the
+        // workspace markers are removed afterward, spawn wiring honours the
+        // recorded decision so prompt and enforcement stay consistent.
+        let exec = make_exec(ExecutionKind::TaskImplementation);
+        let mut apps = application::initial(&treated_set);
+        let _prompt = compose_execution_prompt_with_evidence(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&exec)
+                .work_item(&work_item)
+                .workspace_path(eligible_yaml.path())
+                .pr_template_set(&templates)
+                .ci_as_checkleft(true)
+                .build(),
+            &mut apps,
         );
-
-        // Ineligible workspaces fail closed.
-        for ineligible in [no_buildkite.path(), no_checks.path()] {
-            assert!(
-                !worker_launch_options_for_run("claude", &ExecutionKind::ChoreImplementation, ineligible, &treated)
-                    .skip_prepush_checkleft_gate
-            );
-        }
-
-        // Non-Standard kinds and legacy CiRemediation fail closed.
-        for kind in [
-            ExecutionKind::PrReview,
-            ExecutionKind::AutomationTriage,
-            ExecutionKind::AnswerAgent,
-            ExecutionKind::PrReviewGuide,
-            ExecutionKind::Progression,
-            ExecutionKind::CiRemediation,
-        ] {
-            assert!(
-                !worker_launch_options_for_run("claude", &kind, eligible_yaml.path(), &treated)
-                    .skip_prepush_checkleft_gate,
-                "{kind:?} must never skip pre-push checkleft gate",
-            );
-        }
-
-        // Env directive sets exact token on treatment and leaves control untouched.
-        let mut treated_env = Vec::new();
-        apply_checkleft_gate_env(&mut treated_env, true);
-        assert_eq!(
-            treated_env,
-            vec![EnvDirective::Set(
-                CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV.to_owned(),
-                CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE.to_owned(),
-            )]
+        std::fs::remove_file(eligible_yaml.path().join("CHECKS.yaml")).unwrap();
+        let wiring = resolve_run_launch_wiring(
+            "codex",
+            &worker_kind_for_execution(&exec.kind),
+            Some(&treated_encoded),
+            &apps,
+            guard.clone(),
         );
-        let mut control_env = Vec::new();
-        apply_checkleft_gate_env(&mut control_env, false);
-        assert!(control_env.is_empty());
+        assert!(wiring.launch_options.skip_prepush_checkleft_gate);
+        assert_eq!(wiring.checkleft_guard_script, None);
+
+        // Ineligible workspace: composition records NotApplied; wiring fails closed.
+        let mut ineligible_apps = application::initial(&treated_set);
+        let _prompt = compose_execution_prompt_with_evidence(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&exec)
+                .work_item(&work_item)
+                .workspace_path(no_checks.path())
+                .pr_template_set(&templates)
+                .ci_as_checkleft(true)
+                .build(),
+            &mut ineligible_apps,
+        );
+        let wiring = resolve_run_launch_wiring(
+            "codex",
+            &worker_kind_for_execution(&exec.kind),
+            Some(&treated_encoded),
+            &ineligible_apps,
+            guard.clone(),
+        );
+        assert!(!wiring.launch_options.skip_prepush_checkleft_gate);
+        assert_eq!(wiring.checkleft_guard_script, guard);
+
+        // Legacy CiRemediation: composition records NotApplied; wiring fails closed.
+        let ci_rem = make_exec(ExecutionKind::CiRemediation);
+        let mut ci_rem_apps = application::initial(&treated_set);
+        let _prompt = compose_execution_prompt_with_evidence(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&ci_rem)
+                .work_item(&work_item)
+                .workspace_path(eligible_yaml.path())
+                .pr_template_set(&templates)
+                .ci_as_checkleft(true)
+                .build(),
+            &mut ci_rem_apps,
+        );
+        let wiring = resolve_run_launch_wiring(
+            "codex",
+            &worker_kind_for_execution(&ci_rem.kind),
+            Some(&treated_encoded),
+            &ci_rem_apps,
+            guard.clone(),
+        );
+        assert!(!wiring.launch_options.skip_prepush_checkleft_gate);
+        assert_eq!(wiring.checkleft_guard_script, guard);
     }
 }
 
@@ -1597,21 +1810,23 @@ impl ExecutionRunner for PaneSpawnRunner {
             git_store: git_store_guard_script,
         } = spawner.install_guard_scripts(&worker_kind, &execution.id)?;
 
-        // Resolve per-run launch options from the recorded experiment arms
-        // before wiring permission hooks so treated `ci_as_checkleft` runs
-        // omit the PreToolUse checkleft push guard for every driver.
-        let experiment_arms = spawn_config
-            .experiment_arms
-            .as_deref()
-            .and_then(|text| crate::feature_flags::ExperimentArmSet::decode(text).ok())
-            .unwrap_or_default();
-        let launch_options =
-            worker_launch_options_for_run(&spawn_config.driver, &execution.kind, workspace_path, &experiment_arms);
-        let checkleft_guard_script = if launch_options.skip_prepush_checkleft_gate {
-            None
-        } else {
-            checkleft_guard_script
-        };
+        // Resolve per-run launch options, PreToolUse checkleft guard, and
+        // checkleft-gate env directive from the recorded experiment arms and
+        // composition-time treatment applications before wiring permission
+        // hooks so treated `ci_as_checkleft` runs omit the PreToolUse
+        // checkleft push guard for every driver and non-treated runs
+        // explicitly unset the opt-out env var.
+        let RunLaunchWiring {
+            launch_options,
+            checkleft_guard_script,
+            checkleft_gate_env,
+        } = resolve_run_launch_wiring(
+            &spawn_config.driver,
+            &worker_kind,
+            spawn_config.experiment_arms.as_deref(),
+            &applications,
+            checkleft_guard_script,
+        );
 
         // Permission artifacts (Codex: hooks + trust attest into CODEX_HOME;
         // Claude: empty — settings still come from worker_setup).
@@ -1680,7 +1895,7 @@ impl ExecutionRunner for PaneSpawnRunner {
             },
             &launch_options,
         );
-        apply_checkleft_gate_env(&mut spawn_plan.env, launch_options.skip_prepush_checkleft_gate);
+        spawn_plan.env.push(checkleft_gate_env);
         // Merge permission-policy env (e.g. Codex CODEX_HOME) without
         // duplicating keys the spawn plan already set.
         for (key, value) in &permission_artifacts.env {
@@ -1863,12 +2078,6 @@ impl ExecutionRunner for PaneSpawnRunner {
                             boss_engine_worker_bin::WORKER_BIN_DIR_ENV.to_owned(),
                             worker_bin_dir.display().to_string(),
                         ));
-                        if launch_options.skip_prepush_checkleft_gate {
-                            env.push((
-                                crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV.to_owned(),
-                                crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE.to_owned(),
-                            ));
-                        }
                         env
                     })
                     .maybe_title_summary(title_summary)

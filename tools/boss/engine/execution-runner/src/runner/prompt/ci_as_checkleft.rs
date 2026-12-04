@@ -12,7 +12,7 @@ use std::path::Path;
 
 use boss_protocol::ExecutionKind;
 
-use crate::feature_flags::ExperimentArmSet;
+use crate::work::{TreatmentApplication, TreatmentApplications};
 use crate::worker_setup::{WorkerKind, worker_kind_for_execution};
 
 use super::ci_as_build::{CI_WAIT_COMMAND, RULES_FILE_NO_CI_WAIT_PHRASE};
@@ -38,17 +38,15 @@ pub(crate) fn applies_to_execution(kind: &ExecutionKind) -> bool {
     worker_kind_for_execution(kind) == WorkerKind::Standard && !matches!(kind, ExecutionKind::CiRemediation)
 }
 
-/// Single source of truth used by both prompt composition and pane spawn
-/// (env/guard/rules wiring) so the prompt and enforcement gates never diverge.
-pub(crate) fn active(
-    arms: &ExperimentArmSet,
-    kind: &ExecutionKind,
-    workspace_path: &Path,
-    remote_workspace: bool,
-) -> bool {
-    arms.is_treated(crate::feature_flags::flags::ci_as_checkleft::KEY)
-        && applies_to_execution(kind)
-        && eligible(workspace_path, remote_workspace)
+/// Whether prompt composition applied the `ci_as_checkleft` treatment to this
+/// run. Reading the decision recorded during composition instead of re-probing
+/// the workspace at pane spawn guarantees the prompt and the enforcement gates
+/// (env, PreToolUse guard, rules file) never diverge.
+pub(crate) fn applied(applications: &TreatmentApplications) -> bool {
+    matches!(
+        applications.get(crate::feature_flags::flags::ci_as_checkleft::KEY),
+        Some(TreatmentApplication::Applied)
+    )
 }
 
 /// The "CI is your checkleft gate" section injected for treated runs.

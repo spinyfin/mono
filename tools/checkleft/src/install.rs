@@ -20,6 +20,15 @@ use std::path::{Path, PathBuf};
 /// untouched). Stable across versions — do not change it.
 pub const MANAGED_MARKER: &str = "checkleft-managed-hook";
 
+/// Environment variable set by a treated `ci_as_checkleft` worker run to opt
+/// out of the local pre-push checkleft hook (CI enforces checkleft instead).
+/// Kept in lockstep with `CUBE_SKIP_PREPUSH_CHECKLEFT_GATE` in cube and boss.
+pub const SKIP_PREPUSH_GATE_ENV: &str = "CUBE_SKIP_PREPUSH_CHECKLEFT_GATE";
+
+/// Exact value of [`SKIP_PREPUSH_GATE_ENV`] required to skip the pre-push
+/// hook. Fail-closed: absent, empty, or any other value runs `checkleft run`.
+pub const SKIP_PREPUSH_GATE_VALUE: &str = "ci_as_checkleft";
+
 /// Outcome of [`install_pre_push_hook`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallOutcome {
@@ -57,6 +66,10 @@ pub fn is_managed(content: &str) -> bool {
 /// Render the `pre-push` hook body that runs `checkleft run` via
 /// `checkleft_bin`. The command is single-quote-escaped so paths with
 /// spaces are handled correctly.
+///
+/// Honours [`SKIP_PREPUSH_GATE_ENV`] only when set to the exact token
+/// [`SKIP_PREPUSH_GATE_VALUE`] (fail-closed: absent, empty, or any other value
+/// runs `checkleft run` as usual).
 pub fn render_pre_push_hook(checkleft_bin: &str) -> String {
     format!(
         "#!/bin/sh\n\
@@ -65,7 +78,13 @@ pub fn render_pre_push_hook(checkleft_bin: &str) -> String {
          # Installed by `checkleft install`. Runs repository convention checks\n\
          # against the outgoing changes before the push proceeds. Remove with\n\
          # `checkleft uninstall`.\n\
+         if [ \"${{{env}:-}}\" = \"{val}\" ]; then\n\
+           echo \"checkleft pre-push hook: skipped ({env}={val}; CI enforces checkleft for this run)\" >&2\n\
+           exit 0\n\
+         fi\n\
          exec {bin} run\n",
+        env = SKIP_PREPUSH_GATE_ENV,
+        val = SKIP_PREPUSH_GATE_VALUE,
         bin = shell_single_quote(checkleft_bin),
     )
 }
@@ -244,5 +263,70 @@ mod tests {
         let outcome = uninstall_pre_push_hook(dir.path()).unwrap();
         assert_eq!(outcome, UninstallOutcome::RefusedForeign);
         assert!(path.exists(), "foreign hook must be left intact");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_hook_skips_only_for_exact_treatment_env_value() {
+        use std::process::Command;
+
+        let dir = TempDir::new().unwrap();
+        let sentinel = dir.path().join("checkleft-ran");
+        let fake_checkleft = dir.path().join("fake-checkleft");
+        write_executable(
+            &fake_checkleft,
+            &format!(
+                "#!/bin/sh\necho \"$@\" > {}\nexit 42\n",
+                shell_single_quote(&sentinel.display().to_string()),
+            ),
+        )
+        .unwrap();
+
+        install_pre_push_hook(dir.path(), &fake_checkleft.display().to_string()).unwrap();
+        let hook_path = pre_push_path(dir.path());
+
+        // Absent env fails closed and runs checkleft.
+        let output = Command::new(&hook_path)
+            .env_remove(SKIP_PREPUSH_GATE_ENV)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(42));
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap().trim(), "run");
+
+        // Any non-exact value fails closed and runs checkleft.
+        for bad in ["", "1", "true", "CI_AS_CHECKLEFT", "ci_as_checkleft ", "other"] {
+            let _ = std::fs::remove_file(&sentinel);
+            let output = Command::new(&hook_path)
+                .env(SKIP_PREPUSH_GATE_ENV, bad)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(42),
+                "unexpected skip for {SKIP_PREPUSH_GATE_ENV}={bad:?}",
+            );
+            assert!(
+                sentinel.exists(),
+                "fake checkleft must have been invoked for {SKIP_PREPUSH_GATE_ENV}={bad:?}",
+            );
+        }
+
+        // Exact treatment token skips without invoking checkleft.
+        let _ = std::fs::remove_file(&sentinel);
+        let output = Command::new(&hook_path)
+            .env(SKIP_PREPUSH_GATE_ENV, SKIP_PREPUSH_GATE_VALUE)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "exact treatment token must skip hook: stderr={}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(!sentinel.exists(), "fake checkleft must not run when skipped");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(SKIP_PREPUSH_GATE_ENV) && stderr.contains(SKIP_PREPUSH_GATE_VALUE),
+            "skip notice must appear on stderr: {stderr}",
+        );
     }
 }
