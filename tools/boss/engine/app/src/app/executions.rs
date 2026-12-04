@@ -314,16 +314,25 @@ pub(super) async fn handle_list_executions(ctx: Dispatch, req: FrontendRequest) 
         );
         match result {
             Ok(mut executions) => {
-                let ids: Vec<_> = executions.iter().map(|e| e.id.as_str()).collect();
-                let mut experiments = match work_db.execution_experiments(&ids, &experiment_applicable_drivers) {
-                    Ok(values) => values,
-                    Err(err) => {
-                        send_work_error(&sink, &request_id, &err);
-                        return;
-                    }
+                // Bound the projection on unscoped global history listings (`work_item_id: None`).
+                let projection_len = if work_item_id.is_none() {
+                    executions.len().min(MAX_UNSCOPED_LIST_EXECUTION_EXPERIMENTS)
+                } else {
+                    executions.len()
                 };
-                for execution in &mut executions {
-                    *execution.experiments = experiments.remove(&execution.id).unwrap_or_default();
+                let ids: Vec<_> = executions[..projection_len].iter().map(|e| e.id.as_str()).collect();
+                match work_db.execution_experiments(&ids, &experiment_applicable_drivers) {
+                    Ok(mut experiments) => {
+                        for execution in &mut executions[..projection_len] {
+                            *execution.experiments = experiments.remove(&execution.id).unwrap_or_default();
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            ?err,
+                            "could not read recorded execution experiments; returning history without them"
+                        );
+                    }
                 }
                 send_response(
                     &sink,
@@ -388,8 +397,11 @@ pub(super) async fn handle_get_execution(ctx: Dispatch, req: FrontendRequest) {
                     *execution.experiments = values.remove(&execution.id).unwrap_or_default();
                 }
                 Err(err) => {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        ?err,
+                        "could not read recorded execution experiments; returning execution without them"
+                    );
                 }
             }
             send_response(&sink, &request_id, FrontendEvent::ExecutionResult { execution });
@@ -399,6 +411,10 @@ pub(super) async fn handle_get_execution(ctx: Dispatch, req: FrontendRequest) {
         }
     }
 }
+
+/// Cap on how many rows an unscoped `ListExecutions { work_item_id: None }`
+/// projects experiment attribution for, keeping global history reads bounded.
+const MAX_UNSCOPED_LIST_EXECUTION_EXPERIMENTS: usize = 200;
 
 /// Drivers an experiment key applies to, so a family's counted arm matches
 /// what `boss cost experiment` reports for it.

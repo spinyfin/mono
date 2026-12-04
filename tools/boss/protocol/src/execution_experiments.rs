@@ -48,13 +48,24 @@ pub struct ExperimentFamily {
     /// Union of keys recorded by the family and the requested executions.
     /// An absent key is not enrolled when all launch sets were recorded.
     pub experiments: BTreeMap<String, FamilyExperiment>,
-    pub unlisted_status: String,
+    pub unlisted_status: FamilyEnrolmentStatus,
+}
+
+/// How a PR family is classified for one experiment in the cost report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FamilyEnrolmentStatus {
+    Enrolled,
+    Mixed,
+    Stopped,
+    NotEnrolled,
+    NotApplicable,
+    NotRecorded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FamilyExperiment {
-    /// enrolled, mixed, stopped, not_enrolled, not_applicable, or not_recorded.
-    pub status: String,
+    pub status: FamilyEnrolmentStatus,
     /// Only present when eligible and enrolled in a single arm.
     pub counted_arm: Option<String>,
 }

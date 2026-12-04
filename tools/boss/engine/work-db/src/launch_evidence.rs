@@ -85,6 +85,47 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn parse_launch_applications(execution_id: &str, launch_id: i64, raw: &str) -> Option<TreatmentApplications> {
+    match serde_json::from_str(raw) {
+        Ok(applications) => Some(applications),
+        Err(err) => {
+            tracing::warn!(%execution_id, launch_id, %err, "unreadable launch applications JSON");
+            None
+        }
+    }
+}
+
+pub(crate) fn latest_launch_applications_on(
+    conn: &Connection,
+    ids: &[&str],
+) -> Result<BTreeMap<String, (i64, TreatmentApplications)>> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT execution_id, id, applications FROM worker_launch_evidence
+         WHERE id IN (SELECT MAX(id) FROM worker_launch_evidence
+                      WHERE execution_id IN (SELECT value FROM json_each(?1)) GROUP BY execution_id)",
+    )?;
+    let rows = stmt
+        .query_map([query_ensure::id_array(ids)], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut latest = BTreeMap::new();
+    for (execution_id, launch_id, applications) in rows {
+        // Unreadable outcomes read as missing evidence, not as "applied".
+        if let Some(applications) = parse_launch_applications(&execution_id, launch_id, &applications) {
+            latest.insert(execution_id, (launch_id, applications));
+        }
+    }
+    Ok(latest)
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Append before delivery; never overwrite evidence on retry or relaunch.
@@ -159,7 +200,8 @@ impl WorkDb {
         let mut summaries = Vec::new();
         for row in rows {
             let (mut summary, applications) = row?;
-            summary.applications = serde_json::from_str(&applications)?;
+            summary.applications =
+                parse_launch_applications(execution_id, summary.launch_id, &applications).unwrap_or_default();
             summaries.push(summary);
         }
         let has_history = !summaries.is_empty()
@@ -182,28 +224,7 @@ impl WorkDb {
             return Ok(BTreeMap::new());
         }
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT execution_id, id, applications FROM worker_launch_evidence
-             WHERE id IN (SELECT MAX(id) FROM worker_launch_evidence
-                          WHERE execution_id IN (SELECT value FROM json_each(?1)) GROUP BY execution_id)",
-        )?;
-        let rows = stmt
-            .query_map([query_ensure::id_array(ids)], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut latest = BTreeMap::new();
-        for (execution_id, launch_id, applications) in rows {
-            // Unreadable outcomes read as missing evidence, not as "applied".
-            if let Ok(applications) = serde_json::from_str(&applications) {
-                latest.insert(execution_id, (launch_id, applications));
-            }
-        }
-        Ok(latest)
+        latest_launch_applications_on(&conn, ids)
     }
 
     /// Read exactly one prompt, with an explicit byte bound (maximum 16 MiB).

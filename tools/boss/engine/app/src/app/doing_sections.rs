@@ -24,10 +24,11 @@ impl ServerState {
             .work_db
             .execution_experiments(&ids, &super::executions::experiment_applicable_drivers)
         {
-            Ok(mut experiments) => {
+            Ok(experiments) => {
                 for state in &mut states {
                     state.experiments = experiments
-                        .remove(state.execution_id.as_deref().unwrap_or(&state.run_id))
+                        .get(state.execution_id.as_deref().unwrap_or(&state.run_id))
+                        .cloned()
                         .unwrap_or_default();
                 }
             }

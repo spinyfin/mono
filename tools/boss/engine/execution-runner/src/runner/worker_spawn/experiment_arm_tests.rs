@@ -1426,3 +1426,122 @@ async fn treated_reviewer_records_worker_kind_exclusion() {
         ))
     );
 }
+
+#[tokio::test]
+async fn treated_standard_worker_prompt_view_contains_inserted_directive_and_applied_outcome() {
+    use crate::driver::TERSE_WORKER_OUTPUT_DIRECTIVE;
+    use crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT;
+    use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
+    use crate::work::LaunchEvidenceInput;
+
+    let (_db_dir, db) = open_db();
+    let workspace = tempfile::tempdir().unwrap();
+    let product = create_product(&db);
+    let task = create_test_chore(&db, product, "Standard prompt view");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver = 'agy' WHERE id = ?1", [&task.id])
+        .unwrap();
+    let work_item = db.get_work_item(&task.id).unwrap();
+
+    // Treated Standard worker on `agy` (no separate instruction channel): the
+    // directive lands in the composed prompt body, persists via launch evidence,
+    // and reads back through `launch_prompt_view` with `applied: true`.
+    let treated_exec = create_ready_chore_execution(&db, &task.id);
+    let mut treated_arms = ExperimentArmSet::new();
+    treated_arms.insert(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
+    let treated = compose_worker_spawn(
+        &db,
+        "worker-treated",
+        &treated_exec,
+        &work_item,
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .experiment_arms(treated_arms)
+            .build(),
+    )
+    .await
+    .unwrap();
+    let launch_id = db
+        .record_launch_evidence(
+            &LaunchEvidenceInput::builder()
+                .execution_id(&treated_exec.id)
+                .driver(&treated.spawn_config.driver)
+                .model(&treated.spawn_config.model)
+                .prompt(&treated.prompt_text)
+                .maybe_arms(treated.spawn_config.experiment_arms.as_deref())
+                .applications(&treated.applications)
+                .transport("local")
+                .build(),
+        )
+        .unwrap();
+
+    let view = db.launch_prompt_view(&treated_exec.id, None, 1 << 20).unwrap();
+    assert_eq!(view.state, boss_protocol::LaunchPromptState::Recorded);
+    let prompt = view.prompt.as_deref().expect("persisted prompt");
+    assert!(
+        prompt.contains(TERSE_WORKER_OUTPUT_DIRECTIVE),
+        "treated Standard worker prompt view must contain the inserted directive"
+    );
+    let summary = view.launch.expect("launch summary");
+    assert_eq!(summary.launch_id, launch_id);
+    assert_eq!(
+        summary
+            .arms
+            .as_ref()
+            .and_then(|a| a.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT))
+            .map(String::as_str),
+        Some("treatment")
+    );
+    let outcome = &summary.applications[TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT];
+    assert!(outcome.applied);
+    assert_eq!(outcome.reason, None);
+
+    // Control Standard worker through the same path omits the directive and
+    // records `applied: false` with reason `"control"`.
+    let control_exec = create_ready_chore_execution(&db, &task.id);
+    let mut control_arms = ExperimentArmSet::new();
+    control_arms.insert(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Control);
+    let control = compose_worker_spawn(
+        &db,
+        "worker-control",
+        &control_exec,
+        &work_item,
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .experiment_arms(control_arms)
+            .build(),
+    )
+    .await
+    .unwrap();
+    db.record_launch_evidence(
+        &LaunchEvidenceInput::builder()
+            .execution_id(&control_exec.id)
+            .driver(&control.spawn_config.driver)
+            .model(&control.spawn_config.model)
+            .prompt(&control.prompt_text)
+            .maybe_arms(control.spawn_config.experiment_arms.as_deref())
+            .applications(&control.applications)
+            .transport("local")
+            .build(),
+    )
+    .unwrap();
+
+    let control_view = db.launch_prompt_view(&control_exec.id, None, 1 << 20).unwrap();
+    assert_eq!(control_view.state, boss_protocol::LaunchPromptState::Recorded);
+    assert!(
+        !control_view
+            .prompt
+            .as_deref()
+            .expect("control prompt")
+            .contains(TERSE_WORKER_OUTPUT_DIRECTIVE)
+    );
+    let control_outcome =
+        &control_view.launch.expect("control summary").applications[TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT];
+    assert!(!control_outcome.applied);
+    assert_eq!(control_outcome.reason.as_deref(), Some("control"));
+}

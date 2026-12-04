@@ -173,8 +173,8 @@ fn family_attribution_distinguishes_enrolled_mixed_and_not_enrolled() {
     let family = read[&first.id].family.as_ref().expect("family present");
     assert!(family.report_eligible);
     assert_eq!(family.first_execution_id.as_deref(), Some(first.id.as_str()));
-    assert_eq!(family.unlisted_status, "not_enrolled");
-    assert_eq!(family.experiments["exp_a"].status, "enrolled");
+    assert_eq!(family.unlisted_status, FamilyEnrolmentStatus::NotEnrolled);
+    assert_eq!(family.experiments["exp_a"].status, FamilyEnrolmentStatus::Enrolled);
     assert_eq!(family.experiments["exp_a"].counted_arm.as_deref(), Some("treatment"));
 
     // Mixed: a second launched execution in the same family draws a different arm.
@@ -190,7 +190,7 @@ fn family_attribution_distinguishes_enrolled_mixed_and_not_enrolled() {
     let read_mixed = db.execution_experiments(&[&second.id], &every_driver).unwrap();
     let mixed_family = read_mixed[&second.id].family.as_ref().expect("family present");
     assert_eq!(mixed_family.first_execution_id.as_deref(), Some(first.id.as_str()));
-    assert_eq!(mixed_family.experiments["exp_a"].status, "mixed");
+    assert_eq!(mixed_family.experiments["exp_a"].status, FamilyEnrolmentStatus::Mixed);
     assert_eq!(mixed_family.experiments["exp_a"].counted_arm, None);
 
     // Not enrolled: launched execution recorded an empty arm set (`{}`).
@@ -207,5 +207,118 @@ fn family_attribution_distinguishes_enrolled_mixed_and_not_enrolled() {
     let read_unenrolled = db.execution_experiments(&[&third.id], &every_driver).unwrap();
     let unenrolled_family = read_unenrolled[&third.id].family.as_ref().expect("family present");
     assert!(unenrolled_family.experiments.is_empty());
-    assert_eq!(unenrolled_family.unlisted_status, "not_enrolled");
+    assert_eq!(unenrolled_family.unlisted_status, FamilyEnrolmentStatus::NotEnrolled);
+}
+
+#[test]
+fn family_first_driver_follows_outcome_ledger_when_launch_sort_order_differs() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, &product.id, "Ledger driver wins");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/o/r/pull/9' WHERE id = ?1",
+            [&task.id],
+        )
+        .unwrap();
+
+    // First launch opens the outcome ledger with first_driver = "codex".
+    let ledger_opener = create_ready_chore_execution(&db, &task.id);
+    db.record_execution_launch(&ExecutionLaunchRecord {
+        execution_id: &ledger_opener.id,
+        driver: "codex",
+        model: "model",
+        effort_level: None,
+        experiment_arms: Some(r#"{"exp_codex":"treatment","exp_claude":"treatment"}"#),
+    })
+    .unwrap();
+
+    // A second execution launches with "claude" but carries an earlier timestamp,
+    // so it sorts first in `launches` even though the ledger recorded "codex".
+    let earlier_sorted = create_ready_chore_execution(&db, &task.id);
+    db.record_execution_launch(&ExecutionLaunchRecord {
+        execution_id: &earlier_sorted.id,
+        driver: "claude",
+        model: "model",
+        effort_level: None,
+        experiment_arms: Some(r#"{"exp_codex":"treatment","exp_claude":"treatment"}"#),
+    })
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET started_at = '100', created_at = '100' WHERE id = ?1",
+            [&earlier_sorted.id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET started_at = '200', created_at = '200' WHERE id = ?1",
+            [&ledger_opener.id],
+        )
+        .unwrap();
+
+    let scope = |key: &str| match key {
+        "exp_codex" => Some(&["codex"][..]),
+        "exp_claude" => Some(&["claude"][..]),
+        _ => None,
+    };
+
+    let read = db.execution_experiments(&[&ledger_opener.id], &scope).unwrap();
+    let family = read[&ledger_opener.id].family.as_ref().expect("family present");
+    // `first_execution_id` still reflects timestamp order, while driver-scoped
+    // enrolment follows `pr_family_outcomes.first_driver` ("codex"), matching
+    // `family_outcome_records`.
+    assert_eq!(family.first_execution_id.as_deref(), Some(earlier_sorted.id.as_str()));
+    assert_eq!(family.experiments["exp_codex"].status, FamilyEnrolmentStatus::Enrolled);
+    assert_eq!(
+        family.experiments["exp_codex"].counted_arm.as_deref(),
+        Some("treatment")
+    );
+    assert_eq!(
+        family.experiments["exp_claude"].status,
+        FamilyEnrolmentStatus::NotApplicable
+    );
+    assert_eq!(family.experiments["exp_claude"].counted_arm, None);
+
+    // Cross-check directly against the outcome ledger read used by `boss cost experiment`.
+    let ledger = db.family_outcome_records(Some("exp_codex"), None, None).unwrap();
+    assert_eq!(ledger.len(), 1);
+    assert_eq!(ledger[0].first_driver.as_deref(), Some("codex"));
+    assert_eq!(
+        experiment_enrolment(
+            &ledger[0].launch_arms,
+            ledger[0].first_driver.as_deref(),
+            scope("exp_codex")
+        ),
+        Enrolment::Arm("treatment")
+    );
+}
+
+#[test]
+fn corrupted_launch_applications_json_degrades_consistently_across_reads() {
+    let (_dir, db) = open_db();
+    let execution = launched_execution(&db, Some(ARMS));
+    let launch_id = record_launch(&db, &execution, "persisted prompt body", &mixed_outcomes());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE worker_launch_evidence SET applications = '{corrupt-json' WHERE id = ?1",
+            [launch_id],
+        )
+        .unwrap();
+
+    // `execution_experiments` treats unreadable outcomes as missing launch evidence.
+    let read = db.execution_experiments(&[&execution.id], &every_driver).unwrap();
+    assert_eq!(read[&execution.id].launch, None);
+
+    // `launch_prompt_view` still returns the launch metadata and prompt body with empty applications.
+    let view = db.launch_prompt_view(&execution.id, None, 1 << 20).unwrap();
+    assert_eq!(view.state, LaunchPromptState::Recorded);
+    assert_eq!(view.prompt.as_deref(), Some("persisted prompt body"));
+    let summary = view.launch.expect("launch summary");
+    assert_eq!(summary.launch_id, launch_id);
+    assert!(summary.applications.is_empty());
 }

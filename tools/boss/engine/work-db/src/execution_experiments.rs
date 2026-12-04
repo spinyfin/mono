@@ -1,10 +1,12 @@
-//! Bounded read projection shared by execution RPCs and worker cards.
+//! Batched read projection shared by execution RPCs and worker cards: resolves
+//! requested executions, their family roots, launch outcomes, and family
+//! attribution in a fixed number of statements within one read transaction.
 use super::*;
 use crate::launch_evidence::TreatmentApplication;
 use boss_engine_storage_values::{Enrolment, experiment_enrolment};
 use boss_protocol::{
-    ExecutionExperiments, ExperimentApplication, ExperimentFamily, ExperimentLaunch, FamilyExperiment,
-    LaunchPromptState, LaunchPromptSummary,
+    ExecutionExperiments, ExperimentApplication, ExperimentFamily, ExperimentLaunch, FamilyEnrolmentStatus,
+    FamilyExperiment, LaunchPromptState, LaunchPromptSummary,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -102,9 +104,9 @@ impl WorkDb {
         if ids.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let mut launch_outcomes = self.latest_launch_applications(ids)?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let mut launch_outcomes = launch_evidence::latest_launch_applications_on(&tx, ids)?;
         let rows: Vec<(String, String, String, Option<String>)> = tx
             .prepare(
                 "SELECT id, kind, work_item_id, experiment_arms FROM work_executions
@@ -114,10 +116,18 @@ impl WorkDb {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
-        let mut executions = Vec::new();
+        let parsed_kinds: Vec<ExecutionKind> = rows
+            .iter()
+            .map(|(_, kind, _, _)| kind.parse().map_err(anyhow::Error::msg))
+            .collect::<Result<_>>()?;
+        let root_inputs: Vec<(ExecutionKind, &str)> = parsed_kinds
+            .into_iter()
+            .zip(rows.iter().map(|(_, _, item, _)| item.as_str()))
+            .collect();
+        let resolved_roots = chain_helpers::experiment_family_roots(&tx, &root_inputs)?;
+        let mut executions = Vec::with_capacity(rows.len());
         let mut roots = BTreeSet::new();
-        for (id, kind, item, text) in rows {
-            let root = chain_helpers::experiment_family_root(&tx, &kind.parse().map_err(anyhow::Error::msg)?, &item)?;
+        for ((id, _, _, text), root) in rows.into_iter().zip(resolved_roots) {
             roots.insert(root.clone());
             executions.push((
                 id,
@@ -126,7 +136,7 @@ impl WorkDb {
             ));
         }
         let root_refs: Vec<_> = roots.iter().map(String::as_str).collect();
-        let launches = family_outcomes::read_launch_arm_sets(&tx, &root_refs)?;
+        let family_launches = family_outcomes::read_launch_arm_sets(&tx, &root_refs)?;
         let eligible: BTreeSet<String> = tx
             .prepare(
                 "SELECT o.work_item_id FROM pr_family_outcomes o JOIN tasks t ON t.id = o.work_item_id
@@ -137,7 +147,11 @@ impl WorkDb {
             .collect::<rusqlite::Result<_>>()?;
         let mut families = BTreeMap::new();
         for root in roots {
-            let launches = launches.get(&root).map(Vec::as_slice).unwrap_or_default();
+            let family = family_launches.get(&root);
+            let launches = family.map(|f| f.launches.as_slice()).unwrap_or_default();
+            // Use the outcome ledger's recorded `first_driver`, matching what
+            // `boss cost experiment` passes to `experiment_enrolment`.
+            let first_driver = family.and_then(|f| f.first_driver.as_deref());
             let keys: BTreeSet<_> = launches
                 .iter()
                 .filter_map(|l| l.arms.as_ref())
@@ -150,9 +164,6 @@ impl WorkDb {
                 .flat_map(|arms| arms.keys().cloned())
                 .collect();
             let report_eligible = eligible.contains(&root);
-            // The family's driver is its first launch's, as the cost report's
-            // ledger records it.
-            let first_driver = launches.first().and_then(|l| l.driver.as_deref());
             let experiments = keys
                 .into_iter()
                 .map(|key| {
@@ -160,19 +171,27 @@ impl WorkDb {
                     let scope = applicable_drivers(&key);
                     let value = match experiment_enrolment(&arms, first_driver, scope) {
                         Enrolment::Arm(arm) => FamilyExperiment {
-                            status: "enrolled".into(),
+                            status: FamilyEnrolmentStatus::Enrolled,
                             counted_arm: report_eligible.then(|| arm.to_owned()),
                         },
-                        state => FamilyExperiment {
-                            status: match state {
-                                Enrolment::NotEnrolled => "not_enrolled",
-                                Enrolment::NotRecorded => "not_recorded",
-                                Enrolment::NotApplicable => "not_applicable",
-                                Enrolment::Mixed => "mixed",
-                                Enrolment::Stopped => "stopped",
-                                Enrolment::Arm(_) => unreachable!("handled above"),
-                            }
-                            .into(),
+                        Enrolment::NotEnrolled => FamilyExperiment {
+                            status: FamilyEnrolmentStatus::NotEnrolled,
+                            counted_arm: None,
+                        },
+                        Enrolment::NotRecorded => FamilyExperiment {
+                            status: FamilyEnrolmentStatus::NotRecorded,
+                            counted_arm: None,
+                        },
+                        Enrolment::NotApplicable => FamilyExperiment {
+                            status: FamilyEnrolmentStatus::NotApplicable,
+                            counted_arm: None,
+                        },
+                        Enrolment::Mixed => FamilyExperiment {
+                            status: FamilyEnrolmentStatus::Mixed,
+                            counted_arm: None,
+                        },
+                        Enrolment::Stopped => FamilyExperiment {
+                            status: FamilyEnrolmentStatus::Stopped,
                             counted_arm: None,
                         },
                     };
@@ -189,11 +208,10 @@ impl WorkDb {
                     first_launch_arms: first.and_then(|l| l.arms.clone()),
                     experiments,
                     unlisted_status: if launches.is_empty() || launches.iter().any(|l| l.arms.is_none()) {
-                        "not_recorded"
+                        FamilyEnrolmentStatus::NotRecorded
                     } else {
-                        "not_enrolled"
-                    }
-                    .into(),
+                        FamilyEnrolmentStatus::NotEnrolled
+                    },
                 },
             );
         }

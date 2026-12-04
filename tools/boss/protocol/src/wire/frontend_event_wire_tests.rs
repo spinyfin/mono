@@ -2612,7 +2612,23 @@ fn execution_experiments_and_launch_prompt_wire_shape_is_pinned() {
                 },
             )]),
         }),
-        family: None,
+        family: Some(crate::ExperimentFamily {
+            root_id: "task_1".into(),
+            report_eligible: true,
+            first_execution_id: Some("exec_1".into()),
+            first_launch_arms: Some(std::collections::BTreeMap::from([(
+                "terse_worker_output".into(),
+                "treatment".into(),
+            )])),
+            experiments: std::collections::BTreeMap::from([(
+                "terse_worker_output".into(),
+                crate::FamilyExperiment {
+                    status: crate::FamilyEnrolmentStatus::Enrolled,
+                    counted_arm: Some("treatment".into()),
+                },
+            )]),
+            unlisted_status: crate::FamilyEnrolmentStatus::NotEnrolled,
+        }),
     };
     let exec_json = serde_json::to_value(&exec).unwrap();
     assert_eq!(
@@ -2625,7 +2641,19 @@ fn execution_experiments_and_launch_prompt_wire_shape_is_pinned() {
                     "terse_worker_output": {"applied": true}
                 }
             },
-            "family": null
+            "family": {
+                "root_id": "task_1",
+                "report_eligible": true,
+                "first_execution_id": "exec_1",
+                "first_launch_arms": {"terse_worker_output": "treatment"},
+                "experiments": {
+                    "terse_worker_output": {
+                        "status": "enrolled",
+                        "counted_arm": "treatment"
+                    }
+                },
+                "unlisted_status": "not_enrolled"
+            }
         })
     );
 
