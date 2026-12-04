@@ -519,6 +519,7 @@ pub const HARNESS_CLAUDE: &str = "claude";
 pub const HARNESS_CODEX: &str = "codex";
 pub const HARNESS_GROK: &str = "grok";
 pub const HARNESS_AGY: &str = "agy";
+pub const HARNESS_KIRO: &str = "kiro";
 
 /// Static data-half of a driver: binary, file layout, display labels, and model/effort menu.
 /// The behavioural half is the `AgentDriver` trait methods.
@@ -2144,6 +2145,13 @@ pub trait AgentDriver: Send + Sync {
         None
     }
 
+    /// True when the driver runs a structured pre-brief configuration-integrity
+    /// gate (`pre-brief-gate.json`) inside `initial-prompt.py` rather than the
+    /// Antigravity settings-log matcher (`settings-log-check.json`).
+    fn uses_pre_brief_gate(&self) -> bool {
+        false
+    }
+
     /// Directory holding the launcher's delivery markers and log.
     ///
     /// The default is the directory `<config_dir>/initial-prompt.txt`
@@ -2448,6 +2456,11 @@ pub trait AgentDriver: Send + Sync {
     fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
         let _ = options;
         self.agent_rules_preamble(checkleft_pinned)
+    }
+
+    /// Record trusted rules immediately after the shared setup path writes them.
+    fn attest_worker_rules(&self, _run_id: &str) -> std::io::Result<()> {
+        Ok(())
     }
 
     /// Absolute path [`crate::worker_setup::write_workspace_files`] (in
@@ -2793,6 +2806,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod grok;
+pub mod kiro;
 pub mod provider_limit;
 pub mod registry;
 
@@ -2804,6 +2818,7 @@ pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;
+pub use kiro::KiroDriver;
 pub use provider_limit::{ProviderLimitKind, ProviderLimitSignal, format_quota_terminal_detail, redact_diagnostic};
 pub use registry::{DriverRegistry, UnknownDriverSlug};
 

@@ -4,16 +4,18 @@ These are local CLI qualification tools and redacted evidence, not a worker driv
 
 - `terminal_probe.py` defines every prompt, key, hook and fixture; `pty_capture.py` directly executes the CLI on a private PTY without an interactive shell or tmux server.
 - `terminal-evidence.jsonl` contains 192 allowlisted records from one completed lifecycle scenario and one completed scenario for each approval fault, with four CLI exits of 0.
-- `project_evidence.py` reproduces the projection from private captures; `evidence_test.py` checks turn correlation, cancellation/queue disposition, resume, approval ordering and exit statuses without live credentials.
+- `launcher_probe.py` and `launcher-evidence.jsonl` (6 allowlisted records) measure scoped-`HOME` credential isolation (`Library/Application Support/kiro-cli` symlinked, `KIRO_HOME` free of secrets), two concurrent sessions sharing one host login, `KIRO_DUMP_CONFIGURATION` clean and planted scopes (including same-name workspace agent shadows and permission-file workspace keys), auto-update suppression (`app.disableAutoupdates: true`), `/effort low` persistence, the held `UserPromptSubmit` exit-2 check line (zero `turn_start` before brief), and `SessionStart` firing inside the first real turn.
+- `project_evidence.py` reproduces the terminal projection from private captures; `evidence_test.py` checks both `terminal-evidence.jsonl` and `launcher-evidence.jsonl` without live credentials.
 
 Run from the repository using Bazel, with an existing authenticated Mac login. This uses that HOME for authentication and creates private mutable profile/runtime/session state in the temporary directory. It does not prove portable credential isolation. The agent exposes only `read_file`, uses native `fs_read: ask`, disables MCP and Powers, and receives no tool trust. The only authorized operation in each approval trial is reading its generated marker after the scripted Allow once selection.
 
 ```sh
 kiro_trial=$(mktemp -d /tmp/kiro-terminal.XXXXXX)
-bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:terminal_probe -- --kiro /Users/brianduff/.local/bin/kiro-cli --output "$kiro_trial" --case lifecycle
-bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:terminal_probe -- --kiro /Users/brianduff/.local/bin/kiro-cli --output "$kiro_trial" --case missing
-bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:terminal_probe -- --kiro /Users/brianduff/.local/bin/kiro-cli --output "$kiro_trial" --case timeout
+bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:terminal_probe -- --kiro "$(command -v kiro-cli)" --output "$kiro_trial" --case lifecycle
+bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:terminal_probe -- --kiro "$(command -v kiro-cli)" --output "$kiro_trial" --case missing
+bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:terminal_probe -- --kiro "$(command -v kiro-cli)" --output "$kiro_trial" --case timeout
 bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:project_evidence -- --case "$kiro_trial/lifecycle" --case "$kiro_trial/missing" --case "$kiro_trial/timeout" --output "$kiro_trial/projected-evidence.jsonl"
+bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:launcher_probe -- --kiro "$(command -v kiro-cli)" --output "$kiro_trial/launcher" --evidence "$PWD/tools/boss/docs/investigations/kiro-driver-artifacts/launcher-evidence.jsonl"
 bazel test //tools/boss/docs/investigations/kiro-driver-artifacts:evidence_test --test_output=errors
 ```
 

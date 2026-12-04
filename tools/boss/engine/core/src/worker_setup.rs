@@ -1357,6 +1357,7 @@ pub fn write_workspace_files_with_options(
         descriptor.name,
     );
     std::fs::write(&agent_rules_path, rules)?;
+    driver.attest_worker_rules(&input.run_id)?;
     std::fs::write(&gitignore_path, driver.config_dir_gitignore())?;
 
     let settings_path = worker_settings_path(&input.workspace_path);

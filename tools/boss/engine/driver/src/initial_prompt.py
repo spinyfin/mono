@@ -16,6 +16,7 @@ import re
 import select
 import signal
 import struct
+import subprocess
 import sys
 import termios
 import time
@@ -285,8 +286,12 @@ def spawn_supervised(argv, master, slave):
 class BlockingDialogOnScreen(RuntimeError):
     def __init__(self, marker):
         self.marker = marker.decode("utf-8", "replace")
-        credential = ("; agy credentials missing or invalid in worker home: CLI requested sign-in"
-                      if self.marker == "Select login method:" else "")
+        if self.marker == "Select login method:":
+            credential = "; agy credentials missing or invalid in worker home: CLI requested sign-in"
+        elif self.marker == "You are not logged in. Login now?":
+            credential = "; kiro credentials missing or expired: run `kiro-cli login` on the local Mac"
+        else:
+            credential = ""
         super().__init__(f"BlockingDialogOnScreen: pane input refused because a blocking dialog was on screen; matched marker {self.marker!r}" + credential)
 
 
@@ -313,6 +318,7 @@ def _is_vendor_error(row, marker):
     return bool(re.match(re.escape(marker) + rb":\s.*\b[45][0-9][0-9]\b", row))
 
 PROMPT_MARK = "❯".encode()
+KIRO_PROMPT_MARK = "›".encode()
 _BOX_PREFIXES = (b"|", "│".encode(), "┃".encode(), "║".encode())
 
 
@@ -328,8 +334,8 @@ def _strip_box_glyphs(row):
 
 def _dialog_line(line):
     row = _strip_box_glyphs(line.strip())
-    # `❯` marks the selected choice in Claude's and Codex's menus, `>` in
-    # Antigravity's.
+    # `❯` marks the selected choice in Claude's, Codex's and Kiro's menus, `>`
+    # in Antigravity's.
     while row.startswith((PROMPT_MARK, b">")):
         row = row[len(PROMPT_MARK) if row.startswith(PROMPT_MARK) else 1:]
     return row.strip()
@@ -337,35 +343,36 @@ def _dialog_line(line):
 
 def _is_later_composer(line):
     row = _strip_box_glyphs(line.strip())
-    return bool(row) and (PROMPT_MARK in row or row.startswith(b">"))
+    return bool(row) and (PROMPT_MARK in row or row.startswith(b">") or row.startswith(KIRO_PROMPT_MARK))
 
 
-# Every row of Antigravity's footer-less startup menus: the folder-trust
-# dialog, the `Settings Error` screen, and the sign-in menu (numbered, no
-# `esc to cancel`; Return on the default row starts Google OAuth). The
-# cursor can rest on any of them (a human arrow key), so the guard must
-# hold for each selection.
+# Every row of Antigravity's and Kiro's footer-less menus: Antigravity's
+# folder-trust dialog, `Settings Error` screen and sign-in menu (`>`-selected),
+# plus Kiro's signed-out login prompt (`Yes` / `No`) and tool-approval fallback
+# (`Allow once` / `Deny once` / `Create deny rule`) (`❯`-selected). Return on
+# the default row starts interactive login or approves an unmediated tool call.
+# The cursor can rest on any row, so the guard holds for each selection.
 SELECTION_MENUS = (
     (b"Yes, I trust this folder", b"No, exit"),
     (b"Exit and fix manually", b"Continue with defaults this session",
      b"Overwrite the file with defaults"),
     (b"1. Google OAuth", b"2. Use a Google Cloud project"),
+    (b"Yes", b"No"),
+    (b"Allow once", b"Deny once", b"Create deny rule"),
 )
 
 
 def _selection_menu_marker(lines, markers):
-    # Antigravity's trust dialog, `Settings Error` screen, and sign-in menu
-    # have no `esc to cancel` footer. Trust and Settings Error also have no
-    # numbered choices; the sign-in menu is numbered. The answer is the
-    # `>`-marked row, last on screen. A transcript copy is followed by the
-    # real composer, so the last marker row is not a choice.
+    # Footer-less menus own the bottom of the screen: the selected row is the
+    # last `>` or `❯` row, with no composer (`>`, `❯`, or Kiro's `›`) after it.
+    # A transcript copy is followed by the real composer.
     lines = list(lines)
     while lines and not lines[-1].strip():
         lines.pop()
     selected = next((index for index in range(len(lines) - 1, -1, -1)
-                     if _strip_box_glyphs(lines[index].strip()).startswith(b">")
+                     if _strip_box_glyphs(lines[index].strip()).startswith((b">", KIRO_PROMPT_MARK))
                      or PROMPT_MARK in _strip_box_glyphs(lines[index].strip())), None)
-    if selected is None or not _strip_box_glyphs(lines[selected].strip()).startswith(b">"):
+    if selected is None or not _strip_box_glyphs(lines[selected].strip()).startswith((b">", PROMPT_MARK)):
         return None
     selected_row = _dialog_line(lines[selected])
     menu = next((m for m in SELECTION_MENUS if selected_row in m), None)
@@ -378,8 +385,10 @@ def _selection_menu_marker(lines, markers):
         return None
     for marker in markers:
         for index in range(selected):
+            question = _dialog_line(lines[index]).lstrip("⚠".encode()).strip()
             if (len(lines) - index <= 12 and marker
-                    and _dialog_line(lines[index]).lstrip("⚠".encode()).strip().startswith(marker)):
+                    and (question.startswith(marker)
+                         or (marker == b"requires approval" and question.endswith(b"requires approval")))):
                 return marker
     return None
 
@@ -635,9 +644,181 @@ class SettingsLogWatcher:
         self.ready = False
 
 
+GATE_POLL = 0.2
+EX_TEMPFAIL = 75
+
+
+class PreBriefGateRunner:
+    """In-session pre-brief setup commands, configuration-integrity check, and held handshake."""
+
+    def __init__(self, gate_path, started, stage_timeout):
+        spec = json.loads(Path(gate_path).read_text())
+        self.setup_commands = list(spec.get("setup_commands", ()))
+        self.pre_check_argv = list(spec.get("pre_check_argv", ()))
+        self.handshake_prompt = spec.get("handshake_prompt")
+        self.handshake_blocked = spec.get("handshake_blocked_screen", "")
+        self.post_check_argv = list(spec.get("post_check_argv", ()))
+        self.runtime_check_argv = list(spec.get("runtime_check_argv", ()))
+        self.stage_timeout = stage_timeout
+        self.phase = "composer"
+        self.deadline = started + stage_timeout
+        self.ready_since = None
+        self.setup_index = 0
+        self.sent_at = None
+        self.last_poll = None
+        self.last_pending_detail = ""
+        self.stream_tail = ""
+        self.setup_baseline_len = 0
+        self.handshake_baseline_len = 0
+        self.done = False
+
+    def observe_output(self, output):
+        if self.done:
+            return
+        plain = re.sub(r"\x1b\][^\x07]*(?:\x07|\x1b\\)", "", output.decode("utf-8", "replace"))
+        plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", plain)
+        self.stream_tail = (self.stream_tail + plain)[-65536:]
+
+    def _run_check(self, argv, label):
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        detail = (result.stderr or result.stdout).strip()
+        if result.returncode == 0:
+            return True
+        if result.returncode == EX_TEMPFAIL:
+            self.last_pending_detail = detail
+            return False
+        raise RuntimeError(f"{label}: {detail or f'check exited {result.returncode}'}")
+
+    def step(self, now, view, raw, paste_enabled, markers, starting_markers, pending_empty, log):
+        if self.done:
+            return b"", True
+        composer_ready = ready_for_prompt(view, raw, paste_enabled, markers, starting_markers)
+        if self.phase == "composer":
+            if composer_ready:
+                if self.ready_since is None:
+                    self.ready_since = now
+                elif now - self.ready_since >= 0.2:
+                    self.phase = "setup_paste" if self.setup_commands else "pre_check"
+                    self.deadline = now + self.stage_timeout
+            else:
+                self.ready_since = None
+                if now >= self.deadline:
+                    held = next((m for m in starting_markers if m in view.tail()), None)
+                    raise TimeoutError(
+                        f"driver did not become ready for pre-brief gate within {self.stage_timeout}s"
+                        + (f"; it was still showing {held.decode('utf-8', 'replace')!r}" if held else "")
+                    )
+            return b"", False
+
+        if self.phase == "setup_paste":
+            if not pending_empty or not composer_ready:
+                if now >= self.deadline:
+                    raise TimeoutError(f"driver composer not ready for setup command within {self.stage_timeout}s")
+                return b"", False
+            cmd = self.setup_commands[self.setup_index]
+            self.setup_baseline_len = len(self.stream_tail)
+            self.sent_at = now
+            self.phase = "setup_submit"
+            return b"\x1b[200~" + cmd["text"].encode() + b"\x1b[201~", False
+
+        if self.phase == "setup_submit":
+            if pending_empty and now - self.sent_at >= 0.25:
+                self.phase = "setup_wait"
+                self.deadline = now + self.stage_timeout
+                return b"\r", False
+            return b"", False
+
+        if self.phase == "setup_wait":
+            cmd = self.setup_commands[self.setup_index]
+            expected = cmd.get("expect_screen", "")
+            observed = (not expected
+                        or expected in self.stream_tail[self.setup_baseline_len:]
+                        or expected.encode() in view.text())
+            if observed and composer_ready:
+                log("pre_brief_setup", index=self.setup_index)
+                self.setup_index += 1
+                self.phase = "setup_paste" if self.setup_index < len(self.setup_commands) else "pre_check"
+                self.deadline = now + self.stage_timeout
+                return b"", False
+            if now >= self.deadline:
+                raise TimeoutError(
+                    f"pre-brief setup command {self.setup_index} did not confirm {expected!r} within {self.stage_timeout}s"
+                )
+            return b"", False
+
+        if self.phase == "pre_check":
+            if not self.pre_check_argv:
+                self.phase = "handshake_paste" if self.handshake_prompt else "clear_composer"
+                self.deadline = now + self.stage_timeout
+                return b"", False
+            if self.last_poll is None or now - self.last_poll >= GATE_POLL:
+                self.last_poll = now
+                if self._run_check(self.pre_check_argv, "configuration integrity check failed before brief delivery"):
+                    log("pre_handshake_verified")
+                    self.last_poll = None
+                    self.phase = "handshake_paste" if self.handshake_prompt else "clear_composer"
+                    self.deadline = now + self.stage_timeout
+                    return b"", False
+            if now >= self.deadline:
+                raise RuntimeError(
+                    "configuration integrity check did not settle before brief delivery: "
+                    + (self.last_pending_detail or f"timed out after {self.stage_timeout}s")
+                )
+            return b"", False
+
+        if self.phase == "handshake_paste":
+            if not pending_empty or not composer_ready:
+                if now >= self.deadline:
+                    raise TimeoutError(f"driver composer not ready for check line within {self.stage_timeout}s")
+                return b"", False
+            self.handshake_baseline_len = len(self.stream_tail)
+            self.sent_at = now
+            self.phase = "handshake_submit"
+            return b"\x1b[200~" + self.handshake_prompt.encode() + b"\x1b[201~", False
+
+        if self.phase == "handshake_submit":
+            if pending_empty and now - self.sent_at >= 0.25:
+                log("handshake_sent")
+                self.phase = "post_check"
+                self.deadline = now + self.stage_timeout
+                return b"\r", False
+            return b"", False
+
+        if self.phase == "post_check":
+            blocked_ok = (not self.handshake_blocked
+                          or self.handshake_blocked in self.stream_tail[self.handshake_baseline_len:]
+                          or self.handshake_blocked.encode() in view.text())
+            post_ok = not self.post_check_argv
+            if not post_ok and (self.last_poll is None or now - self.last_poll >= GATE_POLL):
+                self.last_poll = now
+                post_ok = self._run_check(
+                    self.post_check_argv,
+                    "configuration integrity handshake failed before brief delivery",
+                )
+            if post_ok and blocked_ok and composer_ready:
+                log("post_handshake_verified")
+                self.sent_at = now
+                self.phase = "clear_composer"
+                return b"\x15", False
+            if now >= self.deadline:
+                raise RuntimeError(
+                    "configuration integrity handshake did not complete before brief delivery: "
+                    + (self.last_pending_detail or f"timed out after {self.stage_timeout}s")
+                )
+            return b"", False
+
+        if self.phase == "clear_composer":
+            if pending_empty and (self.sent_at is None or now - self.sent_at >= 0.1) and composer_ready:
+                self.done = True
+                return b"", True
+            return b"", False
+
+        return b"", False
+
+
 def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_markers=(),
         landing_timeout=LANDING_TIMEOUT, log=lambda step, **fields: None, blocking_dialog_markers=(),
-        settings_check=None, post_submit_failure_markers=()):
+        settings_check=None, post_submit_failure_markers=(), pre_brief_gate=None):
     if b"\x1b[201~" in prompt or b"\0" in prompt:
         raise ValueError("initial brief contains a terminal paste terminator or NUL")
     outer_tty = os.isatty(0)
@@ -679,6 +860,11 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
     paste_enabled = False
     ready_since = None
     started = time.monotonic()
+    pre_gate = None if pre_brief_gate is None else PreBriefGateRunner(pre_brief_gate, started, readiness_timeout)
+    gate_ready = pre_gate is None
+    runtime_verified = pre_gate is None or not pre_gate.runtime_check_argv
+    runtime_deadline = None
+    runtime_poll = None
     # Each stage is bounded on its own: a slow start must not eat the time the
     # composer needs to take the paste.
     stage, deadline = "ready", started + readiness_timeout
@@ -701,6 +887,14 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
         while True:
             now = time.monotonic()
             settings_ready = settings_watch is None or settings_watch.poll(now)
+            if delivered and not runtime_verified:
+                if runtime_poll is None or now - runtime_poll >= GATE_POLL:
+                    runtime_poll = now
+                    runtime_verified = pre_gate._run_check(pre_gate.runtime_check_argv, "first-turn driver verification failed")
+                    if runtime_verified:
+                        log("first_turn_verified")
+                if not runtime_verified and now >= runtime_deadline:
+                    raise RuntimeError("first-turn driver verification timed out: " + pre_gate.last_pending_detail)
             if paste_started and not settings_ready:
                 raise RuntimeError("agy settings initialization evidence disappeared")
             if exit_status is None:
@@ -722,7 +916,7 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
                     pending += b"\r"
                     submitting = True
                     stage, deadline = "submit", now + readiness_timeout
-            elif stage != "delivered" and now >= deadline:
+            elif stage != "delivered" and gate_ready and now >= deadline:
                 # Name the startup screen that held delivery back, so the failure
                 # says what the driver was showing instead of only that it was slow.
                 if stage == "ready" and settings_watch is not None and settings_watch.authentication in settings_watch.pending:
@@ -759,6 +953,8 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
                 # checked against it, not only the initial delivery.
                 if not delivered:
                     view.feed(output)
+                    if pre_gate is not None and not gate_ready:
+                        pre_gate.observe_output(output)
                 elif guard_enabled:
                     try:
                         view.feed(output)
@@ -798,7 +994,14 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
                         paste_enabled = enable > disable
             if not paste_started:
                 raw = not termios.tcgetattr(master)[3] & termios.ICANON
-                if settings_ready and ready_for_prompt(view, raw, paste_enabled, markers, starting_markers):
+                if pre_gate is not None and not gate_ready:
+                    gate_bytes, gate_ready = pre_gate.step(
+                        now, view, raw, paste_enabled, markers, starting_markers, not pending, log
+                    )
+                    pending += gate_bytes
+                    if gate_ready:
+                        deadline = now + readiness_timeout
+                if settings_ready and gate_ready and ready_for_prompt(view, raw, paste_enabled, markers, starting_markers):
                     if ready_since is None:
                         ready_since = now
                     elif now - ready_since >= 0.2:
@@ -812,10 +1015,12 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
             if 0 in readable:
                 data = os.read(0, 65536)
                 if data:
-                    if settings_watch is not None and not settings_ready:
+                    if (settings_watch is not None and not settings_ready) or not gate_ready:
                         replies, stdin_reply_buf, refused = take_terminal_replies(data, stdin_reply_buf)
                         pending += replies
                         if refused:
+                            if not gate_ready:
+                                raise RuntimeError("pre-brief integrity gate has not completed; input refused")
                             raise RuntimeError("agy settings have not initialized; input refused")
                     else:
                         if stdin_reply_buf:
@@ -842,6 +1047,7 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
                 if not pending and submitting and not delivered:
                     delivered = True
                     stage = "delivered"
+                    runtime_deadline = now + readiness_timeout
                     # Durable proof the moment the submit bytes are fully
                     # written, not when the (long-lived) driver exits.
                     write_marker(DELIVERED_MARKER)
@@ -865,6 +1071,9 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
             if settings_watch is not None and settings_watch.authentication in settings_watch.pending:
                 raise RuntimeError(f"agy credentials missing or invalid in worker home: CLI exited without confirming authentication (exit status {code})")
             raise RuntimeError(f"driver exited before receiving the initial brief (exit status {code})")
+        if not runtime_verified:
+            if not pre_gate._run_check(pre_gate.runtime_check_argv, "first-turn driver verification failed"):
+                raise RuntimeError("driver exited before first-turn verification: " + pre_gate.last_pending_detail)
         return code
     except Exception as error:
         # stdout and stderr share the child's PTY. Preserve its last visible
@@ -955,7 +1164,9 @@ def main():
                blocking_dialog_markers=[s.encode() for s in config.get("blocking_dialog_markers", [])],
                post_submit_failure_markers=[s.encode() for s in config.get("post_submit_failure_markers", [])],
                settings_check=Path(__file__).with_name("settings-log-check.json")
-               if config.get("check_settings_log") else None)
+               if config.get("check_settings_log") else None,
+               pre_brief_gate=Path(__file__).with_name("pre-brief-gate.json")
+               if config.get("check_pre_brief_gate") else None)
 
 
 if __name__ == "__main__":
