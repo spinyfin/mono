@@ -757,6 +757,8 @@ fn insert_scope_question(
         .answer_type
         .validate_for_creation()
         .map_err(anyhow::Error::msg)?;
+    let now = now_string();
+    crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(conn, work_item_id, Some(execution_id), &now)?;
     conn.execute(
         "INSERT INTO operator_questions
          (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
@@ -767,7 +769,7 @@ fn insert_scope_question(
             execution_id,
             proposal_id,
             serde_json::to_string(question)?,
-            now_string(),
+            now,
         ],
     )?;
     Ok(())

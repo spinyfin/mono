@@ -250,12 +250,25 @@ pub(crate) fn live_gatekeeper_turns_for_execution_in_tx(conn: &Connection, execu
 
 /// Supersede any still-active (`queued` / `evaluating`) gatekeeper event for
 /// `work_item_id` before inserting a newer terminal event on the same item.
+///
+/// When `incoming_takes_question_slot` is `false` and the superseded event owns
+/// a `pending_gatekeeper` question on a task still held at
+/// `blocked: awaiting_gatekeeper`, that question is promoted to an `'open'`
+/// Kanban card rather than demoted to an attention group.
 pub(crate) fn supersede_active_events_for_item_in_tx(
     conn: &Connection,
     work_item_id: &str,
+    incoming_execution_id: &str,
+    incoming_takes_question_slot: bool,
     now: &str,
 ) -> Result<usize> {
-    preserve_superseded_questions(conn, "work_item_id", work_item_id, now)?;
+    preserve_superseded_questions(
+        conn,
+        work_item_id,
+        Some(incoming_execution_id),
+        incoming_takes_question_slot,
+        now,
+    )?;
     let changed = conn.execute(
         "UPDATE gatekeeper_events
          SET state = 'resolved',
@@ -265,17 +278,26 @@ pub(crate) fn supersede_active_events_for_item_in_tx(
            AND state IN ('queued', 'evaluating')",
         params![work_item_id, now],
     )?;
+    if incoming_takes_question_slot {
+        conn.execute(
+            "UPDATE operator_questions
+             SET status = 'withdrawn', withdrawn_reason = 'superseded_by_newer_event'
+             WHERE work_item_id = ?1 AND status = 'pending_gatekeeper'",
+            [work_item_id],
+        )?;
+    }
     Ok(changed)
 }
 
 /// Supersede any still-active gatekeeper event owned by `execution_id` when
-/// its `run_done` declaration is superseded by a newer declaration.
+/// its `run_done` declaration is replaced or moot (`declaration_superseded` /
+/// `work_resumed`). Callers withdraw the execution's own question rows before
+/// calling this, so no fallback attention is filed.
 pub(crate) fn supersede_active_events_for_execution_in_tx(
     conn: &Connection,
     execution_id: &str,
     now: &str,
 ) -> Result<usize> {
-    preserve_superseded_questions(conn, "execution_id", execution_id, now)?;
     let changed = conn.execute(
         "UPDATE gatekeeper_events
          SET state = 'resolved',
@@ -288,63 +310,215 @@ pub(crate) fn supersede_active_events_for_execution_in_tx(
     Ok(changed)
 }
 
-/// Replacement must not remove the only human-facing copy of a question.
-fn preserve_superseded_questions(conn: &Connection, column: &str, id: &str, now: &str) -> Result<()> {
+/// Release any lingering `pending_gatekeeper` row (and its active gatekeeper
+/// event) on `work_item_id` before another path inserts an `'open'` or
+/// `'pending_gatekeeper'` question row, avoiding `operator_questions_one_open_per_item`
+/// unique-index collisions while preserving superseded questions from other
+/// executions as attentions.
+pub(crate) fn clear_pending_gatekeeper_for_item_in_tx(
+    conn: &Connection,
+    work_item_id: &str,
+    incoming_execution_id: Option<&str>,
+    now: &str,
+) -> Result<()> {
+    preserve_superseded_questions(conn, work_item_id, incoming_execution_id, true, now)?;
+    conn.execute(
+        "UPDATE gatekeeper_events
+         SET state = 'resolved',
+             disposition = 'superseded_by_newer_event',
+             resolved_at = ?2
+         WHERE work_item_id = ?1
+           AND state IN ('queued', 'evaluating')",
+        params![work_item_id, now],
+    )?;
+    conn.execute(
+        "UPDATE operator_questions
+         SET status = 'withdrawn', withdrawn_reason = 'superseded_by_newer_event'
+         WHERE work_item_id = ?1 AND status = 'pending_gatekeeper'",
+        [work_item_id],
+    )?;
+    Ok(())
+}
+
+/// Promote a `pending_gatekeeper` question to `'open'` and flip the holding
+/// task from `awaiting_gatekeeper` to `awaiting_operator_answer`. Returns
+/// `true` when the row transitioned to `'open'`.
+fn promote_pending_question_to_open_in_tx(
+    conn: &Connection,
+    event_id: &str,
+    work_item_id: &str,
+    oq_id: &str,
+    now: &str,
+) -> Result<bool> {
+    let promoted_q = conn.execute(
+        "UPDATE operator_questions
+         SET status = 'open',
+             question_json = COALESCE(original_question_json, question_json)
+         WHERE id = ?1 AND status = 'pending_gatekeeper'",
+        [oq_id],
+    )?;
+    if promoted_q == 0 {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE gatekeeper_events SET result_question_id = ?2 WHERE id = ?1",
+        params![event_id, oq_id],
+    )?;
+    let question_text: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(question_json, '$.text') FROM operator_questions WHERE id = ?1",
+            [oq_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    crate::task_status_audit::execute(
+        conn,
+        "gatekeeper_passthrough",
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        "UPDATE tasks
+         SET blocked_reason = 'awaiting_operator_answer',
+             blocked_detail = COALESCE(?2, blocked_detail),
+             updated_at = ?3
+         WHERE id = ?1
+           AND deleted_at IS NULL
+           AND status = 'blocked'
+           AND blocked_reason = ?4",
+        params![work_item_id, question_text, now, BLOCKED_REASON_AWAITING_GATEKEEPER,],
+    )?;
+    Ok(true)
+}
+
+/// Preserve questions from a different execution when a newer engine event
+/// supersedes an active gatekeeper evaluation on `work_item_id`.
+fn preserve_superseded_questions(
+    conn: &Connection,
+    work_item_id: &str,
+    incoming_execution_id: Option<&str>,
+    incoming_takes_question_slot: bool,
+    now: &str,
+) -> Result<()> {
     let events = {
         let mut stmt = conn.prepare(&format!(
-            "{GATEKEEPER_EVENT_SELECT} WHERE {column} = ?1
+            "{GATEKEEPER_EVENT_SELECT} WHERE work_item_id = ?1
              AND state IN ('queued', 'evaluating')
              AND trigger_kind IN ('operator_question', 'unparkable_question')"
         ))?;
-        collect_rows(stmt.query_map([id], map_gatekeeper_event)?)?
+        collect_rows(stmt.query_map([work_item_id], map_gatekeeper_event)?)?
     };
     for event in events {
-        create_question_fallback(conn, &event)?;
+        if incoming_execution_id == Some(event.execution_id.as_str()) {
+            continue;
+        }
+        let task = query_task(conn, &event.work_item_id)?.filter(|t| t.deleted_at.is_none() && !t.status.is_terminal());
+        let Some(task) = task else {
+            conn.execute(
+                "UPDATE gatekeeper_events
+                 SET state = 'resolved',
+                     disposition = 'superseded_by_newer_event',
+                     resolved_at = ?2
+                 WHERE id = ?1",
+                params![event.id, now],
+            )?;
+            if let Some(oq_id) = event.operator_question_id.as_deref() {
+                conn.execute(
+                    "UPDATE operator_questions
+                     SET status = 'withdrawn', withdrawn_reason = 'superseded_by_newer_event'
+                     WHERE id = ?1 AND status = 'pending_gatekeeper'",
+                    [oq_id],
+                )?;
+            }
+            continue;
+        };
+
+        let can_hold = !incoming_takes_question_slot
+            && event.trigger_kind == GatekeeperTriggerKind::OperatorQuestion
+            && task.status == boss_protocol::TaskStatus::Blocked
+            && task.blocked_reason.as_deref() == Some(BLOCKED_REASON_AWAITING_GATEKEEPER);
+
+        if can_hold && let Some(oq_id) = event.operator_question_id.as_deref() {
+            conn.execute(
+                "UPDATE gatekeeper_events
+                 SET state = 'resolved',
+                     disposition = 'superseded_by_newer_event',
+                     resolved_at = ?2,
+                     decision_summary = 'Evaluation superseded by newer engine event; pending question promoted to open card'
+                 WHERE id = ?1",
+                params![event.id, now],
+            )?;
+            if promote_pending_question_to_open_in_tx(conn, &event.id, &event.work_item_id, oq_id, now)? {
+                continue;
+            }
+        }
+
+        let filed = create_question_fallback(conn, &event)?.is_some();
+        let summary = if filed {
+            Some("Evaluation superseded by newer engine event; question preserved as attention")
+        } else {
+            None
+        };
         conn.execute(
-            "UPDATE gatekeeper_events SET state = 'passthrough',
-             disposition = 'passthrough_unavailable', resolved_at = ?2,
-             decision_summary = 'Evaluation superseded by newer engine event; question preserved as attention'
+            "UPDATE gatekeeper_events
+             SET state = 'resolved',
+                 disposition = 'superseded_by_newer_event',
+                 resolved_at = ?2,
+                 decision_summary = COALESCE(?3, decision_summary)
              WHERE id = ?1",
-            params![event.id, now],
+            params![event.id, now, summary],
         )?;
-        conn.execute(
-            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'task_not_parkable'
-             WHERE id = ?1 AND status = 'pending_gatekeeper'",
-            [event.operator_question_id],
-        )?;
+        if let Some(oq_id) = event.operator_question_id.as_deref() {
+            conn.execute(
+                "UPDATE operator_questions
+                 SET status = 'withdrawn', withdrawn_reason = 'superseded_by_newer_event'
+                 WHERE id = ?1 AND status = 'pending_gatekeeper'",
+                [oq_id],
+            )?;
+        }
     }
     Ok(())
 }
 
 fn create_question_fallback(conn: &Connection, event: &GatekeeperEvent) -> Result<Option<(Attention, AttentionGroup)>> {
-    let stored_json: Option<String> = match &event.operator_question_id {
-        Some(id) => conn
+    let Some(task) =
+        query_task(conn, &event.work_item_id)?.filter(|t| t.deleted_at.is_none() && !t.status.is_terminal())
+    else {
+        return Ok(None);
+    };
+    let Some(oq_id) = event.operator_question_id.as_deref() else {
+        return Ok(None);
+    };
+    let stored_json: Option<String> = match event.trigger_kind {
+        GatekeeperTriggerKind::OperatorQuestion => conn
             .query_row(
-                "SELECT COALESCE(original_question_json, question_json) FROM operator_questions WHERE id = ?1",
-                [id],
+                "SELECT COALESCE(original_question_json, question_json)
+                 FROM operator_questions
+                 WHERE id = ?1 AND status = 'pending_gatekeeper'",
+                [oq_id],
                 |row| row.get(0),
             )
             .optional()?,
-        None => None,
+        GatekeeperTriggerKind::UnparkableQuestion => conn
+            .query_row(
+                "SELECT COALESCE(original_question_json, question_json)
+                 FROM operator_questions
+                 WHERE id = ?1 AND status = 'withdrawn' AND withdrawn_reason = 'task_not_parkable'",
+                [oq_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+        _ => None,
     };
-    let question = stored_json
-        .map(|json| serde_json::from_str::<OperatorQuestion>(&json))
-        .transpose()?;
-    if let Some(task) = query_task(conn, &event.work_item_id)?.filter(|t| t.deleted_at.is_none())
-        && let Some(question) = question
-    {
-        return Ok(Some(crate::attentions::worker_questions::create_for_question_in_tx(
-            conn,
-            &task,
-            &event.execution_id,
-            event
-                .operator_question_id
-                .as_deref()
-                .expect("stored question has an id"),
-            &question,
-        )?));
-    }
-    Ok(None)
+    let Some(json) = stored_json else {
+        return Ok(None);
+    };
+    let question = serde_json::from_str::<OperatorQuestion>(&json)?;
+    Ok(Some(crate::attentions::worker_questions::create_for_question_in_tx(
+        conn,
+        &task,
+        &event.execution_id,
+        oq_id,
+        &question,
+    )?))
 }
 
 /// Check whether `execution_id` currently owns a `pending_gatekeeper`
@@ -502,7 +676,7 @@ pub(crate) fn ingress_operator_question_in_tx(
             });
         }
 
-        supersede_active_events_for_item_in_tx(conn, &task.id, &now)?;
+        supersede_active_events_for_item_in_tx(conn, &task.id, execution_id, false, &now)?;
         let event = GatekeeperEvent::builder()
             .id(event_id.clone())
             .work_item_id(task.id.clone())
@@ -564,7 +738,7 @@ pub(crate) fn ingress_operator_question_in_tx(
         });
     }
 
-    supersede_active_events_for_item_in_tx(conn, &task.id, &now)?;
+    supersede_active_events_for_item_in_tx(conn, &task.id, execution_id, true, &now)?;
     let event = GatekeeperEvent::builder()
         .id(event_id.clone())
         .work_item_id(task.id.clone())
@@ -649,7 +823,7 @@ pub(crate) fn ingress_declared_blocked_in_tx(
         });
     }
 
-    supersede_active_events_for_item_in_tx(conn, &task.id, &now)?;
+    supersede_active_events_for_item_in_tx(conn, &task.id, execution_id, false, &now)?;
     let event = GatekeeperEvent::builder()
         .id(event_id.clone())
         .work_item_id(task.id.clone())
@@ -823,48 +997,8 @@ fn promote_gatekeeper_event_passthrough_in_tx(
                          WHERE id = ?1 AND status = 'pending_gatekeeper'",
                         [oq_id],
                     )?;
-                } else {
-                    let promoted_q = tx.execute(
-                        "UPDATE operator_questions
-                     SET status = 'open',
-                         question_json = COALESCE(original_question_json, question_json)
-                     WHERE id = ?1 AND status = 'pending_gatekeeper'",
-                        [oq_id],
-                    )?;
-                    if promoted_q > 0 {
-                        tx.execute(
-                            "UPDATE gatekeeper_events SET result_question_id = ?2 WHERE id = ?1",
-                            params![event.id, oq_id],
-                        )?;
-                        let question_text: Option<String> = tx
-                            .query_row(
-                                "SELECT json_extract(question_json, '$.text') FROM operator_questions WHERE id = ?1",
-                                [oq_id],
-                                |row| row.get(0),
-                            )
-                            .optional()?
-                            .flatten();
-                        crate::task_status_audit::execute(
-                            tx,
-                            "gatekeeper_passthrough",
-                            "engine",
-                            "UPDATE tasks
-                         SET blocked_reason = 'awaiting_operator_answer',
-                             blocked_detail = COALESCE(?2, blocked_detail),
-                             updated_at = ?3
-                         WHERE id = ?1
-                           AND deleted_at IS NULL
-                           AND status = 'blocked'
-                           AND blocked_reason = ?4",
-                            params![
-                                event.work_item_id,
-                                question_text,
-                                now,
-                                BLOCKED_REASON_AWAITING_GATEKEEPER,
-                            ],
-                        )?;
-                        stage_task_board_change(pending, tx, &event.work_item_id)?;
-                    }
+                } else if promote_pending_question_to_open_in_tx(tx, &event.id, &event.work_item_id, oq_id, now)? {
+                    stage_task_board_change(pending, tx, &event.work_item_id)?;
                 }
             }
         }

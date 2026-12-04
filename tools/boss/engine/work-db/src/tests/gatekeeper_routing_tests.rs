@@ -1372,10 +1372,10 @@ fn replacing_unparkable_question_preserves_attention_and_engine_disposition() {
     let original = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
     submit_run_done_question(&db, &second, &chore.id, &q, true, "second-helper");
     let preserved = db.get_gatekeeper_event(&original.id).unwrap().unwrap();
-    assert_eq!(preserved.state, GatekeeperEventState::Passthrough);
+    assert_eq!(preserved.state, GatekeeperEventState::Resolved);
     assert_eq!(
         preserved.disposition,
-        Some(GatekeeperDisposition::PassthroughUnavailable)
+        Some(GatekeeperDisposition::SupersededByNewerEvent)
     );
     let groups = db
         .list_attention_groups(&chore.product_id, None, None, Some("question"), None)
@@ -1483,8 +1483,9 @@ fn superseded_question_attention_keeps_its_original_typed_answer() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let prerequisite = create_test_chore(&db, product.id.clone(), "Original prerequisite");
-    let chore = create_test_chore(&db, product.id, "Redeclared helper");
-    let exec = start_chore_execution(&db, &chore.id);
+    let chore = create_test_chore(&db, product.id, "Repeated helper executions");
+    let first = start_chore_execution(&db, &chore.id);
+    let second = start_chore_execution(&db, &chore.id);
     db.connect()
         .unwrap()
         .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&chore.id])
@@ -1497,11 +1498,11 @@ fn superseded_question_attention_keeps_its_original_typed_answer() {
         name: prerequisite.name.clone(),
         pr_url: None,
     };
-    submit_run_done_question(&db, &exec, &chore.id, &q, true, "original-typed");
+    submit_run_done_question(&db, &first, &chore.id, &q, true, "original-typed");
     let original = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
     submit_run_done_question(
         &db,
-        &exec,
+        &second,
         &chore.id,
         &sample_question("Use a different configuration?"),
         true,
@@ -1510,7 +1511,7 @@ fn superseded_question_attention_keeps_its_original_typed_answer() {
     let groups = db
         .list_attention_groups(&chore.product_id, None, None, Some("question"), None)
         .unwrap();
-    let key = format!("worker_question|{exec}|{}", original.operator_question_id.unwrap());
+    let key = format!("worker_question|{first}|{}", original.operator_question_id.unwrap());
     let group = groups.iter().find(|g| g.grouping_key == key).unwrap();
     let members = db.list_attentions_for_group(&group.id).unwrap();
     db.answer_attention(&members[0].id, Some("yes".into()), false, false)
@@ -1535,5 +1536,245 @@ fn superseded_question_attention_keeps_its_original_typed_answer() {
             .prerequisites
             .iter()
             .any(|edge| edge.prerequisite_id == prerequisite.id)
+    );
+}
+
+#[test]
+fn boss_actor_override_supersedes_active_gatekeeper_event_and_withdraws_pending_question() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id.clone(), "Boss status override");
+    let exec = start_chore_execution(&db, &chore.id);
+    let q = sample_question("Wait for gatekeeper?");
+    submit_run_done_question(&db, &exec, &chore.id, &q, true, "boss-status-1");
+    db.record_worker_awaiting_operator_answer(&exec, "blocked", &q)
+        .unwrap()
+        .unwrap();
+
+    let ev = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "task_update",
+        boss_protocol::LAST_STATUS_ACTOR_BOSS,
+        "UPDATE tasks SET status = 'todo', blocked_reason = NULL WHERE id = ?1",
+        [&chore.id],
+    )
+    .unwrap();
+
+    let ev_after = db.get_gatekeeper_event(&ev.id).unwrap().unwrap();
+    assert_eq!(ev_after.state, GatekeeperEventState::Resolved);
+    assert_eq!(ev_after.disposition, Some(GatekeeperDisposition::SupersededByOperator));
+    let questions = db.list_operator_questions(&chore.id).unwrap();
+    assert_eq!(questions[0].status, OperatorQuestionStatus::Withdrawn);
+    assert_eq!(questions[0].withdrawn_reason.as_deref(), Some("status_edited"));
+
+    // Also verify blocked_reason edit by the interactive coordinator (`boss`) overrides.
+    let chore2 = create_test_chore(&db, product.id, "Boss reason override");
+    let exec2 = start_chore_execution(&db, &chore2.id);
+    submit_run_done_question(&db, &exec2, &chore2.id, &q, true, "boss-reason-1");
+    db.record_worker_awaiting_operator_answer(&exec2, "blocked", &q)
+        .unwrap()
+        .unwrap();
+    let ev2 = db.get_active_gatekeeper_event_for_item(&chore2.id).unwrap().unwrap();
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "task_update",
+        boss_protocol::LAST_STATUS_ACTOR_BOSS,
+        "UPDATE tasks SET blocked_reason = 'worker_failed' WHERE id = ?1",
+        [&chore2.id],
+    )
+    .unwrap();
+    let ev2_after = db.get_gatekeeper_event(&ev2.id).unwrap().unwrap();
+    assert_eq!(ev2_after.state, GatekeeperEventState::Resolved);
+    assert_eq!(ev2_after.disposition, Some(GatekeeperDisposition::SupersededByOperator));
+    let questions2 = db.list_operator_questions(&chore2.id).unwrap();
+    assert_eq!(questions2[0].status, OperatorQuestionStatus::Withdrawn);
+    assert_eq!(questions2[0].withdrawn_reason.as_deref(), Some("reason_edited"));
+}
+
+#[test]
+fn same_execution_redeclaration_does_not_file_stale_attention() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Same execution redeclaration");
+    let exec = start_chore_execution(&db, &chore.id);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&chore.id])
+        .unwrap();
+
+    submit_run_done_question(
+        &db,
+        &exec,
+        &chore.id,
+        &sample_question("Original question?"),
+        true,
+        "redecl-1",
+    );
+    let first_event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+
+    submit_run_done_question(
+        &db,
+        &exec,
+        &chore.id,
+        &sample_question("Replacement question?"),
+        true,
+        "redecl-2",
+    );
+
+    let first_after = db.get_gatekeeper_event(&first_event.id).unwrap().unwrap();
+    assert_eq!(first_after.state, GatekeeperEventState::Resolved);
+    assert_eq!(
+        first_after.disposition,
+        Some(GatekeeperDisposition::SupersededByNewerEvent)
+    );
+    let groups = db
+        .list_attention_groups(&chore.product_id, None, None, Some("question"), None)
+        .unwrap();
+    assert!(
+        groups.is_empty(),
+        "same-execution redeclaration must not file a stale attention group"
+    );
+}
+
+#[test]
+fn superseding_pending_parkable_question_promotes_open_card_instead_of_attention() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Parkable card preservation");
+    let first = start_chore_execution(&db, &chore.id);
+    let second = start_chore_execution(&db, &chore.id);
+
+    let q1 = sample_question("Approve the schema migration?");
+    submit_run_done_question(&db, &first, &chore.id, &q1, true, "parkable-1");
+    db.record_worker_awaiting_operator_answer(&first, "blocked", &q1)
+        .unwrap()
+        .unwrap();
+    let ev1 = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    let oq1_id = ev1.operator_question_id.clone().unwrap();
+
+    // A second execution submits a question while the task is already held at awaiting_gatekeeper.
+    let q2 = sample_question("Helper question while parked?");
+    submit_run_done_question(&db, &second, &chore.id, &q2, true, "parkable-2");
+
+    let ev1_after = db.get_gatekeeper_event(&ev1.id).unwrap().unwrap();
+    assert_eq!(ev1_after.state, GatekeeperEventState::Resolved);
+    assert_eq!(
+        ev1_after.disposition,
+        Some(GatekeeperDisposition::SupersededByNewerEvent)
+    );
+    assert_eq!(ev1_after.result_question_id.as_deref(), Some(oq1_id.as_str()));
+
+    let task = load_task(&db, &chore.id);
+    assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert_eq!(
+        task.operator_question.as_ref().map(|q| q.id.as_str()),
+        Some(oq1_id.as_str()),
+        "parkable pending question must promote to an open Kanban card"
+    );
+
+    let groups = db
+        .list_attention_groups(&chore.product_id, None, None, Some("question"), None)
+        .unwrap();
+    assert!(
+        groups.is_empty(),
+        "promoted parkable card must not be demoted to an attention group"
+    );
+}
+
+#[test]
+fn terminal_item_skips_question_fallback_attention() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Terminal item fallback");
+    let exec = start_chore_execution(&db, &chore.id);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&chore.id])
+        .unwrap();
+    submit_run_done_question(
+        &db,
+        &exec,
+        &chore.id,
+        &sample_question("Keep release config?"),
+        true,
+        "terminal-q",
+    );
+    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "pr_merged",
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        "UPDATE tasks SET status = 'done' WHERE id = ?1",
+        [&chore.id],
+    )
+    .unwrap();
+    let promoted = db
+        .promote_overdue_gatekeeper_events(
+            event.created_at.parse::<i64>().unwrap() + GATEKEEPER_QUEUED_DEADLINE_SECS,
+            GATEKEEPER_QUEUED_DEADLINE_SECS,
+            GATEKEEPER_EVALUATION_DEADLINE_SECS,
+        )
+        .unwrap();
+    assert_eq!(promoted.len(), 1);
+    assert!(
+        promoted[0].question_attention.is_none(),
+        "terminal items must not file fallback attentions"
+    );
+}
+
+#[test]
+fn engine_reason_churn_then_legacy_question_does_not_collide_with_pending_gatekeeper() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Lingering pending_gatekeeper collision");
+    let first = start_chore_execution(&db, &chore.id);
+    let q1 = sample_question("First question pending gatekeeper?");
+    submit_run_done_question(&db, &first, &chore.id, &q1, true, "churn-1");
+    db.record_worker_awaiting_operator_answer(&first, "blocked", &q1)
+        .unwrap()
+        .unwrap();
+    let ev1 = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    let oq1_id = ev1.operator_question_id.clone().unwrap();
+
+    // Engine churns status/blocked_reason back to active, leaving pending_gatekeeper lingering.
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "engine_retry",
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        "UPDATE tasks SET status = 'active', blocked_reason = NULL WHERE id = ?1",
+        [&chore.id],
+    )
+    .unwrap();
+    assert_eq!(
+        db.list_operator_questions(&chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::PendingGatekeeper
+    );
+
+    // A second execution files a legacy (flag-off) open question on the same item.
+    let second = start_chore_execution(&db, &chore.id);
+    let q2 = sample_question("Second legacy question after churn?");
+    submit_run_done_question(&db, &second, &chore.id, &q2, false, "churn-2");
+    db.record_worker_awaiting_operator_answer(&second, "blocked", &q2)
+        .unwrap()
+        .unwrap();
+
+    let questions = db.list_operator_questions(&chore.id).unwrap();
+    assert_eq!(questions.len(), 2);
+    let first_q = questions.iter().find(|q| q.question.id == oq1_id).unwrap();
+    assert_eq!(first_q.status, OperatorQuestionStatus::Withdrawn);
+    assert_eq!(first_q.withdrawn_reason.as_deref(), Some("superseded_by_newer_event"));
+    let second_q = questions.iter().find(|q| q.question.id != oq1_id).unwrap();
+    assert_eq!(second_q.status, OperatorQuestionStatus::Open);
+
+    // The lingering first question was preserved as an attention group rather than dropped.
+    let groups = db
+        .list_attention_groups(&chore.product_id, None, None, Some("question"), None)
+        .unwrap();
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.grouping_key == format!("worker_question|{first}|{oq1_id}")),
+        "lingering pending_gatekeeper question must be preserved as attention"
     );
 }
