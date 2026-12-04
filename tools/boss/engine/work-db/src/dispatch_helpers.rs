@@ -2013,6 +2013,10 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
             );
         }
 
+        if explicit_start && actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN {
+            let _ = crate::conflict_resume::record_human_conflict_churn_reset_on(pending, conn, &work_item_id)?;
+        }
+
         // Every call into this function represents a deliberate fresh
         // dispatch attempt (a kanban drag-to-Doing, `bossctl work start`, or
         // a recovery sweep giving a bounced row another shot). The ordinary

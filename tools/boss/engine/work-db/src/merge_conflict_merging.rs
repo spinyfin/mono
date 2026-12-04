@@ -25,6 +25,7 @@ pub fn human_reason(reason: &str) -> String {
         "manual_abandon" => "conflict resolution was stopped manually",
         SUPERSEDED_STALE_HEAD => "the branch changed during conflict resolution",
         "lockfile_regeneration_failed" => "couldn't regenerate the lockfile",
+        crate::CHURN_GUARD_REASON => "conflict resolution stopped after repeated attempts — needs a human",
         crate::REPEATED_DECLARED_BLOCKER_REASON => "conflict resolution hit the same blocker twice",
         _ => "conflict resolution didn't finish",
     }
@@ -341,7 +342,13 @@ pub(crate) fn stop(conn: &Connection, id: &str, reason: &str) -> Result<bool> {
                     THEN json_extract(merge_queue_detail, '$.refusal') END,
                     CASE WHEN json_valid(merge_queue_detail)
                     THEN json_extract(merge_queue_detail, '$.confirmation_request_id') END
-             FROM tasks WHERE id = ?1 AND merge_queue_state = 'resolving_conflicts'",
+             FROM tasks
+             WHERE id = ?1
+               AND (merge_queue_state = 'resolving_conflicts'
+                    OR (merge_queue_state IS NULL
+                        AND CASE WHEN json_valid(merge_queue_detail)
+                            THEN json_extract(merge_queue_detail, '$.source') = 'conflict_resolution'
+                            ELSE 0 END))",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -373,6 +380,24 @@ pub(crate) fn stop(conn: &Connection, id: &str, reason: &str) -> Result<bool> {
             params![id, DISARM_PENDING],
         )? > 0;
         trace_attempt_stopped(conn, id, reason, disarm_queued)?;
+    } else if reason != SUPERSEDED_STALE_HEAD && reason != "Waiting for required checks" {
+        // When a conflict attempt previously handed off to a revision, `stop`
+        // already cleared `merge_queue_state` to NULL with "Merge paused:
+        // Conflict resolution needs a revision". Refresh that paused detail
+        // when remediation subsequently stops (`churn_threshold_exceeded`,
+        // `repeated_declared_blocker`, or a terminal failure) so the card never
+        // keeps the stale "needs a revision" label after stopping.
+        conn.execute(
+            "UPDATE tasks
+                SET merge_queue_detail = ?3,
+                    blocked_detail = CASE WHEN status = 'blocked' THEN COALESCE(blocked_detail, ?2) ELSE blocked_detail END
+              WHERE id = ?1
+                AND merge_queue_state IS NULL
+                AND CASE WHEN json_valid(merge_queue_detail)
+                    THEN json_extract(merge_queue_detail, '$.source') = 'conflict_resolution'
+                    ELSE 0 END",
+            params![id, human, detail],
+        )?;
     }
     Ok(changed)
 }
@@ -541,7 +566,9 @@ fn resolving_revision_detail(existing: Option<&str>) -> String {
 /// A handed-off repair belongs to this active request only while its conflict
 /// revision is queued or running and the conflict has not cleared.
 /// Succeeded, failed or abandoned attempts, finished or blocked revisions,
-/// and attempts from earlier requests do not count.
+/// and attempts from earlier requests do not count. A newer failed or
+/// abandoned attempt on the same request also ends the handoff, except
+/// speculative predictions and CI merge-rebase events.
 fn has_handed_off_conflict_for_intent(conn: &Connection, task: &Task) -> bool {
     let Some(pr_url) = task.pr_url.as_deref() else {
         return false;
@@ -566,7 +593,7 @@ fn has_handed_off_conflict_for_intent(conn: &Connection, task: &Task) -> bool {
          WHERE a.work_item_id = ?1 AND a.pr_url = ?2
            AND a.revision_task_id IS NOT NULL AND a.revision_task_id != ''
            AND a.status IN ('pending', 'running')
-           AND rt.deleted_at IS NULL AND rt.status IN ('todo', 'active')
+           AND rt.deleted_at IS NULL AND rt.archived_at IS NULL AND rt.status IN ('todo', 'active')
            AND (?3 = 0
                 OR ?4 != 0
                 OR a.event_source = 'trunk_queue_eviction'
@@ -575,12 +602,22 @@ fn has_handed_off_conflict_for_intent(conn: &Connection, task: &Task) -> bool {
                             AND ti.status = 'active'
                             AND ti.last_trunk_state = 'boss:superseded_by_conflict')
                 OR i.last_dequeue_reason = 'merge_conflict')
+           AND NOT EXISTS (SELECT 1 FROM conflict_resolutions newer
+                            WHERE newer.work_item_id = a.work_item_id
+                              AND newer.pr_url = a.pr_url
+                              AND newer.id != a.id
+                              AND newer.status IN ('failed', 'abandoned')
+                              AND newer.event_source NOT IN ('speculative_predicted', ?5)
+                              AND newer.deferral_end_reason IS NULL
+                              AND (CAST(newer.created_at AS INTEGER) > CAST(a.created_at AS INTEGER)
+                                   OR (newer.created_at = a.created_at AND newer.rowid > a.rowid)))
            AND CAST(a.created_at AS INTEGER) >= CAST(i.created_at AS INTEGER))",
         params![
             task.id,
             pr_url,
             i32::from(pr_mergeable && !conflict_blocked),
             i32::from(has_github_conflict_eviction),
+            crate::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE
         ],
         |row| row.get(0),
     )

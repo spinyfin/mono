@@ -199,6 +199,7 @@ pub(crate) struct TrunkIntentSummary {
 pub(crate) struct MergeBlockingSignals {
     pub trunk_intent: Option<TrunkIntentSummary>,
     pub has_active_conflict_resolution: bool,
+    pub stopped_conflict_reason: Option<String>,
     pub has_github_ci_eviction: bool,
     pub has_github_conflict_eviction: bool,
 }
@@ -274,22 +275,101 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
     }
 
     // 2. Active conflict-resolution attempts (pending/running) whose revision
-    //    is not deleted or terminal/blocked.
+    //    is not deleted or terminal/blocked, and that have not been overtaken
+    //    by a newer terminal attempt on the same PR; plus stopped conflict
+    //    remediation (`failed` or non-superseded `abandoned`) on the latest
+    //    actionable attempt for the PR.
     let conflict_sql = format!(
-        "SELECT DISTINCT cr.work_item_id
+        "SELECT cr.work_item_id, cr.pr_url
          FROM conflict_resolutions cr
          LEFT JOIN tasks rt ON rt.id = cr.revision_task_id
          WHERE cr.work_item_id IN ({placeholders})
            AND cr.status IN ('pending', 'running')
-           AND (cr.revision_task_id IS NULL OR (rt.deleted_at IS NULL AND rt.status IN ('todo', 'active')))"
+           AND (cr.revision_task_id IS NULL
+                OR (rt.deleted_at IS NULL AND rt.archived_at IS NULL AND rt.status IN ('todo', 'active')))
+           AND NOT EXISTS (
+               SELECT 1 FROM conflict_resolutions newer
+                WHERE newer.work_item_id = cr.work_item_id
+                  AND newer.pr_url = cr.pr_url
+                  AND newer.id != cr.id
+                  AND newer.status IN ('succeeded', 'failed', 'abandoned')
+                  AND newer.event_source NOT IN ('speculative_predicted', 'ci_merge_rebase')
+                  AND newer.deferral_end_reason IS NULL
+                  AND (CAST(newer.created_at AS INTEGER) > CAST(cr.created_at AS INTEGER)
+                       OR (newer.created_at = cr.created_at AND newer.rowid > cr.rowid))
+           )"
     );
     let mut stmt = conn.prepare(&conflict_sql)?;
-    let resolving_ids: HashSet<String> =
-        collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| row.get::<_, String>(0))?)?
-            .into_iter()
-            .collect();
-    for id in resolving_ids {
-        result.entry(id).or_default().has_active_conflict_resolution = true;
+    let resolving_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?)?;
+    for (work_item_id, pr_url) in resolving_rows {
+        if pr_by_id.get(work_item_id.as_str()).copied() == Some(pr_url.as_str()) {
+            result.entry(work_item_id).or_default().has_active_conflict_resolution = true;
+        }
+    }
+
+    let stopped_sql = format!(
+        "SELECT cr.work_item_id, cr.pr_url, cr.status, cr.failure_reason,
+                EXISTS (
+                    SELECT 1 FROM tasks rt
+                     WHERE rt.parent_task_id = cr.work_item_id
+                       AND rt.kind = 'revision'
+                       AND rt.deleted_at IS NULL
+                       AND rt.archived_at IS NULL
+                       AND rt.status IN ('todo', 'active')
+                       AND (EXISTS (
+                                SELECT 1 FROM work_executions we
+                                 WHERE we.work_item_id = rt.id
+                                   AND we.kind = 'revision_implementation'
+                                   AND we.status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')
+                            )
+                            OR (rt.status = 'todo' AND rt.autostart != 0))
+                       AND (CAST(rt.created_at AS INTEGER) >= CAST(cr.created_at AS INTEGER)
+                            OR CAST(rt.updated_at AS INTEGER) >= CAST(cr.created_at AS INTEGER))
+                )
+           FROM conflict_resolutions cr
+          WHERE cr.work_item_id IN ({placeholders})
+            AND cr.event_source NOT IN ('speculative_predicted', 'ci_merge_rebase')
+            AND cr.status NOT IN ('deferred', 'superseded')
+            AND cr.deferral_end_reason IS NULL
+          ORDER BY CAST(cr.created_at AS INTEGER) DESC, cr.rowid DESC"
+    );
+    let mut stmt = conn.prepare(&stopped_sql)?;
+    let stopped_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, bool>(4)?,
+        ))
+    })?)?;
+    let mut seen_latest_conflict: HashSet<String> = HashSet::new();
+    for (work_item_id, pr_url, status, failure_reason, has_newer_revision) in stopped_rows {
+        if pr_by_id.get(work_item_id.as_str()).copied() != Some(pr_url.as_str()) {
+            continue;
+        }
+        if !seen_latest_conflict.insert(work_item_id.clone()) {
+            continue;
+        }
+        let is_stopped = status == "failed"
+            || (status == "abandoned"
+                && !matches!(
+                    failure_reason.as_deref(),
+                    Some(
+                        crate::merge_conflict_merging::SUPERSEDED_STALE_HEAD
+                            | "superseded_by_newer_attempt"
+                            | "superseded_human_resume"
+                            | "retry_abandoned_still_conflicting"
+                    )
+                ));
+        if is_stopped && !has_newer_revision {
+            let entry = result.entry(work_item_id).or_default();
+            if !entry.has_active_conflict_resolution {
+                entry.stopped_conflict_reason = Some(failure_reason.unwrap_or_default());
+            }
+        }
     }
 
     // 3. GitHub merge-queue dequeue cause, stored on the task independently of
@@ -373,6 +453,7 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     let trunk_intent = signals.and_then(|s| s.trunk_intent.as_ref());
     let has_active_trunk_intent = trunk_intent.is_some_and(|i| i.status == "active");
     let has_active_conflict_resolution = signals.is_some_and(|s| s.has_active_conflict_resolution);
+    let stopped_conflict_reason = signals.and_then(|s| s.stopped_conflict_reason.as_deref());
     let has_github_ci_eviction = signals.is_some_and(|s| s.has_github_ci_eviction);
     let has_github_conflict_eviction = signals.is_some_and(|s| s.has_github_conflict_eviction);
 
@@ -389,11 +470,17 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
         .as_deref()
         .is_some_and(|state| state != RESOLVING_MERGE_CONFLICT);
 
-    // 1. Boss is already resolving the conflict (running or queued).
+    // 1. Boss is already resolving the conflict (running or queued). Never
+    //    claim "Resolving conflict" when automatic conflict resolution has
+    //    already stopped (`failed` or non-superseded `abandoned`) without a
+    //    newer active conflict revision.
     let is_resolving_conflict = task.merge_queue_state.as_deref() == Some(RESOLVING_MERGE_CONFLICT)
         || (has_active_conflict_resolution
             && (is_pr_conflicting || is_conflict_blocked || is_trunk_conflict || has_github_conflict_eviction))
-        || (is_conflict_blocked && task.has_in_progress_revision && !task.in_revision_blocked_only);
+        || (is_conflict_blocked
+            && stopped_conflict_reason.is_none()
+            && task.has_in_progress_revision
+            && !task.in_revision_blocked_only);
     if is_resolving_conflict {
         return Some(resolving_conflict());
     }
@@ -483,6 +570,9 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     //    stay independent (`classify_review_section`).
     let merge_requested = task.merge_intent.as_ref().is_some_and(|i| i.is_active()) || has_active_trunk_intent;
     if is_pr_conflicting || is_conflict_blocked {
+        if stopped_conflict_reason.is_some() {
+            return Some(stopped_conflict(task));
+        }
         if is_pr_conflicting && task.conflict_resolution_deferred && !merge_requested && !is_conflict_blocked {
             return Some(deferred_conflict());
         }
@@ -490,6 +580,24 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     }
 
     None
+}
+
+fn stopped_conflict(task: &Task) -> MergeBlockingState {
+    let tooltip = task
+        .blocked_detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            "Automatic conflict resolution stopped after repeated attempts and needs a human.".to_owned()
+        });
+    MergeBlockingState {
+        kind: MERGE_BLOCKING_KIND_CONFLICT.to_owned(),
+        badge_label: "Conflict — needs a human".to_owned(),
+        status_line: "Automatic conflict resolution stopped — needs a human".to_owned(),
+        tooltip,
+    }
 }
 
 fn resolving_conflict() -> MergeBlockingState {

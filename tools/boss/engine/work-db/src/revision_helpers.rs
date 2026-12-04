@@ -493,6 +493,11 @@ pub(crate) fn attach_revision_projections(mut tasks: Vec<Task>, chores: &[Task])
 /// by [`crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag`]
 /// using structured CI-fix intent and target head/attempt matching.
 pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut [Task]) {
+    for item in tasks.iter_mut().chain(chores.iter_mut()) {
+        item.has_in_progress_revision = false;
+        item.in_revision_blocked_only = false;
+    }
+
     // Build a compact lookup: id → (kind, parent_task_id) for chain walking.
     let mut lookup: std::collections::HashMap<String, (TaskKind, Option<String>)> = std::collections::HashMap::new();
     for t in tasks.iter().chain(chores.iter()) {
@@ -520,6 +525,9 @@ pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut 
     let mut open_roots: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     for t in tasks.iter() {
         if t.kind == TaskKind::Revision
+            && t.deleted_at.is_none()
+            && t.archived_at.is_none()
+            && t.archived_by.is_none()
             && t.status.can_still_change_pr()
             && let Some(root_id) = walk_to_root(&t.id, &lookup)
         {

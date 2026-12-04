@@ -2924,6 +2924,23 @@ impl WorkDb {
         let linked =
             crate::question_dedup::apply_answer_to_linked_items_in_tx(self, &mut pending, &tx, &question, &linked_ctx)?;
         effect.merge(linked);
+        crate::conflict_resume::apply_post_answer_resume_in_tx(
+            &mut pending,
+            &tx,
+            crate::conflict_resume::PostAnswerResumeInput::builder()
+                .work_item_id(&question.work_item_id)
+                .question(&question.question)
+                .proposal_id(&canonical_proposal_id)
+                .chosen(&answer)
+                .maybe_disposition(disposition)
+                .pr_checker(pr_checker)
+                .actor(actor)
+                .maybe_provenance(provenance)
+                .now(&now)
+                .suppress_start(suppress_start)
+                .build(),
+            &mut effect,
+        )?;
         if disposition != Some(boss_protocol::ChoiceDisposition::Archive) && !queued_behind.is_empty() {
             crate::gatekeeper::restore_and_promote_queued_questions_in_tx(
                 &tx,
