@@ -147,6 +147,7 @@ impl CredentialRedactor {
                 }
             }
             CoordinatorChatItemKind::TurnBoundary(boundary) => {
+                boundary.origin_detail = self.redact_opt_str(boundary.origin_detail.take());
                 boundary.error = self.redact_opt_str(boundary.error.take());
                 boundary.stop_reason = self.redact_opt_str(boundary.stop_reason.take());
             }

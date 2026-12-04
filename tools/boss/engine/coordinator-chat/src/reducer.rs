@@ -140,6 +140,15 @@ pub(crate) struct PendingClientRequest {
     pub(crate) detail: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingBackgroundLaunch {
+    pub(crate) tool_call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TurnOriginTracker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,7 +156,11 @@ pub(crate) struct TurnOriginTracker {
     #[serde(default)]
     pub(crate) current_turn_origin_from_intent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) current_turn_origin_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_turn_boundary_idx: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pending_background_launches: Vec<PendingBackgroundLaunch>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -499,6 +512,7 @@ impl ConversationReducer {
                     // it, so the queue must stay busy until its response.
                     self.queue_state.queue.on_wire_prompt_unbound(id);
                     self.wire.turns.current_turn_origin = None;
+                    self.wire.turns.current_turn_origin_detail = None;
                     self.wire.turns.current_turn_origin_from_intent = false;
                 }
                 self.recompute_phase();
@@ -970,6 +984,12 @@ impl ConversationReducer {
                     self.queue_state.queue.on_agent_turn_started(task_id);
                     self.wire.turns.last_turn_boundary_idx = None;
                     self.wire.turns.current_turn_origin = None;
+                    self.wire.turns.current_turn_origin_detail = raw_update
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|desc| !desc.is_empty())
+                        .map(|desc| serde_json::json!({ "description": self.redact_and_bound(desc) }).to_string());
                     self.wire.turns.current_turn_origin_from_intent = false;
                     self.recompute_phase();
                 }
@@ -1186,6 +1206,7 @@ impl ConversationReducer {
             ),
         });
         self.items.indices.tool.insert(tool_call_id, idx);
+        self.track_background_agent_launch(idx, call.raw_input.as_ref(), meta);
         delta.upserted_item_ids.push(item_id);
     }
 
@@ -1292,6 +1313,7 @@ impl ConversationReducer {
                 item.updated_seq = record.seq;
                 delta.upserted_item_ids.push(item.id.clone());
             }
+            self.track_background_agent_launch(idx, update.fields.raw_input.as_ref(), meta);
             return;
         }
 
@@ -1380,6 +1402,7 @@ impl ConversationReducer {
             ),
         });
         self.items.indices.tool.insert(tool_call_id, idx);
+        self.track_background_agent_launch(idx, update.fields.raw_input.as_ref(), meta);
         delta.upserted_item_ids.push(item_id);
     }
 
@@ -1408,20 +1431,40 @@ impl ConversationReducer {
         };
         self.state.usage = Some(summary.clone());
 
-        if let Some(origin_kind) = meta.pointer("/_claude~1origin/kind").and_then(Value::as_str) {
+        if let Some(source) = meta.get("_claude/origin") {
+            let origin_kind = source.get("kind").and_then(Value::as_str).unwrap_or("unknown");
             let origin = map_turn_origin(origin_kind);
+            let mut sanitized = self.sanitize_origin_value(source);
+            if origin == CoordinatorChatTurnOrigin::Unknown {
+                tracing::warn!(origin_kind = %self.redactor.redact_str(origin_kind), "Unrecognized coordinator turn source");
+            }
             if self.has_active_turn() {
                 if !self.wire.turns.current_turn_origin_from_intent {
+                    if origin == CoordinatorChatTurnOrigin::TaskNotification {
+                        self.correlate_background_launch(&mut sanitized);
+                    }
                     self.wire.turns.current_turn_origin = Some(origin);
+                    let merged = merge_origin_detail(self.wire.turns.current_turn_origin_detail.as_deref(), &sanitized);
+                    self.wire.turns.current_turn_origin_detail = Some(merged);
                 }
             } else if let Some(idx) = self.wire.turns.last_turn_boundary_idx
-                && let Some(item) = self.items.items.get_mut(idx)
-                && let CoordinatorChatItemKind::TurnBoundary(boundary) = &mut item.kind
-                && boundary.origin.is_none()
+                && matches!(
+                    self.items.items.get(idx).map(|item| &item.kind),
+                    Some(CoordinatorChatItemKind::TurnBoundary(boundary)) if boundary.origin.is_none()
+                )
             {
-                boundary.origin = Some(origin);
-                item.updated_seq = record.seq;
-                delta.upserted_item_ids.push(item.id.clone());
+                if origin == CoordinatorChatTurnOrigin::TaskNotification {
+                    self.correlate_background_launch(&mut sanitized);
+                }
+                if let Some(item) = self.items.items.get_mut(idx)
+                    && let CoordinatorChatItemKind::TurnBoundary(boundary) = &mut item.kind
+                {
+                    boundary.origin = Some(origin);
+                    let merged = merge_origin_detail(boundary.origin_detail.as_deref(), &sanitized);
+                    boundary.origin_detail = Some(merged);
+                    item.updated_seq = record.seq;
+                    delta.upserted_item_ids.push(item.id.clone());
+                }
             }
         }
 
@@ -1474,6 +1517,7 @@ impl ConversationReducer {
         error: Option<String>,
         delta: &mut ReduceDelta,
     ) {
+        let origin_detail = self.wire.turns.current_turn_origin_detail.take();
         let item_id = format!("turn-{}", record.seq);
         let idx = self.insert_item(CoordinatorChatItem {
             id: item_id.clone(),
@@ -1482,6 +1526,7 @@ impl ConversationReducer {
             ts_ms: record.ts_ms,
             kind: CoordinatorChatItemKind::TurnBoundary(CoordinatorChatTurnBoundaryItem {
                 agent_initiated,
+                origin_detail,
                 origin,
                 stop_reason: self.redactor.redact_opt_str(stop_reason),
                 error: self.redactor.redact_opt_str(error),
@@ -1560,6 +1605,22 @@ impl ConversationReducer {
     fn redact_and_bound(&self, text: &str) -> String {
         let redacted = self.redactor.redact_str(text);
         bound_text(&redacted, self.items.tool_text_limit)
+    }
+
+    /// Recursively redacts and bounds every string field in a JSON origin
+    /// payload BEFORE serialization so JSON-escaped credentials cannot bypass
+    /// redaction and oversized bodies stay bounded.
+    fn sanitize_origin_value(&self, value: &Value) -> Value {
+        match value {
+            Value::String(s) => Value::String(self.redact_and_bound(s)),
+            Value::Array(items) => Value::Array(items.iter().map(|v| self.sanitize_origin_value(v)).collect()),
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(k, v)| (self.redactor.redact_str(k), self.sanitize_origin_value(v)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
     }
 
     /// Captures a versioned snapshot of the reducer's full state at the
@@ -1942,6 +2003,26 @@ fn map_turn_origin(raw: &str) -> CoordinatorChatTurnOrigin {
         "task-notification" | "task_notification" => CoordinatorChatTurnOrigin::TaskNotification,
         _ => CoordinatorChatTurnOrigin::Unknown,
     }
+}
+
+/// Merges a sanitized `_claude/origin` payload into any task-start detail
+/// already captured for the turn (such as `async_task_spawned.description`),
+/// keeping existing non-empty fields when the late metadata omits them.
+fn merge_origin_detail(existing: Option<&str>, incoming: &Value) -> String {
+    let Some(incoming_obj) = incoming.as_object() else {
+        return incoming.to_string();
+    };
+    let mut merged = existing
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|val| val.as_object().cloned())
+        .unwrap_or_default();
+    for (key, value) in incoming_obj {
+        let is_empty_str = value.as_str().is_some_and(|s| s.trim().is_empty());
+        if !(is_empty_str && merged.contains_key(key)) {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(merged).to_string()
 }
 
 fn is_auto_mode_denial(non_execution_kind: Option<&str>) -> bool {

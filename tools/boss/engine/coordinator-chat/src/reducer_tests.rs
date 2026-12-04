@@ -671,6 +671,9 @@ fn peer_origin_and_thought_chunks_and_invalid_records_are_handled() {
         .expect("turn boundary must exist");
     assert!(boundary.agent_initiated);
     assert_eq!(boundary.origin, Some(CoordinatorChatTurnOrigin::Peer));
+    let detail: serde_json::Value = serde_json::from_str(boundary.origin_detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["name"], "other-session");
+    assert_eq!(detail["body"], "ping");
 }
 
 fn update_record(seq: u64, update: serde_json::Value) -> WireRecord {
@@ -2958,3 +2961,6 @@ mod restart_and_snapshot_tests {
         assert!(output.unwrap().len() < long_output.len(), "tool output must be bounded");
     }
 }
+
+#[path = "reducer_source_tests.rs"]
+mod source_tests;

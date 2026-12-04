@@ -1129,7 +1129,8 @@ extension EngineClient {
                 agentInitiated: payload["agent_initiated"] as? Bool ?? false,
                 error: payload["error"] as? String,
                 origin: origin,
-                stopReason: payload["stop_reason"] as? String
+                stopReason: payload["stop_reason"] as? String,
+                originDetail: payload["origin_detail"] as? String
             ))
         case "notice":
             guard let text = payload["text"] as? String else { return nil }

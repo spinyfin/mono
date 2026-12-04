@@ -11,9 +11,9 @@ import Textual
 struct CoordinatorChatItemRow: View, @MainActor Equatable {
     let item: CoordinatorChatItem
     var agentItems: [CoordinatorChatItem] = []
+    var peerAgent: CoordinatorChatAgentItem? = nil
     var coordinatorIsWaiting = false
     var generation: String? = nil
-    let isPeerAttributedTurn: Bool
     /// This app's in-flight or failed answer to the item's permission request.
     var permissionAnswer: CoordinatorChatPermissionAnswerState?
     /// Whether an answer could reach the engine right now.
@@ -25,9 +25,9 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         guard lhs.item == rhs.item
             && lhs.agentItems == rhs.agentItems
+            && lhs.peerAgent == rhs.peerAgent
             && lhs.coordinatorIsWaiting == rhs.coordinatorIsWaiting
             && lhs.generation == rhs.generation
-            && lhs.isPeerAttributedTurn == rhs.isPeerAttributedTurn
             && lhs.permissionAnswer == rhs.permissionAnswer
         else { return false }
         if case .permissionRequest = lhs.item.kind {
@@ -41,8 +41,8 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
         case let .message(message):
             CoordinatorChatMessageCard(
                 message: message,
-                generation: generation,
-                isPeerAttributedTurn: isPeerAttributedTurn
+                peerAgent: peerAgent,
+                generation: generation
             )
         case let .turnBoundary(boundary):
             CoordinatorChatTurnBoundaryView(boundary: boundary)
@@ -83,8 +83,8 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
 
 private struct CoordinatorChatMessageCard: View {
     let message: CoordinatorChatMessageItem
+    var peerAgent: CoordinatorChatAgentItem? = nil
     var generation: String? = nil
-    let isPeerAttributedTurn: Bool
 
     var body: some View {
         switch message.role {
@@ -111,9 +111,6 @@ private struct CoordinatorChatMessageCard: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     roleHeader(label: "Coordinator", icon: "sparkles", tint: .secondary)
-                    if isPeerAttributedTurn {
-                        peerBadge("Peer turn")
-                    }
                 }
                 CoordinatorChatMarkdownBlockView(
                     markdown: CoordinatorChatLinks.linkify(message.text)
@@ -139,20 +136,9 @@ private struct CoordinatorChatMessageCard: View {
             )
 
         case .peer:
-            let label = message.sender.flatMap { $0.isEmpty ? nil : "Peer · \($0)" } ?? "Peer"
-            VStack(alignment: .leading, spacing: 6) {
-                roleHeader(label: label, icon: "person.2.fill", tint: .indigo)
-                CoordinatorChatMarkdownBlockView(markdown: message.text)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.indigo.opacity(0.08))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.indigo.opacity(0.24), lineWidth: 1)
+            CoordinatorChatTurnSourceView(
+                source: CoordinatorChatTurnSource(peerMessage: message, agent: peerAgent),
+                hasResponse: false
             )
 
         case .unknown:
@@ -185,22 +171,6 @@ private struct CoordinatorChatMessageCard: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(tint)
         }
-    }
-
-    private func peerBadge(_ text: String) -> some View {
-        HStack(spacing: 3) {
-            Image(systemName: "person.2.fill")
-                .font(.system(size: 9, weight: .semibold))
-            Text(text)
-                .font(.caption2.weight(.medium))
-        }
-        .foregroundStyle(.indigo)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(
-            Capsule(style: .continuous)
-                .fill(Color.indigo.opacity(0.12))
-        )
     }
 }
 
@@ -274,7 +244,7 @@ private struct CoordinatorChatTurnBoundaryView: View {
         var parts: [String] = []
         switch boundary.origin {
         case .peer:
-            parts.append("Peer turn")
+            parts.append("Message from another agent")
         case .taskNotification:
             parts.append("Background task")
         case .engine:
@@ -294,28 +264,27 @@ private struct CoordinatorChatTurnBoundaryView: View {
         return parts.joined(separator: " · ")
     }
 
-    private var isPeer: Bool {
-        boundary.origin == .peer
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                VStack { Divider() }
-                HStack(spacing: 4) {
-                    if isPeer {
-                        Image(systemName: "person.2.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    Text(label)
-                        .font(.caption2.weight(isPeer ? .semibold : .regular))
+            if CoordinatorChatTurnSource.isExternal(boundary) {
+                CoordinatorChatTurnSourceView(source: CoordinatorChatTurnSource(boundary: boundary),
+                    hasResponse: boundary.sourceHasResponse)
+            } else {
+                HStack(spacing: 8) {
+                    VStack { Divider() }
+                    Text(label).font(.caption2).foregroundStyle(.secondary).fixedSize()
+                    VStack { Divider() }
                 }
-                .foregroundStyle(isPeer ? AnyShapeStyle(Color.indigo) : AnyShapeStyle(.secondary))
-                .fixedSize()
-                VStack { Divider() }
+            }
+            if CoordinatorChatTurnSource.isExternal(boundary),
+               let stop = boundary.stopReason, !stop.isEmpty,
+               stop != "end_turn", stop != "completed" {
+                Text("Coordinator: \(stop.replacingOccurrences(of: "_", with: " "))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
             if let error = boundary.error, !error.isEmpty {
-                Text(error)
+                Text(CoordinatorChatTurnSource.isExternal(boundary) ? "Coordinator error: \(error)" : error)
                     .font(.caption)
                     .foregroundStyle(.red)
                     .frame(maxWidth: .infinity, alignment: .leading)

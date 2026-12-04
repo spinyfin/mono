@@ -402,7 +402,7 @@ final class CoordinatorChatModelTests: XCTestCase {
     }
 
     @MainActor
-    func testPeerTurnLabelAppliesOnlyAfterTurnBoundaryOriginArrives() {
+    func testTurnSourceUpdatesWhenDelayedOriginArrives() {
         let model = CoordinatorChatModel()
 
         // Agent-initiated turn streams and finishes its coordinator message before
@@ -426,7 +426,7 @@ final class CoordinatorChatModelTests: XCTestCase {
                 ))
             ))
         ))
-        XCTAssertTrue(model.peerTurnMessageIDs.isEmpty, "peer label must wait until origin arrives")
+        XCTAssertEqual(model.transcriptItems.map(\.id), ["turn-12", "msg-10"])
 
         // Usage update mutates the closing TurnBoundary in place with origin = .peer.
         model.apply(CoordinatorChatTopicEvent(
@@ -440,11 +440,17 @@ final class CoordinatorChatModelTests: XCTestCase {
                     agentInitiated: true,
                     error: nil,
                     origin: .peer,
-                    stopReason: "completed"
+                    stopReason: "completed",
+                    originDetail: #"{"kind":"peer","name":"Build check","body":"Ready"}"#
                 ))
             ))
         ))
-        XCTAssertEqual(model.peerTurnMessageIDs, ["msg-10"])
+        XCTAssertEqual(model.transcriptItems.map(\.id), ["turn-12", "msg-10"])
+        if case let .turnBoundary(boundary) = model.transcriptItems[0].kind {
+            XCTAssertEqual(CoordinatorChatTurnSource(boundary: boundary).label, "Message from Build check")
+        } else {
+            XCTFail("Source must remain above the response")
+        }
     }
 
     @MainActor

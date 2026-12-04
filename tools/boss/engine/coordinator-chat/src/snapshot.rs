@@ -33,7 +33,9 @@ use boss_agent_host::journal::scan_jsonl;
 ///
 /// Bump this whenever the serialized shape or semantics of [`ReducerSnapshot`]
 /// changes so older snapshots cleanly fall back to full replay.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 5;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 6;
+// Version 6 retains inbound source metadata. Replay older projections to recover
+// sender names and report contents that were previously discarded.
 // Version 5 retains API retry status. Replay older projections so retry
 // metadata is reduced as transient state instead of assistant prose.
 // Version 4 retains native launch modes and the adapter capability. Replay
