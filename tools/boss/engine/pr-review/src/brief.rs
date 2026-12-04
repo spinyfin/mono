@@ -475,7 +475,10 @@ fn render_rejected_findings(findings: &[RejectedFindingContext]) -> String {
         )
     };
     let mut out = String::new();
-    let resolved: Vec<_> = findings.iter().filter(|f| f.scope_disposition).collect();
+    let resolved: Vec<_> = findings
+        .iter()
+        .filter(|f| f.scope_disposition && !f.overturned)
+        .collect();
     if !resolved.is_empty() {
         out.push_str(
             "**Findings satisfied by a recorded scope disposition** (an earlier review round raised these \
@@ -515,10 +518,7 @@ fn render_rejected_findings(findings: &[RejectedFindingContext]) -> String {
         }
         out.push('\n');
     }
-    let overturned: Vec<_> = findings
-        .iter()
-        .filter(|f| f.overturned && !f.scope_disposition)
-        .collect();
+    let overturned: Vec<_> = findings.iter().filter(|f| f.overturned).collect();
     if !overturned.is_empty() {
         out.push_str(
             "**Rejections the repo owner overturned** (the worker's rejection was reviewed and the \
@@ -754,6 +754,22 @@ mod tests {
 
         let none = render_brief_packet_block(&ReviewBriefPacket::from_task("Task", "Brief."));
         assert!(!none.contains("rejected with evidence"), "{none}");
+    }
+
+    #[test]
+    fn rejected_scope_disposition_is_not_presented_as_satisfied() {
+        let finding = RejectedFindingContext::builder()
+            .finding_id("C2")
+            .severity("medium")
+            .disposition("scope_disposition")
+            .evidence("src/parser.rs:42 is handled separately")
+            .scope_disposition(true)
+            .overturned(true)
+            .build();
+        let block = render_rejected_findings(&[finding]);
+        assert!(!block.contains("satisfied by a recorded scope disposition"), "{block}");
+        assert!(block.contains("`C2`"), "{block}");
+        assert!(block.contains("overturned"), "{block}");
     }
 
     #[test]

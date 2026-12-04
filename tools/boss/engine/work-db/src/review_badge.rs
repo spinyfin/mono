@@ -753,6 +753,24 @@ pub(super) fn current_head_gate_outcome(conn: &Connection, owner_id: &str) -> Re
     Ok(conn.query_row(&sql, [owner_id], |row| row.get(0)).optional()?)
 }
 
+/// Legacy owners with no observed head can recover their newest revision;
+/// observed heads can recover only the findings revision of their current verdict.
+pub(super) fn current_head_has_findings_revision(conn: &Connection, owner: &str, revision: &str) -> Result<bool> {
+    let family = review_family_cte("?1", ReviewKey::Owner);
+    let verdict = current_head_verdict_id_sql();
+    Ok(conn.query_row(
+        &format!(
+            "{family}
+        SELECT NULLIF(root.pr_head_sha, '') IS NULL OR EXISTS(
+            SELECT 1 FROM pr_review_verdicts v WHERE v.id = {verdict}
+              AND v.revision_task_id = ?2)
+        FROM tasks root WHERE root.id = ?1"
+        ),
+        params![owner, revision],
+        |r| r.get(0),
+    )?)
+}
+
 /// The gate outcome of the verdict that settles `owner_id` at `head_sha`,
 /// the same way [`current_head_gate_outcome`] settles the observed head.
 pub(super) fn gate_outcome_at_head(conn: &Connection, owner_id: &str, head_sha: &str) -> Result<Option<String>> {

@@ -231,6 +231,11 @@ pub(super) fn apply_finding_disposition(
 
     if payload.disposition.is_rejection() {
         super::finding_confirmation::evaluate_trigger(tx, &task.id, parsed_findings.len(), &matched.severity)?;
+    } else {
+        tx.execute(
+            "UPDATE pr_review_finding_dispositions SET triggered_confirmation = 1 WHERE id = ?1",
+            [&id],
+        )?;
     }
 
     Ok(ApplyDecision::Applied(ApplyOutcome {
@@ -571,6 +576,6 @@ pub(crate) mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].disposition, FindingDisposition::ScopeDisposition);
         assert_eq!(rows[0].evidence, evidence);
-        assert!(!rows[0].triggered_confirmation);
+        assert!(rows[0].triggered_confirmation);
     }
 }

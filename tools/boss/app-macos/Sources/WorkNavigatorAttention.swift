@@ -130,6 +130,8 @@ struct WorkNavigatorAttention: View {
         switch reason {
         case "ci_failure_exhausted":
             return WorkBlockedBadge.label(forReason: reason)
+        case "human_review":
+            return "Review decision"
         case "deliberate_park":
             return "Waiting on you"
         case "recovery_attention":

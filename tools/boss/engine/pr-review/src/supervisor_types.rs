@@ -146,8 +146,8 @@ pub struct ConsolidatedFinding {
     /// Set to `scope_disposition` when this finding is satisfied by the PR
     /// worker recording an explicit scope disposition instead of a code change
     /// (e.g. a deferred-scope finding whose work an earlier PR already
-    /// landed). The worker's matching disposition then resolves the finding
-    /// without the repo owner's confirmation. Omit for every finding that
+    /// landed). The worker's matching disposition resolves the finding once
+    /// the repo owner confirms the scope. Omit for every finding that
     /// needs a code change. Requires [`Self::resolution_rationale`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_resolution: Option<ReviewFindingResolution>,

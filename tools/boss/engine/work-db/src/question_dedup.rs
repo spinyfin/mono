@@ -907,6 +907,24 @@ pub(super) fn apply_item_answer_in_tx(
                 attribution,
             )?;
         }
+        (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
+            if proposal_id == crate::finding_confirmation::RECOVERED_REVIEW_PROPOSAL
+                && crate::finding_confirmation::is_confirm_answer(value) =>
+        {
+            let block = choice_block(&question.question, value, &timestamp);
+            crate::task_status_audit::execute(
+                tx,
+                "finding_confirmation",
+                ctx.actor,
+                "UPDATE tasks SET status = 'in_review', blocked_reason = NULL, blocked_detail = NULL,
+                 description = description || ?2, updated_at = ?3, last_status_actor = ?4 WHERE id = ?1",
+                params![task.id, format!("\n\n{block}"), ctx.now, ctx.actor],
+            )?;
+            stage_task_board_change(pending, tx, &task.id)?;
+            let root = chain_helpers::chain_root(tx, &task.id)?;
+            stage_task_board_change(pending, tx, &root)?;
+            effect.touched_work_item_ids.push(task.id.clone());
+        }
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. }) => {
             let block = choice_block(&question.question, value, &timestamp);
             let restart = restart_after_answer_from(

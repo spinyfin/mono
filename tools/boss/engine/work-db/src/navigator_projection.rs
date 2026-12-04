@@ -219,6 +219,7 @@ struct LiveExecution {
 
 #[derive(Default)]
 struct Inputs {
+    cycle_decisions: HashSet<String>,
     live: HashMap<String, Vec<LiveExecution>>,
     /// Open typed question and follow-up groups by the task they are
     /// associated with: `(group id, state, created_at)`.
@@ -304,6 +305,10 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
          WHERE kind IN ('question', 'followup') AND state IN ('open', 'partially_answered')
            AND (association_task_id IN (SELECT value FROM json_each(?1))
                 OR (source_kind = 'task_transcript' AND source_task_id IN (SELECT value FROM json_each(?1))))
+         UNION ALL
+         SELECT work_item_id, id, 'cycle_decision', created_at FROM work_attention_items
+         WHERE work_item_id IN (SELECT value FROM json_each(?1))
+           AND kind = 'pr_review_cycle_bound' AND status = 'open'
          ORDER BY created_at ASC, id ASC",
     )?;
     let rows = stmt.query_map([&questions_for], |row| {
@@ -316,6 +321,10 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
     })?;
     for row in rows {
         let (task_id, id, state, created_at) = row?;
+        if state == "cycle_decision" {
+            inputs.cycle_decisions.insert(task_id);
+            continue;
+        }
         let state = if state == "open" {
             nav::AttentionState::Open
         } else {
@@ -381,6 +390,8 @@ fn project(
             _ => None,
         };
         let reason = wire_reason(&projection.placement.reason);
+        let label =
+            question_reason_label(family, &projection.actions, &reason).unwrap_or_else(|| reason_label(&reason));
         projections.insert(
             root_id.clone(),
             NavigatorProjection {
@@ -401,7 +412,7 @@ fn project(
                                 .collect(),
                         )
                         .default_detail(wire_detail(projection.placement.detail))
-                        .reason_label(reason_label(&reason))
+                        .reason_label(label)
                         .reason(reason)
                         .revisions(revision_summary(family))
                         .section(wire_section(projection.placement.section))
@@ -623,7 +634,13 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
             .and_then(|runtime| runtime.dispatch_wait_since.as_deref())
             .map_or_else(|| epoch(&task.updated_at), epoch)
     };
-    if let Some(reason) = runtime.and_then(|runtime| intervention_reason(runtime.dispatch_wait_reason.as_deref())) {
+    if let Some(reason) = runtime.and_then(|runtime| {
+        intervention_reason(
+            task,
+            runtime.dispatch_wait_reason.as_deref(),
+            inputs.cycle_decisions.contains(&task.id),
+        )
+    }) {
         attentions.push(nav::Attention {
             id: format!("intervention:{}:{reason}", task.id),
             kind: nav::HumanAction::Intervention,
@@ -642,8 +659,20 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
     attentions
 }
 
-fn intervention_reason(reason: Option<&str>) -> Option<&'static str> {
+fn intervention_reason(task: &Task, reason: Option<&str>, cycle_decision: bool) -> Option<&'static str> {
     match reason? {
+        // Plain review requirements keep the Review action or their existing wait.
+        // A cycle decision needs an intervention only when Review is unavailable.
+        DISPATCH_WAIT_REASON_HUMAN_REVIEW
+            if task.review_required_state.as_deref() == Some("changes_requested")
+                || task.ai_review_state.as_deref() == Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS)
+                || (cycle_decision
+                    && (task.review_section != Some(ReviewSection::Ready)
+                        || task.conflict_resolution_deferred
+                        || task.pr_mergeable_state.as_deref() == Some("conflicting"))) =>
+        {
+            Some(DISPATCH_WAIT_REASON_HUMAN_REVIEW)
+        }
         DISPATCH_WAIT_REASON_DELIBERATE_PARK => Some(DISPATCH_WAIT_REASON_DELIBERATE_PARK),
         DISPATCH_WAIT_REASON_RECOVERY_ATTENTION => Some(DISPATCH_WAIT_REASON_RECOVERY_ATTENTION),
         DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED => Some(DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED),
@@ -1085,6 +1114,50 @@ fn wire_reason(reason: &nav::Reason) -> boss_protocol::NavigatorReason {
     }
 }
 
+/// Name the decision on the row itself; opening Attention uses the same
+/// action id to show the question, evidence and answer buttons.
+fn question_reason_label(
+    family: &FamilyCards<'_>,
+    actions: &[nav::Action],
+    reason: &boss_protocol::NavigatorReason,
+) -> Option<String> {
+    if matches!(
+        reason,
+        boss_protocol::NavigatorReason::Human {
+            action: boss_protocol::NavigatorHumanAction::Intervention
+        }
+    ) && actions.iter().any(|action| {
+        matches!(action,
+        nav::Action::Attention { attention_id, .. } if attention_id.ends_with(":human_review"))
+    }) {
+        return Some("Review decision".into());
+    }
+    if !matches!(
+        reason,
+        boss_protocol::NavigatorReason::Human {
+            action: boss_protocol::NavigatorHumanAction::Question
+        }
+    ) {
+        return None;
+    }
+    actions.iter().find_map(|action| {
+        let nav::Action::Attention {
+            task_id,
+            attention_id,
+            kind: nav::HumanAction::Question,
+        } = action
+        else {
+            return None;
+        };
+        std::iter::once(family.root)
+            .chain(family.revisions.iter().copied())
+            .find(|task| &task.id == task_id)
+            .and_then(|task| task.operator_question.as_ref())
+            .filter(|question| &question.id == attention_id)
+            .map(|question| question.text.clone())
+    })
+}
+
 fn reason_label(reason: &boss_protocol::NavigatorReason) -> String {
     match reason {
         boss_protocol::NavigatorReason::Merged { .. } => "Merged".to_owned(),
@@ -1137,6 +1210,25 @@ fn encode_sort_key(key: &nav::SortKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_required_review_is_not_an_intervention_during_admission() {
+        let (db, id, _, _) = crate::finding_dispositions::tests::fixture_with_revision("plain-review-wait");
+        let mut task = query_task(&db.connect().unwrap(), &id).unwrap().unwrap();
+        task.review_required_state = Some("required".into());
+        task.ai_review_state = None;
+        for section in [ReviewSection::Ready, ReviewSection::Pending] {
+            task.review_section = Some(section);
+            assert_eq!(
+                intervention_reason(&task, Some(DISPATCH_WAIT_REASON_HUMAN_REVIEW), false),
+                None
+            );
+        }
+        assert_eq!(
+            intervention_reason(&task, Some(DISPATCH_WAIT_REASON_HUMAN_REVIEW), true),
+            Some(DISPATCH_WAIT_REASON_HUMAN_REVIEW)
+        );
+    }
 
     #[test]
     fn family_descent_uses_parent_index() {

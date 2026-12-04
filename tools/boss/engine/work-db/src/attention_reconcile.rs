@@ -272,6 +272,9 @@ impl WorkDb {
             let conn = self.connect()?;
             clear_stale_dispatch_failures(&conn)?
         };
+        if let Err(error) = super::finding_decision_reconcile::reconcile(self) {
+            tracing::warn!(%error, "finding decision recovery failed after stale attention cleanup");
+        }
         Ok(outcome)
     }
 }
