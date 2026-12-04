@@ -325,6 +325,7 @@ _COMMENTS_TRANSCRIPT_SHARD_SRCS = [
 # leaving BossTestsShard3 with ~0.2s of headroom inside the 60s small budget.
 _COORDINATOR_CHAT_FOLLOW_SHARD_SRCS = [
     "Tests/BossTests/CoordinatorChatFollowTests.swift",
+    "Tests/BossTests/CoordinatorChatResizeTests.swift",
 ]
 
 _SHARD1_SRCS = [

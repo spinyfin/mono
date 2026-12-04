@@ -223,6 +223,10 @@ enum BossRevealCapture {
             BossMarkdownLayoutCapture.start(path: path)
             return
         }
+        if state == "coordinator-chat-resize" {
+            BossCoordinatorChatResizeCapture.start(path: path)
+            return
+        }
         if state == "coordinator-chat-follow" || state == "coordinator-chat-scrolled-up" {
             BossCoordinatorChatFollowCapture.start(path: path, scrollUp: state == "coordinator-chat-scrolled-up")
             return
