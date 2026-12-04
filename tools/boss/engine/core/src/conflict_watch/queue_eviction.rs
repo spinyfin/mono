@@ -160,6 +160,17 @@ pub async fn on_queue_conflict_eviction(
             );
             QueueConflictHandoff::RevisionSpawned
         }
+        ConflictSpawn::Absorbed { revision_task_id } => {
+            tracing::info!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                attempt_id = %attempt.id,
+                absorbing_revision_id = %revision_task_id,
+                ?colliding_pr,
+                "conflict_watch: existing revision on PR absorbed queue conflict eviction",
+            );
+            QueueConflictHandoff::AlreadyInFlight
+        }
         ConflictSpawn::Deferred => retryable_failure("the rebase task could not be created"),
         ConflictSpawn::Transient => retryable_failure("the rebase task could not be created"),
         ConflictSpawn::Refused(why) => {

@@ -51,7 +51,7 @@ fn unrelated_review_prerequisites_still_hold_revisions() {
 }
 
 #[test]
-fn conflict_dependency_health_matches_writer_exclusion_including_recovery() {
+fn conflict_dependency_health_matches_same_chain_revision_rules_including_recovery() {
     for recovery in [false, true] {
         let f = fixture();
         let root = f.chore("PR root");
@@ -77,21 +77,24 @@ fn conflict_dependency_health_matches_writer_exclusion_including_recovery() {
             ));
         }
         f.stick(&dependent, "status = 'blocked', blocked_reason = 'dependency'", 3);
-        // Even an active task stops holding a conflict fix once no writer is live.
+        // An active predecessor still holds later conflict revisions (no jump-ahead).
         f.sql(&format!("UPDATE tasks SET status = 'active' WHERE id = '{older}'"));
-        assert!(f.db.gating_prereqs_for(&dependent).unwrap().is_empty());
-        assert!(f.clauses(&dependent).dependency_clear);
-        f.assert_candidate(&dependent, true);
+        assert_eq!(f.db.gating_prereqs_for(&dependent).unwrap(), vec![older.clone()]);
+        assert!(!f.clauses(&dependent).dependency_clear);
 
+        // Once the predecessor dead-halts (`worker_failed` with no live writer), it releases.
         let run = f.execution(&older, ExecutionKind::RevisionImplementation, ExecutionStatus::Running);
+        f.sql(&format!(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'worker_failed' WHERE id = '{older}'"
+        ));
         assert_eq!(f.db.gating_prereqs_for(&dependent).unwrap(), vec![older.clone()]);
         assert!(!f.clauses(&dependent).dependency_clear);
         f.sql(&format!(
             "UPDATE work_executions SET status = 'failed' WHERE id = '{run}'"
         ));
-        f.execution(&older, ExecutionKind::PrReview, ExecutionStatus::Running);
         assert!(f.db.gating_prereqs_for(&dependent).unwrap().is_empty());
         assert!(f.clauses(&dependent).dependency_clear);
+        f.assert_candidate(&dependent, true);
     }
 }
 
