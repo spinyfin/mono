@@ -124,7 +124,7 @@ rust_test(
     # the 300s moderate budget on loaded CI agents.
     timeout = "long",
     srcs = glob(["src/**/*.rs"]),
-    compile_data = [
+    compile_data = glob(["calibration/*.sql"]) + [
         "//tools/boss/app-macos:work_board_banners_swift",
         "//tools/boss/engine/usage-report:token_usage_seed_sql",
     ],

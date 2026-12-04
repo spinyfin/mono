@@ -263,3 +263,44 @@ fn rebuild_operator_questions(conn: &Connection) -> Result<()> {
 
     Ok(())
 }
+
+/// Engine reason churn must leave questions available to the fail-open sweep.
+pub(super) fn migrate_preserve_questions(conn: &Connection) -> Result<()> {
+    for name in ["gatekeeper_events_task_override", "operator_questions_task_override"] {
+        let sql: String = conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+            [name],
+            |row| row.get(0),
+        )?;
+        conn.execute_batch(&format!("DROP TRIGGER {name}"))?;
+        let sql = if name == "gatekeeper_events_task_override" {
+            sql.replace(
+                "AND state IN ('queued', 'evaluating')",
+                "AND state IN ('queued', 'evaluating') AND trigger_kind != 'unparkable_question'
+                 AND (NEW.deleted_at IS NOT NULL OR COALESCE(
+                     (SELECT actor FROM task_status_audit_context), 'engine'
+                 ) IN ('human', 'coordinator'))",
+            )
+        } else {
+            sql.replace(
+                "AND status IN ('open', 'pending_gatekeeper')",
+                "AND status IN ('open', 'pending_gatekeeper')
+                 AND (status = 'open' OR NEW.deleted_at IS NOT NULL OR COALESCE(
+                     (SELECT actor FROM task_status_audit_context), 'engine'
+                 ) IN ('human', 'coordinator'))",
+            )
+        };
+        conn.execute_batch(&sql)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn restore_pre_audit_triggers_for_upgrade_test(conn: &Connection) {
+    conn.execute_batch(TASK_OVERRIDE_TRIGGERS_SQL).unwrap();
+    conn.execute(
+        "DELETE FROM schema_migrations WHERE id = '20261204_2310_preserve_gatekeeper_questions'",
+        [],
+    )
+    .unwrap();
+}

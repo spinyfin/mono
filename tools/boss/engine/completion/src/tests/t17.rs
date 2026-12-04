@@ -799,12 +799,18 @@ async fn question_completion_preserves_flag_off_cap_and_timeout_paths() {
         }
         if unparkable {
             assert_eq!(task_row(&db, &chore_id).status, boss_protocol::TaskStatus::InReview);
+            let grouping_key = if waiting {
+                let event = db.list_gatekeeper_events_for_item(&chore_id).unwrap().pop().unwrap();
+                format!("worker_question|{execution_id}|{}", event.operator_question_id.unwrap())
+            } else {
+                format!("worker_question|{execution_id}")
+            };
             let count: i64 = db
                 .connect()
                 .unwrap()
                 .query_row(
                     "SELECT COUNT(*) FROM attention_groups WHERE grouping_key = ?1",
-                    [format!("worker_question|{execution_id}")],
+                    [grouping_key],
                     |row| row.get(0),
                 )
                 .unwrap();
