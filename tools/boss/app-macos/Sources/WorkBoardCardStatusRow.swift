@@ -108,13 +108,14 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
 
 struct WorkCardStatusPopoverContent: View {
     let status: WorkCardStatus
+    var detailsExpanded: Bool = false
     var onFocusAgent: (() -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            WorkCardStatusDetail(status: status)
+            WorkCardStatusDetail(status: status, detailsExpanded: detailsExpanded)
             ForEach(status.builds, id: \.url) { build in
                 Link(build.name, destination: build.url)
             }
@@ -132,24 +133,59 @@ struct WorkCardStatusPopoverContent: View {
             }
         }
         .padding(14)
-        .frame(width: 320, alignment: .leading)
+        .frame(width: status.findingDetails.isEmpty ? 320 : 360, alignment: .leading)
     }
 }
 
 /// Shared with the isolated capture fixture so it renders the actual popover content.
 struct WorkCardStatusDetail: View {
     let status: WorkCardStatus
+    @State private var showingDetails: Bool
+
+    init(status: WorkCardStatus, detailsExpanded: Bool = false) {
+        self.status = status
+        _showingDetails = State(initialValue: detailsExpanded)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             popoverHeader
+            if let findingSummary = status.findingSummary, !findingSummary.isEmpty {
+                MergeGateFindingText(findingSummary, textStyle: .callout)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !status.findingDetails.isEmpty {
+                DisclosureGroup("Show details", isExpanded: $showingDetails) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(status.findingDetails.enumerated()), id: \.offset) { _, line in
+                                MergeGateFindingText(line, textStyle: .caption)
+                                    .foregroundStyle(.primary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(.top, 4)
+                        .padding(.trailing, 6)
+                    }
+                    .frame(maxHeight: 260)
+                }
+                .font(.caption.weight(.medium))
+            }
             if status.workerCheck == .checking {
                 HStack { ProgressView().controlSize(.small); Text("Checking…") }
             } else if case .failed(let message) = status.workerCheck {
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }
             if status.workerCheck != .checking && !status.detail.isEmpty && status.detail != status.summary {
-                Text(status.detail).font(.caption).textSelection(.enabled)
+                Text(status.detail)
+                    .font(.caption)
+                    .foregroundStyle(status.findingSummary == nil ? .primary : .secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

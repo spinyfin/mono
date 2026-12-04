@@ -207,7 +207,9 @@ final class WorkCardStatusTests: XCTestCase {
             task.reviewRequiredState = "unknown"
             let context = WorkCardSnapshotContext(column: .review, showsConflictClearedBadge: true)
             let merge = status(task, .merge, context: context)
-            XCTAssertEqual(merge.summary, "Merge: " + reason)
+            XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
+            XCTAssertEqual(merge.findingSummary, "The approved and repaired patches are too large to compare automatically (198055 bytes).")
+            XCTAssertEqual(merge.findingDetails, [])
             XCTAssertEqual(merge.detail, "97039ca → 8d2a356\nConflict cleared automatically.\nReview state unknown")
             XCTAssertEqual(task.mergeIntent?.popoverText, reason + "\n97039ca → 8d2a356")
             task.mergeIntent?.automaticMerges = 2
@@ -777,7 +779,8 @@ final class WorkCardStatusTests: XCTestCase {
         endedIntent.mergeBlockingState = .init(kind: MergeBlockingKind.mergeBlocked, badgeLabel: "Merge blocked",
                                                statusLine: "Review before merging", tooltip: "Review before merging")
         let ended = status(endedIntent, .merge)
-        XCTAssertEqual(ended.summary, "Merge: Review before merging")
+        XCTAssertEqual(ended.popoverTitle, "Merge blocked: review needed")
+        XCTAssertNil(ended.findingSummary)
         XCTAssertTrue(ended.detail.contains("97039ca → 8d2a356"))
         assertNoBodyLineRepeatsTitle(ended)
 
@@ -917,5 +920,57 @@ final class WorkCardStatusTests: XCTestCase {
             try renderPopover(unknownWithoutPersona),
             "Unknown worker popover must fall back to the generic symbol"
         )
+    }
+
+    func testLongMergeGateFindingSplitsSummaryStructureAndFooter() {
+        let longFinding = """
+        Review before merging: The repaired patch diverges from the approved `src/feature.rs` behavior in two places. (1) `operator_question_flags_require_a_complete_question_and_typed_answer` now rejects empty `--explanation-file` paths instead of reading stdin. (2) `progression_verbs_pin_their_wire_shapes` drops the fallback branch when `merge_blocking_state` is absent. Missing tests: `test_empty_explanation_file`, `test_missing_blocking_state`. (tools/boss/engine/core/src/merge_intent.rs, tools/boss/engine/work-db/src/merge_blocking.rs)
+        """
+        var blockedTask = task()
+        blockedTask.mergeIntent = .init(
+            status: "needs_review",
+            approvedHeadSha: "97039ca1234",
+            decidedHeadSha: "8d2a3561234",
+            detail: longFinding
+        )
+        blockedTask.mergeBlockingState = .init(
+            kind: MergeBlockingKind.mergeBlocked,
+            badgeLabel: "Merge blocked",
+            statusLine: longFinding,
+            tooltip: longFinding
+        )
+        blockedTask.aiReviewState = "not_reviewed"
+        let context = WorkCardSnapshotContext(column: .review, showsConflictClearedBadge: true)
+        let merge = status(blockedTask, .merge, context: context)
+
+        XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
+        XCTAssertEqual(
+            merge.findingSummary,
+            "The repaired patch diverges from the approved `src/feature.rs` behavior in two places."
+        )
+        XCTAssertEqual(merge.findingDetails, [
+            "(1) `operator_question_flags_require_a_complete_question_and_typed_answer` now rejects empty `--explanation-file` paths instead of reading stdin.",
+            "(2) `progression_verbs_pin_their_wire_shapes` drops the fallback branch when `merge_blocking_state` is absent.",
+            "Missing tests: `test_empty_explanation_file`, `test_missing_blocking_state`.",
+            "Files: tools/boss/engine/core/src/merge_intent.rs, tools/boss/engine/work-db/src/merge_blocking.rs",
+        ])
+        XCTAssertEqual(
+            merge.detail,
+            "97039ca → 8d2a356\nConflict cleared automatically.\nAI review: current head not reviewed"
+        )
+        assertNoBodyLineRepeatsTitle(merge)
+    }
+
+    func testBacktickSpansRenderMonospaceWithoutHyphenation() {
+        let input = "Check `operator_question_flags_require_a_complete_question_and_typed_answer` in `tools/boss/engine/core.rs`."
+        let attributed = MergeGateFindingPresentation.attributedString(for: input, textStyle: .caption)
+        let rendered = String(attributed.characters)
+        XCTAssertFalse(rendered.contains("`"))
+        XCTAssertTrue(rendered.contains("operator_\u{200B}question_\u{200B}flags"))
+        XCTAssertTrue(rendered.contains("tools/\u{200B}boss/\u{200B}engine/\u{200B}core.rs"))
+
+        let runs = Array(attributed.runs)
+        let codeRun = runs.first { String(attributed[$0.range].characters).contains("operator_") }
+        XCTAssertEqual(codeRun?.font, .system(.caption, design: .monospaced))
     }
 }
