@@ -181,18 +181,27 @@ async fn incomplete_or_invalid_model_output_needs_review() {
 }
 
 #[tokio::test]
-async fn oversized_comparison_needs_review_without_calling_the_model() {
-    let huge = format!("@@ -1 +1 @@\n-old\n+{}", "x".repeat(MAX_COMPARISON_BYTES));
-    let comparison = RangeDiff {
-        before: source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+approved"), "approved").unwrap(),
-        after: source::parse_diff(&diff("new-base", &huge), "repaired").unwrap(),
-    };
-    let model = reviewer("equivalent", "must not be called", &["src/feature.rs"]);
-    assert!(matches!(
-        assess_comparison(&comparison, &model).await.unwrap(),
-        Decision::NeedsReview(ref detail) if detail.contains("too large")
-    ));
-    assert!(model.prompts.lock().unwrap().is_empty());
+async fn comparison_size_boundary_preserves_complete_patches_and_fails_closed() {
+    for size in [MAX_COMPARISON_BYTES - 1, MAX_COMPARISON_BYTES, MAX_COMPARISON_BYTES + 1] {
+        let mut comparison = RangeDiff {
+            before: source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+approved"), "approved").unwrap(),
+            after: source::parse_diff(&diff("new-base", "@@ -1 +1 @@\n-old\n+repaired"), "repaired").unwrap(),
+        };
+        let overhead = serde_json::to_string(&comparison).unwrap().len();
+        comparison.after.files[0].patch.push_str(&"x".repeat(size - overhead));
+        let serialized = serde_json::to_string(&comparison).unwrap();
+        assert_eq!(serialized.len(), size);
+        let model = reviewer("equivalent", "Preserves behavior", &["src/feature.rs"]);
+        let decision = assess_comparison(&comparison, &model).await.unwrap();
+        let prompts = model.prompts.lock().unwrap();
+        if size <= MAX_COMPARISON_BYTES {
+            assert!(matches!(decision, Decision::Equivalent(_)));
+            assert_eq!(*prompts, vec![review_prompt(&serialized)]);
+        } else {
+            assert!(matches!(decision, Decision::NeedsReview(ref detail) if detail.contains("too large")));
+            assert!(prompts.is_empty());
+        }
+    }
 }
 
 #[tokio::test]
