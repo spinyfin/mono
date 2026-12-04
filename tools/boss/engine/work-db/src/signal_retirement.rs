@@ -41,6 +41,9 @@ fn close_revision(conn: &Connection, pending: &mut PendingEvents, id: &str, acto
     let Some(rev) = query_task(conn, id)? else {
         return Ok(());
     };
+    if !crate::chain_helpers::is_moot_revision_kind(&rev.created_via) {
+        return Ok(());
+    }
     crate::conflict_res::close_moot_revision_task_in_tx(
         conn,
         pending,

@@ -7,12 +7,29 @@ pub(crate) fn revision_conflict_notice(
     let root = db
         .get_revision_chain_root_task_id(&execution.work_item_id)
         .unwrap_or_else(|| execution.work_item_id.clone());
-    let Some(snapshot) = db.get_pr_status_snapshot(&root)? else {
-        return Ok(String::new());
-    };
-    if snapshot.mergeable.as_deref() != Some("CONFLICTING") && snapshot.merge_state_status.as_deref() != Some("DIRTY") {
+    let snapshot = db.get_pr_status_snapshot(&root)?;
+    let snapshot_conflicts = snapshot.as_ref().is_some_and(|s| {
+        s.mergeable
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("conflicting"))
+            || s.merge_state_status
+                .as_deref()
+                .is_some_and(|st| st.eq_ignore_ascii_case("dirty"))
+    });
+    let active_attempt = db.active_conflict_resolution_for_work_item(&root)?;
+    let signal_conflicts = db.task_blocked_reason(&root)?.as_deref() == Some("merge_conflict")
+        || db
+            .active_blocked_signals(&root)?
+            .iter()
+            .any(|sig| sig.reason == "merge_conflict");
+    if !snapshot_conflicts && active_attempt.is_none() && !signal_conflicts {
         return Ok(String::new());
     }
+    let base_branch = active_attempt
+        .as_ref()
+        .map(|a| a.base_branch.trim())
+        .filter(|b| !b.is_empty())
+        .unwrap_or("main");
     let files = db.revision_conflicting_files(&execution.work_item_id)?;
     let files = if files.is_empty() {
         "The engine has no conflicting-file list; obtain it from the mandatory rebase.".to_owned()
@@ -20,7 +37,7 @@ pub(crate) fn revision_conflict_notice(
         format!("Previously diagnosed conflicting files: {}.", files.join(", "))
     };
     Ok(format!(
-        "**Conflict known at dispatch:** the engine's last observation of this PR reports a conflict with its base branch. {files} Rebase first, preserve both sides, and verify the pushed PR is mergeable before declaring delivery.\n\n"
+        "**Conflict known at dispatch:** this PR currently conflicts with `{base_branch}`, and this revision absorbs resolving that conflict (no separate conflict-only revision will run). {files} Rebase first, preserve both sides: rebase onto `{base_branch}` via `\"$CUBE_BIN\" workspace local-rebase --pr <bound-pr-number> --json`, resolve every conflicted commit from the base upward before making this revision's changes, and verify the pushed PR is `MERGEABLE` before declaring delivery. Completion is rejected if the pushed head still conflicts.\n\n"
     ))
 }
 

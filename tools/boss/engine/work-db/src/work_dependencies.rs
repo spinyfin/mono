@@ -386,11 +386,9 @@ pub fn gating_prereqs_for(conn: &Connection, work_item_id: &str) -> Result<Vec<S
     }
     let mut gating = Vec::new();
     for prerequisite_id in prerequisites {
-        // Conflict fixes wait for writers to stop, not for their successful
-        // delivery. A failed writer must not strand the branch's rebase.
         if dependent_kind.as_deref() == Some("revision")
             && let Some(waiting) =
-                crate::revision_sequencing::conflict_writer_gate(conn, work_item_id, &prerequisite_id)?
+                crate::revision_sequencing::progression_rebase_writer_gate(conn, work_item_id, &prerequisite_id)?
         {
             if waiting {
                 gating.push(prerequisite_id);
@@ -421,7 +419,7 @@ pub fn gating_prereqs_for(conn: &Connection, work_item_id: &str) -> Result<Vec<S
         }
     }
     if dependent_kind.as_deref() == Some("revision") {
-        for id in crate::revision_sequencing::queued_behind_conflict_fixes(conn, work_item_id)? {
+        for id in crate::revision_sequencing::queued_behind_progression_rebases(conn, work_item_id)? {
             if !gating.contains(&id) {
                 gating.push(id);
             }

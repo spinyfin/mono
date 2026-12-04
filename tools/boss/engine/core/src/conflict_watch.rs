@@ -1507,9 +1507,10 @@ pub async fn on_conflict_detected_with(
                     "conflict_ladder_mechanical_rebase feature flag is off; ladder (rungs 0/1) never attempted",
                 );
             }
-            // Fresh attempt — try to spawn a revision, unless the ladder
-            // itself was unavailable this tick (rung-1 lease failure): in
-            // that case spawn nothing and leave the attempt `pending` for
+            // Fresh attempt — try to spawn a revision (or hand off to an
+            // existing pending/running revision on the same PR), unless the
+            // ladder itself was unavailable this tick (rung-1 lease failure):
+            // in that case spawn nothing and leave the attempt `pending` for
             // the next tick's retry (see the match arm above).
             if !mechanical_rungs_unavailable {
                 let spawned = maybe_spawn_conflict_revision(
@@ -1525,7 +1526,7 @@ pub async fn on_conflict_detected_with(
                     },
                 )
                 .await
-                .spawned();
+                .has_fix_vehicle();
                 if spawned {
                     minted_revision = true;
                     task_unblocked_for_revision =
@@ -1780,6 +1781,12 @@ fn close_superseded_moot_revision(work_db: &WorkDb, work_item_id: &str, revision
     let Some(revision_task_id) = revision_task_id else {
         return;
     };
+    if let Ok(crate::work::WorkItem::Task(rev) | crate::work::WorkItem::Chore(rev)) =
+        work_db.get_work_item(revision_task_id)
+        && !crate::work::is_moot_revision_kind(&rev.created_via)
+    {
+        return;
+    }
     let archival_reason = format!("{reason} (work_item_id={work_item_id}, revision_task_id={revision_task_id})");
     match work_db.close_moot_revision_task(
         revision_task_id,
@@ -2048,7 +2055,7 @@ pub(crate) async fn spawn_conflict_revision_after_ladder(
         },
     )
     .await
-    .spawned()
+    .has_fix_vehicle()
 }
 
 /// Queue-eviction counterpart of [`spawn_conflict_revision_after_ladder`],
@@ -2081,10 +2088,13 @@ pub(crate) async fn spawn_conflict_revision_for_queue_eviction(
 /// How an attempt to create a conflict revision ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConflictSpawn {
-    /// The revision exists and is stamped on the attempt.
+    /// A dedicated conflict-only revision was created and stamped on the attempt.
     Spawned,
+    /// An existing pending or running revision on the same PR absorbed the
+    /// conflict resolution; its id was stamped on the attempt.
+    Absorbed { revision_task_id: String },
     /// Nothing was created and nothing was refused: the attempt is gone or
-    /// finished, or a live revision already covers the PR.
+    /// finished, or a live conflict revision already covers the PR.
     Deferred,
     /// Creation failed for a reason that can clear on its own (a database
     /// error, a failed PR-state probe). The attempt was abandoned with
@@ -2097,8 +2107,8 @@ pub(crate) enum ConflictSpawn {
 }
 
 impl ConflictSpawn {
-    fn spawned(&self) -> bool {
-        matches!(self, Self::Spawned)
+    fn has_fix_vehicle(&self) -> bool {
+        matches!(self, Self::Spawned | Self::Absorbed { .. })
     }
 }
 
@@ -2126,7 +2136,7 @@ async fn spawn_conflict_revision_inner(
     }
     let outcome =
         maybe_spawn_conflict_revision(work_db, publisher, pr_checker, candidate, probe, &attempt, options).await;
-    if outcome.spawned()
+    if outcome.has_fix_vehicle()
         && blocking_signal::unblock_for_revision(work_db, SignalKind::MergeConflict, candidate, &attempt.id)
     {
         publisher
@@ -2212,6 +2222,56 @@ async fn maybe_spawn_conflict_revision(
             "a conflict revision is already live, or its absence could not be verified",
         );
         return ConflictSpawn::Deferred;
+    }
+    match work_db.absorbable_revision_for_work_item(&candidate.work_item_id) {
+        Ok(Some(absorbing_revision_id)) => {
+            match work_db.set_conflict_resolution_revision_task_id(&attempt.id, &absorbing_revision_id) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    tracing::warn!(
+                        attempt_id = %attempt.id,
+                        revision_task_id = %absorbing_revision_id,
+                        "conflict_watch: attempt row vanished before absorbing revision_task_id could be stamped",
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        attempt_id = %attempt.id,
+                        revision_task_id = %absorbing_revision_id,
+                        ?err,
+                        "conflict_watch: failed to stamp absorbing revision_task_id",
+                    );
+                }
+            }
+            conflict_ladder::record_tier(
+                work_db,
+                attempt,
+                tier,
+                "deferred",
+                &format!("existing revision {absorbing_revision_id} on this PR absorbs conflict resolution"),
+            );
+            tracing::info!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                attempt_id = %attempt.id,
+                absorbing_revision_id = %absorbing_revision_id,
+                "conflict_watch: existing pending/running revision on PR absorbs merge conflict; \
+                 not spawning a separate conflict revision",
+            );
+            return ConflictSpawn::Absorbed {
+                revision_task_id: absorbing_revision_id,
+            };
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                attempt_id = %attempt.id,
+                ?err,
+                "conflict_watch: failed to check for an absorbable revision; falling through to spawn",
+            );
+        }
     }
     let base_branch = probe
         .base_ref_name

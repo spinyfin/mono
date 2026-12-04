@@ -182,3 +182,42 @@ async fn ordinary_revision_cannot_deliver_when_mergeability_times_out() {
     );
     assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
 }
+
+#[tokio::test]
+async fn absorbing_findings_revision_is_refused_on_no_contribution_stop_while_pr_still_conflicts() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/3401";
+    let (_dir, db, product, revision, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let root = db.get_revision_chain_root_task_id(&revision).unwrap();
+    let attempt = db
+        .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+            product_id: product,
+            work_item_id: root,
+            pr_url: pr.into(),
+            pr_number: 3401,
+            head_branch: "feature".into(),
+            base_branch: "main".into(),
+            base_sha_at_trigger: Some("base-1".into()),
+            head_sha_before: Some("old-head".into()),
+        })
+        .unwrap()
+        .unwrap();
+    db.set_conflict_resolution_revision_task_id(&attempt.id, &revision)
+        .unwrap();
+
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_merge_probe(Arc::new(FixedMergeabilityProbe {
+            mergeability: OpenPrMergeability::Conflict,
+        }))
+        .with_conflict_unknown_backoff(std::time::Duration::ZERO);
+    let execution = db.get_execution(&execution_id).unwrap();
+    let refusal = handler
+        .conflict_revision_stop_refusal(&execution_id, &execution, pr, None)
+        .await;
+    let Some((probe_text, fingerprint)) = refusal else {
+        panic!("absorbing findings revision must get the GitHub-authoritative conflict refusal probe");
+    };
+    assert!(fingerprint.starts_with("conflict_unresolved:"), "{fingerprint}");
+    assert!(probe_text.contains("CONFLICTING"), "{probe_text}");
+}

@@ -118,22 +118,69 @@ impl WorkDb {
         Ok(false)
     }
 
+    /// Return the earliest live pending or running non-conflict revision on
+    /// `work_item_id`'s PR chain, if any, so merge-conflict detection can hand
+    /// conflict resolution to that revision instead of minting a separate
+    /// `merge-conflict:*` revision.
+    ///
+    /// Running writers (`claimed` / `running` / `waiting_human`) take precedence
+    /// over queued writers; ties break by `created_at ASC, id ASC` (FIFO order).
+    /// Excludes `merge-conflict:*` revisions (already handled by
+    /// [`Self::has_live_conflict_revision_for_pr`]) and unstarted `autostart = 0`
+    /// draft revisions with no queued execution.
+    pub fn absorbable_revision_for_work_item(&self, work_item_id: &str) -> Result<Option<String>> {
+        let conn = self.connect()?;
+        let root_id = crate::chain_helpers::chain_root(&conn, work_item_id)?;
+        let member_ids = crate::chain_helpers::collect_chain_revision_ids(&conn, &root_id)?;
+        let writer_kind = "kind NOT IN ('pr_review', 'pr_review_guide', 'progression', 'answer_agent')";
+        let mut candidates: Vec<(bool, String, String)> = Vec::new();
+        for rev_id in member_ids {
+            let Some(task) = query_task(&conn, &rev_id)? else {
+                continue;
+            };
+            if task.created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX) {
+                continue;
+            }
+            if !is_conflict_revision_running_or_queued_on(&conn, &rev_id)? {
+                continue;
+            }
+            let (started, any_writer): (bool, bool) = conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM work_executions
+                                    WHERE work_item_id = ?1 AND {writer_kind}
+                                      AND status IN ('claimed', 'running', 'waiting_human')),
+                            EXISTS(SELECT 1 FROM work_executions
+                                    WHERE work_item_id = ?1 AND {writer_kind})"
+                ),
+                params![rev_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if !any_writer && !task.autostart {
+                continue;
+            }
+            candidates.push((started, task.created_at, rev_id));
+        }
+        candidates.sort_by(|a, b| (!a.0, &a.1, &a.2).cmp(&(!b.0, &b.1, &b.2)));
+        Ok(candidates.into_iter().next().map(|(_, _, id)| id))
+    }
+
     /// Is this conflict-resolution revision genuinely being, or about to be,
     /// worked? Checked in order:
     ///   1. The task row must exist and not be soft-deleted.
-    ///   2. An execution a worker has started (claimed, running, waiting on
-    ///      a human, review or merge) means a worker may be writing to the PR
-    ///      branch, so the revision is live whatever the task `status` says
-    ///      (a `blocked` task can still own a running execution).
+    ///   2. A writer execution a worker has started (claimed, running, waiting
+    ///      on a human) means a worker may be writing to the PR branch, so the
+    ///      revision is live whatever the task `status` says (a `blocked` task
+    ///      can still own a running execution). Read-only review/progression
+    ///      runs do not count as writers.
     ///   3. A `blocked` revision parked on an architectural-mismatch question
     ///      — open, or dismissed without an answer — is still the attempt's
     ///      live fix vehicle. Dismissal applies none of the answer's effects,
     ///      so the poller must not supersede it or mint a competitor.
-    ///   4. For a `todo`/`active` task, a still-queued execution (queued,
-    ///      ready, waiting on a dependency) is live too, as is a task that has
-    ///      never been dispatched and was created within a short grace
-    ///      window. A queued execution behind a `blocked` task is not: no
-    ///      worker will be dispatched for it. A task whose executions are all
+    ///   4. A `blocked: dependency` revision with a queued writer execution, a
+    ///      restarted `in_review` revision (one with a prior `completed` writer
+    ///      and a new queued writer), or a `todo`/`active` revision with a
+    ///      queued writer execution (or never dispatched within a short grace
+    ///      window) is live too. A task whose writer executions are all
     ///      terminal is dead: the task `status` survives a worker death or
     ///      engine restart, so it is not trusted on its own.
     pub fn is_conflict_revision_running_or_queued(&self, revision_task_id: &str) -> Result<bool> {
@@ -1824,30 +1871,40 @@ pub(crate) fn mark_conflict_resolution_succeeded_at_rung_in_tx(
 /// evaluated on an already-open connection so a caller holding an IMMEDIATE
 /// transaction sees a consistent snapshot.
 fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id: &str) -> Result<bool> {
-    let row: Option<(String, String)> = conn
+    let row: Option<(String, Option<String>, String, Option<String>)> = conn
         .query_row(
-            "SELECT status, created_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+            "SELECT status, blocked_reason, created_at, parked_at
+             FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
             params![revision_task_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((status, created_at)) = row else {
+    let Some((status, blocked_reason, created_at, parked_at)) = row else {
         return Ok(false);
     };
-    let (started, queued, any): (bool, bool, bool) = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_executions
-                        WHERE work_item_id = ?1
-                          AND status NOT IN ('queued', 'ready', 'waiting_dependency',
-                                             'completed', 'failed', 'abandoned', 'cancelled', 'orphaned')),
-                EXISTS(SELECT 1 FROM work_executions
-                        WHERE work_item_id = ?1
-                          AND status IN ('queued', 'ready', 'waiting_dependency')),
-                EXISTS(SELECT 1 FROM work_executions WHERE work_item_id = ?1)",
+    let writer_kind = "kind NOT IN ('pr_review', 'pr_review_guide', 'progression', 'answer_agent')";
+    let (started, queued, completed, any): (bool, bool, bool, bool) = conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {writer_kind}
+                              AND status IN ('claimed', 'running', 'waiting_human')),
+                    EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {writer_kind}
+                              AND status IN ('queued', 'ready', 'waiting_dependency')),
+                    EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {writer_kind}
+                              AND status = 'completed'),
+                    EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {writer_kind})"
+        ),
         params![revision_task_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     if started {
         return Ok(true);
+    }
+    if parked_at.is_some() {
+        return Ok(false);
     }
     // A revision parked on the architectural-mismatch question is waiting
     // for the repo owner, not dead: it stays the attempt's fix vehicle so
@@ -1864,6 +1921,12 @@ fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id
             )?)
     {
         return Ok(true);
+    }
+    if status == "blocked" {
+        return Ok(blocked_reason.as_deref() == Some("dependency") && queued);
+    }
+    if status == "in_review" {
+        return Ok(completed && queued);
     }
     if !matches!(status.as_str(), "todo" | "active") {
         return Ok(false);
