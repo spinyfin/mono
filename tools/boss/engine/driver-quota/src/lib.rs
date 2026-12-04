@@ -536,8 +536,11 @@ pub mod parse {
         }
     }
 }
+pub mod admission;
 pub mod probes;
 
+#[cfg(test)]
+mod admission_transport_tests;
 #[cfg(test)]
 mod grok_tests;
 #[cfg(test)]
@@ -574,6 +577,16 @@ pub trait DriverQuotaProbe: Send + Sync {
     /// Run the probe. Must not log, return, or otherwise expose any
     /// credential, token, API key, or session identifier it encounters.
     async fn probe(&self) -> DriverQuotaOutcome;
+
+    /// Fresh admission for the requested model; never inferred from a cached
+    /// weekly display reading. Unsupported implementations fail closed.
+    async fn probe_admission(&self, _model: &str) -> admission::AdmissionReport {
+        admission::AdmissionReport::new(
+            admission::AdmissionOutcome::Failed(admission::AdmissionFailure::Unknown),
+            0,
+            std::time::Instant::now(),
+        )
+    }
 }
 
 /// Current wall-clock time in epoch seconds. Saturates rather than panics on

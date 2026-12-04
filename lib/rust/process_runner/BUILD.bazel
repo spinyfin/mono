@@ -9,6 +9,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/command-runner:__pkg__",
+        "//tools/boss/engine/codex-hook-trust:__pkg__",
         "//tools/cube:__pkg__",
     ],
     deps = all_crate_deps(normal = True),

@@ -16,6 +16,7 @@ rust_library(
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/deterministic-resolvers:__pkg__",
         "//tools/boss/engine/driver:__pkg__",
+        "//tools/boss/engine/driver-quota:__pkg__",
         "//tools/boss/github:__pkg__",
         "//tools/boss/tmux:__pkg__",
     ],

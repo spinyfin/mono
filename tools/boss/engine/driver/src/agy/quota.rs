@@ -13,6 +13,50 @@ use super::home::{
 };
 use super::probe_isolation;
 
+/// Sanitized transport failure for admission callers. Never retains CLI text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaProbeError {
+    Authentication,
+    Network,
+    Exhausted { reset_epoch_s: Option<i64> },
+    Unknown,
+}
+
+impl std::fmt::Display for QuotaProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "agy quota command failed; check agy sign-in")
+    }
+}
+impl std::error::Error for QuotaProbeError {}
+
+fn classify_probe_error(text: &str) -> QuotaProbeError {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if let Some(signal) = super::classify_error::extract_agy_provider_limit(text, now) {
+        return QuotaProbeError::Exhausted {
+            reset_epoch_s: signal.reset_epoch_s,
+        };
+    }
+    let lower = text.to_ascii_lowercase();
+    if [
+        "unauthenticated",
+        "authentication required",
+        "authentication failed",
+        "invalid_grant",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return QuotaProbeError::Authentication;
+    }
+    if matches!(
+        super::classify_error::classify_agy_error(text),
+        crate::WorkerErrorClass::Transient | crate::WorkerErrorClass::EligibilityServiceFailure
+    ) {
+        return QuotaProbeError::Network;
+    }
+    QuotaProbeError::Unknown
+}
+
 // A timed-out cache reader must not start a second CLI in the same home
 // while its blocking probe is still being reaped.
 static PROBE_LOCK: Mutex<()> = Mutex::new(());
@@ -77,7 +121,14 @@ fn usage_in(workspace: &Path) -> anyhow::Result<String> {
         environment.apply_to_command(&mut command);
         let output = run_agy_bounded(&mut command, Duration::from_secs(20))
             .map_err(|_| anyhow::anyhow!("agy quota command failed or timed out"))?;
-        anyhow::ensure!(output.status.success(), "agy quota command failed; check agy sign-in");
+        if !output.status.success() {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Err(classify_probe_error(&text).into());
+        }
         String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("agy quota output was not UTF-8"))
     })();
     let cleanup = reclaim_quota_probe_container(&container);
@@ -94,6 +145,24 @@ mod tests {
     use super::super::home::{AGY_HOMES_ROOT_ENV, AGY_SKIP_POSTURE_ASSERT_ENV};
     use super::super::test_environment::{EnvGuard, env_for_provision_with_home_override, transcript_store_for};
     use super::*;
+
+    #[test]
+    fn admission_failures_are_typed_without_provider_text() {
+        assert_eq!(
+            classify_probe_error("UNAUTHENTICATED: secret"),
+            QuotaProbeError::Authentication
+        );
+        assert_eq!(
+            classify_probe_error("connection refused: secret"),
+            QuotaProbeError::Network
+        );
+        assert_eq!(classify_probe_error("unrecognized secret"), QuotaProbeError::Unknown);
+        assert!(matches!(
+            classify_probe_error("RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h."),
+            QuotaProbeError::Exhausted { reset_epoch_s: Some(_) }
+        ));
+        assert!(!format!("{:?}", classify_probe_error("UNAUTHENTICATED: secret")).contains("secret"));
+    }
 
     fn leftover_probe_paths(homes: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
         (
@@ -144,7 +213,12 @@ printf '%s' '{"status":"SUCCESS","num_turns":0}'
 "#,
         )
         .unwrap();
+        let started = std::time::Instant::now();
         assert_eq!(usage_json().unwrap(), r#"{"status":"SUCCESS","num_turns":0}"#);
+        eprintln!(
+            "Antigravity scoped fixture: operations=1, elapsed={:?}",
+            started.elapsed()
+        );
         let (container, transcripts) = leftover_probe_paths(&homes);
         assert!(
             !container.exists(),

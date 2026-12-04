@@ -1328,12 +1328,28 @@ pub mod app_server {
     /// credential: the child reads `$CODEX_HOME/auth.json` itself.
     #[derive(Debug)]
     pub enum Error {
-        NotFound { program: PathBuf },
-        Spawn { program: PathBuf, detail: String },
-        Io { detail: String },
-        Rpc { method: String, message: String },
-        Timeout { after: Duration },
-        Closed { method: String },
+        NotFound {
+            program: PathBuf,
+        },
+        Spawn {
+            program: PathBuf,
+            detail: String,
+        },
+        Io {
+            detail: String,
+        },
+        Rpc {
+            method: String,
+            message: String,
+        },
+        Timeout {
+            after: Duration,
+            diagnostics: Option<String>,
+        },
+        Closed {
+            method: String,
+            diagnostics: Option<String>,
+        },
     }
 
     impl std::fmt::Display for Error {
@@ -1347,12 +1363,14 @@ pub mod app_server {
                 }
                 Self::Io { detail } => f.write_str(detail),
                 Self::Rpc { method, message } => write!(f, "codex {method} failed: {message}"),
-                Self::Timeout { after } => {
-                    write!(f, "codex app-server timed out after {}s", after.as_secs())
-                }
-                Self::Closed { method } => {
-                    write!(f, "codex app-server closed without answering {method}")
-                }
+                Self::Timeout { after, diagnostics } => match diagnostics {
+                    Some(extra) => write!(f, "codex app-server timed out after {}s; {extra}", after.as_secs()),
+                    None => write!(f, "codex app-server timed out after {}s", after.as_secs()),
+                },
+                Self::Closed { method, diagnostics } => match diagnostics {
+                    Some(extra) => write!(f, "codex app-server closed without answering {method}; {extra}"),
+                    None => write!(f, "codex app-server closed without answering {method}"),
+                },
             }
         }
     }
@@ -1539,7 +1557,10 @@ pub mod app_server {
             write_rpc_line(&mut stdin, &initialized_notification())?;
             write_rpc_line(&mut stdin, &request_value(ID_REQUEST, &method, params))?;
             read_until_id(&mut reader, ID_REQUEST, warnings).map_err(|err| match err {
-                Error::Io { detail } if detail.contains("closed stdout") => Error::Closed { method },
+                Error::Io { detail } if detail.contains("closed stdout") => Error::Closed {
+                    method,
+                    diagnostics: None,
+                },
                 Error::Rpc { message, .. } => Error::Rpc { method, message },
                 other => other,
             })
@@ -1562,26 +1583,103 @@ pub mod app_server {
                 method,
                 message: format!("{message}; {extra}"),
             },
-            Error::Timeout { after } => Error::Io {
-                detail: format!("codex app-server timed out after {}s; {extra}", after.as_secs()),
+            Error::Timeout { after, .. } => Error::Timeout {
+                after,
+                diagnostics: Some(extra),
             },
-            Error::Closed { method } => Error::Io {
-                detail: format!("codex app-server closed without answering {method}; {extra}"),
+            Error::Closed { method, .. } => Error::Closed {
+                method,
+                diagnostics: Some(extra),
             },
             Error::NotFound { program } => Error::NotFound { program },
         }
     }
 
+    struct ChildGroupGuard<F: FnOnce()> {
+        child: Option<std::process::Child>,
+        before_reap: Option<F>,
+    }
+
+    impl<F: FnOnce()> ChildGroupGuard<F> {
+        fn child_mut(&mut self) -> Option<&mut std::process::Child> {
+            self.child.as_mut()
+        }
+
+        fn kill_and_reap(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                if let Some(before_reap) = self.before_reap.take() {
+                    before_reap();
+                }
+                #[cfg(unix)]
+                process_runner::kill_process_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl<F: FnOnce()> Drop for ChildGroupGuard<F> {
+        fn drop(&mut self) {
+            self.kill_and_reap();
+        }
+    }
+
     impl AppServer {
         /// Spawn `codex app-server --listen stdio://`, handshake, call `method`,
-        /// then kill the child. Returns the JSON-RPC `result` payload.
+        /// then kill the child process group. Returns the JSON-RPC `result` payload.
         pub fn request(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, Error> {
-            self.request_session(method, params).map(|session| session.result)
+            self.request_with_on_spawn(method, params, |_| {})
+        }
+
+        /// Like [`Self::request`], notifying `on_spawn` with the child's pid
+        /// (also its process-group id on Unix) as soon as it is spawned.
+        pub fn request_with_on_spawn(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+            on_spawn: impl FnOnce(u32),
+        ) -> Result<serde_json::Value, Error> {
+            self.request_with_lifecycle(method, params, on_spawn, || {})
+        }
+
+        /// Like [`Self::request_with_on_spawn`], but invalidates external cancellation
+        /// handles before cleanup can reap the child and release its process-group id.
+        /// `before_reap` runs on every cleanup path after a successful spawn.
+        pub fn request_with_lifecycle(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+            on_spawn: impl FnOnce(u32),
+            before_reap: impl FnOnce(),
+        ) -> Result<serde_json::Value, Error> {
+            self.request_session_with_lifecycle(method, params, on_spawn, before_reap)
+                .map(|session| session.result)
         }
 
         /// Like [`Self::request`], but keeps `configWarning` notifications and
         /// a bounded stderr tail so a refusal can name Codex's actual cause.
         pub fn request_session(&self, method: &str, params: serde_json::Value) -> Result<Session, Error> {
+            self.request_session_with_on_spawn(method, params, |_| {})
+        }
+
+        /// Like [`Self::request_session`], notifying `on_spawn` with the child's
+        /// pid (also its process-group id on Unix) as soon as it is spawned.
+        pub fn request_session_with_on_spawn(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+            on_spawn: impl FnOnce(u32),
+        ) -> Result<Session, Error> {
+            self.request_session_with_lifecycle(method, params, on_spawn, || {})
+        }
+
+        fn request_session_with_lifecycle(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+            on_spawn: impl FnOnce(u32),
+            before_reap: impl FnOnce(),
+        ) -> Result<Session, Error> {
             let mut command = Command::new(&self.program);
             command.args(APP_SERVER_ARGS);
             if let Some(cwd) = &self.cwd {
@@ -1594,8 +1692,13 @@ pub mod app_server {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
 
-            let mut child = match command.spawn() {
+            let child = match command.spawn() {
                 Ok(child) => child,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     return Err(Error::NotFound {
@@ -1610,15 +1713,28 @@ pub mod app_server {
                 }
             };
 
-            let stdin = child.stdin.take().ok_or_else(|| Error::Io {
-                detail: "app-server stdin not piped".into(),
-            })?;
-            let stdout = child.stdout.take().ok_or_else(|| Error::Io {
-                detail: "app-server stdout not piped".into(),
-            })?;
+            let child_pid = child.id();
+            let mut guard = ChildGroupGuard {
+                child: Some(child),
+                before_reap: Some(before_reap),
+            };
+            on_spawn(child_pid);
+
+            let stdin = guard
+                .child_mut()
+                .and_then(|c| c.stdin.take())
+                .ok_or_else(|| Error::Io {
+                    detail: "app-server stdin not piped".into(),
+                })?;
+            let stdout = guard
+                .child_mut()
+                .and_then(|c| c.stdout.take())
+                .ok_or_else(|| Error::Io {
+                    detail: "app-server stdout not piped".into(),
+                })?;
             let stderr_shared = Arc::new(Mutex::new(Vec::new()));
             let (stderr_done_tx, stderr_done_rx) = mpsc::channel();
-            if let Some(stderr) = child.stderr.take() {
+            if let Some(stderr) = guard.child_mut().and_then(|c| c.stderr.take()) {
                 let shared = Arc::clone(&stderr_shared);
                 thread::spawn(move || {
                     crate::stderr_tail::drain_into(stderr, &shared, crate::stderr_tail::STDERR_TAIL_BYTES);
@@ -1640,16 +1756,18 @@ pub mod app_server {
 
             let driven = match rx.recv_timeout(self.timeout) {
                 Ok(output) => output,
-                Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::Timeout { after: self.timeout }),
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::Timeout {
+                    after: self.timeout,
+                    diagnostics: None,
+                }),
                 Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Io {
                     detail: "app-server observer thread disconnected before responding".into(),
                 }),
             };
 
-            let _ = child.kill();
-            let _ = child.wait();
-            // A descendant can keep the stderr pipe open after the child dies,
-            // so never join: wait a short grace, then use what was captured.
+            guard.kill_and_reap();
+            // Even after killing the process group, a short grace avoids
+            // blocking if a descendant somehow detached into another group.
             let _ = stderr_done_rx.recv_timeout(crate::stderr_tail::STDERR_DRAIN_GRACE);
             let stderr_tail = crate::stderr_tail::snapshot(&stderr_shared);
             let config_warnings = warnings.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
@@ -1686,6 +1804,36 @@ pub mod app_server {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[cfg(unix)]
+        #[test]
+        fn cancellation_handle_is_invalidated_before_reaping_on_explicit_cleanup_and_drop() {
+            use std::os::unix::process::CommandExt;
+            for explicit in [false, true] {
+                let child = Command::new("/bin/sleep").arg("60").process_group(0).spawn().unwrap();
+                let pid = child.id();
+                let calls = std::cell::Cell::new(0);
+                let mut guard = ChildGroupGuard {
+                    child: Some(child),
+                    before_reap: Some(|| {
+                        assert!(
+                            Command::new("/bin/kill")
+                                .args(["-0", &pid.to_string()])
+                                .status()
+                                .unwrap()
+                                .success()
+                        );
+                        calls.set(calls.get() + 1);
+                    }),
+                };
+                if explicit {
+                    guard.kill_and_reap();
+                    assert_eq!(calls.get(), 1);
+                }
+                drop(guard);
+                assert_eq!(calls.get(), 1);
+            }
+        }
 
         #[test]
         fn listen_args_put_the_server_on_stdio() {
@@ -1823,6 +1971,88 @@ pub mod app_server {
             )
             .unwrap_err();
             assert!(matches!(err, Error::NotFound { .. }), "got {err:?}");
+        }
+
+        #[test]
+        fn attach_session_diagnostics_preserves_timeout_and_closed_variants() {
+            let warnings = vec!["invalid config".to_owned()];
+            let timeout = attach_session_diagnostics(
+                Error::Timeout {
+                    after: Duration::from_secs(5),
+                    diagnostics: None,
+                },
+                &warnings,
+                "startup stderr",
+            );
+            assert!(matches!(timeout, Error::Timeout { .. }), "got {timeout:?}");
+            let rendered = timeout.to_string();
+            assert!(rendered.contains("timed out after 5s"), "{rendered}");
+            assert!(rendered.contains("invalid config"), "{rendered}");
+            assert!(rendered.contains("startup stderr"), "{rendered}");
+
+            let closed = attach_session_diagnostics(
+                Error::Closed {
+                    method: "account/rateLimits/read".to_owned(),
+                    diagnostics: None,
+                },
+                &[],
+                "crash detail",
+            );
+            assert!(matches!(closed, Error::Closed { .. }), "got {closed:?}");
+            let rendered = closed.to_string();
+            assert!(rendered.contains("closed without answering"), "{rendered}");
+            assert!(rendered.contains("crash detail"), "{rendered}");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn timeout_kills_launcher_descendant_and_preserves_timeout_with_diagnostics() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let pid_file = dir.path().join("descendant.pid");
+            let script = dir.path().join("fake-codex");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho 'startup warning' >&2\nsleep 60 & echo $! > '{}'\nwait\n",
+                    pid_file.display()
+                ),
+            )
+            .expect("write script");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+
+            let err = request(
+                &script,
+                ClientInfo {
+                    name: "test".into(),
+                    title: None,
+                    version: "0".into(),
+                },
+                "account/rateLimits/read",
+                serde_json::json!({}),
+                Duration::from_millis(300),
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Timeout { .. }), "got {err:?}");
+            assert!(err.to_string().contains("startup warning"), "{err}");
+
+            let pid = std::fs::read_to_string(&pid_file).expect("descendant pid");
+            let pid = pid.trim();
+            let mut alive = true;
+            for _ in 0..250 {
+                let status = Command::new("/bin/kill")
+                    .args(["-0", pid])
+                    .stderr(Stdio::null())
+                    .status()
+                    .expect("kill -0");
+                if !status.success() {
+                    alive = false;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!alive, "descendant {pid} survived app-server timeout");
         }
     }
 }

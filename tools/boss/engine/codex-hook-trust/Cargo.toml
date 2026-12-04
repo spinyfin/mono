@@ -6,6 +6,7 @@ workspace = "../../../.."
 
 [dependencies]
 bon = { workspace = true }
+process-runner = { path = "../../../../lib/rust/process_runner" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

@@ -12,6 +12,7 @@
 /// the report is the provider's, fetched by Claude Code from its own usage
 /// endpoint; Boss neither computes it nor sees the credential behind it.
 pub mod claude {
+    mod admission;
     use std::path::PathBuf;
     use std::process::Stdio;
 
@@ -80,6 +81,10 @@ pub mod claude {
     impl DriverQuotaProbe for ClaudeQuotaProbe {
         fn driver(&self) -> &'static str {
             DRIVER_SLUG_CLAUDE
+        }
+
+        async fn probe_admission(&self, model: &str) -> crate::admission::AdmissionReport {
+            self.admission(model).await
         }
 
         async fn probe(&self) -> DriverQuotaOutcome {
@@ -205,6 +210,7 @@ pub mod claude {
 /// no turn is taken, and no credential passes through Boss — the child
 /// resolves `$CODEX_HOME/auth.json` itself.
 pub mod codex {
+    mod admission;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -215,6 +221,21 @@ pub mod codex {
     use crate::DEFAULT_PROBE_TIMEOUT;
     use crate::DriverQuotaProbe;
     use crate::parse::{parse_codex_rate_limits, unavailable};
+
+    fn is_auth_error(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        [
+            "not authenticated",
+            "unauthenticated",
+            "authentication required",
+            "authentication failed",
+            "not logged in",
+            "please log in",
+            "codex login",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    }
 
     /// The app-server method carrying the plan-level rate limit.
     const METHOD_RATE_LIMITS: &str = "account/rateLimits/read";
@@ -251,6 +272,10 @@ pub mod codex {
             DRIVER_SLUG_CODEX
         }
 
+        async fn probe_admission(&self, model: &str) -> crate::admission::AdmissionReport {
+            self.admission(model).await
+        }
+
         async fn probe(&self) -> DriverQuotaOutcome {
             let program = self.program.clone();
             let timeout = self.timeout;
@@ -277,7 +302,7 @@ pub mod codex {
                     format!("`{}` is not installed or not on PATH", program.display()),
                 ),
                 Ok(Err(AppServerError::Rpc { message, .. })) => {
-                    let kind = if message.contains("auth") || message.contains("login") {
+                    let kind = if is_auth_error(&message) {
                         DriverQuotaFailureKind::NotAuthenticated
                     } else {
                         DriverQuotaFailureKind::ProbeFailed
@@ -350,6 +375,7 @@ pub mod codex {
 /// sign-in state. "Not signed in" means no account, no refresh token, or a
 /// refresh the issuer rejected.
 pub mod grok {
+    mod admission;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -696,6 +722,10 @@ pub mod grok {
     impl DriverQuotaProbe for GrokQuotaProbe {
         fn driver(&self) -> &'static str {
             DRIVER_SLUG_GROK
+        }
+
+        async fn probe_admission(&self, model: &str) -> crate::admission::AdmissionReport {
+            self.admission(model).await
         }
 
         async fn probe(&self) -> DriverQuotaOutcome {

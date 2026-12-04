@@ -95,19 +95,25 @@ pub(crate) fn codex(result: &serde_json::Value) -> DriverQuotaOutcome {
     DriverQuotaOutcome::Reading(DriverQuotaReading::from_windows(windows, 0))
 }
 
-fn codex_windows(
-    limits: &serde_json::Value,
-    map_id: Option<&str>,
-    windows: &mut Vec<DriverQuotaLimit>,
-) -> Result<(), &'static str> {
+/// Identity is available even when the provider omits every quota window.
+pub(crate) fn codex_group<'a>(limits: &'a serde_json::Value, map_id: Option<&'a str>) -> (&'a str, Option<&'a str>) {
     // Legacy plan snapshots omit the id; the named plan copy is `codex`.
     let group = limits
         .get("limitId")
         .and_then(|v| v.as_str())
         .or(map_id)
         .unwrap_or("codex");
+    let label = limits.get("limitName").and_then(|v| v.as_str()).or(Some(group));
+    (group, label)
+}
+
+fn codex_windows(
+    limits: &serde_json::Value,
+    map_id: Option<&str>,
+    windows: &mut Vec<DriverQuotaLimit>,
+) -> Result<(), &'static str> {
+    let (group, group_label) = codex_group(limits, map_id);
     let applies = group == "codex";
-    let group_label = limits.get("limitName").and_then(|v| v.as_str()).or(Some(group));
     for slot in ["primary", "secondary"] {
         let Some(value) = limits.get(slot).filter(|v| !v.is_null()) else {
             continue;

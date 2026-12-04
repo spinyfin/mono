@@ -18,8 +18,53 @@ impl DriverQuotaProbe for AgyQuotaProbe {
         boss_protocol::DRIVER_SLUG_AGY
     }
 
+    async fn probe_admission(&self, model: &str) -> boss_engine_driver_quota::admission::AdmissionReport {
+        use boss_engine_driver_quota::admission::{AdmissionFailure, AdmissionOutcome, AdmissionReport};
+        let started = std::time::Instant::now();
+        if !model.starts_with("gemini-") {
+            return AdmissionReport::new(AdmissionOutcome::Failed(AdmissionFailure::UnsupportedModel), 0, started);
+        }
+        let outcome = admission_from_usage_result(
+            tokio::task::spawn_blocking(boss_engine_driver::agy::quota::usage_json).await,
+            model,
+        );
+        AdmissionReport::new(outcome, 1, started)
+    }
+
     async fn probe(&self) -> DriverQuotaOutcome {
         outcome_from_usage_result(tokio::task::spawn_blocking(boss_engine_driver::agy::quota::usage_json).await)
+    }
+}
+
+fn admission_from_usage_result(
+    joined: Result<anyhow::Result<String>, tokio::task::JoinError>,
+    model: &str,
+) -> boss_engine_driver_quota::admission::AdmissionOutcome {
+    use boss_engine_driver_quota::admission::{AdmissionFailure, AdmissionOutcome};
+    match joined {
+        Ok(Ok(output)) => boss_engine_driver_quota::admission::agy(&output, model),
+        Ok(Err(err)) => admission_runner_error(&err),
+        _ => AdmissionOutcome::Failed(AdmissionFailure::Unknown),
+    }
+}
+
+fn admission_runner_error(error: &anyhow::Error) -> boss_engine_driver_quota::admission::AdmissionOutcome {
+    use boss_engine_driver::agy::quota::QuotaProbeError;
+    use boss_engine_driver_quota::admission::{AdmissionFailure, AdmissionOutcome};
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<boss_engine_driver::agy::AgyNotInstalled>()
+            .is_some()
+    }) {
+        return AdmissionOutcome::Failed(AdmissionFailure::NotInstalled);
+    }
+    match error.downcast_ref::<QuotaProbeError>() {
+        Some(QuotaProbeError::Authentication) => AdmissionOutcome::Failed(AdmissionFailure::Authentication),
+        Some(QuotaProbeError::Network) => AdmissionOutcome::Failed(AdmissionFailure::Network),
+        Some(QuotaProbeError::Exhausted { reset_epoch_s }) => AdmissionOutcome::Exhausted {
+            resets_at_epoch_s: *reset_epoch_s,
+        },
+        _ => AdmissionOutcome::Failed(AdmissionFailure::Unknown),
     }
 }
 
@@ -125,5 +170,82 @@ mod tests {
             } => {}
             other => panic!("expected Unparseable, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use boss_engine_driver::agy::quota::QuotaProbeError;
+    use boss_engine_driver_quota::admission::{AdmissionFailure, AdmissionOutcome};
+
+    #[test]
+    fn typed_runner_failures_map_without_leaking_text() {
+        for (error, expected) in [
+            (
+                QuotaProbeError::Authentication,
+                AdmissionOutcome::Failed(AdmissionFailure::Authentication),
+            ),
+            (
+                QuotaProbeError::Network,
+                AdmissionOutcome::Failed(AdmissionFailure::Network),
+            ),
+            (
+                QuotaProbeError::Unknown,
+                AdmissionOutcome::Failed(AdmissionFailure::Unknown),
+            ),
+            (
+                QuotaProbeError::Exhausted {
+                    reset_epoch_s: Some(123),
+                },
+                AdmissionOutcome::Exhausted {
+                    resets_at_epoch_s: Some(123),
+                },
+            ),
+            (
+                QuotaProbeError::Exhausted { reset_epoch_s: None },
+                AdmissionOutcome::Exhausted {
+                    resets_at_epoch_s: None,
+                },
+            ),
+        ] {
+            assert_eq!(
+                admission_runner_error(&anyhow::Error::new(error).context("secret")),
+                expected
+            );
+        }
+        assert_eq!(
+            admission_runner_error(
+                &anyhow::Error::new(boss_engine_driver::agy::AgyNotInstalled("secret".into())).context("wrapper")
+            ),
+            AdmissionOutcome::Failed(AdmissionFailure::NotInstalled)
+        );
+        assert_eq!(
+            admission_runner_error(&anyhow::anyhow!("secret")),
+            AdmissionOutcome::Failed(AdmissionFailure::Unknown)
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_model_does_not_spawn_and_join_failure_is_unknown() {
+        let report = AgyQuotaProbe.probe_admission("claude-opus").await;
+        assert_eq!(report.requests, 0);
+        assert_eq!(
+            report.outcome,
+            AdmissionOutcome::Failed(AdmissionFailure::UnsupportedModel)
+        );
+        let joined = tokio::spawn(async {
+            panic!("fixture panic");
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            admission_from_usage_result(Err(joined), "gemini-3-pro"),
+            AdmissionOutcome::Failed(AdmissionFailure::Unknown)
+        );
+        assert_eq!(
+            admission_from_usage_result(Ok(Ok("{}".into())), "gemini-3-pro"),
+            AdmissionOutcome::Failed(AdmissionFailure::Unknown)
+        );
     }
 }
