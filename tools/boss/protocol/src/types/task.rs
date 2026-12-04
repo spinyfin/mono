@@ -97,28 +97,29 @@ pub struct BlockedPrerequisite {
     pub needs_human_action: bool,
 }
 
-/// Engine-derived block state for a card's in-progress revisions
-/// (`has_in_progress_revision && in_revision_blocked_only`). Summarizes why
-/// the active revision(s) are blocked, including any unmet prerequisites and
-/// non-dependency block reasons, so the card's Revision status popover can
-/// render them without reconstructing revision chains or dependencies.
+/// Engine-derived block state for a blocked work item itself
+/// (`Task::block_state`) or for a chain root's blocked in-progress revisions
+/// (`Task::revision_block_state`). Summarizes why the item or its active
+/// revision(s) are blocked, including any unmet prerequisites and
+/// non-dependency block reasons, so card status popovers can render them
+/// without reconstructing revision chains, dependencies, or actionability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
-pub struct RevisionBlockState {
-    /// Engine-selected summary for the blocked revision status
-    /// (e.g. `"Revision: waiting for dependencies"` or
-    /// `"Revision: needs attention"`).
+pub struct WorkItemBlockState {
+    /// Engine-selected summary for the blocked status
+    /// (e.g. `"Revision: waiting for dependencies"`,
+    /// `"Revision: needs attention"`, `"Blocked: waiting for dependencies"`).
     pub summary: String,
-    /// True when any blocked revision or unmet prerequisite requires human
-    /// action.
+    /// True when the blocked work item, any blocked revision, or any unmet
+    /// prerequisite requires human action.
     #[serde(default)]
     #[builder(default)]
     pub needs_human_action: bool,
-    /// Non-dependency block details from the blocked revisions in the chain.
+    /// Non-dependency block details from the blocked work item or revisions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub details: Vec<String>,
-    /// Unmet prerequisites across the blocked revisions in the chain.
+    /// Unmet prerequisites gating the blocked work item or revisions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub prerequisites: Vec<BlockedPrerequisite>,
@@ -1421,10 +1422,16 @@ pub struct Task {
     #[builder(default)]
     pub blocked_prerequisites: Vec<BlockedPrerequisite>,
 
+    /// Engine-derived block state for this work item itself when its status is
+    /// `blocked` (covers standalone revisions, chores, project tasks, etc.).
+    /// `None` when the work item is not blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_state: Option<WorkItemBlockState>,
+
     /// Engine-derived block state for a card's blocked in-progress revisions.
     /// `None` when the card has no blocked in-progress revisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision_block_state: Option<RevisionBlockState>,
+    pub revision_block_state: Option<WorkItemBlockState>,
 
     /// Resolved doc-link state for this work item, derived from the
     /// task's own `doc_*` columns. Independent of `kind`: any work item

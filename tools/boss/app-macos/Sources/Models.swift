@@ -172,9 +172,12 @@ struct WorkTask: Identifiable, Hashable {
     /// Unmet prerequisites gating this work item itself, derived by the engine.
     /// Mirrors `blocked_prerequisites` on the wire.
     var blockedPrerequisites: [WorkBlockedPrerequisite] = []
+    /// Engine-derived block state for this blocked work item itself (standalone
+    /// revisions, chores, project tasks, etc.). Mirrors `block_state` on the wire.
+    var blockState: WorkItemBlockState? = nil
     /// Engine-derived block state for a card's blocked in-progress revisions.
     /// Mirrors `revision_block_state` on the wire.
-    var revisionBlockState: WorkRevisionBlockState? = nil
+    var revisionBlockState: WorkItemBlockState? = nil
     /// `true` when at least one non-blocked descendant revision targets CI
     /// (`ci-fix:*` or human-filed). Unrelated review or conflict revisions
     /// leave this `false`. Mirrors `has_in_progress_ci_fix_revision` on the wire.
@@ -891,20 +894,20 @@ struct WorkBlockedPrerequisite: Identifiable, Hashable {
     }
 }
 
-/// Engine-derived block state for a card's blocked in-progress revisions
-/// (`Task.revision_block_state`).
-struct WorkRevisionBlockState: Hashable {
+/// Engine-derived block state for a blocked work item (`Task.block_state`) or
+/// a card's blocked in-progress revisions (`Task.revision_block_state`).
+struct WorkItemBlockState: Hashable {
     let summary: String
     let needsHumanAction: Bool
     let details: [String]
     let prerequisites: [WorkBlockedPrerequisite]
 
-    static func parse(_ raw: Any?) -> WorkRevisionBlockState? {
+    static func parse(_ raw: Any?) -> WorkItemBlockState? {
         guard let dict = raw as? [String: Any],
               let summary = dict["summary"] as? String else {
             return nil
         }
-        return WorkRevisionBlockState(
+        return WorkItemBlockState(
             summary: summary,
             needsHumanAction: (dict["needs_human_action"] as? Bool) ?? false,
             details: (dict["details"] as? [String]) ?? [],

@@ -253,7 +253,8 @@ extension EngineClient {
             hasInProgressRevision: (payload["has_in_progress_revision"] as? Bool) ?? false,
             inRevisionBlockedOnly: (payload["in_revision_blocked_only"] as? Bool) ?? false,
             blockedPrerequisites: WorkBlockedPrerequisite.parseArray(payload["blocked_prerequisites"]),
-            revisionBlockState: WorkRevisionBlockState.parse(payload["revision_block_state"]),
+            blockState: WorkItemBlockState.parse(payload["block_state"]),
+            revisionBlockState: WorkItemBlockState.parse(payload["revision_block_state"]),
             hasInProgressCiFixRevision: (payload["has_in_progress_ci_fix_revision"] as? Bool) ?? false,
             hasAttachments: (payload["has_attachments"] as? Bool) ?? false,
             effortLevel: (payload["effort_level"] as? String)
