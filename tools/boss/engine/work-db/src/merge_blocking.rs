@@ -763,7 +763,7 @@ mod tests {
         let db = test_db();
         let (product_id, chore_id) = seed_review_chore(&db, "gh-mq");
         let intent = db.record_merge_intent(&chore_id, PR, Some("aaaaaaa")).unwrap();
-        db.note_merge_intent_left_queue(&chore_id, PR, "failed_checks", i64::MAX / 2)
+        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "failed_checks", i64::MAX / 2, None)
             .unwrap();
 
         let item = get_chore(&db, &product_id, &chore_id);
@@ -1057,7 +1057,7 @@ mod tests {
         let db = test_db();
         let (product_id, chore_id) = seed_review_chore(&db, "gh-conflict-evict");
         db.record_merge_intent(&chore_id, PR, Some("aaaaaaa")).unwrap();
-        db.note_merge_intent_left_queue(&chore_id, PR, "merge_conflict", i64::MAX / 2)
+        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "merge_conflict", i64::MAX / 2, None)
             .unwrap();
 
         let item = get_chore(&db, &product_id, &chore_id);
@@ -1074,7 +1074,7 @@ mod tests {
     fn github_conflict_eviction_without_merge_intent_and_clears_on_github_resubmit() {
         let db = test_db();
         let (product_id, chore_id) = seed_review_chore(&db, "gh-origin-evict");
-        db.note_merge_intent_left_queue(&chore_id, PR, "MERGE_CONFLICT", i64::MAX / 2)
+        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "MERGE_CONFLICT", i64::MAX / 2, None)
             .unwrap();
 
         let item = get_chore(&db, &product_id, &chore_id);
@@ -1109,7 +1109,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        db.note_merge_intent_left_queue(&chore_id, PR, "MERGE_CONFLICT", i64::MAX / 2)
+        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "MERGE_CONFLICT", i64::MAX / 2, None)
             .unwrap();
         let conflict = get_chore(&db, &product_id, &chore_id);
         assert_eq!(
@@ -1125,7 +1125,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        db.note_merge_intent_left_queue(&chore_id, PR, "FAILED_CHECKS", i64::MAX / 2)
+        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "FAILED_CHECKS", i64::MAX / 2, None)
             .unwrap();
         db.connect()
             .unwrap()
@@ -1144,7 +1144,7 @@ mod tests {
         let db = test_db();
         let (product_id, chore_id) = seed_review_chore(&db, "gh-rearm");
         db.record_merge_intent(&chore_id, PR, Some("aaaaaaa")).unwrap();
-        db.note_merge_intent_left_queue(&chore_id, PR, "merge_conflict", i64::MAX / 2)
+        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "merge_conflict", i64::MAX / 2, None)
             .unwrap();
         db.set_task_merge_queue_state(&chore_id, Some("auto_merge_enabled"), Some("{}"))
             .unwrap();
@@ -1165,7 +1165,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        db.note_merge_intent_left_queue(&chore_id, PR, "manual_removal", i64::MAX / 2)
+        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "manual_removal", i64::MAX / 2, None)
             .unwrap();
         let item = get_chore(&db, &product_id, &chore_id);
         let blocking = item.merge_blocking_state.as_ref().unwrap();

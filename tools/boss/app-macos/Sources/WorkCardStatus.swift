@@ -105,13 +105,17 @@ struct WorkCardStatus: Equatable, Identifiable {
             case "fail":
                 let exhausted = context.ciFailureBadge?.state == .exhausted || task.blockedReason == "ci_failure_exhausted"
                     || ["ci_transient_exhausted", "ci_fix_exhausted"].contains(task.reviewBlockedCategory ?? "")
+                let queueFailure = task.mergeBlockingState?.kind == MergeBlockingKind.queueRejectedCi
                 let revisionRunning = task.hasInProgressRevision && !task.inRevisionBlockedOnly
                 let repairEnded = ["failed", "abandoned"].contains(context.ciRepairStatus ?? "")
-                let repairing = revisionRunning || (!exhausted && !repairEnded && (context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
-                    || ["ci_transient_retrying", "ci_fix_revision_live"].contains(task.reviewBlockedCategory ?? "")))
-                let stopped = !repairing && repairEnded
-                result = Self(id: .ci, tone: repairing ? .pending : .attention, symbol: "xmark.circle.fill",
-                              summary: repairing ? "CI: failed, repair in progress" : stopped ? "CI: failed, automatic repair stopped" : exhausted ? "CI: failed, automatic repair exhausted" : "CI: failed, needs attention")
+                // Exhausted budgets always win: a running revision cannot be shown to target this failure.
+                let repairing = !exhausted && (revisionRunning || (!repairEnded && (context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
+                    || ["ci_transient_retrying", "ci_fix_revision_live"].contains(task.reviewBlockedCategory ?? ""))))
+                let stopped = !repairing && !exhausted && repairEnded
+                // Without repair evidence the failure awaits diagnosis (amber), except a current-head queue failure with no fix.
+                let needsAttention = exhausted || stopped || (queueFailure && !repairing)
+                result = Self(id: .ci, tone: needsAttention ? .attention : .pending, symbol: "xmark.circle.fill",
+                              summary: repairing ? "CI: failed, repair in progress" : stopped ? "CI: failed, automatic repair stopped" : exhausted ? "CI: failed, automatic repair exhausted" : queueFailure ? "CI: failed, needs attention" : "CI: failed, repair eligibility unknown; awaiting diagnosis")
             case "in_progress": result = Self(id: .ci, tone: .progress, symbol: "clock", summary: "CI: checks running")
             default: break
             }

@@ -9,17 +9,10 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     if crate::schema_init::table_has_column(conn, "tasks", "github_dequeue_head_sha")? {
         return Ok(());
     }
-    conn.execute_batch(
-        "ALTER TABLE tasks ADD COLUMN github_dequeue_head_sha TEXT;
-         UPDATE tasks SET github_dequeue_head_sha = (
-             SELECT mi.approved_head_sha
-             FROM merge_intents mi
-             WHERE mi.work_item_id = tasks.id AND mi.pr_url = tasks.github_dequeue_pr_url
-               AND mi.last_dequeue_at = tasks.github_dequeue_at
-               AND mi.automatic_merges = 0
-             ORDER BY mi.rowid DESC LIMIT 1
-         ) WHERE github_dequeue_reason IS NOT NULL;",
-    )?;
+    // No backfill: a merge intent's approved head is the head a person approved
+    // (refreshable on rearm), not provably the head GitHub dequeued. Existing
+    // events keep a NULL head and stay visible until a replay supplies one.
+    conn.execute_batch("ALTER TABLE tasks ADD COLUMN github_dequeue_head_sha TEXT;")?;
     Ok(())
 }
 
@@ -49,20 +42,19 @@ mod tests {
     use crate::{WorkDb, WorkItemPatch};
 
     #[test]
-    fn upgrade_recovers_head_only_from_the_matching_merge_attempt() {
+    fn upgrade_leaves_existing_dequeue_head_unknown() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE tasks (id TEXT, github_dequeue_pr_url TEXT, github_dequeue_at INTEGER, github_dequeue_reason TEXT);
              CREATE TABLE merge_intents (work_item_id TEXT, pr_url TEXT, last_dequeue_at INTEGER, approved_head_sha TEXT, automatic_merges INTEGER);
              INSERT INTO tasks VALUES ('item', 'pr', 100, 'failed_checks');
-             INSERT INTO merge_intents VALUES ('item', 'pr', 100, 'old', 0);
-             INSERT INTO merge_intents VALUES ('item', 'pr', 200, 'new', 0);",
+             INSERT INTO merge_intents VALUES ('item', 'pr', 100, 'approved-but-not-dequeued', 0);",
         ).unwrap();
         super::migrate(&conn).unwrap();
-        let head: String = conn
+        let head: Option<String> = conn
             .query_row("SELECT github_dequeue_head_sha FROM tasks", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(head, "old");
+        assert_eq!(head, None);
     }
 
     #[test]

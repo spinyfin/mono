@@ -706,8 +706,14 @@ async fn a_request_waits_through_the_fix_and_is_merged_again_once_it_lands() {
             [],
         )
         .unwrap();
-    f.db.note_merge_intent_left_queue(id, PR, "failed_checks", boss_engine_utils::epoch_time::now_epoch_secs())
-        .unwrap();
+    f.db.note_merge_intent_left_queue_at_head(
+        id,
+        PR,
+        "failed_checks",
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+        None,
+    )
+    .unwrap();
     f.settle().await;
     assert!(f.standing().is_some(), "the CI fix that is owed has not started");
     // CI remediation starts as `ci_watch` starts it: the attempt is
@@ -787,11 +793,12 @@ async fn a_request_removed_from_the_queue_by_hand_is_not_settled_again() {
             [],
         )
         .unwrap();
-    f.db.note_merge_intent_left_queue(
+    f.db.note_merge_intent_left_queue_at_head(
         id,
         PR,
         "manual_removal",
         boss_engine_utils::epoch_time::now_epoch_secs(),
+        None,
     )
     .unwrap();
     f.settle().await;
@@ -896,11 +903,12 @@ async fn queue_eviction_does_not_settle_while_ai_review_is_due() {
                 [],
             )
             .unwrap();
-        f.db.note_merge_intent_left_queue(
+        f.db.note_merge_intent_left_queue_at_head(
             id,
             PR,
             "merge_conflict",
             boss_engine_utils::epoch_time::now_epoch_secs(),
+            None,
         )
         .unwrap();
         match f.db.get_work_item(id).unwrap() {
@@ -930,8 +938,14 @@ async fn a_stale_owed_fix_with_no_attempt_ends_in_review() {
             [],
         )
         .unwrap();
-    f.db.note_merge_intent_left_queue(id, PR, "failed_checks", boss_engine_utils::epoch_time::now_epoch_secs())
-        .unwrap();
+    f.db.note_merge_intent_left_queue_at_head(
+        id,
+        PR,
+        "failed_checks",
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+        None,
+    )
+    .unwrap();
     assert!(f.standing().is_some());
     f.db.connect()
         .unwrap()
@@ -963,8 +977,14 @@ async fn a_declined_ci_fix_ends_rather_than_waiting() {
             [],
         )
         .unwrap();
-    f.db.note_merge_intent_left_queue(id, PR, "failed_checks", boss_engine_utils::epoch_time::now_epoch_secs())
-        .unwrap();
+    f.db.note_merge_intent_left_queue_at_head(
+        id,
+        PR,
+        "failed_checks",
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+        None,
+    )
+    .unwrap();
     f.db.decline_owed_merge_intent_ci_fix(id, PR, crate::work::MergeIntentCiFixDecline::BudgetExhausted)
         .unwrap();
     f.settle().await;
@@ -1004,8 +1024,14 @@ async fn a_stale_owed_fix_ends_even_after_an_earlier_ci_attempt_finished() {
             [],
         )
         .unwrap();
-    f.db.note_merge_intent_left_queue(id, PR, "failed_checks", boss_engine_utils::epoch_time::now_epoch_secs())
-        .unwrap();
+    f.db.note_merge_intent_left_queue_at_head(
+        id,
+        PR,
+        "failed_checks",
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+        None,
+    )
+    .unwrap();
     // Order: request < earlier attempt < fix owed since < now - 600.
     let conn = f.db.connect().unwrap();
     conn.execute(

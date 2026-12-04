@@ -41,7 +41,7 @@ final class WorkCardStatusTests: XCTestCase {
         var task = task()
         let cases: [(String?, WorkCardStatus.Tone)] = [
             (nil, .neutral), ("unknown", .neutral), ("future_state", .neutral),
-            ("success", .good), ("fail", .attention), ("in_progress", .progress)
+            ("success", .good), ("fail", .pending), ("in_progress", .progress)
         ]
         for (raw, tone) in cases {
             task.ciRequiredState = raw
@@ -77,6 +77,19 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertFalse(status(task, .ci, context: stopped).summary.contains("stopped"))
         task.inRevisionBlockedOnly = true
         XCTAssertEqual(status(task, .ci, context: stopped).tone, .attention)
+    }
+
+    func testExhaustedRepairStaysRedWithRunningRevision() {
+        var task = task()
+        task.ciRequiredState = "fail"
+        task.hasInProgressRevision = true
+        task.blockedReason = "ci_failure_exhausted"
+        let result = status(task, .ci)
+        XCTAssertEqual(result.tone, .attention)
+        XCTAssertTrue(result.summary.contains("exhausted"))
+        task.blockedReason = nil
+        task.reviewBlockedCategory = "ci_fix_exhausted"
+        XCTAssertEqual(status(task, .ci).tone, .attention)
     }
 
     func testQueuePositionAndCIRejectionAreNotDuplicateMergeFailures() {

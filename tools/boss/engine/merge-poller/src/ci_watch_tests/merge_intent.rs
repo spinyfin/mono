@@ -25,7 +25,7 @@ async fn rebounce_decline_gates_end_the_owed_merge_request() {
                 rusqlite::params![(now - 10).to_string(), requested.id],
             )
             .unwrap();
-        db.note_merge_intent_left_queue(&chore, pr, "failed_checks", now)
+        db.note_merge_intent_left_queue_at_head(&chore, pr, "failed_checks", now, None)
             .unwrap();
         match gate {
             "maintenance" => {
