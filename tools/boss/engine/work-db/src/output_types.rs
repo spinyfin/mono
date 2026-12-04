@@ -260,11 +260,20 @@ pub struct WorkerPrCompletion {
 /// instead of failing the whole finalize and leaking the lease/pane.
 #[derive(Debug, Clone)]
 pub struct WorkerFailureCompletion {
-    pub question_attention: Option<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
+    /// Attentions from committed writes, for post-commit frontend publication.
+    pub attentions: Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
     pub execution: WorkExecution,
     pub work_item: Option<WorkItem>,
     pub released_lease_id: Option<String>,
     pub released_workspace_id: Option<String>,
+}
+
+/// Committed progression finalization and the attentions its caller must publish.
+#[derive(Debug, Clone)]
+pub struct ProgressionCompletion {
+    pub execution: WorkExecution,
+    /// Attentions from committed writes, for post-commit frontend publication.
+    pub attentions: Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
 }
 
 /// One row from [`WorkDb::list_chores_pending_merge_check`]: a chore

@@ -1199,9 +1199,73 @@ fn done_records_the_disposition_and_a_delivered_run_looks_for_no_pr() {
         assert_eq!(fx.db.progression_disposition(&run).unwrap(), Some(disposition));
         // Finishing the run never needs a PR, a lease or a checkout.
         let finished = fx.db.finish_progression_declared(&run).unwrap().expect("finished");
-        assert_eq!(finished.status, ExecutionStatus::Completed);
+        assert_eq!(finished.execution.status, ExecutionStatus::Completed);
         assert_eq!(fx.task(&item).status, TaskStatus::Todo, "the item itself is untouched");
         assert!(fx.db.finish_progression_declared(&run).unwrap().is_none(), "idempotent");
+    }
+}
+
+#[test]
+fn progression_finalization_returns_fallback_attention_only_after_commit() {
+    for deadline in [false, true] {
+        let fx = fx();
+        let item = fx.chore("Too many files");
+        fx.fail(&item, "worker_failed");
+        let run = fx.run(&item, FINGERPRINT, STUCK);
+        let outcome = done(
+            &fx,
+            &run,
+            json!({
+                "outcome": "blocked",
+                "summary": "The change is 48 files against a limit of 30",
+                "criterion": "3",
+                "question": {
+                    "answer_type": {
+                        "kind": "create_prerequisite_task",
+                        "name": "Extract the first capability",
+                        "brief": "Land the first capability as its own PR. The remainder stays on this task.",
+                        "file_count_bypass": {"files": 48, "limit": 30}
+                    },
+                    "explanation": "Context:\nThe change is 48 files against a limit of 30.\nRecommendation:\nLand the first capability as its own PR, then finish the rest."
+                }
+            }),
+            "split",
+        );
+        assert_eq!(outcome.proposal.state, ProposalState::Applied);
+        // The item became terminal after the declaration, so the split cannot park it.
+        fx.sql(&format!("UPDATE tasks SET status = 'done' WHERE id = '{item}'"));
+        fx.sql(
+            "CREATE TRIGGER reject_progression_finish BEFORE UPDATE OF status ON work_executions
+        WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'reject progression finish'); END;",
+        );
+        let finish = || {
+            if deadline {
+                fx.db.finish_progression_at_deadline(&run, "deadline")
+            } else {
+                fx.db.finish_progression_declared(&run)
+            }
+        };
+        assert!(finish().is_err());
+        let count: i64 = fx
+            .db
+            .connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM attentions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        fx.sql("DROP TRIGGER reject_progression_finish");
+        let finished = finish().unwrap().unwrap();
+        assert_eq!(finished.execution.status, ExecutionStatus::Completed);
+        assert_eq!(finished.attentions.len(), 1);
+        let (attention, group) = &finished.attentions[0];
+        assert_eq!(
+            fx.db.list_attentions_for_group(&group.id).unwrap(),
+            vec![attention.clone()]
+        );
+        assert!(
+            finish().unwrap().is_none(),
+            "terminal retries return no duplicate attention"
+        );
     }
 }
 
@@ -1232,7 +1296,7 @@ fn over_limit_split_on_a_progression_run_creates_the_prerequisite_and_progresses
     );
     assert_eq!(outcome.proposal.state, ProposalState::Applied);
     let finished = fx.db.finish_progression_declared(&run).unwrap().expect("finished");
-    assert_eq!(finished.status, ExecutionStatus::Completed);
+    assert_eq!(finished.execution.status, ExecutionStatus::Completed);
     assert_eq!(
         fx.db.progression_disposition(&run).unwrap(),
         Some(ProgressionDisposition::Progressed)
@@ -1316,7 +1380,7 @@ fn failed_progression_split_preserves_an_owner_question() {
                 .unwrap();
         }
         let finished = fx.db.finish_progression_declared(&run).unwrap().expect("finished");
-        assert_eq!(finished.status, ExecutionStatus::Completed);
+        assert_eq!(finished.execution.status, ExecutionStatus::Completed);
         assert_eq!(
             fx.db.progression_disposition(&run).unwrap(),
             Some(ProgressionDisposition::Asked)
@@ -1497,7 +1561,7 @@ fn asking_parks_the_item_on_the_question_and_completes_the_run_as_asked() {
     );
     let finished = fx.db.finish_progression_declared(&run).unwrap().unwrap();
     assert_eq!(
-        finished.status,
+        finished.execution.status,
         ExecutionStatus::Completed,
         "an asked run is not a failed run"
     );
@@ -1550,7 +1614,7 @@ fn declaration_after_deadline_observation_still_parks_the_question() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        finished.status,
+        finished.execution.status,
         ExecutionStatus::Completed,
         "an asked run is not a failed run"
     );

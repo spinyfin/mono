@@ -81,7 +81,7 @@ fn a_progression_run_that_filed_a_child_revision_ends_progressed_despite_failing
     );
     let finished = fx.db.finish_progression_declared(&run).unwrap().expect("finished");
     assert_eq!(
-        finished.status,
+        finished.execution.status,
         ExecutionStatus::Completed,
         "a run that declared is completed, never `failed: no disposition`"
     );

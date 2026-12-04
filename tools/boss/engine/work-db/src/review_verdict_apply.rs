@@ -54,8 +54,10 @@ pub struct ReviewVerdictObservation {
 }
 
 /// What one apply pass did beyond the remediation it may have minted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReviewVerdictApplication {
+    /// Attentions from committed writes, for post-commit frontend publication.
+    pub attentions: Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
     /// The remediation work item the verdict minted or already had, if any.
     pub remediation_id: Option<String>,
     /// Findings a raised revision bar stopped from minting a revision, rendered as the one PR
@@ -82,8 +84,10 @@ struct ReviewVerdictCommitExtras<'a> {
 }
 
 /// Count from one apply pass.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReviewVerdictApplyStats {
+    /// Attentions from committed writes, for post-commit frontend publication.
+    pub attentions: Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
     pub applied: usize,
     pub failed: usize,
     pub created_work: usize,
@@ -124,8 +128,9 @@ impl WorkDb {
         ))
     }
 
-    /// Apply one staged `review_verdict`. Returns the remediation work-item
-    /// id when findings warranted a revision or follow-up.
+    /// Test convenience returning only the remediation id. Production callers
+    /// must consume the reporting result, including committed attentions.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply_observed_review_verdict_proposal(
         &self,
         proposal_id: &str,
@@ -137,8 +142,8 @@ impl WorkDb {
             .remediation_id)
     }
 
-    /// [`Self::apply_observed_review_verdict_proposal`], also reporting the below-bar comment the
-    /// caller should post.
+    /// Apply a staged verdict and return its remediation, below-bar comment,
+    /// and committed attentions for the caller to publish.
     pub fn apply_observed_review_verdict_proposal_reporting(
         &self,
         proposal_id: &str,
@@ -169,6 +174,7 @@ impl WorkDb {
         before_commit: impl FnOnce(),
     ) -> Result<ReviewVerdictApplication> {
         let nothing = ReviewVerdictApplication {
+            attentions: Vec::new(),
             remediation_id: None,
             below_bar_comment: None,
         };
@@ -479,7 +485,7 @@ impl WorkDb {
 
         let extra_orphans = scope_decision
             .as_ref()
-            .map(|task| vec![task.id.clone()])
+            .map(|(task, _)| vec![task.id.clone()])
             .unwrap_or_default();
         let silenced: Vec<_> = previously_rejected.iter().filter(|row| row.silenced).cloned().collect();
         let held_back_ids: Vec<String> = silenced
@@ -550,6 +556,7 @@ impl WorkDb {
         };
 
         Ok(ReviewVerdictApplication {
+            attentions: scope_decision.map(|(_, attentions)| attentions).unwrap_or_default(),
             remediation_id: applied_ref,
             below_bar_comment,
         })
@@ -1426,7 +1433,7 @@ mod scope_tombstone_tests {
         );
         let mut conn = db.connect().unwrap();
         let tx = conn.transaction().unwrap();
-        tombstone_orphaned_remediation_in_tx(&tx, &decision.id, &now_string()).unwrap();
+        tombstone_orphaned_remediation_in_tx(&tx, &decision.0.id, &now_string()).unwrap();
         tx.commit().unwrap();
         drop(conn);
         assert_eq!(

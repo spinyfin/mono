@@ -82,19 +82,19 @@ pub fn apply_review_verdict_proposal_with(
     pr_checker: &dyn PrStateChecker,
     observe: &dyn Fn(&MergeParentComparison) -> Vec<String>,
     experiments: &ReviewVerdictExperiments,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<crate::work::ReviewVerdictApplication> {
     let Some(proposal) = db.worker_proposal(proposal_id)? else {
-        return Ok(None);
+        return Ok(crate::work::ReviewVerdictApplication::default());
     };
     if proposal.kind != boss_protocol::ProposalKind::ReviewVerdict
         || proposal.state != boss_protocol::ProposalState::Proposed
     {
-        return Ok(None);
+        return Ok(crate::work::ReviewVerdictApplication::default());
     }
     // The readiness check nudges quorum and files attention for stranded batches once.
     // Leave unready proposals for a later sweep without nudging them a second time.
     if !db.review_verdict_batch_applying(proposal_id)? {
-        return Ok(None);
+        return Ok(crate::work::ReviewVerdictApplication::default());
     }
     let inputs = db.review_verdict_comparison(proposal_id)?;
     let head_observation_generation = db.pr_head_observation_generation(&inputs.cycle_root_id)?;
@@ -129,7 +129,7 @@ pub fn apply_review_verdict_proposal_with(
     if let Some(comment) = &applied.below_bar_comment {
         experiments.post_below_bar_comment(proposal_id, comment);
     }
-    Ok(applied.remediation_id)
+    Ok(applied)
 }
 
 pub fn observe_merge_parent_deletions(input: &MergeParentComparison) -> Vec<String> {
@@ -156,7 +156,8 @@ pub(crate) fn apply_pending_review_verdicts_with(
     for proposal in pending {
         match apply_review_verdict_proposal_with(db, &proposal.id, pr_checker, observe, experiments) {
             Ok(created) => {
-                // `apply_review_verdict_proposal` also returns `Ok(None)`
+                stats.attentions.extend(created.attentions);
+                // A successful apply can also return no remediation
                 // for a proposal it deliberately left `proposed` for
                 // retry (e.g. the batch hasn't reached `applying` yet)
                 // and for a proposal that landed `superseded` in the
@@ -169,7 +170,7 @@ pub(crate) fn apply_pending_review_verdicts_with(
                         ..
                     })) => {
                         stats.applied += 1;
-                        if created.is_some() {
+                        if created.remediation_id.is_some() {
                             stats.created_work += 1;
                         }
                     }
@@ -223,13 +224,21 @@ pub fn spawn_loop(
     dispatch_events: Arc<dyn DispatchEventSink>,
     interval: Duration,
     experiments: ReviewVerdictExperiments,
+    publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>,
 ) -> tokio::task::JoinHandle<()> {
     crate::sweep_loop::spawn_work_sweep_loop(
         work_db,
         coordinator,
         dispatch_events,
         interval,
-        move |work_db, coordinator, _dispatch_events| Box::pin(run_one_pass(work_db, coordinator, experiments.clone())),
+        move |work_db, coordinator, _dispatch_events| {
+            Box::pin(run_one_pass(
+                work_db,
+                coordinator,
+                experiments.clone(),
+                publisher.clone(),
+            ))
+        },
     )
 }
 
@@ -240,6 +249,7 @@ pub async fn run_one_pass(
     work_db: &WorkDb,
     coordinator: Arc<ExecutionCoordinator>,
     experiments: ReviewVerdictExperiments,
+    publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>,
 ) -> ReviewVerdictApplyStats {
     let work_db_clone = work_db.clone();
     let stats = match tokio::task::spawn_blocking(move || {
@@ -268,6 +278,7 @@ pub async fn run_one_pass(
             ReviewVerdictApplyStats::default()
         }
     };
+    publisher.publish_attention_batch(&stats.attentions).await;
     if stats.created_work > 0 {
         coordinator.kick();
     }
@@ -426,7 +437,7 @@ mod observation_tests {
         )
         .unwrap();
 
-        assert_eq!(created, None);
+        assert_eq!(created.remediation_id, None);
         assert_eq!(checker.inspects.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(

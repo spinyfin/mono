@@ -505,6 +505,8 @@ fn infrastructure_failed_items(conn: &Connection) -> Result<Vec<String>> {
 /// What one pass asked the owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LadderQuestion {
+    /// Attentions from committed writes, for post-commit frontend publication.
+    pub attentions: Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
     pub work_item_id: String,
     pub reason: LadderReason,
     pub question_id: String,
@@ -955,6 +957,7 @@ pub(crate) fn file_question_with_details(
         "progression ladder: filed a question for the owner",
     );
     Ok(LadderQuestion {
+        attentions: Vec::new(),
         work_item_id: item_id.to_owned(),
         reason,
         question_id,

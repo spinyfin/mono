@@ -1205,17 +1205,7 @@ impl WorkerCompletionHandler {
         } else {
             ("worker_failure", "worker_failure_finalized")
         };
-        if let Some((attention, group)) = &completion.question_attention {
-            self.publisher
-                .publish_frontend_event_on_product(
-                    &group.product_id,
-                    FrontendEvent::AttentionCreated {
-                        attention: attention.clone(),
-                        group: group.clone(),
-                    },
-                )
-                .await;
-        }
+        self.publisher.publish_attention_batch(&completion.attentions).await;
         self.staged_pr_urls.forget(&execution.id);
         self.nudge_breaker.forget(&execution.id);
         self.build_wait_tracker.forget(&execution.id);

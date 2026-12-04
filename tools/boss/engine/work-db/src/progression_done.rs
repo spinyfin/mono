@@ -196,6 +196,7 @@ fn auto_apply_declared_over_limit_split(
     tx: &mut rusqlite::Transaction<'_>,
     execution: &WorkExecution,
     execution_id: &str,
+    attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
 ) -> Result<DeclaredSplitOutcome> {
     let declaration: Option<(String, String)> = tx
         .query_row(
@@ -235,7 +236,12 @@ fn auto_apply_declared_over_limit_split(
     {
         return Ok(DeclaredSplitOutcome::Question);
     }
-    crate::attentions::worker_questions::create_in_tx(tx, &task, execution_id, question)?;
+    attentions.push(crate::attentions::worker_questions::create_in_tx(
+        tx,
+        &task,
+        execution_id,
+        question,
+    )?);
     Ok(DeclaredSplitOutcome::AttentionFiled)
 }
 
@@ -304,12 +310,16 @@ impl WorkDb {
     /// `Ok(None)` when the execution is already terminal. An execution with no
     /// recorded disposition is an error; the caller fails it as `no disposition`
     /// instead.
-    pub fn finish_progression_declared(&self, execution_id: &str) -> Result<Option<WorkExecution>> {
+    pub fn finish_progression_declared(&self, execution_id: &str) -> Result<Option<ProgressionCompletion>> {
         self.finish_progression_or_timeout(execution_id, None)
     }
 
     /// Resolve the current declaration or fail the deadline under one write lock.
-    pub fn finish_progression_at_deadline(&self, execution_id: &str, reason: &str) -> Result<Option<WorkExecution>> {
+    pub fn finish_progression_at_deadline(
+        &self,
+        execution_id: &str,
+        reason: &str,
+    ) -> Result<Option<ProgressionCompletion>> {
         self.finish_progression_or_timeout(execution_id, Some(reason))
     }
 
@@ -317,7 +327,7 @@ impl WorkDb {
         &self,
         execution_id: &str,
         timeout_reason: Option<&str>,
-    ) -> Result<Option<WorkExecution>> {
+    ) -> Result<Option<ProgressionCompletion>> {
         let mut conn = self.connect()?;
         let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
@@ -341,15 +351,20 @@ impl WorkDb {
             let mut pending = PendingEvents::new();
             stage_execution_terminal(&mut pending, &tx, execution_id, &updated.work_item_id)?;
             commit_and_publish(tx, pending, self.event_bus())?;
-            return Ok(Some(updated));
+            return Ok(Some(ProgressionCompletion {
+                execution: updated,
+                attentions: Vec::new(),
+            }));
         }
         let disposition = disposition
             .context("progression run has no recorded disposition")?
             .parse::<ProgressionDisposition>()
             .map_err(anyhow::Error::msg)?;
         let mut pending = PendingEvents::new();
+        let mut attentions = Vec::new();
         if disposition == ProgressionDisposition::Asked {
-            let auto_applied = auto_apply_declared_over_limit_split(&mut pending, &mut tx, &execution, execution_id)?;
+            let auto_applied =
+                auto_apply_declared_over_limit_split(&mut pending, &mut tx, &execution, execution_id, &mut attentions)?;
             if matches!(auto_applied, DeclaredSplitOutcome::Applied) {
                 tx.execute(
                     "UPDATE work_executions SET progression_disposition = ?2 WHERE id = ?1",
@@ -390,6 +405,9 @@ impl WorkDb {
         let updated = query_execution(&tx, execution_id).require("execution", execution_id)?;
         stage_execution_terminal(&mut pending, &tx, execution_id, &updated.work_item_id)?;
         commit_and_publish(tx, pending, self.event_bus())?;
-        Ok(Some(updated))
+        Ok(Some(ProgressionCompletion {
+            execution: updated,
+            attentions,
+        }))
     }
 }
