@@ -142,7 +142,7 @@ mod tests {
                 .0,
             None
         );
-        let arms = r#"{"terse_worker_output":"treatment"}"#;
+        let arms = r#"{"terse_worker_output_instructions":"treatment"}"#;
         db.record_execution_launch(&crate::work::ExecutionLaunchRecord {
             execution_id: &execution.id,
             driver: "claude",
@@ -155,12 +155,12 @@ mod tests {
         assert_eq!(recorded.as_deref(), Some(arms));
         decision(
             &mut applications,
-            crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT,
+            crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
             false,
             "worker_kind",
         );
         assert_eq!(
-            applications[crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT],
+            applications[crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT],
             TreatmentApplication::NotApplied("launch_experiments_unconfigured".into())
         );
         assert_eq!(

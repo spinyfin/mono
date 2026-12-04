@@ -818,7 +818,7 @@ async fn terse_worker_output_instructions_reach_every_registered_driver_through_
             "{slug}"
         );
         assert_eq!(
-            treated.applications.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            treated.applications.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
             Some(&crate::work::TreatmentApplication::Applied)
         );
         assert_eq!(
@@ -844,7 +844,7 @@ async fn terse_worker_output_instructions_reach_every_registered_driver_through_
             assert_eq!(composed.prompt_text, untreated.prompt_text, "{slug} {arm:?}");
             assert_eq!(composed.spawn_config.worker_output_channel, None, "{slug} {arm:?}");
             assert_eq!(
-                composed.applications.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+                composed.applications.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
                 Some(&crate::work::TreatmentApplication::NotApplied(
                     match arm {
                         ExperimentArm::Control => "control",
@@ -866,6 +866,12 @@ async fn terse_worker_output_instructions_reach_every_registered_driver_through_
         let retired = compose_terse_for_driver(slug, Some(retired_arms), workspace.path()).await;
         assert_eq!(retired.prompt_text, untreated.prompt_text, "{slug} retired key");
         assert_eq!(retired.spawn_config.worker_output_channel, None, "{slug} retired key");
+        assert_eq!(
+            retired.applications.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            Some(&crate::work::TreatmentApplication::NotApplied(
+                "retired_restarted".into()
+            ))
+        );
     }
 }
 
@@ -1323,6 +1329,10 @@ async fn ci_as_build_reaches_the_prompt_only_when_treated_in_an_eligible_repo() 
     let treated = compose_ci_as_build(Some(treated_arms.clone()), eligible.path()).await;
     assert_eq!(treated.prompt_text.matches(CI_AS_BUILD_HEADING).count(), 1);
     assert_eq!(
+        treated.applications.get(CI_AS_BUILD_EXPERIMENT),
+        Some(&crate::work::TreatmentApplication::Applied)
+    );
+    assert_eq!(
         treated.spawn_config.experiment_arms.as_deref(),
         Some(r#"{"ci_as_build":"treatment"}"#)
     );
@@ -1330,6 +1340,12 @@ async fn ci_as_build_reaches_the_prompt_only_when_treated_in_an_eligible_repo() 
     // Treated, but the repo does not run Buildkite CI: the prompt is the control prompt.
     let ineligible = compose_ci_as_build(Some(treated_arms), no_buildkite.path()).await;
     assert_eq!(ineligible.prompt_text.matches(CI_AS_BUILD_HEADING).count(), 0);
+    assert_eq!(
+        ineligible.applications.get(CI_AS_BUILD_EXPERIMENT),
+        Some(&crate::work::TreatmentApplication::NotApplied(
+            "worker_kind_or_repository".into()
+        ))
+    );
 
     for (arm, recorded) in [
         (ExperimentArm::Control, r#"{"ci_as_build":"control"}"#),
@@ -1396,7 +1412,7 @@ async fn treated_reviewer_records_worker_kind_exclusion() {
     let workspace = tempfile::tempdir().unwrap();
     let mut arms = ExperimentArmSet::new();
     arms.insert(
-        crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT,
+        crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
         ExperimentArm::Treatment,
     );
     let composed = compose_terse_kind("codex", Some(arms), workspace.path(), ExecutionKind::PrReview).await;
@@ -1404,7 +1420,9 @@ async fn treated_reviewer_records_worker_kind_exclusion() {
     assert_eq!(
         composed
             .applications
-            .get(crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT),
-        Some(&crate::work::TreatmentApplication::NotApplied("worker_kind".into()))
+            .get(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+        Some(&crate::work::TreatmentApplication::NotApplied(
+            "worker_kind_or_driver".into()
+        ))
     );
 }

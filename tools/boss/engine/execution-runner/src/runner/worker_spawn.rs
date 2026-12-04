@@ -1280,7 +1280,7 @@ pub async fn compose_worker_spawn(
     let restore_report = work_db.execution_restore_report(&execution.id)?;
     application::decision(
         &mut applications,
-        crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT,
+        crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
         false,
         "worker_kind",
     );
