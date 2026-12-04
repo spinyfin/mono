@@ -6,7 +6,7 @@ import SwiftUI
 /// Optional `--capture-token-usage-scene=tree|grouped|end-reason|capture-boundary|inspector|
 /// by-arm|arm-then-stage|no-experiments|
 /// over-time|over-time-grouped|over-time-by-kind|over-time-by-arm|over-time-all|over-time-hover|
-/// experiments|experiments-per-driver|experiments-sol|experiments-delta-colors|top-runs|work-item-cost`
+/// experiments|experiments-registry|experiments-per-driver|experiments-sol|experiments-delta-colors|top-runs|work-item-cost`
 /// selects which screenshot to take; default is `tree`. The Over time and
 /// Experiments scenes use a taller window so cards fit without scrolling.
 /// `work-item-cost` captures the work-item cost section alone, for the item
@@ -93,6 +93,10 @@ enum TokenUsageCapture {
                     if captureScene.isOverTime {
                         ready = model.tokenUsageSeries.report != nil
                         failure = model.tokenUsageSeries.error
+                    } else if captureScene == .experimentsRegistry {
+                        ready = model.experimentOutcomes.report?.outcomes.experiment == model.experimentOutcomes.report?.experiments.first?.key
+                            && model.experimentOutcomes.report != nil
+                        failure = model.experimentOutcomes.error
                     } else if captureScene == .experimentsSol {
                         ready = model.solComparison.report != nil && model.experimentOutcomes.report != nil
                         failure = model.solComparison.error ?? model.experimentOutcomes.error

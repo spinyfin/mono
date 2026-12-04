@@ -71,6 +71,8 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case overTimeHover = "over-time-hover"
     /// Experiments tab comparing historical `batched_search` Treatment vs Control.
     case experiments = "experiments"
+    /// Cold Experiments tab selecting the first entry returned by the engine registry.
+    case experimentsRegistry = "experiments-registry"
     /// Experiments tab comparing historical `batched_search` with per-first-driver split open.
     case experimentsPerDriver = "experiments-per-driver"
     /// Experiments tab showing the Sol vs Astra Codex comparison adapter.
@@ -92,7 +94,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
 
     var isExperiments: Bool {
         switch self {
-        case .experiments, .experimentsPerDriver, .experimentsSol, .experimentsDeltaColors: return true
+        case .experiments, .experimentsPerDriver, .experimentsSol, .experimentsDeltaColors, .experimentsRegistry: return true
         default: return false
         }
     }
@@ -186,7 +188,7 @@ struct TokenUsageWindow: View {
             _range = State(initialValue: .all)
         case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeByArm, .overTimeHover:
             _range = State(initialValue: .d30)
-        case .experiments, .experimentsPerDriver, .experimentsSol, .experimentsDeltaColors:
+        case .experiments, .experimentsPerDriver, .experimentsSol, .experimentsDeltaColors, .experimentsRegistry:
             _range = State(initialValue: .d90)
         case .noExperiments:
             _range = State(initialValue: .custom)
@@ -631,7 +633,8 @@ struct TokenUsageWindow: View {
 
     private var comparisonOptions: [ExperimentPickerOption] {
         ExperimentComparisonBuilder.pickerOptions(
-            registered: chatModel.experimentOutcomes.report?.experiments ?? [],
+            registered: chatModel.experimentOutcomes.report?.experiments,
+            error: chatModel.experimentOutcomes.error,
             observed: toolbarExperiments
         )
     }
@@ -644,7 +647,7 @@ struct TokenUsageWindow: View {
         Picker(
             "Experiment",
             selection: Binding<ExperimentComparisonTarget?>(
-                get: { effectiveComparisonTarget },
+                get: { comparisonOptions.isEmpty ? nil : effectiveComparisonTarget },
                 set: { newTarget in
                     selectedComparisonTarget = newTarget
                     if let key = newTarget?.experimentKey {
@@ -654,14 +657,16 @@ struct TokenUsageWindow: View {
             )
         ) {
             if comparisonOptions.isEmpty {
-                Text("Loading experiments…").tag(Optional<ExperimentComparisonTarget>.none)
+                Text(chatModel.experimentOutcomes.error == nil ? "Loading experiments…" : "Experiments unavailable")
+                    .tag(Optional<ExperimentComparisonTarget>.none)
             }
             ForEach(comparisonOptions) { option in
                 Text(option.label).tag(Optional(option.target))
             }
         }
+        .disabled(comparisonOptions.isEmpty)
         .frame(maxWidth: 320)
-        .help("Select an experiment (or Sol vs Astra) to compare Treatment vs Control")
+        .help(chatModel.experimentOutcomes.error ?? "Select an experiment (or Sol vs Astra) to compare Treatment vs Control")
     }
 
     private func primaryStageForTarget(_ target: ExperimentComparisonTarget?) -> String? {
@@ -1225,7 +1230,7 @@ struct TokenUsageWindow: View {
             let matchingUsage = requestedExperimentUsageKey == key ? chatModel.experimentUsage.report : nil
             let outcomesReport = chatModel.experimentOutcomes.report
             let hasMatchingOutcomes = outcomesReport?.outcomes.experiment == key
-            guard matchingUsage != nil || hasMatchingOutcomes else { return nil }
+            guard outcomesReport != nil, matchingUsage != nil || hasMatchingOutcomes else { return nil }
             return ExperimentComparisonBuilder.buildExperiment(
                 key: key,
                 usageReport: matchingUsage,

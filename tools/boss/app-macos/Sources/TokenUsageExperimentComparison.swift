@@ -341,16 +341,19 @@ enum ExperimentComparisonBuilder {
     /// registration order, followed by any observed retired keys, followed by
     /// the Sol/Astra adapter entry.
     static func pickerOptions(
-        registered: [ExperimentListEntry],
+        registered: [ExperimentListEntry]?,
+        error: String? = nil,
         observed: [UsageObservedExperiment]
     ) -> [ExperimentPickerOption] {
+        // Absence is an unavailable registry, not proof that every key is retired.
+        guard error == nil, let registered else { return [] }
         var options: [ExperimentPickerOption] = []
         var seen = Set<String>()
         for entry in registered {
             seen.insert(entry.key)
             options.append(ExperimentPickerOption(
                 target: .experiment(entry.key),
-                label: "\(entry.key) (\(entry.state))"
+                label: "\(entry.key) (\(pickerStateLabel(entry)))"
             ))
         }
         for obs in observed.sorted(by: { $0.experiment < $1.experiment }) where !seen.contains(obs.experiment) {
@@ -365,6 +368,14 @@ enum ExperimentComparisonBuilder {
             label: ExperimentComparisonTarget.solTitle
         ))
         return options
+    }
+
+    private static func pickerStateLabel(_ entry: ExperimentListEntry) -> String {
+        switch entry.state {
+        case "held": return "held by \(entry.heldBy ?? "another experiment")"
+        case "waiting": return "waiting on \(entry.waitingOn.joined(separator: ", "))"
+        default: return entry.state
+        }
     }
 
     /// Build a comparison view model for a registered or historical experiment
