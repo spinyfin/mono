@@ -16,7 +16,10 @@ use std::path::Path;
 use boss_ssh_transport::shell_quote;
 
 use super::environment::AgyProcessEnvironment;
-use super::model_menu::model_id_rung;
+
+fn model_id_rung(model: &str) -> Option<&'static str> {
+    super::model_menu::model_id_rung(model).or_else(|| super::model_menu_3p::model_id_rung(model))
+}
 
 /// Values `agy` accepts for `--effort` (`max` is a flag value, not a model id suffix).
 const EFFORT_VALUES: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];

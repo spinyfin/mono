@@ -47,6 +47,40 @@ fn captured_agy_steps_report_fresh_input_and_unknown_cache_creation() {
 }
 
 #[test]
+fn captured_antigravity_claude_steps_keep_native_usage_and_model_identity() {
+    for (fixture, model, input, cached, output) in [
+        (
+            include_str!(env!("AGY_CLAUDE_SONNET_CAPTURE")),
+            "claude-sonnet-5-5-high",
+            7603,
+            53490,
+            422,
+        ),
+        (
+            include_str!(env!("AGY_CLAUDE_OPUS_CAPTURE")),
+            "claude-opus-5-5-high",
+            7582,
+            53424,
+            427,
+        ),
+    ] {
+        // parse replays each capture twice; step identity must prevent doubling.
+        let snapshot = parse(fixture);
+        assert_eq!(snapshot.model.as_deref(), Some(model));
+        assert!(!snapshot.model_mixed);
+        assert_eq!(snapshot.input_tokens, Some(input));
+        assert_eq!(snapshot.cache_read_tokens, Some(cached));
+        assert_eq!(snapshot.output_tokens, Some(output));
+        assert_eq!(snapshot.rounds, Some(4));
+        assert_eq!(snapshot.cache_creation_tokens, None);
+        assert_eq!(snapshot.cache_creation_5m_tokens, None);
+        assert_eq!(snapshot.cache_creation_1h_tokens, None);
+        assert_eq!(snapshot.agent_active_ms, None);
+        assert_eq!(snapshot.usage_unavailable, None);
+    }
+}
+
+#[test]
 fn absent_invalid_and_partial_usage_remain_unknown() {
     for text in [
         json!({"type":"PLANNER_RESPONSE", "step_index":1}).to_string(),
