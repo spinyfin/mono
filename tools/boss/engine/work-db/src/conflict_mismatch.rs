@@ -420,7 +420,9 @@ pub(super) fn answer_in_tx(
         answered_at,
         restart,
     } = *answer;
-    let RestartOptions { now, suppress_start } = restart;
+    let RestartOptions {
+        now, suppress_start, ..
+    } = restart;
     let attempt = query_conflict_resolution(tx, attempt_id).require("conflict resolution", attempt_id)?;
     let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
     tx.execute(

@@ -281,6 +281,26 @@ impl WorkDb {
                         target,
                     )
                 }
+                FrontendRequest::StopRun { run_id } => {
+                    let Some(run) = query_run(tx, &run_id)? else {
+                        return Err(refuse(Refusal::InvalidResolution, "The named run does not exist."));
+                    };
+                    let execution = query_execution(tx, &run.execution_id)?.context("execution missing")?;
+                    scoped_task(tx, event, &execution.work_item_id)?;
+                    let execution = crate::executions_runs::cancel_execution_in_tx(
+                        tx,
+                        pending,
+                        &run.execution_id,
+                        CancelExecutionOpts {
+                            reason: Some("background coordinator stopped worker".into()),
+                            queued_only: false,
+                            ..Default::default()
+                        },
+                    )?;
+                    release_execution_ids.push(run.execution_id);
+                    let target = execution.work_item_id.clone();
+                    (FrontendEvent::RunStopped { run_id }, Kind::StopWorker, target)
+                }
                 _ => return Err(refuse(Refusal::Scope, "This mutation has no gatekeeper transaction.")),
             };
             Ok((

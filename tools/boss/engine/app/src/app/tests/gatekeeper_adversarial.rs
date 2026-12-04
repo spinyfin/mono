@@ -897,6 +897,56 @@ async fn background_answer_does_not_inherit_operator_forced_admission_past_dispa
         !state.work_db.execution_force_launched(&continuation.id).unwrap(),
         "background answer must not inherit force_launched privilege"
     );
+
+    // Gated variant: link a prerequisite first, then answer — the waiting_dependency
+    // continuation must also carry neither operator_forced_admission nor force_launched lineage.
+    let (state, _dir, item) = fixture();
+    let asking_exec = state
+        .work_db
+        .get_gatekeeper_event("gk_test")
+        .unwrap()
+        .unwrap()
+        .execution_id;
+    state.work_db.mark_execution_force_launched(&asking_exec).unwrap();
+    state.execution_coordinator.pause_dispatch(
+        1,
+        boss_engine_dispatch::coordinator::DispatchPauseOrigin::Operator,
+        boss_protocol::PauseReason::new("Paused by human").unwrap(),
+    );
+    let prereq = create_test_chore_manual(&state.work_db, item.product_id.clone(), "Gating prereq");
+    let link_reply = request(
+        &state,
+        json!({"type": "add_dependency", "input": {"dependent": item.id, "prerequisite": prereq.id}}),
+    )
+    .await;
+    assert_eq!(link_reply["type"], "dependency_added", "{link_reply}");
+    question(&state, &item, json!({"kind": "yes_no"}));
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "answer", "answer": {"kind": "yes_no", "value": true}})),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_event", "{reply}");
+    let executions = state.work_db.list_executions(Some(&item.id)).unwrap();
+    let gated_continuation = executions
+        .iter()
+        .find(|e| e.id != asking_exec)
+        .expect("waiting_dependency continuation must be queued");
+    assert_eq!(
+        gated_continuation.status,
+        boss_protocol::ExecutionStatus::WaitingDependency
+    );
+    assert!(
+        !state
+            .work_db
+            .execution_has_operator_forced_admission(&gated_continuation.id)
+            .unwrap(),
+        "gated background answer must not stamp operator_forced_admission"
+    );
+    assert!(
+        !state.work_db.execution_force_launched(&gated_continuation.id).unwrap(),
+        "gated background answer must not inherit force_launched lineage"
+    );
 }
 
 #[tokio::test]
@@ -977,7 +1027,175 @@ async fn answer_prerequisite_link_and_same_name_dedup_are_link_only_and_respect_
                 .is_empty(),
             "superseded answer must not add dependency edges"
         );
+        let detail = state.work_db.gatekeeper_event_detail("gk_test").unwrap();
+        assert_eq!(detail.event.state, GatekeeperEventState::Resolved);
+        assert_eq!(
+            detail.event.disposition,
+            Some(GatekeeperDisposition::SupersededByOperator)
+        );
+        let questions = state.work_db.list_operator_questions(&item.id).unwrap();
+        assert!(
+            questions
+                .iter()
+                .any(|q| q.status == boss_protocol::OperatorQuestionStatus::Open),
+            "superseded event must promote the pending question to a visible open card: {questions:?}"
+        );
+        let WorkItem::Chore(refreshed_item) = state.work_db.get_work_item(&item.id).unwrap() else {
+            panic!("expected chore");
+        };
+        assert_eq!(
+            refreshed_item.blocked_reason.as_deref(),
+            Some("awaiting_operator_answer")
+        );
+        let follow_up = request(
+            &state,
+            json!({"type": "update_work_item", "id": item.id, "patch": {"description": "Stale turn write"}}),
+        )
+        .await;
+        assert_eq!(
+            follow_up["type"], "gatekeeper_superseded_by_operator",
+            "stale binding must be refused after implicit-target supersession: {follow_up}"
+        );
     }
+}
+
+#[tokio::test]
+async fn answer_create_prerequisite_in_project_orders_new_prerequisite_ahead_of_asker() {
+    let (state, _dir) = test_server_state();
+    state.execution_coordinator.pause_dispatch(
+        1,
+        boss_engine_dispatch::coordinator::DispatchPauseOrigin::Operator,
+        boss_protocol::PauseReason::new("Hold dispatch so Ready state is observable").unwrap(),
+    );
+    let product = create_test_product(&state.work_db);
+    let project = state
+        .work_db
+        .create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(&product.id)
+                .name("Ordered Project")
+                .no_design_task(true)
+                .build(),
+        )
+        .unwrap();
+    let asker = state
+        .work_db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(&product.id)
+                .project_id(&project.id)
+                .name("Asker project task")
+                .description("Needs a new prerequisite first")
+                .build(),
+        )
+        .unwrap();
+    let asking_exec = state
+        .work_db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&asker.id)
+                .kind(boss_protocol::ExecutionKind::TaskImplementation)
+                .status(boss_protocol::ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = state.work_db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_gatekeeper' WHERE id = ?1",
+            [&asker.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, trigger_kind, original_payload_json, task_snapshot_updated_at, task_description_sha256, state, coordinator_spawn_token, created_at, started_at)
+             VALUES ('gk_test', ?1, ?2, ?3, 'declared_blocked', '{}', ?4, ?5, 'evaluating', 'spawn-secret', strftime('%s', 'now'), strftime('%s', 'now'))",
+            params![
+                asker.id,
+                asker.product_id,
+                asking_exec.id,
+                asker.updated_at,
+                boss_work_db::gatekeeper::task_description_sha256(&asker.description)
+            ],
+        )
+        .unwrap();
+    }
+    state.set_bg_coordinator_pid(Some(std::process::id() as libc::pid_t));
+    state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: "gk_test".into(),
+        spawn_token: "spawn-secret".into(),
+    }));
+    question(
+        &state,
+        &asker,
+        json!({"kind": "create_prerequisite_task", "name": "Brand new project prereq", "brief": "Ship prerequisite first"}),
+    );
+
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "answer", "answer": {"kind": "yes_no", "value": true}})),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_event", "{reply}");
+
+    let deps = state
+        .work_db
+        .list_dependencies(boss_protocol::ListDependenciesInput {
+            work_item: asker.id.clone(),
+            direction: None,
+        })
+        .unwrap();
+    assert_eq!(deps.prerequisites.len(), 1, "expected one newly created prerequisite");
+    let prereq_id = deps.prerequisites[0].prerequisite_id.clone();
+
+    let WorkItem::Task(prereq_task) = state.work_db.get_work_item(&prereq_id).unwrap() else {
+        panic!("expected project task prerequisite");
+    };
+    let WorkItem::Task(asker_task) = state.work_db.get_work_item(&asker.id).unwrap() else {
+        panic!("expected project task asker");
+    };
+    assert!(
+        prereq_task.ordinal < asker_task.ordinal,
+        "newly created project prerequisite must be ordered ahead of asker: prereq={:?} asker={:?}",
+        prereq_task.ordinal,
+        asker_task.ordinal
+    );
+    assert_eq!(asker_task.status, boss_protocol::TaskStatus::Blocked);
+    assert_eq!(asker_task.blocked_reason.as_deref(), Some("dependency"));
+
+    state.work_db.reconcile_product_executions(&product.id).unwrap();
+    let prereq_execs = state.work_db.list_executions(Some(&prereq_id)).unwrap();
+    assert!(
+        prereq_execs
+            .iter()
+            .any(|e| e.status == boss_protocol::ExecutionStatus::Ready),
+        "newly created prerequisite must be ready after project reconcile: {prereq_execs:?}"
+    );
+    let asker_execs = state.work_db.list_executions(Some(&asker.id)).unwrap();
+    assert!(
+        asker_execs
+            .iter()
+            .any(|e| e.status == boss_protocol::ExecutionStatus::WaitingDependency),
+        "asker must remain gated while prerequisite is incomplete: {asker_execs:?}"
+    );
+
+    state
+        .work_db
+        .update_task(&prereq_id, WorkItemPatch::builder().status("done").build(), "human")
+        .unwrap();
+    state.work_db.reconcile_product_executions(&product.id).unwrap();
+
+    let WorkItem::Task(released_asker) = state.work_db.get_work_item(&asker.id).unwrap() else {
+        panic!("expected project task asker");
+    };
+    assert_eq!(released_asker.status, boss_protocol::TaskStatus::Todo);
+    assert_eq!(released_asker.blocked_reason, None);
+    let released_execs = state.work_db.list_executions(Some(&asker.id)).unwrap();
+    assert!(
+        released_execs
+            .iter()
+            .any(|e| e.status == boss_protocol::ExecutionStatus::Ready),
+        "asker must be released to ready once prerequisite completes: {released_execs:?}"
+    );
 }
 
 #[tokio::test]
@@ -1105,6 +1323,126 @@ async fn human_dependency_and_question_writes_supersede_evaluating_events() {
             [],
         )
         .unwrap();
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "push_back", "feedback": "Try again"})),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_superseded_by_operator", "{reply}");
+}
+
+#[tokio::test]
+async fn engine_minted_revision_edge_does_not_supersede_evaluating_event() {
+    let (state, _dir) = test_server_state();
+    let product = create_test_product(&state.work_db);
+    let root = create_test_chore_manual(&state.work_db, product.id.clone(), "Chain root");
+    state
+        .work_db
+        .update_task(
+            &root.id,
+            WorkItemPatch::builder()
+                .status("in_review")
+                .pr_url("https://github.com/spinyfin/mono/pull/9999")
+                .build(),
+            "engine",
+        )
+        .unwrap();
+    let pr_checker = boss_work_db::StaticPrStateChecker(boss_work_db::PrOpenState::Open);
+    let rev1 = state
+        .work_db
+        .create_revision_as_actor(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&root.id)
+                .description("First revision")
+                .build(),
+            &pr_checker,
+            "engine",
+        )
+        .unwrap();
+    let exec = state
+        .work_db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&rev1.id)
+                .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+                .status(boss_protocol::ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = state.work_db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_gatekeeper' WHERE id = ?1",
+            [&rev1.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, trigger_kind, original_payload_json, task_snapshot_updated_at, task_description_sha256, state, coordinator_spawn_token, created_at, started_at)
+             VALUES ('gk_test', ?1, ?2, ?3, 'declared_blocked', '{}', ?4, ?5, 'evaluating', 'spawn-secret', strftime('%s', 'now'), strftime('%s', 'now'))",
+            params![
+                rev1.id,
+                rev1.product_id,
+                exec.id,
+                rev1.updated_at,
+                boss_work_db::gatekeeper::task_description_sha256(&rev1.description)
+            ],
+        )
+        .unwrap();
+    }
+    state.set_bg_coordinator_pid(Some(std::process::id() as libc::pid_t));
+    state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: "gk_test".into(),
+        spawn_token: "spawn-secret".into(),
+    }));
+
+    // Engine mints a follow-up CI/review revision on the same chain, auto-gating it behind rev1.
+    let rev2 = state
+        .work_db
+        .create_revision_as_actor(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&root.id)
+                .description("Second engine-minted revision")
+                .build(),
+            &pr_checker,
+            "engine",
+        )
+        .unwrap();
+    let rev2_deps = state
+        .work_db
+        .list_dependencies(boss_protocol::ListDependenciesInput {
+            work_item: rev2.id.clone(),
+            direction: None,
+        })
+        .unwrap();
+    assert!(
+        rev2_deps.prerequisites.iter().any(|e| e.prerequisite_id == rev1.id),
+        "second revision must auto-gate behind the asking revision: {rev2_deps:?}"
+    );
+    let detail = state.work_db.gatekeeper_event_detail("gk_test").unwrap();
+    assert_eq!(
+        detail.event.state,
+        GatekeeperEventState::Evaluating,
+        "engine-minted revision edge must not supersede evaluating event: {:?}",
+        detail.event
+    );
+    assert_eq!(detail.event.disposition, None);
+
+    // By contrast, a human dependency edit on rev1 DOES supersede the evaluating event.
+    let other = create_test_chore_manual(&state.work_db, product.id, "Human prereq");
+    state
+        .work_db
+        .add_dependency(boss_protocol::AddDependencyInput {
+            dependent: rev1.id.clone(),
+            prerequisite: other.id.clone(),
+            relation: Some("blocks".into()),
+        })
+        .unwrap();
+    let detail = state.work_db.gatekeeper_event_detail("gk_test").unwrap();
+    assert_eq!(detail.event.state, GatekeeperEventState::Resolved);
+    assert_eq!(
+        detail.event.disposition,
+        Some(GatekeeperDisposition::SupersededByOperator)
+    );
     let reply = request(
         &state,
         resolution(json!({"outcome": "push_back", "feedback": "Try again"})),

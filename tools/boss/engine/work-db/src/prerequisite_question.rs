@@ -94,7 +94,9 @@ pub(super) struct Approval<'a> {
     pub park: bool,
     /// When true (background coordinator admission), linking to an existing
     /// prerequisite is strictly link-only: never enable autostart, reorder
-    /// project ordinals, or request execution on the existing task.
+    /// project ordinals, or request execution on the existing task. Newly
+    /// created prerequisites in the asker's project are still ordered ahead of
+    /// the asker so project reconciliation can dispatch them first.
     #[builder(default)]
     pub link_only_existing: bool,
 }
@@ -298,7 +300,7 @@ fn park_behind(
         park: should_park,
         link_only_existing,
     } = park;
-    if !link_only_existing {
+    if !(link_only_existing && !created) {
         order_project_prerequisites(conn, task, prerequisite, now)?;
     }
 
@@ -495,11 +497,23 @@ pub(super) struct RestartOptions<'a> {
     pub now: &'a str,
     /// Record the answer but never request an explicit start for the task.
     pub suppress_start: bool,
+    /// True for background coordinator answers: never inherit force-launch
+    /// lineage or operator-forced admission on ready or gated continuations.
+    pub background_admission: bool,
 }
 
 impl<'a> RestartOptions<'a> {
     pub(super) fn new(now: &'a str, suppress_start: bool) -> Self {
-        Self { now, suppress_start }
+        Self {
+            now,
+            suppress_start,
+            background_admission: false,
+        }
+    }
+
+    pub(super) fn with_background_admission(mut self, background_admission: bool) -> Self {
+        self.background_admission = background_admission;
+        self
     }
 }
 
@@ -569,10 +583,11 @@ pub(super) fn continue_after_answer(
     tx: &rusqlite::Transaction<'_>,
     task: &Task,
     question: &OperatorQuestionView,
-    suppress_start: bool,
+    options: RestartOptions<'_>,
     attribution: crate::task_status_audit::WriteAttribution<'_>,
 ) -> Result<RestartAfterAnswer> {
     let actor = attribution.actor;
+    let suppress_start = options.suppress_start || options.background_admission;
     // Recording the answer must not depend on starting the task, so the
     // explicit start is a best-effort step under a savepoint: a refusal
     // (quarantine, parked row) rolls back only the start. It runs first: for a
@@ -636,7 +651,7 @@ pub(super) fn continue_after_answer(
     } else {
         super::prerequisite_question::queue_ready_execution(tx, &task, question)?;
     }
-    if actor == crate::gatekeeper_guard::ACTOR {
+    if options.background_admission {
         return Ok(RestartAfterAnswer::none());
     }
     let dispatch_work_item_id =

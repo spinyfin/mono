@@ -770,7 +770,8 @@ pub(super) fn apply_item_answer_in_tx(
                     choice: value,
                     pr_checker: ctx.pr_checker,
                     answered_at: ctx.answered_at,
-                    restart: RestartOptions::new(ctx.now, suppress_start),
+                    restart: RestartOptions::new(ctx.now, suppress_start)
+                        .with_background_admission(ctx.background_admission),
                 },
                 attribution,
             )?;
@@ -789,7 +790,7 @@ pub(super) fn apply_item_answer_in_tx(
                 task,
                 &question.question,
                 &block,
-                RestartOptions::new(ctx.now, suppress_start),
+                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
                 attribution,
             )?;
             effect.minted_execution = restart.minted;
@@ -874,7 +875,7 @@ pub(super) fn apply_item_answer_in_tx(
                 task,
                 &question.question,
                 &block,
-                RestartOptions::new(ctx.now, suppress_start),
+                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
                 attribution,
             )?;
             effect.minted_execution = restart.minted;
@@ -943,7 +944,7 @@ pub(super) fn apply_item_answer_in_tx(
                 task,
                 &question.question,
                 &block,
-                RestartOptions::new(ctx.now, suppress_start),
+                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
                 attribution,
             )?;
             effect.minted_execution = restart.minted;
@@ -963,7 +964,7 @@ pub(super) fn apply_item_answer_in_tx(
                 task,
                 &question.question,
                 &block,
-                RestartOptions::new(ctx.now, suppress_start),
+                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
                 attribution,
             )?;
             effect.minted_execution = restart.minted;
@@ -977,7 +978,7 @@ pub(super) fn apply_item_answer_in_tx(
                 task,
                 &question.question,
                 &block,
-                RestartOptions::new(ctx.now, suppress_start),
+                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
                 attribution,
             )?;
             effect.minted_execution = restart.minted;

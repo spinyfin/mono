@@ -107,6 +107,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
          CREATE TRIGGER gatekeeper_operator_dep_insert
          AFTER INSERT ON work_item_dependencies
          WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
+           AND EXISTS (SELECT 1 FROM task_status_audit_context WHERE actor IN ('human', 'boss'))
          BEGIN
            UPDATE gatekeeper_events
            SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = strftime('%s', 'now')
@@ -123,6 +124,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
          CREATE TRIGGER gatekeeper_operator_dep_delete
          AFTER DELETE ON work_item_dependencies
          WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
+           AND EXISTS (SELECT 1 FROM task_status_audit_context WHERE actor IN ('human', 'boss'))
          BEGIN
            UPDATE gatekeeper_events
            SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = strftime('%s', 'now')

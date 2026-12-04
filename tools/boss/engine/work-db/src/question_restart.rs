@@ -72,7 +72,11 @@ pub(crate) fn restart_after_answer_from(
     options: RestartOptions<'_>,
     attribution: crate::task_status_audit::WriteAttribution<'_>,
 ) -> Result<RestartAfterAnswer> {
-    let RestartOptions { now, suppress_start } = options;
+    let RestartOptions {
+        now,
+        suppress_start,
+        background_admission,
+    } = options;
     let description = format!("{}{block}", task.description);
     super::super::description_guard::validate_description_update(&task.description, &description, false)?;
     let actor = attribution.actor;
@@ -145,6 +149,9 @@ pub(crate) fn restart_after_answer_from(
             super::super::prerequisite_question::queue_gated_execution(tx, &task, question)?;
         }
         super::super::prerequisite_question::stamp_answered_waiting(tx, &task.id)?;
+        if background_admission {
+            return Ok(RestartAfterAnswer::none());
+        }
         let dispatch_work_item_id = super::super::prerequisite_question::inherit_force_launch_continuation(
             tx,
             &task.id,
@@ -156,5 +163,5 @@ pub(crate) fn restart_after_answer_from(
             dispatch_work_item_id,
         });
     }
-    super::super::prerequisite_question::continue_after_answer(pending, tx, task, question, suppress_start, attribution)
+    super::super::prerequisite_question::continue_after_answer(pending, tx, task, question, options, attribution)
 }

@@ -134,7 +134,28 @@ impl WorkDb {
         )?;
         let last_task_row: i64 = tx.query_row("SELECT COALESCE(MAX(rowid), 0) FROM tasks", [], |row| row.get(0))?;
         let mut pending = PendingEvents::new();
-        let (result, kind, target, detail) = apply(&tx, &mut pending, &event)?;
+        tx.execute_batch("SAVEPOINT gatekeeper_apply")?;
+        let (result, kind, target, detail) = match apply(&tx, &mut pending, &event) {
+            Ok(outcome) => {
+                tx.execute_batch("RELEASE SAVEPOINT gatekeeper_apply")?;
+                outcome
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<GatekeeperError>()
+                    .is_some_and(|e| e.reason == GatekeeperRefusal::SupersededByOperator) =>
+            {
+                tx.execute_batch("ROLLBACK TO SAVEPOINT gatekeeper_apply; RELEASE SAVEPOINT gatekeeper_apply;")?;
+                tx.execute("DELETE FROM gatekeeper_mutation_context", [])?;
+                tx.execute(
+                    "UPDATE gatekeeper_events SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = ?2 WHERE id = ?1",
+                    params![event.id, now_string()],
+                )?;
+                tx.commit()?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let created = {
             let mut statement = tx.prepare("SELECT id, autostart FROM tasks WHERE rowid > ?1")?;
             statement
