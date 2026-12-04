@@ -101,7 +101,6 @@ commands, and at turn boundaries:
   if a post-switch read fails), `usage_update.size` is `0` and
   `_meta["_claude/contextLimit"]` is omitted.
 
-
 ## Validation and maintenance
 
 Run through Bazel:

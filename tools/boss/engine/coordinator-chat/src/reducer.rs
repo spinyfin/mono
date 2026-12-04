@@ -15,7 +15,6 @@ mod api_retry_tests;
 #[cfg(test)]
 mod usage_tests;
 
-
 use std::collections::HashMap;
 use std::io::{self, BufRead};
 
