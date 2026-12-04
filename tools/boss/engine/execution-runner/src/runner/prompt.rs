@@ -20,6 +20,7 @@ mod block_boundary;
 mod ci_as_build;
 #[path = "prompt/ci_fix_detailed.rs"]
 mod ci_fix_detailed;
+use ci_fix_detailed::render_failed_checks_markdown;
 #[path = "prompt/ci_monitoring.rs"]
 mod ci_monitoring;
 #[path = "prompt/conflict_ground_truth.rs"]
@@ -276,15 +277,6 @@ fn compose_execution_prompt_body(
     } else {
         resolved_bazel_workspace(workspace_path, bazel_workspace)
     };
-    let ci_as_build = ci_as_build
-        && worker_kind_for_execution(&execution.kind) == WorkerKind::Standard
-        && ci_as_build::eligible(workspace_path, bazel_workspace, remote_workspace);
-    super::worker_spawn::application::decision(
-        applications,
-        crate::feature_flags::CI_AS_BUILD_EXPERIMENT,
-        ci_as_build,
-        "worker_kind_or_repository",
-    );
     // Phase 9 #29: ci_remediation has its own templated prompt — embed
     // the engine-collected log excerpt, the failing-check set, and the
     // attempt-kind-specific playbook (rebase-first for `fix`, just the
@@ -302,6 +294,15 @@ fn compose_execution_prompt_body(
             bazel_workspace,
         );
     }
+    let standard_worker = worker_kind_for_execution(&execution.kind) == WorkerKind::Standard;
+    let repo_eligible = ci_as_build::eligible(workspace_path, bazel_workspace, remote_workspace);
+    let ci_as_build = ci_as_build && standard_worker && repo_eligible;
+    super::worker_spawn::application::decision(
+        applications,
+        crate::feature_flags::CI_AS_BUILD_EXPERIMENT,
+        ci_as_build,
+        if !standard_worker { "worker_kind" } else { "repository" },
+    );
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let mut prompt = String::new();
     prompt.push_str("You are a reusable worker running one execution inside a dedicated repo workspace.\n");
@@ -415,8 +416,7 @@ fn compose_execution_prompt_body(
                 execution,
                 work_item,
                 workspace_path,
-                conflict_attempt,
-                ci_attempt,
+                (conflict_attempt, ci_attempt),
                 merge_order_preservation,
                 (
                     bookmark_recovery.is_some_and(|(_, has_work)| *has_work),
@@ -428,6 +428,7 @@ fn compose_execution_prompt_body(
                     ci_as_build,
                     ci_fix_detailed_brief,
                 ),
+                applications,
             ));
         }
         ExecutionKind::TaskImplementation | ExecutionKind::ChoreImplementation => {
@@ -1765,15 +1766,16 @@ fn compose_revision_directive(
     execution: &crate::work::WorkExecution,
     work_item: &WorkItem,
     workspace_path: &Path,
-    conflict_attempt: Option<&ConflictResolution>,
-    ci_attempt: Option<&CiRemediation>,
+    attempts: (Option<&ConflictResolution>, Option<&CiRemediation>),
     merge_order_preservation: &[String],
     // (recovered_work, worker_signal_proposals_seam_enabled,
     //  deferred_scope_proposals_seam_enabled, run_done_proposals_seam_enabled,
     //  bazel_workspace, remote_workspace, ci_as_build, ci_fix_detailed_brief)
     // — bundled to keep the parameter count under clippy::too_many_arguments.
     recovery_and_proposals: (bool, bool, bool, bool, Option<bool>, bool, bool, bool),
+    applications: &mut crate::work::TreatmentApplications,
 ) -> String {
+    let (conflict_attempt, ci_attempt) = attempts;
     let (
         recovered_work,
         worker_signal_proposals_seam_enabled,
@@ -2028,10 +2030,11 @@ fn compose_revision_directive(
         out.push_str(&compose_merge_order_preservation_fragment(merge_order_preservation));
     }
     if let Some(attempt) = ci_attempt {
-        out.push_str(&compose_ci_remediation_fragment(
+        out.push_str(&compose_ci_remediation_fragment_with_evidence(
             attempt,
             bazel_workspace,
             ci_fix_detailed_brief,
+            applications,
         ));
     }
     out
@@ -2476,8 +2479,24 @@ fn compose_conflict_resolution_fragment(
 /// that the worker needs to fix the failing CI — identical in content to the
 /// bespoke `compose_ci_remediation_prompt` except that the branch/push spine
 /// is already covered by the shared revision directive.
+#[cfg(test)]
 fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Option<bool>, detailed: bool) -> String {
+    compose_ci_remediation_fragment_with_evidence(attempt, bazel_workspace, detailed, &mut Default::default())
+}
+
+fn compose_ci_remediation_fragment_with_evidence(
+    attempt: &CiRemediation,
+    bazel_workspace: Option<bool>,
+    detailed: bool,
+    applications: &mut crate::work::TreatmentApplications,
+) -> String {
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {
+        super::worker_spawn::application::decision(
+            applications,
+            crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+            false,
+            "queue_ci_verification",
+        );
         return compose_queue_ci_fragment(attempt, bazel_workspace);
     }
     let is_trunk_eviction = attempt.failure_kind.as_deref() == Some("trunk_queue_eviction");
@@ -2486,6 +2505,12 @@ fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Opt
     } else {
         None
     };
+    super::worker_spawn::application::decision(
+        applications,
+        crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+        detailed_section.is_some(),
+        "failure_detail_unavailable",
+    );
     let mut out = String::new();
     out.push_str("\n---\n\n");
 
@@ -2904,49 +2929,6 @@ fn render_bk_log_commands(failed_checks_json: &str) -> Option<String> {
     out.push_str("```\n");
     out.push_str(&commands);
     out.push_str("```\n\n");
-    Some(out)
-}
-
-/// Render the `failed_checks` JSON blob (one entry per failing required
-/// check at trigger time) as a small bulleted list for the worker
-/// prompt. Returns `None` when the blob is missing or malformed — the
-/// caller falls back to a generic instruction.
-fn render_failed_checks_markdown(failed_checks_json: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Entry {
-        name: String,
-        conclusion: String,
-        target_url: String,
-        provider: String,
-        #[serde(default)]
-        provider_job_id: Option<String>,
-        #[serde(default)]
-        verification: Vec<crate::queue_ci_contract::RequiredRun>,
-    }
-    let entries: Vec<Entry> = serde_json::from_str(failed_checks_json).ok()?;
-    if entries.is_empty() {
-        return None;
-    }
-    let mut out = String::new();
-    for e in &entries {
-        out.push_str(&format!(
-            "- `{name}` — {conclusion} ({provider}): {url}",
-            name = e.name,
-            conclusion = e.conclusion,
-            provider = e.provider,
-            url = e.target_url,
-        ));
-        if let Some(job_id) = e.provider_job_id.as_deref() {
-            out.push_str(&format!(" (job `{job_id}`)"));
-        }
-        out.push('\n');
-        for run in &e.verification {
-            out.push_str(&format!(
-                "  Required {:?} verification ({:?}): `{}`\n",
-                run.kind, run.tool, run.command
-            ));
-        }
-    }
     Some(out)
 }
 

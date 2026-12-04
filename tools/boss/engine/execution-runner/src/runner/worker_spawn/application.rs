@@ -23,6 +23,8 @@ pub(crate) fn initial(arms: &ExperimentArmSet) -> TreatmentApplications {
                     | crate::feature_flags::POST_MERGE_REVIEW_SLIM_EXPERIMENT => "review_role",
                     crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT
                     | crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT
+                    | crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT
+                    | crate::feature_flags::CI_AS_BUILD_EXPERIMENT
                     | crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT => "worker_kind",
                     _ => "no_launch_treatment",
                 },
@@ -42,12 +44,23 @@ pub(crate) fn for_launch(
     unconfigured_remote: bool,
 ) -> anyhow::Result<(Option<String>, TreatmentApplications)> {
     if !unconfigured_remote {
-        let legacy_missing = arms.is_empty()
-            && matches!(
-                db.stored_experiment_arms(execution_id),
-                Ok(crate::work::StoredExperimentArms::Unrecorded)
-            );
-        return Ok(((!legacy_missing).then(|| arms.encode()), initial(arms)));
+        let missing_evidence = if arms.is_empty() {
+            match db.stored_experiment_arms(execution_id) {
+                Ok(crate::work::StoredExperimentArms::Unrecorded) => true,
+                Ok(_) => false,
+                Err(error) => {
+                    tracing::warn!(
+                        execution_id,
+                        error = %format!("{error:#}"),
+                        "could not read stored experiment arms for launch evidence; recording arms as missing",
+                    );
+                    true
+                }
+            }
+        } else {
+            false
+        };
+        return Ok(((!missing_evidence).then(|| arms.encode()), initial(arms)));
     }
     match db.stored_experiment_arms(execution_id)? {
         crate::work::StoredExperimentArms::Recorded(text) => {
@@ -126,6 +139,14 @@ mod tests {
         db.record_execution_launch_config(&execution.id, "claude", "opus", None)
             .unwrap();
         let (arms, outcomes) = for_launch(&db, &execution.id, &ExperimentArmSet::new(), false).unwrap();
+        assert_eq!(arms, None);
+        assert!(outcomes.is_empty());
+    }
+
+    #[test]
+    fn stored_arms_read_error_keeps_evidence_missing_on_local_launch() {
+        let (_dir, db) = crate::test_support::open_db();
+        let (arms, outcomes) = for_launch(&db, "exec_missing", &ExperimentArmSet::new(), false).unwrap();
         assert_eq!(arms, None);
         assert!(outcomes.is_empty());
     }

@@ -1338,13 +1338,19 @@ async fn ci_as_build_reaches_the_prompt_only_when_treated_in_an_eligible_repo() 
     );
 
     // Treated, but the repo does not run Buildkite CI: the prompt is the control prompt.
-    let ineligible = compose_ci_as_build(Some(treated_arms), no_buildkite.path()).await;
+    let ineligible = compose_ci_as_build(Some(treated_arms.clone()), no_buildkite.path()).await;
     assert_eq!(ineligible.prompt_text.matches(CI_AS_BUILD_HEADING).count(), 0);
     assert_eq!(
         ineligible.applications.get(CI_AS_BUILD_EXPERIMENT),
-        Some(&crate::work::TreatmentApplication::NotApplied(
-            "worker_kind_or_repository".into()
-        ))
+        Some(&crate::work::TreatmentApplication::NotApplied("repository".into()))
+    );
+
+    // Treated reviewer in an eligible repo: excluded by worker kind, not repository or no_launch_treatment.
+    let reviewer = compose_terse_kind("codex", Some(treated_arms), eligible.path(), ExecutionKind::PrReview).await;
+    assert_eq!(reviewer.prompt_text.matches(CI_AS_BUILD_HEADING).count(), 0);
+    assert_eq!(
+        reviewer.applications.get(CI_AS_BUILD_EXPERIMENT),
+        Some(&crate::work::TreatmentApplication::NotApplied("worker_kind".into()))
     );
 
     for (arm, recorded) in [
@@ -1421,8 +1427,271 @@ async fn treated_reviewer_records_worker_kind_exclusion() {
         composed
             .applications
             .get(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
-        Some(&crate::work::TreatmentApplication::NotApplied(
-            "worker_kind_or_driver".into()
-        ))
+        Some(&crate::work::TreatmentApplication::NotApplied("worker_kind".into()))
+    );
+}
+
+#[tokio::test]
+async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
+    use crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT;
+    use crate::work::{CiRemediationInsertInput, TreatmentApplication};
+    use boss_protocol::{CREATED_VIA_CI_FIX_PREFIX, CreateExecutionInput, CreateRevisionInput};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let detail_json = crate::ci_log_reader::FailureDetail {
+        ok: true,
+        reason: None,
+        jobs: vec![crate::ci_log_reader::JobDetail {
+            name: "buildkite/mono-ci".into(),
+            conclusion: "FAILURE".into(),
+            url: "https://buildkite.com/spinyfin/mono/builds/42".into(),
+            job_id: Some("job-1".into()),
+            provider: "buildkite".into(),
+            agent: Some("bk-agent-7".into()),
+            os: Some("macos".into()),
+            targets: vec![crate::ci_log_reader::TargetDetail {
+                label: "//tools/boss/engine/core:unit_test".into(),
+                status: "FAIL".into(),
+                error: Some("assertion failed".into()),
+            }],
+            log_tail: None,
+        }],
+        recent_same_target: vec![],
+        target_history: Some(crate::ci_log_reader::TargetHistoryStatus::Found),
+    }
+    .to_json();
+
+    let compose_for_attempt = |failure_kind: &str, failure_detail: Option<&str>, arm: ExperimentArm| {
+        let workspace_path = workspace.path().to_path_buf();
+        let failure_kind = failure_kind.to_owned();
+        let failure_detail = failure_detail.map(str::to_owned);
+        async move {
+            let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+            let product_id = crate::test_support::create_product(&db);
+            let parent = crate::test_support::create_test_chore(&db, product_id.clone(), "parent pr");
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/org/repo/pull/77' WHERE id = ?1",
+                    [&parent.id],
+                )
+                .unwrap();
+            let attempt = db
+                .insert_ci_remediation(CiRemediationInsertInput {
+                    product_id,
+                    work_item_id: parent.id.clone(),
+                    pr_url: "https://github.com/org/repo/pull/77".into(),
+                    pr_number: 77,
+                    head_branch: "boss/test".into(),
+                    head_sha_at_trigger: "deadbeef".into(),
+                    attempt_kind: "fix".into(),
+                    consumes_budget: 1,
+                    failed_checks: r#"[{"name":"buildkite/mono-ci","conclusion":"FAILURE","url":"https://buildkite.com/spinyfin/mono/builds/42"}]"#.into(),
+                    failure_kind,
+                    before_commit_sha: None,
+                })
+                .unwrap()
+                .unwrap();
+            if let Some(detail) = failure_detail.as_deref() {
+                db.set_ci_remediation_failure_detail(&attempt.id, detail).unwrap();
+            }
+            let revision = db
+                .create_revision(
+                    CreateRevisionInput::builder()
+                        .parent_task_id(parent.id.clone())
+                        .description("Fix CI failure.")
+                        .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}{}", attempt.id))
+                        .build(),
+                    &crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open),
+                )
+                .unwrap();
+            let execution = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(revision.id.clone())
+                        .kind(ExecutionKind::RevisionImplementation)
+                        .repo_remote_url("git@github.com:org/repo.git")
+                        .build(),
+                )
+                .unwrap();
+            let mut arms = ExperimentArmSet::new();
+            arms.insert(CI_FIX_DETAILED_BRIEF_EXPERIMENT, arm);
+            compose_worker_spawn(
+                &db,
+                "worker-ci-detail",
+                &execution,
+                &WorkItem::Task(revision),
+                &workspace_path,
+                None,
+                WorkerSpawnOpts::builder()
+                    .review_signal_checks(|_| &[])
+                    .experiment_arms(arms)
+                    .build(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. Treated CI-fix revision with detailed failure snapshot -> Applied.
+    let applied = compose_for_attempt("pr_branch_ci", Some(&detail_json), ExperimentArm::Treatment).await;
+    assert!(
+        applied.prompt_text.contains("### Detailed failure"),
+        "expected detailed failure section in treated prompt"
+    );
+    assert_eq!(
+        applied.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+        Some(&TreatmentApplication::Applied)
+    );
+
+    // 2. Treated CI-fix revision without failure detail -> failure_detail_unavailable.
+    let missing_detail = compose_for_attempt("pr_branch_ci", None, ExperimentArm::Treatment).await;
+    assert!(!missing_detail.prompt_text.contains("### Detailed failure"));
+    assert_eq!(
+        missing_detail.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+        Some(&TreatmentApplication::NotApplied("failure_detail_unavailable".into()))
+    );
+
+    // 3. Treated CI-fix revision on the queue-CI verification path -> queue_ci_verification.
+    let queue_path = compose_for_attempt("merge_queue_rebounce", Some(&detail_json), ExperimentArm::Treatment).await;
+    assert!(!queue_path.prompt_text.contains("### Detailed failure"));
+    assert_eq!(
+        queue_path.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+        Some(&TreatmentApplication::NotApplied("queue_ci_verification".into()))
+    );
+
+    // 4. Control / stopped CI-fix revision -> preserves assignment reason.
+    for (arm, expected_reason) in [(ExperimentArm::Control, "control"), (ExperimentArm::Stopped, "stopped")] {
+        let untreated = compose_for_attempt("pr_branch_ci", Some(&detail_json), arm).await;
+        assert!(!untreated.prompt_text.contains("### Detailed failure"));
+        assert_eq!(
+            untreated.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+            Some(&TreatmentApplication::NotApplied(expected_reason.into()))
+        );
+    }
+
+    // 5. Treated non-CI-fix worker -> worker_kind.
+    let mut treated_arms = ExperimentArmSet::new();
+    treated_arms.insert(CI_FIX_DETAILED_BRIEF_EXPERIMENT, ExperimentArm::Treatment);
+    let non_ci_fix = compose_with(Some(treated_arms), workspace.path()).await;
+    assert_eq!(
+        non_ci_fix.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+        Some(&TreatmentApplication::NotApplied("worker_kind".into()))
+    );
+}
+
+#[tokio::test]
+async fn delta_rereview_records_specific_exclusion_reasons_for_non_delta_launches() {
+    use crate::feature_flags::DELTA_REREVIEW_EXPERIMENT;
+    use crate::work::{
+        CreateExecutionInput, ReviewBatchCreateInput, ReviewBatchMemberCreateInput, TreatmentApplication,
+    };
+    use boss_protocol::{ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut treated_arms = ExperimentArmSet::new();
+    treated_arms.insert(DELTA_REREVIEW_EXPERIMENT, ExperimentArm::Treatment);
+
+    // 1. Non-reviewer worker -> review_role.
+    let implementer = compose_with(Some(treated_arms.clone()), workspace.path()).await;
+    assert_eq!(
+        implementer.applications.get(DELTA_REREVIEW_EXPERIMENT),
+        Some(&TreatmentApplication::NotApplied("review_role".into()))
+    );
+
+    // Helper for batch-backed PrReview executions with different phases/roles.
+    let compose_batch_review = |phase: ReviewBatchPhase, role: ReviewBatchMemberRole| {
+        let workspace_path = workspace.path().to_path_buf();
+        let arms = treated_arms.clone();
+        async move {
+            let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+            let product_id = crate::test_support::create_product(&db);
+            let task = crate::test_support::create_test_chore(&db, product_id, "review target");
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/org/repo/pull/88' WHERE id = ?1",
+                    [&task.id],
+                )
+                .unwrap();
+            let work_item = db.get_work_item(&task.id).unwrap();
+            let exec = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(task.id.clone())
+                        .kind(ExecutionKind::PrReview)
+                        .repo_remote_url("git@github.com:org/repo.git")
+                        .build(),
+                )
+                .unwrap();
+            let batch_input = ReviewBatchCreateInput::builder()
+                .cycle_root_id(task.id.clone())
+                .base_sha("base-0")
+                .classification(
+                    boss_protocol::ReviewClassification::builder()
+                        .changed_files(vec!["tools/boss/engine/pr-review/src/brief.rs".to_owned()])
+                        .complexity_flags(vec![])
+                        .has_production_code(true)
+                        .metadata_missing(vec![])
+                        .production_languages(vec![boss_protocol::ReviewLanguageBucket::Rust])
+                        .profile(boss_protocol::ReviewProfile::Light)
+                        .subsystem_buckets(vec!["tools/boss/engine".to_owned()])
+                        .additions(12)
+                        .deletions(3)
+                        .build(),
+                )
+                .phase(phase)
+                .pr_number(88)
+                .pr_url("https://github.com/org/repo/pull/88")
+                .target_sha("abcdef123456")
+                .maybe_merge_sha((phase == ReviewBatchPhase::PostMerge).then(|| "abcdef123456".to_owned()))
+                .build();
+            let members = [ReviewBatchMemberCreateInput {
+                attempt: 1,
+                provider_effort: "medium".into(),
+                requested_driver: "codex".into(),
+                resolved_model: "gpt-5.4".into(),
+                role,
+                status: ReviewBatchMemberStatus::Running,
+                execution_id: Some(exec.id.clone()),
+            }];
+            db.create_review_batch(batch_input, &members).unwrap();
+            compose_worker_spawn(
+                &db,
+                "review-1",
+                &exec,
+                &work_item,
+                &workspace_path,
+                None,
+                WorkerSpawnOpts::builder()
+                    .review_signal_checks(|_| &[])
+                    .max_embed_diff_lines(0)
+                    .experiment_arms(arms)
+                    .build(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // 2. Multi-reviewer batch member (single_reviewer = false) -> review_round.
+    let multi_leaf = compose_batch_review(ReviewBatchPhase::PreMerge, ReviewBatchMemberRole::CodexReviewer).await;
+    assert_eq!(
+        multi_leaf.applications.get(DELTA_REREVIEW_EXPERIMENT),
+        Some(&TreatmentApplication::NotApplied("review_round".into()))
+    );
+
+    // 3. Post-merge reviewer -> review_phase.
+    let post_merge = compose_batch_review(ReviewBatchPhase::PostMerge, ReviewBatchMemberRole::PostMergeReviewer).await;
+    assert_eq!(
+        post_merge.applications.get(DELTA_REREVIEW_EXPERIMENT),
+        Some(&TreatmentApplication::NotApplied("review_phase".into()))
+    );
+
+    // 4. Supervisor -> supervisor_role.
+    let supervisor = compose_batch_review(ReviewBatchPhase::PreMerge, ReviewBatchMemberRole::Supervisor).await;
+    assert_eq!(
+        supervisor.applications.get(DELTA_REREVIEW_EXPERIMENT),
+        Some(&TreatmentApplication::NotApplied("supervisor_role".into()))
     );
 }

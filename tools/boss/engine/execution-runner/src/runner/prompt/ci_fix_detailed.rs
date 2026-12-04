@@ -35,3 +35,46 @@ pub(super) fn push_failure_evidence(out: &mut String, attempt: &CiRemediation, d
         }
     }
 }
+
+/// Render the `failed_checks` JSON blob (one entry per failing required
+/// check at trigger time) as a small bulleted list for the worker
+/// prompt. Returns `None` when the blob is missing or malformed — the
+/// caller falls back to a generic instruction.
+pub(super) fn render_failed_checks_markdown(failed_checks_json: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        name: String,
+        conclusion: String,
+        target_url: String,
+        provider: String,
+        #[serde(default)]
+        provider_job_id: Option<String>,
+        #[serde(default)]
+        verification: Vec<crate::queue_ci_contract::RequiredRun>,
+    }
+    let entries: Vec<Entry> = serde_json::from_str(failed_checks_json).ok()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for e in &entries {
+        out.push_str(&format!(
+            "- `{name}` — {conclusion} ({provider}): {url}",
+            name = e.name,
+            conclusion = e.conclusion,
+            provider = e.provider,
+            url = e.target_url,
+        ));
+        if let Some(job_id) = e.provider_job_id.as_deref() {
+            out.push_str(&format!(" (job `{job_id}`)"));
+        }
+        out.push('\n');
+        for run in &e.verification {
+            out.push_str(&format!(
+                "  Required {:?} verification ({:?}): `{}`\n",
+                run.kind, run.tool, run.command
+            ));
+        }
+    }
+    Some(out)
+}
