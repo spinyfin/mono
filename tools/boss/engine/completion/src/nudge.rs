@@ -396,6 +396,25 @@ impl WorkerCompletionHandler {
             NudgeDelivery::Withdrawn { nudge_id } => {
                 self.nudge_breaker.settle_undelivered(&execution.id, &nudge_id, false);
             }
+            NudgeDelivery::Displaced {
+                nudge_id,
+                by_probe_id,
+                was_submitted,
+            } => {
+                if was_submitted {
+                    self.nudge_breaker.delivery_confirmed(&execution.id);
+                }
+                let failures = self.nudge_breaker.settle_undelivered(&execution.id, &nudge_id, false);
+                tracing::info!(
+                    execution_id = %execution.id,
+                    nudge_id,
+                    by_probe_id,
+                    consecutive_delivery_failures = failures,
+                    "auto-nudge: previous nudge turn was interrupted by an engine probe; \
+                     refunding strike without counting a delivery failure so it re-delivers \
+                     after the probe turn completes",
+                );
+            }
             NudgeDelivery::Failed { nudge_id, detail } => {
                 let failures = self.nudge_breaker.settle_undelivered(&execution.id, &nudge_id, true);
                 tracing::warn!(
@@ -408,6 +427,12 @@ impl WorkerCompletionHandler {
                      the worker",
                 );
                 if failures >= self.max_unproductive_nudges {
+                    if self.worker_is_alive_and_making_progress(&execution.id) {
+                        return Some(
+                            self.surface_undeliverable_nudges_without_failing(execution, failures, &detail)
+                                .await,
+                        );
+                    }
                     return Some(
                         self.fail_for_undeliverable_nudges(execution, failures, bound_pr_url, &detail)
                             .await,
@@ -441,6 +466,10 @@ impl WorkerCompletionHandler {
                     nudge_count = count,
                     max = self.max_unproductive_nudges,
                     "auto-nudge: queueing probe (under circuit-breaker cap)"
+                );
+                self.nudge_breaker.note_nudge_activity_watermark(
+                    &execution.id,
+                    self.background_activity_probe.activity_watermark(&execution.id),
                 );
                 self.publish_awaiting_pr(execution).await;
                 self.probe_queuer.queue_probe(&execution.id, probe_text);
@@ -700,6 +729,16 @@ impl WorkerCompletionHandler {
                      withdrawn and counted as a delivery failure",
                 );
                 if failures >= self.max_unproductive_nudges {
+                    if self.worker_is_alive_and_making_progress(execution_id) {
+                        return Some(
+                            self.surface_undeliverable_nudges_without_failing(
+                                &execution,
+                                failures,
+                                OVERDUE_NUDGE_DETAIL,
+                            )
+                            .await,
+                        );
+                    }
                     return Some(
                         self.fail_for_undeliverable_nudges(
                             &execution,
@@ -857,6 +896,66 @@ impl WorkerCompletionHandler {
             .await
     }
 
+    /// Whether `execution_id` is currently mid-turn (`Working`) or has executed
+    /// tools since the most recent nudge was queued — positive evidence that the
+    /// worker is alive and making progress, so delivery bookkeeping must never
+    /// tear down its execution or workspace.
+    fn worker_is_alive_and_making_progress(&self, execution_id: &str) -> bool {
+        if self.observed_mid_turn(execution_id) {
+            return true;
+        }
+        let recorded = self.nudge_breaker.activity_watermark_at_nudge(execution_id);
+        let current = self.background_activity_probe.activity_watermark(execution_id);
+        matches!((recorded.as_deref(), current.as_deref()), (Some(r), Some(c)) if r != c)
+    }
+
+    /// Surface repeated auto-nudge delivery failures for a worker that is still
+    /// alive and making progress without failing the execution or discarding
+    /// its workspace.
+    async fn surface_undeliverable_nudges_without_failing(
+        &self,
+        execution: &crate::work::WorkExecution,
+        failures: u32,
+        detail: &str,
+    ) -> StopOutcome {
+        let body = format!(
+            "Auto-nudge delivery failed {failures} times in a row for live execution `{}` \
+             (last delivery failure: {detail}), while the worker is still active and making \
+             progress. The execution and its in-progress workspace were kept alive rather than \
+             failed for delivery bookkeeping.",
+            execution.id,
+        );
+        tracing::warn!(
+            execution_id = %execution.id,
+            failures,
+            detail,
+            "auto-nudge: delivery failed repeatedly while worker is alive and making progress; \
+             raising attention without failing the execution or releasing its workspace",
+        );
+        let already_filed = self
+            .work_db
+            .reraise_open_execution_attention(&execution.id, NUDGE_BREAKER_ATTENTION_KIND)
+            .unwrap_or(None)
+            .is_some();
+        if !already_filed
+            && let Err(err) = self
+                .file_execution_attention(
+                    execution,
+                    NUDGE_BREAKER_ATTENTION_KIND,
+                    "Auto-nudges could not be delivered to live worker",
+                    body,
+                )
+                .await
+        {
+            tracing::warn!(
+                execution_id = %execution.id,
+                ?err,
+                "nudge breaker: failed to file non-fatal delivery attention item",
+            );
+        }
+        StopOutcome::NudgeDebounced
+    }
+
     /// Fail an attempt whose nudges keep failing to arrive.
     ///
     /// The same terminal as [`Self::fail_for_unproductive_nudges`], reached
@@ -866,6 +965,12 @@ impl WorkerCompletionHandler {
     /// the failure to the worker's transcript instead of to its pane.
     /// `detail` is the last delivery failure, as the delivery path recorded
     /// it.
+    ///
+    /// Only reached for a worker showing no sign of life: one that is mid-turn
+    /// or has run tools since the nudge is surfaced by
+    /// [`Self::surface_undeliverable_nudges_without_failing`] instead. The
+    /// failure teardown still preserves the workspace's uncommitted work for
+    /// the next attempt to resume.
     async fn fail_for_undeliverable_nudges(
         &self,
         execution: &crate::work::WorkExecution,

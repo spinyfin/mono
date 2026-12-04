@@ -117,8 +117,10 @@ rust_test(
         "//tools/boss/engine/coordinator-chat:mock_host",
         "//tools/boss/engine/core:runtime_test_support",
         "//tools/boss/engine/prose-vocabulary",
+        "//tools/boss/engine/recovery-fixtures",
         "//tools/boss/engine/spoke-adapter:spoke_adapter_test_support",
         "//tools/boss/engine/task-scope",
+        "//tools/boss/engine/test-git",
         "//tools/boss/protocol-spoke",
         "//tools/boss/worker-processes",
     ] + all_crate_deps(

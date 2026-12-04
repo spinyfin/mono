@@ -1358,6 +1358,19 @@ pub enum NudgeDelivery {
         /// Identifies the nudge, so it is settled once.
         nudge_id: String,
     },
+    /// The engine replaced the nudge's pending reply with another probe
+    /// (`by_probe_id`), possibly before submission was confirmed. Neither an
+    /// ignored nudge nor a broken pane: refund the strike without recording a
+    /// delivery failure so the nudge is re-evaluated after the interrupting
+    /// probe's turn completes.
+    Displaced {
+        /// Identifies the displaced nudge, so it is settled once.
+        nudge_id: String,
+        /// The probe whose interrupt cut the nudge's reply turn short.
+        by_probe_id: String,
+        /// Submission and a resumed turn were confirmed before displacement.
+        was_submitted: bool,
+    },
     /// Delivery was attempted and did not succeed: the write could not be
     /// made, or it was made and no turn started on it.
     Failed {

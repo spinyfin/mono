@@ -1127,6 +1127,11 @@ struct ServerState {
     /// waiters for the same run are concurrently outstanding.
     #[builder(default)]
     next_delivery_token: AtomicU64,
+    /// Monotonic counter stamped at entry to each `dispatch_staged_worker_event_fanout`
+    /// pass so post-interrupt probe writes can distinguish an earlier turn's
+    /// still-draining `Stop` fan-out from the boundary produced after the write.
+    #[builder(default)]
+    next_fanout_seq: AtomicU64,
     /// Monotonic counter used to mint probe ids (`probe-{n}`). Probe
     /// ids only need to be unique for the lifetime of one engine
     /// process — they correlate a `ProbeRun` request with its
@@ -2455,6 +2460,14 @@ impl ServerState {
         self.transcript_path_cache.forget(run_id);
         self.run_cost_capture.forget(run_id);
         self.agy_background_tasks.forget(run_id);
+    }
+
+    pub(super) fn next_fanout_seq(&self) -> u64 {
+        self.next_fanout_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(super) fn current_fanout_seq(&self) -> u64 {
+        self.next_fanout_seq.load(Ordering::Acquire)
     }
 
     fn current_work_revision(&self) -> u64 {

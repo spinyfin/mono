@@ -702,28 +702,33 @@ async fn send_input_to_worker_interrupts_a_long_tool_call_before_submitting() {
     assert!(server_state.pop_pending_probe(&run_id).is_none());
 }
 
-/// Brief updates use the same interrupting path, including the reconciliation
-/// notice for any partial edit/build that the interrupt cancelled.
+/// Brief updates buffer into a mid-turn worker's composer without sending
+/// `Escape`, so editing a task description never aborts an in-flight `bazel`
+/// build or tool call.
 #[tokio::test(start_paused = true)]
-async fn chore_update_notify_interrupts_before_delivering() {
+async fn chore_update_notify_buffers_without_interrupting_mid_turn_tool_call() {
     let (server_state, _dir) = test_server_state();
     let run_id = register_working_worker_with_driver(&server_state, 9, None);
     let runner = install_live_tmux_delivery(&server_state, &run_id, 9, "boss-9");
-    let parker = super::probe_interrupt::park_once_interrupted(&server_state, &runner, 9);
-    let confirmer = super::probe_interrupt::confirm_write_when_it_lands(&server_state, &runner, &run_id);
     let msg = build_chore_update_message("old", "new", "old desc", "new desc").expect("message");
-    assert_eq!(
-        server_state.send_input_to_worker(&run_id, msg.clone()).await.unwrap(),
-        9
-    );
-    parker.await.unwrap();
-    confirmer.await.unwrap();
+    let probe_id = server_state
+        .notify_chore_update(&run_id, msg.clone())
+        .await
+        .expect("probe queued");
     let pasted = String::from_utf8(runner.stdin().last().cloned().unwrap_or_default()).unwrap();
     // Pane submission strips trailing line endings before pressing Enter.
     assert!(pasted.ends_with(msg.trim_end_matches(['\r', '\n'])));
-    assert!(pasted.contains(super::super::probe_interrupt::INTERRUPT_NOTICE));
-    assert_eq!(runner.escape_presses(), 1);
+    assert!(pasted.contains(super::super::probe_interrupt::NUDGE_NOTICE));
+    assert!(
+        !pasted.contains(super::super::probe_interrupt::INTERRUPT_NOTICE),
+        "non-interrupting task-update notice must not claim the turn was cut short: {pasted}",
+    );
+    assert_eq!(runner.escape_presses(), 0, "task-update must not send Escape mid-turn");
     assert_eq!(runner.stdin().len(), 1);
+    assert_eq!(
+        server_state.probe_lifecycle_state(&probe_id),
+        Some(boss_protocol::ProbeDeliveryState::Buffered),
+    );
     assert!(server_state.pop_pending_probe(&run_id).is_none());
 }
 

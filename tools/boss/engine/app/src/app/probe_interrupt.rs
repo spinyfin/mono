@@ -198,11 +198,15 @@ pub(super) async fn deliver_probe_interrupting(
         // reporting `queued` for a write that is already in flight.
         return raced_to_another_dispatcher(server_state, run_id, probe_id).await;
     };
+    server_state.mark_in_flight_probe_interrupting(run_id, probe_id);
 
     let (interrupt, attempts) = match interrupt_and_confirm(server_state, run_id, slot_id).await {
         Ok(result) => result,
         Err(failure) => return settle_interrupt_failure(server_state, run_id, probe, failure).await,
     };
+    if interrupt == ProbeInterruptOutcome::NotNeeded {
+        server_state.clear_in_flight_probe_interrupt_boundary_pending(run_id, probe_id);
+    }
 
     if interrupt == ProbeInterruptOutcome::Interrupted {
         for displaced in server_state.settle_interrupted_probe_reply(run_id, probe_id) {
@@ -541,7 +545,28 @@ async fn inject_after_interrupt(
         .await;
     }
 
-    server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Injected);
+    if server_state.execution_is_terminal(run_id)
+        || matches!(
+            server_state.teardown_registry.state(run_id, std::time::Instant::now()),
+            boss_engine_completion::teardown_registry::TeardownState::InFlight { .. }
+        )
+    {
+        let _ = server_state.take_in_flight_probe_if(run_id, &probe_id, |_| true);
+        let detail = "the execution ended before the post-interrupt probe write could start".to_owned();
+        server_state.set_probe_lifecycle_detail(&probe_id, ProbeDeliveryState::Abandoned, Some(detail.clone()));
+        server_state
+            .surface_undelivered_probe(run_id, &probe_id, ProbeDeliveryState::Abandoned, &detail)
+            .await;
+        return InterruptingDelivery {
+            state: ProbeDeliveryState::Abandoned,
+            interrupt,
+            attempts,
+            detail: Some(detail),
+        };
+    }
+
+    server_state.begin_post_interrupt_probe_write(run_id, &probe_id);
+    server_state.mark_in_flight_probe_awaiting_turn_start(run_id, &probe_id, &probe.text);
     let outcome = server_state
         .inject_pane_text_verified(
             PaneInjectRequest::builder()
@@ -555,9 +580,18 @@ async fn inject_after_interrupt(
                 .build(),
         )
         .await;
-
-    match outcome {
+    let outcome = if server_state
+        .probe_record(&probe_id)
+        .is_some_and(|record| record.resumed == Some(ProbeResumeEvidence::Confirmed))
+    {
+        PaneInjectOutcome::Confirmed
+    } else {
+        outcome
+    };
+    let clear_boundary_pending = matches!(outcome, PaneInjectOutcome::Confirmed | PaneInjectOutcome::Buffered);
+    let delivery = match outcome {
         PaneInjectOutcome::Confirmed => {
+            server_state.settle_awaiting_probe(run_id, &probe_id, true, DETAIL_SUBMITTED_RESUMED_CONFIRMED.to_owned());
             tracing::info!(
                 run_id,
                 slot_id,
@@ -687,7 +721,12 @@ async fn inject_after_interrupt(
             )
             .await
         }
+    };
+    let stop_seen = server_state.finish_post_interrupt_probe_write(run_id, &probe_id, clear_boundary_pending);
+    if stop_seen && let Some(server) = server_state._self_weak.upgrade() {
+        Box::pin(server.replay_confirmed_probe_boundary(run_id, &probe_id)).await;
     }
+    delivery
 }
 
 /// Settle a post-interrupt write that was issued but not positively confirmed

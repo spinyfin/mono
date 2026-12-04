@@ -1037,7 +1037,11 @@ async fn every_exit_from_the_stop_drain_path_names_itself() {
 /// Attach a `work_runs` row carrying `content` as this execution's transcript,
 /// so `transcript_path_for_execution` resolves and the probe-reply read has
 /// real bytes to work from. Returns the path; the `TempDir` must outlive it.
-fn attach_transcript(server_state: &ServerState, execution_id: &str, content: &str) -> (tempfile::TempDir, PathBuf) {
+pub(super) fn attach_transcript(
+    server_state: &ServerState,
+    execution_id: &str,
+    content: &str,
+) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rollout.jsonl");
     std::fs::write(&path, content).unwrap();

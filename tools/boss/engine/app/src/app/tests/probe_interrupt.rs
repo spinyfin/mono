@@ -1380,7 +1380,6 @@ async fn buffered_busy_send_is_an_error_and_must_not_be_requeued() {
     assert!(runner.escape_presses() > 0);
     assert!(runner.wrote_text());
     assert!(err.to_string().contains("submitted=false"));
-    assert!(!err.safe_to_retry_at_boundary());
     match err {
         super::super::pane_ops::SendInputError::NudgeDelivery {
             probe_id,
@@ -1391,27 +1390,6 @@ async fn buffered_busy_send_is_an_error_and_must_not_be_requeued() {
             assert_eq!(state.probe_record(&probe_id).unwrap().submitted, Some(false));
         }
         other => panic!("expected buffered error, got {other:?}"),
-    }
-}
-
-#[test]
-fn brief_notice_retries_only_before_write_failures() {
-    use boss_protocol::ProbeDeliveryState as S;
-    let nudge = |state| super::super::pane_ops::SendInputError::NudgeDelivery {
-        probe_id: "probe".into(),
-        state,
-        detail: "no write".into(),
-    };
-    assert!(nudge(S::InterruptFailed).safe_to_retry_at_boundary());
-    for state in [
-        S::Queued,
-        S::Unconfirmed,
-        S::Orphaned,
-        S::Buffered,
-        S::Abandoned,
-        S::Dropped,
-    ] {
-        assert!(!nudge(state).safe_to_retry_at_boundary(), "{state:?}");
     }
 }
 
