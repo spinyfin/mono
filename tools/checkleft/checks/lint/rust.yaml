@@ -76,8 +76,10 @@ invocations:
       - rust_static_library
       - rust_test
     # Fixture rust_library twins (runtime_test_support, work_db_test_support, …)
-    # glob the same srcs as the production library. Clippy of the production
-    # crate plus its crate-inheriting rust_test already covers production code,
+    # are excluded only when production owners cover all their changed srcs.
+    # Standalone testonly libraries and unique changed sources stay covered.
+    # Clippy of the production crate plus its crate-inheriting rust_test covers
+    # production code,
     # #[cfg(test)] modules, and cfg(any(test, feature = "test-support")). A
     # second Clippy compile of engine-core's fixture twin exhausted the
     # ten-minute lint budget whenever those sources changed.

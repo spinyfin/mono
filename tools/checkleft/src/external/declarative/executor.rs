@@ -575,9 +575,9 @@ fn bazel_query_set(labels: &[String]) -> String {
 ///
 /// Always starts from `same_pkg_direct_rdeps` of the files. `owner_kinds`
 /// restricts that set to rule kinds the aspect can lint. `exclude_testonly_kinds`
-/// drops testonly twins (for example a `rust_library` fixture that recompiles
-/// the same srcs as the production library) so they are not Clippy-compiled
-/// alongside the production crate.
+/// drops a testonly owner only when non-testonly owners cover all its changed
+/// sources. Standalone testonly libraries and owners of any uncovered changed
+/// source remain eligible, even when other changed files have production owners.
 fn aspect_owner_query(files: &[String], aspect: &BazelAspectInvocation) -> String {
     let inner = format!("same_pkg_direct_rdeps(set({}))", bazel_query_set(files));
     let mut query = inner.clone();
@@ -585,8 +585,14 @@ fn aspect_owner_query(files: &[String], aspect: &BazelAspectInvocation) -> Strin
         query = format!("kind(\"{}\", {inner})", aspect.owner_kinds.join("|"));
     }
     if !aspect.exclude_testonly_kinds.is_empty() {
+        // Compare source coverage, not just the aggregate owner set: an unrelated
+        // production owner must never hide a testonly-only file in the same batch.
+        let uncovered = format!(
+            "set({}) except labels(srcs, attr(testonly, 0, {query}))",
+            bazel_query_set(files)
+        );
         query = format!(
-            "{query} except attr(testonly, 1, kind(\"{}\", {inner}))",
+            "{query} except (attr(testonly, 1, kind(\"{}\", {inner})) except same_pkg_direct_rdeps({uncovered}))",
             aspect.exclude_testonly_kinds.join("|")
         );
     }

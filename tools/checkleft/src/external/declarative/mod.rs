@@ -224,11 +224,10 @@ pub struct BazelAspectInvocation {
     /// (`kind("a|b", same_pkg_direct_rdeps(...))`). Empty keeps every same-package
     /// direct rdep, including filegroups and proto rules the aspect cannot lint.
     pub owner_kinds: Vec<String>,
-    /// Rule kinds dropped from the owner set when they are `testonly`. Fixture
-    /// `rust_library` twins that recompile the same srcs as the production library
-    /// belong here: Clippy of the production library plus a crate-inheriting
-    /// `rust_test` already covers production code, `#[cfg(test)]`, and
-    /// `cfg(any(test, feature = "test-support"))`.
+    /// Rule kinds whose testonly owners are dropped only when non-testonly
+    /// owners cover all their changed sources. This avoids recompiling fixture
+    /// twins while retaining standalone testonly libraries and libraries with
+    /// any unique changed source. Coverage uses the selected owners' `srcs`.
     pub exclude_testonly_kinds: Vec<String>,
 }
 
