@@ -1391,7 +1391,24 @@ pub(crate) async fn on_conflict_detected_with_options(
             // agent profile instead of the default full-worker one.
             let mut use_small_agent_profile = false;
             let mut mechanical_rungs_unavailable = false;
-            if let ConflictRemediationMode::Deferred(queue) = remediation {
+            // A running normal revision must learn about the conflict before
+            // the ladder defers for its live writer. Absorb through the shared
+            // spawn path below, without attempting a rebase under that worker.
+            // Without a notifier, retain the ladder's live-writer deferral:
+            // an uninformed worker cannot take responsibility for new work.
+            let live_absorbing_writer = live_worker_notifier.is_some()
+                && work_db
+                    .absorbable_revision_for_work_item(&candidate.work_item_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|id| work_db.live_writer_execution_id(&id).ok().flatten().is_some());
+            if live_absorbing_writer {
+                tracing::info!(
+                    work_item_id = %candidate.work_item_id,
+                    attempt_id = %a.id,
+                    "conflict_watch: handing conflict to the running revision before mechanical remediation",
+                );
+            } else if let ConflictRemediationMode::Deferred(queue) = remediation {
                 // Detect-and-publish only. The attempt row above is the
                 // durable "conflict observed, remediation needed" record;
                 // the ladder (and the worker-revision spawn it falls
