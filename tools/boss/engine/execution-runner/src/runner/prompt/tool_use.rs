@@ -55,13 +55,33 @@ pub(super) fn with_terse_worker_output_directive(prompt: String) -> String {
     super::insert_under_opening_line(prompt, &format!("\n{TERSE_WORKER_OUTPUT_DIRECTIVE}\n"))
 }
 
-/// Whether `driver` has a developer/system instruction channel that carries
-/// the terse worker output directive outside the prompt body: Claude's
+/// Whether a CLI `harness` has a developer/system instruction channel that
+/// carries the terse worker output directive outside the prompt body: Claude's
 /// `--append-system-prompt`, Codex's `developer_instructions` and Grok's
-/// `--rules`. Agy has only a rules-root `AGENTS.md`, which this directive does
-/// not use, so it keeps the prompt-top placement.
+/// `--rules`. The Antigravity harness has only a rules-root `AGENTS.md`, which
+/// this directive does not use, so every driver on that harness keeps the
+/// prompt-top placement.
+pub(in crate::runner) fn harness_has_worker_instruction_channel(harness: &str) -> bool {
+    matches!(
+        harness,
+        crate::driver::HARNESS_CLAUDE | crate::driver::HARNESS_CODEX | crate::driver::HARNESS_GROK
+    )
+}
+
+/// Whether `driver` has a developer/system instruction channel that carries
+/// the terse worker output directive outside the prompt body. Resolves the
+/// driver's [`crate::driver::DriverDescriptor::harness`] through the shared
+/// registry, falling back to `driver` itself for unregistered test names.
 pub(in crate::runner) fn driver_has_worker_instruction_channel(driver: &str) -> bool {
-    matches!(driver, "claude" | "codex" | "grok")
+    driver_has_worker_instruction_channel_in(crate::driver::DriverRegistry::shared(), driver)
+}
+
+pub(in crate::runner) fn driver_has_worker_instruction_channel_in(
+    registry: &crate::driver::DriverRegistry,
+    driver: &str,
+) -> bool {
+    let harness = registry.get(driver).map_or(driver, |d| d.descriptor().harness);
+    harness_has_worker_instruction_channel(harness)
 }
 
 /// Which channel carries the terse worker output rule for this launch, as

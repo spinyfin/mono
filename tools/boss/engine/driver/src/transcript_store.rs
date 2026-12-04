@@ -32,8 +32,13 @@ pub const WORKER_TRANSCRIPTS_ROOT_ENV: &str = "BOSS_WORKER_TRANSCRIPTS_ROOT";
 /// lives beneath it, so one link covers conversations whose ids are not known
 /// until the CLI has started.
 pub const AGY_BRAIN_LEAF: &str = "brain";
-/// The driver slug `agy` files its transcripts under.
-pub const AGY_TRANSCRIPT_DRIVER: &str = "agy";
+/// The CLI harness segment Antigravity-harness runs file their durable
+/// transcripts under (`<state>/executions/<run_id>/transcripts/agy/sessions`).
+/// Keyed on the harness rather than the routable driver slug: ephemeral paths
+/// under `boss-agy-homes/<run>/process-home/.gemini/antigravity-cli/brain`
+/// identify the CLI harness layout, not a quota-group slug, so every driver
+/// running on [`crate::HARNESS_AGY`] shares this durable transcript namespace.
+pub const AGY_TRANSCRIPT_DRIVER: &str = crate::HARNESS_AGY;
 
 /// Resolve Boss's durable worker transcript store.
 ///
@@ -263,13 +268,13 @@ fn rewrite_known_ephemeral_layout(path: &Path) -> Option<PathBuf> {
         if grok_home != "grok-home" || sessions != "sessions" {
             return None;
         }
-        ("grok", marker_idx + 3)
+        (crate::HARNESS_GROK, marker_idx + 3)
     } else {
         let sessions = *comps.get(marker_idx + 2)?;
         if sessions != "sessions" {
             return None;
         }
-        ("codex", marker_idx + 2)
+        (crate::HARNESS_CODEX, marker_idx + 2)
     };
     let suffix: PathBuf = comps.iter().skip(sessions_idx + 1).collect();
     let store = transcript_store_root().ok()?;

@@ -67,6 +67,7 @@ impl CodexShapedDriver {
         Self {
             descriptor: DriverDescriptor {
                 name: "codex-shaped",
+                harness: "codex-shaped",
                 label: "Codex-shaped test driver",
                 binary: "codex",
                 config_dir: ".codex",

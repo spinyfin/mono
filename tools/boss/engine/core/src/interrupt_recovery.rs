@@ -172,6 +172,7 @@ mod tests {
 
     static TEST_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
         name: "test-recovery-driver",
+        harness: "test-recovery-driver",
         label: "Test Recovery Driver",
         binary: "test-recovery-driver",
         config_dir: ".test",

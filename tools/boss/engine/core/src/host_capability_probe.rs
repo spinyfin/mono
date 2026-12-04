@@ -95,7 +95,13 @@ pub use boss_execution_contracts::DRIVERS_PROBED_CAPABILITY;
 /// can launch, not a hand-maintained list that drifts when a driver is
 /// added. Detection is still a real PATH probe per binary.
 pub fn registered_driver_binaries() -> Vec<(&'static str, &'static str)> {
-    let registry = crate::driver::DriverRegistry::default();
+    registered_driver_binaries_in(&crate::driver::DriverRegistry::default())
+}
+
+/// Registry-parameterised form of [`registered_driver_binaries`].
+pub(crate) fn registered_driver_binaries_in(
+    registry: &crate::driver::DriverRegistry,
+) -> Vec<(&'static str, &'static str)> {
     let mut pairs: Vec<(&'static str, &'static str)> = registry
         .slugs()
         .filter_map(|slug| registry.get(slug).map(|d| (slug, d.descriptor().binary)))

@@ -1168,6 +1168,7 @@ mod tests {
     fn stub_descriptor() -> DriverDescriptor {
         DriverDescriptor {
             name: "stub-codex",
+            harness: "stub-codex",
             label: "Stub Codex-shaped Driver",
             binary: "stub",
             config_dir: ".stub",
