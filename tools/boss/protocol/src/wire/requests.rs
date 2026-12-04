@@ -2001,10 +2001,9 @@ pub enum FrontendRequest {
         run_id: String,
     },
 
-    /// Append an effort-level escalation event.
-    /// Engine assigns `id` and `created_at`; the
-    /// caller passes the row's original / new level and the §Q4
-    /// markers the heuristic recorded against the row at creation.
+    /// Append an effort-level escalation event. The engine assigns `id`
+    /// and `created_at`; the caller passes the original and new levels
+    /// and the markers recorded against the row at creation.
     /// Replies with [`FrontendEvent::EffortEscalationRecorded`].
     RecordEffortEscalation {
         work_item_id: String,

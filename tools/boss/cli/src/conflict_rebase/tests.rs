@@ -442,3 +442,20 @@ async fn off_branch_divergence_does_not_prevent_resolution_or_rollback() {
     assert_eq!(paths(&resolution.resolved), [LOCK, LOCK]);
     assert!(repo.conflicted_commits().is_empty());
 }
+
+#[tokio::test]
+async fn bookmark_cleanup_failure_keeps_successful_resolutions() {
+    let repo = Rebased::new(&[&[(LOCK, "branch\n")]], &[(LOCK, "upstream\n")]);
+    let mut resolution = repo.resolve(Behaviour::Regenerate).await.unwrap();
+    let jj = Jj::locate(&repo.workspace).await.unwrap();
+    // The newly allocated temporary bookmark does not exist, so deletion fails.
+    resolution.cleanup_warning = cleanup_bookmark(&jj).await;
+    let warning = resolution.cleanup_warning.as_ref().unwrap();
+    assert!(warning.contains(&jj.tip));
+    assert!(warning.contains("Resolutions were kept"));
+    assert_eq!(paths(&resolution.resolved), [LOCK]);
+    assert!(resolution.remaining.is_empty());
+    assert!(repo.conflicted_commits().is_empty());
+    assert_eq!(repo.read(LOCK), "regenerated 0\n");
+    assert!(should_record(&resolution));
+}

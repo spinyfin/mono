@@ -60,7 +60,8 @@ pub(crate) struct ResolvedConflict {
     pub(crate) summary: String,
 }
 
-/// One file left conflicted for the worker, in the first commit it was seen.
+/// One file left conflicted for the worker in one commit of the final branch.
+/// A path conflicted in multiple commits has one entry for each commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct RemainingConflict {
     pub(crate) change_id: String,
@@ -72,6 +73,7 @@ pub(crate) struct RemainingConflict {
 pub(crate) struct Resolution {
     pub(crate) resolved: Vec<ResolvedConflict>,
     pub(crate) remaining: Vec<RemainingConflict>,
+    pub(crate) cleanup_warning: Option<String>,
 }
 
 /// The resolution stopped and was rolled back.
@@ -284,7 +286,7 @@ pub(crate) async fn resolve_rebase_conflicts(
                 let final_scan = final_conflicts(&jj, destination, &resolution.remaining).await;
                 if let Ok(remaining) = final_scan {
                     resolution.remaining = remaining;
-                    jj.run(&["bookmark", "delete", &jj.tip]).await.map_err(untouched)?;
+                    resolution.cleanup_warning = cleanup_bookmark(&jj).await;
                     return Ok(resolution);
                 }
                 final_scan.unwrap_err()
@@ -299,6 +301,16 @@ pub(crate) async fn resolve_rebase_conflicts(
     Err(ResolutionFailure {
         reason: failure,
         rollback,
+    })
+}
+
+/// Cleanup cannot invalidate resolutions already kept in the branch.
+async fn cleanup_bookmark(jj: &Jj) -> Option<String> {
+    jj.run(&["bookmark", "delete", &jj.tip]).await.err().map(|reason| {
+        format!(
+            "Resolutions were kept, but temporary bookmark {} could not be deleted: {reason}",
+            jj.tip
+        )
     })
 }
 
@@ -487,6 +499,8 @@ struct Report<'a> {
     record_skipped: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rules_warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleanup_warning: Option<String>,
 }
 
 pub(crate) async fn run_resolve_rebase_command(
@@ -531,6 +545,7 @@ pub(crate) async fn run_resolve_rebase_command(
         .maybe_recorded(recorded)
         .maybe_record_skipped(record_skipped)
         .maybe_rules_warning(rules_warning)
+        .maybe_cleanup_warning(resolution.cleanup_warning.clone())
         .build();
     print_entity(ctx, &report, || print_report_human(&report))
 }
@@ -595,6 +610,9 @@ fn describe_failure(failure: &ResolutionFailure) -> String {
 
 fn print_report_human(report: &Report<'_>) {
     if let Some(warning) = &report.rules_warning {
+        println!("Warning: {warning}");
+    }
+    if let Some(warning) = &report.cleanup_warning {
         println!("Warning: {warning}");
     }
     match report.status {
