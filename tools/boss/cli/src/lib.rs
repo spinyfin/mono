@@ -168,6 +168,7 @@ mod data;
 mod decision_commands;
 mod dependency_filter_args;
 mod engine_cmds;
+mod gatekeeper;
 mod guidance;
 mod handoff;
 mod idea_args;
@@ -382,6 +383,10 @@ pub(crate) async fn run_cli(cli: Cli) -> Result<(), CliError> {
         Commands::Handoff { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;
             handoff::run_handoff_command(command, &ctx).await
+        }
+        Commands::Gatekeeper { command } => {
+            let ctx = RunContext::from_flags(&cli.global)?;
+            gatekeeper::run(command, &ctx).await
         }
         Commands::Guidance { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;

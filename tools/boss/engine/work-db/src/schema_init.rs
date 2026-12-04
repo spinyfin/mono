@@ -1454,6 +1454,10 @@ mod floor_tests {
             super::super::conflict_stop::DECLARED_BLOCKER_MIGRATION_ID,
             Box::new(|c| super::super::conflict_stop::migrate_declared_blocker(c).unwrap()),
         ));
+        steps.push((
+            super::super::schema_gatekeeper_guard::MIGRATION_ID,
+            Box::new(|c| super::super::schema_gatekeeper_guard::migrate(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

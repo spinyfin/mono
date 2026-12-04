@@ -104,6 +104,7 @@ mod executions;
 mod external_tracker;
 mod frontend_event_kind;
 pub(crate) mod frontend_metrics;
+mod gatekeeper;
 mod github_auth;
 pub(crate) mod handler_helpers;
 mod hook_derived_events;
@@ -1058,6 +1059,9 @@ struct ServerState {
     /// Engine-owned background session trust root; never supplied by an RPC.
     #[builder(default)]
     bg_coordinator_pid: StdMutex<Option<libc::pid_t>>,
+    /// The single turn selected by the engine, never by RPC input.
+    #[builder(default)]
+    bg_coordinator_event: StdMutex<Option<boss_work_db::gatekeeper_guard::GatekeeperBinding>>,
     /// Run ids whose terminal-execution contradiction is currently being
     /// resolved (see
     /// [`crate::app::worker_events::converge_terminal_execution_contradiction`]).

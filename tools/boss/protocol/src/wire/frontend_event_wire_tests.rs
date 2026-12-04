@@ -46,6 +46,58 @@ struct TagCase {
 fn tag_cases() -> Vec<TagCase> {
     vec![
         TagCase {
+            label: "GatekeeperEvent",
+            event: FrontendEvent::GatekeeperEvent {
+                detail: crate::GatekeeperEventDetail {
+                    event: crate::GatekeeperEvent::builder()
+                        .id("gk_1")
+                        .work_item_id("task_1")
+                        .product_id("prod_1")
+                        .execution_id("exec_1")
+                        .created_at("1")
+                        .original_payload_json("{}")
+                        .state(crate::GatekeeperEventState::Evaluating)
+                        .task_description_sha256("hash")
+                        .task_snapshot_updated_at("1")
+                        .trigger_kind(crate::GatekeeperTriggerKind::DeclaredBlocked)
+                        .build(),
+                    actions: vec![],
+                },
+            },
+            expected_tag: "gatekeeper_event",
+        },
+        TagCase {
+            label: "GatekeeperDigest",
+            event: FrontendEvent::GatekeeperDigest {
+                digest: crate::GatekeeperDigest {
+                    events: vec![],
+                    notes: String::new(),
+                },
+            },
+            expected_tag: "gatekeeper_digest",
+        },
+        TagCase {
+            label: "GatekeeperNotesWritten",
+            event: FrontendEvent::GatekeeperNotesWritten,
+            expected_tag: "gatekeeper_notes_written",
+        },
+        TagCase {
+            label: "GatekeeperRejected",
+            event: FrontendEvent::GatekeeperRejected {
+                event_id: None,
+                reason: crate::GatekeeperRefusal::Scope,
+                message: "out of scope".into(),
+            },
+            expected_tag: "gatekeeper_rejected",
+        },
+        TagCase {
+            label: "GatekeeperSupersededByOperator",
+            event: FrontendEvent::GatekeeperSupersededByOperator {
+                event_id: "gk_1".into(),
+            },
+            expected_tag: "gatekeeper_superseded_by_operator",
+        },
+        TagCase {
             label: "OperatorDecisionSnapshot",
             event: FrontendEvent::OperatorDecisionSnapshot { questions: vec![] },
             expected_tag: "operator_decision_snapshot",
@@ -2046,7 +2098,12 @@ fn tag_cases() -> Vec<TagCase> {
 #[allow(dead_code)]
 fn every_variant_is_pinned(e: &FrontendEvent) {
     match e {
-        FrontendEvent::CriticalPriorityRequested { .. }
+        FrontendEvent::GatekeeperEvent { .. }
+        | FrontendEvent::GatekeeperDigest { .. }
+        | FrontendEvent::GatekeeperNotesWritten
+        | FrontendEvent::GatekeeperRejected { .. }
+        | FrontendEvent::GatekeeperSupersededByOperator { .. }
+        | FrontendEvent::CriticalPriorityRequested { .. }
         | FrontendEvent::CriticalPriorityResolved { .. }
         | FrontendEvent::CriticalPriorityRequests { .. }
         | FrontendEvent::Hello { .. }

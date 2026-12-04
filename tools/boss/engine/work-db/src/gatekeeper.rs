@@ -91,14 +91,14 @@ pub fn task_description_sha256(description: &str) -> String {
     format!("{:x}", Sha256::digest(description.as_bytes()))
 }
 
-const GATEKEEPER_EVENT_SELECT: &str = "
+pub(crate) const GATEKEEPER_EVENT_SELECT: &str = "
 SELECT id, work_item_id, product_id, execution_id, proposal_id, operator_question_id,
        trigger_kind, original_payload_json, task_snapshot_updated_at, task_description_sha256,
        state, disposition, decision_summary, result_question_id, coordinator_spawn_token,
        created_at, started_at, resolved_at
 FROM gatekeeper_events";
 
-fn map_gatekeeper_event(row: &Row<'_>) -> rusqlite::Result<GatekeeperEvent> {
+pub(crate) fn map_gatekeeper_event(row: &Row<'_>) -> rusqlite::Result<GatekeeperEvent> {
     let trigger_raw: String = row.get(6)?;
     let trigger_kind: GatekeeperTriggerKind = trigger_raw
         .parse()

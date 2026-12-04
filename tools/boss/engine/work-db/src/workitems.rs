@@ -2235,8 +2235,11 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
         let mut pending = PendingEvents::new();
-        let (edge, reaped) =
-            add_dependency_edge_in_tx(&mut pending, &tx, dependent_id, prerequisite_id, relation, &now)?;
+        let edge =
+            with_dependency_audit_context(&tx, "add_dependency", boss_protocol::LAST_STATUS_ACTOR_HUMAN, || {
+                insert_validated_dependency_edge(&tx, dependent_id, prerequisite_id, relation, &now)
+            })?;
+        let reaped = maybe_engine_block_dependent(&mut pending, &tx, dependent_id, &now)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok((edge, reaped))
     }
@@ -2258,7 +2261,10 @@ impl WorkDb {
         }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let removed = deps::delete_edge(&tx, dependent_id, prerequisite_id, relation)?;
+        let removed =
+            with_dependency_audit_context(&tx, "remove_dependency", boss_protocol::LAST_STATUS_ACTOR_HUMAN, || {
+                deps::delete_edge(&tx, dependent_id, prerequisite_id, relation)
+            })?;
         // Auto-unblock (Q4): when the only remaining gating reason is
         // gone and the engine itself put this row in `blocked` (identified
         // by blocked_reason='dependency'), restore the rest status

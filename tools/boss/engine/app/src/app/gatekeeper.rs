@@ -1,0 +1,206 @@
+//! Gatekeeper requests bind to an engine-selected turn, not a claimed actor.
+use super::*;
+use boss_protocol::GatekeeperRefusal;
+use boss_work_db::gatekeeper_guard::GatekeeperError;
+
+impl ServerState {
+    /// Internal dispatcher API. A socket caller cannot begin or select a turn.
+    #[cfg(test)]
+    pub fn bind_gatekeeper_event(&self, binding: Option<boss_work_db::gatekeeper_guard::GatekeeperBinding>) {
+        *self
+            .bg_coordinator_event
+            .lock()
+            .expect("background event mutex poisoned") = binding;
+    }
+}
+
+pub(super) fn is_event_mutation(request: &FrontendRequest) -> bool {
+    matches!(
+        request,
+        FrontendRequest::ResolveGatekeeperEvent { .. }
+            | FrontendRequest::WriteGatekeeperNotes { .. }
+            | FrontendRequest::UpdateWorkItem { .. }
+            | FrontendRequest::CreateChore { .. }
+            | FrontendRequest::CreateTask { .. }
+            | FrontendRequest::CreateRevision { .. }
+            | FrontendRequest::AddDependency { .. }
+            | FrontendRequest::RequestExecution { .. }
+            | FrontendRequest::CancelExecution { .. }
+            | FrontendRequest::StopRun { .. }
+            | FrontendRequest::ProbeRun { .. }
+    )
+}
+
+fn rejection(event_id: Option<String>, reason: GatekeeperRefusal, message: &str) -> FrontendEvent {
+    FrontendEvent::GatekeeperRejected {
+        event_id,
+        reason,
+        message: message.to_owned(),
+    }
+}
+
+fn release_executions(ctx: &Dispatch, execution_ids: Vec<String>) {
+    for id in execution_ids {
+        let runs = ctx.work_db.active_run_ids_for_execution(&id).unwrap_or_default();
+        let handler = ctx.server_state.completion_handler.clone();
+        boss_task_scope::spawn(async move {
+            for run in runs {
+                handler.force_release(&run).await;
+            }
+            handler.force_release(&id).await;
+        });
+    }
+}
+
+pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
+    let peer = ctx.server_state.classify_peer(ctx.peer_pid);
+    if peer.is_agent() || ctx.peer_pid.is_none() {
+        send_response(
+            &ctx.sink,
+            &ctx.request_id,
+            rejection(
+                None,
+                GatekeeperRefusal::HumanOnly,
+                "Gatekeeper access requires an authenticated coordinator or human.",
+            ),
+        );
+        return;
+    }
+    let read = match &request {
+        FrontendRequest::GetGatekeeperDigest { product_id, limit } => Some(
+            ctx.work_db
+                .gatekeeper_digest(product_id.as_deref(), limit.unwrap_or(20))
+                .map(|digest| FrontendEvent::GatekeeperDigest { digest }),
+        ),
+        FrontendRequest::GetGatekeeperEvent { event_id } => Some(
+            ctx.work_db
+                .gatekeeper_event_detail(event_id)
+                .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
+        ),
+        _ => None,
+    };
+    if let Some(result) = read {
+        match result {
+            Ok(event) => send_response(&ctx.sink, &ctx.request_id, event),
+            Err(error) => send_work_error(&ctx.sink, &ctx.request_id, &error),
+        }
+        return;
+    }
+    if peer != PeerClass::BackgroundCoordinator {
+        send_response(
+            &ctx.sink,
+            &ctx.request_id,
+            rejection(
+                None,
+                GatekeeperRefusal::HumanOnly,
+                "Only the engine's background coordinator may resolve events or write background notes.",
+            ),
+        );
+        return;
+    }
+    let binding = ctx
+        .server_state
+        .bg_coordinator_event
+        .lock()
+        .expect("background event mutex poisoned")
+        .clone();
+    let Some(binding) = binding else {
+        send_response(
+            &ctx.sink,
+            &ctx.request_id,
+            rejection(None, GatekeeperRefusal::EventRequired, "No evaluating turn is bound."),
+        );
+        return;
+    };
+    let requested_event = match &request {
+        FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
+        | FrontendRequest::WriteGatekeeperNotes { event_id, .. } => Some(event_id),
+        _ => None,
+    };
+    if requested_event.is_some_and(|id| id != &binding.event_id) {
+        send_response(
+            &ctx.sink,
+            &ctx.request_id,
+            rejection(
+                Some(binding.event_id),
+                GatekeeperRefusal::Scope,
+                "The request names a different event from the engine's active turn.",
+            ),
+        );
+        return;
+    }
+    let result = match request {
+        request @ FrontendRequest::ProbeRun { .. } => {
+            let FrontendRequest::ProbeRun { ref run_id, .. } = request else {
+                unreachable!()
+            };
+            let result = ctx
+                .work_db
+                .record_gatekeeper_probe(&binding, run_id, serde_json::json!({"attempt": request}));
+            match result {
+                Ok(()) => {
+                    boss_engine_utils::heap_future::on_heap(|| executions::handle_probe_run(ctx, request)).await;
+                    return;
+                }
+                Err(error) => Err(error),
+            }
+        }
+        FrontendRequest::ResolveGatekeeperEvent {
+            resolution,
+            decision_summary,
+            ..
+        } => ctx
+            .work_db
+            .resolve_gatekeeper_event(&binding, &decision_summary, resolution)
+            .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
+        FrontendRequest::WriteGatekeeperNotes { spawn_token, body, .. } => ctx
+            .work_db
+            .write_gatekeeper_notes(&binding, &spawn_token, &body)
+            .map(|()| FrontendEvent::GatekeeperNotesWritten),
+        request => ctx
+            .work_db
+            .apply_gatekeeper_mutation(&binding, request, |id| {
+                ctx.server_state.live_worker_states.is_run_live(id)
+            })
+            .map(|result| {
+                release_executions(&ctx, result.release_execution_ids);
+                result.response
+            }),
+    };
+    match result {
+        Ok(response) => {
+            if let Ok(detail) = ctx.work_db.gatekeeper_event_detail(&binding.event_id) {
+                let event = detail.event;
+                let mut touched = vec![event.work_item_id];
+                touched.extend(detail.actions.into_iter().map(|action| action.target_id));
+                touched.sort();
+                touched.dedup();
+                publish_work_invalidation(
+                    &ctx.server_state,
+                    &ctx.session_id,
+                    &ctx.request_id,
+                    vec![work_product_topic(&event.product_id)],
+                    "gatekeeper_action",
+                    Some(event.product_id),
+                    touched,
+                )
+                .await;
+            }
+            send_response(&ctx.sink, &ctx.request_id, response);
+        }
+        Err(error) => {
+            if let Some(error) = error.downcast_ref::<GatekeeperError>() {
+                let response = if error.reason == GatekeeperRefusal::SupersededByOperator {
+                    FrontendEvent::GatekeeperSupersededByOperator {
+                        event_id: binding.event_id,
+                    }
+                } else {
+                    rejection(Some(binding.event_id), error.reason, &error.message)
+                };
+                send_response(&ctx.sink, &ctx.request_id, response);
+            } else {
+                send_work_error(&ctx.sink, &ctx.request_id, &error);
+            }
+        }
+    }
+}

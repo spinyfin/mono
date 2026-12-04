@@ -87,6 +87,11 @@ pub(crate) struct GlobalFlags {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
+    /// Resolve worker questions and inspect the background coordinator audit.
+    Gatekeeper {
+        #[command(subcommand)]
+        command: crate::gatekeeper::GatekeeperCommand,
+    },
     /// Print authoritative Boss CLI reference documentation.
     Reference,
     Product {

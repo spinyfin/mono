@@ -393,6 +393,7 @@ fn upgrading_existing_tasks_backfills_once_and_preserves_known_dispatch_age() {
         }
         crate::progression_candidates::drop_views(&conn).unwrap();
         crate::merge_intent_audit::drop_for_upgrade_test(&conn);
+        crate::schema_gatekeeper_guard::drop_for_upgrade_test(&conn);
         conn.execute_batch(
             "DROP TRIGGER task_status_audit_abandon_execution;
              DROP TABLE task_status_audit; DROP TABLE task_status_audit_context;
@@ -1600,6 +1601,7 @@ fn upgrading_keeps_old_ledger_rows_unattributed_and_records_new_abandonments() {
     let conn = db.connect().unwrap();
     // Reconstruct the ledger as it was before this migration: old recorders,
     // none of the added columns, no operation table.
+    crate::schema_gatekeeper_guard::drop_for_upgrade_test(&conn);
     for property in [
         "status",
         "blocked_reason",

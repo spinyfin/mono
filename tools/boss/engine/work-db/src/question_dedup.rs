@@ -671,6 +671,12 @@ pub(super) struct ItemAnswerContext<'a> {
     pub provenance: Option<&'a str>,
     pub suppress_start: bool,
     pub is_canonical: bool,
+    /// When true (background coordinator answer), continuations queue under
+    /// normal dispatch admission (no `explicit_start`, no
+    /// `operator_forced_admission`) and existing prerequisites are link-only
+    /// (never enabled or restarted).
+    #[builder(default)]
+    pub background_admission: bool,
 }
 
 /// Per-item asking metadata passed to [`apply_item_answer_in_tx`].
@@ -736,6 +742,7 @@ pub(super) fn apply_item_answer_in_tx(
         provenance: ctx.provenance,
     };
     let timestamp = ctx.answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
+    let suppress_start = ctx.suppress_start || ctx.background_admission;
     match (ctx.chosen, &question.question.answer_type) {
         // The engine's own question when progression ran out of attempts.
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. }) if ladder_question => {
@@ -763,7 +770,8 @@ pub(super) fn apply_item_answer_in_tx(
                     choice: value,
                     pr_checker: ctx.pr_checker,
                     answered_at: ctx.answered_at,
-                    restart: RestartOptions::new(ctx.now, ctx.suppress_start),
+                    restart: RestartOptions::new(ctx.now, suppress_start)
+                        .with_background_admission(ctx.background_admission),
                 },
                 attribution,
             )?;
@@ -782,7 +790,7 @@ pub(super) fn apply_item_answer_in_tx(
                 task,
                 &question.question,
                 &block,
-                RestartOptions::new(ctx.now, ctx.suppress_start),
+                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
                 attribution,
             )?;
             effect.minted_execution = restart.minted;
@@ -799,12 +807,13 @@ pub(super) fn apply_item_answer_in_tx(
                         .proposed((name, brief))
                         .answered_at(ctx.answered_at)
                         .now(ctx.now)
+                        .link_only_existing(ctx.background_admission)
                         .build(),
                     attribution,
                 )?;
                 effect.prerequisite_work_item_id = Some(linked.id);
             } else if let Some(prereq_id) = ctx.existing_prerequisite_id {
-                crate::prerequisite_question::approve_existing_in_tx(
+                crate::prerequisite_question::approve_existing_in_tx_with_mode(
                     pending,
                     tx,
                     task,
@@ -814,12 +823,13 @@ pub(super) fn apply_item_answer_in_tx(
                         answered_at: ctx.answered_at,
                         now: ctx.now,
                     },
+                    ctx.background_admission,
                     attribution,
                 )?;
             }
         }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::LinkPrerequisiteTask { work_item_id, .. }) => {
-            let linked = crate::prerequisite_question::approve_existing_in_tx(
+            let linked = crate::prerequisite_question::approve_existing_in_tx_with_mode(
                 pending,
                 tx,
                 task,
@@ -829,6 +839,7 @@ pub(super) fn apply_item_answer_in_tx(
                     answered_at: ctx.answered_at,
                     now: ctx.now,
                 },
+                ctx.background_admission,
                 attribution,
             )?;
             effect.prerequisite_work_item_id = Some(linked.id);
@@ -864,7 +875,7 @@ pub(super) fn apply_item_answer_in_tx(
                 task,
                 &question.question,
                 &block,
-                RestartOptions::new(ctx.now, ctx.suppress_start),
+                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
                 attribution,
             )?;
             effect.minted_execution = restart.minted;
@@ -933,7 +944,7 @@ pub(super) fn apply_item_answer_in_tx(
                 task,
                 &question.question,
                 &block,
-                RestartOptions::new(ctx.now, ctx.suppress_start),
+                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
                 attribution,
             )?;
             effect.minted_execution = restart.minted;
@@ -953,7 +964,7 @@ pub(super) fn apply_item_answer_in_tx(
                 task,
                 &question.question,
                 &block,
-                RestartOptions::new(ctx.now, ctx.suppress_start),
+                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
                 attribution,
             )?;
             effect.minted_execution = restart.minted;
@@ -967,7 +978,7 @@ pub(super) fn apply_item_answer_in_tx(
                 task,
                 &question.question,
                 &block,
-                RestartOptions::new(ctx.now, ctx.suppress_start),
+                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
                 attribution,
             )?;
             effect.minted_execution = restart.minted;

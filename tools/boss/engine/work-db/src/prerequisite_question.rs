@@ -55,7 +55,7 @@ pub(super) struct LinkedPrerequisite {
 /// skipped, as are deferred and human-driven tasks (nothing would dispatch
 /// them). A candidate that already depends (transitively) on the blocked task
 /// is skipped — linking to it would form a cycle the dependency layer rejects.
-fn find_equivalent_open_task(conn: &Connection, task: &Task, name: &str) -> Result<Option<Task>> {
+pub(super) fn find_equivalent_open_task(conn: &Connection, task: &Task, name: &str) -> Result<Option<Task>> {
     let mut stmt = conn.prepare(
         "SELECT id FROM tasks
          WHERE product_id = ?1 AND id != ?2 AND deleted_at IS NULL
@@ -92,6 +92,13 @@ pub(super) struct Approval<'a> {
     /// leave the asking task's status alone (an in-review parent cannot park).
     #[builder(default = true)]
     pub park: bool,
+    /// When true (background coordinator admission), linking to an existing
+    /// prerequisite is strictly link-only: never enable autostart, reorder
+    /// project ordinals, or request execution on the existing task. Newly
+    /// created prerequisites in the asker's project are still ordered ahead of
+    /// the asker so project reconciliation can dispatch them first.
+    #[builder(default)]
+    pub link_only_existing: bool,
 }
 
 pub(super) fn approve_in_tx(
@@ -108,9 +115,10 @@ pub(super) fn approve_in_tx(
         now,
         origin,
         park,
+        link_only_existing,
     } = approval;
     if let Some(owner) = prerequisite_link::explicit_owner(conn, task, &question.answer_type)? {
-        return approve_existing_in_tx(
+        return approve_existing_in_tx_with_mode(
             pending,
             conn,
             task,
@@ -120,6 +128,7 @@ pub(super) fn approve_in_tx(
                 answered_at,
                 now,
             },
+            link_only_existing,
             attribution,
         );
     }
@@ -176,6 +185,7 @@ pub(super) fn approve_in_tx(
             .now(now)
             .origin(origin)
             .park(park)
+            .link_only_existing(link_only_existing)
             .build(),
         false,
         attribution,
@@ -196,6 +206,17 @@ pub(super) fn approve_existing_in_tx(
     conn: &Connection,
     task: &Task,
     approval: ExistingApproval<'_>,
+    attribution: crate::task_status_audit::WriteAttribution<'_>,
+) -> Result<LinkedPrerequisite> {
+    approve_existing_in_tx_with_mode(pending, conn, task, approval, false, attribution)
+}
+
+pub(super) fn approve_existing_in_tx_with_mode(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    task: &Task,
+    approval: ExistingApproval<'_>,
+    link_only_existing: bool,
     attribution: crate::task_status_audit::WriteAttribution<'_>,
 ) -> Result<LinkedPrerequisite> {
     let ExistingApproval {
@@ -238,6 +259,7 @@ pub(super) fn approve_existing_in_tx(
             .created(false)
             .answered_at(answered_at)
             .now(now)
+            .link_only_existing(link_only_existing)
             .build(),
         true,
         attribution,
@@ -256,6 +278,8 @@ struct ParkBehind<'a> {
     origin: SplitOrigin,
     #[builder(default = true)]
     park: bool,
+    #[builder(default)]
+    link_only_existing: bool,
 }
 
 fn park_behind(
@@ -274,8 +298,11 @@ fn park_behind(
         now,
         origin,
         park: should_park,
+        link_only_existing,
     } = park;
-    order_project_prerequisites(conn, task, prerequisite, now)?;
+    if !(link_only_existing && !created) {
+        order_project_prerequisites(conn, task, prerequisite, now)?;
+    }
 
     // A same-name task parked in the backlog (autostart off) would never be
     // dispatched, leaving the dependent waiting with no signal. A task that
@@ -296,7 +323,8 @@ fn park_behind(
             TaskStatus::Blocked => prerequisite.blocked_reason.as_deref() == Some("dependency"),
             _ => false,
         };
-    let needs_fresh_run = eligible && !created && schedulable && !owns_pr && (!from_link || create_path_runnable);
+    let needs_fresh_run =
+        !link_only_existing && eligible && !created && schedulable && !owns_pr && (!from_link || create_path_runnable);
     let enabled_dispatch = needs_fresh_run && !prerequisite.autostart;
     let actor = attribution.actor;
     let basis = attribution.basis("approve_in_tx");
@@ -469,11 +497,23 @@ pub(super) struct RestartOptions<'a> {
     pub now: &'a str,
     /// Record the answer but never request an explicit start for the task.
     pub suppress_start: bool,
+    /// True for background coordinator answers: never inherit force-launch
+    /// lineage or operator-forced admission on ready or gated continuations.
+    pub background_admission: bool,
 }
 
 impl<'a> RestartOptions<'a> {
     pub(super) fn new(now: &'a str, suppress_start: bool) -> Self {
-        Self { now, suppress_start }
+        Self {
+            now,
+            suppress_start,
+            background_admission: false,
+        }
+    }
+
+    pub(super) fn with_background_admission(mut self, background_admission: bool) -> Self {
+        self.background_admission = background_admission;
+        self
     }
 }
 
@@ -543,10 +583,11 @@ pub(super) fn continue_after_answer(
     tx: &rusqlite::Transaction<'_>,
     task: &Task,
     question: &OperatorQuestionView,
-    suppress_start: bool,
+    options: RestartOptions<'_>,
     attribution: crate::task_status_audit::WriteAttribution<'_>,
 ) -> Result<RestartAfterAnswer> {
     let actor = attribution.actor;
+    let suppress_start = options.suppress_start || options.background_admission;
     // Recording the answer must not depend on starting the task, so the
     // explicit start is a best-effort step under a savepoint: a refusal
     // (quarantine, parked row) rolls back only the start. It runs first: for a
@@ -609,6 +650,9 @@ pub(super) fn continue_after_answer(
         }
     } else {
         super::prerequisite_question::queue_ready_execution(tx, &task, question)?;
+    }
+    if options.background_admission {
+        return Ok(RestartAfterAnswer::none());
     }
     let dispatch_work_item_id =
         inherit_force_launch_continuation(tx, &task.id, &question.execution_id, suppress_start)?;

@@ -13,6 +13,21 @@ use crate::{ExperimentListEntry, LaunchPromptState, LaunchPromptSummary};
 #[derive(Debug, Clone, Serialize, Deserialize, boss_protocol_macros::EventTraversal)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FrontendEvent {
+    // These are solicited coordinator-only responses, never broadcast.
+    #[worker(passthrough)]
+    GatekeeperEvent { detail: crate::GatekeeperEventDetail },
+    #[worker(passthrough)]
+    GatekeeperDigest { digest: crate::GatekeeperDigest },
+    #[worker(passthrough)]
+    GatekeeperNotesWritten,
+    #[worker(passthrough)]
+    GatekeeperRejected {
+        event_id: Option<String>,
+        reason: crate::GatekeeperRefusal,
+        message: String,
+    },
+    #[worker(passthrough)]
+    GatekeeperSupersededByOperator { event_id: String },
     #[worker(passthrough)]
     CriticalPriorityRequests { requests: Vec<serde_json::Value> },
     #[worker(passthrough)]

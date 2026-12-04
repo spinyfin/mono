@@ -631,15 +631,37 @@ pub fn add_dependency_edge_in_tx(
     )
 }
 
-pub(crate) fn add_dependency_edge_in_tx_as_actor(
-    pending: &mut PendingEvents,
+/// Run a dependency-table mutation with `task_status_audit_context` populated
+/// so triggers on `work_item_dependencies` (such as gatekeeper operator-edit
+/// supersession) distinguish human/boss writes from engine-internal ones.
+/// Clears the context before returning so subsequent `task_status_audit::execute`
+/// calls in the same transaction do not collide on the singleton row.
+pub(crate) fn with_dependency_audit_context<T>(
+    conn: &Connection,
+    basis: &str,
+    actor: &str,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    conn.execute(
+        "INSERT INTO task_status_audit_context (basis, actor) VALUES (?1, ?2)",
+        params![basis, actor],
+    )?;
+    let outcome = f();
+    let clear = conn.execute("DELETE FROM task_status_audit_context", []);
+    match (outcome, clear) {
+        (Ok(value), Ok(_)) => Ok(value),
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(err)) => Err(err.into()),
+    }
+}
+
+pub(crate) fn insert_validated_dependency_edge(
     conn: &Connection,
     dependent_id: &str,
     prerequisite_id: &str,
     relation: &str,
     now_epoch: &str,
-    actor: &str,
-) -> Result<(WorkItemDependency, Option<WorkExecution>)> {
+) -> Result<WorkItemDependency> {
     // All of the validation below — the archived-prerequisite rejection,
     // the same-product check, and the cycle check — only makes sense for a
     // genuinely NEW edge. `WorkDb::add_dependency` documents idempotent
@@ -672,6 +694,19 @@ pub(crate) fn add_dependency_edge_in_tx_as_actor(
     }
     let (edge, _outcome): (WorkItemDependency, EdgeInsertOutcome) =
         deps::insert_edge(conn, dependent_id, prerequisite_id, relation, now_epoch)?;
+    Ok(edge)
+}
+
+pub(crate) fn add_dependency_edge_in_tx_as_actor(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    dependent_id: &str,
+    prerequisite_id: &str,
+    relation: &str,
+    now_epoch: &str,
+    actor: &str,
+) -> Result<(WorkItemDependency, Option<WorkExecution>)> {
+    let edge = insert_validated_dependency_edge(conn, dependent_id, prerequisite_id, relation, now_epoch)?;
     // Auto-block (Q4): if the new edge introduces a gating prereq, flip
     // the dependent to `blocked` and (defect #2) reap any live worker.
     let reaped = maybe_engine_block_dependent_as_actor(pending, conn, dependent_id, now_epoch, actor)?;
