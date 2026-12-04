@@ -844,12 +844,16 @@ impl WorkDb {
     /// queue was cleared, a reason this engine does not know) is not the
     /// engine's to undo and ends the request rather than leave it standing
     /// for a later fix to act on.
-    pub fn note_merge_intent_left_queue(
+    ///
+    /// The timeline event owns the failed head, even when a newer PR head
+    /// has already been observed. Never attribute a replay to that newer head.
+    pub fn note_merge_intent_left_queue_at_head(
         &self,
         work_item_id: &str,
         pr_url: &str,
         queue_reason: &str,
         event_created_at: i64,
+        head_sha: Option<&str>,
     ) -> Result<MergeQueueDeparture> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -861,6 +865,7 @@ impl WorkDb {
                 pr_url,
                 &reason,
                 event_created_at,
+                head_sha,
             )?;
             tx.commit()?;
             return Ok(MergeQueueDeparture::NoIntent);
@@ -878,7 +883,14 @@ impl WorkDb {
         if observed == 0 {
             return Ok(MergeQueueDeparture::Standing);
         }
-        crate::merge_blocking::persist_github_queue_departure(&tx, work_item_id, pr_url, &reason, event_created_at)?;
+        crate::merge_blocking::persist_github_queue_departure(
+            &tx,
+            work_item_id,
+            pr_url,
+            &reason,
+            event_created_at,
+            head_sha,
+        )?;
         let departure = if reason.eq_ignore_ascii_case("failed_checks") {
             // The rebounce producer decides whether a fix is minted, through
             // the real maintenance, budget, suppression and episode gates, and
@@ -1330,11 +1342,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            f.db.note_merge_intent_left_queue(
+            f.db.note_merge_intent_left_queue_at_head(
                 &f.task,
                 PR,
                 "FAILED_CHECKS",
-                boss_engine_utils::epoch_time::now_epoch_secs()
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+                None
             )
             .unwrap(),
             MergeQueueDeparture::Standing
@@ -1383,11 +1396,12 @@ mod tests {
             f.db.merge_intent_remediation(&intent).unwrap(),
             MergeIntentRemediation::default()
         );
-        f.db.note_merge_intent_left_queue(
+        f.db.note_merge_intent_left_queue_at_head(
             &f.task,
             PR,
             "failed_checks",
             boss_engine_utils::epoch_time::now_epoch_secs(),
+            None,
         )
         .unwrap();
         assert!(f.db.merge_intent_remediation(&intent).unwrap().fix_owed);
@@ -1427,11 +1441,12 @@ mod tests {
             .unwrap();
         let intent = f.request();
         assert_eq!(
-            f.db.note_merge_intent_left_queue(
+            f.db.note_merge_intent_left_queue_at_head(
                 &f.task,
                 PR,
                 "failed_checks",
-                boss_engine_utils::epoch_time::now_epoch_secs()
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+                None
             )
             .unwrap(),
             MergeQueueDeparture::Standing
@@ -1456,11 +1471,12 @@ mod tests {
         f.db.set_ci_attempt_budget(&f.task, Some(0)).unwrap();
         let intent = f.request();
         assert_eq!(
-            f.db.note_merge_intent_left_queue(
+            f.db.note_merge_intent_left_queue_at_head(
                 &f.task,
                 PR,
                 "failed_checks",
-                boss_engine_utils::epoch_time::now_epoch_secs()
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+                None
             )
             .unwrap(),
             MergeQueueDeparture::Standing
@@ -1504,11 +1520,12 @@ mod tests {
         // again. Rebounce will not mint a second attempt for this episode.
         let second = f.request();
         assert_eq!(
-            f.db.note_merge_intent_left_queue(
+            f.db.note_merge_intent_left_queue_at_head(
                 &f.task,
                 PR,
                 "failed_checks",
-                boss_engine_utils::epoch_time::now_epoch_secs()
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+                None
             )
             .unwrap(),
             MergeQueueDeparture::Standing
@@ -1547,7 +1564,7 @@ mod tests {
         .unwrap()
         .unwrap();
         // Observation lagged the mint: use the event time, not the later sweep time.
-        f.db.note_merge_intent_left_queue(&f.task, PR, "failed_checks", event_time)
+        f.db.note_merge_intent_left_queue_at_head(&f.task, PR, "failed_checks", event_time, None)
             .unwrap();
         let stamp: String =
             f.db.connect()
@@ -1573,11 +1590,12 @@ mod tests {
     fn an_older_same_head_attempt_counts_as_handling_an_owed_fix() {
         let f = fixture();
         let intent = f.request();
-        f.db.note_merge_intent_left_queue(
+        f.db.note_merge_intent_left_queue_at_head(
             &f.task,
             PR,
             "failed_checks",
             boss_engine_utils::epoch_time::now_epoch_secs(),
+            None,
         )
         .unwrap();
         assert!(f.db.merge_intent_remediation(&intent).unwrap().fix_owed);
@@ -1615,11 +1633,12 @@ mod tests {
     fn declining_an_owed_fix_from_the_rebounce_path_ends_the_request() {
         let f = fixture();
         let intent = f.request();
-        f.db.note_merge_intent_left_queue(
+        f.db.note_merge_intent_left_queue_at_head(
             &f.task,
             PR,
             "failed_checks",
             boss_engine_utils::epoch_time::now_epoch_secs(),
+            None,
         )
         .unwrap();
         assert!(f.db.merge_intent_remediation(&intent).unwrap().fix_owed);
@@ -1697,8 +1716,14 @@ mod tests {
             let f = fixture();
             let intent = f.request();
             assert_eq!(
-                f.db.note_merge_intent_left_queue(&f.task, PR, reason, boss_engine_utils::epoch_time::now_epoch_secs())
-                    .unwrap(),
+                f.db.note_merge_intent_left_queue_at_head(
+                    &f.task,
+                    PR,
+                    reason,
+                    boss_engine_utils::epoch_time::now_epoch_secs(),
+                    None
+                )
+                .unwrap(),
                 MergeQueueDeparture::Ended,
                 "{reason}"
             );
@@ -1714,21 +1739,23 @@ mod tests {
         let f = fixture();
         f.request();
         assert_eq!(
-            f.db.note_merge_intent_left_queue(
+            f.db.note_merge_intent_left_queue_at_head(
                 &f.task,
                 PR,
                 "merge_conflict",
-                boss_engine_utils::epoch_time::now_epoch_secs()
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+                None
             )
             .unwrap(),
             MergeQueueDeparture::Standing
         );
         assert_eq!(
-            f.db.note_merge_intent_left_queue(
+            f.db.note_merge_intent_left_queue_at_head(
                 &f.task,
                 "https://github.com/example/repo/pull/7",
                 "manual_removal",
-                boss_engine_utils::epoch_time::now_epoch_secs()
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+                None
             )
             .unwrap(),
             MergeQueueDeparture::NoIntent
@@ -1744,7 +1771,7 @@ mod tests {
             .execute("UPDATE merge_intents SET created_at = '10'", [])
             .unwrap();
         for time in [20, 20, 19, 10, 9] {
-            f.db.note_merge_intent_left_queue(&f.task, PR, "failed_checks", time)
+            f.db.note_merge_intent_left_queue_at_head(&f.task, PR, "failed_checks", time, None)
                 .unwrap();
         }
         let stamp: String =
@@ -1757,11 +1784,11 @@ mod tests {
                 )
                 .unwrap();
         assert_eq!(stamp, "20");
-        f.db.note_merge_intent_left_queue(&f.task, PR, "manual_removal", 19)
+        f.db.note_merge_intent_left_queue_at_head(&f.task, PR, "manual_removal", 19, None)
             .unwrap();
         assert!(f.db.active_merge_intent(&f.task, PR).unwrap().is_some());
         let replacement = f.request();
-        f.db.note_merge_intent_left_queue(&f.task, PR, "manual_removal", 20)
+        f.db.note_merge_intent_left_queue_at_head(&f.task, PR, "manual_removal", 20, None)
             .unwrap();
         assert_eq!(
             f.db.active_merge_intent(&f.task, PR).unwrap().unwrap().id,

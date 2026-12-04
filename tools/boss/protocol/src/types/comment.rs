@@ -1,7 +1,7 @@
 //! PR and design-doc comments: resilient anchoring, status vocabulary,
 //! resolution records, threads, and the answer-agent runs that reply to them.
 
-use super::common::{EffortLevel, ReasoningMode, default_true};
+use super::common::{EffortLevel, ReasoningMode, default_true, is_false};
 use serde::{Deserialize, Serialize};
 
 /// Server-derived immutable source identity for feedback on a guide.
@@ -339,6 +339,25 @@ pub struct CreateRevisionInput {
     #[serde(default = "default_true")]
     #[builder(default = true)]
     pub autostart: bool,
+
+    /// Explicit intent that this revision targets a CI failure on the parent
+    /// PR. Only revisions with structured CI-fix intent (or engine-spawned
+    /// `ci-fix:*` revisions) whose target matches the root's current failure
+    /// drive `has_in_progress_ci_fix_revision`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[builder(default)]
+    pub ci_fix: bool,
+
+    /// Optional PR head SHA of the CI failure this revision targets. When
+    /// `ci_fix` is `true` and this is omitted, the engine resolves it at create
+    /// time from the chain root's current `pr_head_sha` (or
+    /// `github_dequeue_head_sha` when `pr_head_sha` is unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_fix_target_head_sha: Option<String>,
+
+    /// Optional `ci_remediations.id` attempt id this revision targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_fix_target_attempt_id: Option<String>,
 }
 
 /// An engine-persisted answer-agent run row (`answer_agent_runs` table).

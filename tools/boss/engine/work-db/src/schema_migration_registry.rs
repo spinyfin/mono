@@ -506,6 +506,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: driver_allocation::traffic_split_migration::migrate,
         },
         Migration {
+            id: crate::github_dequeue_identity::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::github_dequeue_identity::migrate,
+        },
+        Migration {
             id: merge_blocking::QUEUE_DEPARTURES_MIGRATION_ID.into(),
             legacy_version: None,
             apply: merge_blocking::migrate_github_queue_departures,
@@ -803,6 +808,11 @@ pub(super) fn all() -> Vec<Migration> {
             id: "20261202_0929_review_scope_unbind_chores".into(),
             legacy_version: None,
             apply: review_scope_gate::migrate_scope_chore_bindings,
+        },
+        Migration {
+            id: crate::github_dequeue_identity::REVISION_CI_FIX_TARGET_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::github_dequeue_identity::migrate_revision_ci_fix_target,
         },
         Migration {
             id: run_rows::RUN_CONTEXT_SHAPE_MIGRATION_ID.into(),

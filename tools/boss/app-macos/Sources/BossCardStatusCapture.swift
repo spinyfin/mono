@@ -8,7 +8,8 @@ enum BossCardStatusCapture {
 
     static func snapshot(_ index: Int, liveStatus: String = "Running the app tests", workerHung: Bool = false) -> WorkCardSnapshot {
         let names = ["No PR yet", "CI running", "CI failed", "AI findings",
-                     "Conflict deferred", "Conflict needs attention", "Worker active", "Revision in flight", "In merge queue", "Merge requested waiting", "Dequeued"]
+                     "Conflict deferred", "Conflict needs attention", "Worker active", "Revision in flight", "In merge queue", "Merge requested waiting", "Dequeued",
+                     "New head: CI recovered", "Current queue failure", "Human revision fixing CI"]
         var task = WorkTask(
             id: "card-status-\(index)", productID: "fixture", projectID: "project", kind: "task",
             name: names[index], description: "", status: index == 0 ? "todo" : "in_review",
@@ -87,6 +88,15 @@ enum BossCardStatusCapture {
                 ), sourceWorkItemID: task.id
             )]
         }
+        if index >= 11 {
+            context.ciRepairStatus = "abandoned"
+            if index >= 12 {
+                task.mergeBlockingState = WorkMergeBlockingState(kind: MergeBlockingKind.queueRejectedCi,
+                    badgeLabel: "CI", statusLine: "Current head failed in queue", tooltip: "Required merge-group checks failed")
+            }
+            task.hasInProgressRevision = index == 13
+            task.hasInProgressCiFixRevision = index == 13
+        }
         return WorkCardSnapshot.build(task: task, context: context)
     }
 
@@ -101,10 +111,10 @@ enum BossCardStatusCapture {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let view = VStack(alignment: .leading, spacing: 20) {
             Text("Kanban card states").font(.title2.bold())
-            ForEach(0..<3) { row in
+            ForEach(0..<4) { row in
                 HStack(alignment: .top, spacing: 16) {
                     ForEach(0..<4) { column in
-                        if row * 4 + column < 11 {
+                        if row * 4 + column < 14 {
                         WorkBoardCardView(snapshot: snapshot(row * 4 + column), onFocusAgent: {}, onOpenTerminal: {})
                             .frame(width: 280)
                         }
@@ -122,10 +132,10 @@ enum BossCardStatusCapture {
             Spacer(minLength: 0)
         }
         .padding(24)
-        .frame(width: 1216, height: 900, alignment: .topLeading)
+        .frame(width: 1216, height: 1120, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1216, height: 900),
+            contentRect: NSRect(x: 0, y: 0, width: 1216, height: 1120),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.contentView = NSHostingView(rootView: view)

@@ -293,6 +293,14 @@ pub(crate) async fn clear_github_merge_intent_on_observed_dequeue(
                 return;
             }
         };
+        if let Err(err) = work_db.reconcile_github_dequeue_head(
+            &candidate.work_item_id,
+            &candidate.pr_url,
+            event_created_at,
+            head_sha,
+        ) {
+            tracing::warn!(?err, "merge poller: failed to reconcile dequeue head identity");
+        }
         let current_head = work_db.get_pr_status_snapshot(&candidate.work_item_id);
         let current_head_matches =
             matches!(current_head, Ok(Some(snapshot)) if snapshot.head_sha.as_deref() == Some(head_sha));
@@ -300,11 +308,12 @@ pub(crate) async fn clear_github_merge_intent_on_observed_dequeue(
         // be. Failed checks and a conflict are the engine's to fix, so the
         // request stands through them. Any other departure ends it.
         let request_ended = match if prior.is_some() || current_head_matches {
-            work_db.note_merge_intent_left_queue(
+            work_db.note_merge_intent_left_queue_at_head(
                 &candidate.work_item_id,
                 &candidate.pr_url,
                 &event.reason,
                 event_created_at,
+                Some(head_sha),
             )
         } else {
             Ok(boss_work_db::MergeQueueDeparture::NoIntent)

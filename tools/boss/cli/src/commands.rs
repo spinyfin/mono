@@ -2538,6 +2538,18 @@ pub(crate) struct RevisionCreateArgs {
         value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME
     )]
     pub(crate) depends_on: Vec<String>,
+
+    /// Mark this revision as explicitly targeting a CI failure on the parent PR.
+    #[arg(long = "ci-fix", default_value_t = false)]
+    pub(crate) ci_fix: bool,
+
+    /// Optional PR head SHA of the CI failure this revision targets (implies `--ci-fix`).
+    #[arg(long = "ci-fix-head", value_name = "SHA")]
+    pub(crate) ci_fix_head: Option<String>,
+
+    /// Optional `ci_remediations.id` attempt id this revision targets (implies `--ci-fix`).
+    #[arg(long = "ci-fix-attempt", value_name = "ATTEMPT_ID")]
+    pub(crate) ci_fix_attempt: Option<String>,
 }
 
 /// Args for `boss task list-revisions`.

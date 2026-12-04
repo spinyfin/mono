@@ -322,7 +322,7 @@ fn every_lifecycle_trigger_maps_event_reason_head_sha_and_epoch_timestamp() {
     db.record_waiting_merge_intent(&task, pr, "approved-head").unwrap();
     // 2. dequeued
     let dequeue_at = boss_engine_utils::epoch_time::now_epoch_secs() + 10;
-    db.note_merge_intent_left_queue(&task, pr, "failed_checks", dequeue_at)
+    db.note_merge_intent_left_queue_at_head(&task, pr, "failed_checks", dequeue_at, None)
         .unwrap();
     // 3. github_submitted
     db.record_github_merge_intent(
