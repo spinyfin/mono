@@ -182,6 +182,14 @@ struct WorkBoardCardItem: View {
                         model.workErrorMessage = "Couldn't reveal the in-progress revision for \(task.name): \(reason)"
                     }
                 },
+                onRevealPrerequisite: { prereq in
+                    switch model.revealWorkCard(prereq.workItemID, productID: prereq.productID) {
+                    case .revealed, .deferred:
+                        break
+                    case .unreachable(let reason):
+                        model.workErrorMessage = "Couldn't reveal prerequisite: \(reason)"
+                    }
+                },
                 onOpenTerminal: onOpenTerminal,
                 onPresentMergeConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
                 onMergeWhenReady: onMergeWhenReady,
@@ -501,6 +509,9 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     /// Invoked when the user taps the "In revision" badge — reveals the
     /// revision task the badge is reporting on.
     var onRevisionBadgeTap: (() -> Void)? = nil
+    /// Invoked when the user taps "Show card" on an unmet prerequisite in a
+    /// status popover.
+    var onRevealPrerequisite: ((WorkBlockedPrerequisite) -> Void)? = nil
     /// Invoked when the user taps the terminal icon. `nil` hides the
     /// button (also gated by `snapshot.showsTerminalButton`).
     var onOpenTerminal: (() -> Void)? = nil
@@ -614,6 +625,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onFocusAgent: onFocusAgent,
                 onRevealFindings: onRevealAIReviewFindings,
                 onRevealRevision: onRevisionBadgeTap,
+                onRevealPrerequisite: onRevealPrerequisite,
                 onRevisionHover: onRevisionBadgeHover
             )
             .equatable()

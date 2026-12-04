@@ -1271,4 +1271,87 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(rt.dispatchWaitBlocker?.stateLabel, "in review")
     }
 
+
+
+    func testBlockedRevisionRendersUnmetPrerequisitesWithLinksAndHumanAction() throws {
+        let client = EngineClient(socketPath: "/tmp/nonexistent-boss-test.sock")
+        let payload: [String: Any] = [
+            "id": "task_followup",
+            "product_id": "prod_1",
+            "kind": "followup",
+            "name": "Post-merge findings follow-up",
+            "description": "",
+            "status": "in_review",
+            "pr_url": "https://github.com/spinyfin/mono/pull/4100",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "has_in_progress_revision": true,
+            "in_revision_blocked_only": true,
+            "revision_block_state": [
+                "summary": "Revision: needs attention",
+                "needs_human_action": true,
+                "details": [],
+                "prerequisites": [
+                    [
+                        "work_item_id": "chore_4255",
+                        "product_id": "prod_1",
+                        "pr_url": "https://github.com/spinyfin/mono/pull/4255",
+                        "summary": "Waiting for PR #4255 to merge: Fix lint",
+                        "human_action_label": "needs your merge",
+                        "needs_human_action": true,
+                    ],
+                    [
+                        "work_item_id": "rev_2",
+                        "product_id": "prod_1",
+                        "summary": "Waiting for revision R2 (Address review) to finish",
+                        "needs_human_action": false,
+                    ],
+                ],
+            ],
+        ]
+        let parsed = try XCTUnwrap(client.parseTask(payload))
+        let revision = status(parsed, .revision, context: WorkCardSnapshotContext(column: .review))
+        XCTAssertEqual(revision.tone, .attention)
+        XCTAssertEqual(revision.summary, "Revision: needs attention")
+        XCTAssertEqual(revision.prerequisites.count, 2)
+        XCTAssertEqual(revision.prerequisites[0].summary, "Waiting for PR #4255 to merge: Fix lint")
+        XCTAssertEqual(revision.prerequisites[0].prURL, "https://github.com/spinyfin/mono/pull/4255")
+        XCTAssertEqual(revision.prerequisites[0].humanActionLabel, "needs your merge")
+        XCTAssertEqual(revision.prerequisites[1].summary, "Waiting for revision R2 (Address review) to finish")
+        XCTAssertNil(revision.prerequisites[1].prURL)
+        XCTAssertEqual(revision.prerequisites[1].workItemID, "rev_2")
+
+        // Render the popover with and without prerequisites to verify visible output.
+        func renderPopover(_ status: WorkCardStatus) throws -> Data {
+            let host = NSHostingView(
+                rootView: WorkCardStatusPopoverContent(
+                    status: status,
+                    onRevealRevision: {},
+                    onRevealPrerequisite: { _ in }
+                )
+                .background(Color(nsColor: .windowBackgroundColor))
+            )
+            host.appearance = NSAppearance(named: .aqua)
+            host.frame = NSRect(origin: .zero, size: host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            return try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        }
+
+        var withoutPrereqs = revision
+        withoutPrereqs.prerequisites = []
+        XCTAssertNotEqual(
+            try renderPopover(revision),
+            try renderPopover(withoutPrereqs),
+            "Blocked revision popover must visibly render unmet prerequisites and their links"
+        )
+
+        // Fallback when no reason or prerequisites are recorded.
+        var noReasonTask = task()
+        noReasonTask.hasInProgressRevision = true
+        noReasonTask.inRevisionBlockedOnly = true
+        let fallback = status(noReasonTask, .revision, context: WorkCardSnapshotContext(column: .review))
+        XCTAssertEqual(fallback.summary, "Revision: blocked — reason unknown")
+    }
 }

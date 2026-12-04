@@ -175,6 +175,12 @@ struct WorkTask: Identifiable, Hashable {
     /// Engine-authored concrete explanation for a `status == "blocked"` item.
     /// Mirrors `blocked_status_summary` on the wire.
     var blockedStatusSummary: StatusReasonSummary? = nil
+    /// Unmet prerequisites gating this work item itself, derived by the engine.
+    /// Mirrors `blocked_prerequisites` on the wire.
+    var blockedPrerequisites: [WorkBlockedPrerequisite] = []
+    /// Engine-derived block state for a card's blocked in-progress revisions.
+    /// Mirrors `revision_block_state` on the wire.
+    var revisionBlockState: WorkRevisionBlockState? = nil
     /// `true` when at least one non-blocked descendant revision targets CI
     /// (`ci-fix:*` or human-filed). Unrelated review or conflict revisions
     /// leave this `false`. Mirrors `has_in_progress_ci_fix_revision` on the wire.
@@ -859,6 +865,63 @@ struct WorkDependencyRow: Identifiable, Hashable {
         case chore
         case project
         case unknown
+    }
+}
+
+/// Engine-derived unmet prerequisite blocking a work item or one of its
+/// in-progress revisions (`Task.blocked_prerequisites` /
+/// `RevisionBlockState.prerequisites`).
+struct WorkBlockedPrerequisite: Identifiable, Hashable {
+    var id: String { workItemID }
+    let workItemID: String
+    let productID: String
+    let prURL: String?
+    let summary: String
+    let humanActionLabel: String?
+    let needsHumanAction: Bool
+
+    static func parse(_ raw: Any?) -> WorkBlockedPrerequisite? {
+        guard let dict = raw as? [String: Any],
+              let workItemID = dict["work_item_id"] as? String,
+              let productID = dict["product_id"] as? String,
+              let summary = dict["summary"] as? String else {
+            return nil
+        }
+        return WorkBlockedPrerequisite(
+            workItemID: workItemID,
+            productID: productID,
+            prURL: dict["pr_url"] as? String,
+            summary: summary,
+            humanActionLabel: dict["human_action_label"] as? String,
+            needsHumanAction: (dict["needs_human_action"] as? Bool) ?? false
+        )
+    }
+
+    static func parseArray(_ raw: Any?) -> [WorkBlockedPrerequisite] {
+        guard let array = raw as? [Any] else { return [] }
+        return array.compactMap(parse)
+    }
+}
+
+/// Engine-derived block state for a card's blocked in-progress revisions
+/// (`Task.revision_block_state`).
+struct WorkRevisionBlockState: Hashable {
+    let summary: String
+    let needsHumanAction: Bool
+    let details: [String]
+    let prerequisites: [WorkBlockedPrerequisite]
+
+    static func parse(_ raw: Any?) -> WorkRevisionBlockState? {
+        guard let dict = raw as? [String: Any],
+              let summary = dict["summary"] as? String else {
+            return nil
+        }
+        return WorkRevisionBlockState(
+            summary: summary,
+            needsHumanAction: (dict["needs_human_action"] as? Bool) ?? false,
+            details: (dict["details"] as? [String]) ?? [],
+            prerequisites: WorkBlockedPrerequisite.parseArray(dict["prerequisites"])
+        )
     }
 }
 
