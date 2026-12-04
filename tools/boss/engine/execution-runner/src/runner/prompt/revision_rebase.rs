@@ -36,8 +36,18 @@ pub(crate) fn revision_conflict_notice(
     } else {
         format!("Previously diagnosed conflicting files: {}.", files.join(", "))
     };
+    let is_dedicated_conflict = matches!(
+        db.get_work_item(&execution.work_item_id),
+        Ok(crate::work::WorkItem::Task(t) | crate::work::WorkItem::Chore(t))
+            if t.created_via.starts_with(crate::work::CREATED_VIA_MERGE_CONFLICT_PREFIX)
+    );
+    let absorption_clause = if is_dedicated_conflict {
+        ""
+    } else {
+        ", and this revision absorbs resolving that conflict (no separate conflict-only revision will run)"
+    };
     Ok(format!(
-        "**Conflict known at dispatch:** this PR currently conflicts with `{base_branch}`, and this revision absorbs resolving that conflict (no separate conflict-only revision will run). {files} Rebase first, preserve both sides: rebase onto `{base_branch}` via `\"$CUBE_BIN\" workspace local-rebase --pr <bound-pr-number> --json`, resolve every conflicted commit from the base upward before making this revision's changes, and verify the pushed PR is `MERGEABLE` before declaring delivery. Completion is rejected if the pushed head still conflicts.\n\n"
+        "**Conflict known at dispatch:** this PR currently conflicts with `{base_branch}`{absorption_clause}. {files} Rebase first, preserve both sides: rebase onto `{base_branch}` via `\"$CUBE_BIN\" workspace local-rebase --pr <bound-pr-number> --json`, resolve every conflicted commit from the base upward before making this revision's changes, and verify the pushed PR is `MERGEABLE` before declaring delivery. Completion is rejected if the pushed head still conflicts.\n\n"
     ))
 }
 

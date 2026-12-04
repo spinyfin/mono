@@ -519,3 +519,138 @@ async fn detection_absorbs_conflict_into_running_findings_revision_and_recovers_
     let conflict_rev = task(&db, &conflict_rev_id);
     assert_eq!(conflict_rev.description, "Resolve merge conflict against main");
 }
+
+#[tokio::test]
+async fn absorption_returns_deferred_when_attempt_stamp_fails() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/3402";
+    let (product, chore) = make_in_review(&db, "Parent chore", pr);
+    let checker = open_checker();
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let findings = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&chore)
+                .description("Address PR review findings")
+                .created_via("pr_review:verdict_stamp_fail")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    db.reconcile_product_executions(&product).unwrap();
+
+    let attempt = db
+        .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+            product_id: product.clone(),
+            work_item_id: chore.clone(),
+            pr_url: pr.into(),
+            pr_number: 3402,
+            head_branch: "feature".into(),
+            base_branch: "main".into(),
+            base_sha_at_trigger: Some("base-1".into()),
+            head_sha_before: Some("head-1".into()),
+        })
+        .unwrap()
+        .unwrap();
+    // Simulate the attempt row vanishing before `set_conflict_resolution_revision_task_id`
+    // stamps the absorbing revision id (returns `Ok(None)`).
+    db.connect()
+        .unwrap()
+        .execute("DELETE FROM conflict_resolutions WHERE id = ?1", [&attempt.id])
+        .unwrap();
+
+    let outcome = maybe_spawn_conflict_revision(
+        &db,
+        pub_.as_ref(),
+        &checker,
+        &candidate(&product, &chore, pr),
+        &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-1"),
+        &attempt,
+        ConflictRevisionSpawnOptions {
+            use_small_agent_profile: false,
+            colliding_pr: None,
+        },
+    )
+    .await;
+    assert_eq!(outcome, ConflictSpawn::Deferred);
+    assert!(!outcome.has_fix_vehicle());
+
+    let rev_ids: Vec<String> = {
+        let conn = db.connect().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id FROM tasks WHERE kind = 'revision' AND deleted_at IS NULL ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        rev_ids,
+        vec![findings.id],
+        "stamp failure must not return Absorbed or mint a duplicate conflict revision"
+    );
+}
+
+#[tokio::test]
+async fn queue_eviction_absorbs_into_pending_findings_revision_without_spawning_duplicate() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/3403";
+    let (product, chore) = make_in_review(&db, "Parent chore", pr);
+    let checker = open_checker();
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let findings = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&chore)
+                .description("Address PR review findings")
+                .created_via("pr_review:verdict_queue_evict")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    db.reconcile_product_executions(&product).unwrap();
+
+    let mut clean_probe = probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "head-1");
+    clean_probe.base_ref_oid = Some("base-1".into());
+    let handoff = queue_eviction::on_queue_conflict_eviction(
+        &db,
+        pub_.as_ref(),
+        &checker,
+        &candidate(&product, &chore, pr),
+        &clean_probe,
+        Some(999),
+    )
+    .await;
+    assert_eq!(handoff, boss_engine_merge_poller::QueueConflictHandoff::AlreadyInFlight);
+
+    let attempt = db
+        .active_conflict_resolution_for_work_item(&chore)
+        .unwrap()
+        .expect("queue-eviction attempt must remain active");
+    assert_eq!(
+        attempt.event_source,
+        crate::work::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION
+    );
+    assert_eq!(attempt.revision_task_id.as_deref(), Some(findings.id.as_str()));
+
+    let rev_ids: Vec<String> = {
+        let conn = db.connect().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id FROM tasks WHERE kind = 'revision' AND deleted_at IS NULL ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        rev_ids,
+        vec![findings.id],
+        "queue eviction must absorb into the pending findings revision instead of spawning a duplicate"
+    );
+}

@@ -285,3 +285,135 @@ fn promote_waiting_writers_stages_status_events_published_only_on_commit() {
     db.promote_todo_autostart_stuck_executions().unwrap();
     assert_eq!(next(&mut sub), Some(changed("ready")));
 }
+
+#[test]
+fn queue_eviction_attempt_is_not_retired_while_restarted_in_review_absorbing_revision_has_queued_writer() {
+    let (db, root) = setup();
+    let pr = "https://github.com/spinyfin/mono/pull/42";
+    let findings = revision(&db, &root, false);
+    let first_exec = execution(&db, &findings);
+    finish(&db, &findings);
+    assert_eq!(
+        db.get_execution(&first_exec.id).unwrap().status,
+        ExecutionStatus::Completed
+    );
+
+    // Restart the `in_review` findings revision by queuing a new writer execution
+    // while `tasks.status` is still `in_review`.
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO work_executions (id, work_item_id, repo_remote_url, kind, status, created_at)
+         SELECT 'exec_restarted_queued', work_item_id, repo_remote_url, 'revision_implementation', 'ready',
+                '2026-12-04T00:00:00Z'
+         FROM work_executions WHERE id = ?1",
+        [&first_exec.id],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Absorption accepts the restarted in_review revision with a newly queued writer.
+    assert_eq!(
+        db.absorbable_revision_for_work_item(&root).unwrap().as_deref(),
+        Some(findings.id.as_str())
+    );
+
+    // Link a trunk_queue_eviction conflict attempt to that absorbing revision.
+    let attempt = db
+        .insert_conflict_resolution_with_source(
+            crate::ConflictResolutionInsertInput {
+                product_id: findings.product_id.clone(),
+                work_item_id: root.clone(),
+                pr_url: pr.into(),
+                pr_number: 42,
+                head_branch: "feature".into(),
+                base_branch: "main".into(),
+                base_sha_at_trigger: Some("base-1".into()),
+                head_sha_before: Some("head-1".into()),
+            },
+            crate::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION,
+        )
+        .unwrap()
+        .unwrap();
+    db.set_conflict_resolution_revision_task_id(&attempt.id, &findings.id)
+        .unwrap();
+
+    // A clean PR-head probe before the newly queued writer runs must NOT retire the attempt.
+    let retired = db.clear_resolved_pr_signal(&root, pr, false).unwrap();
+    assert!(
+        matches!(retired, crate::ClearResolvedSignal::Nothing),
+        "must not retire queue-eviction attempt while absorbing revision has a queued writer: {retired:?}"
+    );
+    let still_active = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
+    assert_eq!(still_active.status, "pending");
+
+    // Once the queued writer completes, the clean probe can retire the attempt.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = 'exec_restarted_queued'",
+            [],
+        )
+        .unwrap();
+    let retired_after = db.clear_resolved_pr_signal(&root, pr, false).unwrap();
+    assert!(
+        !matches!(retired_after, crate::ClearResolvedSignal::Nothing),
+        "once the restarted writer completes, retirement must proceed"
+    );
+    let succeeded = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
+    assert_eq!(succeeded.status, "succeeded");
+}
+
+#[test]
+fn dedicated_conflict_revision_liveness_preserves_waiting_review_and_parked_semantics() {
+    let (db, root) = setup();
+    let conflict = revision(&db, &root, true);
+    let conflict_exec = execution(&db, &conflict);
+
+    // A dedicated conflict revision with a `waiting_review` execution still counts as live.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'waiting_review' WHERE id = ?1",
+            [&conflict_exec.id],
+        )
+        .unwrap();
+    assert!(
+        db.is_conflict_revision_running_or_queued(&conflict.id).unwrap(),
+        "dedicated conflict revision with waiting_review execution must stay live"
+    );
+
+    // Even if `parked_at` is set on a dedicated conflict revision with a queued execution,
+    // `is_conflict_revision_running_or_queued` preserves its pre-existing semantics, whereas
+    // `absorbable_revision_for_work_item` excludes parked non-conflict revisions without a
+    // running writer.
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'ready' WHERE id = ?1",
+        [&conflict_exec.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET parked_at = '2026-12-04T00:00:00Z' WHERE id = ?1",
+        [&conflict.id],
+    )
+    .unwrap();
+    drop(conn);
+    assert!(
+        db.is_conflict_revision_running_or_queued(&conflict.id).unwrap(),
+        "dedicated conflict revision liveness must not be narrowed by parked_at"
+    );
+
+    let findings = revision(&db, &root, false);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET parked_at = '2026-12-04T00:00:00Z' WHERE id = ?1",
+            [&findings.id],
+        )
+        .unwrap();
+    assert_eq!(
+        db.absorbable_revision_for_work_item(&root).unwrap(),
+        None,
+        "parked non-conflict revision without a running writer must not absorb conflicts"
+    );
+}
