@@ -1,0 +1,559 @@
+import SwiftUI
+
+/// Singleton `Window("Gatekeeper Digest", id: "gatekeeper-digest")` content.
+/// Reachable from the toolbar popover's `"Open full digest…"` link and the
+/// `Window ▸ Gatekeeper Digest` menu item (`BossMacApp.swift`).
+struct GatekeeperDigestWindow: View {
+    @EnvironmentObject private var model: ChatViewModel
+    @AppStorage("boss.gatekeeperDigest.visible", store: BossDefaults.store) private var isOpen = false
+
+    @State private var selectedWindow: GatekeeperTimeWindow
+    @State private var selectedProductID: String?
+    @State private var selectedFilter: GatekeeperDigestFilter
+    @State private var expandedEventIDs: Set<String>
+    @State private var notesExpanded: Bool = false
+
+    /// Optional overrides for quiet capture fixtures and tests.
+    var now: Date? = nil
+    var skipLifecycleFetch: Bool = false
+
+    init(
+        initialWindow: GatekeeperTimeWindow = .hours24,
+        initialProductID: String? = nil,
+        initialFilter: GatekeeperDigestFilter = .all,
+        initialExpandedEventIDs: Set<String> = [],
+        now: Date? = nil,
+        skipLifecycleFetch: Bool = false
+    ) {
+        _selectedWindow = State(initialValue: initialWindow)
+        _selectedProductID = State(initialValue: initialProductID)
+        _selectedFilter = State(initialValue: initialFilter)
+        _expandedEventIDs = State(initialValue: initialExpandedEventIDs)
+        self.now = now
+        self.skipLifecycleFetch = skipLifecycleFetch
+    }
+
+    private var currentDate: Date { now ?? Date() }
+
+    private var productOptions: [(id: String, name: String)] {
+        var seen: Set<String> = []
+        var list: [(id: String, name: String)] = []
+        for product in model.activeProducts {
+            if seen.insert(product.id).inserted {
+                list.append((id: product.id, name: product.name))
+            }
+        }
+        for detail in model.gatekeeperDigest.events {
+            let pid = detail.event.productID
+            if seen.insert(pid).inserted {
+                list.append((id: pid, name: model.gatekeeperProductName(productID: pid)))
+            }
+        }
+        return list.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private var summary: GatekeeperDigestSummary {
+        GatekeeperDigestSummary.compute(
+            from: model.gatekeeperDigest.events,
+            window: selectedWindow,
+            productID: selectedProductID,
+            now: currentDate
+        )
+    }
+
+    private var filteredDetails: [GatekeeperEventDetail] {
+        GatekeeperDigestChrome.filteredEvents(
+            from: model.gatekeeperDigest.events,
+            window: selectedWindow,
+            productID: selectedProductID,
+            filter: selectedFilter,
+            now: currentDate
+        )
+    }
+
+    private var isDegraded: Bool {
+        GatekeeperDigestChrome.isDegraded(
+            summary24h: summary,
+            isUnhealthy: model.hasBgCoordinatorHealthIssue
+        )
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            content
+        }
+        .frame(minWidth: 720, minHeight: 460)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear {
+            isOpen = true
+            model.isGatekeeperDigestWindowVisible = true
+            if !skipLifecycleFetch && model.isConnected {
+                model.refreshGatekeeperDigest()
+            }
+        }
+        .onDisappear {
+            isOpen = false
+            model.isGatekeeperDigestWindowVisible = false
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: isDegraded ? "exclamationmark.shield.fill" : "shield.lefthalf.filled")
+                    .font(.title3)
+                    .foregroundStyle(isDegraded ? Color.orange : Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Gatekeeper Digest")
+                        .font(.headline)
+                    Text(summary.headline)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 12)
+
+                Picker("Timeframe", selection: $selectedWindow) {
+                    ForEach(GatekeeperTimeWindow.allCases) { window in
+                        Text(window.label).tag(window)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 156)
+
+                Picker("Product", selection: $selectedProductID) {
+                    Text("All products").tag(Optional<String>.none)
+                    ForEach(productOptions, id: \.id) { option in
+                        Text(option.name).tag(Optional(option.id))
+                    }
+                }
+                .labelsHidden()
+                .frame(minWidth: 140, maxWidth: 220)
+
+                Button {
+                    model.refreshGatekeeperDigest()
+                } label: {
+                    if model.isGatekeeperDigestLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                            .labelStyle(.iconOnly)
+                    }
+                }
+                .disabled(!model.isConnected || model.isGatekeeperDigestLoading)
+                .help("Refresh gatekeeper digest")
+            }
+
+            if isDegraded {
+                GatekeeperDegradedBanner(
+                    bypassedCount: summary.bypassed,
+                    isUnhealthy: model.hasBgCoordinatorHealthIssue,
+                    compact: false
+                )
+            }
+
+            if let error = model.gatekeeperDigestError {
+                HStack(spacing: 8) {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer(minLength: 0)
+                    if model.isConnected {
+                        Button("Retry") {
+                            model.refreshGatekeeperDigest()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            GatekeeperFilterPillBar(selection: $selectedFilter, summary: summary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if model.isGatekeeperDigestLoading && model.gatekeeperDigest.events.isEmpty {
+            VStack(spacing: 10) {
+                ProgressView()
+                Text("Loading gatekeeper activity…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if filteredDetails.isEmpty {
+            emptyState
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if !model.gatekeeperDigest.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        notesCard
+                    }
+                    ForEach(filteredDetails) { detail in
+                        let hydrated = model.gatekeeperEventDetail(for: detail)
+                        let isExpanded = expandedEventIDs.contains(detail.event.id)
+                        GatekeeperDigestEventCard(
+                            detail: hydrated,
+                            workItemLabel: model.gatekeeperWorkItemLabel(workItemID: detail.event.workItemID),
+                            productName: selectedProductID == nil
+                                ? model.gatekeeperProductName(productID: detail.event.productID)
+                                : nil,
+                            isExpanded: isExpanded,
+                            isLoadingDetail: model.gatekeeperEventLoadingIDs.contains(detail.event.id),
+                            detailError: model.gatekeeperEventErrorsByID[detail.event.id],
+                            now: currentDate,
+                            targetLabel: { model.gatekeeperWorkItemLabel(workItemID: $0) },
+                            onToggleExpand: {
+                                if isExpanded {
+                                    expandedEventIDs.remove(detail.event.id)
+                                } else {
+                                    expandedEventIDs.insert(detail.event.id)
+                                    if !skipLifecycleFetch && model.isConnected {
+                                        model.loadGatekeeperEventDetail(eventId: detail.event.id)
+                                    }
+                                }
+                            },
+                            onRevealWorkItem: { targetID in
+                                _ = model.revealWorkCard(targetID, productID: detail.event.productID)
+                            }
+                        )
+                    }
+                }
+                .padding(16)
+            }
+        }
+    }
+
+    private var notesCard: some View {
+        DisclosureGroup(isExpanded: $notesExpanded) {
+            Text(model.gatekeeperDigest.notes)
+                .font(.callout)
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 6)
+        } label: {
+            Label("Background coordinator notes", systemImage: "note.text")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+        )
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "shield.lefthalf.filled")
+                .font(.system(size: 32))
+                .foregroundStyle(.tertiary)
+            Text(selectedFilter == .all
+                 ? "No gatekeeper activity in the last \(selectedWindow.label)"
+                 : "No \(selectedFilter.label.lowercased()) events in the last \(selectedWindow.label)")
+                .font(.headline)
+            Text(selectedFilter == .all
+                 ? "Worker questions intercepted by the background coordinator will appear here."
+                 : "Try switching the disposition filter or widening the time range.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(32)
+    }
+}
+
+/// One event card in `GatekeeperDigestWindow`, with board-reveal link, action
+/// chips, and expandable before/after inspection.
+struct GatekeeperDigestEventCard: View {
+    let detail: GatekeeperEventDetail
+    let workItemLabel: String
+    let productName: String?
+    let isExpanded: Bool
+    let isLoadingDetail: Bool
+    let detailError: String?
+    let now: Date
+    let targetLabel: (String) -> String
+    let onToggleExpand: () -> Void
+    let onRevealWorkItem: (String) -> Void
+
+    private var workerInput: GatekeeperWorkerInputPresentation {
+        GatekeeperWorkerInputPresentation.parse(
+            payloadJSON: detail.event.originalPayloadJSON,
+            triggerKind: detail.event.triggerKind
+        )
+    }
+
+    private var headlineText: String {
+        if let summary = detail.event.decisionSummary,
+           !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return summary
+        }
+        return workerInput.headline
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                GatekeeperDispositionBadge(event: detail.event)
+                Text(detail.event.triggerKind.displayLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    onRevealWorkItem(detail.event.workItemID)
+                } label: {
+                    Label(workItemLabel, systemImage: "arrow.up.right.square")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .buttonStyle(.link)
+                .help("Reveal work item on the board")
+
+                if let productName {
+                    Text("· \(productName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                Text(AutomationTime.relative(detail.event.createdAt, now: now))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .help(AutomationTime.absolute(detail.event.createdAt) ?? detail.event.createdAt)
+            }
+
+            Text(headlineText)
+                .font(.body)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .center, spacing: 8) {
+                if !detail.headlineActionChips.isEmpty {
+                    GatekeeperActionChipsWrap(kinds: detail.headlineActionChips)
+                }
+                Spacer(minLength: 8)
+                Button(action: onToggleExpand) {
+                    Label(
+                        isExpanded ? "Hide before & after" : "Inspect before & after",
+                        systemImage: isExpanded ? "chevron.up" : "chevron.down"
+                    )
+                    .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("boss.gatekeeperEventToggle.\(detail.event.id)")
+            }
+
+            if isExpanded {
+                Divider()
+                GatekeeperBeforeAfterInspector(
+                    detail: detail,
+                    workerInput: workerInput,
+                    isLoadingDetail: isLoadingDetail,
+                    detailError: detailError,
+                    now: now,
+                    targetLabel: targetLabel,
+                    onRevealWorkItem: onRevealWorkItem
+                )
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(
+                    detail.event.isPassthrough
+                        ? Color.orange.opacity(0.45)
+                        : Color(nsColor: .separatorColor),
+                    lineWidth: 1
+                )
+        )
+    }
+}
+
+/// Side-by-side before/after inspector showing the worker's verbatim question or
+/// blocker input alongside the coordinator's recorded actions and rewritten card.
+struct GatekeeperBeforeAfterInspector: View {
+    let detail: GatekeeperEventDetail
+    let workerInput: GatekeeperWorkerInputPresentation
+    let isLoadingDetail: Bool
+    let detailError: String?
+    let now: Date
+    let targetLabel: (String) -> String
+    let onRevealWorkItem: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if isLoadingDetail {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Refreshing event detail…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let detailError {
+                Label(detailError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                beforeColumn
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                afterColumn
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
+    }
+
+    private var beforeColumn: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Before · Verbatim worker input", systemImage: "text.quote")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(workerInput.headline)
+                    .font(.callout.weight(.medium))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let explanation = workerInput.explanation {
+                    Text(explanation)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let runSummary = workerInput.runSummary {
+                    Divider()
+                    Text("Worker run summary: \(runSummary)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let rawFallback = workerInput.rawFallback {
+                    Text(rawFallback)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color(nsColor: .textBackgroundColor))
+            )
+        }
+    }
+
+    private var afterColumn: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("After · Coordinator actions & outcome", systemImage: "shield.lefthalf.filled")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 8) {
+                if let summary = detail.event.decisionSummary,
+                   !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(summary)
+                        .font(.callout.weight(.medium))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if detail.actions.isEmpty {
+                    Text(detail.event.isPassthrough
+                         ? "Bypassed coordinator — original worker question passed through unchanged."
+                         : "No mutations recorded for this event.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ForEach(detail.actions) { action in
+                        let parsed = GatekeeperActionDetailPresentation.parse(action: action)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                GatekeeperActionChip(kind: action.actionKind)
+                                if !action.targetID.isEmpty && action.targetID != detail.event.workItemID {
+                                    Button {
+                                        onRevealWorkItem(action.targetID)
+                                    } label: {
+                                        Text(targetLabel(action.targetID))
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
+                                    .buttonStyle(.link)
+                                }
+                                Spacer(minLength: 4)
+                                Text(AutomationTime.relative(action.createdAt, now: now))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+
+                            if let rewrittenText = parsed.rewrittenQuestionText {
+                                Text(rewrittenText)
+                                    .font(.caption.weight(.semibold))
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if let rewrittenExplanation = parsed.rewrittenExplanation {
+                                Text(rewrittenExplanation)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else if let summaryText = parsed.summaryText,
+                                      summaryText != detail.event.decisionSummary {
+                                Text(summaryText)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color(nsColor: .textBackgroundColor))
+                        )
+                    }
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.primary.opacity(0.03))
+            )
+        }
+    }
+}

@@ -1504,4 +1504,32 @@ extension EngineClient {
             "id": id,
         ])
     }
+
+    // MARK: Gatekeeper Digest (background-coordinator-gatekeeper-for-worker-questions.md)
+
+    /// Fetch recent gatekeeper events (with actions) and rolling background
+    /// coordinator notes. `productId == nil` fetches across all products; the
+    /// engine clamps `limit` to `1...100` (default 20). Never queued while
+    /// disconnected — the view model re-requests on reconnect.
+    @discardableResult
+    func sendGetGatekeeperDigest(productId: String? = nil, limit: Int? = nil) -> String? {
+        var payload: [String: Any] = ["type": "get_gatekeeper_digest"]
+        if let productId {
+            payload["product_id"] = productId
+        }
+        if let limit {
+            payload["limit"] = limit
+        }
+        return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
+    /// Fetch one gatekeeper event and its recorded actions by id (`gk_…`).
+    /// Never queued while disconnected.
+    @discardableResult
+    func sendGetGatekeeperEvent(eventId: String) -> String? {
+        sendLine([
+            "type": "get_gatekeeper_event",
+            "event_id": eventId,
+        ], queueIfDisconnected: false, reportIfDisconnected: false)
+    }
 }

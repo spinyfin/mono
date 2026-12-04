@@ -1214,4 +1214,82 @@ extension EngineClient {
             return .unknown
         }
     }
+
+    // MARK: - Gatekeeper digest parsers
+
+    func parseGatekeeperDigest(_ payload: [String: Any]) -> GatekeeperDigest? {
+        guard let rawEvents = payload["events"] as? [[String: Any]] else {
+            return nil
+        }
+        let events = rawEvents.compactMap(parseGatekeeperEventDetail)
+        let notes = payload["notes"] as? String ?? ""
+        return GatekeeperDigest(events: events, notes: notes)
+    }
+
+    func parseGatekeeperEventDetail(_ payload: [String: Any]) -> GatekeeperEventDetail? {
+        guard let rawEvent = payload["event"] as? [String: Any],
+              let event = parseGatekeeperEvent(rawEvent)
+        else {
+            return nil
+        }
+        let rawActions = payload["actions"] as? [[String: Any]] ?? []
+        let actions = rawActions.compactMap(parseGatekeeperAction)
+        return GatekeeperEventDetail(event: event, actions: actions)
+    }
+
+    func parseGatekeeperEvent(_ payload: [String: Any]) -> GatekeeperEvent? {
+        guard let id = payload["id"] as? String,
+              let workItemID = payload["work_item_id"] as? String,
+              let productID = payload["product_id"] as? String,
+              let executionID = payload["execution_id"] as? String,
+              let createdAt = payload["created_at"] as? String,
+              let originalPayloadJSON = payload["original_payload_json"] as? String,
+              let stateRaw = payload["state"] as? String,
+              let taskDescriptionSHA256 = payload["task_description_sha256"] as? String,
+              let taskSnapshotUpdatedAt = payload["task_snapshot_updated_at"] as? String,
+              let triggerKindRaw = payload["trigger_kind"] as? String
+        else {
+            return nil
+        }
+        let disposition = (payload["disposition"] as? String).map(GatekeeperDisposition.init(rawValue:))
+        return GatekeeperEvent(
+            id: id,
+            workItemID: workItemID,
+            productID: productID,
+            executionID: executionID,
+            createdAt: createdAt,
+            originalPayloadJSON: originalPayloadJSON,
+            state: GatekeeperEventState(rawValue: stateRaw),
+            taskDescriptionSHA256: taskDescriptionSHA256,
+            taskSnapshotUpdatedAt: taskSnapshotUpdatedAt,
+            triggerKind: GatekeeperTriggerKind(rawValue: triggerKindRaw),
+            decisionSummary: payload["decision_summary"] as? String,
+            disposition: disposition,
+            operatorQuestionID: payload["operator_question_id"] as? String,
+            proposalID: payload["proposal_id"] as? String,
+            resolvedAt: payload["resolved_at"] as? String,
+            resultQuestionID: payload["result_question_id"] as? String,
+            startedAt: payload["started_at"] as? String
+        )
+    }
+
+    func parseGatekeeperAction(_ payload: [String: Any]) -> GatekeeperAction? {
+        guard let id = payload["id"] as? String,
+              let eventID = payload["gatekeeper_event_id"] as? String,
+              let actionKindRaw = payload["action_kind"] as? String,
+              let createdAt = payload["created_at"] as? String,
+              let detailJSON = payload["detail_json"] as? String,
+              let targetID = payload["target_id"] as? String
+        else {
+            return nil
+        }
+        return GatekeeperAction(
+            id: id,
+            gatekeeperEventID: eventID,
+            actionKind: GatekeeperActionKind(rawValue: actionKindRaw),
+            createdAt: createdAt,
+            detailJSON: detailJSON,
+            targetID: targetID
+        )
+    }
 }

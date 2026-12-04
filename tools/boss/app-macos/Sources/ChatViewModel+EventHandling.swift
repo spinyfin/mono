@@ -46,6 +46,9 @@ extension ChatViewModel {
             criticalPriorityRequests.removeAll { $0.id == id }
         case .connected:
             handleConnected()
+            if gatekeeperDigestPendingRequestID == nil {
+                refreshGatekeeperDigest()
+            }
         case .workerPaneCapture(let capture):
             remotePaneViewer.apply(capture)
         case .coordinatorChatTopicEvent(let chatEvent):
@@ -97,6 +100,7 @@ extension ChatViewModel {
             if refreshUnsentActions() { showDisconnectedActionNotice() }
             liveWorkerStates.markFeedUnavailable()
             stopBackgroundWorkPolling(clearSnapshot: true)
+            handleGatekeeperDigestDisconnected()
             isAppSessionRegistered = false
             subscribedWorkTopics.removeAll()
             for (productID, state) in automationsFetchStateByProductID {
@@ -142,7 +146,7 @@ extension ChatViewModel {
             // Clear in-flight loads and cached rows now; reconnect reloads them.
             noteExecutionsDisconnected()
             scheduleConnectionLostBannerCheck()
-        case .workInvalidated(let topic, let productId, let itemIDs, let invalidationClass):
+        case .workInvalidated(let topic, let productId, let itemIDs, let invalidationClass, let reason):
             executionLabelsInvalidatedHandler?()
             if CommentEngineBridge.isCommentTopic(topic) {
                 // A comment row on an open viewer's artifact changed elsewhere;
@@ -151,6 +155,10 @@ extension ChatViewModel {
             }
             if topic == "work.products" {
                 engine.sendListProducts()
+            }
+            if (reason?.hasPrefix("gatekeeper") == true)
+                || (invalidationClass == .structural && (isGatekeeperDigestWindowVisible || gatekeeperDigestHasLoaded)) {
+                scheduleGatekeeperDigestRefresh()
             }
             // Nothing is fetched here: the push joins its product's pending
             // burst, which re-reads the board, its side lists, the
@@ -251,6 +259,7 @@ extension ChatViewModel {
                 return
             }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
+            if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
             failBoardRead(requestID: requestId)
@@ -392,6 +401,7 @@ extension ChatViewModel {
             if let requestId { reviewTerminalVM.fail(message, requestID: requestId) }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
+            if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
             failBoardRead(requestID: requestId)
@@ -843,6 +853,13 @@ extension ChatViewModel {
             commentBridge.handleCommentsBannerState(artifactKind: artifactKind, artifactId: artifactId, state: state)
         case .commentsReviseDocResult(let outcome):
             commentBridge.handleCommentsReviseDocResult(outcome)
+        // MARK: Gatekeeper Digest
+        case .gatekeeperDigest(let digest, let requestId):
+            applyGatekeeperDigest(digest, requestId: requestId)
+        case .gatekeeperEvent(let detail, let requestId):
+            applyGatekeeperEventDetail(detail, requestId: requestId)
+        case .gatekeeperRejected(let eventId, _, let message, let requestId):
+            _ = settleGatekeeperRequestError(message: message, requestId: requestId, eventId: eventId)
         }
     }
 
@@ -969,6 +986,7 @@ extension ChatViewModel {
         if !pendingMoveOriginByTaskID.isEmpty { return true }
         if !pendingDragAdmissionChecks.isEmpty { return true }
         if engineAttemptDetailRequestID != nil { return true }
+        if hasInFlightGatekeeperRequest { return true }
         if navigatorReviewGuides.readers.values.contains(where: { $0.requestID != nil }) { return true }
         // `pendingReviewGuideVersionId` is retained after a successful load
         // (it is the displayed version), so pair it with `.loading`.

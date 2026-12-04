@@ -43,7 +43,9 @@ final class ManualRefetchClock: @unchecked Sendable {
     convenience init(driving model: ChatViewModel) {
         self.init(timersHeld: { [weak model] in
             guard let model else { return 0 }
-            return model.pendingWorkTreeRefetchTasks.count + (model.pendingResyncRefetchTask == nil ? 0 : 1)
+            return model.pendingWorkTreeRefetchTasks.count
+                + (model.pendingResyncRefetchTask == nil ? 0 : 1)
+                + (model.pendingGatekeeperDigestRefetchTask == nil ? 0 : 1)
         })
         model.refetchClock = refetchClock
     }

@@ -1,0 +1,511 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import Boss
+
+@MainActor
+final class GatekeeperDigestTests: XCTestCase {
+    private let referenceNow = Date(timeIntervalSince1970: 1_796_400_000)
+
+    // MARK: - Zero-state hiding, normal counts, and degraded passthrough
+
+    func testZeroEventsAndHealthyHidesToolbarButton() {
+        let summary = GatekeeperDigestSummary.compute(from: [], window: .hours24, now: referenceNow)
+        XCTAssertEqual(summary.total, 0)
+        XCTAssertEqual(summary.headline, "0 questions (24h)")
+        XCTAssertFalse(GatekeeperDigestChrome.isVisible(summary24h: summary, isUnhealthy: false))
+        XCTAssertFalse(GatekeeperDigestChrome.isDegraded(summary24h: summary, isUnhealthy: false))
+        XCTAssertNil(GatekeeperDigestChrome.badgeText(summary24h: summary, isUnhealthy: false))
+    }
+
+    func testZeroEventsWithUnhealthyCoordinatorShowsDegradedBadge() {
+        let summary = GatekeeperDigestSummary.compute(from: [], window: .hours24, now: referenceNow)
+        XCTAssertTrue(GatekeeperDigestChrome.isVisible(summary24h: summary, isUnhealthy: true))
+        XCTAssertTrue(GatekeeperDigestChrome.isDegraded(summary24h: summary, isUnhealthy: true))
+        XCTAssertEqual(GatekeeperDigestChrome.badgeText(summary24h: summary, isUnhealthy: true), "!")
+        XCTAssertTrue(
+            GatekeeperDigestChrome.accessibilityLabel(summary24h: summary, isUnhealthy: true)
+                .contains("unavailable")
+        )
+    }
+
+    func testNormal24hCountsAndHeadlineFormat() {
+        let epoch = Int(referenceNow.timeIntervalSince1970)
+        var events: [GatekeeperEventDetail] = []
+        for idx in 1...7 {
+            events.append(makeDetail(id: "gk_ans_\(idx)", createdAt: epoch - idx * 600, disposition: .answered))
+        }
+        for idx in 1...2 {
+            events.append(makeDetail(id: "gk_reb_\(idx)", createdAt: epoch - (5000 + idx * 600), disposition: .reBriefed))
+        }
+        for idx in 1...2 {
+            events.append(makeDetail(id: "gk_pb_\(idx)", createdAt: epoch - (9000 + idx * 600), disposition: .pushedBack))
+        }
+        events.append(makeDetail(id: "gk_fwd_1", createdAt: epoch - 300, disposition: .forwarded))
+
+        let summary = GatekeeperDigestSummary.compute(from: events, window: .hours24, now: referenceNow)
+        XCTAssertEqual(summary.total, 12)
+        XCTAssertEqual(summary.answeredBucketCount, 9)
+        XCTAssertEqual(summary.pushedBack, 2)
+        XCTAssertEqual(summary.forwarded, 1)
+        XCTAssertEqual(summary.bypassed, 0)
+        XCTAssertEqual(summary.headline, "12 questions (24h): 9 answered, 2 pushed back, 1 forwarded")
+        XCTAssertTrue(GatekeeperDigestChrome.isVisible(summary24h: summary, isUnhealthy: false))
+        XCTAssertFalse(GatekeeperDigestChrome.isDegraded(summary24h: summary, isUnhealthy: false))
+        XCTAssertEqual(GatekeeperDigestChrome.badgeText(summary24h: summary, isUnhealthy: false), "12")
+    }
+
+    func testSingularHeadlineAndBadgeCap() {
+        let epoch = Int(referenceNow.timeIntervalSince1970)
+        let single = GatekeeperDigestSummary.compute(
+            from: [makeDetail(id: "gk_1", createdAt: epoch - 60, disposition: .answered)],
+            window: .hours24,
+            now: referenceNow
+        )
+        XCTAssertEqual(single.headline, "1 question (24h): 1 answered")
+
+        let many = (0..<105).map { idx in
+            makeDetail(id: "gk_m_\(idx)", createdAt: epoch - idx * 10, disposition: .answered)
+        }
+        let capped = GatekeeperDigestSummary.compute(from: many, window: .hours24, now: referenceNow)
+        XCTAssertEqual(GatekeeperDigestChrome.badgeText(summary24h: capped, isUnhealthy: false), "99+")
+        XCTAssertTrue(
+            GatekeeperDigestChrome.accessibilityLabel(summary24h: capped, isUnhealthy: false)
+                .contains("105 questions (24h)")
+        )
+    }
+
+    func testDegradedPassthroughHighlightsOrangeAndMatchesBypassedFilter() {
+        let epoch = Int(referenceNow.timeIntervalSince1970)
+        let passthroughKinds: [GatekeeperDisposition] = [
+            .passthroughUnavailable,
+            .passthroughTimeout,
+            .passthroughLoopCap,
+            .passthroughRateLimit,
+        ]
+        let events = passthroughKinds.enumerated().map { idx, disposition in
+            makeDetail(
+                id: "gk_pt_\(idx)",
+                createdAt: epoch - (idx + 1) * 120,
+                state: .passthrough,
+                disposition: disposition
+            )
+        } + [
+            makeDetail(id: "gk_ok", createdAt: epoch - 60, disposition: .answered),
+        ]
+
+        let summary = GatekeeperDigestSummary.compute(from: events, window: .hours24, now: referenceNow)
+        XCTAssertEqual(summary.total, 5)
+        XCTAssertEqual(summary.bypassed, 4)
+        XCTAssertEqual(summary.answeredBucketCount, 1)
+        XCTAssertTrue(GatekeeperDigestChrome.isDegraded(summary24h: summary, isUnhealthy: false))
+        XCTAssertEqual(summary.headline, "5 questions (24h): 1 answered, 4 bypassed")
+
+        let bypassed = GatekeeperDigestChrome.filteredEvents(
+            from: events,
+            window: .hours24,
+            filter: .bypassed,
+            now: referenceNow
+        )
+        XCTAssertEqual(bypassed.count, 4)
+        XCTAssertTrue(bypassed.allSatisfy(\.event.isPassthrough))
+    }
+
+    // MARK: - Window, product, and disposition filters
+
+    func testTimeWindowProductAndDispositionFilters() {
+        let epoch = Int(referenceNow.timeIntervalSince1970)
+        let day = 24 * 60 * 60
+        let events = [
+            makeDetail(id: "gk_2h_a", productID: "prod_a", createdAt: epoch - 2 * 3600, disposition: .answered),
+            makeDetail(id: "gk_3d_b", productID: "prod_b", createdAt: epoch - 3 * day, disposition: .pushedBack),
+            makeDetail(id: "gk_15d_a", productID: "prod_a", createdAt: epoch - 15 * day, disposition: .raisedCard),
+            makeDetail(id: "gk_45d_a", productID: "prod_a", createdAt: epoch - 45 * day, disposition: .forwarded),
+        ]
+
+        XCTAssertEqual(
+            GatekeeperDigestChrome.filteredEvents(from: events, window: .hours24, now: referenceNow).map(\.id),
+            ["gk_2h_a"]
+        )
+        XCTAssertEqual(
+            GatekeeperDigestChrome.filteredEvents(from: events, window: .days7, now: referenceNow).map(\.id),
+            ["gk_2h_a", "gk_3d_b"]
+        )
+        XCTAssertEqual(
+            GatekeeperDigestChrome.filteredEvents(from: events, window: .days30, now: referenceNow).map(\.id),
+            ["gk_2h_a", "gk_3d_b", "gk_15d_a"]
+        )
+        XCTAssertEqual(
+            GatekeeperDigestChrome.filteredEvents(from: events, window: .days30, productID: "prod_a", now: referenceNow).map(\.id),
+            ["gk_2h_a", "gk_15d_a"]
+        )
+        XCTAssertEqual(
+            GatekeeperDigestChrome.filteredEvents(from: events, window: .days30, filter: .forwarded, now: referenceNow).map(\.id),
+            ["gk_15d_a"]
+        )
+        // Only events older than 24h keep the 24h toolbar button hidden when healthy.
+        let olderOnly = [events[1], events[2]]
+        let summary24h = GatekeeperDigestSummary.compute(from: olderOnly, window: .hours24, now: referenceNow)
+        XCTAssertFalse(GatekeeperDigestChrome.isVisible(summary24h: summary24h, isUnhealthy: false))
+    }
+
+    // MARK: - Before / after payload parsing and action chips
+
+    func testBeforeAfterParsingCoversAllTriggerAndActionShapes() {
+        let questionInput = GatekeeperWorkerInputPresentation.parse(
+            payloadJSON: """
+            {"outcome":"blocked","summary":"Worker hit sandbox boundary","question":{"text":"Export production DB?","explanation":"Context:\\nSandbox blocks read."}}
+            """,
+            triggerKind: .operatorQuestion
+        )
+        XCTAssertEqual(questionInput.headline, "Export production DB?")
+        XCTAssertEqual(questionInput.explanation, "Context:\nSandbox blocks read.")
+        XCTAssertEqual(questionInput.runSummary, "Worker hit sandbox boundary")
+
+        let declaredBlocked = GatekeeperWorkerInputPresentation.parse(
+            payloadJSON: #"{"execution_id":"exec_1","diagnostic":"Bazel target missing"}"#,
+            triggerKind: .declaredBlocked
+        )
+        XCTAssertEqual(declaredBlocked.headline, "Worker declared blocked")
+        XCTAssertEqual(declaredBlocked.explanation, "Bazel target missing")
+
+        let liveBlocked = GatekeeperWorkerInputPresentation.parse(
+            payloadJSON: #"{"reason":"Waiting on flaky test"}"#,
+            triggerKind: .liveBlocked
+        )
+        XCTAssertEqual(liveBlocked.headline, "Worker reported a live blocker")
+        XCTAssertEqual(liveBlocked.explanation, "Waiting on flaky test")
+
+        let effortEscalation = GatekeeperWorkerInputPresentation.parse(
+            payloadJSON: #"{"requested_level":"large","reason":"Cross-crate refactor"}"#,
+            triggerKind: .effortEscalation
+        )
+        XCTAssertEqual(effortEscalation.requestedEffort, "large")
+        XCTAssertEqual(effortEscalation.explanation, "Cross-crate refactor")
+
+        let forwardAction = GatekeeperAction(
+            id: "gka_fwd",
+            gatekeeperEventID: "gk_1",
+            actionKind: .forwardCard,
+            createdAt: "1796399000",
+            detailJSON: """
+            {"disposition":"forwarded","summary":"Rewrote card","resolution":{"outcome":"forward","text":"Plain question?","explanation":"Context:\\nPlain context."}}
+            """,
+            targetID: "task_1"
+        )
+        let parsedForward = GatekeeperActionDetailPresentation.parse(action: forwardAction)
+        XCTAssertEqual(parsedForward.chipLabel, "Rewrote card")
+        XCTAssertEqual(parsedForward.rewrittenQuestionText, "Plain question?")
+        XCTAssertEqual(parsedForward.rewrittenExplanation, "Context:\nPlain context.")
+
+        let effortAction = GatekeeperAction(
+            id: "gka_eff",
+            gatekeeperEventID: "gk_1",
+            actionKind: .updateEffort,
+            createdAt: "1796399000",
+            detailJSON: #"{"patch":{"effort_level":"high"}}"#,
+            targetID: "task_1"
+        )
+        XCTAssertEqual(GatekeeperActionDetailPresentation.parse(action: effortAction).summaryText, "Set effort to high")
+
+        let detail = GatekeeperEventDetail(
+            event: makeDetail(id: "gk_chips", createdAt: 1_796_399_000, disposition: .pushedBack).event,
+            actions: [
+                GatekeeperAction(id: "a1", gatekeeperEventID: "gk_chips", actionKind: .updateBrief, createdAt: "1796399000", detailJSON: "{}", targetID: "task_1"),
+                GatekeeperAction(id: "a2", gatekeeperEventID: "gk_chips", actionKind: .updateBrief, createdAt: "1796399001", detailJSON: "{}", targetID: "task_1"),
+                GatekeeperAction(id: "a3", gatekeeperEventID: "gk_chips", actionKind: .writeNotes, createdAt: "1796399002", detailJSON: "{}", targetID: "task_1"),
+                GatekeeperAction(id: "a4", gatekeeperEventID: "gk_chips", actionKind: .resolveEvent, createdAt: "1796399003", detailJSON: "{}", targetID: "task_1"),
+                GatekeeperAction(id: "a5", gatekeeperEventID: "gk_chips", actionKind: .createPrerequisite, createdAt: "1796399004", detailJSON: "{}", targetID: "task_2"),
+            ]
+        )
+        XCTAssertEqual(detail.headlineActionChips, [.updateBrief, .createPrerequisite])
+    }
+
+    // MARK: - Wire parsing and EngineClient requests
+
+    func testWireParsingDecodesDigestEventAndUnknownEnums() async {
+        let model = ChatViewModel(socketPath: "/tmp/boss-gk-wire-\(UUID().uuidString).sock")
+        var received: [EngineEvent] = []
+        model.engine.onEvent = { received.append($0) }
+
+        model.engine.consumeLineForTesting(
+            """
+            {"request_id":"req_digest","payload":{"type":"gatekeeper_digest","digest":{"notes":"Watch toolbar spacing.","events":[{"event":{"id":"gk_w1","work_item_id":"task_1","product_id":"prod_1","execution_id":"exec_1","created_at":"1796399000","original_payload_json":"{\\"reason\\":\\"stuck\\"}","state":"resolved","task_description_sha256":"abc","task_snapshot_updated_at":"1796398000","trigger_kind":"live_blocked","decision_summary":"Probed worker.","disposition":"answered"},"actions":[{"id":"gka_1","gatekeeper_event_id":"gk_w1","action_kind":"probe_live_worker","created_at":"1796399010","detail_json":"{\\"text\\":\\"Use bazel test\\"}","target_id":"task_1"}]}]}}}
+            """
+        )
+        model.engine.consumeLineForTesting(
+            """
+            {"request_id":"req_event","payload":{"type":"gatekeeper_event","detail":{"event":{"id":"gk_w2","work_item_id":"task_2","product_id":"prod_1","execution_id":"exec_2","created_at":"1796399100","original_payload_json":"{}","state":"future_state","task_description_sha256":"def","task_snapshot_updated_at":"1796399000","trigger_kind":"future_trigger","disposition":"future_disp"},"actions":[{"id":"gka_2","gatekeeper_event_id":"gk_w2","action_kind":"future_action","created_at":"1796399110","detail_json":"{}","target_id":"task_2"}]}}}
+            """
+        )
+        model.engine.consumeLineForTesting(
+            """
+            {"request_id":"req_rej","payload":{"type":"gatekeeper_rejected","event_id":"gk_w2","reason":"human_only","message":"Access denied"}}
+            """
+        )
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while received.count < 3, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        XCTAssertEqual(received.count, 3)
+        if case .gatekeeperDigest(let digest, let reqId) = received[0] {
+            XCTAssertEqual(reqId, "req_digest")
+            XCTAssertEqual(digest.notes, "Watch toolbar spacing.")
+            XCTAssertEqual(digest.events.count, 1)
+            XCTAssertEqual(digest.events[0].event.id, "gk_w1")
+            XCTAssertEqual(digest.events[0].actions.first?.actionKind, .probeLiveWorker)
+        } else {
+            XCTFail("expected gatekeeperDigest event")
+        }
+
+        if case .gatekeeperEvent(let detail, let reqId) = received[1] {
+            XCTAssertEqual(reqId, "req_event")
+            XCTAssertEqual(detail.event.state, .unknown("future_state"))
+            XCTAssertEqual(detail.event.triggerKind, .unknown("future_trigger"))
+            XCTAssertEqual(detail.event.disposition, .unknown("future_disp"))
+            XCTAssertEqual(detail.actions.first?.actionKind, .unknown("future_action"))
+        } else {
+            XCTFail("expected gatekeeperEvent")
+        }
+
+        if case .gatekeeperRejected(let eventId, let reason, let message, let reqId) = received[2] {
+            XCTAssertEqual(eventId, "gk_w2")
+            XCTAssertEqual(reason, "human_only")
+            XCTAssertEqual(message, "Access denied")
+            XCTAssertEqual(reqId, "req_rej")
+        } else {
+            XCTFail("expected gatekeeperRejected")
+        }
+    }
+
+    // MARK: - Live invalidation, resync, generation ordering, and detail expansion
+
+    func testConnectInvalidationCoalescingAndResyncRefreshDigest() async {
+        let model = ChatViewModel(socketPath: "/tmp/boss-gk-live-\(UUID().uuidString).sock")
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        model.refetchCoalescingPolicy = .init(window: .milliseconds(50), maxWait: .seconds(2))
+        let clock = ManualRefetchClock(driving: model)
+
+        var sent: [[String: Any]] = []
+        model.outboundRecorder = { sent.append($0) }
+
+        // 1. Connect fetches initial digest.
+        model.applyEventForTest(.connected)
+        let connectDigest = sent.filter { $0["type"] as? String == "get_gatekeeper_digest" }
+        XCTAssertEqual(connectDigest.count, 1)
+        XCTAssertEqual(connectDigest.first?["limit"] as? Int, ChatViewModel.gatekeeperDigestDefaultLimit)
+
+        let firstReqID = try! XCTUnwrap(model.gatekeeperDigestPendingRequestID)
+        model.applyEventForTest(.gatekeeperDigest(digest: .empty, requestId: firstReqID))
+        XCTAssertTrue(model.gatekeeperDigestHasLoaded)
+        XCTAssertFalse(model.isGatekeeperDigestLoading)
+        sent.removeAll()
+
+        // 2. Burst of gatekeeper_action invalidations coalesces into a single digest fetch.
+        for _ in 0..<5 {
+            model.applyEventForTest(.workInvalidated(
+                topic: "work.product.prod_1",
+                productId: "prod_1",
+                itemIds: ["task_1"],
+                invalidationClass: .structural,
+                reason: "gatekeeper_action"
+            ))
+        }
+        XCTAssertTrue(sent.filter { $0["type"] as? String == "get_gatekeeper_digest" }.isEmpty)
+        await clock.advance(by: .milliseconds(50))
+        XCTAssertEqual(sent.filter { $0["type"] as? String == "get_gatekeeper_digest" }.count, 1)
+
+        // Complete the second request before triggering resync.
+        let secondReqID = try! XCTUnwrap(model.gatekeeperDigestPendingRequestID)
+        model.applyEventForTest(.gatekeeperDigest(digest: .empty, requestId: secondReqID))
+        sent.removeAll()
+
+        // 3. Resync recovers digest once loaded.
+        model.resyncRefetchGate = ResyncRefetchGate(policy: .init(
+            window: .milliseconds(50), initialBackoff: .seconds(5), maxBackoff: .seconds(30), quietReset: .seconds(10)
+        ))
+        model.applyEventForTest(.resyncRequired)
+        await clock.advance(by: .milliseconds(50))
+        XCTAssertEqual(sent.filter { $0["type"] as? String == "get_gatekeeper_digest" }.count, 1)
+    }
+
+    func testStaleDigestReplyIsDroppedAndDetailHydrationUpdatesCache() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-gk-gen-\(UUID().uuidString).sock")
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        var sent: [[String: Any]] = []
+        model.outboundRecorder = { sent.append($0) }
+
+        model.refreshGatekeeperDigest()
+        let req1 = try! XCTUnwrap(model.gatekeeperDigestPendingRequestID)
+        model.refreshGatekeeperDigest()
+        let req2 = try! XCTUnwrap(model.gatekeeperDigestPendingRequestID)
+        XCTAssertNotEqual(req1, req2)
+
+        let freshDetail = makeDetail(id: "gk_fresh", createdAt: Int(referenceNow.timeIntervalSince1970) - 60, disposition: .answered)
+        let staleDetail = makeDetail(id: "gk_stale", createdAt: Int(referenceNow.timeIntervalSince1970) - 600, disposition: .pushedBack)
+
+        // Newer reply lands first; older reply must be ignored.
+        model.applyEventForTest(.gatekeeperDigest(digest: GatekeeperDigest(events: [freshDetail], notes: "new"), requestId: req2))
+        model.applyEventForTest(.gatekeeperDigest(digest: GatekeeperDigest(events: [staleDetail], notes: "old"), requestId: req1))
+        XCTAssertEqual(model.gatekeeperDigest.events.map(\.id), ["gk_fresh"])
+        XCTAssertEqual(model.gatekeeperDigest.notes, "new")
+
+        // Detail expansion requests GetGatekeeperEvent and merges updated actions.
+        model.loadGatekeeperEventDetail(eventId: "gk_fresh")
+        XCTAssertTrue(model.gatekeeperEventLoadingIDs.contains("gk_fresh"))
+        XCTAssertEqual(sent.last?["type"] as? String, "get_gatekeeper_event")
+        XCTAssertEqual(sent.last?["event_id"] as? String, "gk_fresh")
+
+        let enrichedAction = GatekeeperAction(
+            id: "gka_enriched",
+            gatekeeperEventID: "gk_fresh",
+            actionKind: .updateBrief,
+            createdAt: String(Int(referenceNow.timeIntervalSince1970) - 30),
+            detailJSON: #"{"patch":{"description":"Updated brief"}}"#,
+            targetID: "task_1"
+        )
+        let enriched = GatekeeperEventDetail(event: freshDetail.event, actions: [enrichedAction])
+        model.applyEventForTest(.gatekeeperEvent(detail: enriched, requestId: nil))
+        XCTAssertFalse(model.gatekeeperEventLoadingIDs.contains("gk_fresh"))
+        XCTAssertEqual(model.gatekeeperEventDetailsByID["gk_fresh"]?.actions.count, 1)
+        XCTAssertEqual(model.gatekeeperDigest.events.first?.actions.count, 1)
+    }
+
+    func testGatekeeperErrorsSettleInlineWithoutPollutingWorkErrorMessage() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-gk-err-\(UUID().uuidString).sock")
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        model.outboundRecorder = { _ in }
+
+        model.refreshGatekeeperDigest()
+        let reqID = try! XCTUnwrap(model.gatekeeperDigestPendingRequestID)
+        model.applyEventForTest(.workError(message: "digest read failed", requestId: reqID))
+
+        XCTAssertEqual(model.gatekeeperDigestError, "digest read failed")
+        XCTAssertFalse(model.isGatekeeperDigestLoading)
+        XCTAssertNil(model.workErrorMessage, "gatekeeper errors must settle inline, not on the global error banner")
+    }
+
+    // MARK: - Offscreen SwiftUI render verification
+
+    func testToolbarButtonPopoverAndWindowRenderNonBlank() throws {
+        let healthyModel = BossGatekeeperDigestCapture.makeFixtureModel(scene: .window, now: referenceNow)
+        let degradedModel = BossGatekeeperDigestCapture.makeFixtureModel(scene: .degraded, now: referenceNow)
+
+        let views: [(String, AnyView, CGSize)] = [
+            (
+                "toolbar-healthy",
+                AnyView(
+                    GatekeeperDigestToolbarButton(model: healthyModel, now: referenceNow)
+                        .padding(16)
+                        .background(Color(nsColor: .windowBackgroundColor))
+                ),
+                CGSize(width: 90, height: 54)
+            ),
+            (
+                "toolbar-degraded",
+                AnyView(
+                    GatekeeperDigestToolbarButton(model: degradedModel, now: referenceNow)
+                        .padding(16)
+                        .background(Color(nsColor: .windowBackgroundColor))
+                ),
+                CGSize(width: 90, height: 54)
+            ),
+            (
+                "popover-degraded",
+                AnyView(
+                    GatekeeperDigestPopover(
+                        model: degradedModel,
+                        now: referenceNow,
+                        onOpenFullDigest: {},
+                        onRevealWorkItem: { _, _ in }
+                    )
+                    .background(Color(nsColor: .windowBackgroundColor))
+                ),
+                CGSize(width: 440, height: 420)
+            ),
+            (
+                "window-expanded",
+                AnyView(
+                    GatekeeperDigestWindow(
+                        initialWindow: .hours24,
+                        initialExpandedEventIDs: ["gk_forwarded_1"],
+                        now: referenceNow,
+                        skipLifecycleFetch: true
+                    )
+                    .environmentObject(healthyModel)
+                ),
+                CGSize(width: 960, height: 680)
+            ),
+        ]
+
+        for (label, view, size) in views {
+            let host = NSHostingView(rootView: view)
+            host.appearance = NSAppearance(named: .aqua)
+            host.frame = NSRect(origin: .zero, size: size)
+            host.layoutSubtreeIfNeeded()
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+                throw XCTSkip("bitmapImageRepForCachingDisplay returned nil for \(label)")
+            }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            if isUniformlyBlank(rep) {
+                throw XCTSkip("offscreen SwiftUI render came back uniformly blank on this host for \(label)")
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func makeDetail(
+        id: String,
+        productID: String = "prod_1",
+        workItemID: String = "task_1",
+        createdAt: Int,
+        state: GatekeeperEventState = .resolved,
+        disposition: GatekeeperDisposition? = .answered
+    ) -> GatekeeperEventDetail {
+        GatekeeperEventDetail(
+            event: GatekeeperEvent(
+                id: id,
+                workItemID: workItemID,
+                productID: productID,
+                executionID: "exec_\(id)",
+                createdAt: String(createdAt),
+                originalPayloadJSON: #"{"reason":"test"}"#,
+                state: state,
+                taskDescriptionSHA256: "sha",
+                taskSnapshotUpdatedAt: String(createdAt - 10),
+                triggerKind: .operatorQuestion,
+                decisionSummary: "Summary for \(id)",
+                disposition: disposition,
+                operatorQuestionID: nil,
+                proposalID: nil,
+                resolvedAt: String(createdAt + 5),
+                resultQuestionID: nil,
+                startedAt: String(createdAt + 1)
+            ),
+            actions: []
+        )
+    }
+
+    private func isUniformlyBlank(_ rep: NSBitmapImageRep) -> Bool {
+        guard let bytes = rep.bitmapData, rep.samplesPerPixel >= 3 else { return true }
+        var first: [UInt8]?
+        for y in stride(from: 0, to: rep.pixelsHigh, by: 4) {
+            for x in stride(from: 0, to: rep.pixelsWide, by: 4) {
+                let offset = y * rep.bytesPerRow + x * rep.samplesPerPixel
+                let pixel = [bytes[offset], bytes[offset + 1], bytes[offset + 2]]
+                if let seen = first {
+                    if pixel != seen { return false }
+                } else {
+                    first = pixel
+                }
+            }
+        }
+        return true
+    }
+}

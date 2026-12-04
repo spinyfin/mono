@@ -759,6 +759,26 @@ final class ChatViewModel: ObservableObject {
     var attemptsAppliedGeneration: UInt64 = 0
     var backgroundWorkPending: [String: BackgroundWorkPendingRequest] = [:]
 
+    /// Engine-backed Gatekeeper Digest snapshot (recent `gatekeeper_events`
+    /// with recorded actions plus rolling `bg_coordinator.notes`). Drives
+    /// `GatekeeperDigestToolbarButton` and `GatekeeperDigestWindow`.
+    @Published var gatekeeperDigest: GatekeeperDigest = .empty
+    /// Cached per-event details hydrated from `GetGatekeeperEvent` and digest
+    /// snapshots, keyed by `gatekeeper_events.id`.
+    @Published var gatekeeperEventDetailsByID: [String: GatekeeperEventDetail] = [:]
+    @Published var isGatekeeperDigestLoading: Bool = false
+    @Published var gatekeeperDigestError: String? = nil
+    @Published var gatekeeperEventLoadingIDs: Set<String> = []
+    @Published var gatekeeperEventErrorsByID: [String: String] = [:]
+    var gatekeeperDigestHasLoaded: Bool = false
+    var isGatekeeperDigestWindowVisible: Bool = false
+    var gatekeeperDigestPendingRequestID: String? = nil
+    var gatekeeperDigestRequestGeneration: UInt64 = 0
+    var gatekeeperDigestAppliedGeneration: UInt64 = 0
+    var gatekeeperDigestPendingGenerationByRequestID: [String: UInt64] = [:]
+    var gatekeeperEventPendingByRequestID: [String: String] = [:]
+    var pendingGatekeeperDigestRefetchTask: Task<Void, Never>? = nil
+
     /// Source-specific records requested by selected Activity rows, keyed by
     /// their shared-list attempt id.
     @Published var engineAttemptDetails: [String: EngineAttemptRow] = [:]
