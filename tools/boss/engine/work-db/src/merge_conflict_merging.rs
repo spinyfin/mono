@@ -25,6 +25,7 @@ pub fn human_reason(reason: &str) -> String {
         "manual_abandon" => "conflict resolution was stopped manually",
         SUPERSEDED_STALE_HEAD => "the branch changed during conflict resolution",
         "lockfile_regeneration_failed" => "couldn't regenerate the lockfile",
+        crate::REPEATED_DECLARED_BLOCKER_REASON => "conflict resolution hit the same blocker twice",
         _ => "conflict resolution didn't finish",
     }
     .to_owned()

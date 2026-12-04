@@ -29,6 +29,10 @@ pub struct PrLifecycleProbe {
     /// `None` when GitHub didn't report one (rare; usually means the
     /// PR has been force-detached from its base).
     pub base_ref_oid: Option<String>,
+    /// Current tip OID of the PR's target branch (`baseRef.target.oid` on the
+    /// batched GraphQL probe), which advances as `main` moves under an open PR
+    /// — unlike `baseRefOid`, which GitHub pins when the PR opens.
+    pub base_branch_tip_oid: Option<String>,
     /// Sha of the PR's head ref at probe time. The CI-watch path's
     /// idempotency key (`(work_item_id, head_sha_at_trigger,
     /// attempt_kind)`) needs this; `None` when GitHub didn't report
@@ -128,6 +132,17 @@ pub struct PrLifecycleProbe {
     /// so Review-lane captions can name the outstanding checks.
     #[builder(default)]
     pub outstanding_required_checks: Vec<String>,
+}
+
+impl PrLifecycleProbe {
+    /// Current target-branch tip SHA when the probe captured it, falling back
+    /// to `base_ref_oid` for single-PR CLI probes and test fixtures.
+    pub fn effective_base_oid(&self) -> Option<&str> {
+        self.base_branch_tip_oid
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.base_ref_oid.as_deref().filter(|s| !s.is_empty()))
+    }
 }
 
 /// Lifecycle states the poller reacts to. The split between

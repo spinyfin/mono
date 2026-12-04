@@ -945,6 +945,19 @@ async fn dispatch_live_worker_state_outcome(
         if summarizes && !stale_event {
             server_state.live_status_manager.notify(slot_id, Trigger::PostToolUse);
         }
+        if !stale_event
+            && let Some(outcome) =
+                command_outcome_feed_for_execution(server_state, run_id, tool_name, tool_input, tool_response)
+            && let Err(err) = server_state
+                .work_db
+                .observe_command_outcome(run_id, &outcome.command, outcome.exit_code)
+        {
+            tracing::warn!(
+                execution_id = %run_id,
+                error = %err,
+                "failed to persist observed command outcome from PostToolUse"
+            );
+        }
         // Primary-path PR URL capture. Every worker that opens a
         // PR does it via a shell `gh pr create|view|list|edit` /
         // `cube pr create|update|ensure`; the PR URL is
@@ -1553,6 +1566,34 @@ fn pr_url_capture_feed_for_execution(
         },
         Ok(None) | Err(_) => default_pr_url_capture_feed(tool_name, tool_input, tool_response),
     }
+}
+
+/// Resolve the driver's typed command-outcome feed for a completed tool
+/// observation, gated on [`boss_engine_driver::Capability::CommandOutcomeObservation`].
+///
+/// Returns `None` early for non-`"Bash"` tools before any DB or registry
+/// lookup, and returns `None` when the execution's driver does not declare
+/// `CommandOutcomeObservation` (degrade, never synthesize).
+fn command_outcome_feed_for_execution(
+    server_state: &ServerState,
+    execution_id: &str,
+    tool_name: &str,
+    tool_input: &serde_json::Value,
+    tool_response: &serde_json::Value,
+) -> Option<boss_engine_driver::CommandOutcomeFeed> {
+    use boss_engine_driver::{Capability, DriverRegistry};
+
+    if tool_name != "Bash" {
+        return None;
+    }
+
+    let registry = DriverRegistry::shared();
+    let slug = server_state.work_db.get_execution_driver_slug(execution_id).ok()??;
+    let driver = registry.get(&slug)?;
+    if !driver.capabilities().provides(Capability::CommandOutcomeObservation) {
+        return None;
+    }
+    driver.command_outcome_feed(tool_name, tool_input, tool_response)
 }
 
 /// Given a driver already resolved for an execution, decide whether the

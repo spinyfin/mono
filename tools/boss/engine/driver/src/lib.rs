@@ -1789,6 +1789,48 @@ pub fn default_pr_url_capture_feed(
     Some(PrUrlCaptureFeed { output_text, command })
 }
 
+/// Typed shell command outcome extracted from a completed tool observation by
+/// [`AgentDriver::command_outcome_feed`] (and its default,
+/// [`default_command_outcome_feed`]).
+///
+/// Only emitted when the driver declares
+/// [`Capability::CommandOutcomeObservation`] and the tool response carries an
+/// explicit structured exit code (degrade, never synthesize).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutcomeFeed {
+    /// The shell command string extracted via [`command_from_tool_input`].
+    pub command: String,
+    /// The observed process exit code (`0` = success, non-zero = failure).
+    pub exit_code: i64,
+}
+
+/// Default [`AgentDriver::command_outcome_feed`] body: reuses
+/// [`command_from_tool_input`] and
+/// [`boss_engine_codex_rollout::extract_structured_exit_code`] over `"Bash"`
+/// tool observations.
+///
+/// Returns `None` for non-`"Bash"` tools, empty commands, or payloads that
+/// carry no explicit structured exit code.
+pub fn default_command_outcome_feed(
+    tool_name: &str,
+    tool_input: &serde_json::Value,
+    tool_response: &serde_json::Value,
+) -> Option<CommandOutcomeFeed> {
+    if tool_name != "Bash" {
+        return None;
+    }
+    let command = command_from_tool_input(tool_input);
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exit_code = boss_engine_codex_rollout::extract_structured_exit_code(tool_response)?;
+    Some(CommandOutcomeFeed {
+        command: trimmed.to_owned(),
+        exit_code,
+    })
+}
+
 /// Inputs for [`AgentDriver::structured_output_wiring`]
 /// ([`Capability::StructuredOutput`]).
 ///
@@ -2434,6 +2476,27 @@ pub trait AgentDriver: Send + Sync {
         tool_response: &serde_json::Value,
     ) -> Option<PrUrlCaptureFeed> {
         default_pr_url_capture_feed(tool_name, tool_input, tool_response)
+    }
+
+    // ── CommandOutcomeObservation → typed command exit-code feed ───────────
+
+    /// Extract a typed `(command, exit_code)` pair from a completed tool
+    /// observation when this driver declares
+    /// [`Capability::CommandOutcomeObservation`].
+    ///
+    /// Drivers that do not declare `CommandOutcomeObservation` (Codex, Agy,
+    /// Grok) return `None` — degrade, never synthesize an exit code from
+    /// free-form output or activity.
+    fn command_outcome_feed(
+        &self,
+        tool_name: &str,
+        tool_input: &serde_json::Value,
+        tool_response: &serde_json::Value,
+    ) -> Option<CommandOutcomeFeed> {
+        if !self.capabilities().provides(Capability::CommandOutcomeObservation) {
+            return None;
+        }
+        default_command_outcome_feed(tool_name, tool_input, tool_response)
     }
 
     // ── PromptComposition capability ────────────────────────────────────────

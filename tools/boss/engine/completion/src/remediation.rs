@@ -58,7 +58,9 @@ impl WorkerCompletionHandler {
         // finalizer exists to prevent.
         if !matches!(
             outcome,
-            StopOutcome::NudgeBreakerParked { .. } | StopOutcome::RunUndeclaredParked { .. }
+            StopOutcome::NudgeBreakerParked { .. }
+                | StopOutcome::RunUndeclaredParked { .. }
+                | StopOutcome::RunDoneDeclaredWithoutDelivery { .. }
         ) {
             return;
         }
@@ -117,6 +119,46 @@ impl WorkerCompletionHandler {
             || attempt.head_sha_after.is_some()
             || attempt.failure_reason.is_some()
         {
+            return;
+        }
+
+        if matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }) {
+            match self.work_db.evaluate_dead_conflict_revision(&attempt.id, None) {
+                Ok(crate::work::DeadConflictRevisionVerdict::StoppedRepeatedBlocker(updated)) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        work_item_id = %parent_chore_id,
+                        attempt_id = %updated.id,
+                        pr_url = %updated.pr_url,
+                        reason = crate::work::REPEATED_DECLARED_BLOCKER_REASON,
+                        "conflict-resolution finalizer: worker declared the same blocker twice on an unchanged base; remediation stopped",
+                    );
+                    self.publisher
+                        .publish_frontend_event_on_product(
+                            &updated.product_id,
+                            FrontendEvent::ConflictResolutionFailed {
+                                attempt: self.work_db.remediation_entry(updated.list_entry()),
+                                product_id: updated.product_id.clone(),
+                                work_item_id: updated.work_item_id.clone(),
+                                attempt_id: updated.id.clone(),
+                                pr_url: updated.pr_url.clone(),
+                                failure_reason: crate::work::REPEATED_DECLARED_BLOCKER_REASON.to_owned(),
+                            },
+                        )
+                        .await;
+                    self.publisher
+                        .publish_work_item_changed(&updated.product_id, &updated.work_item_id, "blocked_merge_conflict")
+                        .await;
+                }
+                Ok(crate::work::DeadConflictRevisionVerdict::AllowRetry) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        attempt_id = %attempt.id,
+                        ?err,
+                        "conflict-resolution finalizer: failed to evaluate declared blocker",
+                    );
+                }
+            }
             return;
         }
 

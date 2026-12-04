@@ -578,6 +578,150 @@ fn trait_default_pr_url_capture_feed_matches_free_function() {
     );
 }
 
+// ── command_outcome_feed / default_command_outcome_feed ────────────────
+
+#[test]
+fn default_command_outcome_feed_covers_supported_payload_shapes() {
+    let input = serde_json::json!({ "command": "bazel test //tools/boss/engine/..." });
+
+    // Top-level numeric exit_code and camelCase exitCode.
+    assert_eq!(
+        default_command_outcome_feed("Bash", &input, &serde_json::json!({"output": "FAILED", "exit_code": 3})),
+        Some(CommandOutcomeFeed {
+            command: "bazel test //tools/boss/engine/...".into(),
+            exit_code: 3,
+        }),
+    );
+    assert_eq!(
+        default_command_outcome_feed("Bash", &input, &serde_json::json!({"output": "ok", "exitCode": 0})),
+        Some(CommandOutcomeFeed {
+            command: "bazel test //tools/boss/engine/...".into(),
+            exit_code: 0,
+        }),
+    );
+
+    // Stringified exit_code (e.g. "7").
+    assert_eq!(
+        default_command_outcome_feed("Bash", &input, &serde_json::json!({"output": "boom", "exit_code": "7"})),
+        Some(CommandOutcomeFeed {
+            command: "bazel test //tools/boss/engine/...".into(),
+            exit_code: 7,
+        }),
+    );
+
+    // Nested metadata.exit_code (JSON object and JSON-encoded string).
+    assert_eq!(
+        default_command_outcome_feed(
+            "Bash",
+            &input,
+            &serde_json::json!({"output": "boom\n", "metadata": {"exit_code": 127}})
+        ),
+        Some(CommandOutcomeFeed {
+            command: "bazel test //tools/boss/engine/...".into(),
+            exit_code: 127,
+        }),
+    );
+    assert_eq!(
+        default_command_outcome_feed(
+            "Bash",
+            &input,
+            &serde_json::json!(r#"{"output":"boom\n","metadata":{"exit_code":1}}"#)
+        ),
+        Some(CommandOutcomeFeed {
+            command: "bazel test //tools/boss/engine/...".into(),
+            exit_code: 1,
+        }),
+    );
+
+    // Content-block array with embedded JSON exit_code.
+    let block_payload = r#"{"output":"exited badly\n","exit_code":137}"#;
+    assert_eq!(
+        default_command_outcome_feed(
+            "Bash",
+            &input,
+            &serde_json::json!([{"type": "output_text", "text": block_payload}])
+        ),
+        Some(CommandOutcomeFeed {
+            command: "bazel test //tools/boss/engine/...".into(),
+            exit_code: 137,
+        }),
+    );
+
+    // Codex cell envelope wrapping a chunk with exit_code.
+    let cell_envelope = "Script completed\nWall time 17.7 seconds\nOutput:\n{\"chunk_id\":\"5ec81c\",\"exit_code\":4,\"output\":\"tick-9\\n\"}";
+    assert_eq!(
+        default_command_outcome_feed("Bash", &input, &serde_json::Value::String(cell_envelope.into())),
+        Some(CommandOutcomeFeed {
+            command: "bazel test //tools/boss/engine/...".into(),
+            exit_code: 4,
+        }),
+    );
+}
+
+#[test]
+fn default_command_outcome_feed_returns_none_for_non_bash_or_missing_exit_code() {
+    let input = serde_json::json!({ "command": "bazel test //..." });
+    let with_exit = serde_json::json!({ "output": "FAILED", "exit_code": 1 });
+
+    // Non-Bash tool returns early.
+    assert!(default_command_outcome_feed("Read", &input, &with_exit).is_none());
+    assert!(default_command_outcome_feed("Edit", &input, &with_exit).is_none());
+
+    // Real Claude PostToolUse Bash response without an exit_code field must
+    // return None — degrade, never synthesize.
+    let claude_no_exit = serde_json::json!({
+        "stdout": "https://github.com/spinyfin/mono/pull/458",
+        "stderr": "",
+        "interrupted": false,
+        "isImage": false,
+        "noOutputExpected": false,
+    });
+    assert!(default_command_outcome_feed("Bash", &input, &claude_no_exit).is_none());
+    assert!(default_command_outcome_feed("Bash", &serde_json::json!({}), &with_exit).is_none());
+}
+
+#[test]
+fn command_outcome_feed_is_gated_on_command_outcome_observation_capability() {
+    let input = serde_json::json!({ "command": "bazel test //..." });
+    let response = serde_json::json!({ "output": "FAILED", "exit_code": 3 });
+
+    let with_cap = StubDriver::new(
+        stub_descriptor(),
+        CapabilitySet::new([Capability::CommandOutcomeObservation]),
+    );
+    assert_eq!(
+        with_cap.command_outcome_feed("Bash", &input, &response),
+        Some(CommandOutcomeFeed {
+            command: "bazel test //...".into(),
+            exit_code: 3,
+        }),
+    );
+
+    let without_cap = StubDriver::new(stub_descriptor(), CapabilitySet::new([]));
+    assert!(
+        without_cap.command_outcome_feed("Bash", &input, &response).is_none(),
+        "drivers without CommandOutcomeObservation must degrade to None",
+    );
+
+    // Built-in drivers: Claude provides it; Codex/Agy/Grok do not.
+    let registry = DriverRegistry::shared();
+    assert!(
+        registry
+            .get("claude")
+            .unwrap()
+            .command_outcome_feed("Bash", &input, &response)
+            .is_some()
+    );
+    for slug in ["codex", "agy", "grok"] {
+        if let Some(driver) = registry.get(slug) {
+            assert!(
+                driver.command_outcome_feed("Bash", &input, &response).is_none(),
+                "{slug} does not declare CommandOutcomeObservation and must return None"
+            );
+        }
+    }
+}
+
 // ── structured_output_wiring / default_structured_output_wiring ────────
 
 fn so_request<'a>(

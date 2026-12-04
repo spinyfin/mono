@@ -552,6 +552,62 @@ pub async fn on_conflict_detected_with(
             ConflictRemediationMode::Disabled => false,
         };
     }
+    // When conflict remediation stopped because two consecutive workers hit the
+    // same declared blocker on an unchanged base and PR head, hold until either
+    // the base branch tip or the PR head advances. Once either moves, release
+    // the failed row's `(work_item_id, base_sha_at_trigger, head_sha_before)`
+    // UNIQUE slot (GitHub's `baseRefOid` stays pinned to PR-open time even when
+    // `main` moves) so a fresh attempt can resume the preserved resolution.
+    if let Ok(Some(latest)) = work_db.latest_actionable_conflict_resolution(&candidate.work_item_id)
+        && latest.pr_url == candidate.pr_url
+        && latest.status == "failed"
+        && latest.failure_reason.as_deref() == Some(crate::work::REPEATED_DECLARED_BLOCKER_REASON)
+        && work_db
+            .active_conflict_resolution_for_work_item(&candidate.work_item_id)
+            .ok()
+            .flatten()
+            .is_none()
+        && !work_db
+            .has_live_conflict_revision_for_pr(&candidate.pr_url)
+            .unwrap_or(true)
+    {
+        let stored_base = work_db
+            .conflict_observed_base_sha(&latest.id)
+            .ok()
+            .flatten()
+            .or_else(|| latest.base_sha_at_trigger.clone());
+        let head_moved = matches!(
+            (probe.head_ref_oid.as_deref(), latest.head_sha_before.as_deref()),
+            (Some(cur), Some(prev)) if cur != prev
+        );
+        let base_moved = matches!(
+            (probe.effective_base_oid(), stored_base.as_deref()),
+            (Some(cur), Some(prev)) if cur != prev
+        );
+        if !(head_moved || base_moved) {
+            tracing::debug!(
+                work_item_id = %candidate.work_item_id,
+                attempt_id = %latest.id,
+                "conflict_watch: repeated declared blocker still holds on unchanged base and PR head; not retrying",
+            );
+            return false;
+        }
+        tracing::info!(
+            work_item_id = %candidate.work_item_id,
+            attempt_id = %latest.id,
+            head_moved,
+            base_moved,
+            "conflict_watch: base or PR head advanced since repeated declared blocker; freeing slot for fresh attempt",
+        );
+        if let Err(err) = work_db.release_repeated_blocker_key_for_moved_base(&latest.id) {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                attempt_id = %latest.id,
+                ?err,
+                "conflict_watch: failed to release repeated-blocker UNIQUE key on moved base",
+            );
+        }
+    }
     // Pre-flight: when an active revision fix vehicle already exists for this
     // work item, the detection flow is essentially a no-op for an `in_review`
     // parent (signal already armed, revision already in Doing). Skip the
@@ -575,20 +631,27 @@ pub async fn on_conflict_detected_with(
                     // stale (see `supersede_if_stale`) and, if so, abandon it and
                     // fall through to spawn a fresh resolution against the
                     // current head.
-                    if supersede_if_stale(work_db, candidate, probe, active_crz) {
-                        // Fall through: mark_chore_blocked → insert_conflict_resolution
-                        // creates a new row → spawn fresh revision.
-                    } else {
-                        // Same head SHA and revision is still live — idempotent
-                        // no-op: re-arm the signal so maybe_clear_blocked fires
-                        // when the PR becomes clean, then return false.
-                        let _ = work_db.record_merge_conflict_in_flight(&candidate.work_item_id, &active_crz.id);
-                        tracing::debug!(
-                            work_item_id = %candidate.work_item_id,
-                            attempt_id = %active_crz.id,
-                            "conflict_watch: active revision in flight; idempotent probe no-op",
-                        );
-                        return false;
+                    match supersede_if_stale(work_db, candidate, probe, active_crz) {
+                        SupersedeOutcome::Superseded => {
+                            // Fall through: mark_chore_blocked → insert_conflict_resolution
+                            // creates a new row → spawn fresh revision.
+                        }
+                        SupersedeOutcome::StoppedRepeatedBlocker(updated) => {
+                            publish_repeated_declared_blocker_stop(publisher, work_db, &updated).await;
+                            return true;
+                        }
+                        SupersedeOutcome::StillLive => {
+                            // Same head SHA and revision is still live — idempotent
+                            // no-op: re-arm the signal so maybe_clear_blocked fires
+                            // when the PR becomes clean, then return false.
+                            let _ = work_db.record_merge_conflict_in_flight(&candidate.work_item_id, &active_crz.id);
+                            tracing::debug!(
+                                work_item_id = %candidate.work_item_id,
+                                attempt_id = %active_crz.id,
+                                "conflict_watch: active revision in flight; idempotent probe no-op",
+                            );
+                            return false;
+                        }
                     }
                 }
             }
@@ -726,76 +789,83 @@ pub async fn on_conflict_detected_with(
                             // above; superseding here instead means a dead revision
                             // is caught on the very first pass that finds it,
                             // regardless of which state the parent is in.
-                            if supersede_if_stale(work_db, candidate, probe, &active_crz) {
-                                // Fall through (do not reconcile-and-return): the
-                                // shared flip+insert logic below re-affirms the
-                                // (already blocked) parent, inserts a fresh attempt
-                                // at the now-freed UNIQUE key, and spawns a
-                                // replacement revision — which unblocks the parent
-                                // back to in_review once it spawns.
-                            } else {
-                                // Active revision fix vehicle, but parent is blocked.
-                                // This is the reconciliation path for rows that were
-                                // blocked before the revision-unification model shipped.
-                                // Flip parent back to in_review; the revision card in
-                                // Doing is the user-visible "something is happening."
-                                tracing::info!(
-                                    work_item_id = %candidate.work_item_id,
-                                    pr_url = %candidate.pr_url,
-                                    attempt_id = %active_crz.id,
-                                    revision_task_id = %active_crz.revision_task_id.as_deref().unwrap_or(""),
-                                    "conflict_watch: active revision in flight but parent blocked; reconciling to in_review",
-                                );
-                                let reconciled = match work_db
-                                    .clear_chore_blocked_merge_conflict(&candidate.work_item_id, &candidate.pr_url)
-                                {
-                                    Ok(Some(_)) => true,
-                                    Ok(None) => false,
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            work_item_id = %candidate.work_item_id,
-                                            ?err,
-                                            "conflict_watch: failed to reconcile block during re-arm",
-                                        );
-                                        false
-                                    }
-                                };
-                                if reconciled {
-                                    if let Err(err) =
-                                        work_db.record_merge_conflict_in_flight(&candidate.work_item_id, &active_crz.id)
+                            match supersede_if_stale(work_db, candidate, probe, &active_crz) {
+                                SupersedeOutcome::Superseded => {
+                                    // Fall through (do not reconcile-and-return): the
+                                    // shared flip+insert logic below re-affirms the
+                                    // (already blocked) parent, inserts a fresh attempt
+                                    // at the now-freed UNIQUE key, and spawns a
+                                    // replacement revision — which unblocks the parent
+                                    // back to in_review once it spawns.
+                                }
+                                SupersedeOutcome::StoppedRepeatedBlocker(updated) => {
+                                    publish_repeated_declared_blocker_stop(publisher, work_db, &updated).await;
+                                    return true;
+                                }
+                                SupersedeOutcome::StillLive => {
+                                    // Active revision fix vehicle, but parent is blocked.
+                                    // This is the reconciliation path for rows that were
+                                    // blocked before the revision-unification model shipped.
+                                    // Flip parent back to in_review; the revision card in
+                                    // Doing is the user-visible "something is happening."
+                                    tracing::info!(
+                                        work_item_id = %candidate.work_item_id,
+                                        pr_url = %candidate.pr_url,
+                                        attempt_id = %active_crz.id,
+                                        revision_task_id = %active_crz.revision_task_id.as_deref().unwrap_or(""),
+                                        "conflict_watch: active revision in flight but parent blocked; reconciling to in_review",
+                                    );
+                                    let reconciled = match work_db
+                                        .clear_chore_blocked_merge_conflict(&candidate.work_item_id, &candidate.pr_url)
                                     {
-                                        tracing::warn!(
-                                            work_item_id = %candidate.work_item_id,
-                                            ?err,
-                                            "conflict_watch: failed to record in-flight signal during reconcile",
-                                        );
+                                        Ok(Some(_)) => true,
+                                        Ok(None) => false,
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                work_item_id = %candidate.work_item_id,
+                                                ?err,
+                                                "conflict_watch: failed to reconcile block during re-arm",
+                                            );
+                                            false
+                                        }
+                                    };
+                                    if reconciled {
+                                        if let Err(err) = work_db
+                                            .record_merge_conflict_in_flight(&candidate.work_item_id, &active_crz.id)
+                                        {
+                                            tracing::warn!(
+                                                work_item_id = %candidate.work_item_id,
+                                                ?err,
+                                                "conflict_watch: failed to record in-flight signal during reconcile",
+                                            );
+                                        }
+                                        publisher
+                                            .publish_work_item_changed(
+                                                &candidate.product_id,
+                                                &candidate.work_item_id,
+                                                "conflict_revision_in_flight",
+                                            )
+                                            .await;
                                     }
                                     publisher
-                                        .publish_work_item_changed(
+                                        .publish_frontend_event_on_product(
                                             &candidate.product_id,
-                                            &candidate.work_item_id,
-                                            "conflict_revision_in_flight",
+                                            FrontendEvent::ConflictResolutionStarted {
+                                                attempt: work_db.remediation_entry(active_crz.list_entry()),
+                                                product_id: candidate.product_id.clone(),
+                                                work_item_id: candidate.work_item_id.clone(),
+                                                attempt_id: active_crz.id.clone(),
+                                                pr_url: candidate.pr_url.clone(),
+                                            },
                                         )
                                         .await;
+                                    tracing::info!(
+                                        work_item_id = %candidate.work_item_id,
+                                        reconciled,
+                                        "conflict_watch: re-arm reconciliation complete",
+                                    );
+                                    return reconciled;
                                 }
-                                publisher
-                                    .publish_frontend_event_on_product(
-                                        &candidate.product_id,
-                                        FrontendEvent::ConflictResolutionStarted {
-                                            attempt: work_db.remediation_entry(active_crz.list_entry()),
-                                            product_id: candidate.product_id.clone(),
-                                            work_item_id: candidate.work_item_id.clone(),
-                                            attempt_id: active_crz.id.clone(),
-                                            pr_url: candidate.pr_url.clone(),
-                                        },
-                                    )
-                                    .await;
-                                tracing::info!(
-                                    work_item_id = %candidate.work_item_id,
-                                    reconciled,
-                                    "conflict_watch: re-arm reconciliation complete",
-                                );
-                                return reconciled;
                             }
                         } else if active_crz.status == "pending" {
                             // A `pending` attempt with no revision is the shape
@@ -1000,6 +1070,20 @@ pub async fn on_conflict_detected_with(
                                         head_ref_oid = ?probe.head_ref_oid,
                                         "conflict_watch: lockfile regeneration failed on a previous PR head; inserting a fresh attempt",
                                     );
+                                } else if other == "failed"
+                                    && latest.as_ref().and_then(|c| c.failure_reason.as_deref())
+                                        == Some(crate::work::REPEATED_DECLARED_BLOCKER_REASON)
+                                {
+                                    // Reaching here means the early gate above
+                                    // already verified that base or PR head
+                                    // moved and released any colliding key;
+                                    // fall through to insert a fresh attempt.
+                                    tracing::info!(
+                                        work_item_id = %candidate.work_item_id,
+                                        pr_url = %candidate.pr_url,
+                                        attempt_id = ?latest.as_ref().map(|c| c.id.as_str()),
+                                        "conflict_watch: base or PR head advanced after repeated declared blocker; inserting a fresh attempt",
+                                    );
                                 } else {
                                     tracing::debug!(
                                         work_item_id = %candidate.work_item_id,
@@ -1123,6 +1207,17 @@ pub async fn on_conflict_detected_with(
         head_sha_before: probe.head_ref_oid.clone(),
     }) {
         Ok(Some(a)) => {
+            if let Some(base_oid) = probe.effective_base_oid()
+                && let Err(err) = work_db.record_conflict_observed_base_sha(&a.id, base_oid)
+            {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    attempt_id = %a.id,
+                    base_oid,
+                    ?err,
+                    "conflict_watch: failed to persist observed_base_sha on new conflict attempt",
+                );
+            }
             conflict_deferral::label_attempt(work_db, &a, deferral);
             Some(a)
         }
@@ -1494,6 +1589,43 @@ pub async fn on_conflict_detected_with(
     task_flipped_to_blocked || task_unblocked_for_revision || minted_revision
 }
 
+/// Result of inspecting an in-flight conflict-resolution attempt for staleness
+/// in [`supersede_if_stale`].
+enum SupersedeOutcome {
+    /// The linked revision is still running or queued, or neither head SHA nor
+    /// revision liveness indicates staleness; keep the active attempt.
+    StillLive,
+    /// The stale attempt was abandoned (and its moot revision closed) so the
+    /// caller can fall through to re-detect and spawn a fresh attempt.
+    Superseded,
+    /// The dead revision repeated an earlier declared blocker on an unchanged
+    /// base and PR head; the attempt was stopped and no replacement should spawn.
+    StoppedRepeatedBlocker(Box<crate::work::ConflictResolution>),
+}
+
+async fn publish_repeated_declared_blocker_stop(
+    publisher: &dyn ExecutionPublisher,
+    work_db: &WorkDb,
+    updated: &crate::work::ConflictResolution,
+) {
+    publisher
+        .publish_frontend_event_on_product(
+            &updated.product_id,
+            FrontendEvent::ConflictResolutionFailed {
+                attempt: work_db.remediation_entry(updated.list_entry()),
+                product_id: updated.product_id.clone(),
+                work_item_id: updated.work_item_id.clone(),
+                attempt_id: updated.id.clone(),
+                pr_url: updated.pr_url.clone(),
+                failure_reason: crate::work::REPEATED_DECLARED_BLOCKER_REASON.to_owned(),
+            },
+        )
+        .await;
+    publisher
+        .publish_work_item_changed(&updated.product_id, &updated.work_item_id, "blocked_merge_conflict")
+        .await;
+}
+
 /// Is `active_crz` (an in-flight attempt with a linked revision) stale?
 /// A linked revision that is still running or queued (see
 /// [`WorkDb::is_conflict_revision_running_or_queued`]) is never superseded,
@@ -1513,10 +1645,13 @@ pub async fn on_conflict_detected_with(
 ///       progressed past a live status.
 /// Mirrors ci_watch's stale-head supersede logic.
 ///
-/// When stale, abandons the row (nullifying `base_sha_at_trigger` when the
-/// base hasn't also moved, so the UNIQUE key is freed for a fresh insert)
-/// and returns `true` — the caller falls through to re-detect instead of
-/// treating the probe as an idempotent no-op or a plain reconcile.
+/// Returns [`SupersedeOutcome::StillLive`] when the attempt should stay active,
+/// [`SupersedeOutcome::StoppedRepeatedBlocker`] when the dead revision repeated
+/// an earlier declared blocker on an unchanged base and PR head (stopping
+/// remediation immediately instead of superseding), or
+/// [`SupersedeOutcome::Superseded`] after abandoning the stale row (nullifying
+/// `base_sha_at_trigger` when the base hasn't also moved so the UNIQUE key is
+/// freed for a fresh insert) so the caller falls through to re-detect.
 ///
 /// Called from **both** places `on_conflict_detected` discovers an active
 /// crz with a linked revision — the `in_review` idempotency check and the
@@ -1531,14 +1666,14 @@ fn supersede_if_stale(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     active_crz: &crate::work::ConflictResolution,
-) -> bool {
+) -> SupersedeOutcome {
     let current_head_sha = probe.head_ref_oid.as_deref();
     // A push can change the head while the existing worker is still
     // resolving it. Head movement must not replace a live fix vehicle.
     if let Some(revision) = active_crz.revision_task_id.as_deref()
         && work_db.is_conflict_revision_running_or_queued(revision).unwrap_or(true)
     {
-        return false;
+        return SupersedeOutcome::StillLive;
     }
     let head_sha_stale = match current_head_sha {
         Some(current) => active_crz
@@ -1552,7 +1687,29 @@ fn supersede_if_stale(
     // linked revision that reaches here is dead.
     let revision_dead = active_crz.revision_task_id.is_some();
     if !(head_sha_stale || revision_dead) {
-        return false;
+        return SupersedeOutcome::StillLive;
+    }
+    if revision_dead && !head_sha_stale {
+        match work_db.evaluate_dead_conflict_revision(&active_crz.id, probe.effective_base_oid()) {
+            Ok(crate::work::DeadConflictRevisionVerdict::StoppedRepeatedBlocker(updated)) => {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    attempt_id = %updated.id,
+                    pr_url = %updated.pr_url,
+                    "conflict_watch: conflict revision hit the same declared blocker on an unchanged base; stopping remediation",
+                );
+                return SupersedeOutcome::StoppedRepeatedBlocker(updated);
+            }
+            Ok(crate::work::DeadConflictRevisionVerdict::AllowRetry) => {}
+            Err(err) => {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    attempt_id = %active_crz.id,
+                    ?err,
+                    "conflict_watch: failed to evaluate declared blocker on dead conflict revision",
+                );
+            }
+        }
     }
     // base_sha_changed is true when the PR's base (main) has also advanced
     // since this crz was created — the realistic path for crz rows that sat
@@ -1608,7 +1765,7 @@ fn supersede_if_stale(
         active_crz.revision_task_id.as_deref(),
         "superseded by a fresh merge-conflict detection cycle",
     );
-    true
+    SupersedeOutcome::Superseded
 }
 
 /// Close `revision_task_id` (a moot merge-conflict/CI-fix revision) because

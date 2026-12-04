@@ -448,6 +448,25 @@ pub(crate) async fn try_mechanical_rungs_with(
         }
     };
 
+    // A prior conflict attempt on the same PR head and unchanged observed base
+    // that already checkpointed a local resolution in `preserved/<exec>` must
+    // be resumed directly by the next worker (`recovery_predecessor` +
+    // `restore_preserved`), not discarded by another `cube workspace rebase`
+    // rewriting the PR bookmark onto conflicted commits. When the target base
+    // has moved, the query returns `false` so Rung 1 can try a fresh rebase.
+    if work_db
+        .conflict_attempt_has_preserved_predecessor(&attempt.id)
+        .unwrap_or(false)
+    {
+        let reason = "prior conflict attempt already preserved a local resolution; skipping engine rebase";
+        log_routing_verdict(&candidate.work_item_id, Some(pr_number), &[], "generic", reason);
+        record_tier(work_db, attempt, "engine_rebase", "fell_through", reason);
+        return LadderOutcome::FellThrough {
+            residual_conflict_files: None,
+            reason,
+        };
+    }
+
     // One INFO line at ladder entry so "was any mechanical rung invoked for
     // this conflict?" is answerable from the engine trace (mono#1398/#1764:
     // the ladder was running silently / never reached). Escalation and
