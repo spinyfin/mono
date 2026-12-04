@@ -2616,6 +2616,11 @@ async fn serve_scoped(
         &server_state.settings,
     );
 
+    // Diagnostic paired-clock sampler: tracks host suspension via OS
+    // monotonic/awake counters and logs startup, suspension brackets, and
+    // orderly shutdown without altering operational horizons or persistence.
+    let host_timing_monitor = boss_engine_runtime::host_timing::spawn_default();
+
     // Periodic stalled-spawn + stale-activity honesty timers. Two complementary
     // Spawning-lie fixes share one 10s tick so agents-list activity stays
     // trustworthy after events.sock degrades:
@@ -2764,6 +2769,7 @@ async fn serve_scoped(
                 tracing::info!(signal, "shutdown signal received; preserving workers");
                 boss_engine_runtime::audit::record_shutdown(format!("signal:{signal}"));
                 boss_task_scope::shutdown().await;
+                host_timing_monitor.record_shutdown(&format!("signal:{signal}"));
                 server_state.shutdown_coordinator_chat().await;
                 boss_engine_runtime::ladder_lease_registry::release_all_on_shutdown(server_state.cube_client.as_ref()).await;
                 server_state
@@ -2786,6 +2792,7 @@ async fn serve_scoped(
                 tracing::info!("shutdown rpc accepted; preserving workers");
                 boss_engine_runtime::audit::record_shutdown("rpc");
                 boss_task_scope::shutdown().await;
+                host_timing_monitor.record_shutdown("rpc");
                 server_state.shutdown_coordinator_chat().await;
                 boss_engine_runtime::ladder_lease_registry::release_all_on_shutdown(server_state.cube_client.as_ref()).await;
                 server_state
@@ -2802,6 +2809,7 @@ async fn serve_scoped(
             _ = orphan_trigger_for_loop.notified() => {
                 tracing::info!("orphan shutdown: test-fixture parent is gone; exiting");
                 boss_engine_runtime::audit::record_shutdown("orphan");
+                host_timing_monitor.record_shutdown("orphan");
                 return Ok(());
             }
             accept = listener.accept() => {
