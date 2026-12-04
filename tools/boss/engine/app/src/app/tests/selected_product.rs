@@ -764,6 +764,70 @@ async fn reveal_work_item_requires_scope_for_an_ambiguous_short_id() {
     assert_eq!(revealed_id, other_task.id);
 }
 
+/// A globally unique bare short id (`T<n>`) reveals its item even when a
+/// different product is currently selected in the app.
+#[tokio::test]
+async fn reveal_work_item_resolves_unique_short_id_in_other_product_than_selected() {
+    let (server_state, _dir) = test_server_state();
+    let selected_product = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "isse");
+    let other_product = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "boss");
+    // Give `selected_product` short_id 1 and `other_product` short_id 1 + 2 so
+    // `other_task_two`'s short_id exists only in `other_product`.
+    let _selected_task =
+        boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &selected_product.id, "isse row");
+    let _other_task_one =
+        boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &other_product.id, "boss row 1");
+    let other_task_two =
+        boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &other_product.id, "boss row 2");
+    let unique_short_id = other_task_two.short_id.unwrap();
+    assert_ne!(unique_short_id, 1);
+
+    let sink = make_session_sink();
+    server_state
+        .register_app_session("session-app".into(), sink.clone())
+        .await;
+    assert!(
+        server_state
+            .record_selected_product("session-app", Some(selected_product.id))
+            .await
+    );
+
+    let selector = boss_protocol::short_id_wire_form(unique_short_id);
+    let server_clone = server_state.clone();
+    let reveal = tokio::spawn(async move { server_clone.reveal_work_item(&selector).await });
+
+    let envelope = tokio::time::timeout(std::time::Duration::from_secs(5), sink.next())
+        .await
+        .expect("reveal should enqueue an app request promptly")
+        .expect("an EngineRequest event should be enqueued");
+    let request_id = match &envelope.payload {
+        FrontendEvent::EngineRequest { request_id, request } => {
+            let boss_protocol::EngineToAppRequest::RevealWorkItem(input) = request else {
+                panic!("expected a RevealWorkItem request, got {request:?}");
+            };
+            assert_eq!(input.work_item_id, other_task_two.id);
+            assert_eq!(input.product_id, other_product.id);
+            request_id.clone()
+        }
+        other => panic!("expected EngineRequest, got {other:?}"),
+    };
+    server_state
+        .deliver_app_response(
+            "session-app",
+            &request_id,
+            boss_protocol::EngineToAppResponse::RevealWorkItem {
+                result: Ok(boss_protocol::RevealWorkItemResult::default()),
+            },
+        )
+        .await;
+
+    let revealed_id = reveal
+        .await
+        .expect("reveal_work_item task panicked")
+        .expect("reveal should succeed across products");
+    assert_eq!(revealed_id, other_task_two.id);
+}
+
 #[tokio::test]
 async fn report_from_the_app_session_is_acked_as_accepted_and_recorded() {
     let (server_state, _dir) = test_server_state();

@@ -616,13 +616,18 @@ impl ServerState {
         result.map(|_| slot_id).map_err(InterruptPaneError::Tmux)
     }
 
-    /// Resolve `id` (a short-form or canonical work-item identifier) to a
-    /// work item and ask the app to reveal its card. Returns the canonical
-    /// id on success so `bossctl reveal` can confirm what was highlighted.
+    /// Resolve `id` (a short-form or canonical work-item identifier) across
+    /// all products and ask the app to reveal its card. Uses cross-product
+    /// resolution rather than scoping to the app's selected product so a
+    /// globally unique short id (such as a `T<n>` link in coordinator chat)
+    /// reveals its item regardless of which product is selected in the app,
+    /// while a short id that matches multiple products still errors with the
+    /// candidate list. Returns the canonical id on success so `bossctl reveal`
+    /// can confirm what was highlighted.
     pub async fn reveal_work_item(&self, id: &str) -> Result<String, RevealItemError> {
         let canonical_id = self
-            .resolve_work_item_id(id)
-            .await
+            .work_db
+            .resolve_work_item_ref(id)
             .map_err(|err| RevealItemError::Resolution(err.to_string()))?;
         let item = self
             .work_db
