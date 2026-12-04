@@ -339,12 +339,13 @@ enum EngineEvent {
     /// workspace, fetched the PR branch, and created a new jj commit
     /// atop `<branch>@origin`. The app should open a Ghostty terminal
     /// window rooted at `workspacePath`.
-    case reviewTerminalReady(workItemID: String, workspacePath: String, leaseID: String)
+    case reviewTerminalReady(workItemID: String, workspacePath: String, leaseID: String, requestID: String?)
+    case reviewTerminalProgress(workItemID: String, step: String, status: String, elapsedMS: UInt64, error: String?, requestID: String?)
     /// Response to `open_live_workspace_terminal` — the work item's live
     /// execution already holds a leased cube workspace at `workspacePath`.
     /// The app should open a Ghostty terminal window rooted there; there
     /// is no lease to release when the window closes.
-    case liveWorkspaceTerminalReady(workItemID: String, workspacePath: String)
+    case liveWorkspaceTerminalReady(workItemID: String, workspacePath: String, requestID: String?)
     /// No merge initiated; these open revisions must be acknowledged before merging.
     case mergeConfirmationRequired(workItemID: String, requestID: String?, revisions: [OpenMergeRevision])
     /// Response to the merge request: a neutral acknowledgement of the current

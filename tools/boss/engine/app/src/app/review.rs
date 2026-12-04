@@ -1379,115 +1379,54 @@ pub(super) async fn handle_open_review_terminal(ctx: Dispatch, req: FrontendRequ
     let FrontendRequest::OpenReviewTerminal { work_item_id } = req else {
         unreachable!()
     };
-    let work_item_id = match server_state.resolve_work_item_id(&work_item_id).await {
-        Ok(id) => id,
+    let progress = TerminalPreparation::new(sink.clone(), request_id.clone(), work_item_id.clone());
+    let details = progress
+        .run("Finding PR workspace details", async {
+            let work_item_id = server_state.resolve_work_item_id(&work_item_id).await?;
+            let item = work_db.get_work_item(&work_item_id)?;
+            let task = match item {
+                WorkItem::Task(task) | WorkItem::Chore(task) => task,
+                _ => anyhow::bail!("Terminal only supports tasks and chores"),
+            };
+            let pr_url = task
+                .pr_url
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("The task has no PR URL"))?;
+            let product = work_db
+                .get_product(&task.product_id)?
+                .ok_or_else(|| anyhow::anyhow!("The task's product was not found"))?;
+            let repo_url = task
+                .repo_remote_url
+                .filter(|s| !s.is_empty())
+                .or_else(|| product.repo_remote_url.filter(|s| !s.is_empty()))
+                .ok_or_else(|| anyhow::anyhow!("The task has no repository URL"))?;
+            Ok((work_item_id, pr_url, repo_url))
+        })
+        .await;
+    let (work_item_id, pr_url, repo_remote_url) = match details {
+        Ok(details) => details,
         Err(err) => {
-            send_work_error(&sink, &request_id, &err);
+            send_work_error(&sink, &request_id, format!("{err:#}"));
             return;
         }
     };
-    {
-        let item = match work_db.get_work_item(&work_item_id) {
-            Ok(item) => item,
-            Err(err) => {
+    let cube_client = server_state.cube_client.clone();
+    boss_task_scope::spawn(async move {
+        match open_review_terminal_async(&cube_client, &repo_remote_url, &pr_url, &work_item_id, &progress).await {
+            Ok((workspace_path, lease_id)) => {
                 send_response(
                     &sink,
                     &request_id,
-                    FrontendEvent::WorkError {
-                        message: format!("open_review_terminal: unknown work item: {err}"),
+                    FrontendEvent::ReviewTerminalReady {
+                        work_item_id,
+                        workspace_path,
+                        lease_id,
                     },
                 );
-                return;
             }
-        };
-        let (pr_url, product_id, task_repo_url) = match &item {
-            WorkItem::Task(task) | WorkItem::Chore(task) => (
-                task.pr_url.clone(),
-                task.product_id.clone(),
-                task.repo_remote_url.clone(),
-            ),
-            _ => {
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::WorkError {
-                        message: "open_review_terminal only supports tasks/chores".to_owned(),
-                    },
-                );
-                return;
-            }
-        };
-        let pr_url = match pr_url.filter(|s| !s.is_empty()) {
-            Some(u) => u,
-            None => {
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::WorkError {
-                        message: "open_review_terminal: task has no PR URL".to_owned(),
-                    },
-                );
-                return;
-            }
-        };
-        let product = match work_db.get_product(&product_id).ok().flatten() {
-            Some(p) => p,
-            None => {
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::WorkError {
-                        message: format!("open_review_terminal: unknown product: {product_id}"),
-                    },
-                );
-                return;
-            }
-        };
-        let repo_remote_url = match task_repo_url
-            .filter(|s| !s.is_empty())
-            .or_else(|| product.repo_remote_url.filter(|s| !s.is_empty()))
-        {
-            Some(url) => url,
-            None => {
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::WorkError {
-                        message: "open_review_terminal: task has no repo URL".to_owned(),
-                    },
-                );
-                return;
-            }
-        };
-        let cube_client = server_state.cube_client.clone();
-        let sink2 = sink.clone();
-        let request_id2 = request_id.clone();
-        let work_item_id2 = work_item_id.clone();
-        boss_task_scope::spawn(async move {
-            match open_review_terminal_async(&cube_client, &repo_remote_url, &pr_url, &work_item_id2).await {
-                Ok((workspace_path, lease_id)) => {
-                    send_response(
-                        &sink2,
-                        &request_id2,
-                        FrontendEvent::ReviewTerminalReady {
-                            work_item_id: work_item_id2,
-                            workspace_path,
-                            lease_id,
-                        },
-                    );
-                }
-                Err(err) => {
-                    send_response(
-                        &sink2,
-                        &request_id2,
-                        FrontendEvent::WorkError {
-                            message: format!("open_review_terminal failed: {err:#}"),
-                        },
-                    );
-                }
-            }
-        });
-    }
+            Err(err) => send_work_error(&sink, &request_id, format!("{err:#}")),
+        }
+    });
 }
 
 /// Open a terminal into a work item's already-live execution workspace

@@ -29,32 +29,12 @@ struct ReviewTerminalContent: Codable, Hashable, Identifiable {
     }
 }
 
-/// State machine for the review-terminal window, owned by
-/// [[ChatViewModel]] and injected into the `"review-terminal"` Window
-/// via EnvironmentObject. Uses the same open-immediately-then-fill
-/// pattern as [[AsyncMarkdownViewerViewModel]].
-@MainActor
-final class ReviewTerminalViewModel: ObservableObject {
-    enum State {
-        case idle
-        case loading(taskName: String)
-        case ready(ReviewTerminalContent)
-    }
-
-    @Published var state: State = .idle
-    /// Set true on the window's onAppear, false on onDisappear. Used by
-    /// the ChatViewModel's reviewTerminalReady handler to decide whether
-    /// to deliver the content (window open) or immediately release the
-    /// lease (window already closed while loading).
-    var windowIsOpen: Bool = false
-}
-
 /// Full-window terminal opened from a Review-column card's terminal
-/// button. Shows a loading spinner immediately when clicked; transitions
+/// button. Shows timed preparation steps immediately when clicked; transitions
 /// to a live Ghostty surface once the engine finishes leasing the
 /// workspace and checking out the PR branch.
 ///
-/// State transitions: idle → loading (click) → ready (engine response).
+/// State transitions: idle → loading (click) → ready or failed (engine response).
 /// Lease lifecycle: the engine holds the lease while the window is open.
 /// The outer onDisappear releases it if the window closes after becoming
 /// ready, or no-ops if still loading (ChatViewModel's reviewTerminalReady
@@ -64,25 +44,22 @@ struct ReviewTerminalView: View {
     @EnvironmentObject private var chatModel: ChatViewModel
 
     var body: some View {
-        Group {
+        ZStack {
             switch vm.state {
             case .idle:
                 Color(nsColor: .black)
             case .loading(let taskName):
-                VStack(spacing: 16) {
-                    ProgressView()
-                        .progressViewStyle(.circular)
-                        .scaleEffect(1.5)
-                        .tint(.white)
-                    Text("Opening terminal…")
-                        .font(.callout)
-                        .foregroundStyle(Color.white.opacity(0.7))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: .black))
-                .navigationTitle("Terminal \u{2014} \(taskName)")
+                TerminalPreparationStatus(taskName: taskName)
+            case .failed(let message):
+                Text(message)
+                    .textSelection(.enabled)
+                    .foregroundStyle(.white)
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(.black)
             case .ready(let content):
                 ReviewTerminalSurface(content: content)
+                    .id(vm.requestID)
                     .navigationTitle(content.windowTitle)
             }
         }
@@ -94,7 +71,7 @@ struct ReviewTerminalView: View {
             if case .ready(let content) = vm.state, let leaseID = content.leaseID {
                 chatModel.releaseReviewTerminal(leaseID: leaseID)
             }
-            vm.state = .idle
+            vm.close()
         }
     }
 }
@@ -104,6 +81,7 @@ struct ReviewTerminalView: View {
 /// view is constructed (i.e. once per window open).
 private struct ReviewTerminalSurface: View {
     let content: ReviewTerminalContent
+    @EnvironmentObject private var vm: ReviewTerminalViewModel
     @StateObject private var session: TerminalPaneSession
 
     init(content: ReviewTerminalContent) {
@@ -128,5 +106,26 @@ private struct ReviewTerminalSurface: View {
             paneMonitorEnabled: false
         )
         .background(Color(nsColor: .black))
+        .overlay(alignment: .top) {
+            if let message = vm.shellMessage {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text(message == "Starting shell…" ? "Starting shell… \(vm.shellElapsed(at: context.date))s" : message)
+                        .textSelection(.enabled).padding(12)
+                        .frame(maxWidth: .infinity).background(.black.opacity(0.9)).foregroundStyle(.white)
+                }
+            }
+        }
+        .task {
+            vm.shellStarted()
+            while !Task.isCancelled {
+                vm.observeShell(ready: session.terminalReady, hasOutput: session.hostView?.hasVisibleOutput == true,
+                                surfaceFailure: session.surfaceFailure, childExited: session.childExited)
+                if vm.shellHasOutput { break }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+        .onChange(of: session.childExited) { _, exited in
+            if exited { vm.shellFailed("The shell exited. Close this window and open Terminal again to retry.") }
+        }
     }
 }

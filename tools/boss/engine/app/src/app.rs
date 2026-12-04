@@ -149,6 +149,7 @@ mod spoke_probe_tests;
 mod spoke_probes;
 mod spoke_projection;
 mod subscriptions;
+mod terminal_preparation;
 #[cfg(test)]
 mod tests;
 mod tmux_health;
@@ -236,7 +237,6 @@ use handler_helpers::live_execution_for_task_id;
 use handler_helpers::load_automation_paused_state;
 use handler_helpers::load_dispatch_concurrency_limit;
 use handler_helpers::load_live_status_disabled_slots;
-use handler_helpers::open_review_terminal_async;
 use handler_helpers::persist_live_status_disabled_slots;
 use handler_helpers::publish_comment_invalidation;
 use handler_helpers::publish_runtime_work_invalidation;
@@ -259,6 +259,7 @@ use handler_helpers::transport_default_created_via;
 use handler_helpers::validate_external_tracker_config;
 use handler_helpers::work_item_id;
 use handler_helpers::work_item_needs_dispatch;
+use terminal_preparation::{TerminalPreparation, open_review_terminal_async};
 
 /// Per-request handler context: the connection-scoped state every
 /// [`FrontendRequest`] handler needs. Built once per request in

@@ -214,21 +214,28 @@ extension ChatViewModel {
 
     /// Ask the engine to lease a workspace for the given Review-column
     /// task's PR branch and open a terminal there. Opens the window
-    /// immediately with a loading spinner; the terminal becomes live once
+    /// immediately with preparation progress; the terminal becomes live once
     /// the engine sends back `ReviewTerminalReady`.
     func openReviewTerminal(for task: WorkTask) {
         guard let prURL = task.prURL, !prURL.isEmpty else { return }
-        guard !openingReviewTerminalIDs.contains(task.id) else {
+        if case .loading = reviewTerminalVM.state, reviewTerminalVM.workItemID == task.id {
             // Same task still loading — just re-focus the window.
             reviewTerminalOpener?()
             return
         }
-        reviewTerminalVM.state = .loading(taskName: task.name)
+        if case .ready(let content) = reviewTerminalVM.state, let leaseID = content.leaseID {
+            releaseReviewTerminal(leaseID: leaseID)
+        }
+        reviewTerminalVM.begin(workItemID: task.id, taskName: task.name)
         reviewTerminalOpener?()
         openingReviewTerminalIDs.insert(task.id)
-        if engine.sendOpenReviewTerminal(workItemID: task.id) == nil {
+        reviewTerminalVM.onPreparationStopped = { [weak self] in
+            self?.openingReviewTerminalIDs.remove(task.id)
+        }
+        let requestID = engine.sendOpenReviewTerminal(workItemID: task.id)
+        reviewTerminalVM.bind(requestID: requestID)
+        if requestID == nil {
             openingReviewTerminalIDs.remove(task.id)
-            resetLoadingReviewTerminal()
         }
     }
 
@@ -242,28 +249,29 @@ extension ChatViewModel {
     /// Ask the engine for a terminal into a Doing-column task's already-
     /// live execution workspace — no new lease, just the path the running
     /// worker is already using. Opens the same window as
-    /// `openReviewTerminal` with a loading spinner; becomes live once the
+    /// `openReviewTerminal` with preparation progress; becomes live once the
     /// engine sends back `LiveWorkspaceTerminalReady`. Unlike the review
     /// flow, the window's `onDisappear` never releases a lease, since the
     /// worker owns it for the lifetime of its run.
     func openLiveWorkspaceTerminal(for task: WorkTask) {
-        guard !openingLiveWorkspaceTerminalIDs.contains(task.id) else {
+        if case .loading = reviewTerminalVM.state, reviewTerminalVM.workItemID == task.id {
             // Same task still loading — just re-focus the window.
             reviewTerminalOpener?()
             return
         }
-        reviewTerminalVM.state = .loading(taskName: task.name)
+        if case .ready(let content) = reviewTerminalVM.state, let leaseID = content.leaseID {
+            releaseReviewTerminal(leaseID: leaseID)
+        }
+        reviewTerminalVM.begin(workItemID: task.id, taskName: task.name)
         reviewTerminalOpener?()
         openingLiveWorkspaceTerminalIDs.insert(task.id)
-        if engine.sendOpenLiveWorkspaceTerminal(workItemID: task.id) == nil {
-            openingLiveWorkspaceTerminalIDs.remove(task.id)
-            resetLoadingReviewTerminal()
+        reviewTerminalVM.onPreparationStopped = { [weak self] in
+            self?.openingLiveWorkspaceTerminalIDs.remove(task.id)
         }
-    }
-
-    private func resetLoadingReviewTerminal() {
-        if case .loading = reviewTerminalVM.state {
-            reviewTerminalVM.state = .idle
+        let requestID = engine.sendOpenLiveWorkspaceTerminal(workItemID: task.id)
+        reviewTerminalVM.bind(requestID: requestID)
+        if requestID == nil {
+            openingLiveWorkspaceTerminalIDs.remove(task.id)
         }
     }
 }
