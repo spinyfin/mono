@@ -8,13 +8,15 @@ The mono Buildkite pipeline selects publication after its build, test and check 
 
 We use file provisioning because headcrash already provisions these dashboards from disk. This needs no Grafana API token or general remote shell access. The root-owned installer accepts a bounded JSON bundle on stdin and has fixed destinations:
 
-| Source                     | Destination                                                   | Ownership / mode          |
-| -------------------------- | ------------------------------------------------------------- | ------------------------- |
-| `nativelink-overview.json` | `/etc/grafana/nativelink-dashboards/nativelink-overview.json` | `grafana:grafana`, `0644` |
-| `nativelink-workers.json`  | `/etc/grafana/nativelink-dashboards/nativelink-workers.json`  | `grafana:grafana`, `0644` |
-| `nativelink.yaml`          | `/etc/grafana/provisioning/dashboards/nativelink.yaml`        | `root:grafana`, `0644`    |
+| Source                                | Destination                                                   | Ownership / mode          |
+| ------------------------------------- | ------------------------------------------------------------- | ------------------------- |
+| `dashboards/buildkite-pipelines.json` | `/etc/grafana/nativelink-dashboards/buildkite-pipelines.json` | `grafana:grafana`, `0644` |
+| `dashboards/mac-fseventsd.json`       | `/etc/grafana/nativelink-dashboards/mac-fseventsd.json`       | `grafana:grafana`, `0644` |
+| `dashboards/nativelink-overview.json` | `/etc/grafana/nativelink-dashboards/nativelink-overview.json` | `grafana:grafana`, `0644` |
+| `dashboards/nativelink-workers.json`  | `/etc/grafana/nativelink-dashboards/nativelink-workers.json`  | `grafana:grafana`, `0644` |
+| `provisioning/nativelink.yaml`        | `/etc/grafana/provisioning/dashboards/nativelink.yaml`        | `root:grafana`, `0644`    |
 
-The new dashboard directory is `root:root`, `0755`. It is separate from `/var/lib/grafana/dashboards` so the provider cannot ingest unrelated files or old backups. The installer neither deletes nor rewrites the old files, other providers, or other dashboards. It accepts only the two fixed NativeLink UIDs and the exact provider policy in `validate.py`.
+The new dashboard directory is `root:root`, `0755`. It is separate from `/var/lib/grafana/dashboards` so the provider cannot ingest unrelated files or old backups. The installer neither deletes nor rewrites the old files, other providers, or other dashboards. It accepts only the four fixed dashboard UIDs and the exact provider policy in `validate.py`.
 
 Files are replaced atomically, individually, after validating the whole bundle. Identical dashboard files retain their modification times. A partial write failure fails the job; retry reconciles the complete bundle. A provider change restarts `grafana-server.service` once to load provisioning, briefly interrupting Grafana, and leaves a retry marker if restart fails. Normal dashboard-only changes need no restart: Grafana polls every 30 seconds. `allowUiUpdates: false` prevents saving divergent UI changes. See [Grafana provisioning](https://grafana.com/docs/grafana/latest/administration/provisioning/).
 
@@ -35,8 +37,8 @@ Files are replaced atomically, individually, after validating the whole bundle. 
 
 5. Also install the Prometheus helper (`/usr/local/libexec/nativelink-prometheus/{install.py,validate.py,root_fs.py}`) and its sudoers rule per [the Prometheus README](../prometheus/README.md#one-time-enablement-on-headcrash): `publish.sh` invokes both helpers unconditionally under `pipefail`, so every publication fails until both are installed.
 
-6. Run the mono main build containing this change through Buildkite. Confirm the publication log succeeds and both dashboard UIDs load in Grafana's NativeLink folder after 30 seconds. Confirm the Queue time panel has five series and a UI save is rejected. The initial restart is intentional; no other service is restarted.
-7. After confirming both UIDs load from `/etc/grafana/nativelink-dashboards`, archive or remove the old copies (`/var/lib/grafana/dashboards/nativelink-overview.json`, `/var/lib/grafana/dashboards/nativelink-workers.json`, and `/etc/grafana/nativelink-overview.json.upstream`) so stale hand-edited files do not remain on disk, and confirm no other file provider under `/etc/grafana/provisioning/dashboards/` scans `/var/lib/grafana/dashboards` (which would cause duplicate-UID conflicts).
+6. Run the mono main build containing this change through Buildkite. Confirm the publication log succeeds and all four dashboard UIDs load in Grafana's NativeLink folder after 30 seconds. Confirm the Queue time panel has five series and a UI save is rejected. The initial restart is intentional; no other service is restarted.
+7. After confirming all four UIDs load from `/etc/grafana/nativelink-dashboards`, archive or remove the old copies (`/var/lib/grafana/dashboards/{buildkite-pipelines,mac-fseventsd,nativelink-overview,nativelink-workers}.json` and `/etc/grafana/nativelink-overview.json.upstream`) so stale hand-edited files do not remain on disk, and confirm no other file provider under `/etc/grafana/provisioning/dashboards/` scans `/var/lib/grafana/dashboards` (which would cause duplicate-UID conflicts).
 
 ## Editing and rollback
 

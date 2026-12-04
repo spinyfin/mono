@@ -1,16 +1,19 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
-# Parent-package tests (config_test, volume_probe_test) read these through
-# runfiles at tools/remote-execution/grafana/...
+# Parent-package tests (config_test, fseventsd_monitor_test, volume_probe_test)
+# read these through runfiles at tools/remote-execution/grafana/...
 exports_files(
     [
         "alert_preview.py",
+        "alerting/mac-fseventsd.yaml",
         "alerting/nativelink-hub.yaml",
         "alerting/nativelink-volumes.yaml",
         "dashboards/buildkite-pipelines.json",
+        "dashboards/mac-fseventsd.json",
         "dashboards/nativelink-overview.json",
         "dashboards/nativelink-workers.json",
         "preview-alerts.py",
+        "preview-fseventsd-alerts.py",
         "preview-volume-alerts.py",
         "provisioning/nativelink.yaml",
     ],
@@ -22,12 +25,14 @@ sh_test(
     size = "small",
     srcs = ["test.sh"],
     data = [
+        "dashboards/buildkite-pipelines.json",
+        "dashboards/mac-fseventsd.json",
+        "dashboards/nativelink-overview.json",
+        "dashboards/nativelink-workers.json",
         "install.py",
-        "nativelink.yaml",
-        "nativelink-overview.json",
-        "nativelink-workers.json",
         "pipeline.yml",
         "pipeline-force.yml",
+        "provisioning/nativelink.yaml",
         "publish.sh",
         "test_grafana.py",
         "validate.py",
