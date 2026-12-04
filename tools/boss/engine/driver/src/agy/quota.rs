@@ -135,7 +135,7 @@ fn usage_in(workspace: &Path, capture: Option<(&Path, Option<&str>)>) -> anyhow:
         environment.apply_to_command(&mut command);
         if let Some((evidence, model)) = capture {
             probe_capture::apply_model(&mut command, model);
-            std::fs::write(evidence.join("command.txt"), format!("{command:?}\n"))?;
+            probe_capture::write_private_evidence(&evidence.join("command.txt"), format!("{command:?}\n"))?;
         }
         let output = run_agy_bounded(&mut command, Duration::from_secs(20));
         if let Some((evidence, model)) = capture {
@@ -144,8 +144,8 @@ fn usage_in(workspace: &Path, capture: Option<(&Path, Option<&str>)>) -> anyhow:
                 probe_capture::write_output(evidence, "quota", output)?;
             }
             if runtime.log_file.exists() {
-                std::fs::write(
-                    evidence.join("quota.log"),
+                probe_capture::write_private_evidence(
+                    &evidence.join("quota.log"),
                     boss_engine_live_status_redact::redact_text(&std::fs::read_to_string(&runtime.log_file)?),
                 )?;
             }

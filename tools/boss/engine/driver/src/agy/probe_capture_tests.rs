@@ -1,6 +1,18 @@
 use super::super::{progression_probe, quota, rules_probe, test_environment};
 use super::*;
 
+const METADATA_ARTIFACTS: [&str; 9] = [
+    "version.txt",
+    "version-stdout.txt",
+    "version-stderr.txt",
+    "version-exit.txt",
+    "binary-sha256.txt",
+    "models-stdout.txt",
+    "models-stderr.txt",
+    "models-exit.txt",
+    "agy-models-probe.log",
+];
+
 #[test]
 fn arguments_accept_models_in_either_order_and_reject_every_extra_argument() {
     for flags in [
@@ -55,6 +67,14 @@ fn with_vendor(test: impl FnOnce(&Path)) {
 }
 
 fn assert_metadata(evidence: &Path, model: &str, observed: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    for name in METADATA_ARTIFACTS.into_iter().chain(["model-selection.json"]) {
+        assert_eq!(
+            fs::metadata(evidence.join(name)).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{name}"
+        );
+    }
     let identity: serde_json::Value =
         serde_json::from_slice(&fs::read(evidence.join("model-selection.json")).unwrap()).unwrap();
     assert_eq!(identity["requested"], model);
@@ -81,6 +101,21 @@ fn assert_metadata(evidence: &Path, model: &str, observed: bool) {
         serde_json::from_slice(&fs::read(evidence.join("invocation.json")).unwrap()).unwrap();
     assert_eq!(invocation["model"], model);
     assert!(Path::new(invocation["home"].as_str().unwrap()).starts_with(evidence.join("homes")));
+    if observed {
+        let transcript = evidence.join("observed-transcripts/0.jsonl");
+        assert_eq!(fs::metadata(transcript).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!evidence.join("stdout.txt").exists());
+        assert!(!evidence.join("stderr.txt").exists());
+        assert!(evidence.join("run-stdout.txt").is_file());
+        let stderr = fs::read_to_string(evidence.join("run-stderr.txt")).unwrap();
+        assert_eq!(stderr.trim(), boss_engine_live_status_redact::REDACTED);
+        assert!(!stderr.contains("syntheticsecret"));
+    } else {
+        assert_eq!(
+            fs::metadata(evidence.join("quota.log")).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 }
 
 #[test]
@@ -215,4 +250,50 @@ fn catalogue_artifacts_are_private_and_cannot_overwrite_linked_files() {
     fs::hard_link(&unrelated, &artifact).unwrap();
     assert!(write_output(tmp.path(), "models", &output).is_err());
     assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
+}
+
+#[test]
+fn retained_evidence_copies_reject_symlinks_and_hard_links() {
+    for name in
+        METADATA_ARTIFACTS
+            .into_iter()
+            .chain(["model-selection.json", "observed-transcripts/1.jsonl", "quota.log"])
+    {
+        for hard_link in [false, true] {
+            with_vendor(|evidence| {
+                let unrelated = evidence.join("unrelated");
+                fs::write(&unrelated, "keep").unwrap();
+                let artifact = evidence.join(name);
+                fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+                if hard_link {
+                    fs::hard_link(&unrelated, &artifact).unwrap();
+                } else {
+                    std::os::unix::fs::symlink(&unrelated, &artifact).unwrap();
+                }
+                let result = if name == "quota.log" {
+                    quota::probe(evidence, None).map(|_| ())
+                } else {
+                    rules_probe::run(evidence, ExecutionWorkspaceKind::Cube, None)
+                };
+                let error = result.unwrap_err();
+                assert!(
+                    error.to_string().contains("symlink or shared hard link"),
+                    "{name}: {error:#}"
+                );
+                assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep", "{name}");
+            });
+        }
+    }
+}
+
+#[test]
+fn transcript_capture_rejects_a_linked_destination_directory() {
+    with_vendor(|evidence| {
+        let unrelated = evidence.join("unrelated");
+        fs::create_dir(&unrelated).unwrap();
+        std::os::unix::fs::symlink(&unrelated, evidence.join("observed-transcripts")).unwrap();
+        let error = rules_probe::run(evidence, ExecutionWorkspaceKind::Cube, None).unwrap_err();
+        assert!(error.to_string().contains("symlink or shared hard link"), "{error:#}");
+        assert_eq!(fs::read_dir(unrelated).unwrap().count(), 0);
+    });
 }

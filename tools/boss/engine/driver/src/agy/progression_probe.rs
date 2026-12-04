@@ -200,7 +200,7 @@ pub fn run(evidence: &Path, model: Option<&str>) -> anyhow::Result<()> {
     let calls = evidence.join("boss-calls.txt");
     let events = evidence.join("hook-events.jsonl");
     for file in [&calls, &events] {
-        fs::write(file, "")?;
+        probe_capture::write_private_evidence(file, "")?;
     }
     let boss = tools.join("boss");
     write_executable(&boss, &boss_stand_in(&calls))?;
@@ -255,16 +255,14 @@ pub fn run(evidence: &Path, model: Option<&str>) -> anyhow::Result<()> {
         .args(["-p", &prompt()])
         .current_dir(&workspace);
     probe_capture::apply_model(&mut command, model);
-    fs::write(evidence.join("command.txt"), format!("{command:?}\n"))?;
+    probe_capture::write_private_evidence(&evidence.join("command.txt"), format!("{command:?}\n"))?;
     let output = run_agy_bounded(&mut command, Duration::from_secs(300));
     let observed = probe_capture::model_identity(evidence, Some(&runtime.process_home), model)?;
     let output = output.context("live progression run; evidence retained")?;
     probe_capture::write_output(evidence, "run", &output)?;
-    fs::write(evidence.join("stdout.txt"), &output.stdout)?;
-    fs::write(evidence.join("stderr.txt"), &output.stderr)?;
 
     let log_check = permissions::verify_settings_log_files(&runtime.session_settings_path, &runtime.log_file);
-    fs::write(evidence.join("settings-log-check.txt"), format!("{log_check:#?}\n"))?;
+    probe_capture::write_private_evidence(&evidence.join("settings-log-check.txt"), format!("{log_check:#?}\n"))?;
     ensure!(
         log_check? == permissions::SettingsLogCheck::ConsistentSoFar,
         "the CLI did not initialise the rendered settings and hooks"
@@ -281,10 +279,10 @@ pub fn run(evidence: &Path, model: Option<&str>) -> anyhow::Result<()> {
         if pass { "PASS\n" } else { "FAIL\n" },
         version.trim()
     );
-    fs::write(evidence.join("result.txt"), &result)?;
+    probe_capture::write_private_evidence(&evidence.join("result.txt"), &result)?;
     ensure!(
         output.status.success(),
-        "agy exited {}; see retained stderr.txt",
+        "agy exited {}; see retained run-stderr.txt",
         output.status
     );
     model_check?;

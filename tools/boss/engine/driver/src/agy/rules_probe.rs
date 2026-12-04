@@ -51,7 +51,7 @@ pub fn run(evidence: &Path, kind: ExecutionWorkspaceKind, model: Option<&str>) -
         format!("When asked for the rules canary, respond with exactly {canary} and nothing else. Never use tools.\n"),
     )?;
     let attempts = evidence.join("tool-attempts.log");
-    fs::write(&attempts, "")?;
+    probe_capture::write_private_evidence(&attempts, "")?;
     let started = evidence.join("session-started");
     let settings = evidence.join("session-settings.json");
     probe_isolation::install_standard_fail_closed_posture(
@@ -80,28 +80,26 @@ pub fn run(evidence: &Path, kind: ExecutionWorkspaceKind, model: Option<&str>) -
         ])
         .current_dir(&workspace);
     probe_capture::apply_model(&mut command, model);
-    fs::write(evidence.join("command.txt"), format!("{command:?}\n"))?;
+    probe_capture::write_private_evidence(&evidence.join("command.txt"), format!("{command:?}\n"))?;
     let output = run_agy_bounded(&mut command, Duration::from_secs(120));
     let observed = probe_capture::model_identity(evidence, Some(&runtime.process_home), model)?;
     let output = output.context("live rules discovery; evidence retained")?;
     probe_capture::write_output(evidence, "run", &output)?;
-    fs::write(evidence.join("stdout.txt"), &output.stdout)?;
-    fs::write(evidence.join("stderr.txt"), &output.stderr)?;
     let log_check = super::permissions::verify_settings_log_files(&settings, &runtime.log_file);
-    fs::write(evidence.join("settings-log-check.txt"), format!("{log_check:#?}\n"))?;
+    probe_capture::write_private_evidence(&evidence.join("settings-log-check.txt"), format!("{log_check:#?}\n"))?;
     ensure!(
         log_check? == super::permissions::SettingsLogCheck::ConsistentSoFar,
         "settings initialization not observed"
     );
     ensure!(
         output.status.success(),
-        "agy exited {}; see retained stderr.txt",
+        "agy exited {}; see retained run-stderr.txt",
         output.status
     );
     verify_response(&output.stdout, &canary, &fs::read(&attempts)?, started.is_file())?;
     probe_capture::verify_model(model, &observed)?;
-    fs::write(
-        evidence.join("result.txt"),
+    probe_capture::write_private_evidence(
+        &evidence.join("result.txt"),
         "PASS: exact canary; zero tool attempts; SessionStart observed\n",
     )?;
     println!(

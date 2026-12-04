@@ -294,8 +294,7 @@ Likely changed files:
 - `tools/boss/engine/driver/src/agy/progression_probe.rs`
 - `tools/boss/engine/driver/src/agy/quota.rs`
 - `tools/boss/engine/driver/src/agy/probe_capture.rs`
-- `tools/boss/docs/investigations/agy-claude-model-qualification.md` (new)
-- `tools/boss/docs/investigations/agy-claude-model-qualification-artifacts/*` (~8 new evidence files)
+- `tools/boss/docs/investigations/agy-claude-model-qualification.md` (new; redacted evidence embedded in the document)
 - `tools/boss/docs/designs/route-work-to-antigravity-s-claude-and-gpt-models-with-their-own-quota-and-accounting.md`
 
 Estimated size: ~17 files / ~1,100 changed lines

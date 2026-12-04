@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, ensure};
+use boss_engine_codex_hook_trust::sha256_hex_prefixed;
 use serde_json::json;
 
 use super::environment::{AGY_VERSION_TIMEOUT, AgyProcessEnvironment, run_agy_bounded};
@@ -62,19 +63,22 @@ pub(super) fn apply_model(command: &mut Command, model: Option<&str>) {
     }
 }
 
+pub(super) fn write_private_evidence(path: &Path, bytes: impl AsRef<[u8]>) -> anyhow::Result<()> {
+    home::check_private_entry(path.parent().context("evidence parent directory")?)?;
+    home::check_private_entry(path)?;
+    crate::initial_prompt::write_private(path, bytes.as_ref())
+}
+
 pub(super) fn write_output(evidence: &Path, name: &str, output: &Output) -> anyhow::Result<()> {
-    home::check_private_entry(evidence)?;
     for (suffix, bytes) in [("stdout.txt", &output.stdout), ("stderr.txt", &output.stderr)] {
         let path = evidence.join(format!("{name}-{suffix}"));
-        home::check_private_entry(&path)?;
-        crate::initial_prompt::write_private(
+        write_private_evidence(
             &path,
             boss_engine_live_status_redact::redact_text(&String::from_utf8_lossy(bytes)).as_bytes(),
         )?;
     }
     let path = evidence.join(format!("{name}-exit.txt"));
-    home::check_private_entry(&path)?;
-    crate::initial_prompt::write_private(&path, format!("{}\n", output.status).as_bytes())?;
+    write_private_evidence(&path, format!("{}\n", output.status))?;
     Ok(())
 }
 
@@ -91,20 +95,17 @@ pub(super) fn metadata(evidence: &Path, runtime: &AgyRuntimeState) -> anyhow::Re
     environment.apply_to_command(&mut version);
     let version = run_agy_bounded(version.arg("--version"), AGY_VERSION_TIMEOUT)?;
     write_output(evidence, "version", &version)?;
-    fs::write(evidence.join("version.txt"), &version.stdout)?;
-    ensure!(version.status.success(), "agy --version failed");
-    // Python is already required by the production permission adapter.
-    let digest = run_agy_bounded(
-        Command::new("python3")
-            .args([
-                "-c",
-                "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())",
-            ])
-            .arg(&runtime.agy_binary),
-        AGY_VERSION_TIMEOUT,
+    write_private_evidence(
+        &evidence.join("version.txt"),
+        boss_engine_live_status_redact::redact_text(&String::from_utf8_lossy(&version.stdout)),
     )?;
-    ensure!(digest.status.success(), "could not hash the agy binary");
-    fs::write(evidence.join("binary-sha256.txt"), digest.stdout)?;
+    ensure!(version.status.success(), "agy --version failed");
+    let binary = fs::read(&runtime.agy_binary).context("reading the agy binary for hashing")?;
+    let digest = sha256_hex_prefixed(&binary);
+    write_private_evidence(
+        &evidence.join("binary-sha256.txt"),
+        format!("{}\n", digest.strip_prefix("sha256:").context("SHA-256 prefix")?),
+    )?;
     let catalogue = if runtime.control_dir.join("models-stdout.txt").exists() {
         Ok(())
     } else {
@@ -120,8 +121,8 @@ pub(super) fn metadata(evidence: &Path, runtime: &AgyRuntimeState) -> anyhow::Re
     ] {
         let source = runtime.control_dir.join(name);
         if source.exists() {
-            fs::write(
-                evidence.join(name),
+            write_private_evidence(
+                &evidence.join(name),
                 boss_engine_live_status_redact::redact_text(&fs::read_to_string(source)?),
             )?;
         }
@@ -149,8 +150,8 @@ pub(super) fn model_identity(
     } else {
         "mismatched"
     };
-    fs::write(
-        evidence.join("model-selection.json"),
+    write_private_evidence(
+        &evidence.join("model-selection.json"),
         serde_json::to_vec_pretty(&json!({
             "requested": requested, "observed": observed, "status": status,
             "source": "native PLANNER_RESPONSE model fields; /usage can report no model turn",
@@ -182,10 +183,11 @@ fn collect_models(directory: &Path, evidence: &Path, models: &mut BTreeSet<Strin
             }
             // Quota containers are removed after reading; preserve native evidence too.
             let captures = evidence.join("observed-transcripts");
+            home::check_private_entry(&captures)?;
             fs::create_dir_all(&captures)?;
             let index = fs::read_dir(&captures)?.count();
-            fs::write(
-                captures.join(format!("{index}.jsonl")),
+            write_private_evidence(
+                &captures.join(format!("{index}.jsonl")),
                 boss_engine_live_status_redact::redact_text(&text),
             )?;
         }

@@ -61,6 +61,7 @@ if "--print" in args:
     print(json.dumps({"status": "SUCCESS", "num_turns": 0, "selected_flag": model}))
     sys.exit(0)
 
+print("refresh_token=syntheticsecret", file=sys.stderr)
 transcript = home / ".gemini/antigravity-cli/brain/cid/.system_generated/logs/transcript_full.jsonl"
 transcript.parent.mkdir(parents=True, exist_ok=True)
 transcript.write_text(
