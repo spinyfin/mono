@@ -447,8 +447,9 @@ async fn off_branch_divergence_does_not_prevent_resolution_or_rollback() {
 async fn bookmark_cleanup_failure_keeps_successful_resolutions() {
     let repo = Rebased::new(&[&[(LOCK, "branch\n")]], &[(LOCK, "upstream\n")]);
     let mut resolution = repo.resolve(Behaviour::Regenerate).await.unwrap();
-    let jj = Jj::locate(&repo.workspace).await.unwrap();
-    // The newly allocated temporary bookmark does not exist, so deletion fails.
+    let mut jj = Jj::locate(&repo.workspace).await.unwrap();
+    // Force cleanup to fail even on jj versions that accept deleting an absent bookmark.
+    jj.workspace = repo.workspace.join("missing-workspace");
     resolution.cleanup_warning = cleanup_bookmark(&jj).await;
     let warning = resolution.cleanup_warning.as_ref().unwrap();
     assert!(warning.contains(&jj.tip));
