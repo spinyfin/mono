@@ -27,6 +27,11 @@ fn main() {
         let module = file.file_stem().and_then(|s| s.to_str()).expect("flag file name");
         let body = std::fs::read_to_string(file).expect("read flag file");
         writeln!(generated, "pub mod {module} {{\n{body}}}").unwrap();
+        for line in body.lines() {
+            if let Some(name) = exported_constant(line) {
+                writeln!(generated, "pub use {module}::{name};").unwrap();
+            }
+        }
         let has = |item: &str| body.lines().any(|line| line.starts_with(item));
         if has("pub const SPEC:") {
             writeln!(flags, "    ({module}::RANK, {module}::SPEC),").unwrap();
@@ -54,4 +59,46 @@ fn main() {
     let dest = out_dir.join("generated_flags.rs");
     std::fs::write(&dest, generated).expect("write generated_flags.rs");
     println!("cargo:rustc-env=BOSS_FEATURE_FLAGS_GENERATED_RS={}", dest.display());
+}
+
+// Keep this grammar identical to the generated_flags genrule's sed expression.
+fn exported_constant(line: &str) -> Option<&str> {
+    let declaration = line.strip_prefix("pub const ")?;
+    let (name, ty) = declaration.split_once(": ")?;
+    let mut bytes = name.bytes();
+    if !bytes.next()?.is_ascii_uppercase()
+        || !bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return None;
+    }
+    (ty.starts_with("&str =") || ty.starts_with("u64 =")).then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exported_constant;
+
+    #[test]
+    fn exports_supported_names_and_types() {
+        assert_eq!(
+            exported_constant("pub const R9_ROUTING_FLAG: &str = \"r9\";"),
+            Some("R9_ROUTING_FLAG")
+        );
+        assert_eq!(exported_constant("pub const LIMIT_2: u64 = 2;"), Some("LIMIT_2"));
+    }
+
+    #[test]
+    fn skips_declarations_outside_the_genrule_grammar() {
+        for line in [
+            "pub const FOO:&str = \"foo\";",
+            "pub const _FOO: &str = \"foo\";",
+            "pub const 9FOO: &str = \"foo\";",
+            "pub const Foo: &str = \"foo\";",
+            "pub const FOO: u32 = 2;",
+            "pub const FOO",
+            " pub const FOO: u64 = 2;",
+        ] {
+            assert_eq!(exported_constant(line), None, "{line}");
+        }
+    }
 }

@@ -1,4 +1,5 @@
-use crate::{CODEX_REVIEW_SOL_AB_SPLIT_FLAG, CODEX_REVIEW_SOL_EXPERIMENT, EXPERIMENT_FLAG_CATEGORY, FeatureFlagSpec};
+use crate::QualificationSource;
+use crate::{ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentSpec, FeatureFlagSpec};
 
 pub const RANK: u32 = 415;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
@@ -18,3 +19,26 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
         capability_id: None,
     },
 )];
+
+/// Codex Light/Standard pre-merge leaf reviewers use Sol, at unchanged effort.
+pub const CODEX_REVIEW_SOL_EXPERIMENT: &str = "codex_review_sol";
+
+/// Splits [`CODEX_REVIEW_SOL_EXPERIMENT`] independently of delta re-review.
+pub const CODEX_REVIEW_SOL_AB_SPLIT_FLAG: &str = "codex_review_sol_ab_split";
+
+pub const EXPERIMENT_PRIORITY: u32 = 65;
+pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    key: CODEX_REVIEW_SOL_EXPERIMENT,
+    lane: None,
+    requires: &["review_batch_fanout"],
+    splits: true,
+    focus: ExperimentFocus {
+        guardrail: None,
+        qualification_source: QualificationSource::PrimaryStage,
+        primary_stage: "pre_merge_review",
+        // Review providers are independent of the family's author driver.
+        // Enrol every family; only eligible Codex members change model.
+        applicable_drivers: ApplicableDrivers::All,
+        run_predicate: None,
+    },
+};

@@ -19,7 +19,7 @@ misbehaving.
 
 ## Architecture
 
-There are three pieces. A **registry** (per-file flags plus a shrinking central list) is the single source of truth
+There are three pieces. A **registry** (per-file flags and experiments) is the single source of truth
 for which flags exist, their human-readable descriptions, their grouping
 category for the debug pane, and their defaults. A thread-safe **store**
 holds an in-memory map of overrides keyed by flag name, falling back
@@ -65,43 +65,49 @@ That is all. The build collects every file in `src/flags/` into `REGISTRY`
 under Cargo), so neither `lib.rs` nor `BUILD.bazel` names the flag and two
 PRs adding flags never conflict. The file name is the module name, so use
 the flag name. Each file is spliced into a module, so use `//` comments, not
-`//!`. `REGISTRY` is the per-file flags merged with the older central list
-by `RANK` (ties by name). Per-file ranks may share a value; two flags that
-pick the same rank sort by name. To appear after every remaining central
-flag, pick a rank above the last `LEGACY_REGISTRY` entry. Do not add to
-`LEGACY_REGISTRY` in `src/lib.rs`: it holds flags not yet moved to their own
-file, each with a written-out rank (210, 220, …), so moving one into its own
-file means copying that rank and never shifts the others. `registry_baseline_order_is_pinned`
-protects the existing order while allowing new entries.
+`//!`. `REGISTRY` sorts per-file flags by `RANK` (ties by name). Ranks may share
+values, so independent additions need no rank allocation or shared edits.
+`registry_baseline_order_is_pinned` protects existing order while allowing new entries.
+Public string key constants and `u64` treatment constants in entry files are
+re-exported automatically at the crate root; no central export list is needed.
 
 **Experiments and companion flags.** A `src/flags/` file may also declare,
 alongside or instead of `SPEC`:
 
 ```rust
-use crate::{ExperimentLane, ExperimentSpec, FeatureFlagSpec};
+use crate::{ApplicableDrivers, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec};
 
-pub const KEY: &str = "your_experiment";
+pub const YOUR_EXPERIMENT_EXPERIMENT: &str = "your_experiment";
+pub const YOUR_EXPERIMENT_AB_SPLIT_FLAG: &str = "your_experiment_ab_split";
 pub const EXPERIMENT_PRIORITY: u32 = 15; // lower wins a lane first
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
-    key: KEY,
+    key: YOUR_EXPERIMENT_EXPERIMENT,
     lane: Some(ExperimentLane::WorkerPrompt),
     requires: &[],
     splits: true,
-    primary_stage: "filed_work", // must name a pipeline stage; see usage-report
+    focus: ExperimentFocus {
+        primary_stage: "filed_work", // must name a pipeline stage; see usage-report
+        applicable_drivers: ApplicableDrivers::All,
+        run_predicate: None,
+    },
 };
 // Companion flags (e.g. the `_ab_split` flag), each with a rank.
 pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[/* ... */];
 ```
 
 The build collects them into `EXPERIMENT_REGISTRY` (ordered by priority, ties
-by key; central experiments have written-out priorities in `src/experiments.rs`) and
+by key) and
 `REGISTRY`. Lane precedence is the priority order, not file order.
 `primary_stage` must name a known pipeline stage; usage-report tests enforce this.
 
 Per-file modules are public under `boss_feature_flags::flags`. Declare constants
-such as `KEY` in the same file and import them downstream as
-`boss_feature_flags::flags::your_experiment::KEY`. No shared root export list
-needs editing; existing root exports remain available for compatibility.
+with entry-specific names such as `YOUR_EXPERIMENT_EXPERIMENT` and
+`YOUR_EXPERIMENT_AB_SPLIT_FLAG` in the same file. Exported string and treatment
+constant names must be unique across `src/flags/`, because they are automatically
+re-exported at the crate root. Import them downstream as
+`boss_feature_flags::YOUR_EXPERIMENT_EXPERIMENT` or through
+`boss_feature_flags::flags::your_experiment::YOUR_EXPERIMENT_EXPERIMENT`. No shared
+root export list needs editing; existing root exports remain available for compatibility.
 
 **2. Check it at the consumer site.** Anywhere the engine wants to
 gate optional behaviour:
@@ -150,7 +156,7 @@ A token-spend experiment is a change that half of PR families get and half
 do not, measured against each other and stopped in one click. It is built
 from the flags above rather than beside them:
 
-- **One registry entry.** `EXPERIMENT_REGISTRY` merges central and per-file declarations of each
+- **One registry entry.** `EXPERIMENT_REGISTRY` collects per-file declarations of each
   experiment's `key`, optional `lane`, the flags it `requires`, and whether it
   `splits`. Explicit priority determines lane order.
 - **Flags in the ordinary registry**, category `experiments`: `<key>` (default
