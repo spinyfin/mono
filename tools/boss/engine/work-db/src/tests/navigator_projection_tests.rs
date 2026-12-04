@@ -175,6 +175,33 @@ fn ask(db: &WorkDb, task: &str, execution: &str) {
 }
 
 #[test]
+fn requested_changes_need_attention_even_with_green_ci_and_a_mergeable_pr() {
+    let db = WorkDb::open(temp_db_path("navigator-requested-changes")).unwrap();
+    let product = make_revision_product(&db, "navigator-requested-changes");
+    let root = make_in_review_chore(&db, &product, PR);
+    reviewed_clean_pr(&db, &root);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET review_required_state = 'changes_requested' WHERE id = ?1",
+            [&root],
+        )
+        .unwrap();
+    let mut model = None;
+    step(&db, &product, &mut model);
+    assert_eq!(
+        db.get_task_runtime(&root).unwrap().dispatch_wait_reason.as_deref(),
+        Some("human_review")
+    );
+    assert_eq!(row(&model, &root).section, NavigatorSection::NeedsAttention);
+    assert!(
+        actions(&model, &root)
+            .iter()
+            .any(|(kind, _)| *kind == NavigatorHumanAction::Intervention)
+    );
+}
+
+#[test]
 fn a_family_moves_through_review_revision_question_and_merge_without_changing_rows() {
     let db = WorkDb::open(temp_db_path("navigator-family")).unwrap();
     let product = make_revision_product(&db, "navigator-family");
@@ -1037,7 +1064,7 @@ fn navigator_ready_shares_the_kanban_ready_predicate() {
 /// not: GitHub still reports CONFLICTING, so the card stays Backlog with
 /// `DeferredConflict` and no Review or Merge action.
 #[test]
-fn deferred_conflict_on_a_reviewed_clean_head_is_kanban_ready_and_navigator_backlog() {
+fn deferred_conflict_waits_in_backlog_until_a_human_decision_is_needed() {
     let db = WorkDb::open(temp_db_path("navigator-deferred-conflict-ready")).unwrap();
     let product = make_revision_product(&db, "navigator-deferred-conflict-ready");
     let review = in_review_named(
@@ -1127,17 +1154,31 @@ fn deferred_conflict_on_a_reviewed_clean_head_is_kanban_ready_and_navigator_back
                 Some("conflicting"),
                 "{id}"
             );
-            assert_eq!(row(&model, id).section, NavigatorSection::Backlog, "{id}");
-            assert_eq!(
-                waiting(&model, id),
-                NavigatorWait::DeferredConflict { blocker: None },
-                "{id}"
-            );
+            if human_review {
+                assert_eq!(row(&model, id).section, NavigatorSection::NeedsAttention, "{id}");
+                assert!(
+                    actions(&model, id)
+                        .iter()
+                        .any(|(kind, _)| *kind == NavigatorHumanAction::Intervention)
+                );
+            } else {
+                assert_eq!(row(&model, id).section, NavigatorSection::Backlog, "{id}");
+                assert_eq!(
+                    waiting(&model, id),
+                    NavigatorWait::DeferredConflict { blocker: None },
+                    "{id}"
+                );
+                assert!(
+                    actions(&model, id)
+                        .iter()
+                        .all(|(kind, _)| *kind != NavigatorHumanAction::Review)
+                );
+            }
             assert!(
                 actions(&model, id)
                     .iter()
                     .all(|(kind, _)| !matches!(kind, NavigatorHumanAction::Review | NavigatorHumanAction::Merge)),
-                "{id} must not offer Review or Merge while GitHub reports CONFLICTING"
+                "{id} cannot offer Merge while GitHub reports CONFLICTING"
             );
         }
     }
@@ -1199,7 +1240,7 @@ fn a_new_unreviewed_head_drops_ready_on_both_surfaces() {
     assert_eq!(card(&model, &root).ci_required_state.as_deref(), Some("success"));
     assert_eq!(card(&model, &root).pr_mergeable_state.as_deref(), Some("mergeable"));
     assert_eq!(card(&model, &root).ai_review_state.as_deref(), Some("not_reviewed"));
-    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::AiReview));
+    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::Pending));
     assert_eq!(row(&model, &root).section, NavigatorSection::Backlog);
 }
 
@@ -1284,10 +1325,10 @@ fn a_noop_skipped_head_after_a_clean_verdict_stays_ready_on_both_surfaces() {
 }
 
 /// Cycle-capped heads record a cycle-cap skip verdict on the chain root while
-/// the attention item lives on the producing revision child. Ready must admit
-/// them on both surfaces.
+/// the attention item lives on the producing revision child. The family must
+/// surface that human decision in Needs Attention.
 #[test]
-fn a_cycle_capped_head_stays_ready_on_both_surfaces() {
+fn a_cycle_capped_head_needs_attention_for_its_human_decision() {
     let db = WorkDb::open(temp_db_path("navigator-ready-cycle-cap")).unwrap();
     let product = make_revision_product(&db, "navigator-ready-cycle-cap");
     let root = in_review_named(&db, &product, "ready", PR);
@@ -1318,7 +1359,12 @@ fn a_cycle_capped_head_stays_ready_on_both_surfaces() {
         Some("review_not_required")
     );
     assert_eq!(card(&model, &root).review_section, Some(ReviewSection::Ready));
-    assert_eq!(row(&model, &root).section, NavigatorSection::Ready);
+    assert_eq!(row(&model, &root).section, NavigatorSection::NeedsAttention);
+    assert!(
+        actions(&model, &root)
+            .iter()
+            .any(|(kind, id)| *kind == NavigatorHumanAction::Intervention && id == &revision)
+    );
 }
 
 /// A fresh `gave_up` head is still recoverable by `pr_review_recovery`, so it
@@ -1367,7 +1413,7 @@ fn a_fresh_gave_up_head_drops_ready_on_both_surfaces() {
     let mut model = None;
     step(&db, &product, &mut model);
     assert_eq!(card(&model, &root).ai_review_state.as_deref(), Some("not_reviewed"));
-    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::AiReview));
+    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::Pending));
     assert_eq!(row(&model, &root).section, NavigatorSection::Backlog);
 }
 

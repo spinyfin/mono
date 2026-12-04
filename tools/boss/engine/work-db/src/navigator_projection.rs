@@ -381,6 +381,8 @@ fn project(
             _ => None,
         };
         let reason = wire_reason(&projection.placement.reason);
+        let label =
+            question_reason_label(family, &projection.actions, &reason).unwrap_or_else(|| reason_label(&reason));
         projections.insert(
             root_id.clone(),
             NavigatorProjection {
@@ -401,7 +403,7 @@ fn project(
                                 .collect(),
                         )
                         .default_detail(wire_detail(projection.placement.detail))
-                        .reason_label(reason_label(&reason))
+                        .reason_label(label)
                         .reason(reason)
                         .revisions(revision_summary(family))
                         .section(wire_section(projection.placement.section))
@@ -644,6 +646,7 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
 
 fn intervention_reason(reason: Option<&str>) -> Option<&'static str> {
     match reason? {
+        DISPATCH_WAIT_REASON_HUMAN_REVIEW => Some(DISPATCH_WAIT_REASON_HUMAN_REVIEW),
         DISPATCH_WAIT_REASON_DELIBERATE_PARK => Some(DISPATCH_WAIT_REASON_DELIBERATE_PARK),
         DISPATCH_WAIT_REASON_RECOVERY_ATTENTION => Some(DISPATCH_WAIT_REASON_RECOVERY_ATTENTION),
         DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED => Some(DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED),
@@ -1083,6 +1086,50 @@ fn wire_reason(reason: &nav::Reason) -> boss_protocol::NavigatorReason {
         },
         nav::Reason::Waiting(wait) => boss_protocol::NavigatorReason::Waiting { wait: wire_wait(wait) },
     }
+}
+
+/// Name the decision on the row itself; opening Attention uses the same
+/// action id to show the question, evidence and answer buttons.
+fn question_reason_label(
+    family: &FamilyCards<'_>,
+    actions: &[nav::Action],
+    reason: &boss_protocol::NavigatorReason,
+) -> Option<String> {
+    if matches!(
+        reason,
+        boss_protocol::NavigatorReason::Human {
+            action: boss_protocol::NavigatorHumanAction::Intervention
+        }
+    ) && actions.iter().any(|action| {
+        matches!(action,
+        nav::Action::Attention { attention_id, .. } if attention_id.ends_with(":human_review"))
+    }) {
+        return Some("Review decision".into());
+    }
+    if !matches!(
+        reason,
+        boss_protocol::NavigatorReason::Human {
+            action: boss_protocol::NavigatorHumanAction::Question
+        }
+    ) {
+        return None;
+    }
+    actions.iter().find_map(|action| {
+        let nav::Action::Attention {
+            task_id,
+            attention_id,
+            kind: nav::HumanAction::Question,
+        } = action
+        else {
+            return None;
+        };
+        std::iter::once(family.root)
+            .chain(family.revisions.iter().copied())
+            .find(|task| &task.id == task_id)
+            .and_then(|task| task.operator_question.as_ref())
+            .filter(|question| &question.id == attention_id)
+            .map(|question| question.text.clone())
+    })
 }
 
 fn reason_label(reason: &boss_protocol::NavigatorReason) -> String {

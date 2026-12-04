@@ -200,7 +200,8 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
          must say. Resolve it with `--disposition scope_disposition` and checkable evidence that cites\n\
          the PR, commit, or `file:line` named in that rationale. Unrelated checkable evidence is refused;\n\
          a real disagreement is a rejection. This is the resolution the finding asked for, not a rejection:\n\
-         it does not go to the repo owner. It is accepted only for a finding that lists that resolution;\n\
+         the repo owner must confirm the scope before you finish (the refusal gives the decision command).\n\
+         It is accepted only for a finding that lists that resolution;\n\
          a finding you dispute is still a rejection.\n\
          \n",
         origin.describe(),

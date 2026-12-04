@@ -1,10 +1,9 @@
 //! The decision raised for the repo owner when a revision worker rejects too
 //! many review findings, or a severe one.
 //!
-//! Only a rejection can need the owner. A `scope_disposition` row is the
-//! resolution a finding itself asked for ([`FindingDisposition::is_rejection`]
-//! is false): it is never counted, never marked `triggered_confirmation`, and
-//! never owed.
+//! Every scope disposition needs the owner's approval before the finding is
+//! resolved. Rejections need approval when they cross the severity or majority
+//! threshold. Both use the same durable question and answer path.
 //!
 //! A rejection is recorded without asking (see [`super::finding_dispositions`]).
 //! Two things make it need the owner: more than half of the revision's findings
@@ -35,6 +34,8 @@ pub(crate) const MIGRATION_ID: &str = "20261130_1900_finding_disposition_confirm
 /// resume the revision; the recorded answer in its brief says which was chosen.
 pub const CONFIRM_REJECTIONS: &str = "Confirm: the rejections stand";
 pub const OVERTURN_REJECTIONS: &str = "Overturn: fix the rejected findings";
+const CONFIRM_SCOPE: &str = "Confirm: accept the scope disposition";
+const REJECT_SCOPE: &str = "Reject: fix the finding in this PR";
 
 /// What the owner's answer is stored as on the rejections.
 pub const ANSWER_CONFIRMED: &str = "confirmed";
@@ -160,7 +161,16 @@ fn owed_rejections(conn: &Connection, work_item_id: &str) -> Result<(Vec<OwedRej
         .map(|task| {
             parse_revision_findings(&task.description)
                 .into_iter()
-                .map(|finding| (finding.id, finding.title))
+                .map(|finding| {
+                    let marker = format!("**Finding id:** `{}`", finding.id);
+                    let text = task
+                        .description
+                        .split("\n### [")
+                        .find(|section| section.lines().any(|line| line.trim() == marker))
+                        .map(|section| section.split("\n## ").next().unwrap_or(section).trim().to_owned())
+                        .unwrap_or(finding.title);
+                    (finding.id, text)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -174,8 +184,8 @@ pub(crate) fn is_confirmation_decision(question: &OperatorQuestion) -> bool {
         return false;
     };
     choices.len() == 2
-        && choices.iter().any(|c| c == CONFIRM_REJECTIONS)
-        && choices.iter().any(|c| c == OVERTURN_REJECTIONS)
+        && ((choices.iter().any(|c| c == CONFIRM_REJECTIONS) && choices.iter().any(|c| c == OVERTURN_REJECTIONS))
+            || (choices.iter().any(|c| c == CONFIRM_SCOPE) && choices.iter().any(|c| c == REJECT_SCOPE)))
 }
 
 fn format_owed_list(owed: &[OwedRejection], titles: &HashMap<String, String>) -> String {
@@ -201,6 +211,15 @@ fn format_owed_list(owed: &[OwedRejection], titles: &HashMap<String, String>) ->
 
 fn decision_explanation(owed: &[OwedRejection], titles: &HashMap<String, String>) -> String {
     let list = format_owed_list(owed, titles);
+    if owed.iter().any(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION) {
+        return format!(
+            "Context:\nThe revision proposes leaving review findings out of this PR. Check the finding and evidence before deciding.\n\
+             {CONFIRM_SCOPE}: accept the recorded dispositions and resume the revision to complete the PR.\n\
+             {REJECT_SCOPE}: resume the revision to fix these findings in this PR.\n\
+             Recommendation:\nConfirm if the evidence justifies the scope; reject if the finding must be fixed here.\n\
+             Details:\n{list}"
+        );
+    }
     format!(
         "Context:\nThis revision rejected review findings as wrong, with evidence, and the repo owner \
          has to confirm that. The rejections are listed under Details.\n\
@@ -213,11 +232,29 @@ fn decision_explanation(owed: &[OwedRejection], titles: &HashMap<String, String>
 
 /// Build the engine-owned confirm/overturn decision covering `owed`.
 fn build_decision_question(owed: &[OwedRejection], titles: &HashMap<String, String>) -> OperatorQuestion {
+    let scope = owed.iter().any(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION);
+    let text = if scope {
+        let first = owed
+            .iter()
+            .find(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
+            .unwrap_or(&owed[0]);
+        let rest = if owed.len() > 1 {
+            format!(" and {} more", owed.len() - 1)
+        } else {
+            String::new()
+        };
+        format!(
+            "Accept leaving finding {} ({}){rest} out of this PR?",
+            first.finding_id, first.severity
+        )
+    } else {
+        "Confirm that these review findings were wrongly raised?".into()
+    };
     OperatorQuestion {
-        text: "Confirm that these review findings were wrongly raised?".into(),
+        text,
         answer_type: OperatorAnswerType::multiple_choice(vec![
-            OperatorChoiceOption::resume(CONFIRM_REJECTIONS),
-            OperatorChoiceOption::resume(OVERTURN_REJECTIONS),
+            OperatorChoiceOption::resume(if scope { CONFIRM_SCOPE } else { CONFIRM_REJECTIONS }),
+            OperatorChoiceOption::resume(if scope { REJECT_SCOPE } else { OVERTURN_REJECTIONS }),
         ]),
         explanation: decision_explanation(owed, titles),
     }
@@ -233,9 +270,6 @@ pub(crate) fn refuse_unconfirmed_finish(
     outcome: RunDoneOutcome,
     question: Option<&OperatorQuestion>,
 ) -> Result<Option<String>> {
-    if outcome == RunDoneOutcome::Blocked && question.is_some_and(is_confirmation_decision) {
-        return Ok(None);
-    }
     let Some(execution) = query_execution(conn, execution_id)? else {
         return Ok(None);
     };
@@ -247,6 +281,21 @@ pub(crate) fn refuse_unconfirmed_finish(
         return Ok(None);
     }
     let explanation = decision_explanation(&owed, &titles);
+    let decision = build_decision_question(&owed, &titles);
+    let scope = owed.iter().any(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION);
+    let confirm = if scope { CONFIRM_SCOPE } else { CONFIRM_REJECTIONS };
+    let reject = if scope { REJECT_SCOPE } else { OVERTURN_REJECTIONS };
+    let question_text = decision.text;
+    if outcome == RunDoneOutcome::Blocked
+        && question.is_some_and(|question| {
+            let OperatorAnswerType::MultipleChoice { choices, .. } = &question.answer_type else {
+                return false;
+            };
+            choices.len() == 2 && choices.iter().any(|c| c == confirm) && choices.iter().any(|c| c == reject)
+        })
+    {
+        return Ok(None);
+    }
     let lead = match (outcome, question) {
         (RunDoneOutcome::Blocked, Some(_)) => {
             "the blocked question's choices do not match the required confirm/overturn decision \
@@ -254,13 +303,13 @@ pub(crate) fn refuse_unconfirmed_finish(
              answer is recorded). Submit the exact decision instead"
         }
         (RunDoneOutcome::Blocked, None) => {
-            "you rejected review findings that need the repo owner to confirm or overturn them \
-             (more than half of this revision's findings, or a critical or high one), so this run \
+            "you recorded finding dispositions that need the repo owner to confirm or reject them \
+             (a scope disposition, a critical or high rejection, or a majority of findings rejected), so this run \
              cannot declare `blocked` without raising that decision"
         }
         _ => {
-            "you rejected review findings that need the repo owner to confirm or overturn them \
-             (more than half of this revision's findings, or a critical or high one), so this run \
+            "you recorded finding dispositions that need the repo owner to confirm or reject them \
+             (a scope disposition, a critical or high rejection, or a majority of findings rejected), so this run \
              cannot finish yet. Declare it blocked with the decision instead"
         }
     };
@@ -268,8 +317,8 @@ pub(crate) fn refuse_unconfirmed_finish(
         "{lead} — write the explanation to a file first:\n\n\
          {explanation}\n\n\
          \"$BOSS_BIN\" propose done --outcome blocked --summary \"<what you finished>\" \
-         --question \"Confirm that these review findings were wrongly raised?\" \
-         --answer-type multiple-choice --choices \"{CONFIRM_REJECTIONS}\" \"{OVERTURN_REJECTIONS}\" \
+         --question \"{question_text}\" \
+         --answer-type multiple-choice --choices \"{confirm}\" \"{reject}\" \
          --dispositions resume resume --explanation-file <that file>"
     )))
 }
@@ -358,17 +407,32 @@ pub(crate) fn raise_engine_decision_in_tx(
     let Some(task) = query_task(tx, &execution.work_item_id)? else {
         return Ok(None);
     };
+    let recovering_scope =
+        task.status == TaskStatus::InReview && owed.iter().any(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION);
     if task.deleted_at.is_some()
-        || !(matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
+        || !(recovering_scope
+            || matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
             || (task.status == TaskStatus::Blocked
                 && task.blocked_reason.as_deref() == Some("awaiting_operator_answer")))
     {
         return Ok(None);
     }
+    let question = build_decision_question(&owed, &titles);
+    // A historical completed revision must park before insertion: the
+    // ordinary question writer deliberately refuses in-review items.
+    if recovering_scope {
+        crate::task_status_audit::execute(
+            tx,
+            "finding_confirmation",
+            "engine",
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer',
+             autostart = 0, last_status_actor = 'engine', blocked_detail = ?3, updated_at = ?2 WHERE id = ?1",
+            params![execution.work_item_id, now_string(), question.text],
+        )?;
+    }
     // Withdraw any stale open question on this item so the one-open-per-item
     // index never blocks raising the required confirmation decision.
     super::pr_flow::withdraw_questions(tx, &execution.work_item_id, "superseded_by_finding_confirmation")?;
-    let question = build_decision_question(&owed, &titles);
     let super::pr_flow::QuestionInsertOutcome::Opened(question_id) =
         super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, &question, question_worker, None)?
     else {
@@ -388,7 +452,7 @@ pub(crate) fn raise_engine_decision_in_tx(
         "UPDATE tasks
          SET status = 'blocked', blocked_reason = 'awaiting_operator_answer',
              blocked_detail = ?2, autostart = 0, last_status_actor = 'engine', updated_at = ?3
-         WHERE id = ?1 AND deleted_at IS NULL AND status IN ('active', 'todo')",
+         WHERE id = ?1 AND deleted_at IS NULL AND status IN ('active', 'todo', 'in_review')",
         params![execution.work_item_id, question.text.as_str(), now_string()],
     )?;
     Ok(Some(question))
@@ -398,8 +462,8 @@ pub(crate) fn raise_engine_decision_in_tx(
 /// other question matches nothing.
 pub(crate) fn record_answer(tx: &Connection, question_id: &str, choice: &str, now: &str) -> Result<()> {
     let answer = match choice {
-        CONFIRM_REJECTIONS => ANSWER_CONFIRMED,
-        OVERTURN_REJECTIONS => ANSWER_OVERTURNED,
+        CONFIRM_REJECTIONS | CONFIRM_SCOPE => ANSWER_CONFIRMED,
+        OVERTURN_REJECTIONS | REJECT_SCOPE => ANSWER_OVERTURNED,
         _ => return Ok(()),
     };
     tx.execute(
@@ -577,24 +641,110 @@ mod tests {
     }
 
     #[test]
-    fn high_deferred_scope_finding_that_asks_for_a_disposition_is_resolved_without_the_owner() {
-        let (db, revision_id, execution_id, _) = fixture_for_review("resolved", &high_deferred_scope(true));
-        dispose(
-            &db,
-            &revision_id,
-            &execution_id,
-            "C1",
-            FindingDisposition::ScopeDisposition,
-        )
-        .expect("the finding asked for this resolution");
+    fn scope_disposition_requires_owner_confirmation() {
+        for choice in [CONFIRM_SCOPE, REJECT_SCOPE] {
+            let mut review = high_deferred_scope(true);
+            review.findings[0].severity = ReviewFindingSeverity::Medium;
+            let (db, revision_id, execution_id, _) = fixture_for_review("scope-owner", &review);
+            dispose(
+                &db,
+                &revision_id,
+                &execution_id,
+                "C1",
+                FindingDisposition::ScopeDisposition,
+            )
+            .unwrap();
+            assert_eq!(triggered(&db, &revision_id), vec![("C1".into(), true)]);
+            let refusal = run_done(&db, &revision_id, &execution_id, RunDoneOutcome::Delivered, None)
+                .expect_err("scope decisions cannot bypass the owner");
+            assert!(
+                refusal.contains(CONFIRM_SCOPE) && refusal.contains(REJECT_SCOPE),
+                "{refusal}"
+            );
 
-        assert_eq!(
-            triggered(&db, &revision_id),
-            vec![("C1".into(), false)],
-            "a requested resolution is not a rejection, even on a high finding"
-        );
-        run_done(&db, &revision_id, &execution_id, RunDoneOutcome::Delivered, None)
-            .expect("`delivered` is accepted with no owner question");
+            let wrong_question = run_done_with_key(
+                &db,
+                &revision_id,
+                &execution_id,
+                RunDoneOutcome::Blocked,
+                Some(decision()),
+                "scope-wrong-question",
+            )
+            .expect_err("scope confirmation must ask about scope, not claim the finding is wrong");
+            assert!(wrong_question.contains(CONFIRM_SCOPE), "{wrong_question}");
+
+            // Reproduce rows left by an older engine: review finished, scope
+            // recorded without a confirmation, no question or attention.
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE pr_review_finding_dispositions SET triggered_confirmation = 0",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                [&execution_id],
+            )
+            .unwrap();
+            conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision_id])
+                .unwrap();
+            drop(conn);
+            db.reconcile_stale_attention_signals().unwrap();
+            db.reconcile_stale_attention_signals().unwrap();
+            let questions = db.list_operator_questions(&revision_id).unwrap();
+            assert_eq!(questions.len(), 1, "reconciliation is idempotent");
+            let question = &questions[0].question;
+            assert!(question.text.contains("C1 (medium)"), "{}", question.text);
+            assert!(question.explanation.contains("Evidence:"));
+            assert!(question.explanation.contains(&review.findings[0].detail));
+            let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+            let tree = db.get_work_tree(&task.product_id).unwrap();
+            let root = tree
+                .chores
+                .iter()
+                .find(|t| Some(&t.id) == task.parent_task_id.as_ref())
+                .unwrap();
+            assert_eq!(
+                root.navigator.as_ref().unwrap().root.as_ref().unwrap().section,
+                boss_protocol::NavigatorSection::NeedsAttention
+            );
+            assert_eq!(
+                root.navigator.as_ref().unwrap().root.as_ref().unwrap().reason_label,
+                question.text
+            );
+            assert_ne!(root.review_section, Some(boss_protocol::ReviewSection::AiReview));
+
+            db.answer_operator_question(&question.id, OperatorAnswer::MultipleChoice { value: choice.into() })
+                .unwrap();
+            let row = &db.list_finding_dispositions_for_work_item(&revision_id).unwrap()[0];
+            assert_eq!(
+                row.owner_answer.as_deref(),
+                Some(if choice == CONFIRM_SCOPE {
+                    ANSWER_CONFIRMED
+                } else {
+                    ANSWER_OVERTURNED
+                })
+            );
+            let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+            assert_eq!(
+                task.status,
+                TaskStatus::Todo,
+                "both answers resume the revision with the recorded decision"
+            );
+            assert!(task.description.contains(choice));
+            let tree = db.get_work_tree(&task.product_id).unwrap();
+            let root = tree
+                .chores
+                .iter()
+                .find(|t| Some(&t.id) == task.parent_task_id.as_ref())
+                .unwrap();
+            assert_ne!(
+                root.navigator.as_ref().unwrap().root.as_ref().unwrap().section,
+                boss_protocol::NavigatorSection::NeedsAttention
+            );
+            db.reconcile_stale_attention_signals().unwrap();
+            assert_eq!(db.list_operator_questions(&revision_id).unwrap().len(), 1);
+        }
     }
 
     #[test]

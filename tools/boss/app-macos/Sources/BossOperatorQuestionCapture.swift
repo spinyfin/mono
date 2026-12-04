@@ -28,17 +28,24 @@ enum BossOperatorQuestionCapture {
             runSummary: "Connection recovery needs a delivery decision."
         )
         let choiceQuestion = OperatorQuestionPresentation(
-            questionID: "capture-choice-question",
-            text: "Which rollout should I use for the new scheduler?",
+            questionID: "capture-scope-question",
+            text: "Accept leaving finding C2 (medium) out of this PR?",
             explanation: """
             Context:
-            The brief allows several ways to switch to the new scheduler, and they differ in how much risk you take on and how long the switch takes.
+            The revision proposes leaving review findings out of this PR. Check the finding and evidence before deciding.
+            Confirm: accept the scope disposition: accept the recorded dispositions and resume the revision to complete the PR.
+            Reject: fix the finding in this PR: resume the revision to fix these findings in this PR.
             Recommendation:
-            I recommend “Behind a flag” because you can turn it off without a release.
+            Confirm if the evidence justifies the scope; reject if the finding must be fixed here.
+            Details:
+            C2 [medium] Missing empty-input coverage
+            Add a test for the empty-input branch in src/parser.rs.
+            Disposition: scope_disposition
+            Evidence: The parser changes are handled separately in mono#4200, src/parser.rs:42.
             """,
-            askedAt: "2026-10-14T12:00:00Z", answerInFlight: false, errorMessage: nil,
-            runSummary: "The rollout strategy needs a decision.",
-            choices: ["Gradual, one product at a time", "All at once", "Behind a flag"]
+            askedAt: "2026-12-03T12:00:00Z", answerInFlight: false, errorMessage: nil,
+            runSummary: "A scope disposition needs confirmation.",
+            choices: ["Confirm: accept the scope disposition", "Reject: fix the finding in this PR"]
         )
         // A split-vs-bypass question as it was asked before the engine named its
         // options: stored without option names, so it keeps Yes / No.
@@ -94,7 +101,7 @@ enum BossOperatorQuestionCapture {
             }
             VStack(alignment: .leading) {
                 Text("Why? — details expanded").font(.headline)
-                OperatorQuestionDetailPopover(question: question, detailsExpanded: true)
+                OperatorQuestionDetailPopover(question: choiceQuestion, detailsExpanded: true)
             }
         }
         .padding(24)

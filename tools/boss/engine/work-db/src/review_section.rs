@@ -40,13 +40,9 @@ use super::{
 ///    Ready/In Revision/AI Review/Pending card.
 /// 2. **In Revision** — a revision is running or queued on the PR
 ///    (`has_in_progress_revision`, the orange "in revision" badge).
-/// 3. **AI Review** — an AI review is queued or running, a review is still
-///    due for the current head (`not_reviewed`), or it reported findings that
-///    no revision has started on yet (a started revision would have matched
-///    rule 2). `review_not_required` (no-op skip, cycle cap, exhausted
-///    `gave_up`, no review scheduled, or a findings revision that delivered
-///    without moving the head) is not AI Review: nothing automatic will
-///    review that head.
+/// 3. **AI Review** — an AI review is queued or running. Completed
+///    findings and an unreviewed head do not imply a live review. Human
+///    disposition decisions use operator questions and Needs Attention.
 /// 4. **Ready** — `ready_for_review`, the engine-computed flag, or a
 ///    conflicting PR (`pr_mergeable_state == "conflicting"`) that is otherwise
 ///    ready (open PR in review, no block, no in-progress revision, required CI
@@ -65,8 +61,9 @@ use super::{
 /// facts clear, the PR cannot merge, and the failure is the more
 /// important thing to see. In Revision outranks AI Review because a card with
 /// a revision running is not waiting on the reviewer, and AI Review outranks
-/// Ready because a clean-CI PR with a review still in flight, or with a
-/// review still due for the current head, is not yet safe to merge —
+/// Ready because a clean-CI PR with a review still in flight is not yet
+/// safe to merge. Completed findings and unreviewed heads stay Pending until
+/// remediation or review admission progresses —
 /// `ready_for_review` deliberately knows nothing about the AI review, so the
 /// ordering here is what keeps such a card out of Ready.
 ///
@@ -105,14 +102,15 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
     }
     if matches!(
         task.ai_review_state.as_deref(),
-        Some(
-            AI_REVIEW_STATE_REVIEWING
-                | AI_REVIEW_STATE_REVIEW_QUEUED
-                | AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS
-                | AI_REVIEW_STATE_NOT_REVIEWED
-        )
+        Some(AI_REVIEW_STATE_REVIEWING | AI_REVIEW_STATE_REVIEW_QUEUED)
     ) {
         return Some(ReviewSection::AiReview);
+    }
+    if matches!(
+        task.ai_review_state.as_deref(),
+        Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS | AI_REVIEW_STATE_NOT_REVIEWED)
+    ) {
+        return Some(ReviewSection::Pending);
     }
     if task.ready_for_review || is_conflicting_ready(task) {
         return Some(ReviewSection::Ready);
@@ -249,11 +247,13 @@ mod tests {
     }
 
     #[test]
-    fn not_reviewed_head_is_ai_review_not_ready() {
-        assert_eq!(
-            classify_review_section(&with_ai_state(ready_card(), "not_reviewed")),
-            Some(ReviewSection::AiReview)
-        );
+    fn idle_review_states_are_pending_not_ai_review_or_ready() {
+        for state in ["not_reviewed", "reviewed_with_findings"] {
+            assert_eq!(
+                classify_review_section(&with_ai_state(ready_card(), state)),
+                Some(ReviewSection::Pending)
+            );
+        }
     }
 
     #[test]
@@ -265,8 +265,8 @@ mod tests {
     }
 
     #[test]
-    fn ai_review_queued_running_findings_or_unreviewed_head_is_ai_review() {
-        for state in ["reviewing", "review_queued", "reviewed_with_findings", "not_reviewed"] {
+    fn ai_review_queued_or_running_is_ai_review() {
+        for state in ["reviewing", "review_queued"] {
             assert_eq!(
                 classify_review_section(&with_ai_state(ready_card(), state)),
                 Some(ReviewSection::AiReview),
@@ -571,11 +571,11 @@ mod tests {
     }
 
     #[test]
-    fn not_reviewed_outranks_pending_ci() {
+    fn unreviewed_head_without_a_queued_review_is_pending() {
         let mut t = with_ai_state(ready_card(), "not_reviewed");
         t.ci_required_state = Some("in_progress".to_owned());
         t.ready_for_review = false;
-        assert_eq!(classify_review_section(&t), Some(ReviewSection::AiReview));
+        assert_eq!(classify_review_section(&t), Some(ReviewSection::Pending));
     }
 
     // ── cards that are not in the Review column ─────────────────────────────

@@ -244,6 +244,7 @@ impl WorkDb {
     pub fn reconcile_stale_attention_signals(&self) -> Result<AttentionReconcileOutcome> {
         let now = now_string();
         let mut outcome = AttentionReconcileOutcome::default();
+        super::finding_decision_reconcile::reconcile(self)?;
         for lifecycle in automatically_cleared() {
             let resolved = {
                 let conn = self.connect()?;
