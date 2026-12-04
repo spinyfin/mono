@@ -324,9 +324,12 @@ fn kiro_rules_are_attested_by_shared_setup_after_spawn_planning() {
     }
     let fake_binary = temp.path().join("kiro-cli");
     std::fs::write(&fake_binary, "#!/bin/sh\nexit 0\n").unwrap();
+    let fake_boss_event = temp.path().join("boss-event");
+    std::fs::write(&fake_boss_event, "#!/bin/sh\ncat >/dev/null\nexit 0\n").unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fake_binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&fake_boss_event, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let mut restore = RestoreEnv(Vec::new());
     for (key, value) in [
@@ -343,9 +346,13 @@ fn kiro_rules_are_attested_by_shared_setup_after_spawn_planning() {
     }
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
+    let data_dir = temp.path().join("boss-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
     let input = WorkerSetupInput {
         run_id: "kiro-shared-rules".into(),
         workspace_path: workspace.clone(),
+        events_socket_path: data_dir.join("events.sock"),
+        boss_event_path: fake_boss_event,
         ..sample_input()
     };
     let driver = KiroDriver::default();

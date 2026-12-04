@@ -34,7 +34,7 @@ use crate::{
     WorkerErrorClass, WorkerKind, initial_prompt, render_env_directive,
 };
 
-struct KiroEnvGuard {
+pub(super) struct KiroEnvGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
@@ -384,19 +384,50 @@ if __name__ == "__main__":
     sys.exit(main())
 "#;
 
-struct KiroTestFixture {
-    _temp: TempDir,
+pub(super) struct KiroTestFixture {
+    pub(super) _temp: TempDir,
     _env: KiroEnvGuard,
-    workspace: PathBuf,
-    auth_dir: PathBuf,
+    pub(super) workspace: PathBuf,
+    pub(super) auth_dir: PathBuf,
 }
 
+const STANDIN_BOSS_EVENT_PY: &str = r#"#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+
+raw = sys.stdin.read()
+obj = json.loads(raw) if raw.strip() else {}
+if isinstance(obj, dict) and os.environ.get("BOSS_RUN_ID"):
+    obj.setdefault("_boss_run_id", os.environ["BOSS_RUN_ID"])
+line = (json.dumps(obj) + "\n").encode("utf-8")
+
+log_file = os.environ.get("BOSS_TEST_EVENT_LOG", "").strip()
+if log_file:
+    with Path(log_file).open("ab") as fh:
+        fh.write(line)
+
+sock_path = os.environ.get("BOSS_EVENTS_SOCKET", "").strip()
+if sock_path and os.path.exists(sock_path):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5.0)
+        s.connect(sock_path)
+        s.sendall(line)
+sys.exit(0)
+"#;
+
 impl KiroTestFixture {
-    fn new(fake_mode: Option<&str>, create_auth_db: bool) -> Self {
+    pub(super) fn new(fake_mode: Option<&str>, create_auth_db: bool) -> Self {
         Self::with_bin_override(fake_mode, create_auth_db, None)
     }
 
-    fn with_bin_override(fake_mode: Option<&str>, create_auth_db: bool, kiro_bin_override: Option<&str>) -> Self {
+    pub(super) fn with_bin_override(
+        fake_mode: Option<&str>,
+        create_auth_db: bool,
+        kiro_bin_override: Option<&str>,
+    ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let host_home = temp.path().join("host-home");
         let workspace = temp.path().join("workspace");
@@ -422,6 +453,10 @@ impl KiroTestFixture {
         fs::write(&kiro_bin, rendered_standin).unwrap();
         fs::set_permissions(&kiro_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
+        let boss_event_bin = bin_dir.join("boss-event");
+        fs::write(&boss_event_bin, STANDIN_BOSS_EVENT_PY).unwrap();
+        fs::set_permissions(&boss_event_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
         let configured_bin = kiro_bin_override.unwrap_or_else(|| kiro_bin.to_str().unwrap());
         let env = KiroEnvGuard::new(&[
             ("HOME", Some(host_home.to_str().unwrap())),
@@ -440,7 +475,7 @@ impl KiroTestFixture {
         }
     }
 
-    fn permission_input(&self, run_id: &str, worker_kind: WorkerKind, is_remote: bool) -> PermissionInput {
+    pub(super) fn permission_input(&self, run_id: &str, worker_kind: WorkerKind, is_remote: bool) -> PermissionInput {
         PermissionInput::builder()
             .worker_kind(worker_kind)
             .workspace_path(self.workspace.clone())
@@ -749,6 +784,15 @@ async fn all_eighteen_capabilities_are_denied_and_restricted_worker_kinds_preser
             .unwrap();
         let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
 
+        // Before write_permission_config, all 18 capabilities are denied with tools=[].
+        let pre_profile_raw = fs::read_to_string(runtime.kiro_home.join("agents/boss-worker.json")).unwrap();
+        let pre_parsed =
+            parse_and_validate_agent_profile(&pre_profile_raw, Some(&runtime.control_dir.join("kiro-hook.py")))
+                .unwrap();
+        assert_eq!(pre_parsed.permissions.rules.len(), 18);
+        assert!(pre_parsed.permissions.rules.iter().all(|r| r.effect == "deny"));
+        assert!(pre_parsed.tools.is_empty());
+
         driver
             .write_permission_config(&fx.permission_input(&run_id, kind, false), fx._temp.path())
             .await
@@ -775,11 +819,32 @@ async fn all_eighteen_capabilities_are_denied_and_restricted_worker_kinds_preser
         let profile_raw = fs::read_to_string(runtime.kiro_home.join("agents/boss-worker.json")).unwrap();
         let parsed =
             parse_and_validate_agent_profile(&profile_raw, Some(&runtime.control_dir.join("kiro-hook.py"))).unwrap();
-        assert_eq!(parsed.permissions.rules.len(), 18);
-        assert!(parsed.tools.is_empty());
+        assert_eq!(parsed.permissions.rules.len(), 15);
+        assert_eq!(
+            parsed
+                .permissions
+                .rules
+                .iter()
+                .filter(|r| r.effect == "ask")
+                .map(|r| r.capability.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fs_read", "fs_write", "shell"]
+        );
+        assert_eq!(
+            parsed.permissions.rules.iter().filter(|r| r.effect == "deny").count(),
+            12
+        );
+        assert_eq!(parsed.tools.len(), 9);
+        assert_eq!(parsed.excluded_tools.len(), 8);
         assert!(!parsed.include_mcp_json);
         assert!(!parsed.include_powers);
         assert!(parsed.hooks.iter().all(|h| h.timeout > 0));
+        assert!(
+            parsed
+                .hooks
+                .iter()
+                .any(|h| h.trigger == "PermissionRequest" && h.name == "boss-PermissionRequest" && h.timeout == 30)
+        );
 
         // Credential isolation check: process_home bridges ONLY Library/Application Support/kiro-cli
         // as a symlink, and KIRO_HOME contains zero credential files.

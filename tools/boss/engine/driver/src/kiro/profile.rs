@@ -1,10 +1,22 @@
 //! Kiro agent profile (`agents/boss-worker.json`) and CLI settings (`settings/cli.json`)
 //! rendering and strict validation.
 //!
-//! Every capability in Kiro 3.8.1's eighteen-capability vocabulary is rendered
-//! with `effect: "deny"`, `tools` is empty, MCP and Powers are disabled, and
-//! every lifecycle hook carries `timeout` on the hook object itself. Any hook
-//! able to allow early (`PreToolUse` emitting an allow decision) is refused.
+//! Two profile postures are rendered and validated:
+//! 1. **Unconfigured provisioning posture** ([`render_agent_profile`], written by
+//!    `provision_workspace` before `write_permission_config`): all eighteen Kiro
+//!    3.8.1 capabilities set `effect: "deny"`, `tools: []`, `excludedTools`
+//!    omitted, MCP and Powers disabled, and the four lifecycle hooks installed.
+//! 2. **Mediated approval posture** ([`render_mediated_agent_profile`], written by
+//!    `write_permission_config`): the fifteen concrete leaf capabilities are
+//!    listed explicitly — `effect: "ask"` on the three qualified capabilities
+//!    (`fs_read`, `fs_write`, `shell`) and `effect: "deny"` on the remaining
+//!    twelve concrete capabilities — because KAS 0.66.145 compiles umbrella
+//!    meta-capabilities (`all`, `builtin`, `filesystem`) to Cedar `forbid`
+//!    statements that override `ask`. Only the nine qualified tools are exposed,
+//!    interactive background process and context-disclosure helpers are excluded,
+//!    `boss-PermissionRequest` mediates every `ask` capability with a 30 s hook
+//!    timeout, and any `PreToolUse` hook able to allow early is refused as a
+//!    configuration integrity mismatch.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -22,8 +34,20 @@ pub const AGENT_PROFILE_NAME: &str = "boss-worker";
 /// Default qualified model used in the base profile before spawn-time `--model` selection.
 pub const DEFAULT_PROFILE_MODEL: &str = "claude-sonnet-5.5";
 
-/// Hook timeout (seconds) placed on the top-level hook object (never inside `action`).
+/// Hook timeout (seconds) placed on top-level lifecycle / `PostToolUse` hook objects.
 pub const KIRO_LIFECYCLE_HOOK_TIMEOUT_SECS: u64 = 15;
+
+/// Fixed `PermissionRequest` hook timeout (seconds) recorded from two-session
+/// concurrent qualification (`35`–`119` ms end-to-end turnaround, plus headroom
+/// above `boss-event`'s 12 s socket connect-retry budget).
+pub const KIRO_PERMISSION_HOOK_TIMEOUT_SECS: u64 = 30;
+
+/// Fixed unanswered-approval deadline (seconds) after which an unresolved
+/// `pending_interaction` (`tool_approval`) is treated as a permission-relay
+/// failure. Strictly exceeds [`KIRO_PERMISSION_HOOK_TIMEOUT_SECS`].
+pub const KIRO_UNANSWERED_APPROVAL_DEADLINE_SECS: u64 = 45;
+
+const _: () = assert!(KIRO_UNANSWERED_APPROVAL_DEADLINE_SECS > KIRO_PERMISSION_HOOK_TIMEOUT_SECS);
 
 /// Verified `<KIRO_HOME>/settings/cli.json` content that disables background auto-updates.
 pub const CLI_SETTINGS_JSON: &str = "{\n  \"app.disableAutoupdates\": true\n}\n";
@@ -50,7 +74,54 @@ pub const ALL_KIRO_CAPABILITIES: [&str; 18] = [
     "sandbox_network",
 ];
 
-/// Lifecycle events wired on the Kiro worker profile in this launch seam.
+/// Aggregate Cedar meta-capabilities in KAS 0.66.145 (`isMetaCapability == true`).
+pub const UMBRELLA_KIRO_CAPABILITIES: [&str; 3] = ["all", "builtin", "filesystem"];
+
+/// Concrete leaf capabilities qualified on CLI 3.8.1 / KAS 0.66.145 (`effect: "ask"`).
+pub const QUALIFIED_KIRO_CAPABILITIES: [&str; 3] = ["fs_read", "fs_write", "shell"];
+
+/// Concrete leaf capabilities kept unconditionally `effect: "deny"` in v1.
+pub const DENIED_LEAF_KIRO_CAPABILITIES: [&str; 12] = [
+    "web_fetch",
+    "web_search",
+    "mcp",
+    "subagent",
+    "skill",
+    "power",
+    "context",
+    "diagnostics",
+    "workflow",
+    "sessions",
+    "code_review",
+    "sandbox_network",
+];
+
+/// Exact 9 tools qualified across `fs_read` (4), `fs_write` (4), and `shell` (1).
+pub const QUALIFIED_KIRO_TOOLS: [&str; 9] = [
+    "read_file",
+    "list_directory",
+    "file_search",
+    "grep_search",
+    "fs_write",
+    "str_replace",
+    "fs_append",
+    "delete_file",
+    "execute_bash",
+];
+
+/// Auto-injected or interactive tools explicitly excluded from the mediated profile.
+pub const EXCLUDED_KIRO_TOOLS: [&str; 8] = [
+    "disclose_context",
+    "job_list",
+    "job_cancel",
+    "control_bash_process",
+    "control_pwsh_process",
+    "control_process",
+    "list_processes",
+    "get_process_output",
+];
+
+/// Lifecycle events wired on the base Kiro worker profile.
 pub const KIRO_LIFECYCLE_EVENTS: [&str; 4] = ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"];
 
 /// Recorded worker-kind posture stored in the integrity manifest alongside the profile.
@@ -93,6 +164,9 @@ pub struct KiroAgentProfile {
     pub model: String,
     #[builder(default)]
     pub tools: Vec<String>,
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_tools: Vec<String>,
     #[builder(default)]
     pub include_mcp_json: bool,
     #[builder(default)]
@@ -139,7 +213,28 @@ pub struct KiroHookAction {
     pub command: String,
 }
 
-/// Build the locked-down Kiro agent profile for `hook_script_path`.
+fn build_lifecycle_hooks(hook_script_path: &Path, include_post_tool_use: bool) -> Vec<KiroHookEntry> {
+    let quoted_script = shell_quote(&hook_script_path.display().to_string());
+    let mut events: Vec<&str> = KIRO_LIFECYCLE_EVENTS.to_vec();
+    if include_post_tool_use {
+        events.push("PostToolUse");
+    }
+    events
+        .into_iter()
+        .map(|event| KiroHookEntry {
+            name: format!("boss-{event}"),
+            trigger: event.to_owned(),
+            matcher: None,
+            timeout: KIRO_LIFECYCLE_HOOK_TIMEOUT_SECS,
+            action: KiroHookAction {
+                action_type: "command".to_owned(),
+                command: format!("python3 -I {quoted_script} {event}"),
+            },
+        })
+        .collect()
+}
+
+/// Build the initial unconfigured 18-deny Kiro agent profile before `write_permission_config`.
 pub fn render_agent_profile(hook_script_path: &Path, model: &str) -> anyhow::Result<KiroAgentProfile> {
     if !hook_script_path.is_absolute() {
         bail!(
@@ -157,20 +252,7 @@ pub fn render_agent_profile(hook_script_path: &Path, model: &str) -> anyhow::Res
         })
         .collect();
 
-    let quoted_script = shell_quote(&hook_script_path.display().to_string());
-    let hooks = KIRO_LIFECYCLE_EVENTS
-        .iter()
-        .map(|event| KiroHookEntry {
-            name: format!("boss-{event}"),
-            trigger: (*event).to_owned(),
-            matcher: None,
-            timeout: KIRO_LIFECYCLE_HOOK_TIMEOUT_SECS,
-            action: KiroHookAction {
-                action_type: "command".to_owned(),
-                command: format!("python3 -I {quoted_script} {event}"),
-            },
-        })
-        .collect();
+    let hooks = build_lifecycle_hooks(hook_script_path, false);
 
     let profile = KiroAgentProfile::builder()
         .name(AGENT_PROFILE_NAME)
@@ -179,13 +261,82 @@ pub fn render_agent_profile(hook_script_path: &Path, model: &str) -> anyhow::Res
         .permissions(KiroPermissionsBlock { rules })
         .hooks(hooks)
         .build();
-    validate_agent_profile(&profile, Some(hook_script_path))?;
+    validate_agent_profile_with_permission(&profile, Some(hook_script_path), None)?;
     Ok(profile)
 }
 
 pub fn render_agent_profile_json(hook_script_path: &Path, model: &str) -> anyhow::Result<String> {
     let profile = render_agent_profile(hook_script_path, model)?;
     Ok(serde_json::to_string_pretty(&profile).context("serializing Kiro agent profile")? + "\n")
+}
+
+/// Build the mediated Kiro agent profile exposing only the nine qualified tools
+/// under `fs_read`/`fs_write`/`shell` `ask` + 12 leaf `deny` rules and `boss-PermissionRequest`.
+pub fn render_mediated_agent_profile(
+    hook_script_path: &Path,
+    permission_command: &str,
+    model: &str,
+) -> anyhow::Result<KiroAgentProfile> {
+    if !hook_script_path.is_absolute() {
+        bail!(
+            "kiro hook script path must be absolute, got {}",
+            hook_script_path.display()
+        );
+    }
+    if permission_command.trim().is_empty() {
+        bail!("kiro permission hook command must not be empty");
+    }
+
+    let mut rules = Vec::with_capacity(QUALIFIED_KIRO_CAPABILITIES.len() + DENIED_LEAF_KIRO_CAPABILITIES.len());
+    for cap in QUALIFIED_KIRO_CAPABILITIES {
+        rules.push(KiroPermissionRule {
+            capability: cap.to_owned(),
+            effect: "ask".to_owned(),
+            match_cond: None,
+            exclude: None,
+        });
+    }
+    for cap in DENIED_LEAF_KIRO_CAPABILITIES {
+        rules.push(KiroPermissionRule {
+            capability: cap.to_owned(),
+            effect: "deny".to_owned(),
+            match_cond: None,
+            exclude: None,
+        });
+    }
+
+    let mut hooks = build_lifecycle_hooks(hook_script_path, true);
+    hooks.push(KiroHookEntry {
+        name: "boss-PermissionRequest".to_owned(),
+        trigger: "PermissionRequest".to_owned(),
+        matcher: None,
+        timeout: KIRO_PERMISSION_HOOK_TIMEOUT_SECS,
+        action: KiroHookAction {
+            action_type: "command".to_owned(),
+            command: permission_command.to_owned(),
+        },
+    });
+
+    let profile = KiroAgentProfile::builder()
+        .name(AGENT_PROFILE_NAME)
+        .description("Boss managed Kiro worker profile")
+        .model(model)
+        .tools(QUALIFIED_KIRO_TOOLS.iter().map(|s| (*s).to_owned()).collect())
+        .excluded_tools(EXCLUDED_KIRO_TOOLS.iter().map(|s| (*s).to_owned()).collect())
+        .permissions(KiroPermissionsBlock { rules })
+        .hooks(hooks)
+        .build();
+    validate_agent_profile_with_permission(&profile, Some(hook_script_path), Some(permission_command))?;
+    Ok(profile)
+}
+
+pub fn render_mediated_agent_profile_json(
+    hook_script_path: &Path,
+    permission_command: &str,
+    model: &str,
+) -> anyhow::Result<String> {
+    let profile = render_mediated_agent_profile(hook_script_path, permission_command, model)?;
+    Ok(serde_json::to_string_pretty(&profile).context("serializing mediated Kiro agent profile")? + "\n")
 }
 
 /// Parse and validate `<KIRO_HOME>/agents/boss-worker.json`, refusing any
@@ -195,9 +346,15 @@ pub fn parse_and_validate_agent_profile(
     raw: &str,
     expected_hook_script: Option<&Path>,
 ) -> anyhow::Result<KiroAgentProfile> {
+    parse_and_validate_agent_profile_with_permission(raw, expected_hook_script, None)
+}
+
+pub fn parse_and_validate_agent_profile_with_permission(
+    raw: &str,
+    expected_hook_script: Option<&Path>,
+    expected_permission_command: Option<&str>,
+) -> anyhow::Result<KiroAgentProfile> {
     let raw_value: serde_json::Value = serde_json::from_str(raw).context("parsing Kiro agent profile JSON")?;
-    // Explicitly check for `PreToolUse` early-allow hooks or misplaced `action.timeout` even before typed parse
-    // so the error message names the specific policy violation clearly.
     if let Some(hooks) = raw_value.get("hooks").and_then(|v| v.as_array()) {
         for (idx, hook) in hooks.iter().enumerate() {
             let name = hook.get("name").and_then(|v| v.as_str()).unwrap_or("<unnamed>");
@@ -217,23 +374,30 @@ pub fn parse_and_validate_agent_profile(
                     .and_then(|a| a.get("command"))
                     .and_then(|c| c.as_str())
                     .unwrap_or("");
-                if command_can_allow_early(cmd) {
+                if pre_tool_use_command_can_allow_early(cmd) {
                     bail!(
                         "kiro configuration integrity mismatch: hook {name:?} (PreToolUse) is able to allow early and bypass PermissionRequest"
                     );
                 }
-                bail!("kiro configuration integrity mismatch: unrendered PreToolUse hook {name:?} in agent profile");
             }
         }
     }
 
     let profile: KiroAgentProfile =
         serde_json::from_value(raw_value).context("validating Kiro agent profile schema")?;
-    validate_agent_profile(&profile, expected_hook_script)?;
+    validate_agent_profile_with_permission(&profile, expected_hook_script, expected_permission_command)?;
     Ok(profile)
 }
 
 pub fn validate_agent_profile(profile: &KiroAgentProfile, expected_hook_script: Option<&Path>) -> anyhow::Result<()> {
+    validate_agent_profile_with_permission(profile, expected_hook_script, None)
+}
+
+pub fn validate_agent_profile_with_permission(
+    profile: &KiroAgentProfile,
+    expected_hook_script: Option<&Path>,
+    expected_permission_command: Option<&str>,
+) -> anyhow::Result<()> {
     if profile.name != AGENT_PROFILE_NAME {
         bail!(
             "kiro agent profile name must be {AGENT_PROFILE_NAME:?}, got {:?}",
@@ -246,12 +410,6 @@ pub fn validate_agent_profile(profile: &KiroAgentProfile, expected_hook_script: 
     if profile.include_powers {
         bail!("kiro agent profile must set includePowers: false");
     }
-    if !profile.tools.is_empty() {
-        bail!(
-            "kiro agent profile must expose no tools while every capability is denied, got {:?}",
-            profile.tools
-        );
-    }
     if !profile.resources.is_empty() {
         bail!(
             "kiro agent profile must declare empty resources, got {:?}",
@@ -259,61 +417,144 @@ pub fn validate_agent_profile(profile: &KiroAgentProfile, expected_hook_script: 
         );
     }
 
+    let has_ask = profile.permissions.rules.iter().any(|r| r.effect == "ask");
+    if let Some(_expected_perm) = expected_permission_command
+        && !has_ask
+    {
+        bail!("kiro mediated agent profile must arm ask rules on qualified capabilities");
+    }
+
     let mut seen_caps = BTreeSet::new();
     for rule in &profile.permissions.rules {
-        if rule.effect != "deny" {
-            bail!(
-                "kiro agent profile capability {:?} has effect {:?}; every capability must be \"deny\" in this configuration",
-                rule.capability,
-                rule.effect
-            );
-        }
-        if rule.match_cond.is_some() || rule.exclude.is_some() {
-            bail!(
-                "kiro agent profile capability {:?} must be an unconditional deny without match/exclude filters",
-                rule.capability
-            );
-        }
         if !ALL_KIRO_CAPABILITIES.contains(&rule.capability.as_str()) {
             bail!("kiro agent profile contains unknown capability {:?}", rule.capability);
         }
         if !seen_caps.insert(rule.capability.as_str()) {
             bail!("kiro agent profile duplicates capability {:?}", rule.capability);
         }
+        if rule.match_cond.is_some() || rule.exclude.is_some() {
+            bail!(
+                "kiro agent profile capability {:?} must not carry match/exclude filters",
+                rule.capability
+            );
+        }
+        if rule.effect == "allow" {
+            bail!(
+                "kiro configuration integrity mismatch: capability {:?} has effect \"allow\"; native allow rules bypass PermissionRequest",
+                rule.capability
+            );
+        }
+        if rule.effect != "deny" && rule.effect != "ask" {
+            bail!(
+                "kiro agent profile capability {:?} has unsupported effect {:?}",
+                rule.capability,
+                rule.effect
+            );
+        }
+        if has_ask {
+            if UMBRELLA_KIRO_CAPABILITIES.contains(&rule.capability.as_str()) {
+                bail!(
+                    "kiro mediated agent profile must not include umbrella capability {:?} (KAS compiles umbrella deny to Cedar forbid over child capabilities)",
+                    rule.capability
+                );
+            }
+            if rule.effect == "ask" && !QUALIFIED_KIRO_CAPABILITIES.contains(&rule.capability.as_str()) {
+                bail!(
+                    "kiro configuration integrity mismatch: unqualified capability {:?} cannot be set to \"ask\"",
+                    rule.capability
+                );
+            }
+            if rule.effect == "deny" && QUALIFIED_KIRO_CAPABILITIES.contains(&rule.capability.as_str()) {
+                bail!(
+                    "kiro mediated agent profile must set qualified capability {:?} to \"ask\", got \"deny\"",
+                    rule.capability
+                );
+            }
+        }
     }
-    let missing: Vec<&str> = ALL_KIRO_CAPABILITIES
+
+    if !has_ask {
+        // Posture A: unconfigured 18-deny provisioning profile.
+        let missing: Vec<&str> = ALL_KIRO_CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|cap| !seen_caps.contains(cap))
+            .collect();
+        if !missing.is_empty() {
+            bail!(
+                "kiro agent profile is missing required deny rules for capabilities: {}",
+                missing.join(", ")
+            );
+        }
+        if !profile.tools.is_empty() {
+            bail!(
+                "kiro agent profile must expose no tools while every capability is denied, got {:?}",
+                profile.tools
+            );
+        }
+        if !profile.excluded_tools.is_empty() {
+            bail!(
+                "kiro unconfigured agent profile must keep excludedTools empty, got {:?}",
+                profile.excluded_tools
+            );
+        }
+        if profile.hooks.len() != KIRO_LIFECYCLE_EVENTS.len() {
+            bail!(
+                "kiro unconfigured agent profile must define exactly the {} Boss lifecycle hooks, got {}",
+                KIRO_LIFECYCLE_EVENTS.len(),
+                profile.hooks.len()
+            );
+        }
+        for (hook, expected_event) in profile.hooks.iter().zip(KIRO_LIFECYCLE_EVENTS.iter()) {
+            validate_lifecycle_hook(hook, expected_event, expected_hook_script)?;
+        }
+        return Ok(());
+    }
+
+    // Posture B: mediated 3-ask + 12-deny profile.
+    let expected_leafs: BTreeSet<&str> = QUALIFIED_KIRO_CAPABILITIES
         .iter()
+        .chain(DENIED_LEAF_KIRO_CAPABILITIES.iter())
         .copied()
-        .filter(|cap| !seen_caps.contains(cap))
         .collect();
-    if !missing.is_empty() {
+    if seen_caps != expected_leafs {
+        let missing: Vec<&str> = expected_leafs.difference(&seen_caps).copied().collect();
         bail!(
-            "kiro agent profile is missing required deny rules for capabilities: {}",
+            "kiro mediated agent profile must declare all 15 concrete leaf capabilities; missing: {}",
             missing.join(", ")
         );
     }
 
-    if profile.hooks.len() != KIRO_LIFECYCLE_EVENTS.len() {
+    let expected_tools: Vec<String> = QUALIFIED_KIRO_TOOLS.iter().map(|s| (*s).to_owned()).collect();
+    if profile.tools != expected_tools {
         bail!(
-            "kiro agent profile must define exactly the {} Boss lifecycle hooks, got {}",
-            KIRO_LIFECYCLE_EVENTS.len(),
+            "kiro mediated agent profile tools mismatch: expected {QUALIFIED_KIRO_TOOLS:?}, got {:?}",
+            profile.tools
+        );
+    }
+    let expected_excluded: Vec<String> = EXCLUDED_KIRO_TOOLS.iter().map(|s| (*s).to_owned()).collect();
+    if profile.excluded_tools != expected_excluded {
+        bail!(
+            "kiro mediated agent profile excludedTools mismatch: expected {EXCLUDED_KIRO_TOOLS:?}, got {:?}",
+            profile.excluded_tools
+        );
+    }
+
+    if profile.hooks.len() < 6 || profile.hooks.len() > 7 {
+        bail!(
+            "kiro mediated agent profile must define lifecycle, PostToolUse, and PermissionRequest hooks (got {} hooks)",
             profile.hooks.len()
         );
     }
-    for (hook, expected_event) in profile.hooks.iter().zip(KIRO_LIFECYCLE_EVENTS.iter()) {
-        if hook.trigger == "PreToolUse" {
-            bail!(
-                "kiro configuration integrity mismatch: hook {:?} uses PreToolUse and could allow early",
-                hook.name
-            );
-        }
-        if hook.trigger != *expected_event || hook.name != format!("boss-{expected_event}") {
-            bail!(
-                "kiro agent profile hook mismatch: expected boss-{expected_event}/{expected_event}, got {:?}/{:?}",
-                hook.name,
-                hook.trigger
-            );
-        }
+    for (idx, expected_event) in ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd", "PostToolUse"]
+        .iter()
+        .enumerate()
+    {
+        validate_lifecycle_hook(&profile.hooks[idx], expected_event, expected_hook_script)?;
+    }
+
+    let mut saw_permission_request = false;
+    for hook in &profile.hooks[5..] {
         if hook.timeout == 0 {
             bail!("kiro agent profile hook {:?} must set a positive timeout", hook.name);
         }
@@ -323,24 +564,103 @@ pub fn validate_agent_profile(profile: &KiroAgentProfile, expected_hook_script: 
                 hook.name
             );
         }
-        if command_can_allow_early(&hook.action.command) {
-            bail!(
-                "kiro configuration integrity mismatch: hook {:?} command is able to allow early",
-                hook.name
-            );
-        }
-        if let Some(script_path) = expected_hook_script {
-            let expected_cmd = format!(
-                "python3 -I {} {expected_event}",
-                shell_quote(&script_path.display().to_string())
-            );
-            if hook.action.command != expected_cmd {
+        match hook.trigger.as_str() {
+            "PermissionRequest" => {
+                if saw_permission_request {
+                    bail!("kiro mediated agent profile defines duplicate PermissionRequest hooks");
+                }
+                if hook.name != "boss-PermissionRequest" {
+                    bail!(
+                        "kiro PermissionRequest hook must be named \"boss-PermissionRequest\", got {:?}",
+                        hook.name
+                    );
+                }
+                if hook.matcher.is_some() {
+                    bail!("boss-PermissionRequest must intercept every tool without a narrowing matcher");
+                }
+                if hook.timeout != KIRO_PERMISSION_HOOK_TIMEOUT_SECS {
+                    bail!(
+                        "boss-PermissionRequest timeout must equal {KIRO_PERMISSION_HOOK_TIMEOUT_SECS}s, got {}s",
+                        hook.timeout
+                    );
+                }
+                if let Some(expected_cmd) = expected_permission_command
+                    && hook.action.command != expected_cmd
+                {
+                    bail!(
+                        "boss-PermissionRequest command differs from expected adapter command: expected `{expected_cmd}`, got `{}`",
+                        hook.action.command
+                    );
+                }
+                saw_permission_request = true;
+            }
+            "PreToolUse" => {
+                if pre_tool_use_command_can_allow_early(&hook.action.command) {
+                    bail!(
+                        "kiro configuration integrity mismatch: hook {:?} (PreToolUse) is able to allow early and bypass PermissionRequest",
+                        hook.name
+                    );
+                }
+            }
+            other => {
                 bail!(
-                    "kiro agent profile hook {:?} command differs from rendered hook script: expected `{expected_cmd}`, got `{}`",
-                    hook.name,
-                    hook.action.command
+                    "kiro mediated agent profile contains unexpected hook trigger {other:?} on {:?}",
+                    hook.name
                 );
             }
+        }
+    }
+    if !saw_permission_request {
+        bail!("kiro configuration integrity mismatch: ask capabilities require boss-PermissionRequest");
+    }
+
+    Ok(())
+}
+
+fn validate_lifecycle_hook(
+    hook: &KiroHookEntry,
+    expected_event: &str,
+    expected_hook_script: Option<&Path>,
+) -> anyhow::Result<()> {
+    if hook.trigger == "PreToolUse" {
+        bail!(
+            "kiro configuration integrity mismatch: hook {:?} uses PreToolUse and could allow early",
+            hook.name
+        );
+    }
+    if hook.trigger != expected_event || hook.name != format!("boss-{expected_event}") {
+        bail!(
+            "kiro agent profile hook mismatch: expected boss-{expected_event}/{expected_event}, got {:?}/{:?}",
+            hook.name,
+            hook.trigger
+        );
+    }
+    if hook.timeout == 0 {
+        bail!("kiro agent profile hook {:?} must set a positive timeout", hook.name);
+    }
+    if hook.action.action_type != "command" {
+        bail!(
+            "kiro agent profile hook {:?} must use action.type == \"command\"",
+            hook.name
+        );
+    }
+    if command_can_allow_early(&hook.action.command) {
+        bail!(
+            "kiro configuration integrity mismatch: hook {:?} command is able to allow early",
+            hook.name
+        );
+    }
+    if let Some(script_path) = expected_hook_script {
+        let expected_cmd = format!(
+            "python3 -I {} {expected_event}",
+            shell_quote(&script_path.display().to_string())
+        );
+        if hook.action.command != expected_cmd {
+            bail!(
+                "kiro agent profile hook {:?} command differs from rendered hook script: expected `{expected_cmd}`, got `{}`",
+                hook.name,
+                hook.action.command
+            );
         }
     }
     Ok(())
@@ -363,8 +683,22 @@ pub fn validate_cli_settings_json(raw: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Detect whether a hook command or referenced script file can emit a `PreToolUse` early allow.
-pub fn command_can_allow_early(command: &str) -> bool {
+/// Check whether a `PreToolUse` hook command can allow early (anything other than
+/// Boss's own adapter invoked in `--pre-tool-use-deny-only` mode is refused).
+pub fn pre_tool_use_command_can_allow_early(command: &str) -> bool {
+    if command_can_allow_early_inline(command) {
+        return true;
+    }
+    // Only Boss's own adapter invoked explicitly with `--pre-tool-use-deny-only`
+    // is permitted on `PreToolUse`, because that flag exits 2 on deny and 0
+    // silently without ever emitting an allow decision.
+    if command.contains("kiro-permission-adapter.py") && command.contains("--pre-tool-use-deny-only") {
+        return false;
+    }
+    true
+}
+
+fn command_can_allow_early_inline(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     if lower.contains("permissiondecision") && lower.contains("allow") {
         return true;
@@ -372,7 +706,17 @@ pub fn command_can_allow_early(command: &str) -> bool {
     if lower.contains("\"decision\"") && lower.contains("\"allow\"") {
         return true;
     }
-    // Also inspect any absolute script token referenced on disk if readable.
+    if lower.contains("\"behavior\"") && lower.contains("\"allow\"") {
+        return true;
+    }
+    false
+}
+
+/// Detect whether a hook command or referenced script file can emit a `PreToolUse` early allow.
+pub fn command_can_allow_early(command: &str) -> bool {
+    if command_can_allow_early_inline(command) {
+        return true;
+    }
     for token in command.split_whitespace() {
         let clean = token.trim_matches(|c| c == '\'' || c == '"');
         if clean.starts_with('/')

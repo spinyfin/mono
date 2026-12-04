@@ -2,10 +2,24 @@
 
 use super::*;
 use boss_engine_driver::SettingsLogCheck;
+use std::sync::Arc;
+
+/// Resolve the driver used for permission/integrity rechecks and blocking-dialog
+/// fences on an existing execution, including `"kiro"` while Kiro remains
+/// unregistered in `DriverRegistry::default()` at 0% dispatch traffic.
+pub(super) fn resolve_driver_for_guard(driver_id: &str) -> Option<Arc<dyn boss_engine_driver::AgentDriver>> {
+    let registry = DriverRegistry::default();
+    if let Some(driver) = registry.get(driver_id) {
+        return Some(Arc::clone(driver));
+    }
+    if driver_id == "kiro" {
+        return Some(Arc::new(boss_engine_driver::KiroDriver::default()));
+    }
+    None
+}
 
 pub(super) fn check(record: &ExecutionRecord) -> Result<bool> {
-    let registry = DriverRegistry::default();
-    let Some(driver) = registry.get(&record.driver_id) else {
+    let Some(driver) = resolve_driver_for_guard(&record.driver_id) else {
         return Ok(true);
     };
     let Some(spec) = driver.settings_log_check() else {

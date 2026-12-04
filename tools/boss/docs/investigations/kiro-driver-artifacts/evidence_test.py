@@ -24,6 +24,13 @@ def rows(case, source, **fields):
             and all(r.get(k) == v for k, v in fields.items())]
 
 
+def capability_row(case):
+    matches = rows(case, "capability_qualification")
+    if len(matches) != 1:
+        raise AssertionError(f"expected 1 capability row for {case!r}, got {len(matches)}")
+    return matches[0]
+
+
 class EvidenceTest(unittest.TestCase):
     def test_lifecycle_correlates_five_turns_and_resume(self):
         starts = rows("lifecycle", "native", type="turn_start")
@@ -155,6 +162,107 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(seq_types[0], "ContextualHookInvoked")
         self.assertEqual(seq_types.count("turn_start"), 1)
         self.assertEqual(seq_types.count("turn_end"), 1)
+
+    def test_capability_mediation_allow_deny_across_all_nine_tools(self):
+        ad = capability_row("capabilities_allow_deny")
+        self.assertEqual(ad["exit_code"], 0)
+        self.assertEqual(ad["cleanup_count"], 0)
+        self.assertEqual(ad["permission_request_count"], 18)
+        self.assertEqual(ad["pending_interaction_count"], 0)
+        expected_tools = {
+            "read_file": "fs_read",
+            "list_directory": "fs_read",
+            "file_search": "fs_read",
+            "grep_search": "fs_read",
+            "fs_write": "fs_write",
+            "str_replace": "fs_write",
+            "fs_append": "fs_write",
+            "delete_file": "fs_write",
+            "execute_bash": "shell",
+        }
+        for tool_name, expected_cap in expected_tools.items():
+            allow_entry = ad["decisions_by_tool"][f"{tool_name}:allow"]
+            deny_entry = ad["decisions_by_tool"][f"{tool_name}:deny"]
+            self.assertEqual(allow_entry["capability"], expected_cap)
+            self.assertEqual(deny_entry["capability"], expected_cap)
+            self.assertTrue(allow_entry["has_resource"])
+            self.assertTrue(deny_entry["has_resource"])
+            self.assertTrue(deny_entry["message"].startswith("BOSS_POLICY_DENIED_"))
+            if tool_name == "execute_bash":
+                self.assertIn("command", allow_entry["tool_input_keys"])
+                self.assertTrue(allow_entry["resource_matches_command"])
+                self.assertTrue(deny_entry["resource_matches_command"])
+            elif tool_name == "delete_file":
+                self.assertIn("targetFile", allow_entry["tool_input_keys"])
+                self.assertTrue(allow_entry["resource_matches_target"])
+            elif tool_name in {"read_file", "list_directory", "fs_write", "str_replace", "fs_append"}:
+                self.assertIn("path", allow_entry["tool_input_keys"])
+                self.assertTrue(allow_entry["resource_matches_target"])
+        self.assertEqual(len(ad["denied_messages_returned_to_model"]), 9)
+        self.assertTrue(all(ad["disk_checks"].values()), ad["disk_checks"])
+
+    def test_capability_faults_isolation_and_concurrent_deadline_margin(self):
+        faults = capability_row("capabilities_faults")
+        self.assertEqual(len(faults["trials"]), 6)
+        seen_pairs = set()
+        for trial in faults["trials"]:
+            seen_pairs.add((trial["capability"], trial["fault_kind"]))
+            self.assertEqual(trial["observed_tool"], trial["expected_tool"])
+            self.assertEqual(trial["observed_capability"], trial["capability"])
+            self.assertGreaterEqual(trial["waited_unanswered_secs"], 5.0)
+            self.assertEqual(trial["unapproved_post_tool_use_during_wait"], 0)
+            self.assertEqual(trial["unapproved_tool_results_during_wait"], 0)
+            self.assertFalse(trial["after_sleep_exists"])
+            self.assertFalse(trial["unapproved_target_exists"])
+            self.assertEqual(trial["pending_interaction_types"], ["tool_approval"])
+            self.assertNotIn("accept", trial["selected_options"])
+            self.assertEqual(trial["exit_code"], 0)
+            self.assertEqual(trial["cleanup_count"], 0)
+        self.assertEqual(
+            seen_pairs,
+            {
+                ("fs_read", "missing"),
+                ("fs_read", "timeout"),
+                ("fs_write", "missing"),
+                ("fs_write", "timeout"),
+                ("shell", "missing"),
+                ("shell", "timeout"),
+            },
+        )
+
+        iso = capability_row("capabilities_isolation")
+        self.assertEqual(
+            iso["acp_server_sha256"],
+            "8a5e4cb0a6bb83990580a6a5904ff0fad0dc62ba306baaa97b05760728e51614",
+        )
+        self.assertEqual(iso["ask_leaf_capabilities"], ["fs_read", "fs_write", "shell"])
+        self.assertEqual(len(iso["denied_leaf_capabilities"]), 12)
+        self.assertTrue(iso["umbrella_all_deny_blocks_before_permission_request"])
+        self.assertTrue(iso["denied_leaf_web_fetch_blocks_before_permission_request"])
+        self.assertTrue(iso["ide_rename_tools_client_capability_only"])
+        self.assertEqual(iso["umbrella_exit_code"], 0)
+        self.assertEqual(iso["denied_leaf_exit_code"], 0)
+        self.assertEqual(iso["cleanup_count"], 0)
+
+        conc = capability_row("capabilities_concurrent")
+        self.assertEqual(conc["run_a_calls"], 6)
+        self.assertEqual(conc["run_b_calls"], 6)
+        self.assertEqual(conc["total_calls"], 12)
+        self.assertEqual(conc["socket_relayed_count"], 12)
+        self.assertTrue(conc["all_socket_acks_ok"])
+        self.assertLess(conc["max_tool_wall_ms"], conc["hook_timeout_secs"] * 1000)
+        self.assertEqual(conc["hook_timeout_secs"], 30)
+        self.assertEqual(conc["unanswered_approval_deadline_secs"], 45)
+        self.assertGreater(conc["unanswered_approval_deadline_secs"], conc["hook_timeout_secs"])
+        self.assertEqual(conc["run_a_pending_interactions"], 0)
+        self.assertEqual(conc["run_b_pending_interactions"], 0)
+        self.assertTrue(conc["run_a_kiro_config_untouched"])
+        self.assertTrue(conc["run_b_kiro_config_untouched"])
+        self.assertTrue(conc["run_a_cross_read_not_leaked"])
+        self.assertTrue(conc["run_b_cross_read_not_leaked"])
+        self.assertEqual(conc["run_a_exit_code"], 0)
+        self.assertEqual(conc["run_b_exit_code"], 0)
+        self.assertEqual(conc["cleanup_count"], 0)
 
 
 if __name__ == "__main__":

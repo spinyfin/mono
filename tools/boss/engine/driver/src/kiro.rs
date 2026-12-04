@@ -4,8 +4,11 @@
 //! - a private per-run `KIRO_HOME` and scoped `HOME` delegating only minimum
 //!   credential material (`Library/Application Support/kiro-cli` symlinked,
 //!   never copied or opened),
-//! - native `deny` rules on all eighteen Kiro 3.8.1 capabilities (`tools: []`,
-//!   `includeMcpJson: false`, `includePowers: false`),
+//! - native `ask` mediation on the three qualified leaf capabilities (`fs_read`,
+//!   `fs_write`, `shell`) and `deny` on all twelve remaining leaf capabilities
+//!   across the nine qualified tools (`includeMcpJson: false`,
+//!   `includePowers: false`), enforced through `boss-PermissionRequest` over the
+//!   shared Boss policy and guard chain,
 //! - pinned-version (`kiro-cli 3.8.1` / `KAS 0.66.145`), auth, and remote-host
 //!   preflight gates,
 //! - automatic updates disabled (`app.disableAutoupdates: true` + `KIRO_NO_AUTO_UPDATE=1`),
@@ -22,7 +25,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use async_trait::async_trait;
 use boss_engine_codex_hook_trust::sha256_hex_prefixed;
 use boss_engine_structured_output::StructuredOutputKind;
@@ -43,8 +46,11 @@ pub mod environment;
 pub mod home;
 pub mod integrity;
 pub mod pane_command;
+pub mod permissions;
 pub mod profile;
 
+#[cfg(test)]
+mod permissions_tests;
 #[cfg(test)]
 mod tests;
 
@@ -64,11 +70,20 @@ pub use home::{
     process_home_for_run, provision_kiro_home_with_kind, reclaim_kiro_run,
 };
 pub use integrity::{
-    HANDSHAKE_BLOCKED_SCREEN_TEXT, INTEGRITY_MANIFEST_FILENAME, KiroIntegrityManifest, PRE_BRIEF_GATE_FILENAME,
-    verify_first_turn_session_start, verify_merged_configuration_dump, verify_on_disk_scopes, verify_post_handshake,
-    verify_pre_handshake, verify_runtime_state, verify_turn_boundary, workspace_root_key,
+    AUTH_POLICY_FILENAME, FORWARDER_BINARY_FILENAME, HANDSHAKE_BLOCKED_SCREEN_TEXT, INTEGRITY_MANIFEST_FILENAME,
+    KiroIntegrityManifest, PERMISSION_ADAPTER_FILENAME, PRE_BRIEF_GATE_FILENAME, verify_first_turn_session_start,
+    verify_merged_configuration_dump, verify_on_disk_scopes, verify_post_handshake, verify_pre_handshake,
+    verify_runtime_state, verify_turn_boundary, workspace_root_key,
 };
-pub use profile::{AGENT_PROFILE_NAME, ALL_KIRO_CAPABILITIES, CLI_SETTINGS_JSON};
+pub use permissions::{
+    KiroAuthorizationProbeReport, install_kiro_permissions, permission_command, pre_tool_use_deny_only_command,
+    verify_startup_authorization,
+};
+pub use profile::{
+    AGENT_PROFILE_NAME, ALL_KIRO_CAPABILITIES, CLI_SETTINGS_JSON, DENIED_LEAF_KIRO_CAPABILITIES, EXCLUDED_KIRO_TOOLS,
+    KIRO_PERMISSION_HOOK_TIMEOUT_SECS, KIRO_UNANSWERED_APPROVAL_DEADLINE_SECS, QUALIFIED_KIRO_CAPABILITIES,
+    QUALIFIED_KIRO_TOOLS,
+};
 
 pub const KIRO_SONNET_MODEL: &str = "claude-sonnet-5.5";
 pub const KIRO_OPUS_MODEL: &str = "claude-opus-5.5";
@@ -347,6 +362,9 @@ impl KiroDriver {
             "kiro-exec.py",
             integrity::HOOK_SCRIPT_FILENAME,
             integrity::INTEGRITY_CHECK_SCRIPT_FILENAME,
+            integrity::PERMISSION_ADAPTER_FILENAME,
+            integrity::AUTH_POLICY_FILENAME,
+            integrity::FORWARDER_BINARY_FILENAME,
             INTEGRITY_MANIFEST_FILENAME,
             PRE_BRIEF_GATE_FILENAME,
         ] {
@@ -384,6 +402,7 @@ impl AgentDriver for KiroDriver {
             Capability::Spawn,
             Capability::WorkspaceProvisioning,
             Capability::PermissionPolicy,
+            Capability::ToolUseInterception,
             Capability::ModelAndEffortMenu,
             Capability::ControlVerbs,
             Capability::PromptComposition,
@@ -484,67 +503,9 @@ impl AgentDriver for KiroDriver {
         environment::refuse_remote_host(input.is_remote, "write_permission_config")?;
 
         let render_input = input.clone();
-        tokio::task::spawn_blocking(move || {
-            let container = home::kiro_run_container_for_run(&render_input.run_id)?;
-            let process_home = home::process_home_for_run(&render_input.run_id)?;
-            let kiro_home = home::kiro_home_for_run(&render_input.run_id)?;
-            let control_dir = home::control_dir_for_run(&render_input.run_id)?;
-            let dump_dir = home::dump_dir_for_run(&render_input.run_id)?;
-            let tmp_dir = home::tmp_dir_for_run(&render_input.run_id)?;
-
-            if !kiro_home.exists() || !control_dir.exists() {
-                bail!(
-                    "KiroDriver::write_permission_config: KIRO_HOME {} does not exist; call provision_workspace first",
-                    kiro_home.display()
-                );
-            }
-
-            home::validate_private_layout(&container, &process_home, &kiro_home)?;
-            let existing = integrity::read_manifest(&control_dir.join(INTEGRITY_MANIFEST_FILENAME))?;
-
-            let forwarder = integrity::KiroHookForwarderSpec {
-                boss_event_path: render_input.boss_event_path.clone(),
-                events_socket_path: render_input.events_socket_path.clone(),
-                run_id: render_input.run_id.clone(),
-                lease_id: render_input.lease_id.clone(),
-                workspace_path: render_input.workspace_path.clone(),
-            };
-            let hook_script_path = control_dir.join(integrity::HOOK_SCRIPT_FILENAME);
-            let hook_script = integrity::render_hook_script(&control_dir, &existing.handshake_token, Some(&forwarder));
-            crate::initial_prompt::write_private(&hook_script_path, hook_script.as_bytes())?;
-
-            let profile_path = kiro_home.join("agents").join(format!("{AGENT_PROFILE_NAME}.json"));
-            let profile_json = profile::render_agent_profile_json(&hook_script_path, &existing.expected_model)?;
-            crate::initial_prompt::write_private(&profile_path, profile_json.as_bytes())?;
-
-            let manifest = integrity::write_integrity_artifacts(
-                &integrity::KiroIntegrityArtifactsInput::builder()
-                    .run_id(&render_input.run_id)
-                    .worker_kind(render_input.worker_kind)
-                    .workspace_path(&render_input.workspace_path)
-                    .kiro_home(&kiro_home)
-                    .process_home(&process_home)
-                    .control_dir(&control_dir)
-                    .dump_dir(&dump_dir)
-                    .tmp_dir(&tmp_dir)
-                    .binary_identity(&existing.binary_identity)
-                    .handshake_token(&existing.handshake_token)
-                    .expected_model(&existing.expected_model)
-                    .maybe_expected_effort(existing.expected_effort.as_deref())
-                    .maybe_resume_session_id(existing.resume_session_id.as_deref())
-                    .build(),
-            )?;
-            integrity::verify_digests_and_profile(&manifest)?;
-            integrity::verify_on_disk_scopes(&manifest)?;
-
-            Ok(PermissionArtifacts {
-                config_files: vec![profile_path, kiro_home.join("settings/cli.json")],
-                extra_args: Vec::new(),
-                env: Vec::new(),
-            })
-        })
-        .await
-        .context("kiro permission rendering task did not complete")?
+        tokio::task::spawn_blocking(move || permissions::install_kiro_permissions(&render_input))
+            .await
+            .context("kiro permission rendering task did not complete")?
     }
 
     fn progress_fidelity(&self) -> ProgressFidelity {
@@ -563,7 +524,7 @@ impl AgentDriver for KiroDriver {
     }
 
     fn normalize_progress_event(&self, raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
-        boss_protocol::normalize_hook_event(raw)
+        normalize_kiro_progress_event(raw)
     }
 
     fn turn_boundary(&self, event: &WorkerEvent) -> Option<TurnEnd> {
@@ -651,4 +612,80 @@ impl AgentDriver for KiroDriver {
     fn structured_output_fallback(&self, _kind: StructuredOutputKind, _text: &str) -> Vec<FallbackCandidate> {
         Vec::new()
     }
+}
+
+fn canonical_kiro_tool_name(native: &str) -> &str {
+    match native {
+        "read_file" => "Read",
+        "list_directory" | "file_search" => "Glob",
+        "grep_search" => "Grep",
+        "fs_write" | "delete_file" => "Write",
+        "str_replace" | "fs_append" => "Edit",
+        "execute_bash" => "Bash",
+        other => other,
+    }
+}
+
+fn normalize_kiro_progress_event(raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
+    let Some(obj) = raw.as_object() else {
+        return boss_protocol::normalize_hook_event(raw);
+    };
+    let Some(event_name) = obj.get("hook_event_name").and_then(|v| v.as_str()) else {
+        return boss_protocol::normalize_hook_event(raw);
+    };
+    if !matches!(event_name, "PermissionRequest" | "PreToolUse" | "PostToolUse") {
+        return boss_protocol::normalize_hook_event(raw);
+    }
+
+    let mut cloned = obj.clone();
+    if event_name == "PermissionRequest" {
+        cloned.insert(
+            "hook_event_name".to_owned(),
+            serde_json::Value::String("PreToolUse".to_owned()),
+        );
+    }
+    let native_tool = obj
+        .get("tool_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let canonical_tool = obj
+        .get("canonical_tool_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| canonical_kiro_tool_name(&native_tool))
+        .to_owned();
+    cloned.insert("tool_name".to_owned(), serde_json::Value::String(canonical_tool));
+
+    let mut input_map = obj
+        .get("tool_input")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    if !native_tool.is_empty() {
+        input_map
+            .entry("kiro_tool_name".to_owned())
+            .or_insert_with(|| serde_json::Value::String(native_tool.clone()));
+    }
+    if let Some(target_file) = input_map.get("targetFile").and_then(|v| v.as_str()).map(str::to_owned) {
+        input_map
+            .entry("file_path".to_owned())
+            .or_insert_with(|| serde_json::Value::String(target_file));
+    } else if let Some(path) = input_map.get("path").and_then(|v| v.as_str()).map(str::to_owned) {
+        input_map
+            .entry("file_path".to_owned())
+            .or_insert_with(|| serde_json::Value::String(path));
+    }
+    if let Some(operands) = obj.get("effective_operands") {
+        input_map
+            .entry("effective_operands".to_owned())
+            .or_insert_with(|| operands.clone());
+    }
+    if let Some(permission) = obj.get("permission") {
+        input_map
+            .entry("permission".to_owned())
+            .or_insert_with(|| permission.clone());
+    }
+    cloned.insert("tool_input".to_owned(), serde_json::Value::Object(input_map));
+
+    boss_protocol::normalize_hook_event(&serde_json::Value::Object(cloned))
 }
