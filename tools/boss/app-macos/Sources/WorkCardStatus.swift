@@ -91,7 +91,9 @@ struct WorkCardStatus: Equatable, Identifiable {
         let aiReview = resolveReview(task, context: context, pr: pr)
         var merging = merge(task, context: context, pr: pr, aiReview: aiReview)
         if task.mergeQueueState != nil {
-            merging.detail = ([merging.detail, checks.summary, checks.detail].filter { !$0.isEmpty }).joined(separator: "\n")
+            merging.detail = [merging.detail, checks.summary, checks.detail]
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
             merging.builds = checks.builds
         }
         return [checks, aiReview.status, merging, worker(context), revision(task, context: context, pr: pr)]
@@ -116,6 +118,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             result.link = pr?.appendingPathComponent("checks")
             result.linkTitle = "Open checks and builds"
         }
+        var detailLines: [String] = []
         if let data = task.ciRequiredDetail?.data(using: .utf8),
            let checks = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
             result.builds = checks.compactMap { check in
@@ -123,15 +126,15 @@ struct WorkCardStatus: Equatable, Identifiable {
                       ["https", "http"].contains(url.scheme) else { return nil }
                 return BuildLink(name: check["name"] as? String ?? "Build", url: url)
             }
-            result.detail = checks.compactMap { check in
+            detailLines = checks.compactMap { check in
                 guard let name = check["name"] as? String else { return nil }
                 return (check["conclusion"] as? String).map { "\(name): \($0)" } ?? name
-            }.joined(separator: "\n")
+            }
         }
-        if result.detail.isEmpty { result.detail = result.summary }
         if context.showsCIAutoFixedBadge && context.ciFailureBadge == nil {
-            result.detail += "\nCI was automatically fixed."
+            detailLines.append("CI was automatically fixed.")
         }
+        result.detail = detailLines.joined(separator: "\n")
         return result
     }
 
@@ -231,10 +234,13 @@ struct WorkCardStatus: Equatable, Identifiable {
         }
         // The wire carries prose on `aiReviewBadge`, not a numeric finding-count field;
         // tone and freshness come strictly from `aiReviewState` and `lastReviewedSha`.
-        result.detail = [result.summary, task.reviewBlockedReason, task.aiReviewBadge?.tooltip].compactMap { $0 }.joined(separator: "\n")
+        var detailLines = [task.reviewBlockedReason, task.aiReviewBadge?.tooltip]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty && $0 != result.summary }
         if task.aiReviewState == "reviewed_with_findings" {
-            result.detail += "\nFinding count is not supplied by the engine."
+            detailLines.append("Finding count is not supplied by the engine.")
         }
+        result.detail = detailLines.joined(separator: "\n")
         result.link = pr
         return ResolvedReview(status: result, hasSignal: hasSignal)
     }
@@ -246,12 +252,15 @@ struct WorkCardStatus: Equatable, Identifiable {
         let resolving = blocking?.kind == MergeBlockingKind.resolvingConflict || task.mergeQueueState == "resolving_conflicts"
             || (context.column == .doing && task.status == "blocked" && task.blockedReason == "merge_conflict")
         var presentsEndedIntentReason = false
+        var presentsQueueState = false
+        var presentsBlockingStatusLine = false
         var result = Self(id: .merge, tone: .neutral, symbol: symbol, summary: "Merge: not requested", link: pr)
         guard let pr else {
             result.summary = "Merge: no pull request"
             result.detail = "Merge has not been requested yet."
             return result
         }
+        let queueStateLabel = queue?.isTrunk == true ? queue?.trunkBadgeText : queue?.displayState
         if let error = queue?.disarmError {
             result = Self(id: .merge, tone: .attention, symbol: "nosign", summary: "Merge: could not pause merging", detail: error)
         } else if queue?.state == "merged" {
@@ -269,17 +278,21 @@ struct WorkCardStatus: Equatable, Identifiable {
             result = Self(id: .merge, tone: task.mergeIntent?.isActive == true ? .progress : .attention,
                           symbol: "nosign", summary: "Merge: " + (blocking?.statusLine ?? "request rejected"))
             presentsEndedIntentReason = blocking?.kind == MergeBlockingKind.mergeBlocked
+            presentsBlockingStatusLine = blocking?.kind == MergeBlockingKind.queueRejected
         } else if task.mergeQueueState == "queued" && queue?.isTrunkTerminal != true {
             let position = queue?.position.map { ", position \($0)" } ?? ""
-            let waiting = (queue?.isTrunk == true ? queue?.trunkBadgeText : queue?.displayState).map { ", \($0)" } ?? ""
+            let waiting = queueStateLabel.map { ", \($0)" } ?? ""
             result = Self(id: .merge, tone: .progress, symbol: symbol,
                           summary: "Merge: in queue" + position + waiting, position: queue?.position)
+            presentsQueueState = queueStateLabel != nil
         } else if (task.mergeQueueState == "auto_merge_enabled" || task.mergeIntent?.isActive == true) && queue?.isTrunkTerminal != true {
             result = Self(id: .merge, tone: .progress, symbol: symbol, summary: "Merge: requested, waiting for readiness")
         }
         if task.reviewRequiredState == "changes_requested" && result.tone != .good && result.tone != .attention {
             result.tone = task.hasInProgressRevision ? .pending : .attention
             result.summary = task.hasInProgressRevision ? "Merge: requested changes being revised" : "Merge: reviewer requested changes"
+            presentsQueueState = false
+            presentsBlockingStatusLine = false
         }
         // Preserve every requested/ended intent and queue outcome. Only an
         // unrequested PR uses GitHub's structured conflict signal here.
@@ -293,7 +306,13 @@ struct WorkCardStatus: Equatable, Identifiable {
         let dequeued = [MergeBlockingKind.queueRejected, MergeBlockingKind.queueRejectedCi, MergeBlockingKind.queueRejectedConflict].contains(blocking?.kind ?? "")
         // merge_blocked projects the ended intent reason used by the summary.
         // Compose its metadata here instead of adding two full explanations.
-        let blockDetail = presentsEndedIntentReason ? nil : blocking.map { dequeued ? "Dequeued: " + $0.tooltip : $0.tooltip }
+        let blockDetail: String? = if presentsEndedIntentReason {
+            nil
+        } else if let blocking, !(presentsBlockingStatusLine && blocking.tooltip == blocking.statusLine) {
+            dequeued ? "Dequeued: " + blocking.tooltip : blocking.tooltip
+        } else {
+            nil
+        }
         let intentDetail = presentsEndedIntentReason
             ? task.mergeIntent?.popoverDetailLines.joined(separator: "\n") : task.mergeIntent?.popoverText
         var detailLines: [String] = unrequested ? ["Merge has not been requested yet."] : []
@@ -301,7 +320,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             queue?.disarmError,
             blockDetail,
             queue?.statusLabel,
-            queue?.isTrunk == true ? queue?.trunkBadgeText : queue?.displayState,
+            presentsQueueState ? nil : queueStateLabel,
             intentDetail,
         ].compactMap { $0 }.filter { !$0.isEmpty })
         if let enqueuedAt = queue?.enqueuedAt {
@@ -311,9 +330,11 @@ struct WorkCardStatus: Equatable, Identifiable {
                                                    isResolvingConflicts: resolving) {
             detailLines.append("Conflict cleared automatically.")
         }
-        let humanReview = task.reviewRequiredState.flatMap {
+        let rawHumanReview = task.reviewRequiredState.flatMap {
             PrReviewIndicator(state: $0, detail: task.reviewRequiredDetail).knownTooltipText
         }
+        let humanReview = (result.summary == "Merge: reviewer requested changes" && rawHumanReview == "Changes requested")
+            ? nil : rawHumanReview
         if aiReview.hasSignal {
             detailLines.append(aiReview.status.summary)
             if let humanReview {
@@ -321,7 +342,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             }
         } else if let humanReview {
             detailLines.append(humanReview)
-        } else {
+        } else if result.summary != "Merge: reviewer requested changes" {
             MergePopoverDiagnostics.reportUnknownReviewState(task: task, pr: pr)
             detailLines.append("Review state unknown")
         }
@@ -344,11 +365,13 @@ struct WorkCardStatus: Equatable, Identifiable {
         let needsAttention = live.needsAttention
         let activity = AgentActivityState(runtime: nil, liveState: live).tooltip
         let progress = live.recoveryStatus ?? live.liveStatus ?? live.currentTool
-        let identity = "\(live.displayName) · \(live.model)"
+        let detailLines = [live.model, activity, progress]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
         var result = Self(id: .worker, tone: needsAttention ? (live.recoveryStatus == nil ? .attention : .pending) : .progress,
                     symbol: "person.crop.circle.fill",
-                    summary: "Worker: \(identity) — \(activity)" + (progress.map { " · \($0)" } ?? ""),
-                    detail: "\(identity)\n\(activity)" + (progress.map { "\n\($0)" } ?? ""))
+                    summary: "Worker: \(live.displayName)",
+                    detail: detailLines.joined(separator: "\n"))
         result.popoverTitle = live.hungSince != nil ? "Worker hung"
             : needsAttention ? "Worker needs attention" : "Worker " + live.activity.label.lowercased()
         result.workerRunID = live.runId

@@ -51,7 +51,7 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(status(task, .ci).detail, "Swift: FAILURE\nRust")
         XCTAssertEqual(status(task, .ci).link?.absoluteString, "https://github.com/example/repo/pull/42/checks")
         task.ciRequiredDetail = "invalid JSON"
-        XCTAssertEqual(status(task, .ci).detail, status(task, .ci).summary)
+        XCTAssertEqual(status(task, .ci).detail, "")
         task.ciRequiredState = "fail"
         let repairing = WorkCardSnapshotContext(column: .review,
             ciFailureBadge: CiFailureBadge(state: .inFlight, attemptsUsed: 1, budget: 3))
@@ -249,8 +249,9 @@ final class WorkCardStatusTests: XCTestCase {
             let worker = status(task, .worker, context: .init(column: .doing, liveState: live))
             XCTAssertEqual(worker.tone, tone)
             if activity != .terminated {
-                XCTAssertTrue(worker.summary.contains("Spock · gpt-6"))
-                XCTAssertTrue(worker.summary.contains("Running tests"))
+                XCTAssertEqual(worker.summary, "Worker: Spock")
+                XCTAssertTrue(worker.detail.contains("gpt-6"))
+                XCTAssertTrue(worker.detail.contains("Running tests"))
             }
         }
     }
@@ -307,7 +308,7 @@ final class WorkCardStatusTests: XCTestCase {
         for category in ["review_gave_up", "review_unreviewed_after_reap"] {
             task.reviewBlockedCategory = category
             XCTAssertEqual(status(task, .aiReview).tone, .attention)
-            XCTAssertTrue(status(task, .aiReview).detail.contains("without a verdict"))
+            XCTAssertTrue(status(task, .aiReview).summary.contains("without a verdict"))
         }
         task.reviewBlockedCategory = "review_readmission_pending"
         XCTAssertEqual(status(task, .aiReview).tone, .progress)
@@ -532,4 +533,96 @@ final class WorkCardStatusTests: XCTestCase {
         ])
     }
 
+    private func assertNoBodyLineRepeatsTitle(_ status: WorkCardStatus, file: StaticString = #filePath, line: UInt = #line) {
+        let bodyLines = status.detail.isEmpty ? [] : status.detail.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        XCTAssertFalse(bodyLines.contains(""), "Unexpected empty line in detail for \(status.id): \(status.detail.debugDescription)", file: file, line: line)
+        let titleBody = status.summary.split(separator: ":", maxSplits: 1).dropFirst().first.map {
+            String($0).trimmingCharacters(in: .whitespaces)
+        } ?? status.summary
+        var parts = [status.summary, titleBody]
+        for separator in [" — ", " · ", ", "] {
+            parts = parts.flatMap { $0.components(separatedBy: separator) }
+        }
+        let distinctParts = Set(parts.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+        for bodyLine in bodyLines {
+            XCTAssertNotEqual(bodyLine, status.summary, "Body line repeated full title for \(status.id)", file: file, line: line)
+            for part in distinctParts {
+                XCTAssertNotEqual(bodyLine.lowercased(), part.lowercased(),
+                                  "Body line '\(bodyLine)' repeated title part '\(part)' for \(status.id)", file: file, line: line)
+            }
+        }
+    }
+
+    func testNoPopoverBodyLineRepeatsTitleOrItsParts() {
+        // Worker
+        let live = WorkerLiveState(name: "Nog", slotId: 1, runId: "worker", model: "gemini-4-neon-medium",
+            shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: .working,
+            liveStatus: "Running Python analysis on review results", liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true)
+        let worker = status(task(), .worker, context: .init(column: .doing, liveState: live))
+        XCTAssertEqual(worker.summary, "Worker: Nog")
+        XCTAssertEqual(worker.detail, "gemini-4-neon-medium\nAgent is actively working\nRunning Python analysis on review results")
+        assertNoBodyLineRepeatsTitle(worker)
+
+        // CI (no checks + auto-fixed, and with structured checks)
+        var ciTask = task()
+        ciTask.ciRequiredState = "success"
+        let ciAutoFixed = status(ciTask, .ci, context: .init(column: .review, showsCIAutoFixedBadge: true))
+        XCTAssertEqual(ciAutoFixed.detail, "CI was automatically fixed.")
+        assertNoBodyLineRepeatsTitle(ciAutoFixed)
+        ciTask.ciRequiredState = "fail"
+        ciTask.ciRequiredDetail = #"[{"name":"Swift","conclusion":"FAILURE"},{"name":"Rust","conclusion":"SUCCESS"}]"#
+        assertNoBodyLineRepeatsTitle(status(ciTask, .ci))
+
+        // AI Review (clean, findings, blocked reason + badge)
+        var reviewTask = task()
+        reviewTask.aiReviewState = "reviewed_all_clear"
+        XCTAssertEqual(status(reviewTask, .aiReview).detail, "")
+        assertNoBodyLineRepeatsTitle(status(reviewTask, .aiReview))
+        reviewTask.aiReviewState = "reviewed_with_findings"
+        reviewTask.reviewBlockedReason = "Unresolved findings remain."
+        reviewTask.aiReviewBadge = .init(label: "AI review: findings", systemImage: "exclamationmark.shield.fill",
+                                         tooltip: "Last reviewed abc1234; current head def5678")
+        let reviewWithFindings = status(reviewTask, .aiReview)
+        XCTAssertEqual(reviewWithFindings.detail, "Unresolved findings remain.\nLast reviewed abc1234; current head def5678\nFinding count is not supplied by the engine.")
+        assertNoBodyLineRepeatsTitle(reviewWithFindings)
+
+        // Merge (queued GitHub, queued Trunk, conflict, blocked, changes_requested, unrequested)
+        var queuedGitHub = task()
+        queuedGitHub.mergeQueueState = "queued"
+        queuedGitHub.mergeQueueDetail = #"{"position":1,"state":"AWAITING_CHECKS","enqueued_at":"2026-12-03T10:00:00Z"}"#
+        let ghMerge = status(queuedGitHub, .merge)
+        XCTAssertEqual(ghMerge.summary, "Merge: in queue, position 1, awaiting checks")
+        assertNoBodyLineRepeatsTitle(ghMerge)
+
+        var queuedTrunk = task()
+        queuedTrunk.mergeQueueState = "queued"
+        queuedTrunk.mergeQueueDetail = #"{"source":"trunk","state":"tests_passed"}"#
+        assertNoBodyLineRepeatsTitle(status(queuedTrunk, .merge))
+
+        var conflictTask = task()
+        conflictTask.prMergeableState = "conflicting"
+        conflictTask.mergeBlockingState = .init(kind: MergeBlockingKind.conflict, badgeLabel: "Conflict",
+                                                statusLine: "Conflict", tooltip: "Pull request has conflicts with base.")
+        assertNoBodyLineRepeatsTitle(status(conflictTask, .merge))
+
+        var queueRejectedTask = task()
+        queueRejectedTask.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejected, badgeLabel: "Rejected",
+                                                     statusLine: "Request rejected", tooltip: "Request rejected")
+        assertNoBodyLineRepeatsTitle(status(queueRejectedTask, .merge))
+
+        var changesRequestedTask = task()
+        changesRequestedTask.reviewRequiredState = "changes_requested"
+        assertNoBodyLineRepeatsTitle(status(changesRequestedTask, .merge))
+
+        assertNoBodyLineRepeatsTitle(status(task(), .merge))
+
+        // Revision
+        var revisionTask = task()
+        revisionTask.hasInProgressRevision = true
+        revisionTask.inRevisionBlockedOnly = true
+        let revisionContext = WorkCardSnapshotContext(column: .review, inReviewRevisions: [
+            .init(id: "rev-1", revisionSeq: 1, name: "Fix", revisionParentPrUrl: revisionTask.prURL, blockedReason: "dependency")
+        ])
+        assertNoBodyLineRepeatsTitle(status(revisionTask, .revision, context: revisionContext))
+    }
 }
