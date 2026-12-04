@@ -161,6 +161,7 @@ pub use boss_metrics as metrics;
 // re-exported through `boss_metrics`.
 pub use boss_metrics::{register_counter, register_gauge};
 pub mod host_load;
+pub mod host_timing;
 pub mod legacy_store_cleanup;
 pub mod orphan_sweep;
 pub mod planner;

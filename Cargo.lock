@@ -1317,6 +1317,7 @@ dependencies = [
  "boss-github-tracker",
  "boss-host-enrollment",
  "boss-host-execution",
+ "boss-host-suspension",
  "boss-log-files",
  "boss-metrics",
  "boss-observation-contracts",
@@ -1674,6 +1675,17 @@ dependencies = [
  "tokio",
  "tracing",
  "workspace-procs",
+]
+
+[[package]]
+name = "boss-host-suspension"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
