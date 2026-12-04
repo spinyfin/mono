@@ -624,6 +624,34 @@ fn allowlist_kinds_return_deny_unless_prior_grant() {
 }
 
 #[test]
+fn captured_claude_commands_use_the_existing_progression_policy() {
+    let fx = Fixture::with_workspace_kind("run-claude-capture", ExecutionWorkspaceKind::Scratch);
+    fx.install_with(WorkerKind::Progression, |c| c.is_standard_worker = false);
+    for capture in [
+        include_str!("testdata/claude_1.5.23/sonnet-hooks.jsonl"),
+        include_str!("testdata/claude_1.5.23/opus-hooks.jsonl"),
+    ] {
+        let payloads: Vec<Value> = capture
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let calls: Vec<_> = payloads
+            .iter()
+            .filter(|row| row["hookEventName"] == "PreToolUse")
+            .collect();
+        assert_eq!(calls.len(), 3);
+        for (payload, expected) in calls
+            .into_iter()
+            .zip(["auto_approve", "auto_approve", "deny_unless_prior_grant"])
+        {
+            let (code, body, stderr) = authorize(&fx.process_home, payload);
+            assert_eq!(code, 0, "{stderr}");
+            assert_eq!(decision(&body), expected, "{body}");
+        }
+    }
+}
+
+#[test]
 fn child_calls_share_the_same_authorization_entry() {
     assert!(
         super::python3_available(),

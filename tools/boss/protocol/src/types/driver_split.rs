@@ -35,6 +35,7 @@ pub const DRIVER_SLUG_CODEX: &str = "codex";
 pub const DRIVER_SLUG_CLAUDE: &str = "claude";
 pub const DRIVER_SLUG_GROK: &str = "grok";
 pub const DRIVER_SLUG_AGY: &str = "agy";
+pub const DRIVER_SLUG_AGY_3P: &str = "agy-3p";
 
 /// `EngineHealthIssue.kind` for one exhausted or probe-held driver.
 pub const DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND: &str = "driver_quota_exhausted";
