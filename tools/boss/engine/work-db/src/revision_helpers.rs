@@ -1586,8 +1586,9 @@ pub(crate) fn attach_task_derived_projections_traced(
             tracing::warn!(?err, task_id = %task.id, "attach_task_derived_projections: ai_review_state failed; ignoring");
         }
     }
+    // review_section is classified from the projected status and queue state.
+    crate::merge_conflict_merging::project(conn, &mut tasks, &mut chores);
     // Reads `ai_review_state`, so it must follow attach_ai_review_state.
-    crate::merge_conflict_merging::project(&mut tasks, &mut chores);
     attach_review_section(&mut tasks, &mut chores);
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, &mut chores) {
         tracing::warn!(?err, task_id = %task.id, "attach_task_derived_projections: pr_updated_at failed; ignoring");
@@ -1610,7 +1611,9 @@ pub(crate) fn attach_task_derived_projections_traced(
         copy_derived_projection_fields(task, projected);
     }
     // Single-item reads and mutation replies must agree with board snapshots.
-    crate::merge_conflict_merging::project(std::slice::from_mut(task), &mut []);
+    // Applied to the caller's task too, because copy_derived_projection_fields
+    // copies only derived flags, not the projected status or queue state.
+    crate::merge_conflict_merging::project(conn, std::slice::from_mut(task), &mut []);
     Ok(())
 }
 
