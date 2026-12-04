@@ -145,17 +145,13 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 Err(error) => Err(error),
             }
         }
-        FrontendRequest::StopRun { run_id } => {
-            let execution_id = ctx
+        FrontendRequest::StopRun { run_id } => match ctx.work_db.get_run(&run_id) {
+            Ok(run) => ctx
                 .work_db
-                .get_run(&run_id)
-                .map(|run| run.execution_id)
-                .unwrap_or_else(|_| run_id.clone());
-            ctx.work_db
                 .apply_gatekeeper_mutation(
                     &binding,
                     FrontendRequest::CancelExecution {
-                        execution_id,
+                        execution_id: run.execution_id,
                         reason: Some("background coordinator stopped worker".into()),
                         queued_only: false,
                     },
@@ -164,8 +160,14 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 .map(|result| {
                     release_executions(&ctx, result.release_execution_ids);
                     FrontendEvent::RunStopped { run_id }
-                })
-        }
+                }),
+            Err(error) if error.downcast_ref::<rusqlite::Error>().is_some() => Err(error),
+            Err(_) => Err(GatekeeperError {
+                reason: GatekeeperRefusal::InvalidResolution,
+                message: "The named run does not exist.".to_owned(),
+            }
+            .into()),
+        },
         FrontendRequest::ResolveGatekeeperEvent {
             resolution,
             decision_summary,

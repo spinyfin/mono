@@ -42,17 +42,55 @@ fn publish_card(conn: &Connection, item: &str, text: &str, now: &str) -> Result<
     Ok(())
 }
 
-fn finish_dependency_gate(conn: &Connection, event: &boss_protocol::GatekeeperEvent, now: &str) -> Result<()> {
-    if deps::gating_prereqs_for(conn, &event.work_item_id)?.is_empty() {
+fn continuation_view(event: &boss_protocol::GatekeeperEvent, now: &str) -> boss_protocol::OperatorQuestionView {
+    boss_protocol::OperatorQuestionView::builder()
+        .id(format!("gk-continuation-{}", event.id))
+        .text("Gatekeeper continuation")
+        .answer_type(OperatorAnswerType::YesNo)
+        .explanation("")
+        .asked_at(now)
+        .execution_id(&event.execution_id)
+        .build()
+}
+
+fn ensure_gated_continuation(
+    tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
+    event: &boss_protocol::GatekeeperEvent,
+    task: &Task,
+    now: &str,
+) -> Result<()> {
+    if !parking::upkeep_eligible(tx, &task.id)? {
+        return Ok(());
+    }
+    if task.kind == TaskKind::Revision {
+        reconcile_revision_execution(pending, tx, &mut ExecutionReconcileResult::default(), task)?;
+    } else {
+        let view = continuation_view(event, now);
+        crate::prerequisite_question::queue_gated_execution(tx, task, &view)?;
+    }
+    Ok(())
+}
+
+fn finish_dependency_gate(
+    tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
+    event: &boss_protocol::GatekeeperEvent,
+    now: &str,
+) -> Result<()> {
+    if deps::gating_prereqs_for(tx, &event.work_item_id)?.is_empty() {
         return Err(refuse(
             Refusal::InvalidResolution,
             "The prerequisite no longer blocks the asking item.",
         ));
     }
-    crate::task_status_audit::execute(conn, "gatekeeper_dependency", ACTOR,
+    crate::task_status_audit::execute(tx, "gatekeeper_dependency", ACTOR,
         "UPDATE tasks SET blocked_reason = 'dependency', blocked_detail = NULL, autostart = 1,
          updated_at = ?2, last_status_actor = ?3 WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper'",
         params![event.work_item_id, now, ACTOR])?;
+    if let Some(task) = query_task(tx, &event.work_item_id)? {
+        ensure_gated_continuation(tx, pending, event, &task, now)?;
+    }
     Ok(())
 }
 
@@ -199,7 +237,7 @@ impl WorkDb {
                     withdraw_unbound_question(tx, event)?;
                     if id != event.work_item_id {
                         check_autostart(tx, event, &id)?;
-                        finish_dependency_gate(tx, event, &now)?;
+                        finish_dependency_gate(tx, pending, event, &now)?;
                     }
                     if complete_item_on_yes {
                         let ran: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM work_executions WHERE work_item_id = ?1)", [&id], |row| row.get(0))?;
@@ -224,7 +262,7 @@ impl WorkDb {
                         params![event.work_item_id, event.id], |row| row.get(0))?;
                     if !linked { return Err(refuse(Refusal::InvalidResolution, "An answer is required unless an audited prerequisite link handles the blocker.")); }
                     withdraw_unbound_question(tx, event)?;
-                    finish_dependency_gate(tx, event, &now)?;
+                    finish_dependency_gate(tx, pending, event, &now)?;
                     (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
                 GatekeeperResolution::Answer { answer: Some(answer) } => {
@@ -242,15 +280,75 @@ impl WorkDb {
                         }
                     }
                     answer_type.check_answer(&answer).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
+                    let task = query_task(tx, &event.work_item_id)?.context("asking item missing")?;
+                    let existing_prereq_target = match (&answer, answer_type) {
+                        (
+                            boss_protocol::OperatorAnswer::YesNo { value: true },
+                            OperatorAnswerType::LinkPrerequisiteTask { work_item_id, .. },
+                        ) => match crate::prerequisite_link::explicit_owner(tx, &task, answer_type)? {
+                            Some(owner) => Some(owner),
+                            None => query_task(tx, work_item_id)?,
+                        },
+                        (
+                            boss_protocol::OperatorAnswer::YesNo { value: true },
+                            OperatorAnswerType::CreatePrerequisiteTask { name, .. },
+                        ) => match crate::prerequisite_link::explicit_owner(tx, &task, answer_type)? {
+                            Some(owner) => Some(owner),
+                            None => crate::prerequisite_question::find_equivalent_open_task(tx, &task, name)?,
+                        },
+                        _ => None,
+                    };
+                    if let Some(ref prereq) = existing_prereq_target {
+                        if prereq.deleted_at.is_some() || prereq.product_id != event.product_id {
+                            return Err(refuse(
+                                Refusal::Scope,
+                                "The prerequisite target is outside the active event's product.",
+                            ));
+                        }
+                        let edited_by_operator: bool = tx.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM gatekeeper_event_operator_edits WHERE gatekeeper_event_id = ?1 AND work_item_id = ?2)",
+                            params![event.id, prereq.id],
+                            |row| row.get(0),
+                        )?;
+                        if edited_by_operator {
+                            return Err(refuse(
+                                Refusal::SupersededByOperator,
+                                "A human or interactive coordinator edit to the prerequisite target superseded this event.",
+                            ));
+                        }
+                    }
                     tx.execute("UPDATE operator_questions SET status = 'answered', answer_json = ?2, answered_by = ?3, answered_at = ?4 WHERE id = ?1",
                         params![record.question.id, serde_json::to_string(&answer)?, ACTOR, now])?;
-                    let task = query_task(tx, &event.work_item_id)?.context("asking item missing")?;
                     let answered_at = chrono::DateTime::from_timestamp(now.parse()?, 0).context("invalid answer time")?;
                     let ctx = crate::question_dedup::ItemAnswerContext::builder().pr_checker(self.pr_state_checker.as_ref())
                         .chosen(&answer).answered_at(answered_at).now(&now).actor(ACTOR).provenance(&event.id)
-                        .suppress_start(false).is_canonical(true).build();
-                    crate::question_dedup::apply_item_answer_in_tx(self, pending, tx,
+                        .suppress_start(true).background_admission(true).is_canonical(true).build();
+                    let effect = crate::question_dedup::apply_item_answer_in_tx(self, pending, tx,
                         crate::question_dedup::ItemAnswerTarget { task: &task, question: &record, proposal_id: event.proposal_id.as_deref().unwrap_or_default() }, &ctx)?;
+                    if let Some(prereq_id) = effect.prerequisite_work_item_id.as_deref()
+                        && existing_prereq_target.as_ref().is_some_and(|t| t.id == prereq_id)
+                    {
+                        crate::gatekeeper::record_gatekeeper_action_in_tx(
+                            tx,
+                            &event.id,
+                            Kind::AddDependency,
+                            prereq_id,
+                            &serde_json::json!({"dependent": event.work_item_id, "prerequisite": prereq_id, "via": "answer"}).to_string(),
+                            &now,
+                        )?;
+                    }
+                    for touched in effect.touched_work_item_ids {
+                        if touched != event.work_item_id {
+                            crate::gatekeeper::record_gatekeeper_action_in_tx(
+                                tx,
+                                &event.id,
+                                Kind::ResolveEvent,
+                                &touched,
+                                &serde_json::json!({"via": "answer"}).to_string(),
+                                &now,
+                            )?;
+                        }
+                    }
                     (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
                 GatekeeperResolution::PushBack { feedback } => {
@@ -295,13 +393,34 @@ impl WorkDb {
                 provenance: Some(&event.id),
             },
         )?;
+        let now = now_string();
         crate::task_status_audit::execute(
             tx,
             "gatekeeper_rebrief",
             ACTOR,
-            "UPDATE tasks SET status = 'todo', blocked_reason = NULL, blocked_detail = NULL, autostart = 1, last_status_actor = ?2 WHERE id = ?1 AND blocked_reason = 'awaiting_gatekeeper'",
-            params![event.work_item_id, ACTOR],
+            "UPDATE tasks SET status = 'todo', blocked_reason = NULL, blocked_detail = NULL, autostart = 1, last_status_actor = ?2, updated_at = ?3 WHERE id = ?1 AND blocked_reason = 'awaiting_gatekeeper'",
+            params![event.work_item_id, ACTOR, now],
         )?;
+        let Some(task) = query_task(tx, &event.work_item_id)? else {
+            return Ok(());
+        };
+        if !parking::upkeep_eligible(tx, &task.id)? {
+            return Ok(());
+        }
+        if !deps::gating_prereqs_for(tx, &task.id)?.is_empty() {
+            maybe_engine_block_dependent(pending, tx, &task.id, &now)?;
+            let task = query_task(tx, &task.id).require("task", &task.id)?;
+            ensure_gated_continuation(tx, pending, event, &task, &now)?;
+            return Ok(());
+        }
+        if task.kind == TaskKind::Revision {
+            if retired_spawning_attempt(tx, &task)?.is_none() {
+                reconcile_revision_execution(pending, tx, &mut ExecutionReconcileResult::default(), &task)?;
+            }
+        } else {
+            let view = continuation_view(event, &now);
+            crate::prerequisite_question::queue_ready_execution(tx, &task, &view)?;
+        }
         Ok(())
     }
 }

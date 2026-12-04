@@ -142,14 +142,17 @@ async fn brief_edits_are_audited_and_later_operator_edits_win_even_in_the_same_s
 #[tokio::test]
 async fn creation_is_capped_across_verbs_and_autostart_requires_the_correct_edge() {
     let (state, _dir, item) = fixture();
-    let before = snapshot(&state);
-    let reply = request(&state, json!({"type": "create_chore", "input": {"product_id": item.product_id, "name": "Unbounded work", "autostart": true}})).await;
-    assert_eq!(reply["reason"], "scope", "{reply}");
-    assert_eq!(snapshot(&state), before);
-    let reply = request(&state, json!({"type": "create_chore", "input": {"product_id": item.product_id, "name": "One prerequisite", "autostart": false}})).await;
+    // Creating with autostart=true (or omitted) clamps autostart to false per
+    // design section 4; autostart=true still requires a blocks prerequisite edge.
+    let reply = request(&state, json!({"type": "create_chore", "input": {"product_id": item.product_id, "name": "One prerequisite", "autostart": true}})).await;
     assert_eq!(reply["type"], "work_item_created", "{reply}");
+    assert_eq!(reply["item"]["autostart"], false, "{reply}");
     let actions = state.work_db.list_gatekeeper_actions_for_event("gk_test").unwrap();
     let created = actions[0].target_id.clone();
+    let WorkItem::Chore(created_chore) = state.work_db.get_work_item(&created).unwrap() else {
+        panic!("expected chore");
+    };
+    assert!(!created_chore.autostart);
     let before = snapshot(&state);
     let reply = request(&state, json!({"type": "create_revision", "input": {"parent_task_id": item.id, "description": "Second item", "autostart": false}})).await;
     assert_eq!(reply["reason"], "creation_limit", "{reply}");
@@ -715,4 +718,419 @@ async fn bound_owner_actions_cannot_be_answered_or_replaced_and_survive_forwardi
         )
         .unwrap();
     assert_eq!(stored, payload);
+}
+
+#[tokio::test]
+async fn resolutions_queue_continuations_and_unblock_to_ready_when_prerequisite_completes() {
+    // 1. PushBack and ReBrief queue a ready continuation preserving preferred_workspace_id.
+    for outcome in [
+        json!({"outcome": "push_back", "feedback": "Check the generated schema file"}),
+        json!({"outcome": "re_brief", "description": "Updated brief with concrete steps"}),
+    ] {
+        let (state, _dir, item) = fixture();
+        state.execution_coordinator.pause_dispatch(
+            1,
+            boss_engine_dispatch::coordinator::DispatchPauseOrigin::Operator,
+            boss_protocol::PauseReason::new("Inspect queued continuation deterministically").unwrap(),
+        );
+        let asking_exec = state
+            .work_db
+            .get_gatekeeper_event("gk_test")
+            .unwrap()
+            .unwrap()
+            .execution_id;
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET preferred_workspace_id = 'ws-sticky' WHERE id = ?1",
+                [&asking_exec],
+            )
+            .unwrap();
+        let reply = request(&state, resolution(outcome)).await;
+        assert_eq!(reply["type"], "gatekeeper_event", "{reply}");
+        let executions = state.work_db.list_executions(Some(&item.id)).unwrap();
+        let continuation = executions
+            .iter()
+            .find(|e| e.id != asking_exec)
+            .expect("ready continuation must be queued");
+        assert_eq!(continuation.status, boss_protocol::ExecutionStatus::Ready);
+        assert_eq!(continuation.preferred_workspace_id.as_deref(), Some("ws-sticky"));
+        assert!(
+            !state
+                .work_db
+                .execution_has_operator_forced_admission(&continuation.id)
+                .unwrap()
+        );
+    }
+
+    // 2. Answer(None) and RaiseCard on a prerequisite queue a waiting_dependency
+    // continuation that promotes to ready when the prerequisite finishes.
+    for use_raise_card in [false, true] {
+        let (state, _dir, item) = fixture();
+        state.execution_coordinator.pause_dispatch(
+            1,
+            boss_engine_dispatch::coordinator::DispatchPauseOrigin::Operator,
+            boss_protocol::PauseReason::new("Inspect queued continuation deterministically").unwrap(),
+        );
+        let asking_exec = state
+            .work_db
+            .get_gatekeeper_event("gk_test")
+            .unwrap()
+            .unwrap()
+            .execution_id;
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET preferred_workspace_id = 'ws-prereq' WHERE id = ?1",
+                [&asking_exec],
+            )
+            .unwrap();
+        request(
+            &state,
+            json!({"type": "create_chore", "input": {"product_id": item.product_id, "name": "Shared blocker", "autostart": false}}),
+        )
+        .await;
+        let prereq = state.work_db.list_gatekeeper_actions_for_event("gk_test").unwrap()[0]
+            .target_id
+            .clone();
+        request(
+            &state,
+            json!({"type": "add_dependency", "input": {"dependent": item.id, "prerequisite": prereq}}),
+        )
+        .await;
+        let res = if use_raise_card {
+            json!({"outcome": "raise_card", "on_item": prereq,
+                "question": {"text": "Replace the build credential?", "explanation": EXPLANATION, "answer_type": {"kind": "yes_no"}},
+                "complete_item_on_yes": true})
+        } else {
+            json!({"outcome": "answer"})
+        };
+        let reply = request(&state, resolution(res)).await;
+        assert_eq!(reply["type"], "gatekeeper_event", "{reply}");
+        let WorkItem::Chore(task) = state.work_db.get_work_item(&item.id).unwrap() else {
+            panic!("expected chore");
+        };
+        assert_eq!(task.blocked_reason.as_deref(), Some("dependency"));
+        let executions = state.work_db.list_executions(Some(&item.id)).unwrap();
+        let waiting = executions
+            .iter()
+            .find(|e| e.id != asking_exec)
+            .expect("waiting_dependency continuation must be queued");
+        assert_eq!(waiting.status, boss_protocol::ExecutionStatus::WaitingDependency);
+        assert_eq!(waiting.preferred_workspace_id.as_deref(), Some("ws-prereq"));
+
+        // Complete the prerequisite and confirm the continuation promotes to ready.
+        if use_raise_card {
+            let qid = state.work_db.list_operator_questions(&prereq).unwrap()[0]
+                .question
+                .id
+                .clone();
+            state
+                .work_db
+                .answer_operator_question(&qid, boss_protocol::OperatorAnswer::YesNo { value: true })
+                .unwrap();
+        } else {
+            state
+                .work_db
+                .update_task(&prereq, WorkItemPatch::builder().status("done").build(), "human")
+                .unwrap();
+        }
+        let WorkItem::Chore(unblocked) = state.work_db.get_work_item(&item.id).unwrap() else {
+            panic!("expected chore");
+        };
+        assert_eq!(unblocked.status, boss_protocol::TaskStatus::Todo);
+        let promoted = state.work_db.get_execution(&waiting.id).unwrap();
+        assert!(
+            matches!(
+                promoted.status,
+                boss_protocol::ExecutionStatus::Ready
+                    | boss_protocol::ExecutionStatus::Claimed
+                    | boss_protocol::ExecutionStatus::Running
+            ),
+            "continuation must become dispatchable after prerequisite completes, got {:?}",
+            promoted.status
+        );
+    }
+}
+
+#[tokio::test]
+async fn background_answer_does_not_inherit_operator_forced_admission_past_dispatch_pause() {
+    let (state, _dir, item) = fixture();
+    let asking_exec = state
+        .work_db
+        .get_gatekeeper_event("gk_test")
+        .unwrap()
+        .unwrap()
+        .execution_id;
+    state.work_db.mark_execution_force_launched(&asking_exec).unwrap();
+    state.execution_coordinator.pause_dispatch(
+        1,
+        boss_engine_dispatch::coordinator::DispatchPauseOrigin::Operator,
+        boss_protocol::PauseReason::new("Paused by human").unwrap(),
+    );
+    question(&state, &item, json!({"kind": "yes_no"}));
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "answer", "answer": {"kind": "yes_no", "value": true}})),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_event", "{reply}");
+    assert!(state.execution_coordinator.is_dispatch_paused());
+    let executions = state.work_db.list_executions(Some(&item.id)).unwrap();
+    let continuation = executions
+        .iter()
+        .find(|e| e.id != asking_exec)
+        .expect("ready continuation must be queued");
+    assert_eq!(continuation.status, boss_protocol::ExecutionStatus::Ready);
+    assert!(
+        !state
+            .work_db
+            .execution_has_operator_forced_admission(&continuation.id)
+            .unwrap(),
+        "background answer must not stamp operator_forced_admission"
+    );
+    assert!(
+        !state.work_db.execution_force_launched(&continuation.id).unwrap(),
+        "background answer must not inherit force_launched privilege"
+    );
+}
+
+#[tokio::test]
+async fn answer_prerequisite_link_and_same_name_dedup_are_link_only_and_respect_operator_edits() {
+    // Explicit link and same-name dedup must not enable autostart or start an existing task.
+    for is_explicit_link in [true, false] {
+        let (state, _dir, item) = fixture();
+        let existing = create_test_chore_manual(&state.work_db, item.product_id.clone(), "Existing backlog fix");
+        assert!(!existing.autostart);
+        let answer_type = if is_explicit_link {
+            json!({"kind": "link_prerequisite_task", "work_item_id": existing.id, "name": existing.name})
+        } else {
+            json!({"kind": "create_prerequisite_task", "name": "Existing backlog fix", "brief": "Fix it"})
+        };
+        question(&state, &item, answer_type);
+        let reply = request(
+            &state,
+            resolution(json!({"outcome": "answer", "answer": {"kind": "yes_no", "value": true}})),
+        )
+        .await;
+        assert_eq!(reply["type"], "gatekeeper_event", "{reply}");
+        let WorkItem::Chore(refreshed) = state.work_db.get_work_item(&existing.id).unwrap() else {
+            panic!("expected chore");
+        };
+        assert!(
+            !refreshed.autostart,
+            "existing out-of-scope prerequisite must remain autostart=false"
+        );
+        assert!(
+            state.work_db.list_executions(Some(&existing.id)).unwrap().is_empty(),
+            "existing out-of-scope prerequisite must not be started"
+        );
+        let actions = state.work_db.list_gatekeeper_actions_for_event("gk_test").unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.action_kind == boss_protocol::GatekeeperActionKind::AddDependency
+                    && a.target_id == existing.id),
+            "existing prerequisite link must be recorded in gatekeeper_actions: {actions:?}"
+        );
+    }
+
+    // A human edit to the existing prerequisite after event creation supersedes the event.
+    for is_explicit_link in [true, false] {
+        let (state, _dir, item) = fixture();
+        let existing = create_test_chore_manual(&state.work_db, item.product_id.clone(), "Shared backlog fix");
+        let answer_type = if is_explicit_link {
+            json!({"kind": "link_prerequisite_task", "work_item_id": existing.id, "name": existing.name})
+        } else {
+            json!({"kind": "create_prerequisite_task", "name": "Shared backlog fix", "brief": "Fix it"})
+        };
+        question(&state, &item, answer_type);
+        state
+            .work_db
+            .update_task(
+                &existing.id,
+                WorkItemPatch::builder()
+                    .description("Human edited prerequisite")
+                    .build(),
+                "human",
+            )
+            .unwrap();
+        let reply = request(
+            &state,
+            resolution(json!({"outcome": "answer", "answer": {"kind": "yes_no", "value": true}})),
+        )
+        .await;
+        assert_eq!(reply["type"], "gatekeeper_superseded_by_operator", "{reply}");
+        assert!(
+            state
+                .work_db
+                .list_dependencies(boss_protocol::ListDependenciesInput {
+                    work_item: item.id.clone(),
+                    direction: None,
+                })
+                .unwrap()
+                .prerequisites
+                .is_empty(),
+            "superseded answer must not add dependency edges"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gatekeeper_creation_refuses_forbidden_input_fields_with_no_writes() {
+    let (state, _dir, item) = fixture();
+    let sibling = create_test_chore_manual(&state.work_db, item.product_id.clone(), "Sibling");
+    let project = state
+        .work_db
+        .create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(&item.product_id)
+                .name("Project")
+                .build(),
+        )
+        .unwrap();
+    let forbidden_chore_fields: Vec<Value> = vec![
+        json!({"force_duplicate": true}),
+        json!({"human_driven": true}),
+        json!({"deferred": true}),
+        json!({"depends_on": [sibling.id]}),
+        json!({"repo_remote_url": "https://github.com/example/other.git"}),
+        json!({"driver": "codex"}),
+        json!({"model_override": "claude-opus-4"}),
+        json!({"reasoning": "investigation"}),
+        json!({"priority": "high"}),
+    ];
+    for extra in &forbidden_chore_fields {
+        let mut chore_input = json!({"product_id": item.product_id, "name": "Bad chore", "autostart": false});
+        chore_input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let before = snapshot(&state);
+        let reply = request(&state, json!({"type": "create_chore", "input": chore_input})).await;
+        assert_eq!(reply["type"], "gatekeeper_rejected", "{extra}: {reply}");
+        assert_eq!(reply["reason"], "scope", "{extra}: {reply}");
+        assert_eq!(snapshot(&state), before, "{extra}");
+
+        let mut task_input =
+            json!({"product_id": item.product_id, "project_id": project.id, "name": "Bad task", "autostart": false});
+        task_input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let before = snapshot(&state);
+        let reply = request(&state, json!({"type": "create_task", "input": task_input})).await;
+        assert_eq!(reply["type"], "gatekeeper_rejected", "{extra}: {reply}");
+        assert_eq!(reply["reason"], "scope", "{extra}: {reply}");
+        assert_eq!(snapshot(&state), before, "{extra}");
+    }
+    for extra in [
+        json!({"force_duplicate": true}),
+        json!({"depends_on": [sibling.id]}),
+        json!({"driver": "codex"}),
+        json!({"model_override": "claude-opus-4"}),
+        json!({"reasoning": "investigation"}),
+        json!({"priority": "high"}),
+        json!({"ci_fix": true}),
+    ] {
+        let mut rev_input = json!({"parent_task_id": item.id, "description": "Bad rev", "autostart": false});
+        rev_input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let before = snapshot(&state);
+        let reply = request(&state, json!({"type": "create_revision", "input": rev_input})).await;
+        assert_eq!(reply["type"], "gatekeeper_rejected", "{extra}: {reply}");
+        assert_eq!(reply["reason"], "scope", "{extra}: {reply}");
+        assert_eq!(snapshot(&state), before, "{extra}");
+    }
+}
+
+#[tokio::test]
+async fn human_dependency_and_question_writes_supersede_evaluating_events() {
+    // Adding a dependency outside the gatekeeper transaction supersedes the event.
+    let (state, _dir, item) = fixture();
+    let other = create_test_chore_manual(&state.work_db, item.product_id.clone(), "Other");
+    state
+        .work_db
+        .add_dependency(boss_protocol::AddDependencyInput {
+            dependent: item.id.clone(),
+            prerequisite: other.id.clone(),
+            relation: Some("blocks".into()),
+        })
+        .unwrap();
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "push_back", "feedback": "Try again"})),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_superseded_by_operator", "{reply}");
+
+    // Removing a dependency outside the gatekeeper transaction supersedes the event.
+    let (state, _dir, item) = fixture();
+    let other = create_test_chore_manual(&state.work_db, item.product_id.clone(), "Other");
+    request(
+        &state,
+        json!({"type": "add_dependency", "input": {"dependent": item.id, "prerequisite": other.id}}),
+    )
+    .await;
+    state
+        .work_db
+        .remove_dependency(boss_protocol::RemoveDependencyInput {
+            dependent: item.id.clone(),
+            prerequisite: other.id.clone(),
+            relation: Some("blocks".into()),
+        })
+        .unwrap();
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "push_back", "feedback": "Try again"})),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_superseded_by_operator", "{reply}");
+
+    // A human answering the pending question supersedes the event.
+    let (state, _dir, item) = fixture();
+    question(&state, &item, json!({"kind": "yes_no"}));
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'answered', answered_by = 'human' WHERE id = 'oq_test'",
+            [],
+        )
+        .unwrap();
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "push_back", "feedback": "Try again"})),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_superseded_by_operator", "{reply}");
+}
+
+#[tokio::test]
+async fn stop_run_rejects_unknown_run_id_without_falling_back_to_execution_id() {
+    let (state, _dir, item) = fixture();
+    let live_exec = state
+        .work_db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&item.id)
+                .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                .status(boss_protocol::ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    for bad_id in ["run_missing", live_exec.id.as_str()] {
+        let before = snapshot(&state);
+        let reply = request(&state, json!({"type": "stop_run", "run_id": bad_id})).await;
+        assert_eq!(reply["type"], "gatekeeper_rejected", "{bad_id}: {reply}");
+        assert_eq!(reply["reason"], "invalid_resolution", "{bad_id}: {reply}");
+        assert_eq!(snapshot(&state), before, "{bad_id}");
+    }
 }

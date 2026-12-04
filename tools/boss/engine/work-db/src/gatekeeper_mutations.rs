@@ -8,7 +8,7 @@ pub struct GatekeeperMutationResult {
     pub release_execution_ids: Vec<String>,
 }
 
-fn creation_allowed(conn: &Connection, event: &boss_protocol::GatekeeperEvent, autostart: bool) -> Result<()> {
+fn creation_allowed(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM gatekeeper_actions WHERE gatekeeper_event_id = ?1
          AND action_kind IN ('create_followup', 'create_prerequisite', 'create_revision')",
@@ -21,11 +21,17 @@ fn creation_allowed(conn: &Connection, event: &boss_protocol::GatekeeperEvent, a
             "An event may create at most one work item.",
         ));
     }
-    if autostart {
-        return Err(refuse(
-            Refusal::Scope,
-            "Create with autostart disabled, link the blocks prerequisite, then enable autostart.",
-        ));
+    Ok(())
+}
+
+/// Mirror the `UpdateWorkItem` allowlist on gatekeeper creation: refuse
+/// duplicate-guard bypasses, human-driven/deferred flags, unaudited
+/// create-time dependency edges, and repo/driver/model/reasoning/priority
+/// overrides. Dependencies must be routed through the audited `AddDependency`
+/// verb so every edge is recorded in `gatekeeper_actions`.
+fn refuse_forbidden_create_fields(label: &str, checks: &[(&str, bool)]) -> Result<()> {
+    if let Some((field, _)) = checks.iter().find(|(_, forbidden)| *forbidden) {
+        return Err(refuse(Refusal::Scope, format!("{label} cannot set {field}.")));
     }
     Ok(())
 }
@@ -93,10 +99,28 @@ impl WorkDb {
                     (FrontendEvent::WorkItemUpdated { item }, kind, id)
                 }
                 FrontendRequest::CreateChore { mut input } => {
-                    creation_allowed(tx, event, input.autostart)?;
+                    creation_allowed(tx, event)?;
                     if input.product_id != event.product_id {
                         return Err(refuse(Refusal::Scope, "Creation must stay in the asking product."));
                     }
+                    refuse_forbidden_create_fields(
+                        "Background creation",
+                        &[
+                            ("force_duplicate", input.force_duplicate),
+                            ("human_driven", input.human_driven),
+                            ("deferred", input.deferred),
+                            ("depends_on", !input.depends_on.is_empty()),
+                            ("repo_remote_url", input.repo_remote_url.is_some()),
+                            ("driver", input.driver.is_some()),
+                            ("model_override", input.model_override.is_some()),
+                            ("reasoning", input.reasoning.is_some()),
+                            ("priority", input.priority.is_some()),
+                        ],
+                    )?;
+                    // Force autostart=false on creation; enabling autostart
+                    // requires linking a blocks prerequisite via AddDependency
+                    // and then updating autostart.
+                    input.autostart = false;
                     input.created_via = Some(ACTOR.to_owned());
                     let task = insert_chore_in_tx_as_actor_with_provenance(tx, input, ACTOR, Some(&event.id))?;
                     let id = task.id.clone();
@@ -109,10 +133,25 @@ impl WorkDb {
                     )
                 }
                 FrontendRequest::CreateTask { mut input } => {
-                    creation_allowed(tx, event, input.autostart)?;
+                    creation_allowed(tx, event)?;
                     if input.product_id != event.product_id {
                         return Err(refuse(Refusal::Scope, "Creation must stay in the asking product."));
                     }
+                    refuse_forbidden_create_fields(
+                        "Background creation",
+                        &[
+                            ("force_duplicate", input.force_duplicate),
+                            ("human_driven", input.human_driven),
+                            ("deferred", input.deferred),
+                            ("depends_on", !input.depends_on.is_empty()),
+                            ("repo_remote_url", input.repo_remote_url.is_some()),
+                            ("driver", input.driver.is_some()),
+                            ("model_override", input.model_override.is_some()),
+                            ("reasoning", input.reasoning.is_some()),
+                            ("priority", input.priority.is_some()),
+                        ],
+                    )?;
+                    input.autostart = false;
                     input.created_via = Some(ACTOR.to_owned());
                     let task = insert_task_in_tx_as_actor_with_provenance(tx, input, ACTOR, Some(&event.id))?;
                     let id = task.id.clone();
@@ -125,7 +164,24 @@ impl WorkDb {
                     )
                 }
                 FrontendRequest::CreateRevision { mut input } => {
-                    creation_allowed(tx, event, input.autostart)?;
+                    creation_allowed(tx, event)?;
+                    refuse_forbidden_create_fields(
+                        "Background revision creation",
+                        &[
+                            ("force_duplicate", input.force_duplicate),
+                            ("depends_on", !input.depends_on.is_empty()),
+                            ("driver", input.driver.is_some()),
+                            ("model_override", input.model_override.is_some()),
+                            ("reasoning", input.reasoning.is_some()),
+                            ("priority", input.priority.is_some()),
+                            (
+                                "ci_fix",
+                                input.ci_fix
+                                    || input.ci_fix_target_head_sha.is_some()
+                                    || input.ci_fix_target_attempt_id.is_some(),
+                            ),
+                        ],
+                    )?;
                     input.parent_task_id = task_id(tx, &input.parent_task_id)?;
                     let asking = query_task(tx, &event.work_item_id)?.context("asking item missing")?;
                     let parent = query_task(tx, &input.parent_task_id)?.context("revision parent missing")?;
@@ -137,6 +193,7 @@ impl WorkDb {
                             "Revisions must stay on the asking item's PR chain.",
                         ));
                     }
+                    input.autostart = false;
                     input.created_via = Some(ACTOR.to_owned());
                     let task = crate::revision_helpers::assert_parent_revisable_and_insert_as_actor_with_provenance(
                         pending,

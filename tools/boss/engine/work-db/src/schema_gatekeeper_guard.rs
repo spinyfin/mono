@@ -5,34 +5,67 @@ use rusqlite::Connection;
 
 pub(super) const MIGRATION_ID: &str = "20261204_0800_gatekeeper_mutation_context";
 
+const EXEMPTED_TASK_OVERRIDE_TRIGGERS_SQL: &str = "
+DROP TRIGGER IF EXISTS operator_questions_task_override;
+CREATE TRIGGER operator_questions_task_override
+AFTER UPDATE OF status, blocked_reason, deleted_at ON tasks
+WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
+  AND (
+    NEW.deleted_at IS NOT OLD.deleted_at
+    OR NEW.status IS NOT OLD.status
+    OR NEW.blocked_reason IS NOT OLD.blocked_reason
+  )
+BEGIN
+    UPDATE operator_questions
+    SET status = 'withdrawn', withdrawn_reason = CASE
+        WHEN NEW.deleted_at IS NOT NULL THEN 'task_deleted'
+        WHEN NEW.status != 'blocked' THEN 'status_edited'
+        ELSE 'reason_edited' END
+    WHERE work_item_id = NEW.id
+      AND status IN ('open', 'pending_gatekeeper')
+      AND (NEW.deleted_at IS NOT NULL
+        OR (NEW.status IS NOT OLD.status AND NEW.status != 'blocked')
+        OR (NEW.blocked_reason IS NOT OLD.blocked_reason
+            AND ((status = 'open' AND NEW.blocked_reason IS NOT 'awaiting_operator_answer')
+              OR (status = 'pending_gatekeeper' AND NEW.blocked_reason IS NOT 'awaiting_gatekeeper'))));
+END;
+
+DROP TRIGGER IF EXISTS gatekeeper_events_task_override;
+CREATE TRIGGER gatekeeper_events_task_override
+AFTER UPDATE OF status, blocked_reason, deleted_at ON tasks
+WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
+  AND (
+    NEW.deleted_at IS NOT OLD.deleted_at
+    OR NEW.status IS NOT OLD.status
+    OR NEW.blocked_reason IS NOT OLD.blocked_reason
+  )
+BEGIN
+    UPDATE gatekeeper_events
+    SET state = 'resolved',
+        disposition = 'superseded_by_operator',
+        resolved_at = strftime('%s', 'now')
+    WHERE work_item_id = NEW.id
+      AND state IN ('queued', 'evaluating')
+      AND (NEW.deleted_at IS NOT NULL
+        OR (NEW.status IS NOT OLD.status AND NEW.status != 'blocked')
+        OR (NEW.blocked_reason IS NOT OLD.blocked_reason
+            AND NEW.blocked_reason IS NOT 'awaiting_gatekeeper'));
+END;
+";
+
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS gatekeeper_mutation_context (
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
             event_id TEXT NOT NULL REFERENCES gatekeeper_events(id)
+        );
+        CREATE TABLE IF NOT EXISTS gatekeeper_event_operator_edits (
+            gatekeeper_event_id TEXT NOT NULL REFERENCES gatekeeper_events(id),
+            work_item_id TEXT NOT NULL,
+            PRIMARY KEY (gatekeeper_event_id, work_item_id)
         );",
     )?;
-    // Preserve each installed trigger's withdrawal semantics; only an engine
-    // transaction carrying this context may suppress its override detection.
-    for name in ["gatekeeper_events_task_override", "operator_questions_task_override"] {
-        let sql: String = conn.query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
-            [name],
-            |row| row.get(0),
-        )?;
-        if sql.contains("gatekeeper_mutation_context") {
-            continue;
-        }
-        let (head, tail) = sql
-            .split_once("WHEN ")
-            .ok_or_else(|| anyhow::anyhow!("missing trigger condition: {name}"))?;
-        let (condition, body) = tail
-            .split_once("BEGIN")
-            .ok_or_else(|| anyhow::anyhow!("missing trigger body: {name}"))?;
-        conn.execute_batch(&format!(
-            "DROP TRIGGER {name}; {head}WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context) AND ({condition}) BEGIN{body}"
-        ))?;
-    }
+    conn.execute_batch(EXEMPTED_TASK_OVERRIDE_TRIGGERS_SQL)?;
     conn.execute_batch(
         "DROP TRIGGER IF EXISTS gatekeeper_operator_edit;
          CREATE TRIGGER gatekeeper_operator_edit
@@ -40,11 +73,67 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
          WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
            AND EXISTS (SELECT 1 FROM task_status_audit_context WHERE actor IN ('human', 'boss'))
          BEGIN
+           INSERT OR IGNORE INTO gatekeeper_event_operator_edits (gatekeeper_event_id, work_item_id)
+           SELECT id, NEW.id FROM gatekeeper_events WHERE state IN ('queued', 'evaluating');
            UPDATE gatekeeper_events
            SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = strftime('%s', 'now')
            WHERE state IN ('queued', 'evaluating')
-             AND (work_item_id = NEW.id OR id IN (
-                 SELECT gatekeeper_event_id FROM gatekeeper_actions WHERE target_id = NEW.id));
+             AND (
+               work_item_id = NEW.id
+               OR id IN (SELECT gatekeeper_event_id FROM gatekeeper_actions WHERE target_id = NEW.id)
+             );
+         END;
+         DROP TRIGGER IF EXISTS gatekeeper_operator_question_edit;
+         CREATE TRIGGER gatekeeper_operator_question_edit
+         AFTER UPDATE OF status ON operator_questions
+         WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
+           AND OLD.status IS NOT NEW.status
+           AND (
+             NEW.answered_by IN ('human', 'boss')
+             OR (NEW.status = 'withdrawn' AND NEW.withdrawn_reason = 'dismissed')
+             OR EXISTS (SELECT 1 FROM task_status_audit_context WHERE actor IN ('human', 'boss'))
+           )
+         BEGIN
+           UPDATE gatekeeper_events
+           SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = strftime('%s', 'now')
+           WHERE state IN ('queued', 'evaluating')
+             AND (
+               work_item_id = NEW.work_item_id
+               OR (NEW.gatekeeper_event_id IS NOT NULL AND id = NEW.gatekeeper_event_id)
+               OR id IN (SELECT gatekeeper_event_id FROM gatekeeper_actions WHERE target_id = NEW.work_item_id)
+             );
+         END;
+         DROP TRIGGER IF EXISTS gatekeeper_operator_dep_insert;
+         CREATE TRIGGER gatekeeper_operator_dep_insert
+         AFTER INSERT ON work_item_dependencies
+         WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
+         BEGIN
+           UPDATE gatekeeper_events
+           SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = strftime('%s', 'now')
+           WHERE state IN ('queued', 'evaluating')
+             AND (
+               work_item_id IN (NEW.dependent_id, NEW.prerequisite_id)
+               OR id IN (
+                 SELECT gatekeeper_event_id FROM gatekeeper_actions
+                 WHERE target_id IN (NEW.dependent_id, NEW.prerequisite_id)
+               )
+             );
+         END;
+         DROP TRIGGER IF EXISTS gatekeeper_operator_dep_delete;
+         CREATE TRIGGER gatekeeper_operator_dep_delete
+         AFTER DELETE ON work_item_dependencies
+         WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
+         BEGIN
+           UPDATE gatekeeper_events
+           SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = strftime('%s', 'now')
+           WHERE state IN ('queued', 'evaluating')
+             AND (
+               work_item_id IN (OLD.dependent_id, OLD.prerequisite_id)
+               OR id IN (
+                 SELECT gatekeeper_event_id FROM gatekeeper_actions
+                 WHERE target_id IN (OLD.dependent_id, OLD.prerequisite_id)
+               )
+             );
          END;
          DROP TRIGGER IF EXISTS gatekeeper_superseded_pending_question;
          CREATE TRIGGER gatekeeper_superseded_pending_question
@@ -71,9 +160,34 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
 pub(crate) fn drop_for_upgrade_test(conn: &Connection) {
     conn.execute_batch(
         "DROP TRIGGER IF EXISTS gatekeeper_operator_edit;
+        DROP TRIGGER IF EXISTS gatekeeper_operator_question_edit;
+        DROP TRIGGER IF EXISTS gatekeeper_operator_dep_insert;
+        DROP TRIGGER IF EXISTS gatekeeper_operator_dep_delete;
         DROP TRIGGER IF EXISTS gatekeeper_superseded_pending_question;",
     )
     .unwrap();
     conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
         .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bootstrap_installs_gatekeeper_mutation_context_exempted_override_triggers() {
+        let db = crate::WorkDb::open_in_memory().unwrap();
+        let conn = db.connect().unwrap();
+        for trigger in ["gatekeeper_events_task_override", "operator_questions_task_override"] {
+            let sql: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                    [trigger],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                sql.contains("gatekeeper_mutation_context"),
+                "{trigger} missing gatekeeper_mutation_context exemption: {sql}"
+            );
+        }
+    }
 }

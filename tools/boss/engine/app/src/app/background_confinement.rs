@@ -58,9 +58,9 @@ impl ServerState {
             {
                 return None;
             }
-            // These boundaries remain closed even after audited event mutations
-            // are introduced. All answers are closed here: pending-event resolution
-            // will use a separate transaction, never the human card answer route.
+            // These human-only boundaries remain closed for background sessions.
+            // Pending questions are resolved via ResolveGatekeeperEvent, never
+            // AnswerOperatorQuestion.
             if critical_write(request)
                 || matches!(
                     request,
