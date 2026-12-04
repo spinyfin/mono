@@ -300,11 +300,34 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
         Ok(records) => records,
         Err(err) => return send_work_error(&sink, &request_id, &err),
     };
+    let event_records = match experiment.as_deref() {
+        Some(key) => match work_db.experiment_event_records(key, since_epoch_s, until_epoch_s) {
+            Ok(records) => records,
+            Err(err) => return send_work_error(&sink, &request_id, &err),
+        },
+        None => Vec::new(),
+    };
     let applicable_drivers = spec.and_then(|s| s.focus.applicable_drivers.drivers());
     let run_predicate = spec.and_then(|s| s.focus.run_predicate);
+    let listing = server_state.feature_flags.list_experiments();
+    let expected_treatment_share = listing
+        .iter()
+        .find(|entry| Some(entry.spec.key) == experiment.as_deref())
+        .map(|entry| {
+            if matches!(entry.state, boss_feature_flags::ExperimentListState::All) {
+                1.0
+            } else {
+                f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0
+            }
+        });
     let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_with_options(
         &records,
         &boss_engine_runtime::cost_report::outcomes::ExperimentOutcomesOptions {
+            event_records: Some(&event_records),
+            guardrail: spec.and_then(|s| s.focus.guardrail),
+            qualification_source: spec.map(|s| s.focus.qualification_source),
+            expected_treatment_share,
+            observed_at_epoch_s: Some(boss_engine_utils::epoch_time::now_epoch_secs()),
             experiment: experiment.as_deref(),
             primary_stage: spec.map(|s| s.focus.primary_stage),
             run_predicate_label: run_predicate.map(|p| p.label()),
@@ -315,7 +338,11 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             until_epoch_s,
         },
     );
-    let listing = server_state.feature_flags.list_experiments();
+    if expected_treatment_share.is_some_and(|p| p == 0.0 || p == 1.0) {
+        outcomes
+            .notes
+            .push("Sample-ratio test is unavailable: the experiment is not split.".into());
+    }
     if let Some(key) = experiment.as_deref()
         && !listing.iter().any(|entry| entry.spec.key == key)
     {
@@ -911,6 +938,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_reads_launches_without_prs_and_outside_family_open_window() {
+        let (state, _dir) = test_server_state();
+        let product = boss_work_db::test_support::create_product(&state.work_db);
+        for (key, no_pr) in [("investigation_routing", true), ("ci_fix_standard_tier", false)] {
+            let arms = format!(r#"{{"{key}":"treatment"}}"#);
+            let root = seed_family(&state, &product, key, &arms, false);
+            let conn = state.work_db.connect().unwrap();
+            conn.execute(
+                "UPDATE pr_family_outcomes SET opened_at = '1' WHERE work_item_id = ?1",
+                [&root],
+            )
+            .unwrap();
+            if no_pr {
+                conn.execute("UPDATE tasks SET pr_url = NULL WHERE id = ?1", [&root])
+                    .unwrap();
+            } else {
+                conn.execute("UPDATE tasks SET created_via = 'ci-fix:queue' WHERE id = ?1", [&root])
+                    .unwrap();
+                conn.execute(
+                    "UPDATE work_executions SET kind = 'revision_implementation' WHERE work_item_id = ?1",
+                    [&root],
+                )
+                .unwrap();
+            }
+            let execution: String = conn
+                .query_row(
+                    "SELECT id FROM work_executions WHERE work_item_id = ?1",
+                    [&root],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            drop(conn);
+            let run = state
+                .work_db
+                .create_run(
+                    boss_protocol::CreateRunInput::builder()
+                        .execution_id(&execution)
+                        .agent_id("worker")
+                        .status("completed")
+                        .build(),
+                )
+                .unwrap();
+            state
+                .work_db
+                .connect()
+                .unwrap()
+                .execute("UPDATE work_runs SET created_at = '86400' WHERE id = ?1", [&run.id])
+                .unwrap();
+            state
+                .work_db
+                .record_run_experiment_matches(&run.id, &[key.to_owned()], Some(no_pr))
+                .unwrap();
+            let (_, payload) =
+                ask_experiment_opts(&state, Some(key), Some(86_400), Some(172_800), false, "health").await;
+            let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
+                panic!("expected report, got {payload:?}");
+            };
+            assert_eq!(report.outcomes.arms[0].outcomes.families, 0);
+            let health = report.outcomes.health.unwrap();
+            assert_eq!(health.overall.arms[0].qualifying_events, Some(1), "{key}");
+            assert_eq!(health.overall.arms[0].qualifying_events_per_day, Some(1.0), "{key}");
+        }
+    }
+
+    #[tokio::test]
     async fn experiment_outcomes_reads_arms_from_the_launch_record_and_lists_every_experiment() {
         let (state, _dir) = test_server_state();
         let product = boss_work_db::test_support::create_product(&state.work_db);
@@ -1281,6 +1373,8 @@ mod tests {
                 requires: &["review_batch_fanout"],
                 splits: true,
                 focus: ExperimentFocus {
+                    guardrail: None,
+                    qualification_source: boss_feature_flags::QualificationSource::PrimaryStage,
                     primary_stage: "pre_merge_review",
                     applicable_drivers: ApplicableDrivers::Only(&["claude"]),
                     run_predicate: None,

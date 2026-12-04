@@ -390,6 +390,7 @@ struct ArmOutcomes: Codable, Equatable, Hashable, Sendable, Identifiable {
 }
 
 struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
+    var health: ExperimentHealth? = nil
     var primaryStage: String?
     var runPredicateLabel: String? = nil
     var reachedStage: Bool = false
@@ -455,6 +456,7 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         primaryStage = try c.decodeIfPresent(String.self, forKey: .primaryStage)
+        health = try c.decodeIfPresent(ExperimentHealth.self, forKey: .health)
         runPredicateLabel = try c.decodeIfPresent(String.self, forKey: .runPredicateLabel)
         reachedStage = try c.decodeIfPresent(Bool.self, forKey: .reachedStage) ?? false
         experiment = try c.decodeIfPresent(String.self, forKey: .experiment)

@@ -11,10 +11,18 @@ pub(crate) fn migrate_run_experiment_matches(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Parse a canonical `work_runs.experiment_matches` JSON array of experiment
-/// keys, or `None` when the text is unreadable.
+/// Read matched keys from the qualification envelope or a legacy JSON array.
+/// Unreadable measurements remain unknown.
 pub(crate) fn parse_experiment_matches(text: &str) -> Option<Vec<String>> {
-    serde_json::from_str::<Vec<String>>(text).ok()
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    serde_json::from_value(value.get("matches").unwrap_or(&value).clone()).ok()
+}
+
+pub(crate) fn parse_investigation_routing_qualification(text: &str) -> Option<bool> {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()?
+        .get("investigation_routing_qualifies")?
+        .as_bool()
 }
 
 /// The arm values an experiment arm set may hold, in the launch record's
@@ -248,15 +256,24 @@ impl WorkDb {
     }
 
     /// Persist the sorted keys of registered experiments whose run-level
-    /// predicate this run matched at launch (`[]` when evaluated and none
-    /// matched). Written once per run so treatment and control runs that
+    /// predicate this run matched at launch (an empty list when none matched),
+    /// plus the arm-independent routing qualification. Recorded per run so treatment and control runs that
     /// matched a narrow predicate can be identified symmetrically at readout
     /// time.
-    pub fn record_run_experiment_matches(&self, run_id: &str, matched_experiments: &[String]) -> Result<()> {
+    pub fn record_run_experiment_matches(
+        &self,
+        run_id: &str,
+        matched_experiments: &[String],
+        investigation_routing_qualifies: Option<bool>,
+    ) -> Result<()> {
         let mut sorted: Vec<&str> = matched_experiments.iter().map(String::as_str).collect();
         sorted.sort_unstable();
         sorted.dedup();
-        let encoded = serde_json::to_string(&sorted).expect("a slice of strings always serialises");
+        // Keep legacy arrays readable; the envelope adds an explicit boolean
+        // so old missing measurements cannot be mistaken for non-matches.
+        let encoded =
+            serde_json::json!({"matches": sorted, "investigation_routing_qualifies": investigation_routing_qualifies})
+                .to_string();
         let conn = self.connect()?;
         conn.execute(
             "UPDATE work_runs SET experiment_matches = ?2 WHERE id = ?1",

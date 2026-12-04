@@ -33,6 +33,9 @@ struct TokenUsageExperimentsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     headerCard(snapshot)
+                    if let health = snapshot.health {
+                        TokenUsageExperimentHealthView(health: health, selectedDriver: snapshot.selectedDriverFilter)
+                    }
                     usageCard(snapshot)
                     outcomeCard(snapshot)
                     if !snapshot.notes.isEmpty {
@@ -506,7 +509,7 @@ struct TokenUsageExperimentsView: View {
     }
 }
 
-private struct ExperimentSectionCard<Content: View>: View {
+struct ExperimentSectionCard<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {

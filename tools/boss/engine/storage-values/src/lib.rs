@@ -338,6 +338,10 @@ pub struct FamilyOutcomeRecord {
     /// Attempts launched in treatment with an immutable fallback snapshot.
     #[builder(default)]
     pub ci_fix_fallbacks: u64,
+    /// Launch-time counterfactual eligibility, independent of arm. Missing
+    /// entries predate this measurement and must remain unknown.
+    #[builder(default)]
+    pub run_investigation_routing_qualification: std::collections::BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, bon::Builder)]
@@ -361,3 +365,12 @@ pub struct Host {
 }
 
 pub mod audit_text;
+
+/// A run and its recorded launch eligibility, independent of PR publication.
+#[derive(Debug, Clone)]
+pub struct ExperimentEventRecord {
+    pub run: CostRunRecord,
+    pub arm: Option<String>,
+    pub experiment_matches: Option<Vec<String>>,
+    pub investigation_routing: Option<bool>,
+}

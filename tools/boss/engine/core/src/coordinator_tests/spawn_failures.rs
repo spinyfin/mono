@@ -1619,6 +1619,7 @@ async fn pane_spawned_event_carries_spawn_config_details() {
             experiment_arms: Some(r#"{"batched_search":"treatment","ranged_reads":"control"}"#.to_owned()),
             matched_experiments: None,
             worker_output_channel: Some(crate::effort::WORKER_OUTPUT_CHANNEL_INSTRUCTIONS),
+            investigation_routing_qualifies: None,
         }),
         ..FakeExecutionRunner::default()
     });

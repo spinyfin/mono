@@ -23,6 +23,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod health;
+
 use boss_protocol::{
     AffectedStageRunDeltas, AffectedStageRunStats, ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentListEntry,
     ExperimentOutcomeDeltas, ExperimentOutcomes, FamilyOutcomeMetrics, StageTokens, StageTokensDelta,
@@ -190,6 +192,14 @@ pub fn build_experiment_outcomes_in_window(
 /// arms, qualifying families, and per-run stage statistics.
 #[derive(Debug, Clone, Default, bon::Builder)]
 pub struct ExperimentOutcomesOptions<'a> {
+    #[builder(required, default = None)]
+    pub event_records: Option<&'a [boss_engine_storage_values::ExperimentEventRecord]>,
+    #[builder(required, default = None)]
+    pub guardrail: Option<boss_feature_flags::GuardrailSample>,
+    #[builder(required, default = None)]
+    pub qualification_source: Option<boss_feature_flags::QualificationSource>,
+    pub expected_treatment_share: Option<f64>,
+    pub observed_at_epoch_s: Option<i64>,
     pub experiment: Option<&'a str>,
     pub primary_stage: Option<&'a str>,
     pub run_predicate_label: Option<&'a str>,
@@ -341,6 +351,7 @@ pub fn build_experiment_outcomes_with_options(
         .map(|drivers| drivers.iter().map(|driver| (*driver).to_owned()).collect())
         .unwrap_or_default();
     ExperimentOutcomes::builder()
+        .maybe_health(experiment.map(|_| health::build(families, options, stage_scope)))
         .maybe_experiment(experiment.map(str::to_owned))
         .maybe_primary_stage(primary_stage.map(str::to_owned))
         .maybe_run_predicate_label(stage_scope.and_then(|s| s.predicate_label).map(str::to_owned))
@@ -2178,6 +2189,8 @@ mod tests {
                 experiment: Some("ci_fix_standard_tier"),
                 primary_stage: Some("ci_fix_revision"),
                 run_predicate_label: Some("CI-fix revision with no failing check attached"),
+                since_epoch_s: Some(0),
+                until_epoch_s: Some(172_800),
                 has_run_predicate: true,
                 reached_stage: true,
                 ..Default::default()
@@ -2200,5 +2213,106 @@ mod tests {
         assert_eq!(c.qualifying_families, Some(1));
         assert_eq!(c.affected_stage_runs.as_ref().unwrap().runs, 1);
         assert_eq!(c.affected_stage_runs.as_ref().unwrap().mean_tokens_per_run, Some(750.0));
+        let health = outcomes.health.unwrap();
+        let treatment = &health.overall.arms[0];
+        assert_eq!(treatment.qualifying_events, Some(1));
+        assert_eq!(treatment.qualifying_events_per_day, Some(0.5));
+        assert_eq!(treatment.comparison_projection.days_remaining, Some(28.0));
+        assert_eq!(treatment.comparison_projection.projected_epoch_s, Some(2_592_000));
+        let control = &health.overall.arms[1];
+        assert_eq!(control.qualifying_events, Some(1));
+        assert_eq!(control.unknown_qualification_runs, 1);
+        assert_eq!(control.qualifying_events_per_day, Some(86_400.0 / 172_790.0));
+        assert_eq!(control.comparison_projection.days_remaining, Some(28.0));
+    }
+
+    #[test]
+    fn health_counts_runs_in_window_but_forecasts_distinct_families_and_empty_drivers() {
+        let mut record = family(&[arm_val("treatment")]);
+        record.first_driver = Some("claude".into());
+        record.runs = vec![
+            staged_run("a", "ci_fix_revision", Some(10)),
+            staged_run("b", "ci_fix_revision", None),
+        ];
+        let mut outside = staged_run("outside", "ci_fix_revision", Some(10));
+        outside.created_at_epoch_s = 86_400;
+        record.runs.push(outside);
+        let report = build_experiment_outcomes_with_options(
+            &[record],
+            &ExperimentOutcomesOptions {
+                experiment: Some("example"),
+                primary_stage: Some("ci_fix_revision"),
+                applicable_drivers: Some(&["claude", "codex"]),
+                since_epoch_s: Some(0),
+                until_epoch_s: Some(172_800),
+                observed_at_epoch_s: Some(86_400),
+                ..Default::default()
+            },
+        );
+        let health = report.health.unwrap();
+        let t = &health.overall.arms[0];
+        assert_eq!(t.qualifying_events, Some(2));
+        assert_eq!(t.qualifying_events_per_day, Some(2.0));
+        assert_eq!(t.comparison_projection.days_remaining, Some(14.0));
+        assert_eq!(health.by_driver[0].arms[0], *t);
+        let empty = &health.by_driver[1];
+        assert_eq!(empty.driver.as_deref(), Some("codex"));
+        assert_eq!(empty.arms[0].qualifying_events, Some(0));
+        assert_eq!(empty.arms[0].comparison_projection.days_remaining, None);
+        assert_eq!(
+            empty.arms[0].comparison_projection.not_projected_reason.as_deref(),
+            Some("0 comparison families in window")
+        );
+    }
+
+    #[test]
+    fn health_warns_overall_and_per_driver_and_accounts_for_exclusions() {
+        let mut families: Vec<_> = (0..40)
+            .map(|i| {
+                let mut f = family(&[arm_val(if i < 30 { "treatment" } else { "control" })]);
+                f.first_driver = Some("claude".into());
+                f
+            })
+            .collect();
+        families.push(family(&[arm_val("treatment"), RecordedLaunchArm::NotEnrolled]));
+        families.push(family(&[arm_val("treatment"), arm_val("control")]));
+        let report = build_experiment_outcomes(Some("example"), &families);
+        let health = report.health.unwrap();
+        assert!(health.overall.sample_ratio.warning);
+        assert_eq!(health.by_driver[0].sample_ratio, health.overall.sample_ratio);
+        assert_eq!(health.overall.excluded.iter().map(|e| e.families).sum::<u64>(), 2);
+        assert_eq!(health.overall.excluded[0].arm, "treatment");
+        assert_eq!(health.overall.excluded[1].arm, "unassigned");
+        assert_eq!(health.overall.arms[0].qualifying_events, None);
+        assert_eq!(health.overall.arms[0].qualifying_events_per_day, None);
+    }
+
+    #[test]
+    fn investigation_health_counts_launch_eligibility_not_every_filed_work_run() {
+        let mut f = family(&[arm_val("treatment")]);
+        f.runs = vec![
+            staged_run("design", "filed_work", Some(1)),
+            staged_run("implementation", "filed_work", Some(1)),
+        ];
+        f.run_investigation_routing_qualification.insert("design".into(), true);
+        f.run_investigation_routing_qualification
+            .insert("implementation".into(), false);
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("investigation_routing"),
+            primary_stage: Some("filed_work"),
+            since_epoch_s: Some(0),
+            until_epoch_s: Some(86_400),
+            ..Default::default()
+        };
+        let report = build_experiment_outcomes_with_options(&[f.clone()], &options);
+        assert_eq!(report.arms[0].outcomes.affected_stage_runs.as_ref().unwrap().runs, 2);
+        let arm = report.health.unwrap().overall.arms.remove(0);
+        assert_eq!(arm.qualifying_events, Some(1));
+        assert_eq!(arm.qualifying_events_per_day, Some(1.0));
+        f.run_investigation_routing_qualification.clear();
+        let legacy = build_experiment_outcomes_with_options(&[f], &options).health.unwrap();
+        assert_eq!(legacy.overall.arms[0].unknown_qualification_runs, 2);
+        assert_eq!(legacy.overall.arms[0].qualifying_events_per_day, None);
+        assert_eq!(legacy.overall.arms[0].comparison_projection.days_remaining, Some(14.0));
     }
 }

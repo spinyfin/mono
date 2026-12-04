@@ -152,7 +152,9 @@ enum TokenUsageCapture {
             captureWindow.appearance = appearance
             captureWindow.contentView = NSHostingView(
                 rootView: TokenUsageExperimentsView(
-                    snapshot: ExperimentComparisonBuilder.previewSnapshotForDeltaColors(),
+                    snapshot: CommandLine.arguments.contains("--capture-experiment-health")
+                        ? ExperimentComparisonBuilder.previewSnapshotForHealth()
+                        : ExperimentComparisonBuilder.previewSnapshotForDeltaColors(),
                     loading: false,
                     connected: true,
                     initialSplitByDriver: true,

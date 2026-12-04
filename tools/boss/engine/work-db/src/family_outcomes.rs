@@ -261,6 +261,47 @@ struct LedgerFamily {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Runs in the requested window with recorded launch arms and eligibility,
+    /// independent of PR publication or the family opening date.
+    pub fn experiment_event_records(
+        &self,
+        experiment: &str,
+        since: Option<i64>,
+        until: Option<i64>,
+    ) -> Result<Vec<boss_engine_storage_values::ExperimentEventRecord>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COST_RECORD_COLUMNS},
+             (SELECT role FROM pr_review_batch_members WHERE execution_id = we.id) AS review_role,
+             t.created_via, we.experiment_arms, wr.experiment_matches
+             FROM work_runs wr JOIN work_executions we ON we.id = wr.execution_id
+             LEFT JOIN tasks t ON t.id = COALESCE(we.owner_task_id, we.work_item_id)
+             WHERE (?1 IS NULL OR CAST(wr.created_at AS INTEGER) >= ?1)
+               AND (?2 IS NULL OR CAST(wr.created_at AS INTEGER) < ?2)
+             ORDER BY CAST(wr.created_at AS INTEGER), wr.id"
+        ))?;
+        let records = stmt
+            .query_map(params![since, until], |row| {
+                let arms: Option<String> = row.get("experiment_arms")?;
+                let measurement: Option<String> = row.get("experiment_matches")?;
+                Ok(boss_engine_storage_values::ExperimentEventRecord {
+                    run: map_staged_cost_run_record(row)?,
+                    arm: arms
+                        .as_deref()
+                        .and_then(execution_launch_config::parse_arm_set)
+                        .and_then(|set| set.get(experiment).cloned()),
+                    experiment_matches: measurement
+                        .as_deref()
+                        .and_then(execution_launch_config::parse_experiment_matches),
+                    investigation_routing: measurement
+                        .as_deref()
+                        .and_then(execution_launch_config::parse_investigation_routing_qualification),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(records)
+    }
+
     /// Every PR family in the ledger as outcome facts, oldest first.
     ///
     /// Optional `since_epoch_s` / `until_epoch_s` bound the family's first
@@ -462,7 +503,9 @@ fn read_family_outcomes_for_ledger(
         mut runs,
         mut post_merge_runs,
         mut run_experiment_matches,
+        mut run_investigation_routing_qualification,
     ) = (
+        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
@@ -568,6 +611,7 @@ fn read_family_outcomes_for_ledger(
             runs = loaded.runs;
             post_merge_runs = loaded.post_merge_runs;
             run_experiment_matches = loaded.run_experiment_matches;
+            run_investigation_routing_qualification = loaded.run_investigation_routing_qualification;
         }
         *ci_runs = read_ci_fix_run_metrics(conn, &ids, &ci_fix_pattern)?;
     }
@@ -597,6 +641,11 @@ fn read_family_outcomes_for_ledger(
                 .runs(runs.remove(&root).unwrap_or_default())
                 .post_merge_runs(post_merge_runs.remove(&root).unwrap_or_default())
                 .run_experiment_matches(run_experiment_matches.remove(&root).unwrap_or_default())
+                .run_investigation_routing_qualification(
+                    run_investigation_routing_qualification
+                        .remove(&root)
+                        .unwrap_or_default(),
+                )
                 .build()
         })
         .collect())
@@ -704,6 +753,7 @@ struct LoadedFamilyRuns {
     runs: HashMap<String, Vec<CostRunRecord>>,
     post_merge_runs: HashMap<String, Vec<CostRunRecord>>,
     run_experiment_matches: HashMap<String, BTreeMap<String, Vec<String>>>,
+    run_investigation_routing_qualification: HashMap<String, BTreeMap<String, bool>>,
 }
 
 /// Every run of each family among `ids`, by family.
@@ -719,6 +769,7 @@ fn read_family_runs(conn: &Connection, ids: &str, include_open_and_post_merge: b
     let mut runs: HashMap<String, Vec<CostRunRecord>> = HashMap::new();
     let mut post_merge_runs: HashMap<String, Vec<CostRunRecord>> = HashMap::new();
     let mut run_experiment_matches: HashMap<String, BTreeMap<String, Vec<String>>> = HashMap::new();
+    let mut run_investigation_routing_qualification: HashMap<String, BTreeMap<String, bool>> = HashMap::new();
     let (ledger_filter, run_filter) = if include_open_and_post_merge {
         (
             "",
@@ -757,6 +808,15 @@ fn read_family_runs(conn: &Connection, ids: &str, include_open_and_post_merge: b
         })?;
         for row in rows {
             let (run, matches_text, merged_at, root) = row?;
+            if let Some(qualifies) = matches_text
+                .as_deref()
+                .and_then(execution_launch_config::parse_investigation_routing_qualification)
+            {
+                run_investigation_routing_qualification
+                    .entry(root.clone())
+                    .or_default()
+                    .insert(run.run_id.clone(), qualifies);
+            }
             if let Some(matched) = matches_text
                 .as_deref()
                 .and_then(execution_launch_config::parse_experiment_matches)
@@ -781,6 +841,7 @@ fn read_family_runs(conn: &Connection, ids: &str, include_open_and_post_merge: b
         runs,
         post_merge_runs,
         run_experiment_matches,
+        run_investigation_routing_qualification,
     })
 }
 

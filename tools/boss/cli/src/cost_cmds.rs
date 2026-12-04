@@ -1532,6 +1532,9 @@ fn experiment_outcome_lines(report: &boss_protocol::ExperimentOutcomesReport, tz
         (None, None) => {}
     }
     let stage_ref = outcomes.primary_stage.as_deref();
+    if let Some(health) = &outcomes.health {
+        lines.extend(experiment_health::lines(health, tz));
+    }
     for arm in &outcomes.arms {
         lines.push(format!(
             "  {}",
@@ -2723,6 +2726,9 @@ mod tests {
 #[cfg(test)]
 #[path = "cost_experiment_tests.rs"]
 mod experiment_tests;
+
+#[path = "cost_experiment_health.rs"]
+mod experiment_health;
 
 #[cfg(test)]
 mod coordinator_tests {
