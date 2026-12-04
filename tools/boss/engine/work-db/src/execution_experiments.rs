@@ -20,13 +20,15 @@ fn protocol_applications(
         .iter()
         .map(|(key, application)| {
             let value = match application {
-                TreatmentApplication::Applied => ExperimentApplication {
+                TreatmentApplication::Applied { channel } => ExperimentApplication {
                     applied: true,
                     reason: None,
+                    channel: channel.clone(),
                 },
-                TreatmentApplication::NotApplied(reason) => ExperimentApplication {
+                TreatmentApplication::NotApplied { reason } => ExperimentApplication {
                     applied: false,
                     reason: Some(reason.clone()),
+                    channel: None,
                 },
             };
             (key.clone(), value)
@@ -84,6 +86,8 @@ impl WorkDb {
             prompt_bytes: launch.prompt_bytes,
             arms: launch.arms.as_deref().and_then(execution_launch_config::parse_arm_set),
             applications: protocol_applications(&launch.applications),
+            instruction_payload: launch.instruction_payload,
+            launch_options: launch.launch_options,
         };
         Ok(LaunchPromptView {
             execution_id: execution.id,

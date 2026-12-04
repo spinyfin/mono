@@ -476,7 +476,7 @@ async fn solo_delta_spawn_for_rebased_and_amended_heads_embeds_full_pr_diff_and_
         );
         assert_eq!(
             composed.applications.get(DELTA_REREVIEW_EXPERIMENT),
-            Some(&crate::work::TreatmentApplication::Applied)
+            Some(&crate::work::TreatmentApplication::applied(Some("prompt")))
         );
         let prompt = &composed.prompt_text;
         assert!(prompt.contains("+full_pr_diff_marker();"), "{label}:\n{prompt}");

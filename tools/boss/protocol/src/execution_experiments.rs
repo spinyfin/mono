@@ -35,6 +35,12 @@ pub struct ExperimentApplication {
     /// Why the treatment was not applied; absent when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Delivery channel through which an applied treatment took effect
+    /// (e.g. `"prompt"`, `"instructions"`, `"launch_option"`,
+    /// `"prompt_and_launch_option"`, `"model"`). Absent when not applied or
+    /// for launches recorded before channel tracking existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
@@ -70,6 +76,29 @@ pub struct FamilyExperiment {
     pub counted_arm: Option<String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Non-default driver launch options recorded alongside a worker launch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchOptionsSummary {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lean_environment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_background_terminal_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_prepush_checkleft_gate: bool,
+}
+
+impl LaunchOptionsSummary {
+    pub fn is_empty(&self) -> bool {
+        !self.lean_environment
+            && self.codex_background_terminal_timeout_ms.is_none()
+            && !self.skip_prepush_checkleft_gate
+    }
+}
+
 /// One recorded worker launch, without its prompt body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
@@ -82,6 +111,14 @@ pub struct LaunchPromptSummary {
     pub prompt_bytes: u64,
     pub arms: Option<BTreeMap<String, String>>,
     pub applications: BTreeMap<String, ExperimentApplication>,
+    /// Exact payload delivered through the driver's instruction channel
+    /// (e.g. Claude `--append-system-prompt`, Codex `developer_instructions`,
+    /// Grok `--rules`), when one was passed on this launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_payload: Option<String>,
+    /// Non-default driver launch options applied to this launch, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_options: Option<LaunchOptionsSummary>,
 }
 
 /// Why a launch prompt body is not in a [`FrontendEvent::ExecutionLaunchPrompt`](crate::FrontendEvent).

@@ -680,6 +680,7 @@ fn resolve_batch_reviewer_spawn_with_evidence(
         applications,
         crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT,
         false,
+        None,
         "review_role",
     );
     let model = codex_review_model.unwrap_or_else(|| match registry.get(member.requested_driver.as_str()) {
@@ -688,6 +689,7 @@ fn resolve_batch_reviewer_spawn_with_evidence(
                 applications,
                 crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT,
                 true,
+                Some("model"),
                 "",
             );
             (driver.descriptor().model_menu.review_model_for_tier)(ReviewModelTier::Balanced)
@@ -790,6 +792,7 @@ fn resolve_main_pool_spawn_config(
         applications,
         crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT,
         ci_fix_applied,
+        Some("model"),
         "not_no_evidence_ci_fix",
     );
     let (effective_reasoning, effective_effort) = if ci_fix_applied {
@@ -853,6 +856,7 @@ fn resolve_main_pool_spawn_config(
         applications,
         crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT,
         routing_reason.is_none(),
+        Some("model"),
         routing_reason.unwrap_or(""),
     );
     Ok(config)
@@ -1658,6 +1662,7 @@ pub async fn compose_worker_spawn(
                         &mut applications,
                         crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
                         false,
+                        None,
                         "supervisor_role",
                     );
                     let reports = load_batch_leaf_reports(work_db, &cycle_root_id, &destination.batch_id)
@@ -1681,6 +1686,7 @@ pub async fn compose_worker_spawn(
                         &mut applications,
                         crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
                         false,
+                        None,
                         "review_phase",
                     );
                     crate::pr_review::render_post_merge_reviewer_initial_prompt(
@@ -1699,6 +1705,7 @@ pub async fn compose_worker_spawn(
                         &mut applications,
                         crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
                         true,
+                        Some("prompt"),
                         "",
                     );
                     let prior_round = match work_db.latest_prior_pre_merge_review_round(
@@ -1738,6 +1745,7 @@ pub async fn compose_worker_spawn(
                         &mut applications,
                         crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
                         false,
+                        None,
                         "review_round",
                     );
                     crate::pr_review::render_batch_reviewer_initial_prompt(
@@ -1753,6 +1761,7 @@ pub async fn compose_worker_spawn(
                         &mut applications,
                         crate::feature_flags::DELTA_REREVIEW_EXPERIMENT,
                         false,
+                        None,
                         "review_round",
                     );
                     crate::pr_review::render_reviewer_initial_prompt(
@@ -2000,6 +2009,7 @@ pub async fn compose_worker_spawn(
         &mut applications,
         crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
         spawn_config.worker_output_channel.is_some(),
+        spawn_config.worker_output_channel,
         if standard_worker { "driver" } else { "worker_kind" },
     );
     let prompt_text = match prompt_addendum_to_prepend(&execution.kind, spawn_config.prompt_addendum) {

@@ -92,18 +92,18 @@ fn resolve(db: &WorkDb, member: &ReviewBatchMember, arms: &ExperimentArmSet) -> 
         if let Some(reason) = reason {
             assert_eq!(
                 stored[0].applications[CODEX_REVIEW_SOL_EXPERIMENT],
-                crate::work::TreatmentApplication::NotApplied(reason.into())
+                crate::work::TreatmentApplication::not_applied(reason)
             );
         }
     }
     if arms.is_treated(CODEX_REVIEW_SOL_EXPERIMENT) {
         let batch = db.review_batch(&member.batch_id).unwrap().unwrap();
         let expected = if member.role != ReviewBatchMemberRole::CodexReviewer {
-            crate::work::TreatmentApplication::NotApplied("review_role".into())
+            crate::work::TreatmentApplication::not_applied("review_role")
         } else if batch.classification.profile == ReviewProfile::Deep {
-            crate::work::TreatmentApplication::NotApplied("review_profile".into())
+            crate::work::TreatmentApplication::not_applied("review_profile")
         } else {
-            crate::work::TreatmentApplication::Applied
+            crate::work::TreatmentApplication::applied(Some("model"))
         };
         assert_eq!(stored[0].applications[CODEX_REVIEW_SOL_EXPERIMENT], expected);
     }
@@ -177,7 +177,7 @@ fn other_roles_drivers_and_post_merge_batches_are_untouched() {
         assert_eq!(model_override(&db, &member, &arms, &mut applications).unwrap(), None);
         assert_eq!(
             applications[CODEX_REVIEW_SOL_EXPERIMENT],
-            crate::work::TreatmentApplication::NotApplied("review_role".into())
+            crate::work::TreatmentApplication::not_applied("review_role")
         );
     }
     member.role = ReviewBatchMemberRole::CodexReviewer;
@@ -186,7 +186,7 @@ fn other_roles_drivers_and_post_merge_batches_are_untouched() {
         assert_eq!(model_override(&db, &member, &arms, &mut applications).unwrap(), None);
         assert_eq!(
             applications[CODEX_REVIEW_SOL_EXPERIMENT],
-            crate::work::TreatmentApplication::NotApplied("driver".into())
+            crate::work::TreatmentApplication::not_applied("driver")
         );
     }
     member.requested_driver = "codex".into();
@@ -200,7 +200,7 @@ fn other_roles_drivers_and_post_merge_batches_are_untouched() {
     assert_eq!(model_override(&db, &member, &arms, &mut applications).unwrap(), None);
     assert_eq!(
         applications[CODEX_REVIEW_SOL_EXPERIMENT],
-        crate::work::TreatmentApplication::NotApplied("review_phase".into())
+        crate::work::TreatmentApplication::not_applied("review_phase")
     );
 }
 

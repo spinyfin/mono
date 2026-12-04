@@ -28,6 +28,7 @@ pub(in crate::runner) fn with_blocking_waits_evidence(
         applications,
         crate::feature_flags::BLOCKING_WAITS_EXPERIMENT,
         applied,
+        Some("prompt"),
         if standard { "driver" } else { "worker_kind" },
     );
     if applied {
