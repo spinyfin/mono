@@ -547,6 +547,7 @@ fn coordinator_raised_card_supports_null_execution_and_proposal_ids() {
     // Existing persisted links must remain safe even though new action-bearing cards cannot share.
     crate::question_dedup::link_to_existing_question(
         &db.connect().unwrap(),
+        None,
         "oq_raised_1",
         &linked.id,
         &linked_exec,
@@ -1834,19 +1835,212 @@ fn two_executions_submitting_questions_while_task_active_keeps_first_on_card_sur
         .expect("promoted card must carry engine-supersession provenance");
     assert_eq!(prov.origin, OperatorQuestionProvenanceOrigin::SupersededByNewerEvent);
 
-    // Execution B's incoming question is queued as unparkable_question because the card slot is held.
+    // Execution B's incoming parkable question is queued as operator_question (pending_gatekeeper)
+    // behind Execution A's open card — never demoted to unparkable/Notifications.
     let ev2 = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
     assert_eq!(ev2.execution_id, second);
-    assert_eq!(ev2.trigger_kind, GatekeeperTriggerKind::UnparkableQuestion);
+    assert_eq!(ev2.trigger_kind, GatekeeperTriggerKind::OperatorQuestion);
     assert_eq!(ev2.state, GatekeeperEventState::Queued);
+    let oq2_id = ev2.operator_question_id.clone().unwrap();
+
+    // A third distinct execution submits a question while Execution A's card is open and Execution B is queued:
+    // must not collide with operator_questions_one_open_per_item or evict Execution A's open card.
+    let third = start_chore_execution(&db, &chore.id);
+    let q3 = sample_question("Should we bump the minimum TLS version?");
+    submit_run_done_question(&db, &third, &chore.id, &q3, true, "active-three-3");
+    let ev2_after = db.get_gatekeeper_event(&ev2.id).unwrap().unwrap();
+    assert_eq!(ev2_after.state, GatekeeperEventState::Resolved);
+    assert_eq!(
+        ev2_after.disposition,
+        Some(GatekeeperDisposition::SupersededByNewerEvent)
+    );
+    assert!(
+        ev2_after
+            .decision_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("queued behind open card")),
+        "superseded queued question should note it remains queued behind open card, got {:?}",
+        ev2_after.decision_summary
+    );
+    let ev3 = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    assert_eq!(ev3.execution_id, third);
+    assert_eq!(ev3.trigger_kind, GatekeeperTriggerKind::OperatorQuestion);
+    assert_eq!(ev3.state, GatekeeperEventState::Queued);
+
+    // Redeclaration from Execution B must also see Execution A's open card and succeed without collision.
+    let q2_redeclared = sample_question("Rotate the signing key before the weekend deploy?");
+    submit_run_done_question(&db, &second, &chore.id, &q2_redeclared, true, "active-two-redeclare");
+    let ev2_redeclared = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    assert_eq!(ev2_redeclared.execution_id, second);
+    assert_eq!(ev2_redeclared.trigger_kind, GatekeeperTriggerKind::OperatorQuestion);
+    assert_eq!(ev2_redeclared.state, GatekeeperEventState::Queued);
+    assert_ne!(ev2_redeclared.operator_question_id.as_deref(), Some(oq2_id.as_str()));
+
+    // Execution A's open card remained untouched throughout.
+    let task_after = load_task(&db, &chore.id);
+    assert_eq!(
+        task_after.operator_question.as_ref().map(|q| q.id.as_str()),
+        Some(oq1_id.as_str())
+    );
 
     let groups = db
         .list_attention_groups(&chore.product_id, None, None, Some("question"), None)
         .unwrap();
     assert!(
         groups.is_empty(),
-        "parkable pending question must not be demoted to Notifications when a second execution asks"
+        "parkable questions behind an open card must never be demoted to Notifications"
     );
+}
+
+#[test]
+fn second_execution_parkable_question_reaches_card_surface_on_timeout_and_cap_passthrough() {
+    // 1. Timeout passthrough: Execution B's parkable question times out while Execution A holds
+    // the open card, stays queued without firing a Notifications attention, and promotes onto
+    // the Kanban card surface as soon as Execution A's card is answered.
+    {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, product.id, "Timeout passthrough behind open card");
+        let exec_a = start_chore_execution(&db, &chore.id);
+        let exec_b = start_chore_execution(&db, &chore.id);
+
+        let qa = sample_question("Approve database index rebuild?");
+        submit_run_done_question(&db, &exec_a, &chore.id, &qa, true, "to-a");
+        let oq_a_id = db
+            .get_active_gatekeeper_event_for_item(&chore.id)
+            .unwrap()
+            .unwrap()
+            .operator_question_id
+            .unwrap();
+
+        let qb = sample_question("Enable strict schema validation?");
+        submit_run_done_question(&db, &exec_b, &chore.id, &qb, true, "to-b");
+        let ev_b = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+        let oq_b_id = ev_b.operator_question_id.clone().unwrap();
+
+        // Backdate Execution B's event and drive it to passthrough_timeout.
+        {
+            let conn = db.connect().unwrap();
+            let old = (boss_engine_utils::epoch_time::now_epoch_secs() - 600).to_string();
+            conn.execute(
+                "UPDATE gatekeeper_events SET created_at = ?2 WHERE id = ?1",
+                params![ev_b.id, old],
+            )
+            .unwrap();
+        }
+        let promoted = db
+            .promote_overdue_gatekeeper_events(boss_engine_utils::epoch_time::now_epoch_secs(), 120, 120)
+            .unwrap();
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].disposition, GatekeeperDisposition::PassthroughTimeout);
+        assert!(
+            promoted[0].question_attention.is_none(),
+            "parkable question behind open card must not fall back to Notifications on timeout"
+        );
+        assert!(
+            db.list_attention_groups(&chore.product_id, None, None, Some("question"), None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            load_task(&db, &chore.id)
+                .operator_question
+                .as_ref()
+                .map(|q| q.id.as_str()),
+            Some(oq_a_id.as_str())
+        );
+
+        // Answering Execution A's card frees the slot and promotes Execution B's question onto the card.
+        db.answer_operator_question(&oq_a_id, OperatorAnswer::YesNo { value: true })
+            .unwrap();
+        let after_answer = load_task(&db, &chore.id);
+        let next_card = after_answer
+            .operator_question
+            .as_ref()
+            .expect("queued parkable question must promote onto the Kanban card once the slot frees");
+        assert_eq!(next_card.id.as_str(), oq_b_id.as_str());
+        assert_eq!(next_card.text, qb.text);
+        assert_eq!(
+            next_card.provenance.as_deref().map(|p| p.origin),
+            Some(OperatorQuestionProvenanceOrigin::PassthroughTimeout)
+        );
+        assert!(
+            db.list_attention_groups(&chore.product_id, None, None, Some("question"), None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // 2. Cap passthrough (storm rate limit): Execution B's parkable question hits the hourly
+    // storm cap while Execution A holds the open card, stays queued without firing a Notifications
+    // attention, and promotes onto the Kanban card once Execution A's card is answered.
+    {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, product.id, "Cap passthrough behind open card");
+        let exec_a = start_chore_execution(&db, &chore.id);
+        let exec_b = start_chore_execution(&db, &chore.id);
+
+        let qa = sample_question("Approve switching queue backend?");
+        submit_run_done_question(&db, &exec_a, &chore.id, &qa, true, "cap-a");
+        let oq_a_id = db
+            .get_active_gatekeeper_event_for_item(&chore.id)
+            .unwrap()
+            .unwrap()
+            .operator_question_id
+            .unwrap();
+
+        // Seed resolved events within the storm window so the next ingress hits PassthroughRateLimit.
+        {
+            let conn = db.connect().unwrap();
+            let now = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
+            for i in 0..crate::gatekeeper::MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR {
+                conn.execute(
+                    "INSERT INTO gatekeeper_events (
+                        id, work_item_id, product_id, execution_id, trigger_kind,
+                        original_payload_json, task_snapshot_updated_at, task_description_sha256,
+                        state, disposition, created_at, resolved_at
+                     ) VALUES (?1, ?2, ?3, ?4, 'live_blocked', '{}', ?5, 'sha', 'resolved', 'superseded_by_newer_event', ?5, ?5)",
+                    params![format!("gk_seed_{i}"), chore.id, chore.product_id, exec_a, now],
+                )
+                .unwrap();
+            }
+        }
+
+        let qb = sample_question("Enable automatic retry backoff?");
+        submit_run_done_question(&db, &exec_b, &chore.id, &qb, true, "cap-b");
+        assert!(
+            db.list_attention_groups(&chore.product_id, None, None, Some("question"), None)
+                .unwrap()
+                .is_empty(),
+            "capped parkable question behind open card must not fall back to Notifications"
+        );
+        assert_eq!(
+            load_task(&db, &chore.id)
+                .operator_question
+                .as_ref()
+                .map(|q| q.id.as_str()),
+            Some(oq_a_id.as_str())
+        );
+
+        db.answer_operator_question(&oq_a_id, OperatorAnswer::YesNo { value: true })
+            .unwrap();
+        let after_answer = load_task(&db, &chore.id);
+        let next_card = after_answer
+            .operator_question
+            .as_ref()
+            .expect("capped parkable question must promote onto the Kanban card once the slot frees");
+        assert_eq!(next_card.text, qb.text);
+        assert_eq!(
+            next_card.provenance.as_deref().map(|p| p.origin),
+            Some(OperatorQuestionProvenanceOrigin::PassthroughRateLimit)
+        );
+        assert!(
+            db.list_attention_groups(&chore.product_id, None, None, Some("question"), None)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 
 #[test]
@@ -1928,32 +2122,54 @@ fn lingering_pending_gatekeeper_cleared_on_dedup_link_so_canonical_withdrawal_pr
         )
         .unwrap()
         .unwrap();
-    assert_eq!(
-        outcome.preserved_attentions.len(),
-        1,
-        "clearing the lingering pending_gatekeeper row must return its preserved attention for publication"
+    assert!(
+        outcome.preserved_attentions.is_empty(),
+        "dedup linking must keep the prior parkable question on the Kanban card rather than demoting it to Notifications"
     );
+    assert!(
+        db.list_attention_groups(&linked_chore.product_id, None, None, Some("question"), None)
+            .unwrap()
+            .is_empty(),
+        "no Notifications attention should be filed for a parkable prior question"
+    );
+    let linked_before_withdraw = load_task(&db, &linked_chore.id);
+    let prior_card = linked_before_withdraw
+        .operator_question
+        .as_ref()
+        .expect("prior parkable question must remain a visible open card after dedup linking");
+    assert_eq!(prior_card.id.as_str(), oq_pending_id.as_str());
     assert_eq!(
-        outcome.preserved_attentions[0].1.grouping_key,
-        format!("worker_question|{linked_exec1}|{oq_pending_id}")
+        prior_card.provenance.as_deref().map(|p| p.origin),
+        Some(OperatorQuestionProvenanceOrigin::SupersededByNewerEvent)
     );
     db.record_worker_awaiting_operator_answer(&linked_exec2, "blocked", &shared_q)
         .unwrap()
         .unwrap();
 
-    // 4. Withdraw the canonical question; the linked item must be promoted to an open card (not withdrawn).
+    // 4. Withdraw the canonical question: the prior card stays visible, and the linked
+    // question queues behind it and promotes to the card once the prior card is answered.
     crate::pr_flow::withdraw_questions(&db.connect().unwrap(), &canonical_chore.id, "restarted_without_answer")
         .unwrap();
-    let linked_task = load_task(&db, &linked_chore.id);
-    let promoted = linked_task
+    let linked_after_withdraw = load_task(&db, &linked_chore.id);
+    assert_eq!(
+        linked_after_withdraw.operator_question.as_ref().map(|q| q.id.as_str()),
+        Some(oq_pending_id.as_str()),
+        "withdrawing the canonical question must not evict the item's own open card"
+    );
+
+    db.answer_operator_question(&oq_pending_id, OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    let after_answer = load_task(&db, &linked_chore.id);
+    let promoted = after_answer
         .operator_question
         .as_ref()
-        .expect("linked question must be promoted to an open card when canonical is withdrawn");
+        .expect("linked question must promote to an open card once the prior card is answered");
     assert!(
         promoted.id.starts_with("oq_prom_"),
         "expected promoted question id, got {}",
         promoted.id
     );
+    assert_eq!(promoted.text, shared_q.text);
 }
 
 #[test]
@@ -1998,5 +2214,86 @@ fn preserve_superseded_questions_does_not_claim_promotion_when_row_already_withd
             .contains("promoted to open card"),
         "decision_summary must not claim promotion when promote_pending_question_to_open_in_tx returned false: {:?}",
         ev1_after.decision_summary
+    );
+}
+
+#[test]
+fn progression_ladder_supersession_returns_preserved_attentions_on_commit_and_rolls_back_cleanly() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id.clone(), "Ladder supersession attention");
+    let first = start_chore_execution(&db, &chore.id);
+    let _second = start_chore_execution(&db, &chore.id);
+
+    let q1 = sample_question("Keep legacy endpoint?");
+    submit_run_done_question(&db, &first, &chore.id, &q1, true, "ladder-sup-1");
+    let ev1 = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    let oq1_id = ev1.operator_question_id.clone().unwrap();
+
+    // 1. Rollback after `clear_pending_gatekeeper_for_item_in_tx` leaves no persisted attention.
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_ladder_insert BEFORE INSERT ON progression_ladder
+             BEGIN SELECT RAISE(ABORT, 'simulated ladder rollback'); END;",
+        )
+        .unwrap();
+    {
+        let mut conn = db.connect().unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut pending = crate::PendingEvents::new();
+        let err = crate::progression_ladder::file_question_with_details(
+            &tx,
+            &mut pending,
+            &chore.id,
+            crate::progression_ladder::LadderReason::NoActionStreak,
+            Some("ladder rollback test"),
+        )
+        .expect_err("trigger must abort ladder transaction");
+        assert!(err.to_string().contains("simulated ladder rollback"));
+        drop(tx);
+    }
+    let att_count_after_rollback: i64 = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM attentions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(att_count_after_rollback, 0);
+    assert_eq!(
+        db.get_gatekeeper_event(&ev1.id).unwrap().unwrap().state,
+        GatekeeperEventState::Queued
+    );
+
+    // 2. Commit returns the preserved attention in `LadderQuestion.attentions`.
+    db.connect()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_ladder_insert;")
+        .unwrap();
+    let ladder_q = {
+        let mut conn = db.connect().unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut pending = crate::PendingEvents::new();
+        let q = crate::progression_ladder::file_question_with_details(
+            &tx,
+            &mut pending,
+            &chore.id,
+            crate::progression_ladder::LadderReason::NoActionStreak,
+            Some("ladder commit test"),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        q
+    };
+    assert_eq!(ladder_q.attentions.len(), 1);
+    let (attention, group) = &ladder_q.attentions[0];
+    assert_eq!(group.product_id, product.id);
+    assert_eq!(group.grouping_key, format!("worker_question|{first}|{oq1_id}"));
+    assert_eq!(
+        db.list_attentions_for_group(&group.id).unwrap(),
+        vec![attention.clone()]
+    );
+    assert_eq!(
+        db.get_gatekeeper_event(&ev1.id).unwrap().unwrap().disposition,
+        Some(GatekeeperDisposition::SupersededByNewerEvent)
     );
 }

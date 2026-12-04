@@ -1352,12 +1352,12 @@ fn apply_run_done(
                 && let Some(task) = query_task(tx, &execution.work_item_id)?
             {
                 let parkable = super::pr_flow::question_parkable(&task, execution.kind);
-                if let Some(linked) = super::pr_flow::try_link_to_canonical_question(
+                if let Some(linked) = super::question_dedup::try_link_to_canonical_question(
                     tx,
+                    Some(&mut pending_events),
                     &task,
                     parkable,
-                    execution_id,
-                    proposal_id,
+                    (execution_id, proposal_id),
                     question,
                     &dedup_payload,
                 )? {
@@ -1391,7 +1391,7 @@ fn apply_run_done(
                 tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
             } else {
                 let allow_dedup = !is_confirmation;
-                match super::pr_flow::insert_question_with_liveness_collecting(
+                match super::pr_flow::insert_question_with_liveness(
                     tx,
                     execution_id,
                     proposal_id,
@@ -1424,7 +1424,7 @@ fn apply_run_done(
         // Shared parkability: a task already blocked awaiting this answer
         // can still park; any other status, a deleted task, or a changed
         // blocked reason withdraws the row as `task_not_parkable`.
-        let _ = super::pr_flow::insert_question_with_liveness_collecting(
+        let _ = super::pr_flow::insert_question_with_liveness(
             tx,
             execution_id,
             proposal_id,
