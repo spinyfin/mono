@@ -47,7 +47,22 @@ async fn main() -> Result<()> {
         .await
         .context("KiroDriver::provision_workspace failed")?;
 
+    let guards_dir = homes_dir.join("shared-guards");
+    std::fs::create_dir_all(&guards_dir)?;
+    let path_guard = guards_dir.join("boss-path-guard.py");
+    let git_store_guard = guards_dir.join("boss-git-store-guard.py");
+    let checkleft_guard = guards_dir.join("boss-checkleft-push-guard.py");
+    std::fs::write(&path_guard, boss_engine_driver::path_guard::PATH_GUARD_SCRIPT)?;
+    std::fs::write(
+        &git_store_guard,
+        boss_engine_driver::git_store_guard::GIT_STORE_GUARD_SCRIPT,
+    )?;
+    std::fs::write(&checkleft_guard, boss_engine_driver::CHECKLEFT_PUSH_GUARD_SCRIPT)?;
+
     let input = PermissionInput::builder()
+        .path_guard_script(path_guard)
+        .git_store_guard_script(git_store_guard)
+        .checkleft_guard_script(checkleft_guard)
         .worker_kind(WorkerKind::Standard)
         .workspace_path(workspace.clone())
         .events_socket_path(events_socket)

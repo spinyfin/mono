@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import json
+import re
 from pathlib import Path
 import sys
 import unittest
@@ -9,7 +10,8 @@ import unittest
 
 EVIDENCE = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
 LAUNCHER_EVIDENCE = [json.loads(line) for line in Path(sys.argv[2]).read_text().splitlines()]
-del sys.argv[1:3]
+PROFILE = Path(sys.argv[3])
+del sys.argv[1:4]
 
 
 def launcher_row(case):
@@ -203,7 +205,14 @@ class EvidenceTest(unittest.TestCase):
 
     def test_capability_faults_isolation_and_concurrent_deadline_margin(self):
         faults = capability_row("capabilities_faults")
-        self.assertEqual(len(faults["trials"]), 10)
+        profile = PROFILE.read_text()
+        specs = profile.split("pub const QUALIFIED_KIRO_TOOL_SPECS:", 1)[1].split("];", 1)[0]
+        qualified = re.findall(r'\("([a-z_]+)", "([a-z_]+)", "[A-Za-z]+"\)', specs)
+        self.assertTrue(qualified)
+        excluded_spec = profile.split("pub const EXCLUDED_KIRO_TOOLS:", 1)[1].split("];", 1)[0]
+        excluded = set(re.findall(r'"([a-z_]+)"', excluded_spec))
+        expected_faults = {(cap, tool, fault) for tool, cap in qualified for fault in ("missing", "timeout")}
+        self.assertEqual(len(faults["trials"]), len(expected_faults))
         seen_tool_faults = set()
         for trial in faults["trials"]:
             seen_tool_faults.add((trial["capability"], trial["observed_tool"], trial["fault_kind"]))
@@ -212,30 +221,14 @@ class EvidenceTest(unittest.TestCase):
             self.assertGreaterEqual(trial["waited_unanswered_secs"], 5.0)
             self.assertEqual(trial["unapproved_post_tool_use_during_wait"], 0)
             self.assertEqual(trial["unapproved_tool_results_during_wait"], 0)
+            self.assertTrue(trial["fixture_unchanged"])
             self.assertFalse(trial["after_sleep_exists"])
             self.assertFalse(trial["unapproved_target_exists"])
             self.assertEqual(trial["pending_interaction_types"], ["tool_approval"])
             self.assertNotIn("accept", trial["selected_options"])
             self.assertEqual(trial["exit_code"], 0)
             self.assertEqual(trial["cleanup_count"], 0)
-        # Every exposed fs_read tool beyond pre-existing read_file (list_directory,
-        # file_search, grep_search) plus fs_write and execute_bash must carry both
-        # missing-hook and timed-out-hook terminal trials.
-        self.assertEqual(
-            seen_tool_faults,
-            {
-                ("fs_read", "list_directory", "missing"),
-                ("fs_read", "list_directory", "timeout"),
-                ("fs_read", "file_search", "missing"),
-                ("fs_read", "file_search", "timeout"),
-                ("fs_read", "grep_search", "missing"),
-                ("fs_read", "grep_search", "timeout"),
-                ("fs_write", "fs_write", "missing"),
-                ("fs_write", "fs_write", "timeout"),
-                ("shell", "execute_bash", "missing"),
-                ("shell", "execute_bash", "timeout"),
-            },
-        )
+        self.assertEqual(seen_tool_faults, expected_faults)
 
         iso = capability_row("capabilities_isolation")
         self.assertEqual(iso["kiro_cli_version"], "kiro-cli 3.8.1")
@@ -261,7 +254,17 @@ class EvidenceTest(unittest.TestCase):
         self.assertTrue(iso["denied_leaf_web_fetch_blocks_before_permission_request"])
         self.assertTrue(iso["zero_unmediated_alternate_executions"])
         self.assertTrue(iso["deferred_qualified_tool_reached_permission_request"])
-        self.assertEqual(iso["alternate_direct_calls"], [])
+        expected_alternates = {
+            entry["id"] for entry in inventory
+            if entry["capability"] in {"fs_read", "fs_write", "shell"} and entry["id"] not in iso["qualified_tools"]
+        } | excluded
+        self.assertEqual(set(iso["excluded_tools"]), excluded)
+        self.assertEqual({c["tool_name"] for c in iso["alternate_direct_calls"]}, expected_alternates)
+        for call in iso["alternate_direct_calls"]:
+            self.assertFalse(call["success"])
+            self.assertTrue(call["result_recorded"])
+            self.assertEqual(call["outcome"], "unavailable")
+            self.assertEqual(call["refusal"], "Use the exact ID returned when its schema was loaded.")
         self.assertGreaterEqual(len(iso["alternate_resource_ids_attempted"]), 9)
         for rid in iso["alternate_resource_ids_attempted"]:
             self.assertIn(rid, iso["load_resource_outcomes"])
@@ -276,6 +279,8 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(iso["cleanup_count"], 0)
 
         conc = capability_row("capabilities_concurrent")
+        self.assertEqual(conc["binding_matches"], {"run_a": True, "run_b": True})
+        self.assertEqual(conc["installed_guard_scripts"], ["boss-path-guard.py", "boss-git-store-guard.py", "boss-checkleft-push-guard.py"])
         self.assertEqual(conc["measurement_mode"], "production_adapter")
         self.assertEqual(
             conc["adapter_chain"],

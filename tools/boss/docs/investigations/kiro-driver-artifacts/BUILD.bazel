@@ -49,10 +49,12 @@ sh_test(
         "$(location :evidence_test.py)",
         "$(location :terminal-evidence.jsonl)",
         "$(location :launcher-evidence.jsonl)",
+        "$(location //tools/boss/engine/driver:src/kiro/profile.rs)",
     ],
     data = [
         "evidence_test.py",
         "launcher-evidence.jsonl",
         "terminal-evidence.jsonl",
+        "//tools/boss/engine/driver:src/kiro/profile.rs",
     ],
 )

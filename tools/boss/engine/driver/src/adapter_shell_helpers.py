@@ -1,6 +1,6 @@
 # Shared shell-inspection, guard-chain, and command-grant helpers embedded into
 # driver authorization adapters (`agy/adapter.py`, `kiro/adapter.py`) via
-# `guard_python::with_shell_inspection_helpers`.
+# `guard_python::with_command_tokenizer`.
 #
 # Expected host-adapter bindings defined before this fragment:
 # - `EXPORTED_PATH_VARS`: tuple of engine-provided path variable names

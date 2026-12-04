@@ -38,9 +38,9 @@ pub const DEFAULT_PROFILE_MODEL: &str = "claude-sonnet-5.5";
 pub const KIRO_LIFECYCLE_HOOK_TIMEOUT_SECS: u64 = 15;
 
 /// Fixed `PermissionRequest` hook timeout (seconds) recorded from two-session
-/// concurrent production-adapter qualification (`75.0`–`421.0` ms end-to-end
-/// turnaround, `121.0` ms median through `kiro-permission-adapter.py`,
-/// `boss-event`, and the shared guard chain, plus headroom above `boss-event`'s
+/// concurrent production-adapter qualification (`77.0`–`625.0` ms end-to-end
+/// turnaround, `165.0` ms median through `kiro-permission-adapter.py`,
+/// `boss-event`, all three shared guard scripts, and attested session binding, plus headroom above `boss-event`'s
 /// 12 s socket connect-retry budget).
 pub const KIRO_PERMISSION_HOOK_TIMEOUT_SECS: u64 = 30;
 

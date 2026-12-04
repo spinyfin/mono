@@ -5,6 +5,11 @@ load("//tools/boss/engine/core:engine_binary.bzl", "ENGINE_BINARY_BAZEL_RUN_COMM
 
 exports_files(["Cargo.toml"])
 
+exports_files(
+    ["src/kiro/profile.rs"],
+    visibility = ["//tools/boss/docs/investigations/kiro-driver-artifacts:__pkg__"],
+)
+
 rust_library(
     name = "driver",
     srcs = glob(["src/**/*.rs"]),
