@@ -412,6 +412,9 @@ pub struct CoordinatorChatAgentItem {
     pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_ts_ms: Option<u64>,
+    /// Authoritative SDK duration, independent of wire delivery latency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_activity: Option<String>,
 }

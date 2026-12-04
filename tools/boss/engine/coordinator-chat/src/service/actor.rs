@@ -721,6 +721,15 @@ impl Actor {
                 continue;
             }
             let delta = self.convo.reducer.apply_record(&record);
+            if self.link_state.catch_up.caught_up
+                && let Some(tool_call_id) = self.convo.reducer.unresolved_legacy_agent_call(record.seq, &delta)
+            {
+                tracing::warn!(
+                    tool_call_id,
+                    seq = record.seq,
+                    "coordinator agent launch has no native lifecycle; if using an older host, Reset Coordinator negotiates nativeSubagentSessions"
+                );
+            }
             if let Some(intent_id) = delta.sent_intent_id
                 && let Some(watcher) = self.convo.prompt_watchers.get_mut(&intent_id)
                 && let Some(tx) = watcher.sent.take()

@@ -1,0 +1,135 @@
+diff --git a/src/native-subagents.ts b/src/native-subagents.ts
+--- a/src/native-subagents.ts
++++ b/src/native-subagents.ts
+@@ -122,6 +122,8 @@
+ 
+ /** What the SDK says about the end of a task, beyond its status. */
+ export type TaskEnd = {
++  /** Authoritative elapsed time from the SDK completion notification. */
++  durationMs?: number;
+   /** The SDK's text for a failure. */
+   error?: string;
+   /** The SDK's reason for an unusual end, such as `worker_restart`. */
+@@ -1065,10 +1067,12 @@
+     if (existing) {
+       await existing;
+       if (this.form === "rfd") await this.supplyError(child, state, end?.error);
++      else await finishNativeSubagentGeneration(child, state, this.publish, end?.durationMs);
+       return;
+     }
+     if (this.form === "air" ? child.terminalState !== undefined : child.workState === "idle") {
+       if (this.form === "rfd") await this.supplyError(child, state, end?.error);
++      else await finishNativeSubagentGeneration(child, state, this.publish, end?.durationMs);
+       return;
+     }
+     const held = this.heldEnds.get(taskId);
+@@ -1076,6 +1080,7 @@
+     if (held) {
+       // A second report of an end that waits can give the text of its failure.
+       if (end?.error && !held.end?.error) held.end = { ...held.end, error: end.error };
++      if (end?.durationMs !== undefined) held.end = { ...held.end, durationMs: end.durationMs };
+       return;
+     }
+     if (
+@@ -1103,7 +1107,7 @@
+           child.missingError = state === "failed" && !end?.error && !end?.unexplained;
+           if (child.parentToolUseId) (child.endedRuns ??= new Set()).add(child.parentToolUseId);
+         } else {
+-          await finishNativeSubagent(this.session, taskId, state, this.publish);
++          await finishNativeSubagentGeneration(child, state, this.publish, end?.durationMs);
+           // AIR's draft takes no configuration of an ended child.
+           this.configBySession.delete(child.sessionId);
+         }
+@@ -2143,10 +2147,36 @@
+   taskId: string,
+   state: SubagentState,
+   publish: Publish,
++  durationMs?: number,
+ ): Promise<void> {
+   const child = session.nativeSubagentsByTaskId?.get(taskId);
+-  if (!child || child.terminalState !== undefined) return;
+-  if (child.terminalPromise) return child.terminalPromise;
++  if (!child) return;
++  return finishNativeSubagentGeneration(child, state, publish, durationMs);
++}
++
++async function finishNativeSubagentGeneration(
++  child: NativeSubagent,
++  state: SubagentState,
++  publish: Publish,
++  durationMs?: number,
++): Promise<void> {
++  const duration = typeof durationMs === "number" && Number.isSafeInteger(durationMs) && durationMs >= 0
++    ? { durationMs } : {};
++  if (child.terminalPromise) await child.terminalPromise;
++  // task_updated can finish the row before task_notification supplies usage.
++  // Enrich that same terminal generation without changing its outcome.
++  if (child.terminalState !== undefined) {
++    if (duration.durationMs !== undefined) await publish({
++      sessionId: child.parentSessionId,
++      update: {
++        sessionUpdate: "subagent_state_update",
++        subagentSessionId: child.sessionId,
++        state: child.terminalState,
++        ...duration,
++      },
++    });
++    return;
++  }
+   const finish = Promise.resolve().then(async () => {
+     await announceNativeSubagent(child, publish, "air");
+     await publish({
+@@ -2155,6 +2185,7 @@
+         sessionUpdate: "subagent_state_update",
+         subagentSessionId: child.sessionId,
+         state,
++        ...duration,
+       },
+     });
+     child.terminalState = state;
+diff --git a/src/acp-subagents.ts b/src/acp-subagents.ts
+--- a/src/acp-subagents.ts
++++ b/src/acp-subagents.ts
+@@ -134,6 +134,8 @@
+   sessionUpdate: "subagent_state_update";
+   subagentSessionId: string;
+   state: SubagentState;
++  /** SDK completion usage, in milliseconds; absent when not reported. */
++  durationMs?: number;
+   _meta?: Record<string, unknown> | null;
+ };
+ 
+diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
+--- a/src/v1/acp-agent.ts
++++ b/src/v1/acp-agent.ts
+@@ -5374,6 +5374,7 @@
+                   message.tool_use_id,
+                   {
+                     reason: message.reason,
++                    ...taskNotificationDuration(message),
+                     foreground:
+                       session.liveBackgroundTasks.get(message.task_id)?.backgrounded === false,
+                   },
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -3,7 +3,7 @@
+   "publishConfig": {
+     "access": "public"
+   },
+-  "version": "0.110.0-boss.1",
++  "version": "0.110.0-boss.2",
+   "description": "An ACP-compatible coding agent powered by the Claude Agent SDK (TypeScript)",
+   "main": "dist/lib.js",
+   "types": "dist/lib.d.ts",
+diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
+--- a/src/v1/acp-agent.ts
++++ b/src/v1/acp-agent.ts
+@@ -1,0 +1,7 @@
++/** Preserve the SDK wire spelling at the notification boundary. */
++export function taskNotificationDuration(message: {
++  usage?: { duration_ms?: number };
++}): { durationMs?: number } {
++  return { durationMs: message.usage?.duration_ms };
++}
++

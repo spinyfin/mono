@@ -33,7 +33,8 @@ use boss_agent_host::journal::scan_jsonl;
 ///
 /// Bump this whenever the serialized shape or semantics of [`ReducerSnapshot`]
 /// changes so older snapshots cleanly fall back to full replay.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 4;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 5;
+// Version 5 retains authoritative subagent durations from lifecycle updates.
 // Version 4 retains native launch modes and the adapter capability. Replay
 // older projections to recover launch metadata previously discarded.
 // Version 3 adds native child sessions and tool ownership; older projections

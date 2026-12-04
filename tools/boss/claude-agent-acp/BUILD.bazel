@@ -7,6 +7,7 @@ exports_files(
     [
         "source.BUILD",
         "native-launch.patch",
+        "lifecycle.patch",
         "native-launch.ts",
     ],
     visibility = ["//:__pkg__"],
@@ -102,8 +103,14 @@ sh_test(
     name = "contract_test",
     size = "small",
     srcs = ["contract_test.sh"],
-    args = ["$(location :contract_binary)"],
-    data = [":contract_binary"],
+    args = [
+        "$(location :contract_binary)",
+        "$(location //tools/boss/engine/coordinator-chat:native_agent_lifecycle_fixture)",
+    ],
+    data = [
+        ":contract_binary",
+        "//tools/boss/engine/coordinator-chat:native_agent_lifecycle_fixture",
+    ],
 )
 
 # Adapter for the opt-in live coordinator chat tests. It is the pinned

@@ -566,6 +566,7 @@ acp_source(
     name = "claude_agent_acp_source",
     build_file = "//tools/boss/claude-agent-acp:source.BUILD",
     launch = "//tools/boss/claude-agent-acp:native-launch.ts",
+    lifecycle_patch = "//tools/boss/claude-agent-acp:lifecycle.patch",
     patch = "//tools/boss/claude-agent-acp:native-launch.patch",
 )
 

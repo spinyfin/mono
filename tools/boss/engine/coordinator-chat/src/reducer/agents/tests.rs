@@ -338,3 +338,102 @@ fn native_launch_capability_is_read_from_initialize_and_defaults_to_false() {
         );
     }
 }
+
+#[test]
+fn recorded_adapter_lifecycle_retains_running_state_and_final_sdk_duration() {
+    // Captured from the bundled adapter contract_test, including terminal
+    // task_updated followed by the later task_notification usage duration.
+    for line in include_str!("../../../testdata/native_agent_lifecycle.jsonl").lines() {
+        let recording: Value = serde_json::from_str(line).unwrap();
+        let events = recording["events"].as_array().unwrap();
+        let mut reducer = ConversationReducer::new(CredentialRedactor::none());
+        for record in &records("completed")[..3] {
+            reducer.apply_record(record);
+        }
+        let mut captured = Vec::new();
+        for (index, params) in events.iter().enumerate() {
+            let record = WireRecord {
+                seq: 4 + index as u64,
+                ts_ms: 10_000 + 10_000 * index as u64,
+                dir: Direction::FromAgent,
+                line: json!({"jsonrpc":"2.0", "method":"session/update", "params":params}).to_string(),
+                invalid: None,
+            };
+            reducer.apply_record(&record);
+            captured.push(record);
+            let item = &reducer.items()[reducer.agent_index("child").unwrap()];
+            let CoordinatorChatItemKind::Agent(agent) = &item.kind else {
+                panic!()
+            };
+            assert_eq!(item.ts_ms, 10_000, "launch time remains stable");
+            if index < 2 {
+                assert_eq!(agent.status, CoordinatorChatAgentStatus::Running);
+                assert_eq!(agent.ended_ts_ms, None, "async launch result is not completion");
+                assert_eq!(agent.duration_ms, None);
+            } else {
+                assert_eq!(
+                    agent.status,
+                    match recording["status"].as_str().unwrap() {
+                        "completed" => CoordinatorChatAgentStatus::Completed,
+                        "failed" => CoordinatorChatAgentStatus::Failed,
+                        "stopped" => CoordinatorChatAgentStatus::Stopped,
+                        _ => panic!(),
+                    }
+                );
+                assert_eq!(agent.ended_ts_ms, Some(30_000), "usage does not move completion time");
+                assert_eq!(agent.duration_ms, (index == 3).then_some(12_345));
+            }
+        }
+        for split in 0..=captured.len() {
+            let mut prefix = ConversationReducer::new(CredentialRedactor::none());
+            for record in records("completed")[..3].iter().chain(&captured[..split]) {
+                prefix.apply_record(record);
+            }
+            let mut restored =
+                ConversationReducer::from_snapshot(prefix.snapshot(), CredentialRedactor::none()).unwrap();
+            for record in &captured[split..] {
+                restored.apply_record(record);
+            }
+            assert_eq!(restored.items(), reducer.items());
+        }
+    }
+}
+
+#[test]
+fn legacy_lifecycle_diagnostic_only_identifies_new_unresolved_root_launches() {
+    for input in [
+        json!({}),
+        json!({"run_in_background":false}),
+        json!({"run_in_background":true}),
+        json!(null),
+        json!("broken"),
+        json!({"run_in_background":"true"}),
+    ] {
+        for native in [false, true] {
+            let mut reducer = ConversationReducer::new(CredentialRedactor::default());
+            if native {
+                for record in records("completed") {
+                    reducer.apply_record(&record);
+                }
+            }
+            let seq = 100;
+            let record = WireRecord {
+                seq, ts_ms: 1000, dir: Direction::FromAgent, invalid: None,
+                line: update("root", json!({"sessionUpdate":"tool_call", "toolCallId":"legacy", "name":"Agent", "title":"Launch", "rawInput":input})).to_string(),
+            };
+            let delta = reducer.apply_record(&record);
+            let expected = !native
+                && (input.as_object().is_none()
+                    || input
+                        .get("run_in_background")
+                        .is_some_and(|v| v.as_bool() != Some(false)));
+            assert_eq!(
+                reducer.unresolved_legacy_agent_call(seq, &delta),
+                expected.then_some("legacy")
+            );
+            let duplicate = WireRecord { seq: 101, ..record };
+            let delta = reducer.apply_record(&duplicate);
+            assert_eq!(reducer.unresolved_legacy_agent_call(101, &delta), None);
+        }
+    }
+}

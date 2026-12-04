@@ -1,11 +1,12 @@
 // Compiled against the same patched source/dependencies as the shipped adapter.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { NativeSubagentRuntime, type NativeSubagentSession } from "./native-subagents.js";
 import type { AcpSessionNotification } from "./acp-subagents.js";
 import { NATIVE_SUBAGENT_LAUNCH_MODE_CAPABILITY } from "./native-launch.js";
 import { AcpToolCallRenderer } from "./tool-calls/renderer.js";
 import { ToolCallFieldTracker } from "./tool-calls/field-tracker.js";
-import { ClaudeAcpAgent } from "./v1/acp-agent.js";
+import { ClaudeAcpAgent, taskNotificationDuration } from "./v1/acp-agent.js";
 
 const renderer = AcpToolCallRenderer.for({
   _meta: { jetbrains: { air: { version: 1, nativeSubagentSessions: true } } },
@@ -420,4 +421,104 @@ console.log("PASS: replay uses persisted launch input and keeps missing input un
   console.log(
     "PASS: replaySessionHistory emits persisted launch metadata and keeps missing input unknown",
   );
+}
+
+const recordings: unknown[] = [];
+
+// Background launch completion must not finish the native child. The SDK can
+// report terminal state before its notification supplies authoritative usage.
+for (const mode of [true, false]) {
+  for (const status of ["completed", "failed", "stopped"]) {
+    const f = fixture();
+    await f.route(
+      renderer.toolCall({ id: "launch", name: "Agent", input: { run_in_background: mode } }),
+    );
+    await f.start("child", "launch", { isBackgrounded: mode });
+    await f.route({ sessionUpdate: "tool_call_update", toolCallId: "launch", status: "completed" });
+    assert.equal(
+      f.events.filter((e) => e.update.sessionUpdate === "subagent_state_update").length,
+      0,
+    );
+    await f.runtime.finishTask("child", status, f.publish, "launch");
+    const notification = {
+      type: "system",
+      subtype: "task_notification",
+      task_id: "child",
+      tool_use_id: "launch",
+      status,
+      usage: { duration_ms: 12345, total_tokens: 42 },
+    };
+    await f.runtime.finishTask(
+      notification.task_id,
+      notification.status,
+      f.publish,
+      notification.tool_use_id,
+      taskNotificationDuration(notification),
+    );
+    const end = f.events.at(-1)?.update;
+    assert(end?.sessionUpdate === "subagent_state_update");
+    assert.equal(end.state, status === "stopped" ? "cancelled" : status);
+    assert.equal(end.durationMs, 12345);
+    recordings.push({ mode, status, events: f.events });
+  }
+}
+
+for (const duration of [0, 12345, -1, NaN, Infinity]) {
+  const f = fixture();
+  await f.route(renderer.toolCall({ id: "launch", name: "Agent", input: {} }));
+  await f.start("child", "launch");
+  await f.runtime.finishTask("child", "completed", f.publish, "launch", { foreground: true });
+  await f.runtime.finishTask("child", "completed", f.publish, "launch", { durationMs: duration });
+  await f.runtime.finishAll("disconnected", f.publish);
+  const end = f.events.at(-1)?.update;
+  assert(end?.sessionUpdate === "subagent_state_update");
+  assert.equal(end.state, "completed");
+  assert.equal(
+    end.durationMs,
+    Number.isSafeInteger(duration) && duration >= 0 ? duration : undefined,
+  );
+}
+console.log(
+  "PASS: foreground held completion retains late duration; invalid durations remain absent",
+);
+
+assert.deepEqual(taskNotificationDuration({}), { durationMs: undefined });
+assert.deepEqual(
+  recordings,
+  readFileSync(process.argv[2], "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line)),
+);
+console.log("PASS: SDK duration mapping and emitted lifecycle sequences match reducer fixture");
+
+{
+  const f = fixture();
+  await f.route(renderer.toolCall({ id: "launch-a", name: "Agent", input: {} }));
+  await f.start("child", "launch-a");
+  const original = launch(f.events.at(-1)).subagentSessionId;
+  await f.runtime.finishTask("child", "completed", f.publish, "launch-a");
+  await f.route(renderer.toolCall({ id: "launch-b", name: "Agent", input: {} }));
+  await f.start("child", "launch-b");
+  const resumed = launch(f.events.at(-1)).subagentSessionId;
+  assert.notEqual(original, resumed);
+  const count = f.events.length;
+  // Older SDK frames omit run_id, so the launch identity must select the generation.
+  await f.runtime.finishTask("child", "failed", f.publish, "launch-a", { durationMs: 12345 });
+  assert.deepEqual(f.events.slice(count), [
+    {
+      sessionId: "root",
+      update: {
+        sessionUpdate: "subagent_state_update",
+        subagentSessionId: original,
+        state: "completed",
+        durationMs: 12345,
+      },
+    },
+  ]);
+  await f.runtime.finishTask("child", "completed", f.publish, "launch-b");
+  const finished = f.events.at(-1)?.update;
+  assert(finished?.sessionUpdate === "subagent_state_update");
+  assert.equal(finished.subagentSessionId, resumed);
+  console.log("PASS: late launch A completion enriches A while resumed launch B stays running");
 }

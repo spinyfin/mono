@@ -135,3 +135,10 @@ rust_binary(
         normal_dev = True,
     ),
 )
+
+filegroup(
+    name = "native_agent_lifecycle_fixture",
+    testonly = True,
+    srcs = ["testdata/native_agent_lifecycle.jsonl"],
+    visibility = ["//tools/boss/claude-agent-acp:__pkg__"],
+)

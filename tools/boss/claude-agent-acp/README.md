@@ -1,12 +1,12 @@
 # Bundled Claude ACP adapter
 
-Boss ships `0.110.0-boss.1`, a maintained patch of upstream
+Boss ships `0.110.0-boss.2`, a maintained patch of upstream
 `agentclientprotocol/claude-agent-acp` v0.110.0. Boss maintains this patch
 because no upstream release emits an authoritative launch mode for native
 subagents; see [Native launch contract](#native-launch-contract) below.
 `MODULE.bazel` pins the source archive
 and Bun 1.4.5 with SHA-256 digests. `repositories.bzl` applies
-`native-launch.patch` and downloads runtime dependencies using the exact URLs,
+`native-launch.patch`, then `lifecycle.patch`, and downloads runtime dependencies using the exact URLs,
 SHA-512 integrity values and nested paths in the pinned upstream npm lockfile.
 It runs no install scripts and excludes optional Claude CLI binaries. Build
 actions have all source/dependency inputs declared and require no downloads.
@@ -74,8 +74,28 @@ restoration, saved-history replay wiring, and native terminal events. It needs
 no credentials. The packaged executable tests run on macOS; the contract also
 builds on Linux.
 
-On upgrade, update the source URL/digest and Bun pins deliberately, rebase the
-patch against upstream, review lockfile dependencies and licenses, update the
+On upgrade, update the source URL/digest and Bun pins deliberately, rebase both
+`native-launch.patch` and `lifecycle.patch` against upstream in that order (as
+applied by `repositories.bzl`), review lockfile dependencies and licenses, update the
 patched version and smoke-test expectation, and rerun the contract and packaging
 tests. Keep `LICENSE` in sync with upstream. Remove the maintained patch only
 once an upstream release provides an equivalent authoritative launch contract.
+
+## Agent lifecycle timing
+
+`lifecycle.patch` forwards the SDK's `task_notification.usage.duration_ms` as
+`subagent_state_update.durationMs`. A terminal `task_updated` can arrive first;
+the later notification enriches the same terminal child without reopening it or
+changing its outcome. Foreground completion held for transcript delivery keeps
+that duration too. Missing or invalid durations remain absent.
+
+Native lifecycle events require the `nativeSubagentSessions` client handshake.
+Already-running coordinator hosts retain their original handshake and binary:
+Reset Coordinator starts a new host with lifecycle reporting. Old journals that
+only contain an asynchronous launch result cannot establish its final outcome;
+they retain unknown status rather than guessed status. Live background or
+unparseable root launches without native spawn events produce one diagnostic
+per tool call; journal replay and foreground calls stay quiet.
+The contract test compares emitted native event sequences with the checked-in
+engine reducer fixture, so changes to event order, state spelling, or duration
+placement require updating both sides together.
