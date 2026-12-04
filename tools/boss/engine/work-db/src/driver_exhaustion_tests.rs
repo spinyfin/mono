@@ -13,6 +13,15 @@ pub(super) fn quota(reset: Option<i64>) -> ProviderLimitSignal {
         retry_after_secs: None,
     }
 }
+fn short_rate_limit() -> ProviderLimitSignal {
+    ProviderLimitSignal {
+        kind: ProviderLimitKind::RateLimit,
+        provider_message: "429 retry after 8 seconds".into(),
+        reset_epoch_s: None,
+        retry_after_secs: Some(8),
+    }
+}
+
 pub(super) fn now() -> i64 {
     boss_engine_utils::epoch_time::now_epoch_secs()
 }
@@ -407,6 +416,7 @@ fn repeated_quota_preserves_counters_latest_reset_and_churn_budget() {
                 "Rerouted after 429 quota exhausted",
             )
             .unwrap()
+            .successor()
             .unwrap();
         assert_eq!(exec.status, ExecutionStatus::Ready);
         assert_eq!(exec.transient_failure_count, 2);
@@ -479,6 +489,17 @@ fn exhausted_pins_models_and_split_wait_until_reset() {
 }
 
 #[test]
+fn record_driver_exhaustion_skips_a_short_rate_limit() {
+    let (_dir, db) = open_db();
+    db.record_driver_exhaustion("agy", "progression-1", &short_rate_limit(), now())
+        .unwrap();
+    assert!(
+        db.list_driver_exhaustion().unwrap().is_empty(),
+        "a short throttle must not mark the driver exhausted"
+    );
+}
+
+#[test]
 fn short_rate_limit_delays_without_exhaustion_or_retry_charge() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
@@ -501,6 +522,7 @@ fn short_rate_limit_delays_without_exhaustion_or_retry_charge() {
             &signal.provider_message,
         )
         .unwrap()
+        .successor()
         .unwrap();
     assert_eq!(resumed.transient_failure_count, exec.transient_failure_count);
     assert_eq!(
@@ -550,10 +572,12 @@ fn duplicate_provider_reports_adopt_one_successor() {
     let first = db
         .requeue_provider_limit(&exec.id, "agy", &quota(None), now(), "quota")
         .unwrap()
+        .successor()
         .unwrap();
     let again = db
         .requeue_provider_limit(&exec.id, "agy", &quota(None), now(), "quota")
         .unwrap()
+        .successor()
         .unwrap();
     assert_eq!(first.id, again.id);
 }
@@ -676,6 +700,7 @@ fn late_quota_report_restores_the_budget_of_an_adopted_resume() {
     let resumed = db
         .requeue_provider_limit(&execution.id, "agy", &quota(None), now(), "429 quota exhausted")
         .unwrap()
+        .successor()
         .unwrap();
     assert_eq!(resumed.id, generic.id);
     assert_eq!(resumed.transient_failure_count, 2);
@@ -842,15 +867,20 @@ fn provider_limit_on_a_batch_member_keeps_role_scoped_recovery() {
         .into_iter()
         .filter(|execution| execution.kind == ExecutionKind::PrReview && execution.status == ExecutionStatus::Ready)
         .count();
-    assert!(
+    assert!(matches!(
         db.requeue_provider_limit(&execution_id, "codex", &quota(None), now(), "codex quota")
-            .unwrap()
-            .is_none()
-    );
+            .unwrap(),
+        ProviderLimitRequeue::OrphanedForRoleRecovery
+    ));
     assert_eq!(
         db.get_execution(&execution_id).unwrap().status,
         ExecutionStatus::Orphaned
     );
+    assert!(matches!(
+        db.requeue_provider_limit(&execution_id, "codex", &quota(None), now(), "duplicate quota")
+            .unwrap(),
+        ProviderLimitRequeue::AlreadySettled
+    ));
     let rebound = db.review_batch_member_for_execution(&execution_id).unwrap().unwrap();
     assert_eq!(rebound.id, member.id);
     let ready_after = db
@@ -927,7 +957,6 @@ async fn launch_deferral_clears_workspace_bindings_and_publishes_ready() {
         other => panic!("expected ExecutionStatusChanged, got {other:?}"),
     }
 }
-
 #[test]
 fn availability_ignores_expired_entries_and_keeps_the_configured_split() {
     let (_dir, db) = open_db();
@@ -1073,4 +1102,139 @@ fn availability_records_whether_the_provider_reported_a_reset() {
     };
     assert!(!flag("agy"));
     assert!(flag("codex"));
+}
+
+#[test]
+fn allocation_audit_records_the_exhausted_drivers_the_decision_skipped() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 50, 0, 50))
+        .unwrap();
+    let product = create_test_product(&db);
+    let reset = now() + 3600;
+    record_exhaustion(&db.connect().unwrap(), "agy", "failed", &quota(Some(reset)), now()).unwrap();
+    let task = create_test_chore(&db, &product.id, "audit skipped driver");
+    let exec = create_ready_chore_execution(&db, &task.id);
+    let decision = db.get_execution_driver_decision(&exec.id).unwrap().unwrap();
+    assert_eq!(decision.reason, REASON_ALLOCATION);
+    assert_eq!(decision.driver.as_deref(), Some("claude"));
+    let raw: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT split_at_decision FROM execution_driver_decisions WHERE execution_id=?1",
+            [&exec.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let exclusions = snapshot["exclusions"].as_array().unwrap();
+    assert!(
+        exclusions.iter().any(|value| {
+            value.as_str().is_some_and(|text| {
+                text.starts_with("agy: quota exhausted until ")
+                    && text.contains(&boss_engine_utils::iso8601::format_epoch_iso8601(reset))
+            })
+        }),
+        "audit must list the driver this allocation skipped; got {snapshot}"
+    );
+    assert!(
+        exclusions.iter().all(|value| {
+            value
+                .as_str()
+                .is_none_or(|text| !text.starts_with("claude: quota exhausted"))
+        }),
+        "the chosen driver was not exhausted; got {snapshot}"
+    );
+}
+
+#[test]
+fn allocation_audit_does_not_exclude_its_reserved_probe_after_split_change() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 0, 0, 100))
+        .unwrap();
+    let product = create_test_product(&db);
+    record_exhaustion(&db.connect().unwrap(), "agy", "failed", &quota(None), now() - 3600).unwrap();
+    let task = create_test_chore(&db, &product.id, "audit reserved probe");
+    let exec = create_ready_chore_execution(&db, &task.id);
+    assert_eq!(
+        db.claim_execution_for_dispatch(&exec.id).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+    assert_eq!(
+        db.list_driver_exhaustion().unwrap()["agy"]
+            .probe_execution_id
+            .as_deref(),
+        Some(exec.id.as_str())
+    );
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 50, 0, 50))
+        .unwrap();
+    db.refresh_execution_driver_decision(&exec.id).unwrap();
+    let raw: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT split_at_decision FROM execution_driver_decisions WHERE execution_id=?1",
+            [&exec.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        snapshot["exclusions"].as_array().unwrap().iter().all(|value| {
+            value
+                .as_str()
+                .is_none_or(|text| !text.starts_with("agy: quota exhausted"))
+        }),
+        "the reserved probe stays eligible; got {snapshot}"
+    );
+}
+
+#[test]
+fn launch_deferral_clears_quota_wait_when_the_driver_returns() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, &product.id, "stale quota label");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status='running' WHERE id=?1",
+            [&execution.id],
+        )
+        .unwrap();
+    record_exhaustion(
+        &db.connect().unwrap(),
+        "claude",
+        "other run",
+        &quota(Some(now() + 3600)),
+        now(),
+    )
+    .unwrap();
+    let err = db.check_provider_before_launch(&execution.id, "claude").unwrap_err();
+    let wait = err.downcast_ref::<DriverAllocationWait>().unwrap();
+    db.defer_provider_launch(&execution.id, wait).unwrap();
+    let parked = db.get_execution(&execution.id).unwrap();
+    assert!(parked.dispatch_wait_reason.unwrap().contains("claude"));
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE metadata SET value=json_set(value, '$.claude.until_epoch_s', ?1) WHERE key='driver_exhaustion'",
+            [now() - 1],
+        )
+        .unwrap();
+    }
+    db.refresh_execution_driver_decision(&execution.id).unwrap();
+    let refreshed = db.get_execution(&execution.id).unwrap();
+    assert_eq!(refreshed.dispatch_wait_reason, None);
+    assert_eq!(refreshed.dispatch_not_before, None);
+    let source: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT dispatch_not_before_source FROM work_executions WHERE id=?1",
+            [&execution.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(source, None);
 }

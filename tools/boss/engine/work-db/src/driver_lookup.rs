@@ -1053,6 +1053,7 @@ mod tests {
                     model: None,
                 },
                 "100",
+                &[],
             )
             .unwrap();
         }

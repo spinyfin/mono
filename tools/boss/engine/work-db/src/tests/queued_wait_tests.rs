@@ -626,6 +626,7 @@ fn every_waiting_state_yields_a_named_reason() {
         limit_db
             .requeue_provider_limit(&execution.id, "claude", &signal, now, "provider limit")
             .unwrap()
+            .successor()
             .unwrap();
         let runtime = wait_of(&limit_db, &product.id, &task.id);
         assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some(code));

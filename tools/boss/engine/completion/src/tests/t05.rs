@@ -883,3 +883,153 @@ async fn a_progression_quota_stop_records_exhaustion_and_fails_the_run_without_a
     };
     assert_eq!(after, before, "the item is unchanged");
 }
+
+#[tokio::test]
+async fn a_progression_short_rate_limit_stop_does_not_record_exhaustion() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product, chore, exec_id) = fixture_running(workspace.path());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET kind = 'progression' WHERE id = ?1",
+            [&exec_id],
+        )
+        .unwrap();
+    db.record_execution_launch_config(&exec_id, "claude", "claude-opus-4-7", None)
+        .unwrap();
+    write_run_transcript(
+        &db,
+        workspace.path(),
+        &exec_id,
+        &[json!({
+            "type": "assistant",
+            "isApiErrorMessage": true,
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "rate_limit_error: too many requests. Retry-After: 8s"}]
+            }
+        })],
+    );
+    let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let outcome = harness
+        .handler
+        .on_stop_with_turn_end(&exec_id, Some(&other_turn_end()))
+        .await;
+    assert!(matches!(outcome, StopOutcome::Progression), "got {outcome:?}");
+    assert_eq!(db.get_execution(&exec_id).unwrap().status, ExecutionStatus::Failed);
+    assert!(
+        db.list_driver_exhaustion().unwrap().is_empty(),
+        "a short throttle on a progression run must not exhaust the driver"
+    );
+    assert_eq!(
+        db.list_executions(Some(&chore))
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.kind == ExecutionKind::Progression)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn provider_limit_on_a_batch_member_tears_the_worker_down() {
+    let workspace = tempdir().unwrap();
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let product = create_test_product(&db);
+    let root = create_test_chore_manual(&db, product.id.clone(), "batch member quota stop");
+    let crate::work::ReviewBatchDispatch::Created { batch, .. } = db
+        .create_pre_merge_review_batch(
+            crate::work::ReviewBatchCreateInput::builder()
+                .cycle_root_id(&root.id)
+                .base_sha("base-sha")
+                .classification(
+                    boss_protocol::ReviewClassification::builder()
+                        .changed_files(vec!["tools/boss/engine/completion/src/no_op.rs".to_owned()])
+                        .complexity_flags(vec![])
+                        .has_production_code(true)
+                        .metadata_missing(vec![])
+                        .production_languages(vec![boss_protocol::ReviewLanguageBucket::Rust])
+                        .profile(boss_protocol::ReviewProfile::Light)
+                        .subsystem_buckets(vec!["tools/boss/engine".to_owned()])
+                        .additions(8)
+                        .deletions(1)
+                        .build(),
+                )
+                .phase(boss_protocol::ReviewBatchPhase::PreMerge)
+                .pr_number(42)
+                .pr_url("https://github.com/example/repo/pull/42")
+                .target_sha("head-sha")
+                .build(),
+            "https://github.com/example/repo",
+        )
+        .unwrap()
+    else {
+        panic!("expected a new review batch");
+    };
+    let member = db
+        .review_batch_members(&batch.id)
+        .unwrap()
+        .into_iter()
+        .find(|member| member.requested_driver == "codex")
+        .unwrap();
+    let execution_id = member.execution_id.clone().unwrap();
+    let (execution, _run) = db
+        .start_execution_run(
+            &execution_id,
+            "review-worker-1",
+            "mono",
+            "lease-1",
+            "mono-agent-001",
+            workspace.path().to_str().unwrap(),
+        )
+        .unwrap();
+    crate::test_support::preserve_test_workspace(&db, &execution.id);
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let signal = crate::driver::ProviderLimitSignal {
+        kind: crate::driver::ProviderLimitKind::QuotaExhausted,
+        provider_message: "usage limit reached".into(),
+        reset_epoch_s: Some(now + 3600),
+        retry_after_secs: None,
+    };
+    let recovered = crate::stop::RecoveredFatalDriverDetail::builder()
+        .detail(crate::driver::format_quota_terminal_detail("codex", &signal))
+        .raw("usage limit reached")
+        .signal(signal)
+        .driver_name("codex")
+        .now_epoch_s(now)
+        .had_diagnostic(true)
+        .build();
+    let TestHarness {
+        handler,
+        cube,
+        pane,
+        publisher,
+        ..
+    } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    assert!(matches!(
+        handler.finalize_provider_limited(&execution, &recovered).await,
+        StopOutcome::ProviderLimitRequeued { .. }
+    ));
+    assert_eq!(
+        pane.calls.lock().await.as_slice(),
+        [execution.id.as_str()],
+        "a quota Stop on a batch member must release the pane"
+    );
+    assert_eq!(
+        cube.release_calls.lock().await.as_slice(),
+        ["lease-1"],
+        "a quota Stop on a batch member must release the cube lease"
+    );
+    assert_eq!(
+        db.get_execution(&execution.id).unwrap().status,
+        ExecutionStatus::Orphaned
+    );
+    let published = publisher.publish_calls.lock().await.clone();
+    assert!(
+        published.iter().any(|(id, _, status, reason)| {
+            id == &execution.id && status == "orphaned" && reason == "provider_limit_requeued"
+        }),
+        "orphaned status must be published; got {published:?}"
+    );
+}

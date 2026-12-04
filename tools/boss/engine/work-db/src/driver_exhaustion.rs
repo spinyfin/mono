@@ -105,6 +105,9 @@ pub(crate) fn record_exhaustion(
     signal: &boss_engine_driver::ProviderLimitSignal,
     now: i64,
 ) -> Result<()> {
+    if signal.worker_error_class(now) != boss_engine_driver::WorkerErrorClass::QuotaExhausted {
+        return clear_own_probe(conn, driver, execution_id);
+    }
     let mut entries = load_exhaustion(conn)?;
     let until = signal
         .reset_epoch_s
@@ -198,22 +201,27 @@ fn load_and_reconcile_exhaustion(conn: &Connection) -> Result<BTreeMap<String, D
     Ok(entries)
 }
 
+/// Drivers still usable for this probe, plus the subset of `drivers` that
+/// are excluded by an unexpired exhaustion entry. The probe owner stays available.
+#[derive(Debug)]
+pub(crate) struct AvailableDrivers<'a> {
+    pub available: Vec<&'a str>,
+    pub exhausted: Vec<String>,
+}
+
 pub(crate) fn available_drivers<'a>(
     conn: &Connection,
     drivers: &[&'a str],
     probe: Option<&str>,
-) -> Result<Vec<&'a str>> {
+) -> Result<AvailableDrivers<'a>> {
     let entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let available: Vec<_> = drivers
-        .iter()
-        .copied()
-        .filter(|driver| {
-            entries.get(*driver).is_none_or(|entry| {
-                probe.is_some_and(|id| entry.probe_execution_id.as_deref() == Some(id)) || entry.until_epoch_s <= now
-            })
+    let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
+        entries.get(*driver).is_none_or(|entry| {
+            probe.is_some_and(|id| entry.probe_execution_id.as_deref() == Some(id)) || entry.until_epoch_s <= now
         })
-        .collect();
+    });
+    let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
         return Err(DriverAllocationWait {
             drivers: drivers.iter().map(|s| (*s).to_owned()).collect(),
@@ -226,7 +234,7 @@ pub(crate) fn available_drivers<'a>(
         }
         .into());
     }
-    Ok(available)
+    Ok(AvailableDrivers { available, exhausted })
 }
 /// Returns whether the stored availability changed (a probe was reserved or
 /// extended), so callers can notify availability subscribers after commit.
@@ -561,7 +569,9 @@ impl WorkDb {
         }
     }
 
-    /// Record that `driver` is exhausted without creating a successor.
+    /// Record that `driver` is quota-exhausted without creating a successor.
+    /// Short rate limits are not exhaustion: they clear this execution's
+    /// probe hold, if any, and leave the engine-wide record unchanged.
     pub fn record_driver_exhaustion(
         &self,
         driver: &str,
