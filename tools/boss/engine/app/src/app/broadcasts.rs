@@ -10,7 +10,29 @@
 use super::*;
 use boss_engine_storage_values::attention_kinds::HUNG_WORKER_ATTENTION_KIND;
 
+pub(super) type HungWorkerSnapshot = std::collections::HashMap<String, (String, Option<String>)>;
+
 impl ServerState {
+    /// One liveness pass for both the timer and explicit rechecks. The shared
+    /// snapshot keeps persisted attention transitions consistent across callers.
+    pub(super) async fn refresh_worker_liveness(self: &Arc<Self>) -> Result<bool, tokio::task::JoinError> {
+        let server = Arc::clone(self);
+        let hung_changed = tokio::task::spawn_blocking(move || {
+            let mut previous = server.hung_workers.lock().unwrap();
+            server.refresh_hung_workers(&mut previous)
+        })
+        .await?;
+        let wait_changed = boss_engine_runtime::awaiting_input_status::sweep_declared_waits(
+            &self.live_worker_states,
+            &self.work_db,
+            &self.publisher,
+            &self.live_status_manager,
+            boss_engine_utils::epoch_time::now_epoch_secs(),
+        )
+        .await;
+        Ok(hung_changed || !wait_changed.is_empty())
+    }
+
     /// Reconcile warning transitions without changing execution or tool state.
     pub(super) fn refresh_hung_workers(
         &self,

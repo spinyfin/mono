@@ -177,7 +177,20 @@ async fn model_output_publishes_recovery_without_changing_activity() {
 #[tokio::test]
 async fn recheck_rpc_keeps_a_silent_warning_and_clears_it_after_progress() {
     let (state, _dir) = test_server_state();
-    let execution = spawned_worker(&state);
+    let (execution, item) = spawned_worker_for_item(&state);
+    // Production spawn binds the slot to its owner; attention reconciliation
+    // needs that binding as well as the execution's registry entry.
+    state.live_worker_states.register_spawn(
+        SLOT,
+        &execution,
+        "claude-opus-4-7",
+        4242,
+        Some(boss_protocol::WorkItemBinding {
+            work_item_id: item.clone(),
+            work_item_name: "worker recheck".into(),
+            execution_id: execution.clone(),
+        }),
+    );
     state
         .live_worker_states
         .set_progress_fidelity(SLOT, ProgressFidelity::Rich);
@@ -217,5 +230,17 @@ async fn recheck_rpc_keeps_a_silent_warning_and_clears_it_after_progress() {
         let fresh = next_worker(&sink).await;
         assert_eq!(fresh.hung_since.is_none(), recovered);
         assert_eq!(fresh.activity, boss_protocol::WorkerActivity::Working);
+        let open = state
+            .work_db
+            .list_open_attention_items_of_kind(boss_engine_storage_values::attention_kinds::HUNG_WORKER_ATTENTION_KIND)
+            .unwrap();
+        assert_eq!(
+            open.iter()
+                .any(|attention| attention.work_item_id.as_deref() == Some(&item)),
+            !recovered
+        );
+        // The timer shares the recheck's transition history, so recovery does
+        // not re-open the warning or require another tick to resolve it.
+        assert!(!state.refresh_worker_liveness().await.unwrap());
     }
 }

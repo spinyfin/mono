@@ -229,16 +229,7 @@ pub(super) async fn handle_recheck_worker_liveness(ctx: Dispatch, req: FrontendR
         unreachable!()
     };
     server_state.worker_can_refresh(&run_id).await;
-    boss_engine_runtime::awaiting_input_status::sweep_declared_waits(
-        &server_state.live_worker_states,
-        &server_state.work_db,
-        &server_state.publisher,
-        &server_state.live_status_manager,
-        boss_engine_utils::epoch_time::now_epoch_secs(),
-    )
-    .await;
-    let state = Arc::clone(&server_state);
-    if let Err(error) = tokio::task::spawn_blocking(move || state.refresh_background_task_verdicts()).await {
+    if let Err(error) = server_state.refresh_worker_liveness().await {
         send_response(
             &sink,
             &request_id,

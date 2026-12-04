@@ -353,7 +353,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         result.popoverTitle = live.hungSince != nil ? "Worker hung"
             : needsAttention ? "Worker needs attention" : "Worker " + live.activity.label.lowercased()
         result.workerRunID = live.runId
-        result.workerCheck = context.workerCheck
+        result.workerCheck = needsAttention ? context.workerCheck : nil
         return result
     }
 

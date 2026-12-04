@@ -79,6 +79,32 @@ final class WorkerLivenessRecheckTests: XCTestCase {
         XCTAssertNil(model.workErrorMessage, "check failures stay inside the popover")
     }
 
+    func testFailedCheckClearsWhenPushRecoversTheWorker() throws {
+        let (model, row) = fixture()
+        let requestID = try XCTUnwrap(model.recheckWorker(status(row)))
+        model.applyEventForTest(.workError(message: "Probe failed", requestId: requestID))
+        model.presentationUpdates.flush()
+        XCTAssertEqual(status(row).workerCheck, .failed("Probe failed"))
+        model.applyEventForTest(.workerLiveStatesList(states: [worker(hung: false)]))
+        model.presentationUpdates.flush()
+        XCTAssertEqual(status(row).tone, .progress)
+        XCTAssertNil(status(row).workerCheck)
+        XCTAssertTrue(model.liveWorkerStates.checksByRunID.isEmpty)
+    }
+
+    func testReconnectClearsFailuresAndEndedRunsDiscardPendingChecks() throws {
+        let (model, row) = fixture()
+        model.recheckWorker(status(row))
+        model.liveWorkerStates.markFeedUnavailable()
+        model.liveWorkerStates.update(states: [worker(hung: true)])
+        XCTAssertTrue(model.liveWorkerStates.checksByRunID.isEmpty)
+        let requestID = try XCTUnwrap(model.recheckWorker(status(row)))
+        model.liveWorkerStates.update(states: [])
+        XCTAssertTrue(model.liveWorkerStates.checksByRunID.isEmpty)
+        XCTAssertFalse(model.liveWorkerStates.finishCheck(requestID: requestID, error: "Late failure"))
+        XCTAssertTrue(model.liveWorkerStates.checksByRunID.isEmpty)
+    }
+
     func testDisconnectEndsCheckingWithoutClearingTheVerdict() {
         let (model, row) = fixture()
         model.recheckWorker(status(row))
