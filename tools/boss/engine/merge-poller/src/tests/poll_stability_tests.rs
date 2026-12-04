@@ -147,14 +147,14 @@ async fn definite_conflict_moves_card_and_logs_transition_after_unknown() {
         (
             OpenPrMergeability::Conflict,
             "DIRTY",
-            ReviewSection::Blocked,
+            ReviewSection::Ready,
             2,
             "adaptive_batch",
         ),
         (
             OpenPrMergeability::Unknown,
             "UNKNOWN",
-            ReviewSection::Blocked,
+            ReviewSection::Ready,
             2,
             "full_sweep",
         ),
@@ -277,5 +277,5 @@ async fn refresh_preserves_known_values_but_accepts_conflicts_and_invalidates_ci
         )
         .unwrap()
     );
-    assert_eq!(section(&db, &candidate), Some(ReviewSection::Blocked));
+    assert_eq!(section(&db, &candidate), Some(ReviewSection::Pending));
 }

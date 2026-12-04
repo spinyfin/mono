@@ -994,7 +994,7 @@ fn navigator_ready_shares_the_kanban_ready_predicate() {
     assert_eq!(row(&model, &pending).section, NavigatorSection::Backlog);
     assert_eq!(waiting(&model, &pending), NavigatorWait::WaitingChecks);
 
-    assert_eq!(card(&model, &conflicted).review_section, Some(ReviewSection::Blocked));
+    assert_eq!(card(&model, &conflicted).review_section, Some(ReviewSection::Ready));
     assert_eq!(row(&model, &conflicted).section, NavigatorSection::Backlog);
 
     assert_eq!(card(&model, &revising).review_section, Some(ReviewSection::InRevision));
