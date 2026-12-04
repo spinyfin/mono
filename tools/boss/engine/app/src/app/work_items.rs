@@ -1516,22 +1516,20 @@ pub(super) async fn apply_work_item_patch_from(
                 // changed, notify the bound worker. The worker may
                 // be mid-flight on the old spec; this notice lets it
                 // adapt without a human manually sending the update.
-                // Fire-and-forget: a failed send (worker pane gone,
-                // app session not registered) must not roll back the
-                // DB update. Two rapid edits may produce two notices
-                // in sequence — that's acceptable per the acceptance
-                // criteria.
+                // A failed delivery (worker pane gone, app session not
+                // registered) must not roll back the DB update.
                 //
-                // A mid-turn worker whose driver buffers pane input is
-                // interrupted and the notice submitted at its prompt.
-                // When there is no injectable posture
-                // — no live state, a pre-session/terminal worker, or a
-                // driver that does not read mid-turn stdin —
-                // `send_input_to_worker` refuses for safety, and the notice
-                // must not be dropped. Re-queue as a non-urgent probe so
-                // `dispatch_probe_on_stop` delivers it at the next
-                // Idle/Stop boundary (same durability as deferred
-                // urgent probes).
+                // The notice is queued here, in edit order, on the run's
+                // probe queue — the one ordered path every engine message
+                // to a worker takes — and only its first delivery
+                // opportunity is handed to a background task. An edit
+                // made while a notice is still waiting is folded into it,
+                // so a burst of edits reaches the worker as one re-read
+                // prompt, and a notice never interrupts the worker's
+                // reply to an auto-nudge (nor the reverse). See
+                // `task_update_notice` and "One ordered path for the
+                // engine's own messages" in
+                // `tools/boss/docs/worker-liveness-contract.md`.
                 if let Some((old_name, old_description)) = previous_spec
                     && let Some(run_id) = active_chore_run_id(&server_state, &item)
                 {
@@ -1539,37 +1537,14 @@ pub(super) async fn apply_work_item_patch_from(
                         WorkItem::Task(t) | WorkItem::Chore(t) => (t.name.clone(), t.description.clone()),
                         _ => unreachable!("active_chore_run_id only returns Some for tasks/chores"),
                     };
-                    if let Some(msg) =
-                        build_chore_update_message(&old_name, &new_name, &old_description, &new_description)
-                    {
+                    let edit = task_update_notice::TaskEdit {
+                        from: task_update_notice::TaskSpec::new(old_name, old_description),
+                        to: task_update_notice::TaskSpec::new(new_name, new_description),
+                    };
+                    if let Some(probe_id) = server_state.queue_task_update_notice(&run_id, edit) {
                         let server_for_notify = server_state.clone();
                         boss_task_scope::spawn(async move {
-                            match server_for_notify.send_input_to_worker(&run_id, msg.clone()).await {
-                                Ok(_) => {}
-                                Err(err)
-                                    if err.safe_to_retry_at_boundary()
-                                        && server_for_notify.worker_registry.slot_for_run(&run_id).is_some() =>
-                                {
-                                    // Durable deferral: same probe queue
-                                    // Stop/idle paths already drain.
-                                    let probe_id =
-                                        server_for_notify.queue_probe(run_id.clone(), msg, /*urgent=*/ false);
-                                    tracing::info!(
-                                        %run_id,
-                                        %probe_id,
-                                        ?err,
-                                        "chore-update: notice was not written; \
-                                         re-queued notice for Stop/idle delivery",
-                                    );
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        ?err,
-                                        %run_id,
-                                        "chore-update: failed to notify live worker",
-                                    );
-                                }
-                            }
+                            server_for_notify.deliver_task_update_notice(&run_id, &probe_id).await;
                         });
                     }
                 }
