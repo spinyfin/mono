@@ -356,7 +356,9 @@ async fn settle(
     if db.is_parked_or_assume_not(&candidate.work_item_id, "settle merge intent") {
         return Ok(None);
     }
-    let (WorkItem::Task(task) | WorkItem::Chore(task)) = db.get_work_item(&candidate.work_item_id)? else {
+    let (WorkItem::Task(task) | WorkItem::Chore(task)) =
+        db.get_work_item_for_merge_readiness(&candidate.work_item_id)?
+    else {
         return Ok(None);
     };
     if !review_section_allows_settle(&task) {
