@@ -141,6 +141,35 @@ final class NavigatorLifecycleIntegrationTests: XCTestCase {
         }
     }
 
+    func testTerminalPreparationFailureReachesWindowFromIsolatedEngine() async throws {
+        let fixture = try NavigatorEngineFixture()
+        defer { fixture.stop() }
+        self.fixture = fixture
+        let defaults = UserDefaults(suiteName: "TerminalPreparation.\(UUID().uuidString)")!
+        let model = ChatViewModel(socketPath: fixture.socket, defaults: defaults)
+        model.engine.start()
+        defer { model.engine.stop() }
+        try await wait("app connected") { model.isConnected }
+        let vm = model.reviewTerminalVM
+        vm.begin(workItemID: "missing-terminal-task", taskName: "Terminal preparation")
+        vm.windowIsOpen = true
+        let host = NSHostingView(rootView: ReviewTerminalView().environmentObject(vm).environmentObject(model))
+        host.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        try await capture(host, name: "terminal-waiting")
+        vm.bind(requestID: model.engine.sendOpenReviewTerminal(workItemID: "missing-terminal-task"))
+        try await wait("terminal preparation failed visibly") {
+            if case .failed = vm.state { return true }
+            return false
+        }
+        XCTAssertEqual(vm.steps.last?.name, "Finding PR workspace details")
+        XCTAssertEqual(vm.steps.last?.failed, true)
+        guard case .failed(let message) = vm.state else { return XCTFail("missing failure") }
+        XCTAssertTrue(message.contains("Finding PR workspace details failed"))
+        try await capture(host, name: "terminal-error")
+        guard case .failed = vm.state else { return XCTFail("rendering cleared the terminal failure") }
+        vm.close()
+    }
+
     private func assertWorkerActivity(_ model: ChatViewModel, executionID: String, taskID: String) throws {
         let root = try XCTUnwrap(model.navigatorSelectedTask)
         let projection = try XCTUnwrap(root.navigator?.root)

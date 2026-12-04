@@ -193,6 +193,8 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
     @Published var rendererHealthy = false
     @Published var statusMessage: String?
     @Published var terminalReady = false
+    @Published var surfaceFailure: String?
+    @Published var childExited = false
     @Published var paneMonitorState: PaneMonitorState = .unavailable
 
     weak var hostView: GhosttyTerminalHostView?

@@ -464,6 +464,7 @@ final class GhosttyRuntime: @unchecked Sendable {
             }
 
         case .childExited(let exitCode):
+            resolved.host?.session.childExited = true
             if resolved.host?.session.role == .boss {
                 // This is only the local tmux client. BossPaneModel rebuilds
                 // its viewer while the engine-owned coordinator stays alive.
@@ -563,6 +564,7 @@ final class GhosttyRuntime: @unchecked Sendable {
                     host.session.statusMessage = "Surface requested close"
                     return
                 }
+                host.session.childExited = true
                 if host.session.role == .boss {
                     // This child is the tmux client, not the coordinator.
                     // Rebuild the local viewer for the durable session.

@@ -342,6 +342,7 @@ final class GhosttyTerminalHostView: NSView {
             // and recreation can record a new `surface_failed`.
             reportedSurfaceCreationFailure = false
             session.statusMessage = nil
+            session.surfaceFailure = nil
             session.attach(hostView: self)
             if case .worker(let slotId) = session.role, session.id.hasPrefix("run-") {
                 let runId = String(session.id.dropFirst(4))
@@ -386,6 +387,7 @@ final class GhosttyTerminalHostView: NSView {
                     diagnostic: diagnostic
                 )
             }
+            session.surfaceFailure = Self.surfaceFailureReason(host: host)
             session.statusMessage = host.activeDisplayCount == 0
                 ? "Waiting for an active display…"
                 : "Surface creation failed…"
@@ -1305,6 +1307,11 @@ final class GhosttyTerminalHostView: NSView {
 
         let visibleContents = readVisibleContents(from: surface)
         session.updatePaneMonitor(snapshot: makePaneSnapshot(from: visibleContents))
+    }
+
+    var hasVisibleOutput: Bool {
+        guard let surface else { return false }
+        return !readVisibleContents(from: surface).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func readVisibleContents(from surface: ghostty_surface_t) -> String {

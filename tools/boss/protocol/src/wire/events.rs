@@ -1640,6 +1640,15 @@ pub enum FrontendEvent {
         comment_id: String,
         answer_agent_runs: Vec<AnswerAgentRun>,
     },
+    /// Ordered intermediate response; does not complete the open request.
+    #[worker(passthrough)]
+    ReviewTerminalProgress {
+        work_item_id: String,
+        step: String,
+        status: String,
+        elapsed_ms: u64,
+        error: Option<String>,
+    },
     /// Response to [`FrontendRequest::OpenReviewTerminal`]: the engine
     /// has leased a workspace, fetched the PR branch, and created a new
     /// jj commit atop `<branch>@origin`. The app should open a Ghostty

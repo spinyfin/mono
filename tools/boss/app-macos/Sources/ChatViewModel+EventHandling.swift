@@ -70,6 +70,9 @@ extension ChatViewModel {
         case .engineRequest(let requestId, let request):
             handleEngineRequest(requestId: requestId, request: request)
         case .disconnected:
+            reviewTerminalVM.fail("Engine connection lost while preparing the terminal.")
+            openingReviewTerminalIDs.removeAll()
+            openingLiveWorkspaceTerminalIDs.removeAll()
             failTokenUsageOnDisconnect()
             // The engine ends a capture with its session.
             remotePaneViewer.connectionLost()
@@ -317,9 +320,7 @@ extension ChatViewModel {
             retryingReviewGuideRootTaskIDs.removeAll()
             plannerActionInFlightProjectIDs.removeAll()
             deferredScopeActionInFlightIDs.removeAll()
-            if case .loading = reviewTerminalVM.state {
-                reviewTerminalVM.state = .idle
-            }
+            reviewTerminalVM.fail(message, requestID: requestId)
             // Error is likely from an in-flight kanban move: bounce the
             // card(s) back and show the notice inline on the card. Parked
             // drags are not bounced, so with nothing eligible the error is
@@ -388,6 +389,7 @@ extension ChatViewModel {
             if affected.isEmpty { handle(.error(message: message)); return }
             for id in affected { bounceBackAdmissionCheck(taskID: id, message: message) }
         case .error(let message, let requestId):
+            if let requestId { reviewTerminalVM.fail(message, requestID: requestId) }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
@@ -702,21 +704,22 @@ extension ChatViewModel {
             settleAttentionRequest(requestId)
         case .attentionMergesList(let attentionID, let merges):
             attentionMergesByAttentionID[attentionID] = merges
-        case .reviewTerminalReady(let workItemID, let workspacePath, let leaseID):
+        case .reviewTerminalProgress(let workItemID, let step, let status, let elapsedMS, let error, let requestID):
+            reviewTerminalVM.progress(requestID: requestID, workItemID: workItemID, step: step,
+                                      status: status, elapsedMS: elapsedMS, error: error)
+        case .reviewTerminalReady(let workItemID, let workspacePath, let leaseID, let requestID):
             openingReviewTerminalIDs.remove(workItemID)
             let content = reviewTerminalContent(
                 workItemID: workItemID,
                 workspacePath: workspacePath,
                 leaseID: leaseID
             )
-            if reviewTerminalVM.windowIsOpen {
-                reviewTerminalVM.state = .ready(content)
-            } else {
+            if !reviewTerminalVM.accept(content, requestID: requestID) {
                 // Window was closed while the engine was still setting up.
                 // Release the lease immediately since nobody will consume it.
                 engine.sendReleaseReviewTerminal(leaseID: leaseID)
             }
-        case .liveWorkspaceTerminalReady(let workItemID, let workspacePath):
+        case .liveWorkspaceTerminalReady(let workItemID, let workspacePath, let requestID):
             openingLiveWorkspaceTerminalIDs.remove(workItemID)
             let content = reviewTerminalContent(
                 workItemID: workItemID,
@@ -726,9 +729,7 @@ extension ChatViewModel {
             // No lease was created for this path, so unlike the review-
             // terminal case above there is nothing to release if the
             // window already closed — just drop the content.
-            if reviewTerminalVM.windowIsOpen {
-                reviewTerminalVM.state = .ready(content)
-            }
+            _ = reviewTerminalVM.accept(content, requestID: requestID)
         case .mergeConfirmationRequired(let workItemID, let requestID, let revisions):
             handleMergeConfirmation(workItemID: workItemID, requestID: requestID, revisions: revisions)
         case .mergeWhenReadyAccepted(let workItemID, let requestID, _, let action):

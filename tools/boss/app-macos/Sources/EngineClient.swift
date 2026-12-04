@@ -809,7 +809,7 @@ final class EngineClient: @unchecked Sendable {
         // written (under the id it actually carried, so a Retry's fresh id
         // still resolves). Used to attribute a failed reply to its own card.
         var answeredRequest: [String: Any]?
-        if let id = envelopeRequestId {
+        if let id = envelopeRequestId, type != "review_terminal_progress" {
             let (finished, sentData) = ledger.withLock { state -> (Bool, Data?) in
                 let sent = state.awaiting.removeValue(forKey: id)
                 guard state.retried.remove(id) != nil else { return (false, sent?.data) }
@@ -1642,6 +1642,14 @@ final class EngineClient: @unchecked Sendable {
             if !attentionID.isEmpty {
                 emit(.attentionMergesList(attentionID: attentionID, merges: merges))
             }
+        case "review_terminal_progress":
+            emit(.reviewTerminalProgress(
+                workItemID: payload["work_item_id"] as? String ?? "",
+                step: payload["step"] as? String ?? "Preparing workspace",
+                status: payload["status"] as? String ?? "started",
+                elapsedMS: (payload["elapsed_ms"] as? NSNumber)?.uint64Value ?? 0,
+                error: payload["error"] as? String, requestID: envelopeRequestId
+            ))
         case "review_terminal_ready":
             let workItemID = payload["work_item_id"] as? String ?? ""
             let workspacePath = payload["workspace_path"] as? String ?? ""
@@ -1650,7 +1658,7 @@ final class EngineClient: @unchecked Sendable {
                 emit(.reviewTerminalReady(
                     workItemID: workItemID,
                     workspacePath: workspacePath,
-                    leaseID: leaseID
+                    leaseID: leaseID, requestID: envelopeRequestId
                 ))
             }
         case "live_workspace_terminal_ready":
@@ -1659,7 +1667,7 @@ final class EngineClient: @unchecked Sendable {
             if !workItemID.isEmpty && !workspacePath.isEmpty {
                 emit(.liveWorkspaceTerminalReady(
                     workItemID: workItemID,
-                    workspacePath: workspacePath
+                    workspacePath: workspacePath, requestID: envelopeRequestId
                 ))
             }
         default:
