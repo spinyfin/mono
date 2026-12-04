@@ -30,12 +30,16 @@ use boss_protocol::{
 
 pub(crate) const MIGRATION_ID: &str = "20261130_1900_finding_disposition_confirmation_question";
 
-/// The two choices of the decision, in the order the card shows them. Both
-/// resume the revision; the recorded answer in its brief says which was chosen.
+/// The rejection choices, in the order the card shows them. Running revisions
+/// resume with the recorded answer; confirming a recovered delivered revision
+/// restores it to review.
 pub const CONFIRM_REJECTIONS: &str = "Confirm: the rejections stand";
 pub const OVERTURN_REJECTIONS: &str = "Overturn: fix the rejected findings";
 const CONFIRM_SCOPE: &str = "Confirm: accept the scope disposition";
 const REJECT_SCOPE: &str = "Reject: fix the finding in this PR";
+const CONFIRM_MIXED: &str = "Confirm: accept the scope dispositions and rejections";
+const REJECT_MIXED: &str = "Reject: fix the scoped and rejected findings";
+pub(crate) const RECOVERED_REVIEW_PROPOSAL: &str = "engine:finding_confirmation:in_review";
 
 /// What the owner's answer is stored as on the rejections.
 pub const ANSWER_CONFIRMED: &str = "confirmed";
@@ -90,7 +94,7 @@ pub(crate) fn evaluate_trigger(
         |row| row.get(0),
     )?;
     let has_owed: bool = tx.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM pr_review_finding_dispositions WHERE work_item_id = ?1 AND {OWED})"),
+        &format!("SELECT EXISTS(SELECT 1 FROM pr_review_finding_dispositions WHERE work_item_id = ?1 AND {OWED} AND disposition != 'scope_disposition')"),
         [work_item_id],
         |row| row.get(0),
     )?;
@@ -132,6 +136,7 @@ const DECISION_RECOMMENDATION: &str =
 
 /// A rejection the owner still has to rule on. Title is looked up from the
 /// revision description at format time so this stays a five-field row.
+#[derive(Clone)]
 struct OwedRejection {
     finding_id: String,
     severity: String,
@@ -140,7 +145,13 @@ struct OwedRejection {
     review_round: i64,
 }
 
-fn owed_rejections(conn: &Connection, work_item_id: &str) -> Result<(Vec<OwedRejection>, HashMap<String, String>)> {
+fn owed_rejections(
+    conn: &Connection,
+    work_item_id: &str,
+) -> Result<(
+    Vec<OwedRejection>,
+    HashMap<String, boss_pr_review::ParsedRevisionFinding>,
+)> {
     let mut stmt = conn.prepare(&format!(
         "SELECT finding_id, severity, disposition, evidence, review_round
          FROM pr_review_finding_dispositions
@@ -157,20 +168,11 @@ fn owed_rejections(conn: &Connection, work_item_id: &str) -> Result<(Vec<OwedRej
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let titles: HashMap<String, String> = query_task(conn, work_item_id)?
+    let titles = query_task(conn, work_item_id)?
         .map(|task| {
             parse_revision_findings(&task.description)
                 .into_iter()
-                .map(|finding| {
-                    let marker = format!("**Finding id:** `{}`", finding.id);
-                    let text = task
-                        .description
-                        .split("\n### [")
-                        .find(|section| section.lines().any(|line| line.trim() == marker))
-                        .map(|section| section.split("\n## ").next().unwrap_or(section).trim().to_owned())
-                        .unwrap_or(finding.title);
-                    (finding.id, text)
-                })
+                .map(|finding| (finding.id.clone(), finding))
                 .collect()
         })
         .unwrap_or_default();
@@ -180,24 +182,44 @@ fn owed_rejections(conn: &Connection, work_item_id: &str) -> Result<(Vec<OwedRej
 /// Whether `question` is the recognised confirm/overturn multiple-choice
 /// decision whose answers [`record_answer`] can map back onto rejections.
 pub(crate) fn is_confirmation_decision(question: &OperatorQuestion) -> bool {
+    [
+        (CONFIRM_REJECTIONS, OVERTURN_REJECTIONS),
+        (CONFIRM_SCOPE, REJECT_SCOPE),
+        (CONFIRM_MIXED, REJECT_MIXED),
+    ]
+    .into_iter()
+    .any(|pair| matches_choices(question, pair))
+}
+
+fn matches_choices(question: &OperatorQuestion, pair: (&str, &str)) -> bool {
     let OperatorAnswerType::MultipleChoice { choices, .. } = &question.answer_type else {
         return false;
     };
-    choices.len() == 2
-        && ((choices.iter().any(|c| c == CONFIRM_REJECTIONS) && choices.iter().any(|c| c == OVERTURN_REJECTIONS))
-            || (choices.iter().any(|c| c == CONFIRM_SCOPE) && choices.iter().any(|c| c == REJECT_SCOPE)))
+    choices.len() == 2 && choices.iter().any(|c| c == pair.0) && choices.iter().any(|c| c == pair.1)
 }
 
-fn format_owed_list(owed: &[OwedRejection], titles: &HashMap<String, String>) -> String {
+fn decision_choices(owed: &[OwedRejection]) -> (&'static str, &'static str) {
+    let scopes = owed
+        .iter()
+        .filter(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
+        .count();
+    if scopes == 0 {
+        (CONFIRM_REJECTIONS, OVERTURN_REJECTIONS)
+    } else if scopes == owed.len() {
+        (CONFIRM_SCOPE, REJECT_SCOPE)
+    } else {
+        (CONFIRM_MIXED, REJECT_MIXED)
+    }
+}
+
+fn format_owed_list(owed: &[OwedRejection], titles: &HashMap<String, boss_pr_review::ParsedRevisionFinding>) -> String {
     owed.iter()
         .map(|r| {
-            let title = titles
-                .get(&r.finding_id)
-                .filter(|title| !title.is_empty())
-                .map(|title| format!(" {title}"))
-                .unwrap_or_default();
+            let finding = titles.get(&r.finding_id);
+            let title = finding.map_or("", |f| f.title.as_str());
+            let detail = finding.map_or("", |f| f.detail.as_str());
             format!(
-                "- {} [{}]{title} ({}, round {})\n  Evidence: {}",
+                "- {} [{}] {title} ({}, round {})\n  Finding: {detail}\n  Evidence: {}",
                 r.finding_id,
                 r.severity,
                 r.disposition,
@@ -209,12 +231,33 @@ fn format_owed_list(owed: &[OwedRejection], titles: &HashMap<String, String>) ->
         .join("\n")
 }
 
-fn decision_explanation(owed: &[OwedRejection], titles: &HashMap<String, String>) -> String {
+fn decision_explanation(
+    owed: &[OwedRejection],
+    titles: &HashMap<String, boss_pr_review::ParsedRevisionFinding>,
+) -> String {
     let list = format_owed_list(owed, titles);
-    if owed.iter().any(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION) {
+    let (confirm, reject) = decision_choices(owed);
+    if confirm == CONFIRM_MIXED {
+        let scopes: Vec<_> = owed
+            .iter()
+            .filter(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
+            .cloned()
+            .collect();
+        let rejections: Vec<_> = owed
+            .iter()
+            .filter(|r| r.disposition != boss_protocol::SCOPE_DISPOSITION)
+            .cloned()
+            .collect();
+        return format!(
+            "Context:\nThe revision proposes leaving some findings out of this PR and rejects other findings as wrongly raised.\n{confirm}: accept both the scope dispositions and the rejections.\n{reject}: resume the revision to fix both sets of findings.\nRecommendation:\nConfirm only if the evidence supports both sets; otherwise reject.\nDetails:\nScope dispositions:\n{}\nRejected findings:\n{}",
+            format_owed_list(&scopes, titles),
+            format_owed_list(&rejections, titles)
+        );
+    }
+    if confirm == CONFIRM_SCOPE {
         return format!(
             "Context:\nThe revision proposes leaving review findings out of this PR. Check the finding and evidence before deciding.\n\
-             {CONFIRM_SCOPE}: accept the recorded dispositions and resume the revision to complete the PR.\n\
+             {CONFIRM_SCOPE}: accept the recorded dispositions and allow the PR to proceed.\n\
              {REJECT_SCOPE}: resume the revision to fix these findings in this PR.\n\
              Recommendation:\nConfirm if the evidence justifies the scope; reject if the finding must be fixed here.\n\
              Details:\n{list}"
@@ -231,9 +274,14 @@ fn decision_explanation(owed: &[OwedRejection], titles: &HashMap<String, String>
 }
 
 /// Build the engine-owned confirm/overturn decision covering `owed`.
-fn build_decision_question(owed: &[OwedRejection], titles: &HashMap<String, String>) -> OperatorQuestion {
-    let scope = owed.iter().any(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION);
-    let text = if scope {
+fn build_decision_question(
+    owed: &[OwedRejection],
+    titles: &HashMap<String, boss_pr_review::ParsedRevisionFinding>,
+) -> OperatorQuestion {
+    let (confirm, reject) = decision_choices(owed);
+    let text = if confirm == CONFIRM_MIXED {
+        "Accept the scope dispositions and confirm the other findings were wrongly raised?".into()
+    } else if confirm == CONFIRM_SCOPE {
         let first = owed
             .iter()
             .find(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
@@ -253,8 +301,8 @@ fn build_decision_question(owed: &[OwedRejection], titles: &HashMap<String, Stri
     OperatorQuestion {
         text,
         answer_type: OperatorAnswerType::multiple_choice(vec![
-            OperatorChoiceOption::resume(if scope { CONFIRM_SCOPE } else { CONFIRM_REJECTIONS }),
-            OperatorChoiceOption::resume(if scope { REJECT_SCOPE } else { OVERTURN_REJECTIONS }),
+            OperatorChoiceOption::resume(confirm),
+            OperatorChoiceOption::resume(reject),
         ]),
         explanation: decision_explanation(owed, titles),
     }
@@ -280,19 +328,12 @@ pub(crate) fn refuse_unconfirmed_finish(
     if owed.is_empty() {
         return Ok(None);
     }
-    let explanation = decision_explanation(&owed, &titles);
     let decision = build_decision_question(&owed, &titles);
-    let scope = owed.iter().any(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION);
-    let confirm = if scope { CONFIRM_SCOPE } else { CONFIRM_REJECTIONS };
-    let reject = if scope { REJECT_SCOPE } else { OVERTURN_REJECTIONS };
+    let (confirm, reject) = decision_choices(&owed);
+    let explanation = decision.explanation;
     let question_text = decision.text;
     if outcome == RunDoneOutcome::Blocked
-        && question.is_some_and(|question| {
-            let OperatorAnswerType::MultipleChoice { choices, .. } = &question.answer_type else {
-                return false;
-            };
-            choices.len() == 2 && choices.iter().any(|c| c == confirm) && choices.iter().any(|c| c == reject)
-        })
+        && question.is_some_and(|question| matches_choices(question, (confirm, reject)))
     {
         return Ok(None);
     }
@@ -433,8 +474,18 @@ pub(crate) fn raise_engine_decision_in_tx(
     // Withdraw any stale open question on this item so the one-open-per-item
     // index never blocks raising the required confirmation decision.
     super::pr_flow::withdraw_questions(tx, &execution.work_item_id, "superseded_by_finding_confirmation")?;
-    let super::pr_flow::QuestionInsertOutcome::Opened(question_id) =
-        super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, &question, question_worker, None)?
+    let super::pr_flow::QuestionInsertOutcome::Opened(question_id) = super::pr_flow::insert_question_with_liveness(
+        tx,
+        execution_id,
+        if recovering_scope {
+            RECOVERED_REVIEW_PROPOSAL
+        } else {
+            proposal_id
+        },
+        &question,
+        question_worker,
+        None,
+    )?
     else {
         return Ok(None);
     };
@@ -458,12 +509,16 @@ pub(crate) fn raise_engine_decision_in_tx(
     Ok(Some(question))
 }
 
-/// Store the owner's answer to a decision on every rejection it covers. Any
-/// other question matches nothing.
+/// Whether the choice accepts all dispositions covered by the decision.
+pub(crate) fn is_confirm_answer(choice: &str) -> bool {
+    matches!(choice, CONFIRM_SCOPE | CONFIRM_REJECTIONS | CONFIRM_MIXED)
+}
+
+/// Store the owner's answer on every disposition the decision covers.
 pub(crate) fn record_answer(tx: &Connection, question_id: &str, choice: &str, now: &str) -> Result<()> {
     let answer = match choice {
-        CONFIRM_REJECTIONS | CONFIRM_SCOPE => ANSWER_CONFIRMED,
-        OVERTURN_REJECTIONS | REJECT_SCOPE => ANSWER_OVERTURNED,
+        CONFIRM_REJECTIONS | CONFIRM_SCOPE | CONFIRM_MIXED => ANSWER_CONFIRMED,
+        OVERTURN_REJECTIONS | REJECT_SCOPE | REJECT_MIXED => ANSWER_OVERTURNED,
         _ => return Ok(()),
     };
     tx.execute(
@@ -488,7 +543,7 @@ mod tests {
         ProposalState, RunDoneOutcome, RunDoneProposalPayload,
     };
 
-    fn medium_findings(count: usize) -> ReviewResult {
+    pub(super) fn medium_findings(count: usize) -> ReviewResult {
         ReviewResult {
             pr_url: "https://github.com/org/repo/pull/42".into(),
             head_sha: "cafebabe".into(),
@@ -566,7 +621,7 @@ mod tests {
         }
     }
 
-    fn dispose(
+    pub(super) fn dispose(
         db: &WorkDb,
         revision_id: &str,
         execution_id: &str,
@@ -591,7 +646,7 @@ mod tests {
         .map_err(|err| err.message)
     }
 
-    fn run_done(
+    pub(super) fn run_done(
         db: &WorkDb,
         revision_id: &str,
         execution_id: &str,
@@ -632,7 +687,7 @@ mod tests {
         }
     }
 
-    fn triggered(db: &WorkDb, revision_id: &str) -> Vec<(String, bool)> {
+    pub(super) fn triggered(db: &WorkDb, revision_id: &str) -> Vec<(String, bool)> {
         db.list_finding_dispositions_for_work_item(revision_id)
             .unwrap()
             .into_iter()
@@ -728,8 +783,12 @@ mod tests {
             let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
             assert_eq!(
                 task.status,
-                TaskStatus::Todo,
-                "both answers resume the revision with the recorded decision"
+                if choice == CONFIRM_SCOPE {
+                    TaskStatus::InReview
+                } else {
+                    TaskStatus::Todo
+                },
+                "confirm restores a delivered revision; reject resumes the fix"
             );
             assert!(task.description.contains(choice));
             let tree = db.get_work_tree(&task.product_id).unwrap();
@@ -1371,3 +1430,7 @@ mod tests {
         assert_eq!(db.list_operator_questions(&revision_id).unwrap().len(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "finding_confirmation_regression_tests.rs"]
+mod regression_tests;

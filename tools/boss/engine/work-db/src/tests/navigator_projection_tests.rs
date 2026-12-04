@@ -1550,3 +1550,42 @@ fn a_delivered_unmoved_findings_revision_reaches_ready_on_both_surfaces() {
     assert_eq!(card(&model, &root).review_section, Some(ReviewSection::Ready));
     assert_eq!(row(&model, &root).section, NavigatorSection::Ready);
 }
+
+#[test]
+fn plain_required_review_and_cycle_cap_keep_the_ready_review_action() {
+    let db = WorkDb::open(temp_db_path("navigator-plain-review")).unwrap();
+    let product = make_revision_product(&db, "navigator-plain-review");
+    let root = make_in_review_chore(&db, &product, PR);
+    reviewed_clean_pr(&db, &root);
+    update(
+        &db,
+        "UPDATE tasks SET review_required_state = 'required' WHERE id = ?1",
+        &root,
+    );
+    let mut model = None;
+    for capped in [false, true] {
+        if capped {
+            db.create_attention_item(
+                CreateAttentionItemInput::builder()
+                    .kind("pr_review_cycle_bound")
+                    .title("cycle limit")
+                    .body_markdown("capped")
+                    .work_item_id(&root)
+                    .build(),
+            )
+            .unwrap();
+        }
+        step(&db, &product, &mut model);
+        assert_eq!(row(&model, &root).section, NavigatorSection::Ready);
+        assert!(
+            actions(&model, &root)
+                .iter()
+                .any(|(kind, _)| *kind == NavigatorHumanAction::Review)
+        );
+        assert!(
+            !actions(&model, &root)
+                .iter()
+                .any(|(kind, _)| *kind == NavigatorHumanAction::Intervention)
+        );
+    }
+}

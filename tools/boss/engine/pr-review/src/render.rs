@@ -307,6 +307,8 @@ pub struct ParsedRevisionFinding {
     pub sources: Vec<String>,
     /// The finding's title, from its `### [<severity>] <title>` heading.
     pub title: String,
+    /// The finding body, without header metadata or the review summary.
+    pub detail: String,
     /// The finding's file path, from its `**File:**` line. Empty when the
     /// heading had no file line.
     pub file: String,
@@ -337,6 +339,7 @@ pub fn parse_revision_findings(description: &str) -> Vec<ParsedRevisionFinding> 
         id: Option<String>,
         sources: Vec<String>,
         title: String,
+        detail: String,
         file: String,
         required_resolution: Option<ReviewFindingResolution>,
         resolution_rationale: Option<String>,
@@ -349,6 +352,7 @@ pub fn parse_revision_findings(description: &str) -> Vec<ParsedRevisionFinding> 
                 severity,
                 sources: section.sources,
                 title: section.title,
+                detail: section.detail.trim().to_owned(),
                 file: section.file,
                 required_resolution: section.required_resolution,
                 resolution_rationale: section.resolution_rationale,
@@ -379,7 +383,16 @@ pub fn parse_revision_findings(description: &str) -> Vec<ParsedRevisionFinding> 
             }
             continue;
         }
+        if line.starts_with("**Review summary:**") {
+            flush(&mut findings, std::mem::take(&mut current));
+            in_header = false;
+            continue;
+        }
         if !in_header {
+            if current.id.is_some() {
+                current.detail.push_str(line);
+                current.detail.push('\n');
+            }
             continue;
         }
         if line.is_empty() {
@@ -2617,6 +2630,7 @@ mod tests {
                     severity: ReviewFindingSeverity::Critical,
                     sources: vec!["claude_reviewer".into(), "codex_reviewer".into()],
                     title: "Critical bug".into(),
+                    detail: "Fix it.".into(),
                     file: "b.rs".into(),
                     required_resolution: None,
                     resolution_rationale: None,
@@ -2626,6 +2640,7 @@ mod tests {
                     severity: ReviewFindingSeverity::Low,
                     sources: vec!["grok_reviewer".into()],
                     title: "Minor style".into(),
+                    detail: "Details mentioning **Finding id:** `f_fake` in the body.".into(),
                     file: "a.rs".into(),
                     required_resolution: None,
                     resolution_rationale: None,

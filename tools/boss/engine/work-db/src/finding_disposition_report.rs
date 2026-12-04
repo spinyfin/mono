@@ -218,7 +218,10 @@ fn confirmation_stats(rows: &[FindingDispositionRow]) -> FindingConfirmationStat
     // decisions counts each one accurately and unlinked flags do not inflate
     // `raised` or `pending`.
     let mut decisions: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-    for row in rows {
+    for row in rows
+        .iter()
+        .filter(|row| row.disposition != boss_protocol::SCOPE_DISPOSITION)
+    {
         let Some(question_id) = row.confirmation_question_id.as_deref() else {
             continue;
         };
