@@ -196,6 +196,20 @@ pub struct ReviewFindingsFollowupInsert {
     #[builder(default = true)]
     pub autostart: bool,
     pub reasoning: Option<boss_protocol::ReasoningMode>,
+    /// `blocks` prerequisites declared atomically with the insert. Empty for a
+    /// follow-up whose origin is already merged or closed.
+    #[builder(default)]
+    pub depends_on: Vec<String>,
+}
+
+/// The origin work item a follow-up must wait for: `chain_root_id` when it is
+/// still in flight (not `done` / `archived`, not deleted), otherwise empty so
+/// a follow-up from satisfied work is not gated.
+pub(crate) fn unfinished_origin_dependency(conn: &Connection, chain_root_id: &str) -> Result<Vec<String>> {
+    Ok(query_task(conn, chain_root_id)?
+        .filter(|root| root.deleted_at.is_none() && !matches!(root.status, TaskStatus::Done | TaskStatus::Archived))
+        .map(|root| vec![root.id])
+        .unwrap_or_default())
 }
 
 /// Insert a new review-findings follow-up (or return the existing one keyed
@@ -227,6 +241,7 @@ pub(crate) fn insert_review_findings_followup(conn: &Connection, input: ReviewFi
             .maybe_origin_task_short_id(plan.origin_task_short_id)
             .maybe_origin_pr_number(plan.origin_pr_number)
             .maybe_reasoning(input.reasoning)
+            .depends_on(input.depends_on)
             .build(),
         plan.project_id.as_deref(),
     )

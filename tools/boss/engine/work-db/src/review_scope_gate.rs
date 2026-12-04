@@ -1299,9 +1299,13 @@ impl WorkDb {
             format!("{CREATED_VIA_ACCEPTED_PREFIX}{proposal_id}")
         };
         if choice == CHOICE_FOLLOW_UP {
+            // The PR under review is still open: the follow-up must wait for it
+            // rather than edit the same files in parallel.
+            let depends_on = crate::review_findings_followup::unfinished_origin_dependency(ctx.tx, cycle_root_id)?;
             let followup = insert_review_findings_followup(
                 ctx.tx,
                 ReviewFindingsFollowupInsert::builder()
+                    .depends_on(depends_on)
                     .product_id(origin.product_id.clone())
                     .name(title)
                     .created_via(created_via)
