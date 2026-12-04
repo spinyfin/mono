@@ -201,15 +201,32 @@ enum TrekIconAssets {
         defer { lock.unlock() }
         if sheetLoaded { return cachedSheet }
         sheetLoaded = true
-        #if SWIFT_PACKAGE
-        let bundle = Bundle.module
-        #else
-        let bundle = Bundle.main
-        #endif
-        if let url = bundle.url(forResource: "TrekIcons/trek-crew-grid", withExtension: "png"),
+        if let url = sheetURL(),
            let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
             cachedSheet = CGImageSourceCreateImageAtIndex(source, 0, nil)
         }
         return cachedSheet
+    }
+
+    private static func sheetURL() -> URL? {
+        #if SWIFT_PACKAGE
+        if let url = Bundle.module.url(forResource: "TrekIcons/trek-crew-grid", withExtension: "png") {
+            return url
+        }
+        #else
+        if let url = Bundle.main.url(forResource: "TrekIcons/trek-crew-grid", withExtension: "png") {
+            return url
+        }
+        #endif
+        let env = ProcessInfo.processInfo.environment
+        if let srcdir = env["TEST_SRCDIR"], let workspace = env["TEST_WORKSPACE"] {
+            let runfilesURL = URL(fileURLWithPath: srcdir)
+                .appendingPathComponent(workspace)
+                .appendingPathComponent("tools/boss/app-macos/Sources/Resources/TrekIcons/trek-crew-grid.png")
+            if FileManager.default.fileExists(atPath: runfilesURL.path) {
+                return runfilesURL
+            }
+        }
+        return nil
     }
 }

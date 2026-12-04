@@ -17,7 +17,8 @@ def app_test_shards(srcs, principal_srcs, linkopts):
         library = "boss_mac_app_tests_shard%d_lib" % (index + 3)
         sources = sorted(srcs)[index::4]
         data = []
-        if "Tests/BossTests/TrekPortraitGridTests.swift" in sources:
+        if ("Tests/BossTests/TrekPortraitGridTests.swift" in sources or
+            "Tests/BossTests/WorkCardStatusTests.swift" in sources):
             data = ["//tools/boss/app-macos/Sources/Resources/TrekIcons:trek_icons"]
         swift_library(
             name = library,
