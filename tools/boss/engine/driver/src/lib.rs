@@ -519,6 +519,7 @@ pub const HARNESS_CLAUDE: &str = "claude";
 pub const HARNESS_CODEX: &str = "codex";
 pub const HARNESS_GROK: &str = "grok";
 pub const HARNESS_AGY: &str = "agy";
+pub const HARNESS_KIRO: &str = "kiro";
 
 /// Static data-half of a driver: binary, file layout, display labels, and model/effort menu.
 /// The behavioural half is the `AgentDriver` trait methods.
@@ -2455,6 +2456,11 @@ pub trait AgentDriver: Send + Sync {
     fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
         let _ = options;
         self.agent_rules_preamble(checkleft_pinned)
+    }
+
+    /// Record trusted rules immediately after the shared setup path writes them.
+    fn attest_worker_rules(&self, _run_id: &str) -> std::io::Result<()> {
+        Ok(())
     }
 
     /// Absolute path [`crate::worker_setup::write_workspace_files`] (in

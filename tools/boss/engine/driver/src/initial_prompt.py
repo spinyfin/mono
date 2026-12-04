@@ -658,6 +658,7 @@ class PreBriefGateRunner:
         self.handshake_prompt = spec.get("handshake_prompt")
         self.handshake_blocked = spec.get("handshake_blocked_screen", "")
         self.post_check_argv = list(spec.get("post_check_argv", ()))
+        self.runtime_check_argv = list(spec.get("runtime_check_argv", ()))
         self.stage_timeout = stage_timeout
         self.phase = "composer"
         self.deadline = started + stage_timeout
@@ -861,6 +862,9 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
     started = time.monotonic()
     pre_gate = None if pre_brief_gate is None else PreBriefGateRunner(pre_brief_gate, started, readiness_timeout)
     gate_ready = pre_gate is None
+    runtime_verified = pre_gate is None or not pre_gate.runtime_check_argv
+    runtime_deadline = None
+    runtime_poll = None
     # Each stage is bounded on its own: a slow start must not eat the time the
     # composer needs to take the paste.
     stage, deadline = "ready", started + readiness_timeout
@@ -883,6 +887,14 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
         while True:
             now = time.monotonic()
             settings_ready = settings_watch is None or settings_watch.poll(now)
+            if delivered and not runtime_verified:
+                if runtime_poll is None or now - runtime_poll >= GATE_POLL:
+                    runtime_poll = now
+                    runtime_verified = pre_gate._run_check(pre_gate.runtime_check_argv, "first-turn driver verification failed")
+                    if runtime_verified:
+                        log("first_turn_verified")
+                if not runtime_verified and now >= runtime_deadline:
+                    raise RuntimeError("first-turn driver verification timed out: " + pre_gate.last_pending_detail)
             if paste_started and not settings_ready:
                 raise RuntimeError("agy settings initialization evidence disappeared")
             if exit_status is None:
@@ -1035,6 +1047,7 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
                 if not pending and submitting and not delivered:
                     delivered = True
                     stage = "delivered"
+                    runtime_deadline = now + readiness_timeout
                     # Durable proof the moment the submit bytes are fully
                     # written, not when the (long-lived) driver exits.
                     write_marker(DELIVERED_MARKER)
@@ -1058,6 +1071,9 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
             if settings_watch is not None and settings_watch.authentication in settings_watch.pending:
                 raise RuntimeError(f"agy credentials missing or invalid in worker home: CLI exited without confirming authentication (exit status {code})")
             raise RuntimeError(f"driver exited before receiving the initial brief (exit status {code})")
+        if not runtime_verified:
+            if not pre_gate._run_check(pre_gate.runtime_check_argv, "first-turn driver verification failed"):
+                raise RuntimeError("driver exited before first-turn verification: " + pre_gate.last_pending_detail)
         return code
     except Exception as error:
         # stdout and stderr share the child's PTY. Preserve its last visible

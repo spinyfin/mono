@@ -129,6 +129,7 @@ pub fn model_belongs_to_driver(model: &str) -> bool {
 
 static KIRO_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: "kiro",
+    harness: crate::HARNESS_KIRO,
     label: "Kiro",
     binary: "kiro-cli",
     config_dir: ".kiro",
@@ -586,6 +587,11 @@ impl AgentDriver for KiroDriver {
 
     fn agent_rules_preamble(&self, checkleft_pinned: bool) -> String {
         KIRO_AGENT_RULES_PREAMBLE_TEMPLATE.replace("{checkleft}", crate::checkleft_preamble_sentence(checkleft_pinned))
+    }
+
+    fn attest_worker_rules(&self, run_id: &str) -> std::io::Result<()> {
+        let control_dir = control_dir_for_run(run_id).map_err(std::io::Error::other)?;
+        integrity::attest_worker_rules(&control_dir).map_err(std::io::Error::other)
     }
 
     fn agent_rules_destination(&self, workspace: &Path, run_id: &str) -> PathBuf {

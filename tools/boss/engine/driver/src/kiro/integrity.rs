@@ -358,9 +358,9 @@ pub fn write_integrity_artifacts(input: &KiroIntegrityArtifactsInput<'_>) -> any
     Ok(manifest)
 }
 
-/// Update `expected_model`, `expected_effort`, `resume_session_id` and seal `rules_sha256`
-/// (if `boss-worker-rules.md` was written after `write_permission_config`) WITHOUT touching
-/// any rendered configuration digest, so tampering before `spawn_invocation` is never masked.
+/// Seal spawn parameters without changing any rendered configuration digest.
+/// Shared setup attests trusted worker rules separately after rendering them;
+/// this also supports rules staged after spawn planning.
 pub fn seal_manifest_for_spawn(
     control_dir: &Path,
     expected_model: &str,
@@ -369,7 +369,6 @@ pub fn seal_manifest_for_spawn(
 ) -> anyhow::Result<KiroIntegrityManifest> {
     let manifest_path = control_dir.join(INTEGRITY_MANIFEST_FILENAME);
     let mut manifest = read_manifest(&manifest_path)?;
-    // Verify existing rendered digests first before writing back spawn parameters!
     verify_digests_and_profile(&manifest)?;
 
     manifest.expected_model = expected_model.to_owned();
@@ -380,10 +379,6 @@ pub fn seal_manifest_for_spawn(
     } else {
         0
     };
-    if manifest.rules_file.exists() && manifest.rules_sha256.is_none() {
-        manifest.rules_sha256 = Some(hash_private_file(&manifest.rules_file)?);
-    }
-
     // Remove any stale attestations from a prior launch before the new pane starts.
     for stale in [
         BOUND_SESSION_FILENAME,
@@ -401,6 +396,19 @@ pub fn seal_manifest_for_spawn(
     let check_script_path = control_dir.join(INTEGRITY_CHECK_SCRIPT_FILENAME);
     write_pre_brief_gate_config(control_dir, &check_script_path, &manifest_path, &manifest)?;
     Ok(manifest)
+}
+
+/// Called only by trusted shared setup after rendering worker rules, including
+/// when setup runs after the spawn plan was constructed.
+pub fn attest_worker_rules(control_dir: &Path) -> anyhow::Result<()> {
+    let path = control_dir.join(INTEGRITY_MANIFEST_FILENAME);
+    let mut manifest = read_manifest(&path)?;
+    let digest = hash_private_file(&manifest.rules_file)?;
+    if manifest.rules_sha256.is_none() {
+        manifest.rules_sha256 = Some(digest);
+    }
+    verify_digests_and_profile(&manifest)?;
+    crate::initial_prompt::write_private(&path, &serde_json::to_vec_pretty(&manifest)?)
 }
 
 fn write_pre_brief_gate_config(
@@ -425,6 +433,9 @@ fn write_pre_brief_gate_config(
             "--phase",
             "pre-handshake",
             manifest_path,
+        ],
+        "runtime_check_argv": [
+            "python3", "-I", check_script_path, "--phase", "first-turn", manifest_path,
         ],
         "handshake_prompt": manifest.handshake_token,
         "handshake_blocked_screen": HANDSHAKE_BLOCKED_SCREEN_TEXT,
@@ -996,6 +1007,31 @@ pub fn verify_kas_and_launcher_logs(manifest: &KiroIntegrityManifest) -> anyhow:
         );
     }
 
+    let expected_home = fs::canonicalize(&manifest.kiro_home)?;
+    let mut resolved = false;
+    for line in log_text.lines() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let message = row.get("message").and_then(Value::as_str).unwrap_or("");
+        if let Some((_, payload)) = message.split_once("agent.userConfigDir.resolved ") {
+            let record: Value = serde_json::from_str(payload)?;
+            // KAS logs only the basename here; the persistence record below
+            // independently binds it to the canonical private home.
+            if record["source"] != "env"
+                || record["name"].as_str() != expected_home.file_name().and_then(|n| n.to_str())
+            {
+                bail!(
+                    "kiro configuration integrity mismatch: agent.userConfigDir.resolved differs from private KIRO_HOME source:env"
+                );
+            }
+            resolved = true;
+        }
+    }
+    if !resolved {
+        return Ok(false);
+    }
+
     let Some((_cli, _kas)) = verify_kas_version_in_log(&log_text)? else {
         return Ok(false);
     };
@@ -1003,11 +1039,15 @@ pub fn verify_kas_and_launcher_logs(manifest: &KiroIntegrityManifest) -> anyhow:
     let expected_sessions = fs::canonicalize(&manifest.kiro_home)
         .unwrap_or_else(|_| manifest.kiro_home.clone())
         .join("sessions");
-    let raw_sessions = manifest.kiro_home.join("sessions");
     let persistence_ok = log_text.lines().any(|line| {
-        line.contains("Initializing persistence at ")
-            && (line.contains(&expected_sessions.display().to_string())
-                || line.contains(&raw_sessions.display().to_string()))
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        row["message"]
+            .as_str()
+            .and_then(|message| message.strip_prefix("Initializing persistence at "))
+            .and_then(|path| fs::canonicalize(path).ok())
+            .is_some_and(|path| path == expected_sessions)
     });
     if !persistence_ok {
         bail!(
@@ -1016,10 +1056,12 @@ pub fn verify_kas_and_launcher_logs(manifest: &KiroIntegrityManifest) -> anyhow:
         );
     }
 
-    // Check launcher log (`$TMPDIR/kiro-log/kiro-chat.log`) when present:
-    // verify auto-updates are disabled and no managed settings loaded.
+    // Require positive launcher confirmation that auto-updates are disabled.
     let chat_log = manifest.tmp_dir.join("kiro-log/kiro-chat.log");
-    if chat_log.is_file() {
+    if !chat_log.is_file() {
+        return Ok(false);
+    }
+    {
         let chat_text = fs::read_to_string(&chat_log)?;
         if chat_text.contains("Installing update") || chat_text.contains("Downloading update") {
             bail!(
@@ -1565,7 +1607,7 @@ def verify_on_disk_scopes(manifest: dict) -> None:
             continue
         low = child.name.lower()
         if low == "data.sqlite3" or low.endswith(".sqlite3") or "secret" in low or low in ("credentials.json", "auth.json"):
-            raise IntegrityError(f"unexpected credential/secret store {child} inside private KIRO_HOME")
+            raise IntegrityError(f"(scope=user-local): unexpected credential/secret store {child} inside private KIRO_HOME")
 
     for subdir, scope in (
         ("hooks", "user-local hooks"),
@@ -1662,21 +1704,49 @@ def verify_session_and_logs(manifest: dict) -> tuple[str, str]:
     log_text = kiro_logs[-1].read_text(errors="replace")
     if "agent.userConfigDir.ignored" in log_text:
         raise IntegrityError("KAS ignored KIRO_HOME (agent.userConfigDir.ignored)")
+    resolved = False
+    for line in log_text.splitlines():
+        try:
+            message = json.loads(line).get("message", "")
+        except ValueError:
+            continue
+        if "agent.userConfigDir.resolved " in message:
+            record = json.loads(message.split("agent.userConfigDir.resolved ", 1)[1])
+            if record.get("source") != "env" or record.get("name") != kiro_home.resolve().name:
+                raise IntegrityError("agent.userConfigDir.resolved differs from private KIRO_HOME source:env")
+            resolved = True
+    if not resolved:
+        raise PendingError("waiting for agent.userConfigDir.resolved source:env")
     saw_ua = False
     for line in log_text.splitlines():
         if "userAgent.gate.decided" in line:
-            if "KiroCLI/3.8.1 KAS/0.66.145" not in line:
+            message = json.loads(line).get("message", "")
+            record = json.loads(message.split("userAgent.gate.decided ", 1)[1])
+            tokens = record.get("customUserAgent", "").split()
+            cli_tokens = [token for token in tokens if token.startswith("KiroCLI/")]
+            kas_tokens = [token for token in tokens if token.startswith("KAS/")]
+            if cli_tokens != ["KiroCLI/3.8.1"] or kas_tokens != ["KAS/0.66.145"]:
                 raise IntegrityError(f"unsupported Kiro/KAS version in kiro.log: {line.strip()}")
             saw_ua = True
     if not saw_ua:
         raise PendingError("waiting for userAgent.gate.decided in kiro.log")
 
-    sessions_real = str((kiro_home.resolve()) / "sessions")
-    sessions_raw = str(kiro_home / "sessions")
-    if not any("Initializing persistence at " in ln and (sessions_real in ln or sessions_raw in ln) for ln in log_text.splitlines()):
+    sessions_real = (kiro_home / "sessions").resolve()
+    persistence_ok = False
+    for line in log_text.splitlines():
+        try:
+            message = json.loads(line).get("message", "")
+        except ValueError:
+            continue
+        prefix = "Initializing persistence at "
+        if message.startswith(prefix) and Path(message[len(prefix):]).resolve() == sessions_real:
+            persistence_ok = True
+    if not persistence_ok:
         raise IntegrityError("kiro.log did not initialize session persistence under private KIRO_HOME")
 
     chat_log = Path(manifest["tmp_dir"]) / "kiro-log" / "kiro-chat.log"
+    if not chat_log.is_file():
+        raise PendingError("waiting for kiro-chat.log auto-update suppression confirmation")
     if chat_log.is_file():
         chat_text = chat_log.read_text(errors="replace")
         if "Installing update" in chat_text or "Downloading update" in chat_text:
@@ -1807,9 +1877,36 @@ def verify_post_handshake(manifest: dict, ws_key: str, session_id: str) -> None:
         raise PendingError("waiting for ContextualHookInvoked exitCode=2 record in messages.jsonl")
 
 
+def verify_first_turn(manifest, ws_key, session_id):
+    messages = Path(manifest["kiro_home"]) / "sessions" / ws_key / session_id / "messages.jsonl"
+    starts = 0
+    progressed = False
+    for line in messages.read_text().splitlines():
+        try:
+            payload = json.loads(line).get("payload", {})
+        except ValueError:
+            continue
+        kind = payload.get("type")
+        if kind == "turn_start":
+            starts += 1
+        elif starts > manifest.get("baseline_turn_starts", 0) and kind in ("assistant", "tool_call", "usage_summary", "turn_end"):
+            progressed = True
+    if not progressed:
+        raise PendingError("waiting for first turn progression")
+    if manifest.get("resume_session_id"):
+        return
+    path = Path(manifest["control_dir"]) / "kiro-session-start-attestation.json"
+    if not path.is_file():
+        raise IntegrityError("SessionStart hook did not fire during the first turn")
+    check_private_entry(path)
+    att = json.loads(path.read_text())
+    if att.get("hook_event_name") != "SessionStart" or att.get("session_id") != session_id:
+        raise IntegrityError("SessionStart hook does not match bound session")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--phase", choices=("pre-handshake", "post-handshake"), required=True)
+    parser.add_argument("--phase", choices=("pre-handshake", "post-handshake", "first-turn"), required=True)
     parser.add_argument("manifest", type=Path)
     args = parser.parse_args()
     try:
@@ -1820,6 +1917,8 @@ def main() -> int:
         ws_key, session_id = verify_session_and_logs(manifest)
         verify_dump(manifest, session_id)
         write_bound(Path(manifest["control_dir"]), ws_key, session_id)
+        if args.phase == "first-turn":
+            verify_first_turn(manifest, ws_key, session_id)
         if args.phase == "post-handshake":
             verify_post_handshake(manifest, ws_key, session_id)
         return 0

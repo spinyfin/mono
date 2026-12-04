@@ -297,3 +297,99 @@ fn write_workspace_files_uses_resolved_non_claude_driver() {
         );
     }
 }
+
+#[test]
+fn kiro_rules_are_attested_by_shared_setup_after_spawn_planning() {
+    use crate::driver::kiro::{home, integrity};
+    use crate::driver::{AgentDriver, KiroDriver, PermissionInput, SpawnRequest};
+
+    let _shared = lock_shared_settings_dir();
+    let _env_lock = home::KIRO_HOMES_ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = TempDir::new().unwrap();
+    let homes = temp.path().join("homes");
+    std::fs::create_dir_all(&homes).unwrap();
+    struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                // SAFETY: held scoped-home test lock serializes environment overrides.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+    let fake_binary = temp.path().join("kiro-cli");
+    std::fs::write(&fake_binary, "#!/bin/sh\nexit 0\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut restore = RestoreEnv(Vec::new());
+    for (key, value) in [
+        ("BOSS_KIRO_HOMES_DIR", homes.to_str().unwrap()),
+        ("BOSS_KIRO_BIN", fake_binary.to_str().unwrap()),
+        ("BOSS_KIRO_SKIP_BINARY_ASSERT", "1"),
+        ("BOSS_KIRO_SKIP_AUTH_PROBE", "1"),
+    ] {
+        restore.0.push((key, std::env::var_os(key)));
+        // SAFETY: held scoped-home test lock serializes environment overrides.
+        unsafe {
+            std::env::set_var(key, value);
+        }
+    }
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let input = WorkerSetupInput {
+        run_id: "kiro-shared-rules".into(),
+        workspace_path: workspace.clone(),
+        ..sample_input()
+    };
+    let driver = KiroDriver::default();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        driver
+            .provision_workspace(&workspace, "brief", &input.run_id)
+            .await
+            .unwrap();
+        driver
+            .write_permission_config(
+                &PermissionInput::builder()
+                    .worker_kind(crate::driver::WorkerKind::Standard)
+                    .workspace_path(workspace.clone())
+                    .events_socket_path(input.events_socket_path.clone())
+                    .boss_event_path(input.boss_event_path.clone())
+                    .run_id(&input.run_id)
+                    .lease_id(&input.lease_id)
+                    .execution_kind("task_implementation")
+                    .is_remote(false)
+                    .build(),
+                temp.path(),
+            )
+            .await
+            .unwrap();
+        let plan = driver.spawn_invocation(
+            SpawnRequest::builder()
+                .model(crate::driver::kiro::KIRO_SONNET_MODEL)
+                .non_opus_auto_mode(false)
+                .run_id(&input.run_id)
+                .build(),
+        );
+        assert!(!plan.command.contains("spawn refused"), "{}", plan.command);
+        let path = home::control_dir_for_run(&input.run_id)
+            .unwrap()
+            .join(integrity::INTEGRITY_MANIFEST_FILENAME);
+        assert!(integrity::read_manifest(&path).unwrap().rules_sha256.is_none());
+        let written = write_workspace_files(&input, &driver).unwrap();
+        let manifest = integrity::read_manifest(&path).unwrap();
+        assert_eq!(manifest.rules_file, written.claude_md_path);
+        assert!(manifest.rules_sha256.is_some());
+        integrity::verify_on_disk_scopes(&manifest).unwrap();
+        assert!(integrity::verify_pre_handshake(&manifest).is_ok());
+        std::fs::write(&written.claude_md_path, "drift").unwrap();
+        let err = format!("{:#}", integrity::verify_pre_handshake(&manifest).unwrap_err());
+        assert!(err.contains("digest drift in Boss worker rules"), "{err}");
+    });
+}

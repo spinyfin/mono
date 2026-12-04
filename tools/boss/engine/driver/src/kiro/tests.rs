@@ -230,11 +230,17 @@ def main():
 
     log_dir = kiro_home / "logs" / "20261203T000000-1"
     log_dir.mkdir(parents=True, exist_ok=True)
-    kas_ver = "0.99.0" if MODE == "wrong_kas" else "0.66.145"
+    kas_ver = {"wrong_kas": "0.99.0", "kas_prefix": "0.66.1450", "kas_suffix": "0.66.145-preview"}.get(MODE, "0.66.145")
     (log_dir / "kiro.log").write_text(
-        json.dumps({"level": "info", "message": f"Initializing persistence at {(kiro_home / 'sessions').resolve()}"}) + "\n"
-        + json.dumps({"level": "info", "message": f'userAgent.gate.decided {{"customUserAgent":"KiroCLI/3.8.1 KAS/{kas_ver}"}}'}) + "\n"
+        json.dumps({"level": "info", "message": f"Initializing persistence at {(kiro_home / 'sessions').resolve() if MODE != 'wrong_home_path' else '/wrong-home/sessions'}"}) + "\n"
+        + json.dumps({"level": "info", "message": f'userAgent.gate.decided {{"customUserAgent":"KiroCLI/3.8.1 KAS/{kas_ver} os/darwin md/appVersion-3.8.1 app/AmazonQ-For-CLI acp-client/kiro-cli"}}'}) + "\n"
     )
+    if MODE != "missing_home_resolution":
+        with (log_dir / "kiro.log").open("a") as log:
+            log.write(json.dumps({"message": "agent.userConfigDir.resolved " + json.dumps({
+                "source": "default" if MODE == "wrong_home_source" else "env",
+                "name": kiro_home.resolve().name,
+            })}) + "\n")
     chat_log_dir = tmp_dir / "kiro-log"
     chat_log_dir.mkdir(parents=True, exist_ok=True)
     (chat_log_dir / "kiro-chat.log").write_text(
@@ -242,6 +248,8 @@ def main():
         "Auto-install disabled; skipping background update check\n"
     )
 
+    if MODE == "missing_chat_log":
+        (chat_log_dir / "kiro-chat.log").unlink()
     if os.environ.get("KIRO_DUMP_CONFIGURATION") == "1":
         extra = ()
         if MODE == "dump_foreign_hook":
@@ -362,6 +370,8 @@ def main():
                 append_msg({"type": "turn_end", "turnId": "turn-1", "stopReason": "end_turn"})
                 os.write(1, b"\r\n\xe2\x80\xa2 ACK\r\n")
                 draw_composer(current_effort)
+                if MODE == "skip_session_start":
+                    time.sleep(60)  # The relay must terminate this owned process.
                 time.sleep(0.2)
                 os.write(1, b"\x1b[?2004l")
                 return 0
@@ -478,6 +488,18 @@ fn populate_ready_session_artifacts(run_id: &str, model: &str, effort: Option<&s
         ),
     )
     .unwrap();
+
+    let mut log = fs::read_to_string(log_dir.join("kiro.log")).unwrap();
+    log.push_str(
+        &serde_json::to_string(&json!({
+            "message": format!("agent.userConfigDir.resolved {}", json!({
+                "source": "env", "name": fs::canonicalize(&kiro_home).unwrap().file_name().unwrap().to_str().unwrap()
+            }))
+        }))
+        .unwrap(),
+    );
+    log.push('\n');
+    fs::write(log_dir.join("kiro.log"), log).unwrap();
 
     let chat_log_dir = manifest.tmp_dir.join("kiro-log");
     fs::create_dir_all(&chat_log_dir).unwrap();
@@ -779,6 +801,84 @@ async fn all_eighteen_capabilities_are_denied_and_restricted_worker_kinds_preser
     }
 }
 
+fn python_gate_output(control_dir: &Path, manifest: &super::integrity::KiroIntegrityManifest) -> std::process::Output {
+    let path = control_dir.join("parity-manifest.json");
+    initial_prompt::write_private(&path, &serde_json::to_vec(manifest).unwrap()).unwrap();
+    Command::new("python3")
+        .arg("-I")
+        .arg(control_dir.join("kiro-integrity-check.py"))
+        .args(["--phase", "pre-handshake"])
+        .arg(path)
+        .output()
+        .unwrap()
+}
+
+fn assert_python_gate_rejects(control_dir: &Path, manifest: &super::integrity::KiroIntegrityManifest, expected: &str) {
+    let output = python_gate_output(control_dir, manifest);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(err.contains(expected), "expected {expected:?}, got {err}");
+}
+
+#[tokio::test]
+async fn launcher_log_confirmation_is_required_by_both_verifiers() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let run_id = "run-log-confirmation";
+    driver
+        .provision_workspace(&fx.workspace, "brief", run_id)
+        .await
+        .unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+    populate_ready_session_artifacts(run_id, KIRO_SONNET_MODEL, Some("high"));
+    let control = control_dir_for_run(run_id).unwrap();
+    let manifest = read_manifest(&control.join(INTEGRITY_MANIFEST_FILENAME)).unwrap();
+    let kiro_log = manifest.kiro_home.join("logs/20261203T000000-1/kiro.log");
+    let original = fs::read_to_string(&kiro_log).unwrap();
+    let chat_log = manifest.tmp_dir.join("kiro-log/kiro-chat.log");
+    let original_chat = fs::read_to_string(&chat_log).unwrap();
+    assert!(super::integrity::verify_kas_and_launcher_logs(&manifest).unwrap());
+    let clean = python_gate_output(&control, &manifest);
+    assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
+
+    for missing in ["home", "chat-log", "suppression"] {
+        if missing == "home" {
+            fs::write(
+                &kiro_log,
+                original
+                    .lines()
+                    .filter(|line| !line.contains("agent.userConfigDir.resolved"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .unwrap();
+        } else if missing == "chat-log" {
+            fs::remove_file(&chat_log).unwrap();
+        } else {
+            fs::write(&chat_log, "launcher starting\n").unwrap();
+        }
+        assert!(
+            !super::integrity::verify_kas_and_launcher_logs(&manifest).unwrap(),
+            "{missing}"
+        );
+        let pending = python_gate_output(&control, &manifest);
+        assert_eq!(
+            pending.status.code(),
+            Some(75),
+            "{missing}: {}",
+            String::from_utf8_lossy(&pending.stderr)
+        );
+        fs::write(&kiro_log, &original).unwrap();
+        fs::write(&chat_log, &original_chat).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn integrity_gate_refuses_foreign_content_in_every_scope_while_allowing_repo_agents_md() {
     let fx = KiroTestFixture::new(None, true);
@@ -905,6 +1005,13 @@ async fn integrity_gate_refuses_foreign_content_in_every_scope_while_allowing_re
             "case {label} error missing integrity mismatch wording: {msg}"
         );
 
+        let scope = if planted_path.starts_with(&fx.workspace) {
+            "scope=workspace"
+        } else {
+            "scope=user-local"
+        };
+        assert_python_gate_rejects(&control_dir, &manifest, scope);
+
         // Clean up the planted file and any empty foreign parent directories before next case.
         fs::remove_file(&planted_path).unwrap();
         let mut cur = planted_path.parent();
@@ -933,6 +1040,7 @@ async fn integrity_gate_refuses_foreign_content_in_every_scope_while_allowing_re
     managed_manifest.managed_settings_path = fake_managed;
     let managed_err = format!("{:#}", verify_on_disk_scopes(&managed_manifest).unwrap_err());
     assert!(managed_err.contains("administration-managed settings"), "{managed_err}");
+    assert_python_gate_rejects(&control_dir, &managed_manifest, "administration-managed settings");
 }
 
 #[tokio::test]
@@ -984,6 +1092,7 @@ async fn integrity_gate_refuses_digest_drift_and_early_allow_hooks() {
     let manifest = read_manifest(&control_dir.join(INTEGRITY_MANIFEST_FILENAME)).unwrap();
     let ws_early_err = format!("{:#}", verify_on_disk_scopes(&manifest).unwrap_err());
     assert!(ws_early_err.contains("able to allow early"), "{ws_early_err}");
+    assert_python_gate_rejects(&control_dir, &manifest, "scope=workspace");
     fs::remove_dir_all(fx.workspace.join(".kiro")).unwrap();
 
     // 3. Digest drift on `agents/boss-worker.json` refuses `spawn_invocation` AND `verify_turn_boundary`:
@@ -1018,7 +1127,7 @@ fn execute_spawn_plan(plan: &crate::SpawnPlan, cwd: &Path, extra_env: &[(&str, &
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    boss_command_runner::output_blocking_timeout(&mut cmd, Duration::from_secs(30)).unwrap()
+    boss_command_runner::output_blocking_timeout(&mut cmd, Duration::from_secs(90)).unwrap()
 }
 
 #[tokio::test]
@@ -1034,10 +1143,6 @@ async fn real_entry_point_delivers_brief_only_after_effort_dump_and_held_check_l
         .unwrap()
         .unwrap();
     let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
-
-    // Simulate caller writing Boss worker rules via `agent_rules_destination` before spawn.
-    let rules_dest = driver.agent_rules_destination(&fx.workspace, run_id);
-    fs::write(&rules_dest, "# Boss worker rules for Kiro\n").unwrap();
 
     driver
         .write_permission_config(
@@ -1055,6 +1160,10 @@ async fn real_entry_point_delivers_brief_only_after_effort_dump_and_held_check_l
             .run_id(run_id)
             .build(),
     );
+    // Shared setup writes and attests rules after permission config and spawn planning.
+    let rules_dest = driver.agent_rules_destination(&fx.workspace, run_id);
+    fs::write(&rules_dest, "# Boss worker rules for Kiro\n").unwrap();
+    driver.attest_worker_rules(run_id).unwrap();
     assert!(!plan.command.contains(secret_brief), "brief must never appear in argv");
     assert!(plan.command.contains("--v3"), "{}", plan.command);
     assert!(plan.command.contains("--trust-workspace"), "{}", plan.command);
@@ -1096,6 +1205,7 @@ async fn real_entry_point_delivers_brief_only_after_effort_dump_and_held_check_l
         "ready",
         "paste_sent",
         "submit_sent",
+        "first_turn_verified",
     ] {
         assert!(
             steps.contains(&expected_step.to_owned()),
@@ -1168,6 +1278,15 @@ async fn startup_failures_withhold_brief_through_real_entry_point_and_launcher()
         ("tui_signed_out", "BlockingDialogOnScreen"),
         ("dump_foreign_hook", "unexpected hook resource"),
         ("skip_prompt_hook", "check line started a model turn"),
+        ("kas_prefix", "unsupported Kiro/KAS version"),
+        ("kas_suffix", "unsupported Kiro/KAS version"),
+        ("wrong_home_source", "agent.userConfigDir.resolved differs"),
+        (
+            "wrong_home_path",
+            "did not initialize session persistence under private KIRO_HOME",
+        ),
+        ("missing_home_resolution", "waiting for agent.userConfigDir.resolved"),
+        ("missing_chat_log", "waiting for kiro-chat.log"),
     ] {
         let fx = KiroTestFixture::new(Some(mode), true);
         let driver = KiroDriver::default();
@@ -1233,12 +1352,12 @@ async fn startup_failures_withhold_brief_through_real_entry_point_and_launcher()
 }
 
 #[tokio::test]
-async fn missing_session_start_inside_first_turn_fails_runtime_verification() {
+async fn missing_session_start_inside_first_turn_fails_launched_run() {
     let fx = KiroTestFixture::new(Some("skip_session_start"), true);
     let driver = KiroDriver::default();
     let run_id = "run-no-session-start";
 
-    let state = driver
+    let _state = driver
         .provision_workspace(&fx.workspace, "Say ACK", run_id)
         .await
         .unwrap()
@@ -1259,9 +1378,8 @@ async fn missing_session_start_inside_first_turn_fails_runtime_verification() {
             .build(),
     );
     let output = execute_spawn_plan(&plan, &fx.workspace, &[]);
-    assert!(output.status.success());
-
-    let err = format!("{:#}", verify_runtime_state(&state).unwrap_err());
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&output.stderr);
     assert!(
         err.contains("SessionStart hook did not fire during the first turn"),
         "{err}"
