@@ -8,16 +8,16 @@
 //! a Yes, attributed to the edge rather than to a human.
 
 use super::*;
-use boss_protocol::{OperatorAnswer, OperatorAnswerType};
+use boss_protocol::{OperatorAnswer, OperatorAnswerType, OperatorQuestionView};
 
 /// `answered_by` recorded on a question closed by a matching dependency edge.
 pub const ANSWERED_BY_DEPENDENCY_EDGE: &str = "dependency_edge";
 
 /// If `dependent_id` has an open link question naming exactly `prerequisite_id`,
 /// answer it Yes and park the dependent the way an owner's Yes would (a gated
-/// continuation execution and the answered-waiting marker). Returns whether a
-/// question was resolved. Other prerequisites and other question kinds are left
-/// open. Must run before the engine auto-block, which leaves an already
+/// continuation execution and the answered-waiting marker). Returns the resolved
+/// question so the caller can queue after cancelling any live asking run.
+/// Other prerequisites and other question kinds are left open. Must run before the engine auto-block, which leaves an already
 /// `blocked` dependent untouched.
 pub(crate) fn resolve_matching_link_question(
     conn: &Connection,
@@ -25,9 +25,26 @@ pub(crate) fn resolve_matching_link_question(
     prerequisite_id: &str,
     now_epoch: &str,
     actor: &str,
-) -> Result<bool> {
+) -> Result<Option<OperatorQuestionView>> {
     if !dependent_id.starts_with("task_") {
-        return Ok(false);
+        return Ok(None);
+    }
+    let linked_question: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(l.question_json, q.question_json)
+         FROM operator_question_links l JOIN operator_questions q ON q.id = l.canonical_question_id
+         WHERE l.work_item_id = ?1 AND l.status = 'open' AND q.status = 'open'",
+            [dependent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(json) = linked_question {
+        let question: boss_protocol::OperatorQuestion = serde_json::from_str(&json)?;
+        if !matches!(&question.answer_type, OperatorAnswerType::LinkPrerequisiteTask { work_item_id, .. } if work_item_id == prerequisite_id)
+        {
+            return Ok(None);
+        }
+        promote_item_link(conn, dependent_id, now_epoch)?;
     }
     let record = conn
         .query_row(
@@ -40,13 +57,25 @@ pub(crate) fn resolve_matching_link_question(
         )
         .optional()?;
     let Some(record) = record else {
-        return Ok(false);
+        return Ok(None);
     };
     let OperatorAnswerType::LinkPrerequisiteTask { work_item_id, .. } = &record.question.answer_type else {
-        return Ok(false);
+        return Ok(None);
     };
     if work_item_id != prerequisite_id {
-        return Ok(false);
+        return Ok(None);
+    }
+    // Preserve each waiter's own prerequisite and asking execution. Promoting
+    // before closing the canonical row leaves no open link to an answered card.
+    let linked_ids = {
+        let mut stmt = conn.prepare(
+            "SELECT work_item_id FROM operator_question_links WHERE canonical_question_id = ?1 AND status = 'open'",
+        )?;
+        stmt.query_map([&record.question.id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for id in linked_ids {
+        promote_item_link(conn, &id, now_epoch)?;
     }
     let answer = OperatorAnswer::YesNo { value: true };
     let changed = conn.execute(
@@ -60,7 +89,7 @@ pub(crate) fn resolve_matching_link_question(
         ],
     )?;
     if changed != 1 {
-        return Ok(false);
+        return Ok(None);
     }
     // Leave `blocked` / `awaiting_operator_answer` and restore `autostart = 1`
     // (cleared when the question parked the task) so the engine auto-block that
@@ -70,23 +99,56 @@ pub(crate) fn resolve_matching_link_question(
         conn,
         "resolve_matching_link_question",
         actor,
-        "UPDATE tasks SET status = 'todo', blocked_reason = NULL, blocked_detail = NULL,
+        "UPDATE tasks SET status = CASE WHEN status = 'blocked' THEN 'todo' ELSE status END, blocked_reason = NULL, blocked_detail = NULL,
          autostart = 1, last_status_actor = ?2, updated_at = ?3
-         WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_operator_answer'",
+         WHERE id = ?1 AND (status = 'active' OR (status = 'blocked' AND blocked_reason = 'awaiting_operator_answer'))",
         params![dependent_id, actor, now_epoch],
     )?;
-    if let Some(task) = query_task(conn, dependent_id)? {
-        if deps::gating_prereqs_for(conn, &task.id)?.is_empty() {
-            crate::prerequisite_question::queue_ready_execution(conn, &task, &record.question)?;
-        } else {
-            crate::prerequisite_question::queue_gated_execution(conn, &task, &record.question)?;
-        }
-    }
     tracing::info!(
         work_item_id = dependent_id,
         prerequisite_id,
         question_id = %record.question.id,
         "link question answered by the matching dependency edge",
     );
-    Ok(true)
+    Ok(Some(record.question))
+}
+
+/// Materialize the linked item's own question before applying an independent
+/// edge answer, or before its canonical card closes. Keep unanswered waiters
+/// answerable with their original question and execution metadata.
+fn promote_item_link(conn: &Connection, item_id: &str, now: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO operator_questions
+         (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, stuck_classification)
+         SELECT 'oq_prom_' || l.id, l.work_item_id, l.execution_id, l.proposal_id,
+                COALESCE(l.question_json, q.question_json), 'open', l.created_at, q.stuck_classification
+         FROM operator_question_links l JOIN operator_questions q ON q.id = l.canonical_question_id
+         WHERE l.work_item_id = ?1 AND l.status = 'open' AND q.status = 'open'",
+        [item_id],
+    )?;
+    conn.execute(
+        "UPDATE operator_question_links SET status = 'withdrawn', withdrawn_reason = 'promoted_to_canonical', resolved_at = ?2
+         WHERE work_item_id = ?1 AND status = 'open'
+           AND EXISTS (SELECT 1 FROM operator_questions q WHERE q.id = 'oq_prom_' || operator_question_links.id)",
+        params![item_id, now],
+    )?;
+    conn.execute(
+        "UPDATE tasks SET blocked_detail = (
+             SELECT json_extract(q.question_json, '$.text') FROM operator_questions q
+             WHERE q.work_item_id = ?1 AND q.status = 'open'
+         ) WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_operator_answer'",
+        [item_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn queue_after_edge(conn: &Connection, dependent_id: &str, question: &OperatorQuestionView) -> Result<()> {
+    if let Some(task) = query_task(conn, dependent_id)? {
+        if deps::gating_prereqs_for(conn, dependent_id)?.is_empty() {
+            crate::prerequisite_question::queue_ready_execution(conn, &task, question)?;
+        } else {
+            crate::prerequisite_question::queue_gated_execution(conn, &task, question)?;
+        }
+    }
+    Ok(())
 }

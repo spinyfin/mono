@@ -718,12 +718,13 @@ pub(crate) fn add_dependency_edge_in_tx_as_actor(
             actor,
         )?
     } else {
-        false
+        None
     };
     // Auto-block (Q4): if the new edge introduces a gating prereq, flip
     // the dependent to `blocked` and (defect #2) reap any live worker.
     let reaped = maybe_engine_block_dependent_as_actor(pending, conn, dependent_id, now_epoch, actor)?;
-    if resolved_link_question {
+    if let Some(question) = resolved_link_question {
+        crate::prerequisite_edge_resolution::queue_after_edge(conn, dependent_id, &question)?;
         crate::prerequisite_question::stamp_answered_waiting(conn, dependent_id)?;
     }
     Ok((edge, reaped))

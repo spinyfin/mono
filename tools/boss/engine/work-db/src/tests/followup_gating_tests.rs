@@ -200,10 +200,8 @@ fn link_question(prerequisite: &Task) -> OperatorQuestion {
     }
 }
 
-/// Store `question` as the asking task's open question and park it through the
-/// real stopped/failed worker-question path (`autostart = 0`, failed asking
-/// execution, `blocked` / `awaiting_operator_answer`).
-fn ask(db: &WorkDb, asking: &Task, question: &OperatorQuestion) {
+/// Store the declaration while its asking execution is still running.
+fn store_live_question(db: &WorkDb, asking: &Task, question: &OperatorQuestion) -> String {
     let execution = db
         .create_execution(
             CreateExecutionInput::builder()
@@ -227,7 +225,12 @@ fn ask(db: &WorkDb, asking: &Task, question: &OperatorQuestion) {
         let conn = db.connect().unwrap();
         crate::pr_flow::insert_question(&conn, &execution.id, "prop_edge", question).unwrap();
     }
-    db.record_worker_awaiting_operator_answer(&execution.id, "needs prerequisite", question)
+    execution.id
+}
+
+fn ask(db: &WorkDb, asking: &Task, question: &OperatorQuestion) {
+    let execution_id = store_live_question(db, asking, question);
+    db.record_worker_awaiting_operator_answer(&execution_id, "needs prerequisite", question)
         .unwrap()
         .expect("live execution parks the asking task");
     let parked = task(db, &asking.id);
@@ -595,4 +598,120 @@ fn scope_gate_followup_from_merged_root_is_not_gated() {
         db.latest_execution_for_work_item(&followup.id).unwrap().unwrap().status,
         ExecutionStatus::Ready
     );
+}
+
+#[test]
+fn edge_before_asking_completion_keeps_a_continuation() {
+    for already_done in [false, true] {
+        let db = WorkDb::open(temp_db_path("edge-before-completion")).unwrap();
+        let product = create_test_product(&db);
+        let asking = origin_task(&db, &product.id, "Asking");
+        let prerequisite = origin_task(&db, &product.id, "Prerequisite");
+        let question = link_question(&prerequisite);
+        let execution_id = store_live_question(&db, &asking, &question);
+        if already_done {
+            set_state(&db, &prerequisite.id, "done", None);
+        }
+        add_edge(&db, &asking.id, &prerequisite.id);
+        // Delayed worker completion must not recreate or re-park the question.
+        db.record_worker_awaiting_operator_answer(&execution_id, "needs prerequisite", &question)
+            .unwrap();
+        db.update_work_item(
+            &prerequisite.id,
+            WorkItemPatch {
+                status: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(task(&db, &asking.id).status, TaskStatus::Todo);
+        assert!(task(&db, &asking.id).autostart);
+        assert_eq!(
+            db.latest_execution_for_work_item(&asking.id).unwrap().unwrap().status,
+            ExecutionStatus::Ready
+        );
+        assert!(
+            db.list_operator_questions(&asking.id)
+                .unwrap()
+                .iter()
+                .all(|q| q.status == OperatorQuestionStatus::Answered)
+        );
+    }
+}
+
+#[test]
+fn edge_answers_linked_waiter_and_preserves_other_questions() {
+    for (edge_on_owner, same_prerequisite) in [(false, true), (true, true), (true, false)] {
+        let db = WorkDb::open(temp_db_path("edge-linked-waiter")).unwrap();
+        let product = create_test_product(&db);
+        let owner = origin_task(&db, &product.id, "Owner");
+        let waiter = origin_task(&db, &product.id, "Waiter");
+        let prerequisite = origin_task(&db, &product.id, "Prerequisite");
+        let other = origin_task(&db, &product.id, "Other prerequisite");
+        ask(&db, &owner, &link_question(&prerequisite));
+        let owner_question = db.list_operator_questions(&owner.id).unwrap().remove(0);
+        let question = link_question(if same_prerequisite { &prerequisite } else { &other });
+        let execution_id = store_live_question(&db, &waiter, &question);
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "DELETE FROM operator_questions WHERE execution_id = ?1",
+                [&execution_id],
+            )
+            .unwrap();
+            crate::question_dedup::link_to_existing_question(
+                &conn,
+                &owner_question.question.id,
+                &waiter.id,
+                &execution_id,
+                "prop_link",
+                &question,
+            )
+            .unwrap();
+        }
+        db.record_worker_awaiting_operator_answer(&execution_id, "wait", &question)
+            .unwrap();
+        let target = if edge_on_owner { &owner } else { &waiter };
+        add_edge(&db, &target.id, &prerequisite.id);
+        let answered = db.list_operator_questions(&target.id).unwrap();
+        assert_eq!(answered[0].status, OperatorQuestionStatus::Answered);
+        assert_eq!(answered[0].answered_by.as_deref(), Some("dependency_edge"));
+        assert_eq!(
+            db.latest_execution_for_work_item(&target.id).unwrap().unwrap().status,
+            ExecutionStatus::WaitingDependency
+        );
+        let untouched = if edge_on_owner { &waiter } else { &owner };
+        assert_eq!(
+            db.list_operator_questions(&untouched.id).unwrap()[0].status,
+            OperatorQuestionStatus::Open
+        );
+        assert_eq!(
+            task(&db, &untouched.id).blocked_reason.as_deref(),
+            Some("awaiting_operator_answer")
+        );
+        let conn = db.connect().unwrap();
+        let dangling: i64 = conn.query_row("SELECT COUNT(*) FROM operator_question_links l JOIN operator_questions q ON q.id = l.canonical_question_id WHERE l.status = 'open' AND q.status != 'open'", [], |r| r.get(0)).unwrap();
+        assert_eq!(dangling, 0);
+        drop(conn);
+        // A promoted waiter retains its own prerequisite and remains usable.
+        if edge_on_owner {
+            let waiter_prerequisite = if same_prerequisite { &prerequisite } else { &other };
+            add_edge(&db, &waiter.id, &waiter_prerequisite.id);
+            let records = db.list_operator_questions(&waiter.id).unwrap();
+            assert_eq!(records[0].status, OperatorQuestionStatus::Answered);
+            assert_eq!(records[0].answered_by.as_deref(), Some("dependency_edge"));
+        }
+        db.update_work_item(
+            &prerequisite.id,
+            WorkItemPatch {
+                status: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            db.latest_execution_for_work_item(&target.id).unwrap().unwrap().status,
+            ExecutionStatus::Ready
+        );
+    }
 }
