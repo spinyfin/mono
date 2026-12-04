@@ -354,6 +354,9 @@ fn ingress_cap_passthrough_disposition(
     work_item_id: &str,
     now_epoch: i64,
 ) -> Result<Option<GatekeeperDisposition>> {
+    if crate::bg_coordinator::unavailable(conn)? {
+        return Ok(Some(GatekeeperDisposition::PassthroughUnavailable));
+    }
     let hourly = count_item_events_in_window_in_tx(conn, work_item_id, now_epoch, GATEKEEPER_STORM_WINDOW_SECS)?;
     if hourly >= MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR {
         return Ok(Some(GatekeeperDisposition::PassthroughRateLimit));
@@ -682,8 +685,7 @@ pub(crate) fn ingress_live_signal_in_tx(
     let desc_sha = task_description_sha256(&task.description);
     let event_id = next_id("gk");
 
-    let hourly = count_item_events_in_window_in_tx(conn, &task.id, now_epoch, GATEKEEPER_STORM_WINDOW_SECS)?;
-    if hourly >= MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR {
+    if let Some(disposition) = ingress_cap_passthrough_disposition(conn, &task.id, now_epoch)? {
         let event = GatekeeperEvent::builder()
             .id(event_id.clone())
             .work_item_id(task.id.clone())
@@ -695,14 +697,14 @@ pub(crate) fn ingress_live_signal_in_tx(
             .task_snapshot_updated_at(task.updated_at.clone())
             .task_description_sha256(desc_sha)
             .state(GatekeeperEventState::Passthrough)
-            .disposition(GatekeeperDisposition::PassthroughRateLimit)
+            .disposition(disposition)
             .created_at(now.clone())
             .resolved_at(now)
             .build();
         insert_gatekeeper_event_row(conn, &event)?;
         return Ok(GatekeeperIngressOutcome::Passthrough {
             event_id,
-            disposition: GatekeeperDisposition::PassthroughRateLimit,
+            disposition,
             operator_question_id: None,
         });
     }

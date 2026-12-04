@@ -44,6 +44,13 @@ use crate::snapshot::save_snapshot;
 /// What a handle asks the task to do. Each carries the channel the answer
 /// goes back on.
 pub(super) enum Command {
+    CancelEngine {
+        intent_id: u64,
+        reply: oneshot::Sender<Result<bool, ChatError>>,
+    },
+    IsIdle {
+        reply: oneshot::Sender<bool>,
+    },
     SendOperator {
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
         text: String,
@@ -316,6 +323,25 @@ impl Actor {
 
     async fn handle(&mut self, command: Command) -> Flow {
         match command {
+            Command::CancelEngine { intent_id, reply } => {
+                let queue = self.convo.reducer.queue();
+                let active = queue.in_flight().is_some_and(|p| p.prompt.intent_id == intent_id)
+                    || queue
+                        .dispatched_awaiting_wire()
+                        .iter()
+                        .any(|p| p.prompt.intent_id == intent_id);
+                let result = self.withdraw_engine(intent_id, WithdrawReason::Timeout);
+                let result = if result.is_ok() && active {
+                    self.cancel().await.map(|_| true)
+                } else {
+                    result.map(|_| false)
+                };
+                let _ = reply.send(result);
+            }
+            Command::IsIdle { reply } => {
+                let queue = self.convo.reducer.queue();
+                let _ = reply.send(self.is_live_for_writes() && !queue.is_busy() && queue.queued_len() == 0);
+            }
             Command::SendOperator {
                 attachments,
                 text,
@@ -624,6 +650,11 @@ impl Actor {
     /// and the client's request 1 are unrelated, and a response is matched to
     /// its request by direction as well as by id.
     async fn answer_permission(&mut self, request_id: &str, option_id: &str) -> Result<(), ChatError> {
+        if self.wiring.tuning.deny_permissions {
+            return Err(ChatError::Rejected(
+                "unattended sessions deny all permission requests".to_owned(),
+            ));
+        }
         if !self.is_live_for_writes() {
             return Err(ChatError::Disconnected);
         }
@@ -752,6 +783,18 @@ impl Actor {
             self.upkeep.records_since_snapshot += 1;
         }
         self.finish_catch_up().await;
+        if self.wiring.tuning.deny_permissions && self.link_state.catch_up.caught_up {
+            for id in self.convo.reducer.pending_permission_request_ids() {
+                if let Err(error) = self
+                    .write_permission_response_once(&id, PermissionAnswer::Cancelled)
+                    .await
+                {
+                    tracing::warn!(?error, "background permission denial could not reach host");
+                    break;
+                }
+                tracing::info!(request_id = %id, "bg_coordinator_permission_denied");
+            }
+        }
         self.maybe_snapshot();
         self.dispatch().await;
     }

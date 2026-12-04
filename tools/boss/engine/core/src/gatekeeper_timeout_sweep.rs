@@ -143,7 +143,7 @@ impl GatekeeperTimeoutSweep {
         self.feature_flags.is_enabled("background_coordinator") && (self.is_available)()
     }
 
-    async fn notify_promoted(&self, promoted: &[GatekeeperPromotionSummary]) {
+    pub async fn notify_promoted(&self, promoted: &[GatekeeperPromotionSummary]) {
         for summary in promoted {
             if let (Some(publisher), Some((attention, group))) = (&self.publisher, &summary.question_attention) {
                 publisher

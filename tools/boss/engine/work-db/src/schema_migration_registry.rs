@@ -289,6 +289,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: schema_gatekeeper::migrate,
         },
         Migration {
+            id: bg_coordinator::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: bg_coordinator::migrate,
+        },
+        Migration {
             id: "20261118_0918_board_runtime_epoch_run_finished".into(),
             legacy_version: None,
             apply: queued_display::migrate,

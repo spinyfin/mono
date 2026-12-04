@@ -185,7 +185,7 @@ struct ReadGate {
 struct EchoGate {
     hold: AtomicBool,
     held: Mutex<Vec<String>>,
-    out: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    out: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
 }
 
 async fn serve(stream: tokio::net::UnixStream, shared: &Shared) {
@@ -316,13 +316,18 @@ async fn serve(stream: tokio::net::UnixStream, shared: &Shared) {
                 } else {
                     let (tx, rx) = oneshot::channel::<Value>();
                     shared.prompts.pending_replies.lock().unwrap().insert(req_id, tx);
-                    let out_tx = out_tx.clone();
+                    // A held adapter turn survives engine connection takeover.
+                    // Deliver its response to the current connection, as the
+                    // real host does, rather than the disconnected requester.
+                    let current_out = shared.echo.out.clone();
                     let journal = shared.journal.clone();
                     let wire_path = shared.wire_path.clone();
                     tokio::spawn(async move {
                         if let Ok(response) = rx.await {
                             let rec = append_wire(&journal, &wire_path, Direction::FromAgent, response.to_string());
-                            let _ = out_tx.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
+                            if let Some(out) = current_out.lock().unwrap().as_ref() {
+                                let _ = out.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
+                            }
                         }
                     });
                 }
