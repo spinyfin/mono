@@ -15,7 +15,7 @@ bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:terminal_probe 
 bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:terminal_probe -- --kiro "$(command -v kiro-cli)" --output "$kiro_trial" --case missing
 bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:terminal_probe -- --kiro "$(command -v kiro-cli)" --output "$kiro_trial" --case timeout
 bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:project_evidence -- --case "$kiro_trial/lifecycle" --case "$kiro_trial/missing" --case "$kiro_trial/timeout" --output "$kiro_trial/projected-evidence.jsonl"
-bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:launcher_probe -- --kiro "$(command -v kiro-cli)" --output "$kiro_trial/launcher" --evidence tools/boss/docs/investigations/kiro-driver-artifacts/launcher-evidence.jsonl
+bazel run //tools/boss/docs/investigations/kiro-driver-artifacts:launcher_probe -- --kiro "$(command -v kiro-cli)" --output "$kiro_trial/launcher" --evidence "$PWD/tools/boss/docs/investigations/kiro-driver-artifacts/launcher-evidence.jsonl"
 bazel test //tools/boss/docs/investigations/kiro-driver-artifacts:evidence_test --test_output=errors
 ```
 

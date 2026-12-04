@@ -235,12 +235,9 @@ def main():
         json.dumps({"level": "info", "message": f"Initializing persistence at {(kiro_home / 'sessions').resolve() if MODE != 'wrong_home_path' else '/wrong-home/sessions'}"}) + "\n"
         + json.dumps({"level": "info", "message": f'userAgent.gate.decided {{"customUserAgent":"KiroCLI/3.8.1 KAS/{kas_ver} os/darwin md/appVersion-3.8.1 app/AmazonQ-For-CLI acp-client/kiro-cli"}}'}) + "\n"
     )
-    if MODE != "missing_home_resolution":
+    if MODE == "user_config_dir_ignored":
         with (log_dir / "kiro.log").open("a") as log:
-            log.write(json.dumps({"message": "agent.userConfigDir.resolved " + json.dumps({
-                "source": "default" if MODE == "wrong_home_source" else "env",
-                "name": kiro_home.resolve().name,
-            })}) + "\n")
+            log.write(json.dumps({"level": "warn", "message": "agent.userConfigDir.ignored {\"reason\":\"invalid\"}"}) + "\n")
     chat_log_dir = tmp_dir / "kiro-log"
     chat_log_dir.mkdir(parents=True, exist_ok=True)
     (chat_log_dir / "kiro-chat.log").write_text(
@@ -365,6 +362,10 @@ def main():
                 append_msg({"type": "turn_start", "turnId": "turn-1"})
                 if MODE != "skip_session_start":
                     run_hook("SessionStart", {"session_id": session_id, "hook_event_name": "SessionStart", "cwd": str(workspace)})
+                if MODE == "slow_first_response":
+                    # Delay the assistant record past the short test readiness_timeout
+                    # while SessionStart has already fired promptly.
+                    time.sleep(3.5)
                 append_msg({"type": "assistant", "content": "ACK"})
                 run_hook("Stop", {"session_id": session_id, "hook_event_name": "Stop", "cwd": str(workspace)})
                 append_msg({"type": "turn_end", "turnId": "turn-1", "stopReason": "end_turn"})
@@ -488,18 +489,6 @@ fn populate_ready_session_artifacts(run_id: &str, model: &str, effort: Option<&s
         ),
     )
     .unwrap();
-
-    let mut log = fs::read_to_string(log_dir.join("kiro.log")).unwrap();
-    log.push_str(
-        &serde_json::to_string(&json!({
-            "message": format!("agent.userConfigDir.resolved {}", json!({
-                "source": "env", "name": fs::canonicalize(&kiro_home).unwrap().file_name().unwrap().to_str().unwrap()
-            }))
-        }))
-        .unwrap(),
-    );
-    log.push('\n');
-    fs::write(log_dir.join("kiro.log"), log).unwrap();
 
     let chat_log_dir = manifest.tmp_dir.join("kiro-log");
     fs::create_dir_all(&chat_log_dir).unwrap();
@@ -847,13 +836,13 @@ async fn launcher_log_confirmation_is_required_by_both_verifiers() {
     let clean = python_gate_output(&control, &manifest);
     assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
 
-    for missing in ["home", "chat-log", "suppression"] {
-        if missing == "home" {
+    for missing in ["user-agent", "chat-log", "suppression"] {
+        if missing == "user-agent" {
             fs::write(
                 &kiro_log,
                 original
                     .lines()
-                    .filter(|line| !line.contains("agent.userConfigDir.resolved"))
+                    .filter(|line| !line.contains("userAgent.gate.decided"))
                     .collect::<Vec<_>>()
                     .join("\n"),
             )
@@ -877,6 +866,22 @@ async fn launcher_log_confirmation_is_required_by_both_verifiers() {
         fs::write(&kiro_log, &original).unwrap();
         fs::write(&chat_log, &original_chat).unwrap();
     }
+
+    // `agent.userConfigDir.ignored` fails closed in both Rust and Python verifiers.
+    fs::write(
+        &kiro_log,
+        format!("{original}{{\"level\":\"warn\",\"message\":\"agent.userConfigDir.ignored\"}}\n"),
+    )
+    .unwrap();
+    assert!(super::integrity::verify_kas_and_launcher_logs(&manifest).is_err());
+    let ignored = python_gate_output(&control, &manifest);
+    assert_eq!(ignored.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&ignored.stderr).contains("agent.userConfigDir.ignored"),
+        "{}",
+        String::from_utf8_lossy(&ignored.stderr)
+    );
+    fs::write(&kiro_log, &original).unwrap();
 }
 
 #[tokio::test]
@@ -1280,12 +1285,11 @@ async fn startup_failures_withhold_brief_through_real_entry_point_and_launcher()
         ("skip_prompt_hook", "check line started a model turn"),
         ("kas_prefix", "unsupported Kiro/KAS version"),
         ("kas_suffix", "unsupported Kiro/KAS version"),
-        ("wrong_home_source", "agent.userConfigDir.resolved differs"),
+        ("user_config_dir_ignored", "agent.userConfigDir.ignored"),
         (
             "wrong_home_path",
             "did not initialize session persistence under private KIRO_HOME",
         ),
-        ("missing_home_resolution", "waiting for agent.userConfigDir.resolved"),
         ("missing_chat_log", "waiting for kiro-chat.log"),
     ] {
         let fx = KiroTestFixture::new(Some(mode), true);
@@ -1383,6 +1387,181 @@ async fn missing_session_start_inside_first_turn_fails_launched_run() {
     assert!(
         err.contains("SessionStart hook did not fire during the first turn"),
         "{err}"
+    );
+}
+
+#[tokio::test]
+async fn slow_first_response_with_prompt_session_start_is_not_killed() {
+    let fx = KiroTestFixture::new(Some("slow_first_response"), true);
+    let driver = KiroDriver::default();
+    let run_id = "run-slow-first-response";
+
+    let state = driver
+        .provision_workspace(&fx.workspace, "Think deeply and reply ACK", run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+    let plan = driver.spawn_invocation(
+        SpawnRequest::builder()
+            .model(KIRO_SONNET_MODEL)
+            .effort("low")
+            .non_opus_auto_mode(false)
+            .run_id(run_id)
+            .build(),
+    );
+    let delivery_home = driver.delivery_home(&fx.workspace, run_id);
+
+    // Invoke the rendered `initial-prompt.py` `run()` with a 2s stage timeout while
+    // `slow_first_response` writes `turn_start` + `SessionStart` immediately and
+    // delays the `assistant` record by 3.5s (past the 2s deadline).
+    let runner = r#"
+import importlib.util, json, shlex, sys
+from pathlib import Path
+
+delivery_home = Path(sys.argv[1])
+cmd_tokens = shlex.split(sys.argv[2])
+# Slice right after `.../initial-prompt.py` to recover the child argv.
+idx = next(i for i, tok in enumerate(cmd_tokens) if tok.endswith("initial-prompt.py"))
+child_argv = cmd_tokens[idx + 1:]
+spec = importlib.util.spec_from_file_location("initial_prompt", delivery_home / "initial-prompt.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+config = json.loads((delivery_home / "initial-prompt.json").read_text())
+prompt = (delivery_home / "initial-prompt.txt").read_bytes()
+mod.write_marker(mod.DELIVERY_LOG)
+rc = mod.run(
+    child_argv,
+    prompt,
+    [s.encode() for s in config["agent_markers"]],
+    [s.encode() for s in config["starting_markers"]],
+    readiness_timeout=2,
+    landed_markers=[s.encode() for s in config.get("paste_landed_markers", [])],
+    log=mod.log_delivery,
+    blocking_dialog_markers=[s.encode() for s in config.get("blocking_dialog_markers", [])],
+    post_submit_failure_markers=[s.encode() for s in config.get("post_submit_failure_markers", [])],
+    pre_brief_gate=delivery_home / "pre-brief-gate.json",
+)
+sys.exit(rc)
+"#;
+
+    let mut script = String::new();
+    for directive in &plan.env {
+        script.push_str(&render_env_directive(directive));
+    }
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(format!("{script}exec python3 -c \"$1\" \"$2\" \"$3\""))
+        .arg("sh")
+        .arg(runner)
+        .arg(&delivery_home)
+        .arg(&plan.command)
+        .current_dir(&fx.workspace)
+        .stdin(Stdio::null());
+    let output = boss_command_runner::output_blocking_timeout(&mut cmd, Duration::from_secs(30)).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "slow first response must not be killed after SessionStart verified; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let delivery_log = fs::read_to_string(delivery_home.join("initial-prompt.delivery.jsonl")).unwrap();
+    assert!(
+        delivery_log.contains("first_turn_verified"),
+        "expected first_turn_verified in delivery log: {delivery_log}"
+    );
+    let ws_key = workspace_root_key(std::slice::from_ref(&fx.workspace));
+    let messages_path = runtime
+        .kiro_home
+        .join("sessions")
+        .join(&ws_key)
+        .join("sess_test_1111_2222")
+        .join("messages.jsonl");
+    let messages = fs::read_to_string(&messages_path).unwrap();
+    assert!(
+        messages.contains("\"assistant\"") && messages.contains("\"turn_end\""),
+        "delayed assistant response must complete after verification: {messages}"
+    );
+}
+
+#[tokio::test]
+async fn first_turn_verifier_accepts_resumed_session_on_turn_start_without_waiting_for_assistant() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let run_id = "run-resume-first-turn";
+    driver
+        .provision_workspace(&fx.workspace, "brief", run_id)
+        .await
+        .unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+    let session_id = populate_ready_session_artifacts(run_id, KIRO_SONNET_MODEL, Some("high"));
+    let control = control_dir_for_run(run_id).unwrap();
+    let kiro_home = kiro_home_for_run(run_id).unwrap();
+    let manifest_path = control.join(INTEGRITY_MANIFEST_FILENAME);
+    let mut manifest = read_manifest(&manifest_path).unwrap();
+    manifest.resume_session_id = Some(session_id.clone());
+    manifest.baseline_turn_starts = 1;
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+
+    let ws_key = workspace_root_key(std::slice::from_ref(&manifest.workspace_path));
+    let messages_path = kiro_home
+        .join("sessions")
+        .join(&ws_key)
+        .join(&session_id)
+        .join("messages.jsonl");
+    // Only the baseline turn_start exists -> still pending.
+    fs::write(
+        &messages_path,
+        "{\"id\":\"t1\",\"payload\":{\"type\":\"turn_start\"}}\n",
+    )
+    .unwrap();
+    let verifier = control.join("kiro-integrity-check.py");
+    let pending = Command::new("python3")
+        .args([
+            "-I",
+            verifier.to_str().unwrap(),
+            "--phase",
+            "first-turn",
+            manifest_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(pending.status.code(), Some(75));
+
+    // A new turn_start arrives, with no assistant record yet -> accepted immediately on resume.
+    fs::write(
+        &messages_path,
+        "{\"id\":\"t1\",\"payload\":{\"type\":\"turn_start\"}}\n{\"id\":\"t2\",\"payload\":{\"type\":\"turn_start\"}}\n",
+    )
+    .unwrap();
+    let ready = Command::new("python3")
+        .args([
+            "-I",
+            verifier.to_str().unwrap(),
+            "--phase",
+            "first-turn",
+            manifest_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ready.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ready.stderr)
     );
 }
 

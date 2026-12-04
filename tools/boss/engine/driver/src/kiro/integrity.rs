@@ -1007,31 +1007,10 @@ pub fn verify_kas_and_launcher_logs(manifest: &KiroIntegrityManifest) -> anyhow:
         );
     }
 
-    let expected_home = fs::canonicalize(&manifest.kiro_home)?;
-    let mut resolved = false;
-    for line in log_text.lines() {
-        let Ok(row) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let message = row.get("message").and_then(Value::as_str).unwrap_or("");
-        if let Some((_, payload)) = message.split_once("agent.userConfigDir.resolved ") {
-            let record: Value = serde_json::from_str(payload)?;
-            // KAS logs only the basename here; the persistence record below
-            // independently binds it to the canonical private home.
-            if record["source"] != "env"
-                || record["name"].as_str() != expected_home.file_name().and_then(|n| n.to_str())
-            {
-                bail!(
-                    "kiro configuration integrity mismatch: agent.userConfigDir.resolved differs from private KIRO_HOME source:env"
-                );
-            }
-            resolved = true;
-        }
-    }
-    if !resolved {
-        return Ok(false);
-    }
-
+    // CLI 3.8.1 / KAS 0.66.145 does not emit `agent.userConfigDir.resolved` at debug or trace.
+    // Positive KIRO_HOME binding is verified fail-closed via `Initializing persistence at
+    // <KIRO_HOME>/sessions` here plus the active `user-local` agent `readFrom.uri` under
+    // `<KIRO_HOME>/agents/boss-worker.json` in `verify_configuration_dump`.
     let Some((_cli, _kas)) = verify_kas_version_in_log(&log_text)? else {
         return Ok(false);
     };
@@ -1704,19 +1683,9 @@ def verify_session_and_logs(manifest: dict) -> tuple[str, str]:
     log_text = kiro_logs[-1].read_text(errors="replace")
     if "agent.userConfigDir.ignored" in log_text:
         raise IntegrityError("KAS ignored KIRO_HOME (agent.userConfigDir.ignored)")
-    resolved = False
-    for line in log_text.splitlines():
-        try:
-            message = json.loads(line).get("message", "")
-        except ValueError:
-            continue
-        if "agent.userConfigDir.resolved " in message:
-            record = json.loads(message.split("agent.userConfigDir.resolved ", 1)[1])
-            if record.get("source") != "env" or record.get("name") != kiro_home.resolve().name:
-                raise IntegrityError("agent.userConfigDir.resolved differs from private KIRO_HOME source:env")
-            resolved = True
-    if not resolved:
-        raise PendingError("waiting for agent.userConfigDir.resolved source:env")
+    # CLI 3.8.1 / KAS 0.66.145 does not emit agent.userConfigDir.resolved at debug or trace.
+    # Positive KIRO_HOME binding is verified fail-closed via `Initializing persistence at
+    # <KIRO_HOME>/sessions` below plus the active `user-local` agent `readFrom.uri` in verify_dump.
     saw_ua = False
     for line in log_text.splitlines():
         if "userAgent.gate.decided" in line:
@@ -1879,9 +1848,12 @@ def verify_post_handshake(manifest: dict, ws_key: str, session_id: str) -> None:
 
 def verify_first_turn(manifest, ws_key, session_id):
     messages = Path(manifest["kiro_home"]) / "sessions" / ws_key / session_id / "messages.jsonl"
+    if not messages.is_file():
+        raise PendingError("waiting for messages.jsonl")
+    baseline = int(manifest.get("baseline_turn_starts", 0))
     starts = 0
     progressed = False
-    for line in messages.read_text().splitlines():
+    for line in messages.read_text(errors="replace").splitlines():
         try:
             payload = json.loads(line).get("payload", {})
         except ValueError:
@@ -1889,17 +1861,22 @@ def verify_first_turn(manifest, ws_key, session_id):
         kind = payload.get("type")
         if kind == "turn_start":
             starts += 1
-        elif starts > manifest.get("baseline_turn_starts", 0) and kind in ("assistant", "tool_call", "usage_summary", "turn_end"):
+        elif starts > baseline and kind in ("assistant", "tool_call", "usage_summary", "turn_end"):
             progressed = True
-    if not progressed:
-        raise PendingError("waiting for first turn progression")
+    if starts <= baseline:
+        raise PendingError("waiting for first turn_start")
     if manifest.get("resume_session_id"):
         return
     path = Path(manifest["control_dir"]) / "kiro-session-start-attestation.json"
     if not path.is_file():
-        raise IntegrityError("SessionStart hook did not fire during the first turn")
+        if progressed:
+            raise IntegrityError("SessionStart hook did not fire during the first turn")
+        raise PendingError("waiting for SessionStart hook attestation")
     check_private_entry(path)
-    att = json.loads(path.read_text())
+    try:
+        att = json.loads(path.read_text())
+    except ValueError as exc:
+        raise PendingError("SessionStart attestation write in progress") from exc
     if att.get("hook_event_name") != "SessionStart" or att.get("session_id") != session_id:
         raise IntegrityError("SessionStart hook does not match bound session")
 

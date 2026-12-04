@@ -170,9 +170,15 @@ def inspect_logs_and_home(khome: Path, tmp_dir: Path) -> dict:
     kas_user_agent = None
     persistence_in_kiro_home = False
     refresh_ok = False
+    user_config_dir_resolved_logged = False
+    user_config_dir_resolved_log_file = None
+    user_config_dir_resolved_log_level = None
+    user_config_dir_resolved_payload_keys: list[str] = []
+    user_config_dir_ignored_logged = False
     sessions_real = str((khome / "sessions").resolve())
     sessions_raw = str(khome / "sessions")
-    for log_path in sorted(khome.glob("logs/*/*.log")):
+    all_log_paths = sorted(khome.glob("logs/*/*.log")) + sorted((tmp_dir / "kiro-log").glob("*.log"))
+    for log_path in all_log_paths:
         text = log_path.read_text(errors="replace")
         for line in text.splitlines():
             if "userAgent.gate.decided" in line and "KiroCLI/3.8.1 KAS/0.66.145" in line:
@@ -181,6 +187,21 @@ def inspect_logs_and_home(khome: Path, tmp_dir: Path) -> dict:
                 persistence_in_kiro_home = True
             if "acp-peer.refreshToken.ok" in line:
                 refresh_ok = True
+            if "agent.userConfigDir.ignored" in line:
+                user_config_dir_ignored_logged = True
+            if "agent.userConfigDir.resolved" in line and not user_config_dir_resolved_logged:
+                user_config_dir_resolved_logged = True
+                user_config_dir_resolved_log_file = log_path.name
+                try:
+                    row = json.loads(line)
+                    user_config_dir_resolved_log_level = row.get("level")
+                    msg = row.get("message", "")
+                    if "agent.userConfigDir.resolved " in msg:
+                        payload = json.loads(msg.split("agent.userConfigDir.resolved ", 1)[1])
+                        if isinstance(payload, dict):
+                            user_config_dir_resolved_payload_keys = sorted(payload.keys())
+                except ValueError:
+                    pass
 
     chat_log = tmp_dir / "kiro-log/kiro-chat.log"
     chat_text = chat_log.read_text(errors="replace") if chat_log.is_file() else ""
@@ -194,6 +215,11 @@ def inspect_logs_and_home(khome: Path, tmp_dir: Path) -> dict:
         "kas_user_agent": kas_user_agent,
         "persistence_in_kiro_home": persistence_in_kiro_home,
         "refresh_token_ok": refresh_ok,
+        "user_config_dir_resolved_logged": user_config_dir_resolved_logged,
+        "user_config_dir_resolved_log_file": user_config_dir_resolved_log_file,
+        "user_config_dir_resolved_log_level": user_config_dir_resolved_log_level,
+        "user_config_dir_resolved_payload_keys": user_config_dir_resolved_payload_keys,
+        "user_config_dir_ignored_logged": user_config_dir_ignored_logged,
         "auto_update_disabled_logged": "Auto-install disabled; skipping background update check" in chat_text,
         "false_positive_builder_token_logged": "chat_cli::auth: not logged in - no valid token found" in chat_text,
         "secret_files_in_kiro_home": secret_files_in_kiro_home,
@@ -301,12 +327,18 @@ def trial_auth_isolation(kiro: Path, root: Path, runtime_dir: Path, auth_support
     after_store = stat_auth_store(auth_support)
     rows.append({
         "case": "auth_isolation",
+        "kiro_log_level": env_scoped["KIRO_LOG_LEVEL"],
         "empty_home_whoami": whoami_empty,
         "empty_home_login_prompt_seen": signed_out_prompt_seen,
         "scoped_home_bridged_leaf": "Library/Application Support/kiro-cli",
         "scoped_home_whoami": whoami_scoped,
         "kas_user_agent": scoped_facts["kas_user_agent"],
         "persistence_in_kiro_home": scoped_facts["persistence_in_kiro_home"],
+        "user_config_dir_resolved_logged": scoped_facts["user_config_dir_resolved_logged"],
+        "user_config_dir_resolved_log_file": scoped_facts["user_config_dir_resolved_log_file"],
+        "user_config_dir_resolved_log_level": scoped_facts["user_config_dir_resolved_log_level"],
+        "user_config_dir_resolved_payload_keys": scoped_facts["user_config_dir_resolved_payload_keys"],
+        "user_config_dir_ignored_logged": scoped_facts["user_config_dir_ignored_logged"],
         "auto_update_disabled_logged": scoped_facts["auto_update_disabled_logged"],
         "false_positive_builder_token_logged": scoped_facts["false_positive_builder_token_logged"],
         "secret_files_in_kiro_home": scoped_facts["secret_files_in_kiro_home"],
@@ -563,6 +595,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
+    workspace_dir = os.environ.get("BUILD_WORKSPACE_DIRECTORY")
+    if not args.evidence.is_absolute() and workspace_dir:
+        args.evidence = Path(workspace_dir) / args.evidence
     if not args.kiro.is_absolute() or not args.output.is_absolute() or not args.evidence.is_absolute():
         parser.error("Use absolute paths for --kiro, --output, and --evidence")
 
