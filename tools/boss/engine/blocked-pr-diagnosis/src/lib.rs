@@ -477,7 +477,6 @@ pub fn is_review_blocked(f: &BlockedFacts) -> bool {
     f.is_blocked()
         || f.blocked_reason.is_some()
         || f.ci_required_state.as_deref() == Some("fail")
-        || (f.pr_mergeable_state.as_deref() == Some("conflicting") && !f.conflict_resolution_deferred)
         || in_revision_blocked_only
 }
 
@@ -1019,7 +1018,7 @@ mod tests {
         assert!(is_review_blocked(&f));
         let mut f = in_review();
         f.pr_mergeable_state = Some("conflicting".into());
-        assert!(is_review_blocked(&f));
+        assert!(!is_review_blocked(&f));
         let mut f = in_review();
         f.status = "blocked".into();
         assert!(is_review_blocked(&f));

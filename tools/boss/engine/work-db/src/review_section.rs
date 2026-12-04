@@ -29,15 +29,15 @@ use super::{
 ///
 /// 1. **Blocked** — needs a human or a fix before it can progress: the work
 ///    item is blocked (`status = blocked` or a `blocked_reason`), a required
-///    CI check failed, GitHub reports a non-deferred merge conflict
-///    (`pr_mergeable_state == "conflicting"` and
-///    `!conflict_resolution_deferred`), a merge-queue rejection
+///    CI check failed, a merge-queue rejection
 ///    (`MergeBlockingState::blocks_review_progress`: `queue_rejected`,
 ///    `queue_rejected_ci`, `queue_rejected_conflict`), or every open revision
-///    is itself blocked (nothing is running). A deferred conflict, a
-///    resolving-conflict label, and an ended merge request (`needs_review`,
-///    `lapsed`, `invalidated`) do not land here: those are labels on an
-///    otherwise Ready/In Revision/Pending card.
+///    is itself blocked (nothing is running). A merge conflict on an `in_review`
+///    PR (`pr_mergeable_state == "conflicting"` without `status = blocked` /
+///    `blocked_reason`), a resolving-conflict label, and an ended merge request
+///    (`needs_review`, `lapsed`, `invalidated`) do not land here: pressing
+///    merge handles conflicts, so those remain labels on an otherwise
+///    Ready/In Revision/AI Review/Pending card.
 /// 2. **In Revision** — a revision is running or queued on the PR
 ///    (`has_in_progress_revision`, the orange "in revision" badge).
 /// 3. **AI Review** — an AI review is queued or running, a review is still
@@ -48,11 +48,11 @@ use super::{
 ///    without moving the head) is not AI Review: nothing automatic will
 ///    review that head.
 /// 4. **Ready** — `ready_for_review`, the engine-computed flag, or a
-///    deferred-conflict PR that is otherwise ready (open PR in review, no
-///    block, no in-progress revision, required CI green), once the
-///    higher-priority states are excluded. `review_not_required` and clean
-///    verdicts can be Ready; `not_reviewed` cannot, because a review is
-///    still due.
+///    conflicting PR (`pr_mergeable_state == "conflicting"`) that is otherwise
+///    ready (open PR in review, no block, no in-progress revision, required CI
+///    green), once the higher-priority states are excluded. `review_not_required`
+///    and clean verdicts can be Ready; `not_reviewed` cannot, because a review
+///    is still due.
 /// 5. **Pending** — everything else: an open PR whose required CI is still
 ///    running or not yet polled, whose mergeability is unknown, or that has
 ///    no PR bound yet. Nothing is wrong and nobody needs to act; the card is
@@ -92,7 +92,6 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
     let blocked = task.status == TaskStatus::Blocked
         || task.blocked_reason.is_some()
         || task.ci_required_state.as_deref() == Some("fail")
-        || (task.pr_mergeable_state.as_deref() == Some("conflicting") && !task.conflict_resolution_deferred)
         || task
             .merge_blocking_state
             .as_ref()
@@ -115,7 +114,7 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
     ) {
         return Some(ReviewSection::AiReview);
     }
-    if task.ready_for_review || is_deferred_conflict_ready(task) {
+    if task.ready_for_review || is_conflicting_ready(task) {
         return Some(ReviewSection::Ready);
     }
     Some(ReviewSection::Pending)
@@ -133,9 +132,9 @@ pub fn would_be_ready_without_queue_rejection(task: &Task) -> bool {
 }
 
 /// Shared "otherwise ready" checks that both `ready_for_review` and the
-/// deferred-conflict Ready section use. Mergeability is left to the caller
+/// conflicting-PR Ready section use. Mergeability is left to the caller
 /// so `attach_ready_for_review_flag` can require `mergeable` while
-/// [`classify_review_section`] can accept a deferred conflict.
+/// [`classify_review_section`] can accept a conflicting PR.
 pub(crate) fn is_ready_ignoring_mergeability(task: &Task) -> bool {
     task.status == TaskStatus::InReview
         && task.pr_url.is_some()
@@ -144,10 +143,8 @@ pub(crate) fn is_ready_ignoring_mergeability(task: &Task) -> bool {
         && task.ci_required_state.as_deref() == Some("success")
 }
 
-fn is_deferred_conflict_ready(task: &Task) -> bool {
-    task.conflict_resolution_deferred
-        && task.pr_mergeable_state.as_deref() == Some("conflicting")
-        && is_ready_ignoring_mergeability(task)
+fn is_conflicting_ready(task: &Task) -> bool {
+    task.pr_mergeable_state.as_deref() == Some("conflicting") && is_ready_ignoring_mergeability(task)
 }
 
 /// Set `review_section` on every task and chore. Called by `get_work_tree`
@@ -287,13 +284,55 @@ mod tests {
     }
 
     #[test]
-    fn merge_conflict_is_blocked_even_before_reconciliation_catches_up() {
-        // The poller already reads CONFLICTING but status/blocked_reason have
-        // not been reconciled yet: the raw fact alone must block the card.
+    fn conflicting_pr_with_green_ci_and_nothing_pending_is_ready() {
         let mut t = ready_card();
         t.pr_mergeable_state = Some("conflicting".to_owned());
         t.ready_for_review = false;
+        assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
+    }
+
+    #[test]
+    fn conflicting_pr_with_unmet_dependency_is_blocked() {
+        // An unmet dependency parks the item in Blocked (`status = blocked`,
+        // `blocked_reason = "dependency"`), which leaves the Review column
+        // (Backlog/Blocked). If a row ever carries `blocked_reason = "dependency"`
+        // while still `in_review`, Review still classifies it as Blocked.
+        let mut t = ready_card();
+        t.pr_mergeable_state = Some("conflicting".to_owned());
+        t.ready_for_review = false;
+        t.status = TaskStatus::Blocked;
+        t.blocked_reason = Some("dependency".to_owned());
+        assert_eq!(classify_review_section(&t), None);
+
+        let mut in_review_dep = ready_card();
+        in_review_dep.pr_mergeable_state = Some("conflicting".to_owned());
+        in_review_dep.ready_for_review = false;
+        in_review_dep.blocked_reason = Some("dependency".to_owned());
+        assert_eq!(classify_review_section(&in_review_dep), Some(ReviewSection::Blocked));
+    }
+
+    #[test]
+    fn conflicting_pr_with_failing_ci_and_stopped_repair_is_blocked() {
+        let mut t = ready_card();
+        t.pr_mergeable_state = Some("conflicting".to_owned());
+        t.ci_required_state = Some("fail".to_owned());
+        t.status = TaskStatus::Blocked;
+        t.blocked_reason = Some("ci_failure_exhausted".to_owned());
+        t.ready_for_review = false;
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Blocked));
+    }
+
+    #[test]
+    fn conflicting_pr_while_merging_stays_in_merging_not_review() {
+        let mut t = ready_card();
+        t.pr_mergeable_state = Some("conflicting".to_owned());
+        t.merge_queue_state = Some("resolving_conflicts".to_owned());
+        t.ready_for_review = false;
+        assert_eq!(classify_review_section(&t), None);
+
+        t.status = TaskStatus::Blocked;
+        t.blocked_reason = Some("merge_conflict".to_owned());
+        assert_eq!(classify_review_section(&t), None);
     }
 
     #[test]
@@ -503,10 +542,10 @@ mod tests {
     }
 
     #[test]
-    fn merge_conflict_outranks_in_revision() {
+    fn in_revision_outranks_merge_conflict() {
         let mut t = in_revision(ready_card());
         t.pr_mergeable_state = Some("conflicting".to_owned());
-        assert_eq!(classify_review_section(&t), Some(ReviewSection::Blocked));
+        assert_eq!(classify_review_section(&t), Some(ReviewSection::InRevision));
     }
 
     #[test]
