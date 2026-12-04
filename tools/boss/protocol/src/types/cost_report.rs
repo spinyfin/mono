@@ -65,7 +65,14 @@ pub struct CostMeasurement {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[builder(default)]
     pub contains_gross: bool,
-    pub agent_active_ms: i64,
+    /// Sum of recorded turn times, absent when no run reported timing.
+    /// Coverage is independent of token measurement; missing runs never add zero.
+    #[serde(default)]
+    pub agent_active_ms: Option<i64>,
+    /// Runs contributing to `agent_active_ms`, out of `runs_total`.
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_with_active_time: u32,
     pub cache_creation_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
     /// `true` when at least one run folded into this measurement used

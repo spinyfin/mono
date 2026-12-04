@@ -9,6 +9,9 @@ use crate::app::tmux_teardown::TmuxTeardownOutcome;
 use boss_engine_runtime::test_support::*;
 use boss_work_db::TmuxIdentity;
 
+#[path = "tmux_teardown_active_time.rs"]
+mod active_time;
+
 /// Seed an execution with a started (unfinished) local run and a durably
 /// recorded tmux identity — the shape `reap_tmux_worker` reads from.
 fn seed_tmux_run(db: &WorkDb, work_item_id: &str, session_name: &str, token: &str, pane_pid: i64) -> String {
@@ -1317,9 +1320,9 @@ async fn grok_missing_session_captures_usage_without_escape() {
     );
 }
 
-/// Claude and Codex teardowns must remain completely unchanged (no Escape or settle wait).
+/// Without an observed open turn, teardown must not send an interrupt.
 #[tokio::test]
-async fn claude_and_codex_teardown_are_unchanged() {
+async fn claude_and_codex_without_transcript_do_not_interrupt() {
     for (driver, model) in [("claude", "claude-opus"), ("codex", "gpt-5.6-terra")] {
         let (server_state, _dir) = test_server_state();
         let db = server_state.work_db.as_ref();
@@ -1343,7 +1346,7 @@ async fn claude_and_codex_teardown_are_unchanged() {
         assert_eq!(outcome, TmuxTeardownOutcome::Reaped);
         assert!(
             !runner.calls().iter().any(|args| args.iter().any(|a| a == "send-keys")),
-            "{driver} teardown must never send Escape"
+            "{driver} teardown without a transcript must not send Escape"
         );
     }
 }

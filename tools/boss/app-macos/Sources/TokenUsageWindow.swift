@@ -919,10 +919,10 @@ struct TokenUsageWindow: View {
         }
         .width(min: 90, ideal: 110)
         TableColumn("Active", value: \.sortActive) { node in
-            Text(node.kind == .tasklessHeader || node.kind == .tasklessKind ? "" : TokenUsageFormatter.duration(ms: node.agentActiveMs))
+            Text(node.kind == .tasklessHeader || node.kind == .tasklessKind ? "" : node.activeTimeDisplay)
                 .monospacedDigit()
         }
-        .width(min: 60, ideal: 70)
+        .width(min: 150, ideal: 180)
         TableColumn("Est. USD", value: \.sortUsd) { node in
             if estimateUsd {
                 usdCell(node)
@@ -1815,7 +1815,7 @@ struct TokenUsageInspector: View {
         labeled("First-call context", TokenUsageFormatter.recordedCount(node.firstCallContextTokens).display)
         labeled("First-call cache write", TokenUsageFormatter.recordedCount(node.firstCallCacheWriteTokens).display)
         coordinatorContextBlock
-        labeled("Active time", TokenUsageFormatter.duration(ms: node.agentActiveMs))
+        labeled("Active time", node.activeTimeDisplay)
         if !node.caveats.isEmpty {
             Text("Caveats")
                 .font(.caption.weight(.semibold))
