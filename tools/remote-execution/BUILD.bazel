@@ -100,12 +100,12 @@ sh_test(
         "fseventsd/fseventsd_clients.py",
         "fseventsd/fseventsd_exporter.py",
         "fseventsd/install-fseventsd-monitor.py",
-        "grafana/alert_preview.py",
-        "grafana/alerting/mac-fseventsd.yaml",
-        "grafana/dashboards/mac-fseventsd.json",
-        "grafana/preview-fseventsd-alerts.py",
         "nativelink/volume-scrape-config.py",
         "tests/fseventsd_monitor_test.py",
+        "//tools/remote-execution/grafana:alert_preview.py",
+        "//tools/remote-execution/grafana:alerting/mac-fseventsd.yaml",
+        "//tools/remote-execution/grafana:dashboards/mac-fseventsd.json",
+        "//tools/remote-execution/grafana:preview-fseventsd-alerts.py",
     ],
 )
 

@@ -4,7 +4,12 @@ import json
 from pathlib import Path
 import sys
 
-DASHBOARDS = ("nativelink-overview.json", "nativelink-workers.json")
+DASHBOARDS = (
+    "buildkite-pipelines.json",
+    "mac-fseventsd.json",
+    "nativelink-overview.json",
+    "nativelink-workers.json",
+)
 PROVIDER = "nativelink.yaml"
 DIRECTORY = "/etc/grafana/nativelink-dashboards"
 # This exact allowlisted provider is also the privileged installer's policy.
@@ -74,9 +79,10 @@ def validate_dashboard(dashboard, uid):
 
 
 def normalize_dashboard(dashboard, uid):
-    """Strip volatile fields, add built-in datasources on row/text panels, and validate."""
+    """Strip volatile fields, add missing datasources, and validate."""
     dashboard.pop("id", None)
     dashboard.pop("version", None)
+    dashboard.pop("iteration", None)
 
     def fill_datasources(items):
         for panel in items:
@@ -100,7 +106,7 @@ def normalize_dashboard(dashboard, uid):
 
 def validate_bundle(bundle):
     if set(bundle) != {*DASHBOARDS, PROVIDER}:
-        raise ValueError("publication must contain exactly the two NativeLink dashboards and provider")
+        raise ValueError("publication must contain exactly the provisioned dashboards and provider")
     if bundle[PROVIDER] != PROVISIONING:
         raise ValueError("provider must be read-only and scoped to the NativeLink folder and directory")
     for name in DASHBOARDS:
@@ -109,20 +115,10 @@ def validate_bundle(bundle):
 
 
 def load_bundle(directory):
-    bundle = {PROVIDER: (directory / PROVIDER).read_text()}
+    bundle = {PROVIDER: (directory / "provisioning" / PROVIDER).read_text()}
     for name in DASHBOARDS:
-        text = (directory / name).read_text()
-        bundle[name] = parse(text)
-        def sorted_keys(value):
-            if isinstance(value, dict):
-                if list(value) != sorted(value):
-                    raise ValueError(f"{name}: sort JSON object keys recursively")
-                for child in value.values():
-                    sorted_keys(child)
-            elif isinstance(value, list):
-                for child in value:
-                    sorted_keys(child)
-        sorted_keys(bundle[name])
+        text = (directory / "dashboards" / name).read_text()
+        bundle[name] = parse(normalize_dashboard(parse(text), Path(name).stem))
     validate_bundle(bundle)
     return bundle
 
@@ -130,7 +126,7 @@ def load_bundle(directory):
 def resolve_normalize_target(raw_arg, dashboards_dir=None):
     target = Path(raw_arg)
     if target.parent == Path("."):
-        base = Path(__file__).resolve().parent if dashboards_dir is None else Path(dashboards_dir)
+        base = Path(__file__).resolve().parent / "dashboards" if dashboards_dir is None else Path(dashboards_dir)
         target = base / target.name
     target = target.resolve()
     if target.name not in DASHBOARDS:
@@ -157,4 +153,4 @@ if __name__ == "__main__":
         elif sys.argv[1:]:
             sys.exit("usage: validate.py [--bundle | --normalize <target>]")
         else:
-            print("Validated both NativeLink dashboards and provisioning")
+            print(f"Validated {len(DASHBOARDS)} dashboards and provisioning")

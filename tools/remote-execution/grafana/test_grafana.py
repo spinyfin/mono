@@ -22,18 +22,22 @@ class DashboardsTest(unittest.TestCase):
         self.bundle = load_bundle(HERE)
 
     def test_live_exports_and_queue_time(self):
-        overview, workers = (self.bundle[name]["panels"] for name in DASHBOARDS)
-        self.assertEqual([37, 54], [len(overview), len(workers)])
+        counts = [len(self.bundle[name]["panels"]) for name in DASHBOARDS]
+        self.assertEqual([44, 29, 51, 57], counts)
+        overview = self.bundle["nativelink-overview.json"]["panels"]
+        workers = self.bundle["nativelink-workers.json"]["panels"]
         titles = [p.get("title") for p in overview]
         self.assertIn("Hub health", titles)
         self.assertIn("Cache eviction", titles)
+        self.assertIn("Actions completed / min", titles)
+        self.assertIn("Queue drain time", titles)
         self.assertEqual(
             ["Hub uptime", "Hub restarts (24h)", "OOM kills on headcrash (24h)", "Hub unit state"],
             [p.get("title") for p in overview if p.get("title") in {
                 "Hub uptime", "Hub restarts (24h)", "OOM kills on headcrash (24h)", "Hub unit state",
             }],
         )
-        annotations = [a.get("name") for a in self.bundle[DASHBOARDS[0]].get("annotations", {}).get("list", [])]
+        annotations = [a.get("name") for a in self.bundle["nativelink-overview.json"].get("annotations", {}).get("list", [])]
         self.assertIn("Hub restart", annotations)
         self.assertIn("OOM kill on headcrash", annotations)
         panel = next(p for p in overview if p.get("title") == "Queue time")
@@ -141,7 +145,7 @@ class DashboardsTest(unittest.TestCase):
         # Dump with sort_keys=False to simulate an unsorted Grafana export.
         raw_text = json.dumps(raw, indent=2, sort_keys=False)
         with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / DASHBOARDS[0]
+            target = Path(tmp) / "nativelink-overview.json"
             result = subprocess.run(
                 [sys.executable, str(HERE / "validate.py"), "--normalize", str(target)],
                 input=raw_text,
@@ -163,7 +167,7 @@ class DashboardsTest(unittest.TestCase):
             # Metric panels without a datasource must still fail without writing.
             bad = copy.deepcopy(raw)
             bad["panels"][1].pop("datasource")
-            bad_target = Path(tmp) / DASHBOARDS[1]
+            bad_target = Path(tmp) / "nativelink-workers.json"
             bad_result = subprocess.run(
                 [sys.executable, str(HERE / "validate.py"), "--normalize", str(bad_target)],
                 input=json.dumps(bad),
