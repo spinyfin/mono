@@ -218,12 +218,24 @@ fn skip_marks_member_skipped_and_clears_answer() {
 #[test]
 fn dismiss_member_via_dismiss_attention() {
     let (db, _product, project_id, _task) = fixture();
-    let (a, _) = db.create_attention(question(&project_id, "docs/x.md", "Q")).unwrap();
-    let group = db.dismiss_attention(&a.id, Some("noise".to_owned())).unwrap();
-    // Group is not terminal — only the member was dismissed.
+    let (a1, _) = db.create_attention(question(&project_id, "docs/x.md", "Q1")).unwrap();
+    let (a2, _) = db.create_attention(question(&project_id, "docs/x.md", "Q2")).unwrap();
+
+    // Dismissing one of two members leaves the group partially_answered.
+    let group = db.dismiss_attention(&a1.id, Some("noise".to_owned())).unwrap();
     assert_eq!(group.state, "partially_answered");
-    let member = &db.list_attentions_for_group(&group.id).unwrap()[0];
-    assert_eq!(member.answer_state, "dismissed");
+    let members = db.list_attentions_for_group(&group.id).unwrap();
+    assert_eq!(
+        members.iter().find(|m| m.id == a1.id).unwrap().answer_state,
+        "dismissed"
+    );
+    assert_eq!(members.iter().find(|m| m.id == a2.id).unwrap().answer_state, "open");
+
+    // Dismissing the remaining open member closes the group automatically.
+    let closed = db.dismiss_attention(&a2.id, Some("noise".to_owned())).unwrap();
+    assert_eq!(closed.state, "dismissed");
+    assert!(closed.dismissed_at.is_some());
+    assert_eq!(closed.dismissed_reason.as_deref(), Some("noise"));
 }
 
 #[test]
@@ -1273,17 +1285,24 @@ fn action_rejects_terminal_group() {
 }
 
 #[test]
-fn actioned_group_cannot_be_actioned_again() {
+fn repeated_action_returns_committed_group_without_a_second_artifact() {
     let (db, _product, project_id, _task) = fixture();
     let (a, _g) = db.create_attention(question(&project_id, "docs/x.md", "Q")).unwrap();
     let g = db.answer_attention(&a.id, Some("x".to_owned()), false, false).unwrap();
     let checker = FakePrStateChecker::always(PrOpenState::Open);
-    db.action_attention_group(&g.id, false, &Default::default(), &checker)
-        .unwrap();
-    let err = db
+    let first = db
         .action_attention_group(&g.id, false, &Default::default(), &checker)
-        .unwrap_err();
-    assert!(err.to_string().contains("already actioned"), "unexpected error: {err}");
+        .unwrap();
+    let count = db.list_tasks(&first.group.product_id, None, None, true).unwrap().len();
+    let second = db
+        .action_attention_group(&g.id, false, &Default::default(), &checker)
+        .unwrap();
+    assert_eq!(first.group.produced_artifact_ref, second.group.produced_artifact_ref);
+    assert!(second.produced_work_item_ids.is_empty());
+    assert_eq!(
+        db.list_tasks(&first.group.product_id, None, None, true).unwrap().len(),
+        count
+    );
 }
 
 // ── Per-member vs group resolution (regression: accepting one closes all) ──
@@ -2036,4 +2055,872 @@ fn action_followup_cross_product_from_archived_source_with_unmerged_pr_is_held()
             "cross-product follow-up from archived source with {pr_state:?} PR must not dispatch"
         );
     }
+}
+
+// ── Attention group lifecycle rules (Rules 1–3 + migration) ──────────────────
+
+#[test]
+fn withdrawing_all_members_closes_group_with_reason() {
+    let (db, _product, project_id, _task) = fixture();
+    let (a1, _) = db.create_attention(question(&project_id, "docs/w.md", "Q1")).unwrap();
+    let (a2, _) = db.create_attention(question(&project_id, "docs/w.md", "Q2")).unwrap();
+
+    let partial = db.withdraw_attention(&a1.id, None).unwrap();
+    assert_eq!(partial.state, "partially_answered");
+    let members = db.list_attentions_for_group(&partial.id).unwrap();
+    assert_eq!(
+        members.iter().find(|m| m.id == a1.id).unwrap().answer_state,
+        "withdrawn"
+    );
+
+    let closed = db.withdraw_attention(&a2.id, None).unwrap();
+    assert_eq!(closed.state, "dismissed");
+    assert!(closed.dismissed_at.is_some());
+    assert_eq!(
+        closed.dismissed_reason.as_deref(),
+        Some(attentions::lifecycle::REASON_ALL_MEMBERS_WITHDRAWN)
+    );
+}
+
+#[test]
+fn mixed_dismissed_and_withdrawn_members_closes_group() {
+    let (db, _product, project_id, _task) = fixture();
+    let (a1, _) = db.create_attention(question(&project_id, "docs/m.md", "Q1")).unwrap();
+    let (a2, _) = db.create_attention(question(&project_id, "docs/m.md", "Q2")).unwrap();
+
+    let partial = db.dismiss_attention(&a1.id, None).unwrap();
+    assert_eq!(partial.state, "partially_answered");
+
+    let closed = db.withdraw_attention(&a2.id, None).unwrap();
+    assert_eq!(closed.state, "dismissed");
+    assert_eq!(
+        closed.dismissed_reason.as_deref(),
+        Some(attentions::lifecycle::REASON_ALL_MEMBERS_RESOLVED)
+    );
+}
+
+#[test]
+fn explicit_restart_withdraws_open_worker_question_group() {
+    let (db, _product, _project, task_id) = fixture();
+    let execution = create_ready_chore_execution(&db, task_id.clone());
+    let task = read_task(&db, &task_id);
+    let q = boss_protocol::OperatorQuestion {
+        text: "Proceed?".to_owned(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+        explanation: "Context:\nNeeds call.\nYes:\nGo.\nNo:\nStop.\nRecommendation:\nYes.".to_owned(),
+    };
+    let conn = db.connect().unwrap();
+    let (_attn, group) = attentions::worker_questions::create_in_tx(&conn, &task, &execution.id, &q).unwrap();
+    // Mark the previous execution failed so a fresh explicit start is admitted.
+    conn.execute(
+        "UPDATE work_executions SET status = 'failed' WHERE id = ?1",
+        [&execution.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'worker_failed', autostart = 0 WHERE id = ?1",
+        [&task_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    db.request_execution(
+        boss_protocol::RequestExecutionInput::builder()
+            .work_item_id(&task_id)
+            .explicit_start(true)
+            .build(),
+    )
+    .unwrap();
+
+    let updated = db.get_attention_group(&group.id).unwrap();
+    assert_eq!(updated.state, "dismissed");
+    assert_eq!(updated.dismissed_reason.as_deref(), Some("restarted_without_answer"));
+    let members = db.list_attentions_for_group(&group.id).unwrap();
+    assert_eq!(members[0].answer_state, "withdrawn");
+}
+
+#[test]
+fn design_pr_merge_resolves_design_doc_question_groups() {
+    let (db, product_id, project_id, _task) = fixture();
+    let other_project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(product_id.clone())
+                .name("Other project")
+                .no_design_task(true)
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let design_task = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product_id.clone())
+                .project_id(project_id.clone())
+                .name("Write design doc")
+                .build(),
+        )
+        .unwrap();
+    let pr_url = "https://github.com/spinyfin/mono/pull/9100";
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET kind = 'design', status = 'in_review', pr_url = ?2 WHERE id = ?1",
+            rusqlite::params![design_task.id, pr_url],
+        )
+        .unwrap();
+    }
+    let other_design = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product_id)
+                .project_id(project_id.clone())
+                .name("Sibling design")
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET kind = 'design', status = 'in_review' WHERE id = ?1",
+            [&other_design.id],
+        )
+        .unwrap();
+    }
+    let mut linked_input = question_from_task(&project_id, &design_task.id, "docs/d.md", "Q1");
+    linked_input.group_key = Some("linked-design-path".to_owned());
+    let (_a1, linked_group) = db.create_attention(linked_input).unwrap();
+    let mut unlinked_input = question(&project_id, "docs/d.md", "Same path Q");
+    unlinked_input.group_key = Some("unlinked-same-path".to_owned());
+    let (_a2, unlinked_same_path) = db.create_attention(unlinked_input).unwrap();
+    let (_a3, unlinked_other_path) = db.create_attention(question(&project_id, "docs/d2.md", "Q2")).unwrap();
+    let (_a4, unrelated_group) = db
+        .create_attention(question(&other_project.id, "docs/other.md", "Other Q"))
+        .unwrap();
+    let (_a5, sibling_group) = db
+        .create_attention(question_from_task(
+            &project_id,
+            &other_design.id,
+            "docs/sibling.md",
+            "Sibling Q",
+        ))
+        .unwrap();
+
+    assert_ne!(linked_group.id, unlinked_same_path.id);
+    assert!(unlinked_same_path.source_task_id.is_none());
+    db.mark_chore_pr_merged(&design_task.id, pr_url).unwrap();
+
+    let g1 = db.get_attention_group(&linked_group.id).unwrap();
+    assert_eq!(g1.state, "dismissed");
+    assert_eq!(
+        g1.dismissed_reason.as_deref(),
+        Some(attentions::lifecycle::REASON_DESIGN_PR_MERGED)
+    );
+    let g_same = db.get_attention_group(&unlinked_same_path.id).unwrap();
+    assert_eq!(
+        g_same.state, "dismissed",
+        "unlinked group sharing the merging task's doc path must close"
+    );
+    assert_eq!(
+        g_same.dismissed_reason.as_deref(),
+        Some(attentions::lifecycle::REASON_DESIGN_PR_MERGED)
+    );
+    let g2 = db.get_attention_group(&unlinked_other_path.id).unwrap();
+    assert_eq!(
+        g2.state, "open",
+        "unlinked group on a different doc path must remain open"
+    );
+    let g3 = db.get_attention_group(&unrelated_group.id).unwrap();
+    assert_eq!(g3.state, "open", "unrelated project question must remain open");
+    let g_sibling = db.get_attention_group(&sibling_group.id).unwrap();
+    assert_eq!(
+        g_sibling.state, "open",
+        "another design task's questions in the same project must remain open"
+    );
+}
+
+#[test]
+fn archiving_project_dismisses_open_question_groups_with_reason() {
+    let (db, product_id, project_id, task_id) = fixture();
+    let other_project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(product_id.clone())
+                .name("Active sibling")
+                .no_design_task(true)
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let (_a1, proj_group) = db
+        .create_attention(question(&project_id, "docs/arch.md", "Project Q"))
+        .unwrap();
+    let (_a2, task_group) = db
+        .create_attention(
+            CreateAttentionInput::builder()
+                .kind("question")
+                .group_key(format!("worker_question|exec_arch_{task_id}"))
+                .association_task_id(&task_id)
+                .source_task_id(&task_id)
+                .source_kind("task_transcript")
+                .question_type("yes_no")
+                .prompt_text("Task Q?")
+                .build(),
+        )
+        .unwrap();
+    let (_a3, other_group) = db
+        .create_attention(question(&other_project.id, "docs/other.md", "Sibling Q"))
+        .unwrap();
+
+    db.update_work_item(
+        &project_id,
+        WorkItemPatch {
+            status: Some("archived".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for group_id in [&proj_group.id, &task_group.id] {
+        let g = db.get_attention_group(group_id).unwrap();
+        assert_eq!(g.state, "dismissed", "{group_id}");
+        assert!(g.dismissed_at.is_some());
+        assert_eq!(
+            g.dismissed_reason.as_deref(),
+            Some(attentions::lifecycle::REASON_PROJECT_ARCHIVED)
+        );
+    }
+    assert_eq!(db.get_attention_group(&other_group.id).unwrap().state, "open");
+}
+
+#[test]
+fn finishing_or_archiving_source_task_dismisses_questions_but_keeps_followups() {
+    let (db, product_id, project_id, done_task_id) = fixture();
+    let archived_task = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product_id)
+                .project_id(project_id.clone())
+                .name("Task to archive")
+                .build(),
+        )
+        .unwrap();
+    let (_q1, done_q_group) = db
+        .create_attention(question_from_task(&project_id, &done_task_id, "docs/done.md", "Done Q"))
+        .unwrap();
+    let (_f1, done_f_group) = db
+        .create_attention(followup(&done_task_id, "Follow-on work after done"))
+        .unwrap();
+    let (_q2, arch_q_group) = db
+        .create_attention(question_from_task(
+            &project_id,
+            &archived_task.id,
+            "docs/archived.md",
+            "Archived Q",
+        ))
+        .unwrap();
+
+    db.update_work_item(
+        &done_task_id,
+        WorkItemPatch {
+            status: Some("done".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.update_work_item(
+        &archived_task.id,
+        WorkItemPatch {
+            status: Some("archived".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let g_done_q = db.get_attention_group(&done_q_group.id).unwrap();
+    assert_eq!(g_done_q.state, "dismissed");
+    assert_eq!(
+        g_done_q.dismissed_reason.as_deref(),
+        Some(attentions::lifecycle::REASON_SOURCE_TASK_DONE)
+    );
+    let g_done_f = db.get_attention_group(&done_f_group.id).unwrap();
+    assert_eq!(
+        g_done_f.state, "open",
+        "followup groups must remain open after their source task finishes"
+    );
+
+    let g_arch_q = db.get_attention_group(&arch_q_group.id).unwrap();
+    assert_eq!(g_arch_q.state, "dismissed");
+    assert_eq!(
+        g_arch_q.dismissed_reason.as_deref(),
+        Some(attentions::lifecycle::REASON_SOURCE_TASK_ARCHIVED)
+    );
+}
+
+#[test]
+fn lifecycle_migration_closes_stale_groups_and_preserves_live_ones() {
+    let (db, product_id, active_project_id, active_task_id) = fixture();
+    let archived_project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(product_id.clone())
+                .name("Old archived project")
+                .no_design_task(true)
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let done_design_task = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product_id.clone())
+                .project_id(active_project_id.clone())
+                .name("Merged design")
+                .build(),
+        )
+        .unwrap();
+    let done_worker_task = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product_id.clone())
+                .project_id(active_project_id.clone())
+                .name("Finished worker task")
+                .build(),
+        )
+        .unwrap();
+
+    // Seed groups BEFORE flipping tasks/projects directly in SQL to simulate
+    // a pre-upgrade database that still holds stale open groups.
+    let (_eh_a, eh_group) = db
+        .create_attention(
+            CreateAttentionInput::builder()
+                .kind("question")
+                .group_key(format!("engine_health_coordinator_restart|{active_project_id}"))
+                .association_project_id(&active_project_id)
+                .source_kind("manual")
+                .source_doc_path("engine-health/coordinator-restart")
+                .question_type("prompt")
+                .prompt_text("Coordinator recovery failed")
+                .build(),
+        )
+        .unwrap();
+    let (_d_a, design_group) = db
+        .create_attention(question_from_task(
+            &active_project_id,
+            &done_design_task.id,
+            "docs/merged.md",
+            "Old design Q",
+        ))
+        .unwrap();
+    let (_ap_a, archived_proj_group) = db
+        .create_attention(question(&archived_project.id, "docs/old.md", "Archived project Q"))
+        .unwrap();
+    let postmortem = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product_id.clone())
+                .project_id(active_project_id.clone())
+                .name("Active postmortem")
+                .build(),
+        )
+        .unwrap();
+    let (_, postmortem_question) = db
+        .create_attention(question(
+            &active_project_id,
+            "docs/postmortem.md",
+            "Unlinked postmortem question",
+        ))
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'design_postmortem', status = 'active' WHERE id = ?1",
+            [&postmortem.id],
+        )
+        .unwrap();
+    let (_wt_a, done_task_group) = db
+        .create_attention(
+            CreateAttentionInput::builder()
+                .kind("question")
+                .group_key("worker_question|exec_stale_done")
+                .association_project_id(&active_project_id)
+                .source_task_id(&done_worker_task.id)
+                .source_kind("task_transcript")
+                .question_type("yes_no")
+                .prompt_text("Old worker Q?")
+                .build(),
+        )
+        .unwrap();
+    let (all_ans_member, all_answered_group) = db
+        .create_attention(question(&active_project_id, "docs/answered.md", "Already answered Q"))
+        .unwrap();
+    let (withdrawn_member, withdrawn_group) = db
+        .create_attention(question(&active_project_id, "docs/withdrawn.md", "Already withdrawn Q"))
+        .unwrap();
+    let (_live_a, live_group) = db
+        .create_attention(question_from_task(
+            &active_project_id,
+            &active_task_id,
+            "docs/live.md",
+            "Still open Q",
+        ))
+        .unwrap();
+    let (_f_a, live_followup_group) = db
+        .create_attention(followup(&done_worker_task.id, "Still actionable followup"))
+        .unwrap();
+    let accepted_execution = create_ready_chore_execution(&db, active_task_id.clone());
+    let accepted_submitted = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &accepted_execution.id,
+            work_item_id: &active_task_id,
+            kind: boss_protocol::ProposalKind::FollowupTask,
+            payload_json: r#"{"proposed_name":"accepted followup","proposed_description":"d","rationale":"r"}"#,
+            idempotency_key: "k-accepted-migration",
+        })
+        .unwrap()
+        .unwrap();
+    let accepted_member = accepted_submitted.staged_followup.as_ref().unwrap().0.clone();
+    let accepted_followup_group = db.answer_attention(&accepted_member.id, None, false, false).unwrap();
+
+    // Bypass live hooks in SQL to reconstruct pre-migration stale state.
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET kind = 'design', status = 'done' WHERE id = ?1",
+            [&done_design_task.id],
+        )
+        .unwrap();
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&done_worker_task.id])
+            .unwrap();
+        conn.execute(
+            "UPDATE projects SET status = 'archived' WHERE id = ?1",
+            [&archived_project.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE attentions SET answer_state = 'answered', answer = 'yes' WHERE id = ?1",
+            [&all_ans_member.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE attention_groups SET state = 'partially_answered' WHERE id = ?1",
+            [&all_answered_group.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE attentions SET answer_state = 'withdrawn' WHERE id = ?1",
+            [&withdrawn_member.id],
+        )
+        .unwrap();
+
+        let report = attentions::lifecycle::migrate_with_report(&conn).unwrap();
+        assert_eq!(report.engine_health_legacy, 1);
+        assert_eq!(report.design_pr_merged, 1);
+        assert_eq!(report.project_archived, 1);
+        assert_eq!(report.source_task_closed, 1);
+        assert_eq!(report.members_resolved, 1);
+        assert_eq!(report.total_closed(), 5);
+
+        // Idempotent: a second pass closes nothing.
+        let second = attentions::lifecycle::migrate_with_report(&conn).unwrap();
+        assert_eq!(second.total_closed(), 0);
+    }
+
+    assert_eq!(
+        db.get_attention_group(&eh_group.id)
+            .unwrap()
+            .dismissed_reason
+            .as_deref(),
+        Some(attentions::lifecycle::REASON_ENGINE_HEALTH_LEGACY_FANOUT)
+    );
+    assert_eq!(
+        db.get_attention_group(&design_group.id)
+            .unwrap()
+            .dismissed_reason
+            .as_deref(),
+        Some(attentions::lifecycle::REASON_DESIGN_PR_MERGED)
+    );
+    assert_eq!(
+        db.get_attention_group(&archived_proj_group.id)
+            .unwrap()
+            .dismissed_reason
+            .as_deref(),
+        Some(attentions::lifecycle::REASON_PROJECT_ARCHIVED)
+    );
+    assert_eq!(
+        db.get_attention_group(&done_task_group.id)
+            .unwrap()
+            .dismissed_reason
+            .as_deref(),
+        Some(attentions::lifecycle::REASON_SOURCE_TASK_DONE)
+    );
+    assert_eq!(
+        db.get_attention_group(&withdrawn_group.id)
+            .unwrap()
+            .dismissed_reason
+            .as_deref(),
+        Some(attentions::lifecycle::REASON_ALL_MEMBERS_WITHDRAWN)
+    );
+    let answered = db.get_attention_group(&all_answered_group.id).unwrap();
+    assert_eq!(
+        answered.state, "partially_answered",
+        "answered-but-unsubmitted question groups must stay live for action"
+    );
+    assert!(answered.dismissed_reason.is_none());
+    let accepted = db.get_attention_group(&accepted_followup_group.id).unwrap();
+    assert_eq!(
+        accepted.state, "partially_answered",
+        "accepted followup groups awaiting action must stay live"
+    );
+    let proposals = db
+        .list_worker_proposals_for_work_item(&active_task_id, None, None)
+        .unwrap();
+    let accepted_proposal = proposals
+        .into_iter()
+        .find(|p| p.id == accepted_submitted.proposal.id)
+        .expect("accepted followup proposal must still exist");
+    assert_eq!(accepted_proposal.state, boss_protocol::ProposalState::Proposed);
+    assert_eq!(db.get_attention_group(&live_group.id).unwrap().state, "open");
+    assert_eq!(db.get_attention_group(&live_followup_group.id).unwrap().state, "open");
+    assert_eq!(db.get_attention_group(&postmortem_question.id).unwrap().state, "open");
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let recovered = db.submit_resolved_question_groups(&checker).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered.into_iter().next().unwrap().unwrap().group.state, "actioned");
+    assert_eq!(
+        db.get_attention_group(&all_answered_group.id).unwrap().state,
+        "actioned"
+    );
+}
+
+#[test]
+fn answering_all_members_is_consumed_by_automatic_submission() {
+    let (db, _product, project_id, task_id) = fixture();
+    set_task_pr(&db, &task_id, "https://github.com/spinyfin/mono/pull/42", "in_review");
+    let (a1, _) = db
+        .create_attention(question_from_task(&project_id, &task_id, "docs/a.md", "Q1"))
+        .unwrap();
+    let (a2, _) = db
+        .create_attention(question_from_task(&project_id, &task_id, "docs/a.md", "Q2"))
+        .unwrap();
+
+    let after_one = db
+        .answer_attention(&a1.id, Some("first".to_owned()), false, false)
+        .unwrap();
+    assert_eq!(after_one.state, "partially_answered");
+    let after_all = db
+        .answer_attention(&a2.id, Some("second".to_owned()), false, false)
+        .unwrap();
+    assert_eq!(after_all.state, "partially_answered");
+    assert!(after_all.dismissed_reason.is_none());
+
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let actioned = db
+        .submit_resolved_question_groups(&checker)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert!(db.submit_resolved_question_groups(&checker).unwrap().is_empty());
+    assert_eq!(actioned.group.state, "actioned");
+    assert_eq!(actioned.produced_work_item_ids.len(), 1);
+}
+
+#[test]
+fn mixed_answered_withdrawn_and_dismissed_members_are_submitted() {
+    let (db, _product, project_id, task_id) = fixture();
+    set_task_pr(&db, &task_id, "https://github.com/spinyfin/mono/pull/43", "in_review");
+    let (answered, _) = db
+        .create_attention(question_from_task(&project_id, &task_id, "docs/mix.md", "Keep"))
+        .unwrap();
+    let (withdrawn, _) = db
+        .create_attention(question_from_task(&project_id, &task_id, "docs/mix.md", "Drop"))
+        .unwrap();
+
+    let (dismissed, _) = db
+        .create_attention(question_from_task(&project_id, &task_id, "docs/mix.md", "Reject"))
+        .unwrap();
+    db.dismiss_attention(&dismissed.id, None).unwrap();
+    db.withdraw_attention(&withdrawn.id, None).unwrap();
+    let group = db
+        .answer_attention(&answered.id, Some("keep it".to_owned()), false, false)
+        .unwrap();
+    assert_eq!(group.state, "partially_answered");
+
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let actioned = db
+        .submit_resolved_question_groups(&checker)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(actioned.group.state, "actioned");
+}
+
+#[test]
+fn member_closure_records_human_or_policy_on_followup_proposals() {
+    for human in [true, false] {
+        let (db, _product, _project_id, task_id) = fixture();
+        let execution = create_ready_chore_execution(&db, task_id.clone());
+        let submitted = db
+            .submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &task_id,
+                kind: boss_protocol::ProposalKind::FollowupTask,
+                payload_json: r#"{"proposed_name":"auto closed","proposed_description":"d","rationale":"r"}"#,
+                idempotency_key: "k-auto-closed",
+            })
+            .unwrap()
+            .unwrap();
+        let member = submitted.staged_followup.as_ref().unwrap().0.clone();
+        let closed = if human {
+            db.dismiss_attention(&member.id, None)
+        } else {
+            db.withdraw_attention(&member.id, None)
+        }
+        .unwrap();
+        assert_eq!(closed.state, "dismissed");
+
+        let proposals = db.list_worker_proposals_for_work_item(&task_id, None, None).unwrap();
+        let updated = proposals
+            .into_iter()
+            .find(|p| p.id == submitted.proposal.id)
+            .expect("proposal must still exist");
+        assert_eq!(updated.state, boss_protocol::ProposalState::Rejected);
+        assert_eq!(
+            updated.decided_by,
+            Some(if human {
+                boss_protocol::ProposalDecider::Human
+            } else {
+                boss_protocol::ProposalDecider::Policy
+            })
+        );
+        let expected = if human {
+            format!("human dismissed attention group {} without actioning", closed.id)
+        } else {
+            "auto-closed: all_members_withdrawn".to_owned()
+        };
+        assert_eq!(updated.decision_reason.as_deref(), Some(expected.as_str()));
+    }
+}
+
+#[test]
+fn parent_close_done_path_dismisses_revision_question_groups() {
+    let (db, product_id, project_id, parent_id) = fixture();
+    let pr_url = "https://github.com/spinyfin/mono/pull/4118";
+    let revision_id = next_id("task");
+    let now = now_string();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'done', pr_url = ?2 WHERE id = ?1",
+            rusqlite::params![parent_id, pr_url],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, product_id, project_id, kind, name, description, status,
+                                created_at, updated_at, parent_task_id, autostart, priority, created_via)
+             VALUES (?1, ?2, ?3, 'revision', 'PR review findings', '', 'active', ?4, ?4, ?5, 1, 'medium', ?6)",
+            rusqlite::params![
+                revision_id,
+                product_id,
+                project_id,
+                now,
+                parent_id,
+                format!("{CREATED_VIA_PR_REVIEW_PREFIX}exec_parent_close")
+            ],
+        )
+        .unwrap();
+    }
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(revision_id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+    }
+    let (_a, group) = db
+        .create_attention(
+            CreateAttentionInput::builder()
+                .kind("question")
+                .group_key(format!("worker_question|{}", execution.id))
+                .association_task_id(&revision_id)
+                .source_task_id(&revision_id)
+                .source_kind("task_transcript")
+                .question_type("yes_no")
+                .prompt_text("Still open on the revision?")
+                .build(),
+        )
+        .unwrap();
+
+    {
+        let mut conn = db.connect().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let rev = query_task(&tx, &revision_id).unwrap().expect("revision");
+        let mut pending = PendingEvents::new();
+        resolve_revision_on_parent_close(
+            &mut pending,
+            &tx,
+            &rev,
+            &parent_id,
+            &now_string(),
+            "test",
+            "parent_close_sweep",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let updated_rev = read_task(&db, &revision_id);
+    assert_eq!(updated_rev.status, TaskStatus::Done);
+    let closed = db.get_attention_group(&group.id).unwrap();
+    assert_eq!(closed.state, "dismissed");
+    assert_eq!(
+        closed.dismissed_reason.as_deref(),
+        Some(attentions::lifecycle::REASON_SOURCE_TASK_DONE)
+    );
+}
+
+#[test]
+fn worker_pr_completion_dismisses_design_doc_question_groups() {
+    let (db, product_id, project_id, _task) = fixture();
+    let design_task = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product_id)
+                .project_id(project_id.clone())
+                .name("Write design")
+                .build(),
+        )
+        .unwrap();
+    let pr_url = "https://github.com/spinyfin/mono/pull/9101";
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET kind = 'design', status = 'in_review', pr_url = ?2 WHERE id = ?1",
+            rusqlite::params![design_task.id, pr_url],
+        )
+        .unwrap();
+    }
+    let (_a, group) = db
+        .create_attention(question_from_task(
+            &project_id,
+            &design_task.id,
+            "docs/design.md",
+            "Design Q",
+        ))
+        .unwrap();
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(design_task.id.clone())
+                .kind(ExecutionKind::ProjectDesign)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'waiting_human' WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+    }
+
+    db.record_worker_pr_completion(&execution.id, pr_url, None, None, WorkerPrCompletionTarget::Done, None)
+        .unwrap();
+
+    let closed = db.get_attention_group(&group.id).unwrap();
+    assert_eq!(closed.state, "dismissed");
+    assert_eq!(
+        closed.dismissed_reason.as_deref(),
+        Some(attentions::lifecycle::REASON_DESIGN_PR_MERGED)
+    );
+}
+
+#[test]
+fn submission_probe_does_not_hold_the_database_write_lock_and_preserves_failed_answers() {
+    struct Probe<'a>(&'a WorkDb);
+    impl PrStateChecker for Probe<'_> {
+        fn check(&self, _: &str) -> anyhow::Result<PrOpenState> {
+            let conn = self.0.connect()?;
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+            conn.execute_batch("BEGIN IMMEDIATE; COMMIT")?;
+            anyhow::bail!("probe unavailable")
+        }
+    }
+    let (db, _, project, task) = fixture();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/example/repo/pull/1', status = 'in_review' WHERE id = ?1",
+            [&task],
+        )
+        .unwrap();
+    let mut input = question(&project, "docs/probe.md", "Which layout?");
+    input.source_task_id = Some(task);
+    let (member, group) = db.create_attention(input).unwrap();
+    db.answer_attention(&member.id, Some("Columns".into()), false, false)
+        .unwrap();
+    let error = db
+        .action_attention_group(&group.id, false, &Default::default(), &Probe(&db))
+        .unwrap_err();
+    assert!(error.to_string().contains("probe unavailable"), "{error:#}");
+    assert_eq!(db.get_attention_group(&group.id).unwrap().state, "partially_answered");
+    assert_eq!(
+        db.list_attentions_for_group(&group.id).unwrap()[0].answer.as_deref(),
+        Some("Columns")
+    );
+}
+
+#[test]
+fn answer_actor_upgrade_preserves_legacy_answers_and_non_owner_authority() {
+    let (_dir, db) = crate::test_support::open_db();
+    let product = create_test_product(&db);
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(&product.id)
+                .name("Answers")
+                .no_design_task(true)
+                .build(),
+        )
+        .unwrap()
+        .id;
+    let (member, group) = db
+        .create_attention(question(&project, "docs/actor.md", "Which layout?"))
+        .unwrap();
+    db.answer_attention(&member.id, Some("Columns".into()), false, false)
+        .unwrap();
+    let path = db.path().to_path_buf();
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE attentions DROP COLUMN answer_actor;
+         DELETE FROM schema_migrations WHERE id = '20261202_1300_attention_answer_actor';",
+        )
+        .unwrap();
+    drop(db);
+    let db = WorkDb::open(path).unwrap();
+    assert_eq!(db.attention_submission_actor(&group.id).unwrap(), "human");
+    assert_eq!(
+        db.list_attentions_for_group(&group.id).unwrap()[0].answer.as_deref(),
+        Some("Columns")
+    );
+    db.answer_attention_as_actor(&member.id, Some("Rows".into()), false, false, "engine")
+        .unwrap();
+    assert_eq!(db.attention_submission_actor(&group.id).unwrap(), "engine");
 }

@@ -182,6 +182,7 @@ pub(crate) fn attention_group_image(group: &AttentionGroup) -> ColumnImage {
     ColumnImage::from([
         ("actioned_at", group.actioned_at.clone()),
         ("dismissed_at", group.dismissed_at.clone()),
+        ("dismissed_reason", group.dismissed_reason.clone()),
         ("state", Some(group.state.clone())),
     ])
 }

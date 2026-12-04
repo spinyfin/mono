@@ -644,3 +644,148 @@ async fn engine_health_report_one_quota_notice_per_exhausted_driver() {
         "{quota:?}"
     );
 }
+
+#[tokio::test]
+async fn engine_health_notices_are_product_level_never_project_questions_and_expire_when_healthy() {
+    let (state, _dir) = test_server_state();
+    let active_product = state
+        .work_db
+        .create_product(
+            boss_protocol::CreateProductInput::builder()
+                .name("Active Product")
+                .build(),
+        )
+        .unwrap();
+    let archived_product = state
+        .work_db
+        .create_product(
+            boss_protocol::CreateProductInput::builder()
+                .name("Archived Product")
+                .build(),
+        )
+        .unwrap();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE products SET status = 'archived' WHERE id = ?1",
+            [&archived_product.id],
+        )
+        .unwrap();
+
+    // Create active, finished, and archived projects under the active product.
+    let mut projects = Vec::new();
+    for (name, status) in [
+        ("Active Project", "active"),
+        ("Finished Project", "done"),
+        ("Archived Project", "archived"),
+    ] {
+        let project = state
+            .work_db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(active_product.id.clone())
+                    .name(name)
+                    .no_design_task(true)
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE projects SET status = ?2 WHERE id = ?1",
+                rusqlite::params![project.id, status],
+            )
+            .unwrap();
+        projects.push(project);
+    }
+
+    // Trigger all three engine-health notices twice to verify idempotent
+    // deduplication (at most one notice per active product per kind).
+    for _ in 0..2 {
+        crate::app::server::startup_attentions::raise_coordinator_restart_ceiling_attention(&state).await;
+        crate::app::server::startup_attentions::raise_coordinator_restart_churn_attention(&state).await;
+        crate::app::server::startup_attentions::raise_tmux_preflight_attention(&state, "tmux missing").await;
+    }
+
+    // Never creates per-project `question` attention groups.
+    assert!(
+        state
+            .work_db
+            .list_attention_groups(&active_product.id, None, None, None, None)
+            .unwrap()
+            .is_empty(),
+        "engine-health notices must never become attention groups"
+    );
+    assert!(
+        state
+            .work_db
+            .list_attention_groups(&archived_product.id, None, None, None, None)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Never attaches notices to any project (active, finished, or archived) or
+    // to an archived product.
+    for project in &projects {
+        assert!(
+            state
+                .work_db
+                .list_attention_items_for_work_item(&project.id)
+                .unwrap()
+                .is_empty(),
+            "engine-health notice must never attach to project {}",
+            project.name
+        );
+    }
+    assert!(
+        state
+            .work_db
+            .list_attention_items_for_work_item(&archived_product.id)
+            .unwrap()
+            .is_empty(),
+        "archived product must not receive engine-health notices"
+    );
+
+    // Exactly one open product-level operational notice per kind on the active product.
+    let items = state
+        .work_db
+        .list_attention_items_for_work_item(&active_product.id)
+        .unwrap();
+    assert_eq!(items.len(), 3, "expected one notice per kind: {items:?}");
+    assert!(items.iter().all(|item| item.status == "open"));
+
+    // Observing a healthy coordinator clears both coordinator notices while
+    // leaving the tmux notice open.
+    crate::app::server::startup_attentions::clear_coordinator_restart_health_notices(&state).await;
+    let after_coord_healthy = state
+        .work_db
+        .list_attention_items_for_work_item(&active_product.id)
+        .unwrap();
+    let open_kinds: Vec<&str> = after_coord_healthy
+        .iter()
+        .filter(|i| i.status == "open")
+        .map(|i| i.kind.as_str())
+        .collect();
+    assert_eq!(
+        open_kinds,
+        vec![boss_engine_storage_values::attention_kinds::ENGINE_HEALTH_TMUX_ATTENTION_KIND]
+    );
+
+    // Observing healthy tmux expires the tmux notice too.
+    crate::app::server::startup_attentions::clear_tmux_preflight_health_notices(&state).await;
+    let after_tmux_healthy = state
+        .work_db
+        .list_attention_items_for_work_item(&active_product.id)
+        .unwrap();
+    assert!(
+        after_tmux_healthy
+            .iter()
+            .all(|i| i.status == "resolved" && i.resolved_at.is_some()),
+        "all notices must resolve once healthy: {after_tmux_healthy:?}"
+    );
+}

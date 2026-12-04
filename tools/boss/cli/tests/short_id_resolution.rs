@@ -758,3 +758,91 @@ async fn get_work_item_by_short_id_disambiguates_with_product() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attention_show_and_list_with_members_include_question_details() -> Result<()> {
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let product = create_product_with(
+        &mut client,
+        CreateProductInput::builder()
+            .name("Boss")
+            .repo_remote_url("git@example.com:boss.git")
+            .build(),
+    )
+    .await?;
+    let project = create_project(&mut client, &product.id, "Attentions CLI").await?;
+
+    let prompt = "Should we migrate in place?\n\nContext:\nExisting rows exist.\nRecommendation:\nI recommend Gradual because it is reversible.\nDetails:\nSee schema.";
+    let created = run_boss(
+        engine.socket_str(),
+        &[
+            "attention",
+            "create",
+            "--product",
+            &product.slug,
+            "--project",
+            &project.id,
+            "--group-key",
+            "cli-member-show-test",
+            "--kind",
+            "question",
+            "--question-type",
+            "multiple_choice",
+            "--prompt",
+            prompt,
+            "--choice",
+            "Gradual",
+            "--choice",
+            "All at once",
+        ],
+    )?;
+    let group_id = created["attention_group"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing attention_group.id: {created}"))?;
+
+    // `boss attention show <atg> --json` includes members with question text,
+    // options, recommendation, and status.
+    let shown = run_boss(engine.socket_str(), &["attention", "show", group_id])?;
+    assert_eq!(shown["attention_group"]["id"], group_id);
+    let members = shown["members"]
+        .as_array()
+        .ok_or_else(|| anyhow!("expected members array in show output: {shown}"))?;
+    assert_eq!(members.len(), 1, "{shown}");
+    assert_eq!(members[0]["question_text"], prompt);
+    assert_eq!(members[0]["options"], serde_json::json!(["Gradual", "All at once"]));
+    assert_eq!(
+        members[0]["recommendation"],
+        "I recommend Gradual because it is reversible."
+    );
+    assert_eq!(members[0]["status"], "open");
+
+    // `boss attention list --members --json` embeds each group's members.
+    let listed = run_boss(
+        engine.socket_str(),
+        &["attention", "list", "--product", &product.slug, "--members"],
+    )?;
+    let groups = listed["attention_groups"]
+        .as_array()
+        .ok_or_else(|| anyhow!("expected attention_groups array: {listed}"))?;
+    let entry = groups
+        .iter()
+        .find(|g| g["id"] == group_id)
+        .ok_or_else(|| anyhow!("missing created group in list --members: {listed}"))?;
+    let list_members = entry["members"]
+        .as_array()
+        .ok_or_else(|| anyhow!("expected members array on group in list --members: {entry}"))?;
+    assert_eq!(list_members.len(), 1);
+    assert_eq!(list_members[0]["question_text"], prompt);
+    assert_eq!(
+        list_members[0]["options"],
+        serde_json::json!(["Gradual", "All at once"])
+    );
+    assert_eq!(
+        list_members[0]["recommendation"],
+        "I recommend Gradual because it is reversible."
+    );
+    assert_eq!(list_members[0]["status"], "open");
+
+    Ok(())
+}

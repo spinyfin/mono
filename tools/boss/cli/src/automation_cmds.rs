@@ -768,20 +768,33 @@ pub(crate) async fn resolve_attention_group(
     selector: &str,
     product: Option<&Product>,
 ) -> Result<AttentionGroup, CliError> {
+    let (group, _members) = resolve_attention_group_with_members(client, selector, product).await?;
+    Ok(group)
+}
+
+pub(crate) async fn resolve_attention_group_with_members(
+    client: &mut BossClient,
+    selector: &str,
+    product: Option<&Product>,
+) -> Result<(AttentionGroup, Vec<Attention>), CliError> {
     match parse_attention_group_selector(selector)? {
-        AttentionGroupSelector::PrimaryId(id) => get_attention_group(client, &id).await,
+        AttentionGroupSelector::PrimaryId(id) => get_attention_group_with_members(client, &id).await,
         AttentionGroupSelector::ShortId(n) => {
             let product = product.ok_or_else(|| {
                 CliError::usage("A<n> selectors require --product to identify the attention group namespace")
             })?;
-            let groups = list_attention_groups(client, &product.id, None, None, None, None).await?;
-            groups.into_iter().find(|g| g.short_id == Some(n)).ok_or_else(|| {
+            let (groups, members) =
+                list_attention_groups_with_members(client, &product.id, None, None, None, None).await?;
+            let group = groups.into_iter().find(|g| g.short_id == Some(n)).ok_or_else(|| {
                 CliError::not_found(format!(
                     "no active attention group A{n} found in product '{}' \
                          (use the atg_… id to reference actioned or dismissed groups)",
                     product.slug
                 ))
-            })
+            })?;
+            let mut group_members: Vec<Attention> = members.into_iter().filter(|m| m.group_id == group.id).collect();
+            group_members.sort_by_key(|m| (m.ordinal, m.id.clone()));
+            Ok((group, group_members))
         }
     }
 }
@@ -798,6 +811,19 @@ pub(crate) async fn list_attention_groups(
     kind: Option<String>,
     state: Option<String>,
 ) -> Result<Vec<AttentionGroup>, CliError> {
+    let (groups, _members) =
+        list_attention_groups_with_members(client, product_id, project_id, task_id, kind, state).await?;
+    Ok(groups)
+}
+
+pub(crate) async fn list_attention_groups_with_members(
+    client: &mut BossClient,
+    product_id: &str,
+    project_id: Option<String>,
+    task_id: Option<String>,
+    kind: Option<String>,
+    state: Option<String>,
+) -> Result<(Vec<AttentionGroup>, Vec<Attention>), CliError> {
     rpc_call!(
         client,
         FrontendRequest::ListAttentionGroups {
@@ -808,16 +834,19 @@ pub(crate) async fn list_attention_groups(
             state,
         },
         "attention list",
-        FrontendEvent::AttentionGroupsList { groups, .. } => groups,
+        FrontendEvent::AttentionGroupsList { groups, members, .. } => (groups, members),
     )
 }
 
-pub(crate) async fn get_attention_group(client: &mut BossClient, id: &str) -> Result<AttentionGroup, CliError> {
+pub(crate) async fn get_attention_group_with_members(
+    client: &mut BossClient,
+    id: &str,
+) -> Result<(AttentionGroup, Vec<Attention>), CliError> {
     rpc_call!(
         client,
         FrontendRequest::GetAttentionGroup { id: id.to_owned() },
         "attention show",
-        FrontendEvent::AttentionGroupResult { group, .. } => group,
+        FrontendEvent::AttentionGroupResult { group, members } => (group, members),
     )
 }
 
@@ -912,6 +941,98 @@ pub(crate) fn print_attention_groups_table(groups: &[AttentionGroup]) {
     print_table(table);
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct AttentionMemberView<'a> {
+    #[serde(flatten)]
+    pub(crate) attention: &'a Attention,
+    pub(crate) status: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) question_text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) options: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) recommendation: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct AttentionGroupWithMembersView<'a> {
+    #[serde(flatten)]
+    group: &'a AttentionGroup,
+    members: Vec<AttentionMemberView<'a>>,
+}
+
+pub(crate) fn parse_attention_member_options(member: &Attention) -> Option<Vec<String>> {
+    if let Some(raw) = member
+        .choice_options
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(choices) = serde_json::from_str::<Vec<String>>(raw)
+            && !choices.is_empty()
+        {
+            return Some(choices);
+        }
+        if let Ok(labels) = serde_json::from_str::<boss_protocol::AnswerOptionLabels>(raw) {
+            return Some(vec![labels.yes, labels.no]);
+        }
+        if let Ok(obj) = serde_json::from_str::<serde_json::Value>(raw)
+            && let Some(choices) = obj.get("choices").and_then(|v| v.as_array())
+        {
+            let parsed: Vec<String> = choices.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+            if !parsed.is_empty() {
+                return Some(parsed);
+            }
+        }
+    }
+    if member.question_type.as_deref() == Some("yes_no") {
+        return Some(vec!["Yes".to_owned(), "No".to_owned()]);
+    }
+    None
+}
+
+pub(crate) fn extract_attention_member_recommendation(member: &Attention) -> Option<String> {
+    let text = member.prompt_text.as_deref()?;
+    let mut in_recommendation = false;
+    let mut collected: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !in_recommendation {
+            if trimmed == "Recommendation:" {
+                in_recommendation = true;
+            } else if let Some(rest) = trimmed.strip_prefix("Recommendation:") {
+                in_recommendation = true;
+                let rest = rest.trim();
+                if !rest.is_empty() {
+                    collected.push(rest);
+                }
+            }
+            continue;
+        }
+        if matches!(
+            trimmed,
+            "Details:" | "Context:" | "Yes:" | "No:" | "Split:" | "Bypass limit:"
+        ) || trimmed.starts_with("Prerequisite:")
+            || trimmed.starts_with("Existing prerequisite:")
+        {
+            break;
+        }
+        collected.push(line.trim_end());
+    }
+    let body = collected.join("\n").trim().to_owned();
+    (!body.is_empty()).then_some(body)
+}
+
+pub(crate) fn attention_member_view(member: &Attention) -> AttentionMemberView<'_> {
+    AttentionMemberView {
+        attention: member,
+        status: member.answer_state.as_str(),
+        question_text: member.prompt_text.as_deref(),
+        options: parse_attention_member_options(member),
+        recommendation: extract_attention_member_recommendation(member),
+    }
+}
+
 pub(crate) fn print_attention_group_details(label: &str, g: &AttentionGroup) {
     println!("{label}: {}", g.id);
     if let Some(n) = g.short_id {
@@ -945,6 +1066,56 @@ pub(crate) fn print_attention_group_details(label: &str, g: &AttentionGroup) {
     if let Some(ref t) = g.dismissed_at {
         println!("  Dismissed : {t}");
     }
+    if let Some(ref reason) = g.dismissed_reason {
+        println!("  Reason    : {reason}");
+    }
+}
+
+pub(crate) fn print_attention_members(members: &[Attention]) {
+    if members.is_empty() {
+        println!("  Members   : (none)");
+        return;
+    }
+    println!("  Members ({}):", members.len());
+    for m in members {
+        let view = attention_member_view(m);
+        let qtype = m
+            .question_type
+            .as_deref()
+            .map(|t| format!(" [{t}]"))
+            .unwrap_or_default();
+        println!("    #{} {} ({}){qtype}", m.ordinal, m.id, view.status);
+        if let Some(anchor) = m.source_anchor.as_deref().filter(|s| !s.is_empty()) {
+            println!("      Section       : {anchor}");
+        }
+        if let Some(question) = view.question_text.filter(|s| !s.is_empty()) {
+            let mut lines = question.lines();
+            if let Some(first) = lines.next() {
+                println!("      Question      : {first}");
+                for line in lines {
+                    println!("                      {line}");
+                }
+            }
+        }
+        if let Some(ref opts) = view.options {
+            println!("      Options       : {}", opts.join(" | "));
+        }
+        if let Some(ref rec) = view.recommendation {
+            println!("      Recommendation: {rec}");
+        }
+        if let Some(answer) = m.answer.as_deref().filter(|s| !s.is_empty()) {
+            println!("      Answer        : {answer}");
+        }
+        if let Some(name) = m.proposed_name.as_deref().filter(|s| !s.is_empty()) {
+            println!("      Proposed      : {name}");
+        }
+        if let Some(desc) = m.proposed_description.as_deref().filter(|s| !s.is_empty()) {
+            println!("      Description   : {desc}");
+        }
+        if let Some(rationale) = m.rationale.as_deref().filter(|s| !s.is_empty()) {
+            println!("      Rationale     : {rationale}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -966,23 +1137,81 @@ pub(crate) async fn run_attention_command(command: AttentionCommand, ctx: &RunCo
             } else {
                 None
             };
-            let groups =
-                list_attention_groups(&mut client, &product.id, project_id, task_id, args.kind, args.state).await?;
-            print_entity(ctx, &serde_json::json!({ "attention_groups": groups }), || {
-                if groups.is_empty() {
-                    println!("No attention groups found for product '{}'.", product.slug);
-                } else {
-                    print_attention_groups_table(&groups);
+            let (groups, all_members) = list_attention_groups_with_members(
+                &mut client,
+                &product.id,
+                project_id,
+                task_id,
+                args.kind,
+                args.state,
+            )
+            .await?;
+            if args.members {
+                let mut members_by_group: HashMap<&str, Vec<&Attention>> = HashMap::new();
+                for member in &all_members {
+                    members_by_group
+                        .entry(member.group_id.as_str())
+                        .or_default()
+                        .push(member);
                 }
-            })
+                for list in members_by_group.values_mut() {
+                    list.sort_by_key(|m| (m.ordinal, m.id.as_str()));
+                }
+                let groups_with_members: Vec<AttentionGroupWithMembersView<'_>> = groups
+                    .iter()
+                    .map(|g| {
+                        let members = members_by_group
+                            .get(g.id.as_str())
+                            .map(|ms| ms.iter().map(|m| attention_member_view(m)).collect())
+                            .unwrap_or_default();
+                        AttentionGroupWithMembersView { group: g, members }
+                    })
+                    .collect();
+                print_entity(
+                    ctx,
+                    &serde_json::json!({ "attention_groups": groups_with_members }),
+                    || {
+                        if groups.is_empty() {
+                            println!("No attention groups found for product '{}'.", product.slug);
+                        } else {
+                            for (idx, g) in groups.iter().enumerate() {
+                                if idx > 0 {
+                                    println!();
+                                }
+                                print_attention_group_details("Attention group", g);
+                                let group_members: Vec<Attention> = members_by_group
+                                    .get(g.id.as_str())
+                                    .map(|ms| ms.iter().map(|m| (*m).clone()).collect())
+                                    .unwrap_or_default();
+                                print_attention_members(&group_members);
+                            }
+                        }
+                    },
+                )
+            } else {
+                print_entity(ctx, &serde_json::json!({ "attention_groups": groups }), || {
+                    if groups.is_empty() {
+                        println!("No attention groups found for product '{}'.", product.slug);
+                    } else {
+                        print_attention_groups_table(&groups);
+                    }
+                })
+            }
         }
 
         AttentionCommand::Show(args) => {
             let product = resolve_optional_product(&mut client, args.product, ctx).await?;
-            let group = resolve_attention_group(&mut client, &args.selector, product.as_ref()).await?;
-            print_entity(ctx, &serde_json::json!({ "attention_group": group }), || {
-                print_attention_group_details("Attention group", &group);
-            })
+            let (group, members) =
+                resolve_attention_group_with_members(&mut client, &args.selector, product.as_ref()).await?;
+            let member_views: Vec<AttentionMemberView<'_>> = members.iter().map(attention_member_view).collect();
+            print_entity(
+                ctx,
+                &serde_json::json!({ "attention_group": group, "members": member_views }),
+                || {
+                    print_attention_group_details("Attention group", &group);
+                    print_attention_members(&members);
+                },
+            )
         }
 
         AttentionCommand::Create(args) => {
@@ -1157,5 +1386,61 @@ pub(crate) async fn run_attention_command(command: AttentionCommand, ctx: &RunCo
                 },
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod attention_member_view_tests {
+    use super::*;
+
+    fn sample_member(question_type: &str, prompt: &str, choice_options: Option<&str>) -> Attention {
+        Attention::builder()
+            .id("atn_test")
+            .group_id("atg_test")
+            .ordinal(1)
+            .answer_state("open")
+            .created_at("2026-12-01T00:00:00Z")
+            .question_type(question_type)
+            .prompt_text(prompt)
+            .maybe_choice_options(choice_options.map(str::to_owned))
+            .build()
+    }
+
+    #[test]
+    fn member_view_extracts_question_options_recommendation_and_status() {
+        let prompt = "Question from Migrate store\n\n\
+            Which rollout should the migration use?\n\n\
+            Context:\nTwo rollout modes exist.\n\
+            Recommendation:\nI recommend Gradual because it limits blast radius.\n\
+            Details:\nInternal migration notes.";
+        let member = sample_member("multiple_choice", prompt, Some(r#"["Gradual","All at once"]"#));
+        let json = serde_json::to_value(attention_member_view(&member)).unwrap();
+        assert_eq!(json["status"], "open");
+        assert_eq!(json["answer_state"], "open");
+        assert_eq!(json["question_text"], prompt);
+        assert_eq!(json["options"], serde_json::json!(["Gradual", "All at once"]));
+        assert_eq!(
+            json["recommendation"],
+            "I recommend Gradual because it limits blast radius."
+        );
+    }
+
+    #[test]
+    fn member_view_parses_yes_no_default_and_labelled_options() {
+        let plain = sample_member("yes_no", "Ship now?", None);
+        assert_eq!(
+            parse_attention_member_options(&plain),
+            Some(vec!["Yes".to_owned(), "No".to_owned()])
+        );
+
+        let labelled = sample_member(
+            "yes_no",
+            "Split this PR?",
+            Some(r#"{"yes":"Split","no":"Bypass limit"}"#),
+        );
+        assert_eq!(
+            parse_attention_member_options(&labelled),
+            Some(vec!["Split".to_owned(), "Bypass limit".to_owned()])
+        );
     }
 }

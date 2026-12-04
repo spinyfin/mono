@@ -65,6 +65,16 @@ impl TmuxPreflight {
     }
 }
 
+/// True when an installed tmux `-V` output is the same classification
+/// startup preflight treats as dispatch-ready (`Ready` or `ReadyUnknown`).
+/// A parseable version below the floor stays `Unavailable` and must not
+/// clear the product-level tmux health notice.
+pub fn installed_version_is_dispatch_ready(output: &str) -> bool {
+    classify_output(PathBuf::from("tmux"), output)
+        .unavailable_reason()
+        .is_none()
+}
+
 fn classify_output(program: PathBuf, output: &str) -> TmuxPreflight {
     match TmuxVersion::parse(output) {
         Ok(version) => classify(program, Ok(version)),
@@ -158,6 +168,15 @@ mod tests {
             classify(PathBuf::from("/usr/local/bin/tmux"), Ok(MINIMUM_VERSION)),
             TmuxPreflight::Ready { .. }
         ));
+    }
+
+    #[test]
+    fn dispatch_ready_matches_preflight_classification() {
+        assert!(installed_version_is_dispatch_ready("tmux 3.2"));
+        assert!(installed_version_is_dispatch_ready("tmux 3.8"));
+        assert!(installed_version_is_dispatch_ready("tmux master"));
+        assert!(!installed_version_is_dispatch_ready("tmux 3.1"));
+        assert!(!installed_version_is_dispatch_ready("tmux 2.9"));
     }
 
     #[test]

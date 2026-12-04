@@ -262,6 +262,12 @@ impl WorkDb {
             comments::reconcile_comments_for_task(&tx, &revision_id, comments, &now)?;
             resolve_attention_kind_in_tx(&tx, &revision_id, WORKSPACE_POSITIONING_REFUSED)?;
             resolve_attention_kind_in_tx(&tx, &revision_id, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
+            attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+                &tx,
+                &revision_id,
+                attentions::lifecycle::REASON_SOURCE_TASK_DONE,
+                &now,
+            )?;
             cascade_dependents_after_prereq_status_change(&mut pending, &tx, &revision_id, "done", &now)?;
             settled.push(revision_id);
         }
@@ -559,6 +565,38 @@ mod tests {
             db.settle_orphaned_revisions_after_pr_close(&root.id, PR, PrClose::ClosedUnmerged)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn settling_orphaned_revisions_dismisses_their_question_groups() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let root = create_test_chore_manual(&db, product.id, "owner of the merged PR");
+        set_task(&db, &root.id, "archived", Some(PR));
+        let findings = revision(&db, "task_rev_questions", &root.id, "in_review", None);
+        let (_a, group) = db
+            .create_attention(
+                CreateAttentionInput::builder()
+                    .kind("question")
+                    .group_key(format!("worker_question|{findings}"))
+                    .association_task_id(&findings)
+                    .source_task_id(&findings)
+                    .source_kind("task_transcript")
+                    .question_type("yes_no")
+                    .prompt_text("Still open on the orphaned revision?")
+                    .build(),
+            )
+            .unwrap();
+
+        db.settle_orphaned_revisions_after_pr_close(&root.id, PR, PrClose::Merged)
+            .unwrap();
+
+        let closed = db.get_attention_group(&group.id).unwrap();
+        assert_eq!(closed.state, "dismissed");
+        assert_eq!(
+            closed.dismissed_reason.as_deref(),
+            Some(crate::attentions::lifecycle::REASON_SOURCE_TASK_DONE)
         );
     }
 

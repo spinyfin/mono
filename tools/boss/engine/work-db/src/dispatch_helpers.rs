@@ -277,15 +277,33 @@ pub(crate) fn clear_positioning_hold_in_tx(conn: &Connection, work_item_id: &str
 /// opens a second connection). Returns the number of rows resolved; a
 /// no-op (`0`) when none were open is expected and not an error.
 pub fn resolve_attention_kind_in_tx(conn: &Connection, work_item_id: &str, kind: &str) -> Result<usize> {
+    resolve_work_attention_kind_in_tx(conn, Some(work_item_id), kind)
+}
+
+/// Resolve open `work_attention_items` of `kind`. When `work_item_id` is
+/// `Some`, only that work item's rows are resolved; when `None`, every
+/// work-item-scoped open row of `kind` is resolved (product-level engine-
+/// health notices).
+pub fn resolve_work_attention_kind_in_tx(conn: &Connection, work_item_id: Option<&str>, kind: &str) -> Result<usize> {
     let now = now_string();
-    let rows = conn.execute(
-        "UPDATE work_attention_items
-         SET status = 'resolved', resolved_at = ?1
-         WHERE work_item_id = ?2
-           AND kind = ?3
-           AND status = 'open'",
-        params![now, work_item_id, kind],
-    )?;
+    let rows = match work_item_id {
+        Some(id) => conn.execute(
+            "UPDATE work_attention_items
+             SET status = 'resolved', resolved_at = ?1
+             WHERE work_item_id = ?2
+               AND kind = ?3
+               AND status = 'open'",
+            params![now, id, kind],
+        )?,
+        None => conn.execute(
+            "UPDATE work_attention_items
+             SET status = 'resolved', resolved_at = ?1
+             WHERE work_item_id IS NOT NULL
+               AND kind = ?2
+               AND status = 'open'",
+            params![now, kind],
+        )?,
+    };
     Ok(rows)
 }
 
@@ -2041,6 +2059,11 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
         // retains the explanation, while the new attempt starts without a stale
         // failure blocker. Automatic reconciliation cannot reach this clear.
         super::pr_flow::withdraw_questions(conn, &work_item_id, "restarted_without_answer")?;
+        super::attentions::lifecycle::withdraw_open_worker_question_groups_for_task_in_tx(
+            conn,
+            &work_item_id,
+            "restarted_without_answer",
+        )?;
         let _ = clear_positioning_hold_in_tx(conn, &work_item_id, actor)?;
         crate::task_status_audit::execute(
             conn,

@@ -1458,6 +1458,14 @@ mod floor_tests {
             super::super::schema_gatekeeper_guard::MIGRATION_ID,
             Box::new(|c| super::super::schema_gatekeeper_guard::migrate(c).unwrap()),
         ));
+        steps.push((
+            super::super::attentions::lifecycle::MIGRATION_ID,
+            Box::new(|c| super::super::attentions::lifecycle::migrate(c).unwrap()),
+        ));
+        steps.push((
+            super::super::attentions::ANSWER_ACTOR_MIGRATION_ID,
+            Box::new(|c| super::super::attentions::migrate_answer_actor(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

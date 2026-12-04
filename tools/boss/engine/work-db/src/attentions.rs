@@ -17,6 +17,7 @@
 //! `generation` and starts a fresh group — this is what keeps "one group ⇒
 //! one revision" true across iteration.
 
+pub(crate) mod lifecycle;
 pub(super) mod reads;
 pub(super) mod worker_questions;
 
@@ -30,7 +31,7 @@ const GROUP_COLS: &str = "id, product_id, short_id, kind, \
      association_project_id, association_task_id, source_kind, source_task_id, \
      source_run_id, source_doc_path, source_doc_repo_remote_url, source_doc_branch, \
      grouping_key, generation, state, produced_artifact_kind, produced_artifact_ref, \
-     created_at, actioned_at, dismissed_at";
+     created_at, actioned_at, dismissed_at, dismissed_reason";
 
 /// Canonical column order for `attentions` SELECTs. Must stay in lockstep
 /// with [`map_attention`].
@@ -51,7 +52,6 @@ fn group_is_terminal(state: &str) -> bool {
 /// these, and keeps unrelated failures (storage, member not found) as the
 /// raw message. Rewording a `bail!` below must keep the matching substring.
 const TERMINAL_GROUP_REFUSAL_MARKER: &str = "(terminal)";
-const ACTIONED_GROUP_IS_TERMINAL: &str = "an actioned group is terminal";
 const DISMISSED_GROUP_CANNOT_BE_ACTIONED: &str = "a dismissed group cannot be actioned";
 
 /// Stable content key used by [`WorkDb::reconcile_attentions`] for
@@ -361,28 +361,47 @@ fn insert_member(conn: &Connection, group_id: &str, ordinal: i64, input: &Create
 }
 
 /// Recompute and persist a non-terminal group's `state` from its members:
-/// `open` while every member is untouched, `partially_answered` once any
-/// member has reached a terminal answer-state. Terminal groups
-/// (`actioned`/`dismissed`) are left untouched — only an explicit action /
-/// dismissal moves a group into or out of those.
-fn recompute_group_state(conn: &Connection, group_id: &str) -> Result<()> {
+/// - `open` while every member is untouched (or there are no members yet),
+/// - `dismissed` once [`lifecycle::members_auto_dismiss_group`] is true
+///   (zero `open` and zero `answered` members, and not purely `skipped`),
+/// - `partially_answered` once any member has been touched while either open
+///   members remain or answered/skipped members await [`WorkDb::action_attention_group`].
+///
+/// Fully answered groups stage as `partially_answered` until automatic
+/// submission consumes the answers and terminals the group as `actioned`. Terminal groups
+/// (`actioned`/`dismissed`) are left untouched.
+fn recompute_group_state(conn: &Connection, group_id: &str, dismiss_reason: Option<&str>, actor: &str) -> Result<()> {
     let state: String = conn.query_row("SELECT state FROM attention_groups WHERE id = ?1", [group_id], |row| {
         row.get(0)
     })?;
     if group_is_terminal(&state) {
         return Ok(());
     }
-    let touched: bool = conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM attentions WHERE group_id = ?1 AND answer_state <> 'open'
-         )",
-        [group_id],
-        |row| row.get(0),
-    )?;
-    let new_state = if touched { "partially_answered" } else { "open" };
+    let members = members_in_tx(conn, group_id)?;
+    if members.is_empty() {
+        conn.execute("UPDATE attention_groups SET state = 'open' WHERE id = ?1", [group_id])?;
+        return Ok(());
+    }
+    let open_count = members.iter().filter(|m| m.answer_state == "open").count();
+
+    if open_count == members.len() {
+        conn.execute("UPDATE attention_groups SET state = 'open' WHERE id = ?1", [group_id])?;
+        return Ok(());
+    }
+
+    if lifecycle::members_auto_dismiss_group(&members) {
+        let now = now_string();
+        let reason = dismiss_reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| lifecycle::resolved_members_reason(&members));
+        lifecycle::dismiss_group_as_actor_in_tx(conn, group_id, reason, &now, actor)?;
+        return Ok(());
+    }
+
     conn.execute(
-        "UPDATE attention_groups SET state = ?2 WHERE id = ?1",
-        params![group_id, new_state],
+        "UPDATE attention_groups SET state = 'partially_answered' WHERE id = ?1",
+        [group_id],
     )?;
     Ok(())
 }
@@ -428,8 +447,81 @@ pub(crate) fn create_attention_in_tx(
     Ok((attention, group))
 }
 
+pub(super) const ANSWER_ACTOR_MIGRATION_ID: &str = "20261202_1300_attention_answer_actor";
+
+pub(super) fn migrate_answer_actor(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "attentions", "answer_actor")? {
+        conn.execute_batch("ALTER TABLE attentions ADD COLUMN answer_actor TEXT NOT NULL DEFAULT 'human'")?;
+    }
+    Ok(())
+}
+
+struct SubmissionPrSnapshot(Option<(String, std::result::Result<crate::PrOpenState, String>)>);
+
+impl PrStateChecker for SubmissionPrSnapshot {
+    fn check(&self, url: &str) -> Result<crate::PrOpenState> {
+        match &self.0 {
+            Some((observed_url, result)) if observed_url == url => result.clone().map_err(anyhow::Error::msg),
+            _ => bail!("question source PR changed before submission; retry"),
+        }
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Submit durable question answers left by a restart or a transient failure.
+    /// Each action rechecks terminal state inside its transaction, so concurrent
+    /// submission cannot produce duplicate work. Failures retain the answers.
+    pub fn submit_resolved_question_groups(
+        &self,
+        checker: &dyn PrStateChecker,
+    ) -> Result<Vec<Result<ActionedAttentionGroup>>> {
+        Ok(self
+            .resolved_question_group_ids()?
+            .into_iter()
+            .map(|id| {
+                let actor = self.attention_submission_actor(&id)?;
+                self.action_attention_group_as_actor_with_provenance(
+                    &id,
+                    false,
+                    &Default::default(),
+                    checker,
+                    &actor,
+                    Some("recovery:attention_answers"),
+                )
+            })
+            .collect())
+    }
+
+    /// Read candidates without acquiring a database write lock.
+    pub fn resolved_question_group_ids(&self) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT g.id FROM attention_groups g
+             WHERE g.kind = 'question' AND g.state IN ('open', 'partially_answered')
+             AND EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'answered')
+             AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'open')",
+        )?;
+        collect_rows(stmt.query_map([], |row| row.get(0))?)
+    }
+
+    /// Recovery may exercise owner authority only when every answer came from the owner.
+    pub fn attention_submission_actor(&self, id: &str) -> Result<String> {
+        let conn = self.connect()?;
+        let non_owner: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attentions WHERE group_id = ?1
+             AND answer_state = 'answered' AND answer_actor != 'human')",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(if non_owner {
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE
+        } else {
+            LAST_STATUS_ACTOR_HUMAN
+        }
+        .into())
+    }
+
     /// Create a new attention member, reconciling (or creating) its owning
     /// group. Returns the member plus its group so the caller can push an
     /// [`boss_protocol::FrontendEvent::AttentionCreated`].
@@ -526,7 +618,7 @@ impl WorkDb {
             created.push(insert_member(&tx, &group.id, ordinal, input)?);
         }
 
-        recompute_group_state(&tx, &group.id)?;
+        recompute_group_state(&tx, &group.id, None, boss_protocol::LAST_STATUS_ACTOR_ENGINE)?;
         let group = query_attention_group(&tx, &group.id)?
             .with_context(|| format!("missing attention group after reconcile: {}", group.id))?;
         tx.commit()?;
@@ -580,6 +672,18 @@ impl WorkDb {
         skip: bool,
         dismiss: bool,
     ) -> Result<AttentionGroup> {
+        self.answer_attention_as_actor(id, answer, skip, dismiss, LAST_STATUS_ACTOR_HUMAN)
+    }
+
+    /// Persist the caller's authority with the answer for restart recovery.
+    pub fn answer_attention_as_actor(
+        &self,
+        id: &str,
+        answer: Option<String>,
+        skip: bool,
+        dismiss: bool,
+        actor: &str,
+    ) -> Result<AttentionGroup> {
         let new_state = if dismiss {
             "dismissed"
         } else if skip {
@@ -593,12 +697,26 @@ impl WorkDb {
         } else {
             None
         };
-        self.set_member_answer_state(id, new_state, answer, LAST_STATUS_ACTOR_HUMAN)
+        self.set_member_answer_state(id, new_state, answer, actor, None)
+    }
+
+    /// Mark one attention member (`atn_…`) as `withdrawn` and recompute its
+    /// group's state (closing the group once every member is withdrawn or
+    /// dismissed).
+    pub fn withdraw_attention(&self, id: &str, reason: Option<String>) -> Result<AttentionGroup> {
+        self.set_member_answer_state(
+            id,
+            "withdrawn",
+            None,
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            reason.as_deref(),
+        )
     }
 
     /// Dismiss without producing anything. `atg_…` / `A<n>` dismisses the
-    /// whole group (terminal); `atn_…` dismisses a single member. `reason`
-    /// has no column in the store and is accepted only for wire/CLI parity.
+    /// whole group (terminal) and persists `reason` in `dismissed_reason`;
+    /// `atn_…` dismisses a single member (and closes the group with `reason`
+    /// if that was the last open member).
     pub fn dismiss_attention(&self, id: &str, reason: Option<String>) -> Result<AttentionGroup> {
         self.dismiss_attention_as_actor(id, reason, LAST_STATUS_ACTOR_HUMAN)
     }
@@ -612,9 +730,10 @@ impl WorkDb {
     /// Both the group path and the `atn_…` member path (via
     /// [`Self::set_member_answer_state`], journalled under
     /// [`boss_protocol::BOOTHBY_TARGET_ATTENTION_ITEM`]) are audited.
-    pub fn dismiss_attention_as_actor(&self, id: &str, _reason: Option<String>, actor: &str) -> Result<AttentionGroup> {
+    pub fn dismiss_attention_as_actor(&self, id: &str, reason: Option<String>, actor: &str) -> Result<AttentionGroup> {
+        let normalized_reason = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
         if id.starts_with("atn_") {
-            return self.set_member_answer_state(id, "dismissed", None, actor);
+            return self.set_member_answer_state(id, "dismissed", None, actor, normalized_reason);
         }
 
         let mut conn = self.connect()?;
@@ -639,11 +758,20 @@ impl WorkDb {
         // followup" outcome) would otherwise sit `proposed` forever. Stamp
         // them `rejected` here instead.
         let members = members_in_tx(&tx, &group.id)?;
-        mark_followup_group_proposals_rejected_in_tx(&tx, &group.id, &members)?;
+        mark_followup_group_proposals_rejected_in_tx(
+            &tx,
+            &members,
+            boss_protocol::ProposalDecider::Human,
+            &format!("human dismissed attention group {} without actioning", group.id),
+        )?;
         let now = now_string();
         tx.execute(
-            "UPDATE attention_groups SET state = 'dismissed', dismissed_at = ?2 WHERE id = ?1",
-            params![group.id, now],
+            "UPDATE attention_groups
+                SET state = 'dismissed',
+                    dismissed_at = ?2,
+                    dismissed_reason = COALESCE(?3, dismissed_reason)
+              WHERE id = ?1",
+            params![group.id, now, normalized_reason],
         )?;
         let group = query_attention_group(&tx, &group.id)?
             .with_context(|| format!("missing attention group after dismiss: {}", group.id))?;
@@ -656,16 +784,17 @@ impl WorkDb {
     }
 
     /// Shared member-state transition for `answer_attention` /
-    /// `dismiss_attention`. Refuses to mutate a member whose group is
-    /// terminal, then recomputes and returns the group. Audits the member
-    /// mutation in-transaction when `actor` is Boothby (inert otherwise) —
-    /// see [`boothby::capture_attention_member_update`].
+    /// `dismiss_attention` / `withdraw_attention`. Refuses to mutate a member
+    /// whose group is terminal, then recomputes and returns the group. Audits
+    /// the member mutation in-transaction when `actor` is Boothby (inert
+    /// otherwise) — see [`boothby::capture_attention_member_update`].
     fn set_member_answer_state(
         &self,
         member_id: &str,
         new_state: &str,
         answer: Option<String>,
         actor: &str,
+        reason: Option<&str>,
     ) -> Result<AttentionGroup> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -715,16 +844,16 @@ impl WorkDb {
         let now = answered_at.clone().unwrap_or_else(now_string);
         tx.execute(
             "UPDATE attentions
-                SET answer_state = ?2, answer = ?3, answered_at = ?4
+                SET answer_state = ?2, answer = ?3, answered_at = ?4, answer_actor = ?5
               WHERE id = ?1",
-            params![member_id, new_state, answer, answered_at],
+            params![member_id, new_state, answer, answered_at, actor],
         )?;
         let after = query_attention(&tx, member_id)
             .require("attention", member_id)
             .with_context(|| format!("missing attention after update: {member_id}"))?;
         // Audit inside `tx`. Inert unless `actor` is Boothby.
         boothby::capture_attention_member_update(&tx, self, actor, &before, &after, &now)?;
-        recompute_group_state(&tx, &group.id)?;
+        recompute_group_state(&tx, &group.id, reason, actor)?;
         let group = query_attention_group(&tx, &group.id)?
             .with_context(|| format!("missing attention group after update: {}", group.id))?;
         tx.commit()?;
@@ -765,16 +894,12 @@ fn members_in_tx(conn: &Connection, group_id: &str) -> Result<Vec<Attention>> {
 /// non-followup group is inert for the same reason.
 fn mark_followup_group_proposals_rejected_in_tx(
     conn: &Connection,
-    group_id: &str,
     members: &[Attention],
+    decided_by: boss_protocol::ProposalDecider,
+    decision_reason: &str,
 ) -> Result<()> {
     for m in members {
-        mark_followup_proposal_decided_in_tx(
-            conn,
-            m.source_proposal_id.as_deref(),
-            None,
-            &format!("human dismissed attention group {group_id} without actioning"),
-        )?;
+        mark_followup_proposal_decided_in_tx(conn, m.source_proposal_id.as_deref(), None, decision_reason, decided_by)?;
     }
     Ok(())
 }
@@ -1357,6 +1482,7 @@ fn action_followup_group(
             m.source_proposal_id.as_deref(),
             Some(created.id.as_str()),
             &decision_reason,
+            boss_protocol::ProposalDecider::Human,
         )?;
         created_ids.push(created.id);
     }
@@ -1379,6 +1505,7 @@ fn action_followup_group(
                 },
                 group.id
             ),
+            boss_protocol::ProposalDecider::Human,
         )?;
     }
 
@@ -1452,16 +1579,47 @@ impl WorkDb {
         actor: &str,
         provenance: Option<&str>,
     ) -> Result<ActionedAttentionGroup> {
+        // Probe outside the write transaction. The transaction still rechecks the
+        // group and chain; a changed PR URL requires a fresh submission.
+        let question_submission;
+        let probe_url = {
+            let conn = self.connect()?;
+            let group = resolve_group(&conn, id).require("attention group", id)?;
+            question_submission = group.kind == "question";
+            if question_submission && !group_is_terminal(&group.state) {
+                group
+                    .source_task_id
+                    .as_deref()
+                    .and_then(|source| crate::chain_helpers::chain_root(&conn, source).ok())
+                    .and_then(|root| query_task(&conn, &root).ok().flatten())
+                    .filter(|task| task.status != TaskStatus::Done)
+                    .and_then(|task| task.pr_url)
+            } else {
+                None
+            }
+        };
+        let snapshot = probe_url.map(|url| {
+            let result = pr_checker.check(&url).map_err(|error| error.to_string());
+            (url, result)
+        });
+        let snapshot_checker = SubmissionPrSnapshot(snapshot);
+        let pr_checker: &dyn PrStateChecker = if question_submission {
+            &snapshot_checker
+        } else {
+            pr_checker
+        };
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let group = resolve_group(&tx, id).require("attention group", id)?;
         match group.state.as_str() {
-            "actioned" => bail!(
-                "attention group {} is already actioned; {}",
-                group.id,
-                ACTIONED_GROUP_IS_TERMINAL
-            ),
+            "actioned" => {
+                tx.commit()?;
+                return Ok(ActionedAttentionGroup {
+                    group,
+                    produced_work_item_ids: vec![],
+                });
+            }
             "dismissed" => bail!(
                 "attention group {} is dismissed; {}",
                 group.id,
@@ -1498,9 +1656,14 @@ impl WorkDb {
         // followup groups where all members are rejected.
         if group.kind == "question" && members.iter().all(|m| m.answer_state != "answered") {
             let now = now_string();
+            let reason = lifecycle::resolved_members_reason(&members);
             tx.execute(
-                "UPDATE attention_groups SET state = 'dismissed', dismissed_at = ?2 WHERE id = ?1",
-                params![group.id, now],
+                "UPDATE attention_groups
+                    SET state = 'dismissed',
+                        dismissed_at = ?2,
+                        dismissed_reason = COALESCE(dismissed_reason, ?3)
+                  WHERE id = ?1",
+                params![group.id, now, reason],
             )?;
             let group = query_attention_group(&tx, &group.id)?
                 .with_context(|| format!("missing attention group after auto-dismiss: {}", group.id))?;
@@ -1711,12 +1874,13 @@ impl WorkDb {
         if open_count > 0 {
             return Ok(false);
         }
+        let members = members_in_tx(conn, group_id)?;
+        if !lifecycle::members_auto_dismiss_group(&members) {
+            return Ok(false);
+        }
+        let reason = lifecycle::resolved_members_reason(&members);
         let now = now_string();
-        conn.execute(
-            "UPDATE attention_groups SET state = 'dismissed', dismissed_at = ?2 WHERE id = ?1",
-            params![group_id, now],
-        )?;
-        Ok(true)
+        lifecycle::dismiss_group_in_tx(conn, group_id, reason, &now)
     }
 }
 

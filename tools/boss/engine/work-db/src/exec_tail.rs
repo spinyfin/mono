@@ -641,6 +641,12 @@ impl WorkDb {
         let mut pending = PendingEvents::new();
         if n > 0 {
             cascade_dependents_after_prereq_status_change(&mut pending, &tx, work_item_id, "done", &now)?;
+            attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+                &tx,
+                work_item_id,
+                attentions::lifecycle::REASON_SOURCE_TASK_DONE,
+                &now,
+            )?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(n > 0)

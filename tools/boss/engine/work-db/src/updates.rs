@@ -380,6 +380,14 @@ impl WorkDb {
                 status_basis.as_deref().expect("status transition basis"),
                 &project.updated_at,
             )?;
+            if project.status == ProjectStatus::Archived {
+                attentions::lifecycle::dismiss_open_question_groups_for_project_in_tx(
+                    &tx,
+                    id,
+                    attentions::lifecycle::REASON_PROJECT_ARCHIVED,
+                    &project.updated_at,
+                )?;
+            }
         }
 
         let updated = query_project(&tx, id).require("project", id)?;
@@ -846,6 +854,25 @@ impl WorkDb {
 
         if status_changed && previous_status != task.status {
             cascade_dependents_after_prereq_status_change(pending, tx, id, task.status.as_str(), &task.updated_at)?;
+            match task.status {
+                TaskStatus::Done => {
+                    attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+                        tx,
+                        id,
+                        attentions::lifecycle::REASON_SOURCE_TASK_DONE,
+                        &task.updated_at,
+                    )?;
+                }
+                TaskStatus::Archived => {
+                    attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+                        tx,
+                        id,
+                        attentions::lifecycle::REASON_SOURCE_TASK_ARCHIVED,
+                        &task.updated_at,
+                    )?;
+                }
+                _ => {}
+            }
         }
 
         // Manual-override suppression for `blocked: ci_failure` /

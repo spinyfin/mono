@@ -1457,27 +1457,29 @@ impl WorkerCompletionHandler {
                 .await;
 
             // Attentions creation pipeline (design: attentions.md).
-            // A design worker may ship a sibling `<slug>.attentions.json`
-            // question manifest; parse it off the PR branch and upsert
-            // the question group. Idempotent across re-detections.
-            let questions_result = self
-                .collaborators
-                .attentions_detection
-                .reconcile_design_doc_questions(&self.work_db, &task.id, project_id, &pr_url, merged)
-                .await;
-            if let Some((ref group, ref created)) = questions_result {
-                self.publish_attentions_created(group, created).await;
-            } else if self.feature_flags.is_enabled("attentions_questions_backstop") {
-                // Primary found no manifest; fall back to the extraction
-                // backstop which reads the doc's "Risks / open questions"
-                // section (flagged `confidence_source = extracted`).
-                if let Some((group, created)) = self
+            // Only open design-doc question groups while the design PR is
+            // still open: once the design PR merges, the merged doc is the
+            // answer and existing open question groups are resolved instead.
+            if !merged {
+                let questions_result = self
                     .collaborators
                     .attentions_detection
-                    .extract_doc_questions_backstop(&self.work_db, &task.id, project_id, &pr_url, merged)
-                    .await
-                {
-                    self.publish_attentions_created(&group, &created).await;
+                    .reconcile_design_doc_questions(&self.work_db, &task.id, project_id, &pr_url, merged)
+                    .await;
+                if let Some((ref group, ref created)) = questions_result {
+                    self.publish_attentions_created(group, created).await;
+                } else if self.feature_flags.is_enabled("attentions_questions_backstop") {
+                    // Primary found no manifest; fall back to the extraction
+                    // backstop which reads the doc's "Risks / open questions"
+                    // section (flagged `confidence_source = extracted`).
+                    if let Some((group, created)) = self
+                        .collaborators
+                        .attentions_detection
+                        .extract_doc_questions_backstop(&self.work_db, &task.id, project_id, &pr_url, merged)
+                        .await
+                    {
+                        self.publish_attentions_created(&group, &created).await;
+                    }
                 }
             }
         }
