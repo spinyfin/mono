@@ -64,7 +64,7 @@ BEGIN
       AND NOT EXISTS (
           SELECT 1 FROM operator_questions q2
           WHERE q2.work_item_id = l.work_item_id
-            AND q2.status IN ('open', 'pending_gatekeeper')
+            AND q2.status = 'open'
       )
     ORDER BY l.created_at ASC, l.id ASC
     LIMIT 1;
@@ -134,6 +134,42 @@ BEGIN
           WHERE pl.canonical_question_id = NEW.id
             AND pl.withdrawn_reason = 'promoted_to_canonical'
             AND l.status = 'open'
+      );
+
+    -- If no linked item could take an immediate `open` slot (for example,
+    -- every remaining linked item already holds its own open card), queue
+    -- those links as `pending_gatekeeper` behind the occupying card so they
+    -- promote onto the Kanban surface once that card is resolved.
+    INSERT INTO operator_questions
+        (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
+    SELECT
+        'oq_prom_' || l.id,
+        l.work_item_id,
+        l.execution_id,
+        l.proposal_id,
+        COALESCE(l.question_json, NEW.question_json),
+        'pending_gatekeeper',
+        NULL,
+        l.created_at,
+        NEW.stuck_classification
+    FROM operator_question_links l
+    WHERE l.canonical_question_id = NEW.id
+      AND l.status = 'open'
+      AND EXISTS (
+          SELECT 1 FROM operator_questions q2
+          WHERE q2.work_item_id = l.work_item_id
+            AND q2.status = 'open'
+      );
+
+    UPDATE operator_question_links
+    SET status = 'withdrawn',
+        withdrawn_reason = 'promoted_to_canonical',
+        resolved_at = strftime('%s', 'now')
+    WHERE canonical_question_id = NEW.id
+      AND status = 'open'
+      AND EXISTS (
+          SELECT 1 FROM operator_questions q
+          WHERE q.id = 'oq_prom_' || operator_question_links.id
       );
 
     UPDATE operator_question_links
@@ -638,12 +674,45 @@ impl WorkDb {
     }
 }
 
+pub(super) struct LinkedCanonicalQuestion {
+    pub canonical_id: String,
+    pub preserved_attentions: Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
+}
+
+/// Link `question` onto an existing open canonical question when the item can
+/// park and a matching one exists. Returns the canonical id and any preserved
+/// fallback attentions when linked.
+pub(super) fn try_link_to_canonical_question(
+    conn: &Connection,
+    pending: Option<&mut PendingEvents>,
+    task: &Task,
+    parkable: bool,
+    ids: (&str, &str),
+    question: &OperatorQuestion,
+    dedup_payload: &serde_json::Value,
+) -> Result<Option<LinkedCanonicalQuestion>> {
+    if !parkable {
+        return Ok(None);
+    }
+    let Some(canonical_id) = find_matching_open_question(conn, task, question, dedup_payload)? else {
+        return Ok(None);
+    };
+    let (_link_id, preserved_attentions) =
+        link_to_existing_question(conn, pending, &canonical_id, &task.id, ids.0, ids.1, question)?;
+    Ok(Some(LinkedCanonicalQuestion {
+        canonical_id,
+        preserved_attentions,
+    }))
+}
+
 /// Record a dedup link from `work_item_id` (and `execution_id`/`proposal_id`)
-/// to `canonical_question_id`. Clears any lingering `pending_gatekeeper` row
-/// on `work_item_id` (preserving questions from other executions as attentions)
-/// so a subsequent canonical withdrawal can always promote this link cleanly.
+/// to `canonical_question_id`. Preserves any prior parkable `pending_gatekeeper`
+/// question from another execution on the Kanban card surface (promoting it to
+/// `open` if the slot is free, or leaving it queued behind an existing `open`
+/// card) rather than demoting it to Notifications.
 pub(super) fn link_to_existing_question(
     conn: &Connection,
+    pending: Option<&mut PendingEvents>,
     canonical_question_id: &str,
     work_item_id: &str,
     execution_id: &str,
@@ -651,8 +720,13 @@ pub(super) fn link_to_existing_question(
     question: &OperatorQuestion,
 ) -> Result<(String, Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>)> {
     let now = now_string();
-    let preserved =
-        crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(conn, work_item_id, Some(execution_id), &now)?;
+    let preserved = crate::gatekeeper::preserve_pending_gatekeeper_for_dedup_link_in_tx(
+        conn,
+        pending,
+        work_item_id,
+        execution_id,
+        &now,
+    )?;
     withdraw_links(conn, work_item_id, "dedup_link_superseded")?;
     let link_id = next_id("oql");
     conn.execute(

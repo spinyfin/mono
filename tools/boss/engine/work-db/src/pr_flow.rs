@@ -927,7 +927,7 @@ impl WorkDb {
                     [execution_id],
                     |row| row.get(0),
                 )?;
-                insert_question_with_liveness_collecting(
+                insert_question_with_liveness(
                     &tx,
                     execution_id,
                     &proposal_id,
@@ -2585,6 +2585,7 @@ pub fn insert_question(
     proposal_id: &str,
     question: &OperatorQuestion,
 ) -> Result<()> {
+    let mut ignored = Vec::new();
     let _ = insert_question_with_liveness(
         conn,
         execution_id,
@@ -2592,6 +2593,7 @@ pub fn insert_question(
         question,
         None,
         Some(&crate::question_dedup::proposal_payload(conn, proposal_id)?),
+        &mut ignored,
     )?;
     Ok(())
 }
@@ -2625,45 +2627,10 @@ pub(super) enum QuestionInsertOutcome {
     NotParkable,
 }
 
-pub(super) struct LinkedCanonicalQuestion {
-    pub canonical_id: String,
-    pub preserved_attentions: Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
-}
-
-/// Link `question` onto an existing open canonical question when the item can
-/// park and a matching one exists. Returns the canonical id and any preserved
-/// fallback attentions when linked.
-pub(super) fn try_link_to_canonical_question(
-    conn: &Connection,
-    task: &Task,
-    parkable: bool,
-    execution_id: &str,
-    proposal_id: &str,
-    question: &OperatorQuestion,
-    dedup_payload: &serde_json::Value,
-) -> Result<Option<LinkedCanonicalQuestion>> {
-    if !parkable {
-        return Ok(None);
-    }
-    let Some(canonical_id) = crate::question_dedup::find_matching_open_question(conn, task, question, dedup_payload)?
-    else {
-        return Ok(None);
-    };
-    let (_link_id, preserved_attentions) = crate::question_dedup::link_to_existing_question(
-        conn,
-        &canonical_id,
-        &task.id,
-        execution_id,
-        proposal_id,
-        question,
-    )?;
-    Ok(Some(LinkedCanonicalQuestion {
-        canonical_id,
-        preserved_attentions,
-    }))
-}
-
-/// Persist the pre-transaction observation, rechecking durable eligibility.
+/// Persist the pre-transaction observation, rechecking durable eligibility, and
+/// append any fallback attentions created while clearing a lingering
+/// `pending_gatekeeper` row to `preserved_attentions` for post-commit
+/// `AttentionCreated` publication.
 ///
 /// Returns [`QuestionInsertOutcome::Opened`] with the inserted question id when
 /// a new open row was created, [`QuestionInsertOutcome::Linked`] with the
@@ -2671,29 +2638,6 @@ pub(super) fn try_link_to_canonical_question(
 /// question already exists on the same PR or parent chain, or
 /// [`QuestionInsertOutcome::NotParkable`] when the task could not park on it.
 pub(super) fn insert_question_with_liveness(
-    conn: &Connection,
-    execution_id: &str,
-    proposal_id: &str,
-    question: &OperatorQuestion,
-    worker: Option<&super::stuck_report::QuestionWorkerObservation>,
-    dedup_payload: Option<&serde_json::Value>,
-) -> Result<QuestionInsertOutcome> {
-    let mut ignored = Vec::new();
-    insert_question_with_liveness_collecting(
-        conn,
-        execution_id,
-        proposal_id,
-        question,
-        worker,
-        dedup_payload,
-        &mut ignored,
-    )
-}
-
-/// Same as [`insert_question_with_liveness`], appending any fallback attentions
-/// created while clearing a lingering `pending_gatekeeper` row to
-/// `preserved_attentions` for post-commit `AttentionCreated` publication.
-pub(super) fn insert_question_with_liveness_collecting(
     conn: &Connection,
     execution_id: &str,
     proposal_id: &str,
@@ -2719,8 +2663,15 @@ pub(super) fn insert_question_with_liveness_collecting(
     // over-limit auto-split so a helper execution cannot wipe a domain hold.
     let parkable = question_parkable(&task, execution.kind);
     if let Some(payload) = dedup_payload
-        && let Some(linked) =
-            try_link_to_canonical_question(conn, &task, parkable, execution_id, proposal_id, question, payload)?
+        && let Some(linked) = crate::question_dedup::try_link_to_canonical_question(
+            conn,
+            None,
+            &task,
+            parkable,
+            (execution_id, proposal_id),
+            question,
+            payload,
+        )?
     {
         preserved_attentions.extend(linked.preserved_attentions);
         return Ok(QuestionInsertOutcome::Linked(linked.canonical_id));
@@ -2974,6 +2925,7 @@ impl WorkDb {
             )?
             .unwrap_or_default();
         let mut pending = PendingEvents::new();
+        let queued_behind = crate::gatekeeper::snapshot_queued_questions_for_item_in_tx(&tx, &task.id)?;
         // Only the owner's choice of a structured item-local disposition acts on
         // the item; non-owner answerers and `resume` options resume as normal,
         // and label wording never affects which branch runs.
@@ -3020,6 +2972,15 @@ impl WorkDb {
         let linked =
             crate::question_dedup::apply_answer_to_linked_items_in_tx(self, &mut pending, &tx, &question, &linked_ctx)?;
         effect.merge(linked);
+        if disposition != Some(boss_protocol::ChoiceDisposition::Archive) && !queued_behind.is_empty() {
+            crate::gatekeeper::restore_and_promote_queued_questions_in_tx(
+                &tx,
+                &mut pending,
+                &task.id,
+                &queued_behind,
+                &now,
+            )?;
+        }
         let mut updated = query_task(&tx, &task.id).require("task", &task.id)?;
         project_for_work_item_updated(&tx, &mut updated, "answer_operator_question");
         commit_and_publish(tx, pending, &self.event_bus)?;

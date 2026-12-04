@@ -318,6 +318,14 @@ pub(super) fn migrate_preserve_questions(conn: &Connection) -> Result<()> {
          END;"
     );
     conn.execute_batch(&triggers_sql)?;
+    // Narrow the per-item uniqueness index to visible `open` cards so a second
+    // execution's parkable `pending_gatekeeper` question can wait behind an
+    // existing open card and promote onto the Kanban surface once the slot frees.
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS operator_questions_one_open_per_item;
+         CREATE UNIQUE INDEX operator_questions_one_open_per_item
+             ON operator_questions(work_item_id) WHERE status = 'open';",
+    )?;
     conn.execute_batch(OPEN_OPERATOR_QUESTIONS_VIEW_SQL)?;
 
     if table_exists(conn, "operator_question_links")? {

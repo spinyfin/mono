@@ -943,3 +943,363 @@ async fn worker_question_rollback_suppresses_publication_and_retry_publishes_onc
         1
     );
 }
+
+#[tokio::test]
+async fn multi_attention_worker_failure_supersession_publishes_all_on_commit_and_none_on_rollback() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, product_id, chore_id, exec_fin_id) = fixture(workspace.path());
+    let exec1 = create_ready_chore_execution(&db, chore_id.clone());
+    let exec2 = create_ready_chore_execution(&db, chore_id.clone());
+    let exec3 = create_ready_chore_execution(&db, chore_id.clone());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'running' WHERE id IN (?1, ?2, ?3)",
+            rusqlite::params![&exec1.id, &exec2.id, &exec3.id],
+        )
+        .unwrap();
+    let flags = boss_work_db::ProposalApplyFlags {
+        background_coordinator: true,
+        ..boss_work_db::ProposalApplyFlags::default()
+    };
+    let submit_q = |execution_id: &str, text: &str, key: &str| {
+        let payload = serde_json::json!({
+            "outcome": "blocked",
+            "summary": "needs human decision",
+            "question": {
+                "text": text,
+                "answer_type": {"kind": "yes_no"},
+                "explanation": "Context:\nNeeds decision.\nYes:\nProceed.\nNo:\nKeep current.\nRecommendation:\nYes."
+            }
+        })
+        .to_string();
+        let outcome = db
+            .submit_worker_proposal_with_apply_flags(
+                boss_work_db::SubmitWorkerProposalInput {
+                    execution_id,
+                    work_item_id: &chore_id,
+                    kind: boss_protocol::ProposalKind::RunDone,
+                    payload_json: &payload,
+                    idempotency_key: key,
+                },
+                flags,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome.proposal.state,
+            boss_protocol::ProposalState::Applied,
+            "proposal must apply: {:?}",
+            outcome.proposal
+        );
+    };
+    // exec1 opens the card when exec2 arrives; exec2 and exec3 both remain
+    // `pending_gatekeeper` behind it (exec2 with a resolved event, exec3 with
+    // the active queued event).
+    submit_q(&exec1.id, "Use strategy A?", "multi-att-1");
+    submit_q(&exec2.id, "Use strategy B?", "multi-att-2");
+    submit_q(&exec3.id, "Use strategy C?", "multi-att-3");
+    // Clear exec1's open card so exec_fin's over-limit split fallback can open
+    // its question row and supersede BOTH pending_gatekeeper rows (exec2 & exec3)
+    // in one transaction.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'test_clear'
+             WHERE work_item_id = ?1 AND status = 'open'",
+            [&chore_id],
+        )
+        .unwrap();
+
+    let split_q: boss_protocol::OperatorQuestion = serde_json::from_value(serde_json::json!({
+        "text": "Create prerequisite task 'Extract part 1'? This task will wait for it.",
+        "answer_type": {
+            "kind": "create_prerequisite_task",
+            "name": "Extract part 1",
+            "brief": "Land part 1 first.",
+            "file_count_bypass": {"files": 48, "limit": 30}
+        },
+        "explanation": "Context:\n48 files vs 30 limit.\nRecommendation:\nSplit."
+    }))
+    .unwrap();
+    let split_payload = serde_json::json!({
+        "outcome": "blocked",
+        "summary": "48 files vs 30 limit",
+        "question": {
+            "answer_type": {
+                "kind": "create_prerequisite_task",
+                "name": "Extract part 1",
+                "brief": "Land part 1 first.",
+                "file_count_bypass": {"files": 48, "limit": 30}
+            },
+            "explanation": "Context:\n48 files vs 30 limit.\nRecommendation:\nSplit."
+        }
+    })
+    .to_string();
+    let split_outcome = db
+        .submit_worker_proposal_with_apply_flags(
+            boss_work_db::SubmitWorkerProposalInput {
+                execution_id: &exec_fin_id,
+                work_item_id: &chore_id,
+                kind: boss_protocol::ProposalKind::RunDone,
+                payload_json: &split_payload,
+                idempotency_key: "multi-att-split",
+            },
+            boss_work_db::ProposalApplyFlags::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(split_outcome.proposal.state, boss_protocol::ProposalState::Applied);
+
+    let TestHarness { handler, publisher, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let exec_fin = db.get_execution(&exec_fin_id).unwrap();
+
+    // Abort auto-split savepoint (so `record_worker_failure_or_question` falls
+    // through to `insert_question_with_liveness`), and abort `work_runs` update
+    // so the enclosing transaction rolls back AFTER both preserved attentions
+    // are inserted.
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_multi_split_prereq BEFORE INSERT ON tasks
+             BEGIN SELECT RAISE(ABORT, 'simulated split failure'); END;
+             CREATE TRIGGER reject_multi_att_runs BEFORE UPDATE ON work_runs
+             BEGIN SELECT RAISE(ABORT, 'reject failure history'); END;",
+        )
+        .unwrap();
+    assert!(
+        !handler
+            .finalize_worker_failure_or_question(
+                &exec_fin,
+                "48 files vs 30 limit",
+                Some(&split_q),
+                WorkerFailureBasis::DeclaredBlocked,
+            )
+            .await
+    );
+    assert!(
+        publisher.typed_events.lock().await.is_empty(),
+        "rolled-back worker failure must not publish any AttentionCreated"
+    );
+    let count: i64 = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM attentions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0, "rolled-back transaction must not persist attentions");
+
+    db.connect()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_multi_att_runs;")
+        .unwrap();
+    assert!(
+        handler
+            .finalize_worker_failure_or_question(
+                &exec_fin,
+                "48 files vs 30 limit",
+                Some(&split_q),
+                WorkerFailureBasis::DeclaredBlocked,
+            )
+            .await
+    );
+    let count: i64 = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM attentions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 2, "both superseded questions must be persisted as attentions");
+
+    let events = publisher.typed_events.lock().await;
+    let attention_keys: Vec<String> = events
+        .iter()
+        .filter_map(|(prod, event)| match event {
+            boss_protocol::FrontendEvent::AttentionCreated { group, .. } => {
+                assert_eq!(prod, &product_id);
+                Some(group.grouping_key.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        attention_keys.len(),
+        2,
+        "committed worker failure must publish AttentionCreated for every preserved attention: {attention_keys:?}"
+    );
+    assert!(
+        attention_keys
+            .iter()
+            .any(|k| k.starts_with(&format!("worker_question|{}|", exec2.id))),
+        "missing attention for exec2 in {attention_keys:?}"
+    );
+    assert!(
+        attention_keys
+            .iter()
+            .any(|k| k.starts_with(&format!("worker_question|{}|", exec3.id))),
+        "missing attention for exec3 in {attention_keys:?}"
+    );
+}
+
+#[tokio::test]
+async fn progression_completion_supersession_publishes_preserved_attention_and_suppresses_on_rollback() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, product_id, chore_id, exec1_id) = fixture(workspace.path());
+    // Terminalize exec1 first so the progression run can declare its over-limit split.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed', finished_at = '1' WHERE id = ?1",
+            [&exec1_id],
+        )
+        .unwrap();
+
+    // Create a live progression execution on the same item and record an `asked`
+    // over-limit split declaration.
+    let prog_exec = db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(chore_id.clone())
+                .kind(boss_protocol::ExecutionKind::Progression)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.start_progression_run_on_local_host(
+        &prog_exec.id,
+        "progression-supersession",
+        "/tmp/boss-progression-scratch/t17-sup",
+        true,
+    )
+    .unwrap();
+    let split_payload = serde_json::json!({
+        "outcome": "blocked",
+        "summary": "The change is 48 files against a limit of 30",
+        "criterion": "3",
+        "question": {
+            "answer_type": {
+                "kind": "create_prerequisite_task",
+                "name": "Extract the first capability",
+                "brief": "Land the first capability as its own PR.",
+                "file_count_bypass": {"files": 48, "limit": 30}
+            },
+            "explanation": "Context:\nThe change is 48 files against a limit of 30.\nRecommendation:\nSplit."
+        }
+    })
+    .to_string();
+    let split_outcome = db
+        .submit_worker_proposal_with_apply_flags(
+            boss_work_db::SubmitWorkerProposalInput {
+                execution_id: &prog_exec.id,
+                work_item_id: &chore_id,
+                kind: boss_protocol::ProposalKind::RunDone,
+                payload_json: &split_payload,
+                idempotency_key: "prog-sup-split",
+            },
+            boss_work_db::ProposalApplyFlags::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        split_outcome.proposal.state,
+        boss_protocol::ProposalState::Applied,
+        "split proposal must apply: {:?}",
+        split_outcome.proposal
+    );
+    assert_eq!(
+        db.progression_disposition(&prog_exec.id).unwrap(),
+        Some(boss_protocol::ProgressionDisposition::Asked)
+    );
+
+    // Now another execution queues a `pending_gatekeeper` question on the same
+    // item before `progression_done` finalizes.
+    let exec2 = create_ready_chore_execution(&db, chore_id.clone());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+            [&exec2.id],
+        )
+        .unwrap();
+    let q1_payload = serde_json::json!({
+        "outcome": "blocked",
+        "summary": "needs human decision",
+        "question": {
+            "text": "Keep legacy migration flag?",
+            "answer_type": {"kind": "yes_no"},
+            "explanation": "Context:\nNeeds decision.\nYes:\nKeep it.\nNo:\nRemove it.\nRecommendation:\nYes."
+        }
+    })
+    .to_string();
+    let q1_outcome = db
+        .submit_worker_proposal_with_apply_flags(
+            boss_work_db::SubmitWorkerProposalInput {
+                execution_id: &exec2.id,
+                work_item_id: &chore_id,
+                kind: boss_protocol::ProposalKind::RunDone,
+                payload_json: &q1_payload,
+                idempotency_key: "prog-sup-1",
+            },
+            boss_work_db::ProposalApplyFlags {
+                background_coordinator: true,
+                ..boss_work_db::ProposalApplyFlags::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(q1_outcome.proposal.state, boss_protocol::ProposalState::Applied);
+    let oq1_id = db
+        .get_active_gatekeeper_event_for_item(&chore_id)
+        .unwrap()
+        .expect("exec2 question queued")
+        .operator_question_id
+        .expect("oq1 id");
+
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_split_prereq BEFORE INSERT ON tasks
+             BEGIN SELECT RAISE(ABORT, 'simulated split failure'); END;
+             CREATE TRIGGER reject_prog_finish BEFORE UPDATE OF status ON work_executions
+             WHEN NEW.status = 'completed'
+             BEGIN SELECT RAISE(ABORT, 'reject progression finish'); END;",
+        )
+        .unwrap();
+
+    let TestHarness { handler, publisher, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let prog_exec = db.get_execution(&prog_exec.id).unwrap();
+    assert_eq!(
+        handler.finalize_progression_run(&prog_exec, None, true).await,
+        StopOutcome::DbError
+    );
+    assert!(
+        publisher.typed_events.lock().await.is_empty(),
+        "rolled-back progression completion must not publish AttentionCreated"
+    );
+    let count: i64 = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM attentions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "rolled-back progression completion must not persist attentions"
+    );
+
+    db.connect()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_prog_finish;")
+        .unwrap();
+    let _ = handler.finalize_progression_run(&prog_exec, None, true).await;
+    let events = publisher.typed_events.lock().await;
+    let expected_key = format!("worker_question|{}|{oq1_id}", exec2.id);
+    assert!(
+        events.iter().any(|(prod, event)| {
+            prod == &product_id
+                && matches!(
+                    event,
+                    boss_protocol::FrontendEvent::AttentionCreated { group, .. }
+                        if group.grouping_key == expected_key
+                )
+        }),
+        "committed progression completion must publish AttentionCreated for {expected_key}, got {events:?}"
+    );
+}
