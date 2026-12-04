@@ -6,7 +6,7 @@
 /// spreads concurrent additions across the file and cuts merge conflicts.
 #[test]
 fn frontend_request_variants_are_alphabetically_sorted() {
-    let src = include_str!("../wire.rs");
+    let src = include_str!("requests.rs");
     let variants: Vec<&str> = src
         .lines()
         .skip_while(|l| !l.contains("pub enum FrontendRequest {"))
@@ -25,6 +25,8 @@ fn frontend_request_variants_are_alphabetically_sorted() {
             }
         })
         .collect();
+
+    assert!(!variants.is_empty(), "No FrontendRequest variants were parsed");
 
     let mut expected = variants.clone();
     expected.sort_by_key(|s| s.to_ascii_lowercase());
