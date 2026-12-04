@@ -56,6 +56,7 @@ struct OperatorQuestion: Hashable {
     /// The PR and work item the question is about, when the engine recorded
     /// them. The card renders links from this, never from title text.
     var subject: OperatorQuestionSubject? = nil
+    var provenance: OperatorQuestionProvenance? = nil
 
     /// How many options the engine accepts on a multiple-choice question
     /// (`OperatorAnswerType::MIN_CHOICES` / `MAX_CHOICES`).
@@ -148,7 +149,8 @@ struct OperatorQuestion: Hashable {
             choices: choices,
             choiceItems: choiceItems,
             optionLabels: optionLabels,
-            subject: OperatorQuestionSubject.parse(answerTypeDict["subject"])
+            subject: OperatorQuestionSubject.parse(answerTypeDict["subject"]),
+            provenance: OperatorQuestionProvenance.parse(dict["provenance"])
         )
     }
 
@@ -297,6 +299,7 @@ struct OperatorQuestionPresentation: Equatable {
     var optionLabels: AnswerOptionLabels? = nil
     /// PR and work item this question is about, linked from the card header.
     var subject: OperatorQuestionSubject? = nil
+    var provenance: OperatorQuestionProvenance? = nil
 
     /// The inline question is capped here; the popover shows the whole text.
     static let inlineLineLimit = 3
@@ -318,7 +321,8 @@ extension OperatorQuestionPresentation {
             choices: question.choices,
             choiceItems: question.choiceItems,
             optionLabels: question.optionLabels,
-            subject: question.subject
+            subject: question.subject,
+            provenance: question.provenance
         )
     }
 }
@@ -350,5 +354,54 @@ enum OperatorQuestionFailure {
         default:
             return "The engine refused the answer (\(code))."
         }
+    }
+}
+
+/// Coordinator audit context; absent on questions created before gatekeeping.
+struct OperatorQuestionProvenance: Hashable {
+    enum Origin: String, Hashable {
+        case rewritten
+        case raisedByCoordinator = "raised_by_coordinator"
+        case passthroughUnavailable = "passthrough_unavailable"
+        case passthroughTimeout = "passthrough_timeout"
+        case passthroughLoopCap = "passthrough_loop_cap"
+        case passthroughRateLimit = "passthrough_rate_limit"
+
+        var caption: String {
+            switch self {
+            case .rewritten: "Rewritten by coordinator"
+            case .raisedByCoordinator: "Raised by coordinator"
+            case .passthroughUnavailable: "Direct from worker · coordinator unavailable"
+            case .passthroughTimeout: "Direct from worker · coordinator timed out"
+            case .passthroughLoopCap: "Direct from worker · coordinator turn limit reached"
+            case .passthroughRateLimit: "Direct from worker · coordinator rate limit reached"
+            }
+        }
+    }
+
+    struct OriginalQuestion: Hashable {
+        let text: String
+        let explanation: String
+        var runSummary: String? = nil
+    }
+
+    let gatekeeperEventID: String
+    let origin: Origin
+    var decisionSummary: String? = nil
+    var originalQuestion: OriginalQuestion? = nil
+
+    static func parse(_ value: Any?) -> Self? {
+        guard let dict = value as? [String: Any],
+              let eventID = dict["gatekeeper_event_id"] as? String,
+              let rawOrigin = dict["origin"] as? String,
+              let origin = Origin(rawValue: rawOrigin) else { return nil }
+        var original: OriginalQuestion?
+        if let snapshot = dict["original_question"] as? [String: Any],
+           let text = snapshot["text"] as? String,
+           let explanation = snapshot["explanation"] as? String {
+            original = OriginalQuestion(text: text, explanation: explanation, runSummary: snapshot["run_summary"] as? String)
+        }
+        return Self(gatekeeperEventID: eventID, origin: origin,
+                    decisionSummary: dict["decision_summary"] as? String, originalQuestion: original)
     }
 }

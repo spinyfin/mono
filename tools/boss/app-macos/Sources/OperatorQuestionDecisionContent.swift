@@ -13,6 +13,9 @@ struct OperatorQuestionDecisionContent: View {
                 .accessibilityIdentifier("operator-question-text")
             if let yes = explanation.yes { labeled(explanation.yesLabel, yes) }
             if let no = explanation.no { labeled(explanation.noLabel, no) }
+            ForEach(Array(explanation.consequences.enumerated()), id: \.offset) { _, consequence in
+                labeled(consequence.label, consequence.text)
+            }
             labeled("Recommendation", explanation.recommendation)
         }
         .font(.callout)
