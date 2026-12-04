@@ -813,6 +813,16 @@ impl WorkDb {
             // trigger; retire its not-yet-started executions too.
             crate::parking::cancel_pending_for_parked_chain(tx, pending, id)?;
         }
+        if before.priority != task.priority && task.kind != TaskKind::Revision {
+            crate::chain_helpers::cascade_priority_to_open_revisions(
+                tx,
+                id,
+                &task.priority,
+                task.critical_set_by.as_deref(),
+                task.critical_set_at.as_deref(),
+                &task.updated_at,
+            )?;
+        }
 
         // Re-classifying an item as deferred pulls it out of the dispatch
         // pool immediately: abandon any not-yet-live execution so a row that

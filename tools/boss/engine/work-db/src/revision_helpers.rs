@@ -1779,17 +1779,31 @@ pub fn insert_revision_in_tx(
     if description.is_empty() {
         bail!("revision description must be non-empty");
     }
-    let priority = normalize_priority(input.priority.as_deref())?;
-    // Revisions start at an ordinary priority, whether minted by the
-    // engine or filed over RPC. They must not inherit a parent's critical
-    // priority; a human can raise them afterwards. The caller actor is
-    // preserved below for provenance, not for create-time priority policy.
-    if super::critical_priority::is_critical(&priority) {
-        bail!(
-            "a revision cannot be created at priority `critical`; create it at a lower level and \
-             have a human raise it with `boss task update <id> --priority critical`"
-        );
-    }
+    let explicit_priority = input.priority.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (priority, critical_set_by, critical_set_at) = match explicit_priority {
+        Some(raw) => {
+            let priority = normalize_priority(Some(raw))?;
+            // Explicit `critical` on a revision is a new raise and remains
+            // human-only; non-critical overrides are unrestricted.
+            if super::critical_priority::is_critical(&priority) {
+                super::critical_priority::authorize_priority_write(&priority, None, actor)?;
+                (priority, Some(actor.to_owned()), Some(now.clone()))
+            } else {
+                (priority, None, None)
+            }
+        }
+        None => {
+            // Omitted priority inherits the chain root's current priority,
+            // including `critical` (propagating human-granted urgency without
+            // requiring new authorization).
+            let priority = normalize_priority(Some(&root.priority))?;
+            if super::critical_priority::is_critical(&priority) {
+                (priority, root.critical_set_by.clone(), root.critical_set_at.clone())
+            } else {
+                (priority, None, None)
+            }
+        }
+    };
     let effort_level = Some(
         input
             .effort_level
@@ -1867,6 +1881,11 @@ pub fn insert_revision_in_tx(
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_revision_in_tx",
     )?;
+    if super::critical_priority::is_critical(&priority)
+        && let (Some(by), Some(at)) = (critical_set_by.as_deref(), critical_set_at.as_deref())
+    {
+        super::critical_priority::stamp_create_provenance(conn, &id, by, at)?;
+    }
     crate::github_dequeue_identity::persist_revision_ci_fix_target(
         conn,
         &id,

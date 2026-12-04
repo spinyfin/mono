@@ -248,3 +248,41 @@ async fn revision_review_finalizes_against_chain_root_pr() {
     );
     assert_eq!(db.pr_url_for_review(&db.get_work_item(&root).unwrap()), Some(pr_url));
 }
+
+#[tokio::test]
+async fn pr_review_pass_revision_inherits_critical_priority_from_parent() {
+    let workspace = tempdir().unwrap();
+    let pr_url = "https://github.com/spinyfin/mono/pull/89";
+    let json = high_finding_review_result_json(pr_url);
+    let jsonl = make_bare_review_transcript_jsonl(&json);
+    let (_dir, db, _product_id, chore_id, pr_review_exec_id, _pr_url) =
+        pr_review_exec_fixture_with_jsonl(workspace.path(), Some(&jsonl));
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET priority = 'critical', critical_set_by = 'human', critical_set_at = '2026-10-29T00:00:00Z' WHERE id = ?1",
+            rusqlite::params![chore_id],
+        )
+        .unwrap();
+
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_pr_state_checker(open_pr_checker());
+
+    let outcome = handler.on_stop(&pr_review_exec_id).await;
+    let revision_task_id = match outcome {
+        StopOutcome::ReviewPassRevisionCreated { revision_task_id, .. } => revision_task_id,
+        other => panic!("expected ReviewPassRevisionCreated, got {other:?}"),
+    };
+    let revision = match db.get_work_item(&revision_task_id).unwrap() {
+        WorkItem::Task(t) | WorkItem::Chore(t) => t,
+        other => panic!("revision is not a task/chore: {other:?}"),
+    };
+    assert_eq!(revision.priority, "critical");
+    assert_eq!(
+        revision.critical_set_by.as_deref(),
+        Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+    );
+    assert_eq!(revision.critical_set_at.as_deref(), Some("2026-10-29T00:00:00Z"));
+}

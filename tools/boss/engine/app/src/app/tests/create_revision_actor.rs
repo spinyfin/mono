@@ -85,3 +85,93 @@ async fn create_revision_handler_records_the_callers_actor_on_the_insert_row() {
         ]
     );
 }
+
+#[tokio::test]
+async fn create_revision_handler_inherits_critical_for_worker_and_refuses_explicit_critical() {
+    let (state, _dir) =
+        test_server_state_with_pr_state_checker(Arc::new(FakePrStateChecker::always(PrOpenState::Open)));
+    let db = &state.work_db;
+    let product = create_test_product(db);
+    let parent = create_test_chore(db, product.id, "Critical Parent");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2, priority = 'critical', critical_set_by = 'human', critical_set_at = '2026-10-29T00:00:00Z' WHERE id = ?1",
+            params![parent.id, "https://github.com/spinyfin/mono/pull/43"],
+        )
+        .unwrap();
+
+    // Register a worker pane pid so `resolve_write_actor` classifies it as a worker.
+    let worker_pid = std::process::id() as libc::pid_t;
+    state.worker_registry.register(worker_pid, "exec_test_worker");
+    assert!(state.classify_peer(Some(worker_pid)).is_worker());
+
+    // 1. Worker calling `CreateRevision` without explicit priority inherits `critical`.
+    let sink = make_session_sink();
+    let ctx = Dispatch::builder()
+        .server_state(state.clone())
+        .work_db(db.clone())
+        .sink(sink.clone())
+        .session_id("session-test")
+        .request_id("req-inherit")
+        .peer_pid(worker_pid)
+        .recv_instant(std::time::Instant::now())
+        .decode_ms(0.0)
+        .build();
+    work_items::handle_create_revision(
+        ctx,
+        FrontendRequest::CreateRevision {
+            input: CreateRevisionInput::builder()
+                .parent_task_id(&parent.id)
+                .description("Worker-filed inherited revision")
+                .build(),
+        },
+    )
+    .await;
+
+    let inherited_priority: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT priority FROM tasks WHERE kind = 'revision' AND description = 'Worker-filed inherited revision'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("worker create-revision without --priority must succeed and inherit critical");
+    assert_eq!(inherited_priority, "critical");
+
+    // 2. Worker calling `CreateRevision` with explicit `--priority critical` is refused.
+    let sink_refuse = make_session_sink();
+    let ctx_refuse = Dispatch::builder()
+        .server_state(state.clone())
+        .work_db(db.clone())
+        .sink(sink_refuse.clone())
+        .session_id("session-test")
+        .request_id("req-refuse")
+        .peer_pid(worker_pid)
+        .recv_instant(std::time::Instant::now())
+        .decode_ms(0.0)
+        .build();
+    work_items::handle_create_revision(
+        ctx_refuse,
+        FrontendRequest::CreateRevision {
+            input: CreateRevisionInput::builder()
+                .parent_task_id(&parent.id)
+                .description("Worker-filed explicit critical")
+                .priority("critical")
+                .build(),
+        },
+    )
+    .await;
+
+    let refused_count: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE kind = 'revision' AND description = 'Worker-filed explicit critical'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(refused_count, 0, "worker explicit critical must be refused");
+}

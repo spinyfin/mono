@@ -23,9 +23,13 @@
 //!   and therefore can never mint a critical row; only the
 //!   `*_as_actor` variants the RPC handlers call can, and only for a
 //!   human.
-//! - Derived rows never inherit `critical`: a follow-up or a chore minted
+//! - Derived chores never inherit `critical`: a follow-up or a chore minted
 //!   from a merged revision takes [`inherited_priority`] of its source,
 //!   which clamps `critical` to `high`.
+//! - Revisions inherit their chain root's current priority (including
+//!   `critical`) when created without an explicit `--priority`, and open
+//!   revisions in a chain follow when the chain root's priority changes.
+//!   Explicitly creating a revision at `critical` still requires a human.
 //! - Lowering from `critical` is an ordinary priority change, allowed for
 //!   any caller that can already change priority.
 

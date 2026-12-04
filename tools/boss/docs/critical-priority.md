@@ -29,7 +29,7 @@ The engine resolves a caller tier for every work-item write from process ancestr
 
 A refused write fails with an error naming the tier that tried it. Lowering from `critical` is an ordinary priority change, allowed for any caller that can change priority. Re-asserting `critical` on a row that is already critical is not a raise and is not refused.
 
-Derived rows never inherit it: a follow-up chore minted from a deferred-scope attention, or a chore minted from a merged revision, takes `high` when its source was `critical`. Engine-created revisions (CI fix, merge conflict, PR review) default to `medium` as before, and a revision cannot be _created_ at `critical` at all; raise it afterwards if you mean it.
+Derived chores never inherit it: a follow-up chore minted from a deferred-scope attention, or a chore minted from a merged revision, takes `high` when its source was `critical`. Revisions, however, unblock the parent's PR and therefore inherit their chain root's current priority (including `critical` and its provenance) across all creation paths (human/coordinator `boss task create-revision`, PR review findings, CI failures, and merge conflicts) unless an explicit `--priority` overrides it. An explicit `--priority critical` on `create-revision` still requires a human caller. When a chain root's priority changes while revisions are still open (`todo`, `active`, `blocked`, or `in_review`, non-deleted), those open revisions follow the parent's new priority; terminal (`done`, `archived`) and soft-deleted revisions keep their historical priority.
 
 Provenance of the raise is recorded on the row as `critical_set_by` (the tier, `human`) and `critical_set_at`, both visible in `boss task show --json`, and both cleared when the row is lowered.
 
