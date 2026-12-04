@@ -1125,6 +1125,7 @@ pub(super) async fn handle_cancel_execution(ctx: Dispatch, req: FrontendRequest)
         };
         match server_state.work_db.cancel_execution_with(&execution_id, opts) {
             Ok(execution) => {
+                server_state.wait_registry.forget(&execution_id);
                 tracing::info!(
                     execution_id = %execution_id,
                     queued_only,
