@@ -22,8 +22,12 @@ use source::{RangeDiff, SourceError};
 /// Forced tool the model must call. Its `input_schema` is [`repair_review_schema`].
 pub const TOOL_NAME: &str = "emit_repair_review";
 
-/// Serialized comparison ceiling. Larger patches cannot be judged automatically.
-pub const MAX_COMPARISON_BYTES: usize = 128 * 1024;
+/// Serialized comparison ceiling. Larger patches still require human review.
+/// Recent merged PR comparisons reached roughly 437 KB. One MiB leaves room for
+/// repair growth while using about 524,288 tokens at a conservative 2 bytes/token
+/// (real Sonnet 4.6 patch measurements exceeded 2.5 bytes/token). Its 1M-token
+/// context leaves ample room for the prompt, tool schema and 2,000-token reply.
+pub const MAX_COMPARISON_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
