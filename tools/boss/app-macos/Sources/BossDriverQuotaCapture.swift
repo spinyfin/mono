@@ -17,7 +17,8 @@ enum BossDriverQuotaCapture {
         )
         captureWindow.title = "Boss [agent capture]"
         captureWindow.contentView = NSHostingView(rootView:
-            Form { DriverQuotaSection() }.formStyle(.grouped).environmentObject(model))
+            Form { DriverQuotaSection() }.formStyle(.grouped).environmentObject(model)
+                .frame(width: 640, height: 760))
         window = captureWindow
         captureWindow.contentView?.layoutSubtreeIfNeeded()
         DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
