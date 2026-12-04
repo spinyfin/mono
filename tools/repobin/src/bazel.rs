@@ -373,7 +373,7 @@ impl BazelAdapter for RealBazel {
 
         let path = PathBuf::from(&raw);
         if path.is_absolute() {
-            return Ok(path);
+            return validate_executable(path, target);
         }
 
         if let Some(output_base) = self.output_base_for(repo_root) {
@@ -381,23 +381,23 @@ impl BazelAdapter for RealBazel {
             // Check it directly before spawning `bazel info execution_root`.
             let bzlmod_candidate = output_base.join("execroot/_main").join(&path);
             if bzlmod_candidate.is_file() {
-                return Ok(bzlmod_candidate);
+                return validate_executable(bzlmod_candidate, target);
             }
             let exec_root = self.query_execution_root(repo_root, target)?;
-            return Ok(exec_root.join(path));
+            return validate_executable(exec_root.join(path), target);
         }
 
         let repo_candidate = repo_root.join(&path);
         if repo_candidate.is_file() {
-            return Ok(repo_candidate);
+            return validate_executable(repo_candidate, target);
         }
         if let Ok(exec_root) = self.query_execution_root(repo_root, target) {
             let exec_candidate = exec_root.join(&path);
             if exec_candidate.is_file() {
-                return Ok(exec_candidate);
+                return validate_executable(exec_candidate, target);
             }
         }
-        Ok(repo_candidate)
+        validate_executable(repo_candidate, target)
     }
 
     fn shared_output_base(&self, repo_root: &Path) -> Option<PathBuf> {
@@ -449,6 +449,28 @@ impl BazelAdapter for RealBazel {
         }
         Ok(paths)
     }
+}
+
+/// Follow symlinks and reject incomplete downloads before caching or dispatching.
+fn validate_executable(path: PathBuf, target: &str) -> Result<PathBuf, RepobinError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let validate = || -> io::Result<()> {
+        let metadata = std::fs::metadata(&path)?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "not an executable file",
+            ));
+        }
+        Ok(())
+    };
+    validate().map_err(|source| RepobinError::BuiltExecutableUnavailable {
+        target: target.to_string(),
+        path: path.clone(),
+        source,
+    })?;
+    Ok(path)
 }
 
 /// Argv (after startup flags) for the repobin `bazel build`. Build flags go
@@ -545,7 +567,37 @@ mod tests {
 
     use super::{
         RealBazel, build_args, cquery_args, resolve_repobin_output_base, source_label_to_path, source_query_args,
+        validate_executable,
     };
+
+    #[test]
+    fn executable_validation_rejects_missing_dangling_and_non_executable_outputs() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("checkleft");
+        let wrapper = temp.path().join("checkleft_opt");
+        symlink(&binary, &wrapper).unwrap();
+        let target = "//tools/checkleft:checkleft_opt";
+        for path in [&binary, &wrapper] {
+            let error = validate_executable(path.clone(), target).unwrap_err();
+            assert!(error.to_string().contains(target));
+            assert!(error.to_string().contains(&path.display().to_string()));
+            assert!(
+                matches!(error, crate::app::RepobinError::BuiltExecutableUnavailable { source, .. }
+                if source.kind() == std::io::ErrorKind::NotFound)
+            );
+        }
+
+        std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(validate_executable(wrapper.clone(), target).is_err());
+        assert!(validate_executable(temp.path().to_path_buf(), target).is_err());
+
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(validate_executable(binary.clone(), target).unwrap(), binary);
+        assert_eq!(validate_executable(wrapper.clone(), target).unwrap(), wrapper);
+    }
 
     #[test]
     fn source_label_to_path_conversions() {

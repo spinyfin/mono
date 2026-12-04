@@ -135,6 +135,13 @@ pub enum RepobinError {
     BazelQueryFailed { target: String, stderr: String },
     #[error("configured target `{target}` is not executable")]
     TargetNotExecutable { target: String },
+    #[error("built executable for `{target}` at `{}` is unavailable: {source}", path.display())]
+    BuiltExecutableUnavailable {
+        target: String,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("failed to start git {action}")]
     SpawnGit {
         action: String,
