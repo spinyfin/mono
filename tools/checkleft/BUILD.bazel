@@ -1,6 +1,8 @@
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@mono_crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/checkleft/musl:transition.bzl", "musl_binary")
+load("//tools/checkleft/tests/fixtures/aspect_owners:query.bzl", "OWNER_QUERY")
 load("//tools/checkleft/wasm:defs.bzl", "precompiled_cwasm_dir")
 load("//tools/test-sandbox:defs.bzl", "twin_test")
 load(":opt_transition.bzl", "opt_binary")
@@ -274,8 +276,8 @@ _CHECKLEFT_LIB_TEST_COMPILE_DATA = [
     # The yaml files are the canonical first-party check definitions; the fixtures
     # back the hermetic parity test in src/external/declarative/parity_e2e.rs;
     # check.wit is the WIT contract consumed by wasmtime::component::bindgen! at
-    # compile time in component_bindings.rs. All are embedded/read at compile time,
-    # and are needed by every shard since they all compile the same crate root.
+    # compile time in component_bindings.rs. All are embedded/read at compile time
+    # by checkleft_lib_test_declarative, whose binary the wasm and rest twin_tests reuse.
     "checks/format/bazel.yaml",
     "checks/format/biome.yaml",
     "checks/format/oxc.yaml",
@@ -317,6 +319,8 @@ _CHECKLEFT_LIB_TEST_COMPILE_DATA = [
 # loudly (rather than silently falling back to a slow JIT compile) if a test
 # that needs the cache runs without it staged.
 _CHECKLEFT_LIB_TEST_DATA = [
+    ":aspect_owner_query_text",
+    ":aspect_owner_results",
     ":precompiled_cwasm",
     "@checkleft_node_test_tools//:runtime",
     "@buildifier_prebuilt//:buildifier",
@@ -324,6 +328,8 @@ _CHECKLEFT_LIB_TEST_DATA = [
 ]
 
 _CHECKLEFT_LIB_TEST_ENV = {
+    "CHECKLEFT_OWNER_QUERY": "$(rlocationpath :aspect_owner_query_text)",
+    "CHECKLEFT_OWNER_RESULTS": "$(rlocationpath :aspect_owner_results)",
     "CHECKLEFT_E2E_BUILDIFIER": "$(rlocationpath @buildifier_prebuilt//:buildifier)",
     "CHECKLEFT_E2E_RUSTFMT": "$(rlocationpath @rules_rust//tools/upstream_wrapper:rustfmt)",
     "CHECKLEFT_PRECOMPILED_CWASM_DIR": "$(rlocationpath :precompiled_cwasm)",
@@ -475,4 +481,23 @@ rust_test(
         normal = True,
         normal_dev = True,
     ),
+)
+
+# Evaluate the executor's regression query hermetically against real Bazel rules.
+genquery(
+    name = "aspect_owner_results",
+    testonly = True,
+    expression = OWNER_QUERY,
+    scope = [
+        "//tools/checkleft/tests/fixtures/aspect_owners:production",
+        "//tools/checkleft/tests/fixtures/aspect_owners:twin",
+        "//tools/checkleft/tests/fixtures/aspect_owners:standalone",
+        "//tools/checkleft/tests/fixtures/aspect_owners:mixed",
+    ],
+)
+
+write_file(
+    name = "aspect_owner_query_text",
+    out = "aspect_owner_query.txt",
+    content = [OWNER_QUERY],
 )

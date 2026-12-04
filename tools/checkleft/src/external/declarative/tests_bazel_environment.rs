@@ -158,9 +158,50 @@ fn aspect_owner_query_restricts_kinds_and_drops_testonly_library_twins() {
         exclude_testonly_kinds: vec!["rust_library".to_owned()],
     };
     let query = aspect_owner_query(&["tools/boss/engine/core/src/lib.rs".to_owned()], &aspect);
+    let owners =
+        "kind(\"rust_library|rust_binary|rust_test\", same_pkg_direct_rdeps(set('tools/boss/engine/core/src/lib.rs')))";
     assert_eq!(
         query,
-        "kind(\"rust_library|rust_binary|rust_test\", same_pkg_direct_rdeps(set('tools/boss/engine/core/src/lib.rs'))) except attr(testonly, 1, kind(\"rust_library\", same_pkg_direct_rdeps(set('tools/boss/engine/core/src/lib.rs'))))"
+        format!(
+            "{owners} except (attr(testonly, 1, kind(\"rust_library\", same_pkg_direct_rdeps(set('tools/boss/engine/core/src/lib.rs')))) except same_pkg_direct_rdeps(set('tools/boss/engine/core/src/lib.rs') except labels(srcs, attr(testonly, 0, {owners}))))"
+        )
+    );
+}
+
+#[test]
+fn aspect_owner_query_retains_testonly_only_and_mixed_owners() {
+    let aspect = BazelAspectInvocation {
+        aspect: "@x//:y.bzl%z".to_owned(),
+        output_groups: vec!["g".to_owned()],
+        build_flags: Vec::new(),
+        artifact_format: ArtifactFormat::Json,
+        test_rdeps_kinds: Vec::new(),
+        owner_kinds: vec!["filegroup".to_owned()],
+        exclude_testonly_kinds: vec!["filegroup".to_owned()],
+    };
+    let package = "//tools/checkleft/tests/fixtures/aspect_owners:";
+    let query = aspect_owner_query(
+        &[format!("{package}BUILD.bazel"), format!("{package}query.bzl")],
+        &aspect,
+    );
+    // genquery evaluates this exact executor expression using real Bazel rules,
+    // without launching a nested Bazel server from the test sandbox.
+    use crate::external::test_support::{StagedPathKind, staged_path_from_runfiles};
+    let read_fixture = |name| {
+        let path = staged_path_from_runfiles(name, "owner query fixture", StagedPathKind::File)
+            .expect("Bazel must stage owner query fixtures");
+        std::fs::read_to_string(path).unwrap()
+    };
+    assert_eq!(query, read_fixture("CHECKLEFT_OWNER_QUERY").trim());
+    let results = read_fixture("CHECKLEFT_OWNER_RESULTS");
+    let targets: Vec<_> = results.lines().collect();
+    assert_eq!(
+        targets,
+        [
+            format!("{package}mixed"),
+            format!("{package}production"),
+            format!("{package}standalone"),
+        ]
     );
 }
 

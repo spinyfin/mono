@@ -1,0 +1,27 @@
+package(default_visibility = ["//tools/checkleft:__pkg__"])
+
+filegroup(
+    name = "production",
+    srcs = ["BUILD.bazel"],
+)
+
+filegroup(
+    name = "twin",
+    testonly = True,
+    srcs = ["BUILD.bazel"],
+)
+
+filegroup(
+    name = "standalone",
+    testonly = True,
+    srcs = ["query.bzl"],
+)
+
+filegroup(
+    name = "mixed",
+    testonly = True,
+    srcs = [
+        "BUILD.bazel",
+        "query.bzl",
+    ],
+)
