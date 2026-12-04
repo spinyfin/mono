@@ -75,6 +75,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "aiReviewState",
         "aiReviewBadge",
         "aiReviewFindingsRevisionId",
+        "lastReviewedSha",
         "ciRequiredState",
         "ciRequiredDetail",
         "reviewRequiredState",
@@ -752,6 +753,19 @@ final class WorkCardSnapshotTests: XCTestCase {
                 },
                 mutate: {
                     var t = $0; t.aiReviewFindingsRevisionId = "task_followup_1"; return t
+                }
+            ),
+            Case(
+                name: "lastReviewedSha",
+                context: review,
+                base: {
+                    var t = Self.makeTask(id: "task_1", prURL: "https://github.com/example/repo/pull/42")
+                    t.aiReviewState = "not_reviewed"
+                    t.lastReviewedSha = nil
+                    return t
+                },
+                mutate: {
+                    var t = $0; t.lastReviewedSha = "abcdef1234567890"; return t
                 }
             ),
             Case(

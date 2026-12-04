@@ -107,6 +107,10 @@ enum BossRevealCapture {
             BossCardStatusCapture.start(path: path)
             return
         }
+        if state == "merge-popover" {
+            BossCardStatusCapture.startMergePopover(path: path)
+            return
+        }
         if state == "badge-width" {
             BossBadgeWidthCapture.start(path: path)
             return

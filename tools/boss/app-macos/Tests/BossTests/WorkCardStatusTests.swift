@@ -1,5 +1,6 @@
 import XCTest
 import SwiftUI
+import os
 @testable import Boss
 
 @MainActor
@@ -11,8 +12,8 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(WorkCardStatus.Tone.neutral.color, .secondary)
     }
 
-    private func task(kind: String = "chore") -> WorkTask {
-        WorkTask(id: "status-card", productID: "fixture", projectID: nil, kind: kind,
+    private func task(id: String = "status-card", kind: String = "chore") -> WorkTask {
+        WorkTask(id: id, productID: "fixture", projectID: nil, kind: kind,
                  name: "Card", description: "", status: "in_review", priority: "medium", ordinal: nil,
                  prURL: "https://github.com/example/repo/pull/42", deletedAt: nil,
                  createdAt: "2026-12-03", updatedAt: "2026-12-03")
@@ -365,6 +366,170 @@ final class WorkCardStatusTests: XCTestCase {
         changed.isRequestingMerge = true
         let slice = WorkBoardCardFooterSlice(snapshot: snapshot)
         XCTAssertNotEqual(WorkBoardCardFooter(slice: slice, actions: action), WorkBoardCardFooter(slice: slice, actions: changed))
+    }
+
+    func testMergePopoverAgreesWithAIReviewForFindingsAndFinishedRevision() {
+        let recorded = OSAllocatedUnfairLock(initialState: [MergePopoverDiagnostics.UnknownReviewRecord]())
+        MergePopoverDiagnostics.resetForTesting()
+        MergePopoverDiagnostics.setObserverForTesting { record in
+            recorded.withLock { $0.append(record) }
+        }
+        defer {
+            MergePopoverDiagnostics.setObserverForTesting(nil)
+            MergePopoverDiagnostics.resetForTesting()
+        }
+
+        let r1 = WorkCardRevisionRollup(
+            id: "rev-1", revisionSeq: 1, name: "PR #4215 review: 6 finding(s)",
+            revisionParentPrUrl: "https://github.com/spinyfin/mono/pull/4215"
+        )
+        let context = WorkCardSnapshotContext(column: .review, inReviewRevisions: [r1])
+
+        // 1. Dequeued on conflict with active merge intent, finished R1, and clean approved head (#4215).
+        var cleanAfterRevision = task()
+        cleanAfterRevision.prURL = "https://github.com/spinyfin/mono/pull/4215"
+        cleanAfterRevision.reviewRequiredState = "unknown"
+        cleanAfterRevision.prMergeableState = "conflicting"
+        cleanAfterRevision.aiReviewState = "reviewed_clean_pending"
+        cleanAfterRevision.aiReviewBadge = AIReviewBadgePresentation(
+            label: "AI review: clean", systemImage: "checkmark.seal.fill",
+            tooltip: "AI review passed for the current PR head."
+        )
+        cleanAfterRevision.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "a1b2c3d4e5f6")
+        cleanAfterRevision.mergeBlockingState = WorkMergeBlockingState(
+            kind: MergeBlockingKind.queueRejectedConflict, badgeLabel: "Queue rejected: conflict",
+            statusLine: "Removed from merge queue: conflict",
+            tooltip: "Evicted from merge queue due to a merge conflict"
+        )
+        let aiCleanAfterR1 = status(cleanAfterRevision, .aiReview, context: context)
+        let mergeCleanAfterR1 = status(cleanAfterRevision, .merge, context: context)
+        XCTAssertEqual(aiCleanAfterR1.tone, .good)
+        XCTAssertEqual(aiCleanAfterR1.summary, "AI review: current head is clean (addressed by R1)")
+        XCTAssertTrue(mergeCleanAfterR1.detail.contains(aiCleanAfterR1.summary), mergeCleanAfterR1.detail)
+        XCTAssertFalse(mergeCleanAfterR1.detail.contains("Review state unknown"), mergeCleanAfterR1.detail)
+
+        // 2. Findings verdict whose revision R1 has finished before head moves.
+        var findingsAddressed = task()
+        findingsAddressed.reviewRequiredState = "unknown"
+        findingsAddressed.aiReviewState = "reviewed_with_findings"
+        findingsAddressed.aiReviewBadge = AIReviewBadgePresentation(
+            label: "AI review: 6 findings", systemImage: "exclamationmark.circle.fill",
+            tooltip: "AI review found issues on the current PR head."
+        )
+        let aiFindings = status(findingsAddressed, .aiReview, context: context)
+        let mergeFindings = status(findingsAddressed, .merge, context: context)
+        XCTAssertEqual(aiFindings.tone, .pending)
+        XCTAssertEqual(aiFindings.summary, "AI review: 6 findings, addressed by R1")
+        XCTAssertTrue(mergeFindings.detail.contains(aiFindings.summary), mergeFindings.detail)
+        XCTAssertFalse(mergeFindings.detail.contains("Review state unknown"), mergeFindings.detail)
+
+        // 3. Findings revision delivered without moving the commit (`Findings addressed` badge).
+        var unmoved = task()
+        unmoved.reviewRequiredState = "unknown"
+        unmoved.aiReviewState = "review_not_required"
+        unmoved.aiReviewBadge = AIReviewBadgePresentation(
+            label: "Findings addressed", systemImage: "checkmark.circle",
+            tooltip: "The findings revision delivered without a new commit."
+        )
+        let aiUnmoved = status(unmoved, .aiReview, context: context)
+        let mergeUnmoved = status(unmoved, .merge, context: context)
+        XCTAssertEqual(aiUnmoved.tone, .neutral)
+        XCTAssertEqual(aiUnmoved.summary, "AI review: findings addressed by R1")
+        XCTAssertTrue(mergeUnmoved.detail.contains(aiUnmoved.summary), mergeUnmoved.detail)
+        XCTAssertFalse(mergeUnmoved.detail.contains("Review state unknown"), mergeUnmoved.detail)
+        XCTAssertTrue(recorded.withLock { $0.isEmpty })
+    }
+
+    func testMergePopoverAgreesWithAIReviewForCleanStaleAndNoReview() throws {
+        let recorded = OSAllocatedUnfairLock(initialState: [MergePopoverDiagnostics.UnknownReviewRecord]())
+        MergePopoverDiagnostics.resetForTesting()
+        MergePopoverDiagnostics.setObserverForTesting { record in
+            recorded.withLock { $0.append(record) }
+        }
+        defer {
+            MergePopoverDiagnostics.setObserverForTesting(nil)
+            MergePopoverDiagnostics.resetForTesting()
+        }
+
+        // Clean review on current head (even when GitHub branch-protection review is `"unknown"`).
+        for cleanState in ["reviewed_all_clear", "reviewed_clean_pending"] {
+            var clean = task()
+            clean.reviewRequiredState = "unknown"
+            clean.aiReviewState = cleanState
+            let ai = status(clean, .aiReview)
+            let merge = status(clean, .merge)
+            XCTAssertEqual(ai.tone, .good, cleanState)
+            XCTAssertEqual(ai.summary, "AI review: current head is clean")
+            XCTAssertTrue(merge.detail.contains(ai.summary), merge.detail)
+            XCTAssertFalse(merge.detail.contains("Review state unknown"), merge.detail)
+        }
+
+        // Stale review (older head): parsed off the wire from `last_reviewed_sha` and via `"stale"`.
+        let client = EngineClient(socketPath: "/tmp/boss-merge-popover-test.sock")
+        let parsedStale = try XCTUnwrap(client.parseTask([
+            "id": "stale-card",
+            "product_id": "fixture",
+            "kind": "task",
+            "name": "Stale PR",
+            "description": "",
+            "status": "in_review",
+            "priority": "medium",
+            "pr_url": "https://github.com/example/repo/pull/99",
+            "created_at": "2026-12-03",
+            "updated_at": "2026-12-03",
+            "ai_review_state": "not_reviewed",
+            "last_reviewed_sha": "abcdef1234567890",
+            "review_required_state": "unknown",
+        ]))
+        XCTAssertEqual(parsedStale.lastReviewedSha, "abcdef1234567890")
+        let aiStale = status(parsedStale, .aiReview)
+        let mergeStale = status(parsedStale, .merge)
+        XCTAssertEqual(aiStale.tone, .neutral)
+        XCTAssertEqual(aiStale.summary, "AI review: stale (older head abcdef1, current head not reviewed)")
+        XCTAssertTrue(mergeStale.detail.contains(aiStale.summary), mergeStale.detail)
+        XCTAssertFalse(mergeStale.detail.contains("Review state unknown"), mergeStale.detail)
+
+        var explicitStale = task()
+        explicitStale.reviewRequiredState = "unknown"
+        explicitStale.aiReviewState = "stale"
+        let aiExplicitStale = status(explicitStale, .aiReview)
+        let mergeExplicitStale = status(explicitStale, .merge)
+        XCTAssertEqual(aiExplicitStale.tone, .neutral)
+        XCTAssertEqual(aiExplicitStale.summary, "AI review: stale (older head, current head not reviewed)")
+        XCTAssertTrue(mergeExplicitStale.detail.contains(aiExplicitStale.summary), mergeExplicitStale.detail)
+        XCTAssertFalse(mergeExplicitStale.detail.contains("Review state unknown"), mergeExplicitStale.detail)
+
+        // No review run yet (`not_reviewed` with no `lastReviewedSha`): agrees with AI review icon, not unknown.
+        var unreviewed = task()
+        unreviewed.reviewRequiredState = "unknown"
+        unreviewed.aiReviewState = "not_reviewed"
+        let aiUnreviewed = status(unreviewed, .aiReview)
+        let mergeUnreviewed = status(unreviewed, .merge)
+        XCTAssertEqual(aiUnreviewed.tone, .neutral)
+        XCTAssertEqual(aiUnreviewed.summary, "AI review: current head not reviewed")
+        XCTAssertTrue(mergeUnreviewed.detail.contains(aiUnreviewed.summary), mergeUnreviewed.detail)
+        XCTAssertFalse(mergeUnreviewed.detail.contains("Review state unknown"), mergeUnreviewed.detail)
+        XCTAssertTrue(recorded.withLock { $0.isEmpty })
+
+        // No review signal at all for the PR: falls back to `"Review state unknown"` and logs it.
+        var noSignal = task(id: "missing-review-signal")
+        noSignal.reviewRequiredState = "unknown"
+        noSignal.aiReviewState = nil
+        let aiNoSignal = status(noSignal, .aiReview)
+        let mergeNoSignal = status(noSignal, .merge)
+        XCTAssertEqual(aiNoSignal.tone, .neutral)
+        XCTAssertEqual(aiNoSignal.summary, "AI review: not started")
+        XCTAssertTrue(mergeNoSignal.detail.contains("Review state unknown"), mergeNoSignal.detail)
+        let events = recorded.withLock { $0 }
+        XCTAssertEqual(events, [
+            MergePopoverDiagnostics.UnknownReviewRecord(
+                taskID: "missing-review-signal",
+                prURL: "https://github.com/example/repo/pull/42",
+                status: "in_review",
+                aiReviewState: nil,
+                reviewRequiredState: "unknown"
+            ),
+        ])
     }
 
 }

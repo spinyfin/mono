@@ -125,4 +125,123 @@ enum BossCardStatusCapture {
             }
         }
     }
+
+    private static func mergePopoverFixtures() -> [(String, WorkCardSnapshot)] {
+        func baseTask(id: String, name: String, number: Int) -> WorkTask {
+            var task = WorkTask(
+                id: id, productID: "fixture", projectID: "project", kind: "task",
+                name: name, description: "", status: "in_review",
+                priority: "medium", ordinal: number,
+                prURL: "https://github.com/spinyfin/mono/pull/\(number)",
+                deletedAt: nil, createdAt: "2026-12-03T12:00:00Z", updatedAt: "2026-12-03T12:00:00Z"
+            )
+            task.shortID = number
+            task.ciRequiredState = "success"
+            task.prMergeableState = "mergeable"
+            task.reviewRequiredState = "unknown"
+            return task
+        }
+
+        // 1. Dequeued on conflict with 6 findings addressed by R1 and clean approved head (#4215 shape).
+        var addressed = baseTask(id: "mp-1", name: "Dequeued after conflict with R1 finished", number: 4215)
+        addressed.prMergeableState = "conflicting"
+        addressed.aiReviewState = "reviewed_clean_pending"
+        addressed.aiReviewBadge = AIReviewBadgePresentation(
+            label: "AI review: clean", systemImage: "checkmark.seal.fill",
+            tooltip: "AI review passed for the current PR head."
+        )
+        addressed.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "a1b2c3d4e5f6")
+        addressed.mergeBlockingState = WorkMergeBlockingState(
+            kind: MergeBlockingKind.queueRejectedConflict, badgeLabel: "Queue rejected: conflict",
+            statusLine: "Removed from merge queue: conflict", tooltip: "Evicted from merge queue due to a merge conflict"
+        )
+        let addressedContext = WorkCardSnapshotContext(
+            column: .review, projectName: "Boss",
+            inReviewRevisions: [
+                WorkCardRevisionRollup(
+                    id: "rev-1", revisionSeq: 1, name: "PR #4215 review: 6 finding(s)",
+                    revisionParentPrUrl: addressed.prURL
+                ),
+            ],
+            showsTerminalButton: true, showsMergeWhenReady: true
+        )
+
+        // 2. Clean review on current head.
+        var clean = baseTask(id: "mp-2", name: "Clean review on current head", number: 4216)
+        clean.aiReviewState = "reviewed_all_clear"
+        clean.aiReviewBadge = AIReviewBadgePresentation(
+            label: "AI review: clean", systemImage: "checkmark.seal.fill",
+            tooltip: "AI review passed for the current PR head."
+        )
+        clean.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "f0e1d2c3b4a5")
+
+        // 3. Stale review (older head).
+        var stale = baseTask(id: "mp-3", name: "Stale review on older head", number: 4217)
+        stale.aiReviewState = "not_reviewed"
+        stale.lastReviewedSha = "9876543abcdef"
+        stale.mergeIntent = WorkMergeIntent(status: "needs_review", approvedHeadSha: "9876543abcdef",
+                                            decidedHeadSha: "112233445566", detail: "New commits pushed after approval.")
+
+        // 4. No review signal on PR (unknown fallback).
+        var unknown = baseTask(id: "mp-4", name: "No review signal reported", number: 4218)
+        unknown.aiReviewState = nil
+
+        let defaultContext = WorkCardSnapshotContext(
+            column: .review, projectName: "Boss", showsTerminalButton: true, showsMergeWhenReady: true
+        )
+        return [
+            ("1. Findings addressed by R1 (clean head)", WorkCardSnapshot.build(task: addressed, context: addressedContext)),
+            ("2. Clean review on current head", WorkCardSnapshot.build(task: clean, context: defaultContext)),
+            ("3. Stale review (older head)", WorkCardSnapshot.build(task: stale, context: defaultContext)),
+            ("4. No review signal (unknown)", WorkCardSnapshot.build(task: unknown, context: defaultContext)),
+        ]
+    }
+
+    static func startMergePopover(path: String) {
+        guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+        let items = mergePopoverFixtures()
+        let view = VStack(alignment: .leading, spacing: 18) {
+            Text("Kanban card & Merge status popover review states").font(.title2.bold())
+            ForEach(Array(items.enumerated()), id: \.offset) { _, pair in
+                let (heading, snap) = pair
+                let mergeStatus = snap.statuses.first { $0.id == .merge }!
+                HStack(alignment: .top, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(heading).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        WorkBoardCardView(snapshot: snap, onOpenTerminal: {}, onMergeWhenReady: {})
+                            .frame(width: 310)
+                    }
+                    WorkCardStatusPopoverContent(status: mergeStatus)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color(nsColor: .controlBackgroundColor))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                                )
+                        )
+                        .padding(.top, 20)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(24)
+        .frame(width: 760, height: 920, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+        let captureWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 920),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        captureWindow.contentView = NSHostingView(rootView: view)
+        window = captureWindow
+        DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
+            do {
+                try BossWindowCapture.captureWindow(captureWindow, to: path)
+                NSApp.terminate(nil)
+            } catch {
+                fputs("Merge popover capture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    }
 }
