@@ -2246,7 +2246,22 @@ impl WorkDb {
             with_dependency_audit_context(&tx, "add_dependency", boss_protocol::LAST_STATUS_ACTOR_HUMAN, || {
                 insert_validated_dependency_edge(&tx, dependent_id, prerequisite_id, relation, &now)
             })?;
+        let resolved_link_question = if relation == RELATION_BLOCKS {
+            crate::prerequisite_edge_resolution::resolve_matching_link_question(
+                &tx,
+                dependent_id,
+                prerequisite_id,
+                &now,
+                boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            )?
+        } else {
+            None
+        };
         let reaped = maybe_engine_block_dependent(&mut pending, &tx, dependent_id, &now)?;
+        if let Some(question) = resolved_link_question {
+            crate::prerequisite_edge_resolution::queue_after_edge(&tx, dependent_id, &question)?;
+            crate::prerequisite_question::stamp_answered_waiting(&tx, dependent_id)?;
+        }
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok((edge, reaped))
     }
