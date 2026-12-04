@@ -47,23 +47,6 @@ EXPORTED_PATH_VARS = (
     "TMPDIR",
 )
 
-WRITE_PROGRAMS = {
-    "touch",
-    "rm",
-    "mv",
-    "cp",
-    "tee",
-    "chmod",
-    "chown",
-    "mkdir",
-    "rmdir",
-    "ln",
-    "dd",
-    "install",
-    "truncate",
-    "rsync",
-}
-
 STATIC_BROAD_ROOTS = frozenset((
     "/",
     "/Users",
@@ -588,6 +571,11 @@ def canonicalise_permission_request(payload, policy):
         if not isinstance(query, str) or not query.strip():
             fail_closed("%s requires a non-empty string query" % (native_tool,))
         search_root = resource or payload_cwd
+        root_forms = set(resolve_candidate_forms(search_root, policy, payload_cwd))
+        for operand in present_paths:
+            if not root_forms.intersection(resolve_candidate_forms(operand, policy, payload_cwd)):
+                fail_closed("%s path operand differs from search root" % (native_tool,))
+            effective_paths.append(operand)
         effective_paths.append(search_root)
         tool_input["path"] = search_root
         tool_input["file_path"] = search_root

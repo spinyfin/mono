@@ -429,6 +429,44 @@ async fn standard_worker_mediates_fs_read_fs_write_and_shell_and_fences_protecte
         );
     }
 
+    // Search aliases must agree with the native root, including relative paths.
+    for tool in ["file_search", "grep_search"] {
+        for alias in ["path", "targetFile", "file_path", "target_file"] {
+            for operand in [
+                runtime.kiro_home.display().to_string(),
+                boss_data_dir.display().to_string(),
+                "/".to_owned(),
+                sub_dir.display().to_string(),
+            ] {
+                let (behavior, message) = invoke_json(
+                    &runtime.control_dir,
+                    &pr_payload(
+                        &ws,
+                        tool,
+                        "fs_read",
+                        &ws.display().to_string(),
+                        json!({"query": "x", (alias): operand}),
+                    ),
+                    &[],
+                );
+                assert_eq!(behavior, "deny", "{tool} {alias}: {message}");
+                assert!(message.contains("differs from search root"), "{message}");
+            }
+            let (behavior, message) = invoke_json(
+                &runtime.control_dir,
+                &pr_payload(
+                    &ws,
+                    tool,
+                    "fs_read",
+                    &ws.display().to_string(),
+                    json!({"query": "x", (alias): "."}),
+                ),
+                &[],
+            );
+            assert_eq!(behavior, "allow", "{tool} {alias}: {message}");
+        }
+    }
+
     // --- fs_read denied (protected roots, sibling run, broad machine roots) ---
     for denied_read in [
         boss_data_dir.join("state.db"),

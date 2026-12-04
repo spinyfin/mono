@@ -754,11 +754,8 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
             }
         }
         let driver = match permissions::resolve_driver_for_guard(&record.driver_id) {
-            Some(driver) => driver,
-            None => match DriverRegistry::default().require(&record.driver_id) {
-                Ok(driver) => driver,
-                Err(error) => return Ok(outcome(command, ResultCode::Rejected, error.to_string(), None)),
-            },
+            Ok(driver) => driver,
+            Err(error) => return Ok(outcome(command, ResultCode::Rejected, error.to_string(), None)),
         };
         let tmux = self
             .tmux
@@ -819,10 +816,7 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
 
     fn gesture(&self, record: &ExecutionRecord, deliver: &Deliver) -> Result<Gesture> {
         if deliver.kind == DeliveryKind::Interrupt as i32 {
-            let driver = match permissions::resolve_driver_for_guard(&record.driver_id) {
-                Some(driver) => driver,
-                None => DriverRegistry::default().require(&record.driver_id)?,
-            };
+            let driver = permissions::resolve_driver_for_guard(&record.driver_id)?;
             let plan = driver.interrupt_plan().context("driver does not support interrupt")?;
             return Ok(Gesture::Keys {
                 key: plan.gesture.key,

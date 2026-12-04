@@ -222,6 +222,12 @@ impl DriverRegistry {
         self.drivers.get(slug).or_else(|| self.guard_only_drivers.get(slug))
     }
 
+    /// Resolve a dispatchable or guard-only driver, failing for unknown slugs.
+    pub fn require_for_guard(&self, slug: &str) -> Result<&Arc<dyn AgentDriver>, UnknownDriverSlug> {
+        self.get_for_guard(slug)
+            .ok_or_else(|| UnknownDriverSlug(slug.to_owned()))
+    }
+
     /// Every registered slug, in unspecified order.
     ///
     /// Exists so a behaviour that must hold for *all* drivers can be asserted
@@ -972,8 +978,14 @@ mod tests {
         assert!(registry.require("kiro").is_err());
         assert!(!registry.slugs().any(|s| s == "kiro"));
         let guard_driver = registry
-            .get_for_guard("kiro")
+            .require_for_guard("kiro")
             .expect("kiro should be resolvable for guard/integrity checks");
         assert_eq!(guard_driver.descriptor().name, "kiro");
+        let dispatchable = registry.require_for_guard("claude").unwrap();
+        assert!(Arc::ptr_eq(dispatchable, registry.get("claude").unwrap()));
+        assert_eq!(
+            registry.require_for_guard("unknown").err().unwrap().to_string(),
+            registry.require("unknown").err().unwrap().to_string(),
+        );
     }
 }

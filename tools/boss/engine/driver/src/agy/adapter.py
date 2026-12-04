@@ -56,22 +56,6 @@ EXPORTED_PATH_VARS = (
     "HOME",
 )
 
-WRITE_PROGRAMS = {
-    "touch",
-    "rm",
-    "mv",
-    "cp",
-    "tee",
-    "chmod",
-    "chown",
-    "mkdir",
-    "rmdir",
-    "ln",
-    "dd",
-    "install",
-    "truncate",
-    "rsync",
-}
 
 
 def fail_closed(reason):

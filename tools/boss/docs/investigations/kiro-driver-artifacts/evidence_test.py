@@ -194,6 +194,18 @@ class EvidenceTest(unittest.TestCase):
                 self.assertIn("command", allow_entry["tool_input_keys"])
                 self.assertTrue(allow_entry["resource_matches_command"])
                 self.assertTrue(deny_entry["resource_matches_command"])
+            elif tool_name in {"file_search", "grep_search"}:
+                for entry in (allow_entry, deny_entry):
+                    root = entry["search_root"]
+                    self.assertTrue(root["resource_matches_work"])
+                    self.assertTrue(root["operands_match_resource"])
+                    self.assertEqual(root["operand_keys"], [
+                        key for key in ("path", "targetFile", "file_path", "target_file")
+                        if key in entry["tool_input_keys"]
+                    ])
+                    # These calls have no explicit root operand; this is an
+                    # observation of requests, not proof the schema forbids one.
+                    self.assertEqual(root["operand_keys"], [])
             elif tool_name == "delete_file":
                 self.assertIn("targetFile", allow_entry["tool_input_keys"])
                 self.assertTrue(allow_entry["resource_matches_target"])

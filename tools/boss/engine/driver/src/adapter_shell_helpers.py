@@ -646,6 +646,23 @@ def is_recursive_rm(rest):
     return False
 
 
+WRITE_PROGRAMS = {
+    "touch",
+    "rm",
+    "mv",
+    "cp",
+    "tee",
+    "chmod",
+    "chown",
+    "mkdir",
+    "rmdir",
+    "ln",
+    "dd",
+    "install",
+    "truncate",
+    "rsync",
+}
+
 NON_WRITING_KINDS = ("reviewer", "triage", "answer_agent", "review_guide", "progression")
 SED_RANGE_RE = re.compile(r"[0-9$]+(?:,[0-9$]+)?p")
 
