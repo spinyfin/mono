@@ -66,6 +66,9 @@ pub struct CoordinatorChatConnectionState {
     #[serde(default)]
     #[builder(default)]
     pub supports_native_subagent_launch_mode: bool,
+    #[serde(default)]
+    #[builder(default)]
+    pub supports_session_context_limit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -399,11 +402,28 @@ pub enum CoordinatorChatTurnOrigin {
     Unknown,
 }
 
+/// Provenance of [`CoordinatorChatUsage::size`] when reported by the backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinatorChatContextLimitKind {
+    /// Point at which automatic context compaction fires (e.g. Claude Code's
+    /// `autoCompactThreshold`).
+    AutoCompact,
+    /// Raw context window size when no auto-compaction threshold applies or is
+    /// reported (e.g. auto-compaction disabled, or only model window known).
+    ContextWindow,
+    #[serde(other)]
+    Unknown,
+}
+
 /// Context window and cost snapshot reported by the agent.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct CoordinatorChatUsage {
     pub size: u64,
     pub used: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_kind: Option<CoordinatorChatContextLimitKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_amount: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -568,5 +588,37 @@ mod tests {
         assert_eq!(encoded["kind"]["type"], "notice");
         assert_eq!(encoded["kind"]["notice_kind"], "compaction");
         assert_eq!(serde_json::from_value::<CoordinatorChatItem>(encoded).unwrap(), notice);
+    }
+
+    #[test]
+    fn usage_limit_kind_round_trips_and_tolerates_unknown_variants() {
+        let auto_compact = CoordinatorChatUsage::builder()
+            .size(367_000)
+            .used(161_000)
+            .limit_kind(CoordinatorChatContextLimitKind::AutoCompact)
+            .model("claude-opus-4-6")
+            .build();
+        let encoded = serde_json::to_value(&auto_compact).unwrap();
+        assert_eq!(encoded["limit_kind"], "auto_compact");
+        assert_eq!(
+            serde_json::from_value::<CoordinatorChatUsage>(encoded).unwrap(),
+            auto_compact
+        );
+
+        let omitted = CoordinatorChatUsage::builder().size(0).used(161_000).build();
+        let omitted_json = serde_json::to_value(&omitted).unwrap();
+        assert!(omitted_json.get("limit_kind").is_none());
+        assert_eq!(
+            serde_json::from_value::<CoordinatorChatUsage>(omitted_json).unwrap(),
+            omitted
+        );
+
+        let future: CoordinatorChatUsage = serde_json::from_value(json!({
+            "size": 500_000,
+            "used": 100_000,
+            "limit_kind": "future_runtime_budget",
+        }))
+        .unwrap();
+        assert_eq!(future.limit_kind, Some(CoordinatorChatContextLimitKind::Unknown));
     }
 }

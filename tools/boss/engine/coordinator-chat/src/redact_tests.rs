@@ -111,13 +111,15 @@ fn redacts_every_chat_item_kind_and_text_field() {
             seq: 9,
             updated_seq: 9,
             ts_ms: 9,
-            kind: CoordinatorChatItemKind::Usage(CoordinatorChatUsage {
-                used: 100,
-                size: 1000,
-                cost_amount: Some(0.01),
-                cost_currency: Some(format!("USD-{TEST_SECRET}")),
-                model: Some(format!("model-{TEST_SECRET}")),
-            }),
+            kind: CoordinatorChatItemKind::Usage(
+                CoordinatorChatUsage::builder()
+                    .used(100)
+                    .size(1000)
+                    .cost_amount(0.01)
+                    .cost_currency(format!("USD-{TEST_SECRET}"))
+                    .model(format!("model-{TEST_SECRET}"))
+                    .build(),
+            ),
         },
         CoordinatorChatItem {
             id: "unknown-10".to_owned(),
@@ -158,13 +160,14 @@ fn redacts_connection_state_and_in_progress_snapshot() {
         .agent_version(format!("1.0-{TEST_SECRET}"))
         .mode(format!("auto-{TEST_SECRET}"))
         .model(format!("opus-{TEST_SECRET}"))
-        .usage(CoordinatorChatUsage {
-            used: 10,
-            size: 100,
-            cost_amount: None,
-            cost_currency: Some(format!("USD-{TEST_SECRET}")),
-            model: Some(format!("opus-{TEST_SECRET}")),
-        })
+        .usage(
+            CoordinatorChatUsage::builder()
+                .used(10)
+                .size(100)
+                .cost_currency(format!("USD-{TEST_SECRET}"))
+                .model(format!("opus-{TEST_SECRET}"))
+                .build(),
+        )
         .build();
     redactor.redact_connection_state(&mut state);
     let serialized = serde_json::to_string(&state).unwrap();

@@ -16,13 +16,15 @@ diff --git a/src/native-subagents.ts b/src/native-subagents.ts
    sessionId: string;
    parentSessionId: string;
    parentToolUseId?: string;
-@@ -148,4 +150,6 @@
+@@ -148,6 +150,8 @@
    launchTool?: string;
    /** The task of the subagent that started this one. None means the root session. */
    parentTaskId?: string;
 +  /** Authoritative SDK `task_started.is_backgrounded` flag, when present. */
 +  isBackgrounded?: boolean;
  };
+ 
+ /**
 @@ -242,6 +246,7 @@
    private readonly children: Map<string, NativeSubagent>;
    private readonly taskByToolUse: Map<string, string>;
@@ -175,6 +177,155 @@ diff --git a/src/acp-subagents.ts b/src/acp-subagents.ts
    | SubagentSpawnedUpdate
    | SubagentStateUpdate
    | AsyncTaskSpawnedUpdate
+diff --git a/src/context-window.ts b/src/context-window.ts
+--- a/src/context-window.ts
++++ b/src/context-window.ts
+@@ -157,3 +157,110 @@
+   const usage = await query.getContextUsage({ detail: "summary" });
+   return usage.rawMaxTokens > 0 ? usage.rawMaxTokens : undefined;
+ }
++
++/** Advertised under `_meta.jetbrains.air.capabilities` so clients can detect verified context limits. */
++export const SESSION_CONTEXT_LIMIT_CAPABILITY = "sessionContextLimit";
++
++export type SessionContextLimitKind = "auto_compact" | "context_window";
++
++export type SessionContextLimit = {
++  size: number;
++  kind: SessionContextLimitKind;
++  window?: number;
++  /** True when derived from `getContextUsage` rather than `result.modelUsage`. */
++  authoritativeContextUsage: boolean;
++};
++
++function positiveTokenCount(value: unknown): number | undefined {
++  return typeof value === "number" && Number.isFinite(value) && value > 0
++    ? Math.floor(value)
++    : undefined;
++}
++
++/**
++ * Derive the session's effective context limit from `query.getContextUsage`.
++ *
++ * When auto-compaction is enabled and Claude Code reports `autoCompactThreshold`,
++ * that threshold is the point where auto-compaction fires and becomes `size`,
++ * with `rawMaxTokens` preserved as `window`. When auto-compaction is disabled
++ * (`isAutoCompactEnabled === false`) or `autoCompactThreshold` is absent, a
++ * positive `rawMaxTokens` (or `maxTokens`) is reported explicitly as
++ * `"context_window"`. Returns `undefined` when no positive runtime figure is
++ * present — never falls back to a hardcoded constant.
++ */
++export function contextLimitFromUsageResponse(
++  usage:
++    | {
++        autoCompactThreshold?: unknown;
++        isAutoCompactEnabled?: unknown;
++        rawMaxTokens?: unknown;
++        maxTokens?: unknown;
++      }
++    | null
++    | undefined,
++): SessionContextLimit | undefined {
++  if (!usage || typeof usage !== "object") return undefined;
++  const threshold = positiveTokenCount(usage.autoCompactThreshold);
++  const window = positiveTokenCount(usage.rawMaxTokens) ?? positiveTokenCount(usage.maxTokens);
++  if (usage.isAutoCompactEnabled !== false && threshold !== undefined) {
++    return {
++      size: threshold,
++      kind: "auto_compact",
++      ...(window !== undefined ? { window } : {}),
++      authoritativeContextUsage: true,
++    };
++  }
++  if (window !== undefined) {
++    return {
++      size: window,
++      kind: "context_window",
++      authoritativeContextUsage: true,
++    };
++  }
++  return undefined;
++}
++
++/**
++ * Fallback limit from `result.modelUsage[model].contextWindow`, used only when
++ * `getContextUsage` has not yet reported a limit for the current model epoch.
++ * Tagged `"context_window"` with `authoritativeContextUsage: false` so a
++ * subsequent `getContextUsage` read upgrades it when auto-compaction applies.
++ */
++export function contextLimitFromModelUsage(
++  contextWindow: unknown,
++): SessionContextLimit | undefined {
++  const window = positiveTokenCount(contextWindow);
++  if (window === undefined) return undefined;
++  return {
++    size: window,
++    kind: "context_window",
++    authoritativeContextUsage: false,
++  };
++}
++
++export function sameWireContextLimit(
++  a: SessionContextLimit | undefined,
++  b: SessionContextLimit | undefined,
++): boolean {
++  if (a === b) return true;
++  if (!a || !b) return false;
++  return a.size === b.size && a.kind === b.kind && a.window === b.window;
++}
++
++export function contextLimitMeta(
++  limit: SessionContextLimit | undefined,
++): { kind: SessionContextLimitKind; window?: number } | undefined {
++  if (!limit || limit.size <= 0) return undefined;
++  return {
++    kind: limit.kind,
++    ...(limit.window !== undefined ? { window: limit.window } : {}),
++  };
++}
++
++export async function readSessionContextLimit(
++  query: Partial<Pick<Query, "getContextUsage">>,
++): Promise<SessionContextLimit | undefined> {
++  if (typeof query.getContextUsage !== "function") return undefined;
++  const usage = await query.getContextUsage({ detail: "summary" });
++  return contextLimitFromUsageResponse(usage);
++}
+diff --git a/src/exit-plan.ts b/src/exit-plan.ts
+--- a/src/exit-plan.ts
++++ b/src/exit-plan.ts
+@@ -7,6 +7,7 @@
+   type ClearContextTurn,
+   continuePlanInFreshContext,
+ } from "./clear-context-coordinator.js";
++import { contextLimitMeta, type SessionContextLimit } from "./context-window.js";
+ import { parseToolResultMeta } from "./tool-result-meta.js";
+ 
+ export function acceptedPlanToolResult(
+@@ -224,9 +225,22 @@
+           });
+           // Otherwise the client shows the old context's usage until the fresh
+           // context first reports its own.
++          const current = this.host.currentSession(id) as
++            | (Session & {
++                contextLimit?: SessionContextLimit;
++                contextLastPublishedLimit?: SessionContextLimit;
++              })
++            | undefined;
++          const limitMeta = contextLimitMeta(current?.contextLimit);
++          if (current) current.contextLastPublishedLimit = current.contextLimit;
+           await this.host.sessionUpdate({
+             sessionId: id,
+-            update: { sessionUpdate: "usage_update", used: 0, size: contextWindowSize },
++            update: {
++              sessionUpdate: "usage_update",
++              used: 0,
++              size: current?.contextLimit?.size ?? contextWindowSize,
++              ...(limitMeta ? { _meta: { "_claude/contextLimit": limitMeta } } : {}),
++            },
+           });
+           // The approved plan becomes the session's plan once the fresh
+           // context that carries it out exists. Its ExitPlanMode ended with
 diff --git a/src/tool-calls/renderer.ts b/src/tool-calls/renderer.ts
 --- a/src/tool-calls/renderer.ts
 +++ b/src/tool-calls/renderer.ts
@@ -244,16 +395,93 @@ diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
  import {
    agent as acpAgent,
    AgentApp,
-@@ -1921,6 +1922,7 @@
+@@ -431,11 +432,14 @@
+   type FastModeReport,
+ } from "../session-fast-mode.js";
+ import {
+-  cacheResultContextWindow,
+   clearContextWindowCache,
+-  immediateContextWindow,
++  contextLimitFromModelUsage,
++  contextLimitMeta,
+   providerCacheKeyFor,
+-  readContextWindow,
++  readSessionContextLimit,
++  sameWireContextLimit,
++  SESSION_CONTEXT_LIMIT_CAPABILITY,
++  type SessionContextLimit,
+ } from "../context-window.js";
+ import { isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
+ import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "../startup-failure.js";
+@@ -1139,6 +1143,12 @@
+    *  while it is false: the flag, not the value, tells, because an
+    *  authoritative window can equal DEFAULT_CONTEXT_WINDOW. */
+   contextWindowAuthoritative: boolean;
++  contextLimit?: SessionContextLimit;
++  contextLastPublishedLimit?: SessionContextLimit;
++  contextLimitEpoch?: number;
++  contextLimitRefreshing?: boolean;
++  contextLimitRerun?: boolean;
++  lastUsageModel?: string;
+   /** Stable identifier of the LLM backend this session's query was created
+    *  against, derived from the routing-relevant vars of the exact `env` handed
+    *  to the SDK at query creation (see {@link providerCacheKeyFor}). The context
+@@ -1921,6 +1931,8 @@
                  AIR_DIFF_PATCH_CAPABILITY,
                  AIR_PLAN_FILE_CAPABILITY,
                  AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
 +                NATIVE_SUBAGENT_LAUNCH_MODE_CAPABILITY,
++                SESSION_CONTEXT_LIMIT_CAPABILITY,
                  ...this.sessionIndex.capabilities(),
                ),
                AIR_GOAL_KEY,
-@@ -5329,7 +5331,8 @@
-                     launchTool: message.tool_use_id
+@@ -3479,21 +3491,26 @@
+     >(
+       update: T,
+     ): T => {
++      session.contextLastPublishedLimit = session.contextLimit;
++      const limitMeta = contextLimitMeta(session.contextLimit);
++      let nextMeta: Record<string, unknown> = { ...(update._meta ?? {}) };
+       if (pendingRateLimit !== null) {
+-        update = {
+-          ...update,
+-          _meta: { "_claude/rateLimit": pendingRateLimit, ...(update._meta ?? {}) },
+-        };
++        nextMeta = { "_claude/rateLimit": pendingRateLimit, ...nextMeta };
+         pendingRateLimit = null;
+       }
+-      if (!lastAssistantModel) return update;
++      if (lastAssistantModel) {
++        session.lastUsageModel = lastAssistantModel;
++        nextMeta["_claude/model"] = lastAssistantModel;
++      }
++      if (limitMeta) {
++        nextMeta["_claude/contextLimit"] = limitMeta;
++      }
++      const { _meta: _previousMeta, ...rest } = update;
+       return {
+-        ...update,
+-        _meta: {
+-          ...(update._meta ?? {}),
+-          "_claude/model": lastAssistantModel,
+-        },
+-      };
++        ...rest,
++        size: session.contextLimit?.size ?? 0,
++        ...(Object.keys(nextMeta).length > 0 ? { _meta: nextMeta } : {}),
++      } as T;
+     };
+ 
+     const internalErrorForClient = (data: unknown, rawDetail?: string) =>
+@@ -4911,6 +4928,7 @@
+                 break;
+               }
+               case "local_command_output": {
++                this.refreshContextWindowInBackground(params.sessionId, session);
+                 if (compaction.consumeDuplicateErrorOutput(message.content)) {
+                   break;
+                 }
+@@ -5330,6 +5348,7 @@
                        ? session.toolUseCache[message.tool_use_id]?.name
                        : undefined,
                      parentTaskId: message.parent_task_id,
@@ -261,7 +489,83 @@ diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
                    },
                    sendUpdate,
                  );
-@@ -8091,6 +8094,7 @@
+@@ -5847,28 +5866,20 @@
+                   resultModelUsage,
+                 );
+               }
+-              // Only overwrite when we have an authoritative, sane value. A miss
+-              // (e.g. a turn with no top-level assistant message), or a
+-              // nonsensical non-positive/NaN window (observed from third-party
+-              // backends), would otherwise discard the window learned on a prior
+-              // turn and leave the next prompt's mid-stream updates reporting a
+-              // wrong size. `cacheContextWindow` applies the same `> 0` guard, so
+-              // a bad value never reaches the cross-session cache either.
+-              if (
+-                matchingModelUsage &&
+-                typeof matchingModelUsage.usage.contextWindow === "number" &&
+-                matchingModelUsage.usage.contextWindow > 0
+-              ) {
+-                session.contextWindowSize = matchingModelUsage.usage.contextWindow;
+-                session.contextWindowAuthoritative = true;
+-                // Authoritative: fold it into the cross-session cache (see
+-                // `cacheResultContextWindow`).
+-                cacheResultContextWindow(
+-                  session.providerCacheKey,
+-                  matchingModelUsage.key,
+-                  lastAssistantModel,
+-                  matchingModelUsage.usage.contextWindow,
++              // Only fall back to `result.modelUsage.contextWindow` when
++              // `getContextUsage` has not yet reported an authoritative session
++              // limit for the current model epoch. `modelUsage.contextWindow`
++              // is the raw API capacity and must never overwrite Claude Code's
++              // resolved compaction threshold or window; when used as a
++              // fallback it is explicitly tagged `"context_window"`.
++              if (!session.contextLimit?.authoritativeContextUsage) {
++                const fallbackLimit = contextLimitFromModelUsage(
++                  matchingModelUsage?.usage.contextWindow,
+                 );
++                if (fallbackLimit) {
++                  session.contextLimit = fallbackLimit;
++                  session.contextWindowSize = fallbackLimit.size;
++                }
+               }
+ 
+               session.lastTotalCostUsd = message.total_cost_usd;
+@@ -5891,6 +5902,7 @@
+                   }),
+                 });
+               }
++              this.refreshContextWindowInBackground(params.sessionId, session);
+ 
+               // A model cycle that Claude Code started on its own ends at its
+               // result, after its usage, also after a cancel. A turn that
+@@ -6425,6 +6437,7 @@
+                 const model = message.event.message.model;
+                 if (model && model !== "<synthetic>") {
+                   lastAssistantModel = model;
++                  session.lastUsageModel = model;
+                   // `message_start` arrives with the first streamed token, close to
+                   // when the provider wrote the cache. The `assistant` message
+                   // below covers a response that was not streamed (the CLI's
+@@ -6791,6 +6804,7 @@
+               }
+               if (message.message.model && message.message.model !== "<synthetic>") {
+                 lastAssistantModel = message.message.model;
++                session.lastUsageModel = message.message.model;
+               }
+               if (message.error) {
+                 lastAssistantError = message.error;
+@@ -7174,6 +7188,9 @@
+             if (cleared?.length) await this.publishPromptSuggestions(params.sessionId, cleared);
+             // The recorded request and TTL describe the dropped conversation.
+             session.idleCompaction?.reset();
++            session.contextUsedTokens = undefined;
++            session.lastUsageModel = undefined;
++            this.refreshContextWindowInBackground(params.sessionId, session);
+             break;
+           }
+           case "tool_use_summary":
+@@ -8091,6 +8108,7 @@
          parentToolUseId?: string;
          name: string;
          task: string;
@@ -269,7 +573,7 @@ diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
          reconstructable: boolean;
          announced: boolean;
          terminalState?: "completed" | "failed" | "cancelled";
-@@ -8161,6 +8165,7 @@
+@@ -8161,6 +8179,7 @@
              ...(ownerToolUseId ? { parentToolUseId: ownerToolUseId } : {}),
              name,
              task,
@@ -277,7 +581,7 @@ diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
              reconstructable: true,
              announced: false,
              terminalState: replayTerminalStates.get(block.id),
-@@ -8208,6 +8213,8 @@
+@@ -8208,6 +8227,8 @@
              sessionId: parentSessionId,
              update: {
                sessionUpdate: "subagent_spawned",
@@ -286,3 +590,225 @@ diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
                subagentSessionId: child.sessionId,
                name: child.name,
                task: child.task,
+@@ -9578,35 +9599,96 @@
+     });
+   }
+ 
++  private async publishSessionUsageSnapshot(sessionId: string, session: Session): Promise<void> {
++    if (session.contextUsedTokens === undefined) return;
++    session.contextLastPublishedLimit = session.contextLimit;
++    const limitMeta = contextLimitMeta(session.contextLimit);
++    const meta: Record<string, unknown> = {
++      ...(session.lastUsageModel ? { "_claude/model": session.lastUsageModel } : {}),
++      ...(limitMeta ? { "_claude/contextLimit": limitMeta } : {}),
++    };
++    try {
++      await this.client.sessionUpdate({
++        sessionId,
++        update: {
++          sessionUpdate: "usage_update",
++          used: session.contextUsedTokens,
++          size: session.contextLimit?.size ?? 0,
++          ...(session.lastTotalCostUsd !== undefined
++            ? { cost: { amount: session.lastTotalCostUsd, currency: "USD" } }
++            : {}),
++          ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
++        },
++      });
++    } catch (error) {
++      this.logger.error(`Failed to publish context limit update for session ${sessionId}:`, error);
++    }
++  }
++
+   /**
+-   * Replace the default context window with `getContextUsage().rawMaxTokens`
+-   * (`readContextWindow`), without blocking the caller. Without it, a model
+-   * with a 200K window (`claude-sonnet-4-5`, or any model under
+-   * `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`) would show the 1M default until the
+-   * first result's modelUsage arrives. A later result still overwrites this.
++   * Read the session's effective context limit (`autoCompactThreshold` when
++   * auto-compaction is enabled, else the raw window) via `getContextUsage` in
++   * the background without blocking setup, switches, or turn completion.
++   * Coalesces concurrent triggers and re-reads after model/settings/turn
++   * changes so runtime updates propagate immediately.
+    */
+   private refreshContextWindowInBackground(sessionId: string, session: Session): void {
+-    if (session.contextWindowAuthoritative) return;
++    if (typeof session.query?.getContextUsage !== "function") return;
++    if (session.contextLimitRefreshing) {
++      session.contextLimitRerun = true;
++      return;
++    }
++    session.contextLimitRefreshing = true;
+     const { query } = session;
+-    const modelId = session.models.currentModelId;
+-    const stillCurrent = () =>
+-      this.sessions[sessionId] === session &&
+-      session.query === query &&
+-      session.models.currentModelId === modelId;
+-    // A synchronous throw must not fail the caller either.
+-    Promise.resolve()
+-      .then(() => readContextWindow(query))
+-      .then(
+-        (window) => {
+-          if (!stillCurrent() || session.contextWindowAuthoritative) return;
+-          if (window === undefined) return;
+-          session.contextWindowSize = window;
+-          session.contextWindowAuthoritative = true;
+-        },
+-        (error) => {
+-          if (stillCurrent()) this.logger.error("Failed to read the context window:", error);
+-        },
+-      );
++    void (async () => {
++      try {
++        do {
++          session.contextLimitRerun = false;
++          const epoch = session.contextLimitEpoch ?? 0;
++          try {
++            const limit = await readSessionContextLimit(query);
++            if (
++              this.sessions[sessionId] !== session ||
++              session.query !== query ||
++              (session.contextLimitEpoch ?? 0) !== epoch
++            ) {
++              continue;
++            }
++            if (limit !== undefined) {
++              session.contextLimit = limit;
++              session.contextWindowSize = limit.size;
++              session.contextWindowAuthoritative = true;
++            }
++            if (
++              session.contextUsedTokens !== undefined &&
++              !sameWireContextLimit(session.contextLastPublishedLimit, session.contextLimit)
++            ) {
++              await this.publishSessionUsageSnapshot(sessionId, session);
++            }
++          } catch (error) {
++            if (
++              this.sessions[sessionId] === session &&
++              session.query === query &&
++              (session.contextLimitEpoch ?? 0) === epoch
++            ) {
++              this.logger.error("Failed to read the context window:", error);
++              if (
++                session.contextUsedTokens !== undefined &&
++                !sameWireContextLimit(session.contextLastPublishedLimit, session.contextLimit)
++              ) {
++                await this.publishSessionUsageSnapshot(sessionId, session);
++              }
++            }
++          }
++        } while (
++          session.contextLimitRerun &&
++          this.sessions[sessionId] === session &&
++          session.query === query
++        );
++      } finally {
++        session.contextLimitRefreshing = false;
++      }
++    })();
+   }
+ 
+   private async applyConfigOptionValue(
+@@ -9626,16 +9708,14 @@
+       const modelChanged = session.models.currentModelId !== value;
+       if (modelChanged) {
+         session.idleCompaction?.disarm("model change");
+-        // Seed the new model's context window WITHOUT awaited IPC on the
+-        // switch path: cached authoritative value if we've already learned it
+-        // (from a prior turn's `result.modelUsage`), else the default. SDK
+-        // control requests are serialized over one channel, so an awaited
+-        // `getContextUsage` here would delay the rest of the switch (issues
+-        // #886/#880); the default is instead replaced in the background once
+-        // the switch is done (`refreshContextWindowInBackground`).
+-        const seeded = immediateContextWindow(session.providerCacheKey, value, newModelInfo);
+-        session.contextWindowSize = seeded.size;
+-        session.contextWindowAuthoritative = seeded.authoritative;
++        // Clear the previous model's limit rather than guessing a constant or
++        // reusing a cross-session cache; `refreshContextWindowInBackground`
++        // reads the new model's limit from the runtime once the switch settles.
++        session.contextLimit = undefined;
++        session.contextWindowSize = 0;
++        session.contextWindowAuthoritative = false;
++        session.lastUsageModel = undefined;
++        session.contextLimitEpoch = (session.contextLimitEpoch ?? 0) + 1;
+       }
+       session.models = { ...session.models, currentModelId: value };
+ 
+@@ -9727,7 +9807,16 @@
+         else await this.sessionModes.publishFallbackState(sessionId, session);
+       }
+       // Last, so the switch's own control requests don't queue behind it.
+-      if (modelChanged) this.refreshContextWindowInBackground(sessionId, session);
++      if (modelChanged) {
++        if (typeof session.query?.getContextUsage === "function") {
++          this.refreshContextWindowInBackground(sessionId, session);
++        } else if (
++          session.contextUsedTokens !== undefined &&
++          !sameWireContextLimit(session.contextLastPublishedLimit, session.contextLimit)
++        ) {
++          await this.publishSessionUsageSnapshot(sessionId, session);
++        }
++      }
+     } else if (configId === AGENT_CONFIG_ID) {
+       // Live agent switch — no subprocess restart needed. Apply the SDK flag
+       // first so a rejected control request leaves both `currentAgent` and the
+@@ -10106,6 +10195,10 @@
+ 
+     const settingsManager = new SettingsManager(params.cwd, {
+       logger: this.logger,
++      onChange: () => {
++        const current = this.sessions[sessionId];
++        if (current) this.refreshContextWindowInBackground(sessionId, current);
++      },
+     });
+     await settingsManager.initialize();
+     timing.phase("settings");
+@@ -10607,7 +10700,7 @@
+       // Resolve the current model's capabilities separately from the stable
+       // permission-mode catalog advertised to ACP clients (see
+       // `withCurrentModelInfo`).
+-      const { allowlistedModelInfo, currentModelInfo, modelInfos } = withCurrentModelInfo(
++      const { currentModelInfo, modelInfos } = withCurrentModelInfo(
+         allowedModels,
+         sdkModels,
+         models.currentModelId,
+@@ -10704,24 +10797,6 @@
+       if (useRecommendedValue && typeof initialEffort?.currentValue === "string") {
+         await q.applyFlagSettings(effortFlagSettings(initialEffort.currentValue, ultracodeEnabled));
+       }
+-      // Seed the context window without awaited IPC. The cached authoritative
+-      // window from a prior turn wins (`result.modelUsage`, cross-session),
+-      // then the default. The default is replaced by a background
+-      // getContextUsage once the session is registered
+-      // (`refreshContextWindowInBackground`, issue #596); the authoritative
+-      // window then arrives on the first `result.modelUsage` and is cached
+-      // from there.
+-      //
+-      // The cache lookup is deliberately keyed to the allowlisted entry: a
+-      // fallback-resolved sibling's resolvedModel can name a different context
+-      // lane than the verbatim live id (e.g. an "opus[1m]" row matched for a
+-      // bare 200k id), so on the fallback path the lookup uses the id itself.
+-      const seededWindow = immediateContextWindow(
+-        providerCacheKey,
+-        models.currentModelId,
+-        allowlistedModelInfo,
+-      );
+-
+       if (creationOpts.replacingSession?.tornDown) {
+         throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
+       }
+@@ -10774,8 +10849,9 @@
+         abortController,
+         emitRawSDKMessages: sessionMeta?.claudeCode?.emitRawSDKMessages ?? false,
+         forwardSubagentText,
+-        contextWindowSize: seededWindow.size,
+-        contextWindowAuthoritative: seededWindow.authoritative,
++        contextWindowSize: 0,
++        contextWindowAuthoritative: false,
++        contextLimitEpoch: 0,
+         providerCacheKey,
+         modelsNarrowedByGateway: resolvedProvider?.listedModels !== undefined,
+         taskState,

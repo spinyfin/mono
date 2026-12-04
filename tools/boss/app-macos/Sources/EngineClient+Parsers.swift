@@ -994,6 +994,7 @@ extension EngineClient {
         return CoordinatorChatUsage(
             size: size,
             used: used,
+            limitKind: (payload["limit_kind"] as? String).map(CoordinatorChatContextLimitKind.init(wire:)),
             costAmount: parseCoordinatorDouble(payload["cost_amount"]),
             costCurrency: payload["cost_currency"] as? String,
             model: payload["model"] as? String

@@ -38,13 +38,45 @@ enum CoordinatorChatConnectionPhase: Equatable, Sendable {
     }
 }
 
+/// Provenance of `CoordinatorChatUsage.size` when reported by the backend.
+enum CoordinatorChatContextLimitKind: Equatable, Sendable {
+    case autoCompact
+    case contextWindow
+    case unknown
+
+    init(wire: String) {
+        switch wire {
+        case "auto_compact": self = .autoCompact
+        case "context_window": self = .contextWindow
+        default: self = .unknown
+        }
+    }
+}
+
 /// Context window and cost snapshot reported by the agent.
 struct CoordinatorChatUsage: Equatable, Sendable {
     let size: UInt64
     let used: UInt64
+    let limitKind: CoordinatorChatContextLimitKind?
     let costAmount: Double?
     let costCurrency: String?
     let model: String?
+
+    init(
+        size: UInt64,
+        used: UInt64,
+        limitKind: CoordinatorChatContextLimitKind? = nil,
+        costAmount: Double? = nil,
+        costCurrency: String? = nil,
+        model: String? = nil
+    ) {
+        self.size = size
+        self.used = used
+        self.limitKind = limitKind
+        self.costAmount = costAmount
+        self.costCurrency = costCurrency
+        self.model = model
+    }
 }
 
 /// Connection and session state reduced from the coordinator's wire journal.

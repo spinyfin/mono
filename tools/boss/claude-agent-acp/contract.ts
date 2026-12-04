@@ -4,9 +4,16 @@ import { readFileSync } from "node:fs";
 import { NativeSubagentRuntime, type NativeSubagentSession } from "./native-subagents.js";
 import type { AcpSessionNotification } from "./acp-subagents.js";
 import { NATIVE_SUBAGENT_LAUNCH_MODE_CAPABILITY } from "./native-launch.js";
+import {
+  contextLimitFromModelUsage,
+  contextLimitFromUsageResponse,
+  SESSION_CONTEXT_LIMIT_CAPABILITY,
+} from "./context-window.js";
 import { AcpToolCallRenderer } from "./tool-calls/renderer.js";
 import { ToolCallFieldTracker } from "./tool-calls/field-tracker.js";
+import { Pushable } from "./utils.js";
 import { ClaudeAcpAgent } from "./v1/acp-agent.js";
+import { SessionBackgroundWork } from "./v1/background-work.js";
 
 const renderer = AcpToolCallRenderer.for({
   _meta: { jetbrains: { air: { version: 1, nativeSubagentSessions: true } } },
@@ -319,7 +326,13 @@ console.log("PASS: replay uses persisted launch input and keeps missing input un
     airCaps.includes(NATIVE_SUBAGENT_LAUNCH_MODE_CAPABILITY),
     `expected ${NATIVE_SUBAGENT_LAUNCH_MODE_CAPABILITY} in AIR capabilities: ${JSON.stringify(airCaps)}`,
   );
-  console.log("PASS: initialize advertises nativeSubagentLaunchMode for AIR clients only");
+  assert(
+    airCaps.includes(SESSION_CONTEXT_LIMIT_CAPABILITY),
+    `expected ${SESSION_CONTEXT_LIMIT_CAPABILITY} in AIR capabilities: ${JSON.stringify(airCaps)}`,
+  );
+  console.log(
+    "PASS: initialize advertises nativeSubagentLaunchMode and sessionContextLimit for AIR clients only",
+  );
 
   const history = [
     {
@@ -507,3 +520,476 @@ console.log("PASS: replay uses persisted launch input and keeps missing input un
   );
   console.log("PASS: patched SDK message loop forwards API retries before filtering and dispatch");
 }
+
+// Session context limit extraction from runtime responses (never guessed constants).
+{
+  assert.deepEqual(
+    contextLimitFromUsageResponse({
+      autoCompactThreshold: 367_000,
+      isAutoCompactEnabled: true,
+      rawMaxTokens: 400_000,
+    }),
+    {
+      size: 367_000,
+      kind: "auto_compact",
+      window: 400_000,
+      authoritativeContextUsage: true,
+    },
+  );
+  assert.deepEqual(
+    contextLimitFromUsageResponse({
+      autoCompactThreshold: 367_000,
+      isAutoCompactEnabled: false,
+      rawMaxTokens: 1_000_000,
+    }),
+    {
+      size: 1_000_000,
+      kind: "context_window",
+      authoritativeContextUsage: true,
+    },
+  );
+  assert.deepEqual(
+    contextLimitFromUsageResponse({
+      isAutoCompactEnabled: true,
+      rawMaxTokens: 200_000,
+    }),
+    {
+      size: 200_000,
+      kind: "context_window",
+      authoritativeContextUsage: true,
+    },
+  );
+  assert.equal(contextLimitFromUsageResponse({ rawMaxTokens: 0 }), undefined);
+  assert.equal(contextLimitFromUsageResponse({}), undefined);
+  assert.deepEqual(contextLimitFromModelUsage(1_000_000), {
+    size: 1_000_000,
+    kind: "context_window",
+    authoritativeContextUsage: false,
+  });
+  assert.equal(contextLimitFromModelUsage(0), undefined);
+  console.log(
+    "PASS: contextLimitFromUsageResponse and contextLimitFromModelUsage map runtime limits accurately",
+  );
+}
+
+// End-to-end ClaudeAcpAgent session context limit wiring:
+// - Unreported (size: 0, no _claude/contextLimit) before runtime reports a limit
+// - Authoritative getContextUsage autoCompactThreshold preserved across result.modelUsage
+// - Fallback result.modelUsage.contextWindow tagged context_window, then upgraded by late getContextUsage
+// - Mid-session model switch clears stale limit and publishes new model's limit (or 0 on failure)
+{
+  type UsageEvent = Extract<AcpSessionNotification["update"], { sessionUpdate: "usage_update" }>;
+
+  function makeLiveFixture(
+    getContextUsage: (opts?: { detail?: "summary" | "full" }) => Promise<unknown>,
+  ) {
+    const updates: AcpSessionNotification[] = [];
+    const input = new Pushable<{ uuid: string; message: unknown }>();
+    const stream = new Pushable<Record<string, unknown>>();
+    const models = {
+      currentModelId: "claude-opus-4-6",
+      availableModels: [
+        { modelId: "claude-opus-4-6", name: "Claude Opus", description: "Capable" },
+        { modelId: "claude-haiku-4-5", name: "Claude Haiku", description: "Fast" },
+      ],
+    };
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (notification: AcpSessionNotification) => {
+          updates.push(notification);
+        },
+      } as unknown as ConstructorParameters<typeof ClaudeAcpAgent>[0],
+      { log() {}, error() {} },
+    );
+    (agent as unknown as { authStatus: Record<string, unknown> }).authStatus = {
+      useSettings() {},
+      async probe() {},
+      async publishSessionAccount() {},
+      changed() {},
+    };
+    const streamIter = stream[Symbol.asyncIterator]();
+    const query = Object.assign(stream, {
+      next: () => streamIter.next(),
+      initializationResult: async () => ({ models: [] }),
+      setModel: async () => {},
+      setPermissionMode: async () => {},
+      supportedCommands: async () => [],
+      mcpServerStatus: async () => [],
+      setMcpServers: async () => ({ added: [], removed: [], errors: {} }),
+      applyFlagSettings: async () => {},
+      getContextUsage,
+      getSettings: async () => ({ applied: {} }),
+      close: () => stream.end(),
+      interrupt: async () => undefined,
+    });
+    const sessionRecord: Record<string, unknown> = {
+      query,
+      input,
+      cancelled: false,
+      resumedFromHistory: false,
+      cwd: "/tmp",
+      settingsManager: {
+        getCwd: () => "/tmp",
+        getSettings: () => ({}),
+        getCompactionSettings: () => ({ env: {} }),
+        getShowClearContextOnPlanAccept: () => false,
+        getApiKeyHelper: () => undefined,
+        getManagedDeniedModels: () => [],
+        getModelSelectionSettings: () => ({}),
+      },
+      titles: {
+        onPrompt() {},
+        onPromptQueued() {},
+        onAssistantText() {},
+        reset() {},
+        async onTurnEnd() {},
+        async setExplicitTitle() {},
+        async publishCurrent() {},
+        rememberStoredTitle() {},
+      },
+      accumulatedUsage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedReadTokens: 0,
+        cachedWriteTokens: 0,
+      },
+      accumulatedModelUsage: {},
+      lastModelUsageReading: {},
+      modes: {
+        currentModeId: "default",
+        availableModes: [{ id: "default", name: "Default", description: "Standard" }],
+      },
+      models: structuredClone(models),
+      modelInfos: models.availableModels.map((m) => ({
+        value: m.modelId,
+        displayName: m.name,
+        description: m.description,
+        supportsEffort: true,
+        supportedEffortLevels: ["low", "medium", "high"],
+      })),
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          type: "select",
+          category: "model",
+          currentValue: "claude-opus-4-6",
+          options: models.availableModels.map((m) => ({
+            value: m.modelId,
+            name: m.name,
+            description: m.description,
+          })),
+        },
+        {
+          id: "mode",
+          name: "Mode",
+          type: "select",
+          category: "mode",
+          currentValue: "default",
+          options: [{ value: "default", name: "Default", description: "Standard" }],
+        },
+      ],
+      agents: [],
+      currentAgent: "default",
+      fastModeEnabled: false,
+      ultracodeEnabled: false,
+      ultracodeWorkflowsEnabled: false,
+      abortController: new AbortController(),
+      emitRawSDKMessages: false,
+      forwardSubagentText: false,
+      contextWindowSize: 0,
+      contextWindowAuthoritative: false,
+      contextLimitEpoch: 0,
+      providerCacheKey: "default",
+      taskState: new Map(),
+      subagentChecklists: new Set(),
+      toolUseCache: {},
+      emittedToolCalls: new Set(),
+      eagerToolCallSessions: new Map(),
+      liveBackgroundTasks: new Map(),
+      background: new SessionBackgroundWork("s1"),
+      stopsWorkflowsOnCancel: false,
+      nativeSubagentsByTaskId: new Map(),
+      nativeSubagentTaskIdByToolUseId: new Map(),
+      nativeSubagentParentByToolUseId: new Map(),
+      emittedAssistantText: false,
+      owedTrailingIdles: 0,
+      messageIdToUuid: new Map(),
+      sessionFailureState: { failures: new Map() },
+    };
+    (agent as unknown as { sessions: Record<string, unknown> }).sessions["s1"] = sessionRecord;
+    const usageUpdates = (): UsageEvent[] =>
+      updates
+        .map((n) => n.update)
+        .filter((u): u is UsageEvent => u.sessionUpdate === "usage_update");
+    const refreshInBackground = () =>
+      (
+        agent as unknown as {
+          refreshContextWindowInBackground(id: string, s: unknown): void;
+        }
+      ).refreshContextWindowInBackground("s1", sessionRecord);
+    return { agent, input, stream, updates, usageUpdates, sessionRecord, refreshInBackground };
+  }
+
+  async function runTurn(
+    f: ReturnType<typeof makeLiveFixture>,
+    opts: {
+      model: string;
+      usedInput: number;
+      usedOutput: number;
+      resultContextWindow: number;
+      costUsd?: number;
+    },
+  ) {
+    const promptPromise = f.agent.prompt({
+      sessionId: "s1",
+      prompt: [{ type: "text", text: "Hello" }],
+    });
+    const iter = f.input[Symbol.asyncIterator]();
+    const sent = await Promise.race([
+      iter.next(),
+      promptPromise.then(
+        () => {
+          throw new Error("prompt settled before writing user input");
+        },
+        (err) => {
+          throw err;
+        },
+      ),
+    ]);
+    assert(!sent.done);
+    f.stream.push({
+      type: "user",
+      uuid: sent.value.uuid,
+      session_id: "s1",
+      parent_tool_use_id: null,
+      message: sent.value.message,
+      isReplay: true,
+    });
+    f.stream.push({
+      type: "stream_event",
+      uuid: `se-${sent.value.uuid}`,
+      session_id: "s1",
+      parent_tool_use_id: null,
+      event: {
+        type: "message_start",
+        message: {
+          id: `msg-${sent.value.uuid}`,
+          model: opts.model,
+          usage: {
+            input_tokens: opts.usedInput,
+            output_tokens: opts.usedOutput,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+        },
+      },
+    });
+    f.stream.push({
+      type: "result",
+      subtype: "success",
+      uuid: `res-${sent.value.uuid}`,
+      session_id: "s1",
+      is_error: false,
+      duration_ms: 10,
+      duration_api_ms: 10,
+      num_turns: 1,
+      result: "ok",
+      stop_reason: "end_turn",
+      total_cost_usd: opts.costUsd ?? 0.05,
+      usage: {
+        input_tokens: opts.usedInput,
+        output_tokens: opts.usedOutput,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+      },
+      modelUsage:
+        opts.resultContextWindow > 0
+          ? {
+              [`${opts.model}[1m]`]: {
+                inputTokens: opts.usedInput,
+                outputTokens: opts.usedOutput,
+                cacheReadInputTokens: 0,
+                cacheCreationInputTokens: 0,
+                webSearchRequests: 0,
+                costUSD: opts.costUsd ?? 0.05,
+                contextWindow: opts.resultContextWindow,
+                maxOutputTokens: 20_000,
+              },
+            }
+          : {},
+    });
+    await promptPromise;
+  }
+
+  // Case A: Slow getContextUsage — unreported during stream, raw window fallback at result,
+  // then upgraded to auto_compact once getContextUsage settles; subsequent result does NOT
+  // overwrite 367k with 1M.
+  {
+    let resolveContextUsage!: (val: unknown) => void;
+    let callCount = 0;
+    const f = makeLiveFixture((opts) => {
+      assert.deepEqual(opts, { detail: "summary" });
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise((resolve) => {
+          resolveContextUsage = resolve;
+        });
+      }
+      return Promise.resolve({
+        autoCompactThreshold: 367_000,
+        isAutoCompactEnabled: true,
+        rawMaxTokens: 400_000,
+      });
+    });
+    await f.agent.initialize({
+      protocolVersion: 1,
+      clientCapabilities: {
+        _meta: { jetbrains: { air: { version: 1, capabilities: ["nativeSubagentSessions"] } } },
+      },
+    });
+    f.refreshInBackground();
+
+    await runTurn(f, {
+      model: "claude-opus-4-6",
+      usedInput: 160_000,
+      usedOutput: 1_000,
+      resultContextWindow: 1_000_000,
+      costUsd: 0.12,
+    });
+
+    const initialUpdates = f.usageUpdates();
+    assert.equal(initialUpdates.length, 2);
+    // Mid-stream before getContextUsage or result: size is 0 (never guessed 1M), no contextLimit meta.
+    assert.equal(initialUpdates[0].used, 161_000);
+    assert.equal(initialUpdates[0].size, 0);
+    assert.equal(
+      (initialUpdates[0]._meta as Record<string, unknown> | undefined)?.["_claude/contextLimit"],
+      undefined,
+    );
+    // At result before getContextUsage settles: fallback raw contextWindow (1M) tagged context_window.
+    assert.equal(initialUpdates[1].used, 161_000);
+    assert.equal(initialUpdates[1].size, 1_000_000);
+    assert.deepEqual(
+      (initialUpdates[1]._meta as Record<string, unknown> | undefined)?.["_claude/contextLimit"],
+      { kind: "context_window" },
+    );
+
+    // Once getContextUsage resolves with 367k, adapter immediately upgrades the client to auto_compact.
+    resolveContextUsage({
+      autoCompactThreshold: 367_000,
+      isAutoCompactEnabled: true,
+      rawMaxTokens: 400_000,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const afterUpgrade = f.usageUpdates();
+    assert.equal(afterUpgrade.length, 3);
+    assert.equal(afterUpgrade[2].used, 161_000);
+    assert.equal(afterUpgrade[2].size, 367_000);
+    assert.deepEqual(afterUpgrade[2].cost, { amount: 0.12, currency: "USD" });
+    assert.deepEqual(
+      (afterUpgrade[2]._meta as Record<string, unknown> | undefined)?.["_claude/contextLimit"],
+      { kind: "auto_compact", window: 400_000 },
+    );
+
+    // Next turn's result carries modelUsage.contextWindow = 1M again — must NOT overwrite 367k!
+    await runTurn(f, {
+      model: "claude-opus-4-6",
+      usedInput: 200_000,
+      usedOutput: 2_000,
+      resultContextWindow: 1_000_000,
+      costUsd: 0.25,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const afterSecondTurn = f.usageUpdates();
+    assert.equal(afterSecondTurn.at(-1)?.size, 367_000);
+    assert.deepEqual(
+      (afterSecondTurn.at(-1)?._meta as Record<string, unknown> | undefined)?.[
+        "_claude/contextLimit"
+      ],
+      { kind: "auto_compact", window: 400_000 },
+    );
+    f.stream.end();
+    console.log(
+      "PASS: unreported before runtime answer, raw-window fallback at result, upgraded to 367k auto_compact and preserved across turns",
+    );
+  }
+
+  // Case B: Mid-session model switch updates the limit from the runtime, and clears to 0 if runtime fails.
+  {
+    let mode: "opus" | "haiku" | "fail" = "opus";
+    const f = makeLiveFixture(async () => {
+      if (mode === "opus") {
+        return {
+          autoCompactThreshold: 367_000,
+          isAutoCompactEnabled: true,
+          rawMaxTokens: 400_000,
+        };
+      }
+      if (mode === "haiku") {
+        return {
+          autoCompactThreshold: 167_000,
+          isAutoCompactEnabled: true,
+          rawMaxTokens: 200_000,
+        };
+      }
+      throw new Error("control channel unavailable");
+    });
+    await f.agent.initialize({
+      protocolVersion: 1,
+      clientCapabilities: {
+        _meta: { jetbrains: { air: { version: 1, capabilities: ["nativeSubagentSessions"] } } },
+      },
+    });
+    f.refreshInBackground();
+    await new Promise((r) => setTimeout(r, 20));
+
+    await runTurn(f, {
+      model: "claude-opus-4-6",
+      usedInput: 150_000,
+      usedOutput: 0,
+      resultContextWindow: 1_000_000,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(f.usageUpdates().at(-1)?.size, 367_000);
+
+    // Switch to Haiku mid-session -> immediately publishes Haiku's 167k limit.
+    mode = "haiku";
+    await f.agent.setSessionConfigOption({
+      sessionId: "s1",
+      configId: "model",
+      value: "claude-haiku-4-5",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(f.usageUpdates().at(-1)?.size, 167_000);
+    assert.deepEqual(
+      (f.usageUpdates().at(-1)?._meta as Record<string, unknown> | undefined)?.[
+        "_claude/contextLimit"
+      ],
+      { kind: "auto_compact", window: 200_000 },
+    );
+
+    // Switch back when getContextUsage fails -> clears stale 167k to 0 (never retains previous model's limit).
+    mode = "fail";
+    await f.agent.setSessionConfigOption({
+      sessionId: "s1",
+      configId: "model",
+      value: "claude-opus-4-6",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(f.usageUpdates().at(-1)?.size, 0);
+    assert.equal(
+      (f.usageUpdates().at(-1)?._meta as Record<string, unknown> | undefined)?.[
+        "_claude/contextLimit"
+      ],
+      undefined,
+    );
+    f.stream.end();
+    console.log(
+      "PASS: mid-session model switch refreshes limit from runtime and clears stale limit on failure",
+    );
+  }
+}
+
+process.exit(0);

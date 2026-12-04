@@ -23,6 +23,7 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
     let queuedCount: Int
     let usage: CoordinatorChatUsage?
     let effectiveContextWindow: UInt64?
+    let isRawContextWindow: Bool
 
     init(
         connectionState: CoordinatorChatConnectionState,
@@ -38,15 +39,30 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
         self.isWaitingOnAgent = isWaitingOnAgent
         self.queuedCount = queuedCount
         self.usage = connectionState.usage
-        // claude-agent-acp v0.110.0 seeds size with DEFAULT_CONTEXT_WINDOW,
-        // then overwrites it with result.modelUsage.contextWindow. Neither
-        // identifies the effective session limit, and the adapter exposes no
-        // provenance on the wire. Do not turn that model capacity into a meter.
-        // Keep the raw usage intact for cost and transcript consumers.
+        // Stock claude-agent-acp v0.110.0 seeds `size` with DEFAULT_CONTEXT_WINDOW
+        // and overwrites it with `result.modelUsage.contextWindow` with no
+        // provenance (`limitKind == nil`). Require verified `limitKind` from the
+        // bundled adapter before turning Claude's `size` into a meter; when only
+        // the raw context window is reported, label it explicitly as the window
+        // rather than the auto-compaction threshold.
         let isClaudeAdapter = connectionState.agentName == "@agentclientprotocol/claude-agent-acp"
             || connectionState.agentName == "claude-agent-acp"
-        self.effectiveContextWindow = isClaudeAdapter ? nil
-            : connectionState.usage.flatMap { $0.size > 0 ? $0.size : nil }
+        if let usage = connectionState.usage, usage.size > 0 {
+            switch usage.limitKind {
+            case .autoCompact:
+                self.effectiveContextWindow = usage.size
+                self.isRawContextWindow = false
+            case .contextWindow:
+                self.effectiveContextWindow = usage.size
+                self.isRawContextWindow = true
+            case .unknown, nil:
+                self.effectiveContextWindow = isClaudeAdapter ? nil : usage.size
+                self.isRawContextWindow = false
+            }
+        } else {
+            self.effectiveContextWindow = nil
+            self.isRawContextWindow = false
+        }
         if !isConnected {
             activity = .disconnected
             return
@@ -99,14 +115,28 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
         activity == .working || activity == .waitingForPermission
     }
 
-    /// "Context 45% · 91k of 200k", or nil when the agent has not reported usage.
+    /// "Context 44% · 161k of 367k" for an effective/compaction limit,
+    /// "Context 16% · 161k of 1M window" when only the raw context window is known,
+    /// "Context 161k used · effective limit not reported" when no limit is known,
+    /// or nil when the agent has not reported usage.
     var contextLabel: String? {
         guard let usage else { return nil }
         guard let window = effectiveContextWindow else {
             return "Context \(Self.compactTokens(usage.used)) used · effective limit not reported"
         }
         let percent = min(999, Int((Double(usage.used) / Double(window) * 100).rounded()))
-        return "Context \(percent)% · \(Self.compactTokens(usage.used)) of \(Self.compactTokens(window))"
+        let suffix = isRawContextWindow ? " window" : ""
+        return "Context \(percent)% · \(Self.compactTokens(usage.used)) of \(Self.compactTokens(window))\(suffix)"
+    }
+
+    var contextHelp: String {
+        if effectiveContextWindow == nil {
+            return "Tokens currently in context; the runtime has not reported an effective context limit"
+        }
+        if isRawContextWindow {
+            return "Tokens used in the coordinator's raw context window (auto-compaction threshold not active or not reported)"
+        }
+        return "Tokens used toward the coordinator's effective context limit"
     }
 
     /// Fraction of the context window used, clamped for a progress display.
@@ -166,7 +196,7 @@ struct CoordinatorChatStatusRow: View {
                         .monospacedDigit()
                         .foregroundStyle(contextColor(summary))
                         .lineLimit(1)
-                        .help("Tokens in the coordinator's context window")
+                        .help(summary.contextHelp)
                         .accessibilityIdentifier("coordinator-chat-status-context")
                 }
 

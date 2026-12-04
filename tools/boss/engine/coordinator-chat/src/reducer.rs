@@ -12,6 +12,8 @@ mod agents;
 mod api_retry;
 #[cfg(test)]
 mod api_retry_tests;
+#[cfg(test)]
+mod usage_tests;
 
 use std::collections::HashMap;
 use std::io::{self, BufRead};
@@ -25,12 +27,12 @@ use boss_acp_client::schema::{
 use boss_agent_host::journal::{Direction, WireRecord, read_records};
 use boss_protocol::{
     CoordinatorChatAuthState, CoordinatorChatConnectionPhase, CoordinatorChatConnectionState,
-    CoordinatorChatInProgressMessage, CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageDelta,
-    CoordinatorChatMessageItem, CoordinatorChatMessageRole, CoordinatorChatNoticeItem, CoordinatorChatNoticeKind,
-    CoordinatorChatPermissionOption, CoordinatorChatPermissionOptionKind, CoordinatorChatPermissionRequestItem,
-    CoordinatorChatPermissionResolution, CoordinatorChatThoughtItem, CoordinatorChatToolCallItem,
-    CoordinatorChatToolKind, CoordinatorChatToolStatus, CoordinatorChatTurnBoundaryItem, CoordinatorChatTurnOrigin,
-    CoordinatorChatUsage,
+    CoordinatorChatContextLimitKind, CoordinatorChatInProgressMessage, CoordinatorChatItem, CoordinatorChatItemKind,
+    CoordinatorChatMessageDelta, CoordinatorChatMessageItem, CoordinatorChatMessageRole, CoordinatorChatNoticeItem,
+    CoordinatorChatNoticeKind, CoordinatorChatPermissionOption, CoordinatorChatPermissionOptionKind,
+    CoordinatorChatPermissionRequestItem, CoordinatorChatPermissionResolution, CoordinatorChatThoughtItem,
+    CoordinatorChatToolCallItem, CoordinatorChatToolKind, CoordinatorChatToolStatus, CoordinatorChatTurnBoundaryItem,
+    CoordinatorChatTurnOrigin, CoordinatorChatUsage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -772,6 +774,8 @@ impl ConversationReducer {
             {
                 self.state.supports_native_subagent_launch_mode =
                     caps.iter().any(|cap| cap.as_str() == Some("nativeSubagentLaunchMode"));
+                self.state.supports_session_context_limit =
+                    caps.iter().any(|cap| cap.as_str() == Some("sessionContextLimit"));
                 self.state.supports_background_subagents =
                     caps.iter().any(|cap| cap.as_str() == Some("backgroundSubagents"));
                 self.state.supports_async_tasks = caps.iter().any(|cap| cap.as_str() == Some("asyncTasks"));
@@ -1422,13 +1426,27 @@ impl ConversationReducer {
             self.state.model = Some(model.clone());
         }
 
-        let summary = CoordinatorChatUsage {
-            used: usage.used,
-            size: usage.size,
-            cost_amount: usage.cost.as_ref().map(|cost| cost.amount),
-            cost_currency: usage.cost.as_ref().map(|cost| self.redactor.redact_str(&cost.currency)),
-            model,
+        let limit_kind = if self.state.supports_session_context_limit && usage.size > 0 {
+            meta.get("_claude/contextLimit")
+                .and_then(|limit| limit.get("kind"))
+                .and_then(Value::as_str)
+                .map(|kind| match kind {
+                    "auto_compact" => CoordinatorChatContextLimitKind::AutoCompact,
+                    "context_window" => CoordinatorChatContextLimitKind::ContextWindow,
+                    _ => CoordinatorChatContextLimitKind::Unknown,
+                })
+        } else {
+            None
         };
+
+        let summary = CoordinatorChatUsage::builder()
+            .used(usage.used)
+            .size(usage.size)
+            .maybe_limit_kind(limit_kind)
+            .maybe_cost_amount(usage.cost.as_ref().map(|cost| cost.amount))
+            .maybe_cost_currency(usage.cost.as_ref().map(|cost| self.redactor.redact_str(&cost.currency)))
+            .maybe_model(model)
+            .build();
         self.state.usage = Some(summary.clone());
 
         if let Some(source) = meta.get("_claude/origin") {

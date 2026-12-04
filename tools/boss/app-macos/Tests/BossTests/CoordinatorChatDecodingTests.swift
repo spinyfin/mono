@@ -367,6 +367,39 @@ final class CoordinatorChatDecodingTests: XCTestCase {
             .usage(CoordinatorChatUsage(size: 200_000, used: 12_345, costAmount: nil, costCurrency: nil, model: nil))
         )
 
+        let autoCompactUsage = client.parseCoordinatorChatItemKind([
+            "type": "usage",
+            "size": 367_000,
+            "used": 161_000,
+            "limit_kind": "auto_compact",
+        ])
+        XCTAssertEqual(
+            autoCompactUsage,
+            .usage(CoordinatorChatUsage(size: 367_000, used: 161_000, limitKind: .autoCompact))
+        )
+
+        let rawWindowUsage = client.parseCoordinatorChatItemKind([
+            "type": "usage",
+            "size": 1_000_000,
+            "used": 161_000,
+            "limit_kind": "context_window",
+        ])
+        XCTAssertEqual(
+            rawWindowUsage,
+            .usage(CoordinatorChatUsage(size: 1_000_000, used: 161_000, limitKind: .contextWindow))
+        )
+
+        let futureKindUsage = client.parseCoordinatorChatItemKind([
+            "type": "usage",
+            "size": 500_000,
+            "used": 161_000,
+            "limit_kind": "future_kind",
+        ])
+        XCTAssertEqual(
+            futureKindUsage,
+            .usage(CoordinatorChatUsage(size: 500_000, used: 161_000, limitKind: .unknown))
+        )
+
         let unknown = client.parseCoordinatorChatItemKind([
             "type": "inline_diff_card_v3",
             "payload": ["foo": "bar"],
