@@ -1235,6 +1235,7 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
     let classified = classify_ci_full(&ci_leaves, combined_state);
     let ci = classified.status;
     let outstanding_required_checks = classified.outstanding_names;
+    let pr_checks = classified.checks;
     // Read from the same post-partition leaf set `classify_ci` sees, so the
     // two readers of the Trunk leaf can never disagree about which leaves
     // were in scope. (The partition above only ever moves per-org review
@@ -1324,5 +1325,6 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
         merge_commit_oid,
         updated_at,
         outstanding_required_checks,
+        pr_checks,
     })
 }

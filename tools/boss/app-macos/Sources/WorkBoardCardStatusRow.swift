@@ -68,7 +68,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
         let _ = didEvaluateStatus?(status.id)
         Button {
             presented = status.id
-            if status.id == .worker { onCheckWorker?(status) }
+            if status.id == .worker || status.id == .ci { onCheckWorker?(status) }
         } label: {
             Image(systemName: status.symbol)
                 .font(.system(size: 13, weight: .semibold))
@@ -115,8 +115,10 @@ struct WorkCardStatusPopoverContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             WorkCardStatusDetail(status: status)
-            ForEach(status.builds, id: \.url) { build in
-                Link(build.name, destination: build.url)
+            if status.checks.isEmpty {
+                ForEach(status.builds, id: \.url) { build in
+                    Link(build.name, destination: build.url)
+                }
             }
             if let url = status.link {
                 Link(status.linkTitle, destination: url)
@@ -136,6 +138,24 @@ struct WorkCardStatusPopoverContent: View {
     }
 }
 
+extension WorkCardStatus.CheckItem {
+    var markerSymbol: String {
+        switch state {
+        case .passed: "checkmark.circle.fill"
+        case .failed: "xmark.circle.fill"
+        case .pending: "clock"
+        }
+    }
+
+    var markerColor: Color {
+        switch state {
+        case .passed: .green
+        case .failed: .red
+        case .pending: .secondary
+        }
+    }
+}
+
 /// Shared with the isolated capture fixture so it renders the actual popover content.
 struct WorkCardStatusDetail: View {
     let status: WorkCardStatus
@@ -148,8 +168,53 @@ struct WorkCardStatusDetail: View {
             } else if case .failed(let message) = status.workerCheck {
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }
-            if status.workerCheck != .checking && !status.detail.isEmpty && status.detail != status.summary {
+            if status.prCheck == .checking {
+                HStack { ProgressView().controlSize(.small); Text("Refreshing checks…").font(.caption).foregroundStyle(.secondary) }
+            } else if case .failed(let message) = status.prCheck {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
+            if !status.checks.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(status.checks) { check in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: check.markerSymbol)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(check.markerColor)
+                            if let url = check.url {
+                                Link(check.name, destination: url)
+                                    .font(.caption)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            } else {
+                                Text(check.name)
+                                    .font(.caption)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer(minLength: 4)
+                            Text(check.statusLabel)
+                                .font(.caption)
+                                .foregroundStyle(check.state == .failed ? Color.red : Color.secondary)
+                        }
+                    }
+                }
+                if let note = status.footerNote, !note.isEmpty {
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                }
+            } else if status.workerCheck != .checking && !status.detail.isEmpty && status.detail != status.summary {
                 Text(status.detail).font(.caption).textSelection(.enabled)
+            }
+            if let blocker = status.distinctBlocker {
+                Divider()
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(blocker.text, systemImage: blocker.symbol)
+                        .font(.caption)
+                        .foregroundStyle(blocker.tone.color)
+                    ForEach(blocker.builds, id: \.url) { build in
+                        Link(build.name, destination: build.url)
+                            .font(.caption)
+                    }
+                }
             }
         }
     }

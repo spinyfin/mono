@@ -68,20 +68,26 @@ final class WorkCardStatusTests: XCTestCase {
         var task = task()
         task.ciRequiredState = "success"
         let stopped = WorkCardSnapshotContext(column: .review, ciRepairStatus: "abandoned")
-        // The engine omits superseded queue failures; green wins over repair history.
+        // Passing PR checks stay green on `.ci`; merge-queue ejection belongs to `.merge`.
         XCTAssertEqual(status(task, .ci, context: stopped).tone, .good)
+        task.ciRequiredState = "fail"
+        task.ciRequiredDetail = #"[{"name":"merge-group","conclusion":"FAILURE","surface":"merge_queue","pr_head_ci_state":"success"}]"#
         task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
             badgeLabel: "CI", statusLine: "CI failed", tooltip: "Current head failed in queue")
-        XCTAssertEqual(status(task, .ci, context: stopped).tone, .attention)
+        XCTAssertEqual(status(task, .ci, context: stopped).tone, .good)
+        XCTAssertEqual(status(task, .ci, context: stopped).summary, "CI: all required checks passed")
+        XCTAssertEqual(status(task, .merge, context: stopped).tone, .attention)
+        XCTAssertTrue(status(task, .merge, context: stopped).summary.contains("automatic repair stopped"))
         task.hasInProgressRevision = true
         task.hasInProgressCiFixRevision = true
-        XCTAssertEqual(status(task, .ci, context: stopped).tone, .pending)
-        XCTAssertTrue(status(task, .ci, context: stopped).summary.contains("repair in progress"))
-        XCTAssertFalse(status(task, .ci, context: stopped).summary.contains("stopped"))
+        XCTAssertEqual(status(task, .ci, context: stopped).tone, .good)
+        XCTAssertEqual(status(task, .merge, context: stopped).tone, .pending)
+        XCTAssertTrue(status(task, .merge, context: stopped).summary.contains("repair in progress"))
+        XCTAssertFalse(status(task, .merge, context: stopped).summary.contains("stopped"))
         // Blocked CI-fix revision clears hasInProgressCiFixRevision on the engine side.
         task.inRevisionBlockedOnly = true
         task.hasInProgressCiFixRevision = false
-        XCTAssertEqual(status(task, .ci, context: stopped).tone, .attention)
+        XCTAssertEqual(status(task, .merge, context: stopped).tone, .attention)
     }
 
     func testUnrelatedRevisionDoesNotMaskQueueFailureOrStoppedRepair() {
@@ -91,15 +97,18 @@ final class WorkCardStatusTests: XCTestCase {
         // hasInProgressCiFixRevision.
         for label in ["active unrelated human", "queued unrelated human", "mismatched head/attempt"] {
             var queueTask = task()
-            queueTask.ciRequiredState = "success"
+            queueTask.ciRequiredState = "fail"
+            queueTask.ciRequiredDetail = #"[{"name":"merge-group","conclusion":"FAILURE","surface":"merge_queue","pr_head_ci_state":"success"}]"#
             queueTask.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
-                badgeLabel: "CI", statusLine: "CI failed", tooltip: "Current head failed in queue")
+                badgeLabel: "CI", statusLine: "Merge queue rejected due to failing checks",
+                tooltip: "Current head failed in queue")
             queueTask.hasInProgressRevision = true
             queueTask.inRevisionBlockedOnly = false
             queueTask.hasInProgressCiFixRevision = false
-            let queueResult = status(queueTask, .ci)
+            XCTAssertEqual(status(queueTask, .ci).tone, .good, label)
+            let queueResult = status(queueTask, .merge)
             XCTAssertEqual(queueResult.tone, .attention, label)
-            XCTAssertTrue(queueResult.summary.contains("needs attention"), label)
+            XCTAssertTrue(queueResult.summary.contains("Merge queue rejected due to failing checks"), label)
 
             // Ended or abandoned automatic repair stays red when no matching CI-fix revision runs.
             for repairStatus in ["failed", "abandoned"] {
@@ -117,12 +126,15 @@ final class WorkCardStatusTests: XCTestCase {
 
         // A matching human or engine CI-fix revision turns both cases amber ("repair in progress").
         var matchingQueue = task()
-        matchingQueue.ciRequiredState = "success"
+        matchingQueue.ciRequiredState = "fail"
+        matchingQueue.ciRequiredDetail = #"[{"name":"merge-group","conclusion":"FAILURE","surface":"merge_queue","pr_head_ci_state":"success"}]"#
         matchingQueue.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
-            badgeLabel: "CI", statusLine: "CI failed", tooltip: "Current head failed in queue")
+            badgeLabel: "CI", statusLine: "Merge queue rejected due to failing checks",
+            tooltip: "Current head failed in queue")
         matchingQueue.hasInProgressRevision = true
         matchingQueue.hasInProgressCiFixRevision = true
-        let repairingQueue = status(matchingQueue, .ci)
+        XCTAssertEqual(status(matchingQueue, .ci).tone, .good)
+        let repairingQueue = status(matchingQueue, .merge)
         XCTAssertEqual(repairingQueue.tone, .pending)
         XCTAssertTrue(repairingQueue.summary.contains("repair in progress"))
 
@@ -178,22 +190,99 @@ final class WorkCardStatusTests: XCTestCase {
 
     func testQueuePositionAndCIRejectionAreNotDuplicateMergeFailures() {
         var task = task()
+        task.ciRequiredState = "success"
         task.mergeQueueState = "queued"
         task.mergeQueueDetail = #"{"position":1,"state":"AWAITING_CHECKS"}"#
         XCTAssertEqual(status(task, .merge).position, 1)
         XCTAssertTrue(status(task, .merge).summary.contains("position 1"))
         task.mergeQueueState = nil
+        task.ciRequiredState = "fail"
         task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
-            badgeLabel: "CI", statusLine: "CI failed", tooltip: "Build failed")
-        task.ciRequiredDetail = #"[{"name":"merge-group","conclusion":"FAILURE","target_url":"https://buildkite.com/example/builds/1"}]"#
-        XCTAssertEqual(status(task, .merge).tone, .neutral)
-        XCTAssertEqual(status(task, .ci).tone, .attention)
-        XCTAssertEqual(status(task, .ci).builds.first?.url.absoluteString, "https://buildkite.com/example/builds/1")
-        task.mergeBlockingState?.kind = MergeBlockingKind.queueRejected
+            badgeLabel: "CI", statusLine: "Merge queue rejected due to failing checks",
+            tooltip: "Build failed")
+        task.ciRequiredDetail = #"[{"name":"buildkite/mono/checks","state":"passed","status_label":"passed","target_url":"https://buildkite.com/example/builds/0"},{"name":"merge-group","conclusion":"FAILURE","target_url":"https://buildkite.com/example/builds/1","surface":"merge_queue","pr_head_ci_state":"success"}]"#
+        let ciStatus = status(task, .ci)
+        XCTAssertEqual(ciStatus.tone, .good)
+        XCTAssertEqual(ciStatus.checks.count, 1)
+        XCTAssertEqual(ciStatus.checks.first?.state, .passed)
+        XCTAssertEqual(ciStatus.checks.first?.statusLabel, "passed")
+        XCTAssertEqual(ciStatus.checks.first?.url?.absoluteString, "https://buildkite.com/example/builds/0")
+        XCTAssertEqual(ciStatus.distinctBlocker?.text, "Merge queue: rejected due to failing merge-group checks")
+        XCTAssertEqual(ciStatus.distinctBlocker?.builds.first?.url.absoluteString, "https://buildkite.com/example/builds/1")
+        XCTAssertEqual(status(task, .merge).tone, .attention)
+        XCTAssertEqual(status(task, .merge).symbol, "nosign")
+        XCTAssertEqual(status(task, .merge).builds.first?.url.absoluteString, "https://buildkite.com/example/builds/1")
+        XCTAssertTrue(status(task, .merge).detail.contains("Current head checks passed on the pull request."))
+        task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejected,
+            badgeLabel: "Rejected", statusLine: "Removed by policy", tooltip: "Build failed")
         XCTAssertEqual(status(task, .merge).tone, .attention)
         XCTAssertEqual(status(task, .merge).symbol, "nosign")
         task.mergeIntent = WorkMergeIntent(status: "active")
         XCTAssertEqual(status(task, .merge).tone, .progress)
+    }
+
+    func testCIPopoverListsPassedFailedAndPendingChecksAndSeparatesMergeConflict() {
+        var task = task()
+        task.ciRequiredState = "in_progress"
+        task.prMergeableState = "conflicting"
+        task.mergeBlockingState = .init(
+            kind: MergeBlockingKind.conflict,
+            badgeLabel: "Conflict",
+            statusLine: "Pull request has merge conflicts",
+            tooltip: "This pull request has merge conflicts with its base branch."
+        )
+        task.ciRequiredDetail = #"""
+        [
+            {"name":"buildkite/mono/checks","state":"passed","status_label":"passed","target_url":"https://buildkite.com/spinyfin/mono/builds/1"},
+            {"name":"buildkite/mono/bazel-build-test","state":"pending","status_label":"running","target_url":"https://buildkite.com/spinyfin/mono/builds/2"},
+            {"name":"buildkite/mono/mac-app-build","state":"failed","status_label":"failed","conclusion":"FAILURE","target_url":"https://buildkite.com/spinyfin/mono/builds/3"}
+        ]
+        """#
+        let ciStatus = status(task, .ci)
+        XCTAssertEqual(ciStatus.checks.count, 3)
+        XCTAssertEqual(ciStatus.checks[0].markerSymbol, "checkmark.circle.fill")
+        XCTAssertEqual(ciStatus.checks[0].markerColor, .green)
+        XCTAssertEqual(ciStatus.checks[0].statusLabel, "passed")
+        XCTAssertEqual(ciStatus.checks[1].markerSymbol, "clock")
+        XCTAssertEqual(ciStatus.checks[1].markerColor, .secondary)
+        XCTAssertEqual(ciStatus.checks[1].statusLabel, "running")
+        XCTAssertEqual(ciStatus.checks[2].markerSymbol, "xmark.circle.fill")
+        XCTAssertEqual(ciStatus.checks[2].markerColor, .red)
+        XCTAssertEqual(ciStatus.checks[2].statusLabel, "failed")
+        XCTAssertEqual(ciStatus.distinctBlocker?.text, "Merge conflict: pull request conflicts with base branch")
+        XCTAssertEqual(ciStatus.distinctBlocker?.tone, .attention)
+
+        let host = NSHostingView(rootView: WorkCardStatusPopoverContent(status: ciStatus))
+        XCTAssertGreaterThan(host.fittingSize.width, 0)
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+    }
+
+    func testSupersededRemediationNeverMarksAutomaticRepairStopped() {
+        var task = task()
+        task.ciRequiredState = "fail"
+        let prURL = task.prURL!
+        for reason in ["merge_queue_trigger_superseded", "new_head_sha_inflight", "superseded_by_resolved_ci"] {
+            let entry = EngineAttemptListEntry(
+                id: "cir_sup", productID: "product", createdAt: "100", extra: [:],
+                kind: "ci", prURL: prURL, status: "abandoned", failureReason: reason,
+                finishedAt: "101", startedAt: "100", workItemID: task.id
+            )
+            XCTAssertNil(ChatViewModel.effectiveCiRepairStatus(for: task, in: [entry]), reason)
+        }
+        let oldHeadEntry = EngineAttemptListEntry(
+            id: "cir_old", productID: "product", createdAt: "100",
+            extra: ["repair_stopped": "false"], kind: "ci", prURL: prURL,
+            status: "failed", failureReason: "worker_failed",
+            finishedAt: "101", startedAt: "100", workItemID: task.id
+        )
+        XCTAssertNil(ChatViewModel.effectiveCiRepairStatus(for: task, in: [oldHeadEntry]))
+        let currentStoppedEntry = EngineAttemptListEntry(
+            id: "cir_cur", productID: "product", createdAt: "100",
+            extra: ["repair_stopped": "true"], kind: "ci", prURL: prURL,
+            status: "abandoned", failureReason: "triage_unfixable",
+            finishedAt: "101", startedAt: "100", workItemID: task.id
+        )
+        XCTAssertEqual(ChatViewModel.effectiveCiRepairStatus(for: task, in: [currentStoppedEntry]), "abandoned")
     }
 
     func testBlockedMergePopoverPresentsReasonOnceAndRetainsMetadata() {
@@ -319,9 +408,9 @@ final class WorkCardStatusTests: XCTestCase {
         }
         task.mergeIntent = nil
         task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
-            badgeLabel: "CI", statusLine: "CI failed", tooltip: "Build failed")
-        XCTAssertEqual(status(task, .merge).tone, .neutral)
-        XCTAssertEqual(status(task, .merge).summary, "Merge: not requested")
+            badgeLabel: "CI", statusLine: "Merge queue rejected due to failing checks", tooltip: "Build failed")
+        XCTAssertEqual(status(task, .merge).tone, .attention)
+        XCTAssertEqual(status(task, .merge).summary, "Merge: Merge queue rejected due to failing checks")
         task.mergeBlockingState = nil
         task.mergeQueueDetail = #"{"state":"merged"}"#
         XCTAssertEqual(status(task, .merge).summary, "Merge: merged")
@@ -917,5 +1006,78 @@ final class WorkCardStatusTests: XCTestCase {
             try renderPopover(unknownWithoutPersona),
             "Unknown worker popover must fall back to the generic symbol"
         )
+    }
+
+    func testCIClickRefreshesPRChecksAndAppliesRuntimePatchInline() throws {
+        let model = ChatViewModel(socketPath: "/tmp/pr-recheck-\(UUID().uuidString).sock")
+        model.engine.simulateConnectedForTesting = true
+        model.products = [WorkProduct(id: "product", name: "Mono", slug: "mono", description: "",
+            repoRemoteURL: nil, status: "active", createdAt: "", updatedAt: "")]
+        model.selectedWorkProductID = "product"
+        var stale = WorkTask(id: "card-pr", productID: "product", projectID: nil, kind: "chore",
+            name: "PR card", description: "", status: "in_review", priority: "medium", ordinal: 1,
+            prURL: "https://github.com/spinyfin/mono/pull/4181", deletedAt: nil, createdAt: "", updatedAt: "")
+        stale.ciRequiredState = "fail"
+        stale.prMergeableState = "conflicting"
+        stale.mergeBlockingState = WorkMergeBlockingState(
+            kind: MergeBlockingKind.queueRejectedCi,
+            badgeLabel: "Queue rejected: CI",
+            statusLine: "Merge queue rejected due to failing checks",
+            tooltip: "The merge queue evicted this pull request because required checks failed."
+        )
+        let runtime = WorkTaskRuntime(workItemID: stale.id, executionStatus: nil,
+            runStatus: nil, executionID: nil, dispatchRetryAt: nil, dispatchWaitReason: nil, dispatchWaitSince: nil)
+        model.choresByProductID = ["product": [stale]]
+        model.taskRuntimesByID = [stale.id: runtime]
+        let row = WorkCardRenderState(model: model, id: stale.id, column: .review, style: .classic)
+        model.presentationUpdates.flush()
+
+        var requests: [[String: Any]] = []
+        model.engine.outboundRecorder = { requests.append($0) }
+
+        let initialCI = try XCTUnwrap(row.value?.snapshot.statuses.first { $0.id == .ci })
+        XCTAssertEqual(initialCI.tone, .pending)
+        let requestID = try XCTUnwrap(model.recheckWorker(initialCI))
+        model.presentationUpdates.flush()
+
+        let checkingCI = try XCTUnwrap(row.value?.snapshot.statuses.first { $0.id == .ci })
+        XCTAssertEqual(checkingCI.prCheck, .checking)
+        XCTAssertEqual(requests.last?["type"] as? String, "recheck_pr_checks")
+        XCTAssertEqual(requests.last?["work_item_id"] as? String, stale.id)
+        XCTAssertNil(model.recheckWorker(checkingCI), "duplicate clicks coalesce while refresh is in flight")
+
+        var refreshed = stale
+        refreshed.ciRequiredState = "success"
+        refreshed.mergeBlockingState = WorkMergeBlockingState(
+            kind: MergeBlockingKind.conflict,
+            badgeLabel: "Conflict",
+            statusLine: "Pull request has merge conflicts",
+            tooltip: "This pull request has merge conflicts with its base branch."
+        )
+        model.applyEventForTest(.workRuntimePatch(
+            productId: "product",
+            cards: [WorkRuntimePatchCard(item: .chore(refreshed), runtime: runtime)],
+            absent: [],
+            isComplete: true,
+            requestId: requestID,
+            revision: 2
+        ))
+        model.presentationUpdates.flush()
+
+        let greenCI = try XCTUnwrap(row.value?.snapshot.statuses.first { $0.id == .ci })
+        let conflictMerge = try XCTUnwrap(row.value?.snapshot.statuses.first { $0.id == .merge })
+        XCTAssertNil(greenCI.prCheck)
+        XCTAssertEqual(greenCI.tone, .good)
+        XCTAssertEqual(greenCI.summary, "CI: all required checks passed")
+        XCTAssertEqual(conflictMerge.tone, .attention)
+        XCTAssertEqual(conflictMerge.summary, "Merge: conflict needs attention")
+
+        let failingID = try XCTUnwrap(model.recheckWorker(greenCI))
+        model.applyEventForTest(.workError(message: "Could not refresh checks: rate limit", requestId: failingID))
+        model.presentationUpdates.flush()
+        let failedRefreshCI = try XCTUnwrap(row.value?.snapshot.statuses.first { $0.id == .ci })
+        XCTAssertEqual(failedRefreshCI.prCheck, .failed("Could not refresh checks: rate limit"))
+        XCTAssertEqual(failedRefreshCI.tone, .good, "refresh transport failure keeps last known check state")
+        XCTAssertNil(model.workErrorMessage, "refresh failures render inline in the popover, never as a modal")
     }
 }

@@ -29,6 +29,7 @@ final class WorkCardRenderState: ObservableObject {
     private var subscription: AnyCancellable?
     private var lastLiveState: WorkerLiveState?
     private var lastWorkerCheck: LiveWorkerStateStore.CheckState?
+    private var lastPRCheck: LiveWorkerStateStore.CheckState?
     private var lastReviewers: [WorkerLiveState] = []
     private var style: KanbanBoardStyle
 
@@ -47,7 +48,8 @@ final class WorkCardRenderState: ObservableObject {
     }
 
     private func refresh(model: ChatViewModel, id: String, column: WorkBoardColumnKey, liveOnly: Bool) {
-        if liveOnly && column != .doing && column != .review { return }
+        let prCheck = model.liveWorkerStates.prChecksByTaskID[id]
+        if liveOnly && prCheck == lastPRCheck && column != .doing && column != .review { return }
         guard let task = model.task(withID: id) else {
             if value != nil { value = nil }
             return
@@ -56,8 +58,9 @@ final class WorkCardRenderState: ObservableObject {
         let reviewers = (column == .doing || column == .review)
             ? WorkBoardSectionItemsView.reviewWorkers(for: task, index: model.presentationUpdates.reviewersByPR) : []
         let check = live.flatMap { model.liveWorkerStates.checksByRunID[$0.runId] }
-        if liveOnly && live == lastLiveState && reviewers == lastReviewers && check == lastWorkerCheck { return }
+        if liveOnly && live == lastLiveState && reviewers == lastReviewers && check == lastWorkerCheck && prCheck == lastPRCheck { return }
         lastWorkerCheck = check
+        lastPRCheck = prCheck
         lastLiveState = live
         lastReviewers = reviewers
         let snapshot = model.workCardSnapshot(

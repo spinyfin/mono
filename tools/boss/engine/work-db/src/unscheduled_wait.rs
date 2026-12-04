@@ -364,6 +364,14 @@ fn ci_check_names(detail: Option<&str>) -> Vec<String> {
     };
     items
         .iter()
+        .filter(|item| {
+            item.get("surface").and_then(|v| v.as_str()) != Some("merge_queue")
+                && item
+                    .get("conclusion")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(str::is_empty)
+                && !matches!(item.get("state").and_then(|v| v.as_str()), Some("passed" | "failed"))
+        })
         .filter_map(|item| item.get("name")?.as_str().map(str::to_owned))
         .filter(|name| !name.trim().is_empty())
         .collect()

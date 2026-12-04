@@ -19,7 +19,7 @@ pub(crate) const DEQUEUE_EVENTS_FIELDS: &str = concat!(
     "timelineItems(itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT, ",
     "REMOVED_FROM_MERGE_QUEUE_EVENT], last: 20) { nodes { __typename ",
     "... on PullRequestCommit { commit { oid } } ",
-    "... on HeadRefForcePushedEvent { afterCommit { oid } } ",
+    "... on HeadRefForcePushedEvent { beforeCommit { oid } afterCommit { oid } } ",
     "... on RemovedFromMergeQueueEvent { reason createdAt beforeCommit { oid parents(first: 1) { nodes { oid } } } } } }",
 );
 
@@ -147,18 +147,24 @@ async fn queue_commit_failures(owner_repo: &str, commit_sha: &str) -> Vec<Requir
 /// Merging.
 pub(crate) fn parse_dequeue_event_nodes(nodes: &[serde_json::Value]) -> Vec<MergeQueueDequeueEvent> {
     let mut events = Vec::new();
-    let mut pr_head_oid: Option<String> = None;
-    for node in nodes {
+    // `(oid, from_pull_request_commit)`: `PullRequestCommit` nodes sort by
+    // commit date whereas dequeue and force-push events sort by GitHub
+    // `createdAt`. When a rebase/CI-fix force-push prunes the pre-rebase
+    // `PullRequestCommit` from `timelineItems` (or its locally-committed replacement
+    // sorts ahead of the dequeue), the next `HeadRefForcePushedEvent.beforeCommit`
+    // records the PR head that was actually on GitHub when the dequeue occurred.
+    let mut pr_head_oid: Option<(String, bool)> = None;
+    for (idx, node) in nodes.iter().enumerate() {
         match node["__typename"].as_str() {
             Some("PullRequestCommit") => {
                 if let Some(oid) = node["commit"]["oid"].as_str() {
-                    pr_head_oid = Some(oid.to_owned());
+                    pr_head_oid = Some((oid.to_owned(), true));
                 }
                 continue;
             }
             Some("HeadRefForcePushedEvent") => {
                 if let Some(oid) = node["afterCommit"]["oid"].as_str() {
-                    pr_head_oid = Some(oid.to_owned());
+                    pr_head_oid = Some((oid.to_owned(), false));
                 }
                 continue;
             }
@@ -168,11 +174,25 @@ pub(crate) fn parse_dequeue_event_nodes(nodes: &[serde_json::Value]) -> Vec<Merg
             Some(r) => r.to_owned(),
             None => continue,
         };
-        let before_commit_oid = node["beforeCommit"]["oid"].as_str().map(|s| s.to_owned());
+        let next_force_push = nodes[idx + 1..]
+            .iter()
+            .find(|later| later["__typename"].as_str() == Some("HeadRefForcePushedEvent"));
+        let next_before = next_force_push.and_then(|fp| fp["beforeCommit"]["oid"].as_str());
+        let next_after = next_force_push.and_then(|fp| fp["afterCommit"]["oid"].as_str());
+        let attributed_head = match &pr_head_oid {
+            None => next_before.map(str::to_owned),
+            Some((oid, true))
+                if next_after == Some(oid.as_str()) && next_before.is_some_and(|before| before != oid.as_str()) =>
+            {
+                next_before.map(str::to_owned)
+            }
+            Some((oid, _)) => Some(oid.clone()),
+        };
+        let before_commit_oid = node["beforeCommit"]["oid"].as_str().map(str::to_owned);
         events.push(MergeQueueDequeueEvent {
             reason,
             created_at: node["createdAt"].as_str().map(str::to_owned),
-            pr_head_oid: pr_head_oid.clone(),
+            pr_head_oid: attributed_head,
             before_commit_oid,
             queue_base_oid: node["beforeCommit"]["parents"]["nodes"][0]["oid"]
                 .as_str()
@@ -293,14 +313,18 @@ pub(crate) async fn clear_github_merge_intent_on_observed_dequeue(
                 return;
             }
         };
-        if let Err(err) = work_db.reconcile_github_dequeue_head(
+        let head_reconciled = match work_db.reconcile_github_dequeue_head(
             &candidate.work_item_id,
             &candidate.pr_url,
             event_created_at,
             head_sha,
         ) {
-            tracing::warn!(?err, "merge poller: failed to reconcile dequeue head identity");
-        }
+            Ok(changed) => changed,
+            Err(err) => {
+                tracing::warn!(?err, "merge poller: failed to reconcile dequeue head identity");
+                false
+            }
+        };
         let current_head = work_db.get_pr_status_snapshot(&candidate.work_item_id);
         let current_head_matches =
             matches!(current_head, Ok(Some(snapshot)) if snapshot.head_sha.as_deref() == Some(head_sha));
@@ -330,6 +354,15 @@ pub(crate) async fn clear_github_merge_intent_on_observed_dequeue(
             }
         };
         if prior.is_none() && !request_ended {
+            if head_reconciled {
+                publisher
+                    .publish_work_item_changed(
+                        &candidate.product_id,
+                        &candidate.work_item_id,
+                        "github_dequeue_head_reconciled",
+                    )
+                    .await;
+            }
             continue;
         }
         tracing::info!(
@@ -352,6 +385,53 @@ pub(crate) async fn clear_github_merge_intent_on_observed_dequeue(
         if prior.as_ref().and_then(|state| state.as_deref()) == Some("queued") {
             renumber_merge_queue(work_db, publisher, &candidate.product_id).await;
         }
+    }
+}
+
+/// Reconcile historical `github_dequeue_head_sha` without mutating intents or
+/// spawning CI-fix attempts (used for on-demand refreshes on parked or
+/// non-rebounce rows).
+pub(crate) async fn reconcile_observed_dequeue_heads_only(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    dequeue_events: &HashMap<String, Vec<MergeQueueDequeueEvent>>,
+) {
+    let Some(events) = dequeue_events.get(&candidate.pr_url) else {
+        return;
+    };
+    let mut any_reconciled = false;
+    for event in events {
+        let Some(head_sha) = event.pr_head_oid.as_deref() else {
+            continue;
+        };
+        let Some(event_created_at) = event
+            .created_at
+            .as_deref()
+            .and_then(|created_at| chrono::DateTime::parse_from_rfc3339(created_at).ok())
+            .map(|created_at| created_at.timestamp())
+        else {
+            continue;
+        };
+        match work_db.reconcile_github_dequeue_head(
+            &candidate.work_item_id,
+            &candidate.pr_url,
+            event_created_at,
+            head_sha,
+        ) {
+            Ok(true) => any_reconciled = true,
+            Ok(false) => {}
+            Err(err) => tracing::warn!(?err, "merge poller: failed to reconcile dequeue head identity"),
+        }
+    }
+    if any_reconciled {
+        publisher
+            .publish_work_item_changed(
+                &candidate.product_id,
+                &candidate.work_item_id,
+                "github_dequeue_head_reconciled",
+            )
+            .await;
     }
 }
 

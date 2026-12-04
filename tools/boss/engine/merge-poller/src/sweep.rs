@@ -332,6 +332,160 @@ pub async fn reconcile_batch(
     (outcome, poll_observations(pr_urls, &probe_results))
 }
 
+/// Reconcile a single PR-bearing work item's check, mergeability, and
+/// merge-queue observation state on explicit operator request (clicking the CI
+/// status icon on a Kanban card). Always probes GitHub live for
+/// `candidate.pr_url` — even when the card is parked or held in Doing — and
+/// returns `Err` when the GitHub probe itself fails so the client can surface
+/// an inline refresh error rather than claiming checks were refreshed.
+///
+/// Runs without `cube_client`, `completion_handler`, or `host` side effects so
+/// clicking a status badge refreshes observed state without synchronously
+/// spawning conflict-resolution workers or mutating git branches.
+pub async fn reconcile_pr_on_demand(
+    work_db: &WorkDb,
+    probe: &dyn MergeProbe,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+) -> std::result::Result<SweepOutcome, String> {
+    gh_scope(
+        callers::MERGE_POLLER_REQUESTED,
+        reconcile_pr_on_demand_inner(work_db, probe, publisher, candidate),
+    )
+    .await
+}
+
+async fn reconcile_pr_on_demand_inner(
+    work_db: &WorkDb,
+    probe: &dyn MergeProbe,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+) -> std::result::Result<SweepOutcome, String> {
+    let mut outcome = SweepOutcome::default();
+    let urls = std::slice::from_ref(&candidate.pr_url);
+    let source_observation_sequences = allocate_source_observation_sequences(work_db, urls);
+    let probe_results = probe.probe_batch(urls).await;
+    match probe_results.get(&candidate.pr_url) {
+        Some(Err(err)) => return Err(err.clone()),
+        None => return Err("GitHub probe returned no observation for pull request".to_owned()),
+        Some(Ok(_)) => {}
+    }
+
+    let wanted = std::collections::HashSet::from([candidate.pr_url.as_str()]);
+    let in_review = candidates_for_pr_urls(work_db.list_chores_pending_merge_check(), &wanted);
+    let blocked_conflict = candidates_for_pr_urls(work_db.list_chores_blocked_on_merge_conflict(), &wanted);
+    let blocked_ci = candidates_for_pr_urls(work_db.list_chores_blocked_on_ci_failure(), &wanted);
+    let blocked_other = candidates_for_pr_urls(work_db.list_chores_blocked_other_with_pr(), &wanted);
+    let stranded_blocked = candidates_for_pr_urls(work_db.list_chores_stranded_blocked_remediation(), &wanted);
+    let held_active = candidates_for_pr_urls(work_db.list_chores_held_active_with_pr(), &wanted);
+    let orphaned_chains: Vec<crate::work::OrphanedRevisionChain> =
+        match work_db.list_orphaned_in_review_revision_chains() {
+            Ok(chains) => chains
+                .into_iter()
+                .filter(|chain| wanted.contains(chain.pr_url.as_str()))
+                .collect(),
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    "merge poller: on-demand reconcile orphaned-chain list query failed"
+                );
+                Vec::new()
+            }
+        };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut swept_target = false;
+    for row in in_review
+        .iter()
+        .chain(blocked_conflict.iter())
+        .chain(blocked_ci.iter())
+        .chain(blocked_other.iter())
+    {
+        if !seen.insert(row.work_item_id.clone()) {
+            continue;
+        }
+        if row.work_item_id == candidate.work_item_id {
+            swept_target = true;
+        }
+        sweep_one(
+            work_db,
+            &probe_results,
+            &source_observation_sequences,
+            (publisher, "requested_pr_recheck"),
+            SweepHandlers {
+                cube_client: None,
+                completion_handler: None,
+                host: None,
+                parked_ids: None,
+            },
+            row,
+            &mut outcome,
+        )
+        .await;
+    }
+    for row in &held_active {
+        let terminal = matches!(
+            probe_results.get(&row.pr_url),
+            Some(Ok(probe)) if !matches!(probe.state, PrLifecycleState::Open(_))
+        );
+        if !terminal || !seen.insert(row.work_item_id.clone()) {
+            continue;
+        }
+        if row.work_item_id == candidate.work_item_id {
+            swept_target = true;
+        }
+        sweep_one(
+            work_db,
+            &probe_results,
+            &source_observation_sequences,
+            (publisher, "requested_pr_recheck"),
+            SweepHandlers {
+                cube_client: None,
+                completion_handler: None,
+                host: None,
+                parked_ids: None,
+            },
+            row,
+            &mut outcome,
+        )
+        .await;
+    }
+    if !swept_target
+        && let Some(Ok(probe_result)) = probe_results.get(&candidate.pr_url)
+        && matches!(probe_result.state, PrLifecycleState::Open(_))
+    {
+        let known_active = reap_superseded_merge_queue_attempt(work_db, publisher, candidate, probe_result).await;
+        update_pr_poll_state(
+            work_db,
+            publisher,
+            candidate,
+            probe_result,
+            Some(known_active.as_ref()),
+            "requested_pr_recheck",
+        )
+        .await;
+    }
+    for chain in &orphaned_chains {
+        if let Some(Ok(probe)) = probe_results.get(&chain.pr_url) {
+            settle_orphaned_revision_chain(work_db, publisher, None, chain, probe, &mut outcome).await;
+        }
+    }
+    for row in &stranded_blocked {
+        sweep_stranded_blocked_remediation(work_db, &probe_results, publisher, None, row, &mut outcome).await;
+    }
+
+    run_merge_queue_rebounce_pass(work_db, publisher, &in_review, &blocked_ci, None, &mut outcome).await;
+    let covered_by_rebounce = (in_review.iter().any(|r| r.work_item_id == candidate.work_item_id)
+        || blocked_ci.iter().any(|r| r.work_item_id == candidate.work_item_id))
+        && !work_db.is_parked_or_assume_not(&candidate.work_item_id, "requested_pr_recheck");
+    if !covered_by_rebounce && !is_trunk_queue_product(work_db, &candidate.product_id) {
+        let dequeue_events = fetch_merge_queue_dequeue_events_batch(urls).await;
+        reconcile_observed_dequeue_heads_only(work_db, publisher, candidate, &dequeue_events).await;
+    }
+
+    Ok(outcome)
+}
+
 /// Filter a candidate-list query result down to rows whose PR is in
 /// `wanted`, logging (not propagating) a query failure — [`reconcile_batch`]
 /// is best-effort per list, matching [`run_one_pass`]'s own error handling.
@@ -982,7 +1136,16 @@ pub(crate) async fn sweep_one(
                 pr_url = %candidate.pr_url,
                 "merge poller: row is parked; skipping open-PR upkeep",
             );
-            update_pr_poll_state(work_db, publisher, candidate, &probe_result, None, caller).await;
+            let known_active = reap_superseded_merge_queue_attempt(work_db, publisher, candidate, &probe_result).await;
+            update_pr_poll_state(
+                work_db,
+                publisher,
+                candidate,
+                &probe_result,
+                Some(known_active.as_ref()),
+                caller,
+            )
+            .await;
             return;
         }
         PrLifecycleState::Open(open) => {
@@ -1889,82 +2052,6 @@ pub async fn maybe_clear_blocked(
     }
 }
 
-/// Derive the `ci_required_state` string from a probe's CI status.
-pub(crate) fn ci_state_str(ci: &OpenPrCiStatus) -> &'static str {
-    match ci {
-        OpenPrCiStatus::Clean => "success",
-        OpenPrCiStatus::InFlight => "in_progress",
-        OpenPrCiStatus::Failing { .. } => "fail",
-    }
-}
-
-/// Derive the `pr_mergeable_state` string from a probe's raw GitHub
-/// mergeability (mono#2303). This is the *only* signal that reflects
-/// whether the PR's head actually merges cleanly into its base — CI status
-/// and merge-queue/auto-merge arming are both silent on that question, so a
-/// client must not infer mergeability from either of them.
-pub fn mergeable_state_str(mergeability: OpenPrMergeability) -> &'static str {
-    match mergeability {
-        OpenPrMergeability::Clean => "mergeable",
-        OpenPrMergeability::Conflict => "conflicting",
-        OpenPrMergeability::Unknown => "unknown",
-    }
-}
-
-/// Failing-only [`poll_ci_detail`] (no outstanding in-flight names): a list of
-/// `{"name": "...", "conclusion": "..."}` objects for failing checks.
-/// Returns `None` when there are none so we don't write `"[]"` to the DB.
-#[cfg(test)]
-pub(crate) fn ci_detail_json(ci: &OpenPrCiStatus) -> Option<String> {
-    poll_ci_detail(ci, &[])
-}
-
-/// Persist failing-check names, or the names of still-running required
-/// checks when CI is in flight. `outstanding` is ignored unless `ci` is
-/// [`OpenPrCiStatus::InFlight`].
-pub(crate) fn poll_ci_detail(ci: &OpenPrCiStatus, outstanding: &[String]) -> Option<String> {
-    match ci {
-        OpenPrCiStatus::Failing { failures } => {
-            if failures.is_empty() {
-                return None;
-            }
-            let items: Vec<serde_json::Value> = failures
-                .iter()
-                .map(|f| {
-                    serde_json::json!({
-                        "name": f.name,
-                        "conclusion": f.conclusion,
-                    })
-                })
-                .collect();
-            serde_json::to_string(&items).ok()
-        }
-        OpenPrCiStatus::InFlight => {
-            let items: Vec<serde_json::Value> = outstanding
-                .iter()
-                .map(|name| name.trim())
-                .filter(|name| !name.is_empty())
-                .map(|name| serde_json::json!({ "name": name }))
-                .collect();
-            if items.is_empty() {
-                None
-            } else {
-                serde_json::to_string(&items).ok()
-            }
-        }
-        OpenPrCiStatus::Clean => None,
-    }
-}
-
-/// Build a compact JSON detail blob for reviewer logins. Returns `None`
-/// when the list is empty.
-pub(crate) fn review_detail_json(reviewers: &[String]) -> Option<String> {
-    if reviewers.is_empty() {
-        return None;
-    }
-    serde_json::to_string(reviewers).ok()
-}
-
 /// Adapter that routes completion's on-transition CI pre-fetch into
 /// [`update_pr_poll_state`]. Holds the publisher so observation contracts
 /// do not depend on execution-contracts.
@@ -2045,8 +2132,8 @@ pub async fn update_pr_poll_state(
     let review_state = probe.review.as_db_str();
     let mergeable_state = mergeable_state_str(open.mergeability);
     let ci_detail = active_queue_failure
-        .map(|attempt| queue_failure_detail_json(&attempt.failed_checks))
-        .unwrap_or_else(|| poll_ci_detail(&open.ci, &probe.outstanding_required_checks));
+        .map(|attempt| queue_failure_detail_json(&attempt.failed_checks, raw_ci_state, &probe.pr_checks))
+        .unwrap_or_else(|| poll_ci_detail_with_checks(&open.ci, &probe.outstanding_required_checks, &probe.pr_checks));
     let review_detail = review_detail_json(probe.review.reviewers());
     let raw_merge_queue_state = merge_queue_state_str(probe.in_merge_queue, probe.auto_merge_enabled);
     let raw_merge_queue_detail = merge_queue_detail_json(probe);
@@ -2296,17 +2383,6 @@ pub async fn update_pr_poll_state(
             "merge poller: CI recovered to success at current head; \
              broadcast CiFailureCleared to clear any stale ci-failing badge",
         );
-    }
-}
-
-fn queue_failure_detail_json(failed_checks: &str) -> Option<String> {
-    match serde_json::from_str::<serde_json::Value>(failed_checks) {
-        Ok(serde_json::Value::Array(items)) if !items.is_empty() => serde_json::to_string(&items).ok(),
-        _ => serde_json::to_string(&vec![serde_json::json!({
-            "name": "merge queue",
-            "conclusion": "FAILURE",
-        })])
-        .ok(),
     }
 }
 

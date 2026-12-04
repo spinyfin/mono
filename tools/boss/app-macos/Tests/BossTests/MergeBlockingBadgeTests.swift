@@ -89,19 +89,29 @@ final class MergeBlockingBadgeTests: XCTestCase {
     }
 
     func testStatusRowRendersWhenMergeBlockingStateIsPresent() throws {
-        let task = try makeReviewTask(mergeBlockingPayload: [
+        var task = try makeReviewTask(mergeBlockingPayload: [
             "kind": "queue_rejected_ci",
             "badge_label": "Queue rejected: CI",
             "status_line": "Merge queue rejected due to failing checks",
             "tooltip": "The merge queue evicted this pull request because required checks failed.",
         ])
+        task.ciRequiredDetail = #"[{"name":"merge-group","conclusion":"FAILURE","surface":"merge_queue","pr_head_ci_state":"success"}]"#
         let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
+        let ci = try XCTUnwrap(snapshot.statuses.first { $0.id == .ci })
         let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
-        XCTAssertEqual(merge.tone, .neutral)
-        XCTAssertTrue(snapshot.statuses.first { $0.id == .ci }?.summary.contains("failed") == true)
+        XCTAssertEqual(ci.tone, .good)
+        XCTAssertEqual(ci.summary, "CI: all required checks passed")
+        XCTAssertEqual(
+            ci.distinctBlocker?.text,
+            "Merge queue: rejected due to failing merge-group checks"
+        )
+        XCTAssertEqual(merge.tone, .attention)
+        XCTAssertEqual(merge.symbol, "nosign")
+        XCTAssertEqual(merge.summary, "Merge: Merge queue rejected due to failing checks")
         XCTAssertEqual(
             merge.detail,
-            "Dequeued: " + (task.mergeBlockingState?.tooltip ?? "") + "\nReview state unknown"
+            "Dequeued: " + (task.mergeBlockingState?.tooltip ?? "")
+                + "\nCurrent head checks passed on the pull request.\nmerge-group: FAILURE\nReview state unknown"
         )
         let row = WorkBoardCardStatusRow(statuses: snapshot.statuses)
         let host = NSHostingView(rootView: row)

@@ -18,6 +18,22 @@ fn ci_card_state_label(exhausted: bool, failing: bool) -> &'static str {
     }
 }
 
+fn is_superseded_ci_abandon_reason(reason: Option<&str>) -> bool {
+    matches!(
+        reason.map(str::trim),
+        Some(
+            "merge_queue_trigger_superseded"
+                | "new_head_sha_inflight"
+                | "superseded_by_resolved_ci"
+                | "superseded_by_conflict"
+                | "superseded_by_merge_rebase"
+                | "superseded_by_newer_attempt"
+                | "pr_merged"
+                | "verified_requeue"
+        )
+    )
+}
+
 impl WorkDb {
     /// Add current card state to a compact row; never attach diagnostic blobs.
     pub fn remediation_entry(&self, mut row: EngineAttemptListEntry) -> EngineAttemptListEntry {
@@ -44,8 +60,48 @@ impl WorkDb {
                 Ok(None) => {}
                 Err(err) => tracing::warn!(%err, "could not project remediation budget"),
             }
+            if row.kind == "ci" {
+                match self.ci_repair_stopped_for_attempt(&row) {
+                    Ok(stopped) => {
+                        row.extra
+                            .insert("repair_stopped".into(), if stopped { "true" } else { "false" }.into());
+                    }
+                    Err(err) => tracing::warn!(%err, "could not project ci repair_stopped state"),
+                }
+            }
         }
         row
+    }
+
+    fn ci_repair_stopped_for_attempt(&self, row: &EngineAttemptListEntry) -> Result<bool> {
+        let ended_without_fix = match row.status.as_str() {
+            "failed" => true,
+            "abandoned" => !is_superseded_ci_abandon_reason(row.failure_reason.as_deref()),
+            _ => false,
+        };
+        if !ended_without_fix {
+            return Ok(false);
+        }
+        let conn = self.connect()?;
+        let heads: Option<(Option<String>, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT NULLIF(TRIM(cr.head_sha_at_trigger), ''),
+                        NULLIF(TRIM(cr.before_commit_sha), ''),
+                        NULLIF(TRIM(t.pr_head_sha), '')
+                 FROM ci_remediations cr
+                 JOIN tasks t ON t.id = cr.work_item_id
+                 WHERE cr.id = ?1",
+                params![row.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((Some(trigger), before_commit_sha, Some(pr_head_sha))) = heads
+            && !trigger.starts_with("trunk:")
+            && before_commit_sha.as_deref() != Some(trigger.as_str())
+        {
+            return Ok(crate::merge_queue_rebounce_pr_head(&trigger).trim() == pr_head_sha);
+        }
+        Ok(true)
     }
 
     /// Chip state for a PR's CI failure, derived from uncleared

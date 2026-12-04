@@ -527,8 +527,13 @@ async fn queue_failure_detail_falls_back_when_failed_checks_empty() {
             let parsed: serde_json::Value = serde_json::from_str(detail).expect("valid JSON");
             assert_eq!(
                 parsed,
-                serde_json::json!([{"name": "merge queue", "conclusion": "FAILURE"}]),
-                "empty failed_checks must fall back to the generic merge-queue blob"
+                serde_json::json!([{
+                    "name": "merge queue",
+                    "conclusion": "FAILURE",
+                    "surface": "merge_queue",
+                    "pr_head_ci_state": "success"
+                }]),
+                "empty failed_checks must fall back to the generic merge-queue blob with raw PR-head CI state"
             );
         }
         other => panic!("expected chore, got {other:?}"),
@@ -1981,4 +1986,200 @@ async fn verified_same_head_requeue_allows_a_later_queue_failure() {
     assert_ne!(next.id, attempt.id);
     assert_eq!(next.before_commit_sha.as_deref(), Some(next_queue.as_str()));
     assert_eq!(db.get_ci_attempts_used(&chore).unwrap(), 2);
+}
+
+#[test]
+fn force_push_after_dequeue_attributes_pre_rebase_head_even_when_commit_pruned_or_authored_early() {
+    assert!(
+        crate::merge_queue::DEQUEUE_EVENTS_FIELDS.contains("beforeCommit { oid } afterCommit { oid }"),
+        "GraphQL selection must request HeadRefForcePushedEvent.beforeCommit so pruned pre-rebase heads survive"
+    );
+
+    // Exact mono#4181 shape: the pre-rebase PullRequestCommit was pruned from
+    // `timelineItems` when the CI-fix worker rebased and force-pushed.
+    let pruned_nodes = serde_json::json!([
+        {
+            "__typename": "RemovedFromMergeQueueEvent",
+            "reason": "FAILED_CHECKS",
+            "createdAt": "2026-12-03T17:51:59Z",
+            "beforeCommit": { "oid": "0dd2e750", "parents": { "nodes": [{ "oid": "base000" }] } }
+        },
+        {
+            "__typename": "PullRequestCommit",
+            "commit": { "oid": "5b4ab554" }
+        },
+        {
+            "__typename": "HeadRefForcePushedEvent",
+            "beforeCommit": { "oid": "8c57a251" },
+            "afterCommit": { "oid": "5b4ab554" }
+        }
+    ]);
+    let parsed = parse_dequeue_event_nodes(pruned_nodes.as_array().unwrap());
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].pr_head_oid.as_deref(), Some("8c57a251"));
+
+    // Locally-authored rebase commit whose `committedDate` precedes the dequeue
+    // while `HeadRefForcePushedEvent.createdAt` follows it.
+    let early_commit_nodes = serde_json::json!([
+        {
+            "__typename": "PullRequestCommit",
+            "commit": { "oid": "5b4ab554" }
+        },
+        {
+            "__typename": "RemovedFromMergeQueueEvent",
+            "reason": "FAILED_CHECKS",
+            "createdAt": "2026-12-03T17:51:59Z",
+            "beforeCommit": { "oid": "0dd2e750", "parents": { "nodes": [{ "oid": "base000" }] } }
+        },
+        {
+            "__typename": "HeadRefForcePushedEvent",
+            "beforeCommit": { "oid": "8c57a251" },
+            "afterCommit": { "oid": "5b4ab554" }
+        }
+    ]);
+    let parsed_early = parse_dequeue_event_nodes(early_commit_nodes.as_array().unwrap());
+    assert_eq!(parsed_early.len(), 1);
+    assert_eq!(parsed_early[0].pr_head_oid.as_deref(), Some("8c57a251"));
+}
+
+#[tokio::test]
+async fn replayed_force_push_timeline_reconciles_null_dequeue_head_and_clears_stale_card_failure() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4181";
+    let (product_id, chore) = make_chore_in_review(&db, "C-4181-replay", pr);
+    let publisher = Arc::new(RecordingPublisher::default());
+    let candidate = PendingMergeCheck {
+        work_item_id: chore.clone(),
+        product_id: product_id.clone(),
+        pr_url: pr.to_owned(),
+    };
+
+    // Seed the exact mono#4181 stranded state: an un-attributed failed_checks
+    // departure (`github_dequeue_head_sha = NULL`, no active merge_intents row),
+    // a retired `mq:8c57a251` attempt (`merge_queue_trigger_superseded`), and a
+    // newer green+conflicting head `5b4ab554`.
+    let dequeue_ts = chrono::DateTime::parse_from_rfc3339("2026-12-03T17:51:59Z")
+        .unwrap()
+        .timestamp();
+    db.note_merge_intent_left_queue_at_head(&chore, pr, "FAILED_CHECKS", dequeue_ts, None)
+        .unwrap();
+    assert!(
+        ci_watch::on_merge_queue_rebounce_detected(
+            &db,
+            crate::queue_ci_contract::test_context(publisher.as_ref()),
+            &candidate,
+            "8c57a251",
+            "0dd2e750",
+            Some("base000"),
+            &[failure("bazel-build-test", "FAILURE")],
+        )
+        .await
+    );
+    let probe = StubProbe::new();
+    probe.states.lock().unwrap().insert(
+        pr.into(),
+        Ok(PrLifecycleProbe::builder()
+            .url(pr)
+            .state(PrLifecycleState::Open(OpenPrStatus {
+                mergeability: OpenPrMergeability::Conflict,
+                ci: OpenPrCiStatus::Clean,
+            }))
+            .head_ref_oid("5b4ab554")
+            .base_ref_oid("base111")
+            .head_ref_name("feat")
+            .base_ref_name("main")
+            .raw_mergeable("CONFLICTING")
+            .raw_merge_state_status("DIRTY")
+            .labels(Vec::new())
+            .review(PrReviewState::Unknown)
+            .pr_checks(vec![
+                boss_observation_contracts::PrHeadCheck {
+                    name: "buildkite/mono/bazel-build-test".into(),
+                    state: "passed".into(),
+                    status_label: "passed".into(),
+                    conclusion: None,
+                    target_url: Some("https://buildkite.com/spinyfin/mono/builds/101".into()),
+                },
+                boss_observation_contracts::PrHeadCheck {
+                    name: "buildkite/mono/checks".into(),
+                    state: "passed".into(),
+                    status_label: "passed".into(),
+                    conclusion: None,
+                    target_url: Some("https://buildkite.com/spinyfin/mono/builds/102".into()),
+                },
+            ])
+            .build()),
+    );
+
+    let timeline_nodes = serde_json::json!([
+        {
+            "__typename": "RemovedFromMergeQueueEvent",
+            "reason": "FAILED_CHECKS",
+            "createdAt": "2026-12-03T17:51:59Z",
+            "beforeCommit": { "oid": "0dd2e750", "parents": { "nodes": [{ "oid": "base000" }] } }
+        },
+        {
+            "__typename": "PullRequestCommit",
+            "commit": { "oid": "5b4ab554" }
+        },
+        {
+            "__typename": "HeadRefForcePushedEvent",
+            "beforeCommit": { "oid": "8c57a251" },
+            "afterCommit": { "oid": "5b4ab554" }
+        }
+    ]);
+    let events = HashMap::from([(
+        pr.to_owned(),
+        parse_dequeue_event_nodes(timeline_nodes.as_array().unwrap()),
+    )]);
+
+    crate::merge_queue::TEST_DEQUEUE_EVENTS
+        .scope(events, async {
+            run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+        })
+        .await;
+
+    let card = db
+        .get_work_tree(&product_id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|c| c.id == chore)
+        .unwrap();
+    assert_eq!(card.ci_required_state.as_deref(), Some("success"));
+    let detail_json: serde_json::Value = serde_json::from_str(
+        card.ci_required_detail
+            .as_deref()
+            .expect("current head checks persisted"),
+    )
+    .unwrap();
+    assert_eq!(detail_json.as_array().unwrap().len(), 2);
+    assert_eq!(detail_json[0]["name"], "buildkite/mono/bazel-build-test");
+    assert_eq!(detail_json[0]["state"], "passed");
+    assert_eq!(
+        detail_json[0]["target_url"],
+        "https://buildkite.com/spinyfin/mono/builds/101"
+    );
+    assert_eq!(
+        card.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+        Some(boss_protocol::MERGE_BLOCKING_KIND_CONFLICT),
+        "once force-push beforeCommit reconciles the old dequeue head, current head shows conflict rather than queue_rejected_ci"
+    );
+
+    let rem_entries = db.open_remediation_state().unwrap();
+    let ci_entry = rem_entries
+        .iter()
+        .find(|e| e.kind == "ci" && e.work_item_id.as_deref() == Some(chore.as_str()))
+        .expect("superseded attempt row should still be in open_remediation_state");
+    assert_eq!(ci_entry.status, "abandoned");
+    assert_eq!(
+        ci_entry.failure_reason.as_deref(),
+        Some("merge_queue_trigger_superseded")
+    );
+    assert_eq!(
+        ci_entry.extra.get("repair_stopped").map(String::as_str),
+        Some("false"),
+        "superseded old-head remediation must never project repair_stopped=true"
+    );
 }
