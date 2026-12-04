@@ -1,9 +1,9 @@
 # Antigravity's Claude and GPT models: the quota group, not the model, is the routable driver
 
-- Date: 2026-12-03 (local).
+- Date: 2026-12-03 (local); qualification evidence updated 2026-12-04.
 - Status: design only. This document changes no implementation, no allocation and no stored setting.
 - Baseline: `main` at `4c4181e9`, which includes mono#4184; authenticated Antigravity catalogue captured on 1.5.23 (2026-12-04 UTC); qualified minimum 1.5.7 does not establish Claude execution parity.
-- Evidence: [Claude model qualification investigation](../investigations/agy-claude-model-qualification.md), including the full catalogue, four quota buckets and the original `V2Migrated:false` posture failure. The separate compatibility fix landed in mono#4219; per-model captures have not been repeated after it.
+- Evidence: [Claude model qualification investigation](../investigations/agy-claude-model-qualification.md), including the original posture failure and the post-mono#4219 recapture from `main` at `d7919c0a7b13`: passing control, all six Claude IDs, production launcher/permission/Stop captures, token reconciliation and five complete quota readings. Both models remain not qualified for registration; consumption independence and genuine provider-error evidence remain open.
 - Builds on: mono#4184 (provider quota windows, merged 2026-12-03), mono#3857 (0% is off), mono#4125 (driver-scoped experiment enrolment), mono#3565 (Antigravity zero-share rollout).
 - Related designs: [Antigravity driver](antigravity-driver-fourth-driver-google-gemini-cli.md), [Antigravity acceptance ledger](antigravity-driver-acceptance-ledger.md), [Kiro workers](add-kiro-kiro-cli-as-a-worker-driver.md), [trustworthy per-work-item cost attribution](trustworthy-per-work-item-cost-attribution.md), [Token Usage window](token-usage-window.md).
 - Related operational docs: [driver traffic settings](../driver-traffic-and-api-key-settings.md), [Antigravity driver quota](../agy-driver-quota.md), [token experiments](../token-experiments.md).
@@ -13,11 +13,11 @@ The contested property is **which unit Boss routes, exhausts and accounts when A
 ## Verdict
 
 1. **Representation.** One routable driver slug per Antigravity quota group. `agy` keeps the Gemini group. A new slug `agy-3p` (label "Antigravity · Claude/GPT") dispatches only models from the "Claude and GPT models" group. Both run the same driver code and the same harness.
-2. **Models.** The v1 menu is Claude Sonnet 5.5 and Claude Opus 5.5, each at `low`, `medium` and `high`, subject to execution qualification of all six IDs. No GPT model is dispatched in v1. A model Antigravity does not offer is refused, never substituted.
+2. **Models.** The v1 menu is Claude Sonnet 5.5 and Claude Opus 5.5, each at `low`, `medium` and `high`. All six IDs have now executed with matching native identity, both ID-only and with matching effort flags. Overall registration qualification remains incomplete. No GPT model is dispatched in v1. A model Antigravity does not offer is refused, never substituted.
 3. **Traffic.** `agy-3p` is a fifth explicit share in the driver traffic split, 0% on fresh and migrated installs. Pins reach it at 0%. Absorbing Claude Code's work while Claude Code is quota-limited happens only in proportion to the share the repo owner funds; there is no automatic spill-over in v1.
 4. **Quota.** Built on mono#4184, not beside it. Subject to measured consumption independence, the single Antigravity `/usage` read fans out into two per-driver quota entries, one per group, so existing windows, holds, recovery, notices and effective routing apply to each. The four-bucket capture proves the schema, not independence.
 5. **Accounting.** Runs are attributed to driver `agy-3p` plus the observed model id. Usage is tokens in the classes Antigravity reports, never dollars and never credits. `agy-3p` is its own experiment population: neither `claude` nor `agy`.
-6. **Qualification.** Every fixture Boss holds for the Antigravity harness was recorded with a Gemini model. A capture study with Claude models gates the code; an end-to-end ledger on a real isolated engine informs the repo owner's decision to fund the share.
+6. **Qualification.** Claude captures now support the observed launcher, rules, permission, transcript, usage and Stop paths. They are documented evidence, not yet implementation regression fixtures or full registration qualification. The capture ledger gates the code; an end-to-end ledger on a real isolated engine informs the repo owner's decision to fund the share.
 
 ## Goals
 
@@ -49,7 +49,7 @@ Antigravity's "Models & Quota" view for the repo owner's account on 2026-12-03 s
 
 `agy --print /usage` reports the same data as buckets `gemini-weekly`, `gemini-5h`, `3p-weekly` and `3p-5h`. The fixture in the repository (`engine/driver-quota/src/agy_usage_fixture.json`) contains `3p-weekly` but no `3p-5h` bucket. The quota-exhausted error an Antigravity run prints ("Individual quota reached ... Resets in 52h32m50s") names no group.
 
-The investigation's full live response includes `3p-5h`. Both third-party windows report remaining fraction `1` and reset `1970-01-01T00:00:00Z`; preserve that timestamp as reported, without presenting it as a future reset estimate. A local `/usage` invocation reports zero model turns and cannot establish model consumption.
+The investigation's original live response includes `3p-5h`, with both third-party fractions `1` and reset `1970-01-01T00:00:00Z`. The recapture reports active third-party resets `2026-12-11T17:35:23Z` and `2026-12-04T22:35:23Z`, and declining fractions across both model sequences. Preserve each observation as reported; neither a past timestamp nor an absent bucket provides a future reset estimate. A local `/usage` invocation reports zero model turns and has no observed model identity.
 
 ### What Boss does today
 
@@ -143,7 +143,7 @@ The authenticated CLI 1.5.23 catalogue fixes the six candidate IDs:
 | Sonnet | `claude-sonnet-5-5-low`, `claude-sonnet-5-5-medium`, `claude-sonnet-5-5-high` |
 | Opus   | `claude-opus-5-5-low`, `claude-opus-5-5-medium`, `claude-opus-5-5-high`       |
 
-Choose Trivial → `low`, Small → `medium`, and Medium/Large/Max → `high` for either family. This is a policy constrained by the captured ceiling, not evidence of effort behaviour. Do not invent unsuffixed vendor IDs, `xhigh` or `max` rungs, or copy Gemini's ceilings. Admission of each ID still requires an execution capture naming that ID.
+Choose Trivial → `low`, Small → `medium`, and Medium/Large/Max → `high` for either family. All six IDs now pass cube/scratch rules and progression in ID-only form and execute through the production launcher with matching `--effort`. This supports the existing mapping's available rungs, not a claim about comparative reasoning quality. Do not invent unsuffixed vendor IDs, `xhigh` or `max` rungs, or copy Gemini's ceilings. The captured IDs are final for this CLI/catalogue; overall registration still waits on the open qualification rows.
 
 The launcher's contradiction check currently uses the Gemini-specific `model_id_rung`. Before adding Claude, use a shared family-aware resolver or equivalent group-specific validation so requested, launched and recorded effort agree; accepting a Claude string without checking a conflicting `--effort` is insufficient.
 
@@ -182,6 +182,8 @@ Each window appears under exactly the entry whose dispatch it gates, and is flag
 
 Before registration, bracket each Sonnet and Opus run with complete readings of every bucket fraction and reset time, keep reset windows unchanged, wait for reporting to settle and exclude concurrent account activity as an explanation. A tiny turn with no rounded change is inconclusive; a reset or concurrent worker traffic invalidates causal attribution. If Claude demonstrably consumes both groups, gate its dispatch on every consumed allowance and amend the independence invariant before registration. Shared authentication failure affects both routes regardless of quota independence. Keep the existing lazy-read, freshness, recovery and hold semantics.
 
+The recapture brackets both families and includes repeated readings. Third-party fractions decline and then hold steady, but Gemini also moves, including between families when no capture model turn ran. Reset timestamps remain unchanged. This active-account sample establishes neither independence nor coupling; no dispatch-gating change is justified by those deltas. A controlled interval is still required before registering independent allowances. Do not exhaust quota to force evidence.
+
 Everything downstream is mono#4184's code running per slug, unchanged: the binding window is the latest reset among exhausted flagged windows, a healthy read clears only a quota-read hold with no probe owner, a fresh exhaustion revokes a probe reservation, and waiting rows are re-decided. Weekly and five-hour windows need no new handling because the window list already carries both. The only structural edits are the entry order constant (`DRIVER_QUOTA_ORDER`) and the fan-out.
 
 **Failed-run signal.** A quota error from a run is recorded against the run's slug by the existing per-driver path. It needs no group parsing because of the representation invariant.
@@ -196,7 +198,7 @@ Everything downstream is mono#4184's code running per slug, unchanged: the bindi
 - **Unit.** Tokens, in the classes the Antigravity transcript reports: input, cache read and output. Classes it does not report stay absent rather than zero. A run whose rows name more than one model keeps the existing mixed-model treatment.
 - **No dollars.** `agy-3p` joins the driver-keyed subscription gate that already covers `agy` and `grok`, ahead of the model-name price table. A test pins that a Claude-named model on `agy-3p` is never priced at API rates. The Kiro design states the same rule for the same reason.
 - **No credits.** Antigravity reports quota as percentages of a window, not credits. Boss does not derive credits or tokens from percentages. Quota consumption is visible as the per-slug quota windows.
-- **Input convention.** `agy-3p` is added to the input-convention table only with the value the qualification capture shows for Claude models. Until then it reports as unknown rather than inheriting `agy`'s value.
+- **Input convention.** Add `agy-3p` as fresh input with separate cache reads. Sonnet's native sums (input 6983, cache read 23213, output 249) match its JSON usage; Opus's sums (6948, 23183, 248) do too. Reported totals are 7232 and 7196 respectively, excluding cache reads. Do not subtract cache reads from input again. Native thinking/cache-write fields were absent and remain unavailable; JSON thinking 0 does not establish per-step zeroes.
 - **In the app.** The Token Usage window shows `agy-3p` as its own driver series with its own label and the subscription note in place of a dollar figure. Settings shows its quota windows as its own row. `boss cost` shows the same split by driver, and by model within driver.
 - **Model-only groupings.** A view grouped by model alone may place an Antigravity-hosted Claude run beside a Claude Code run of a similarly named model. Dollar totals never include `agy-3p` runs; they appear as unpriced with their cause.
 
@@ -209,7 +211,7 @@ Everything downstream is mono#4184's code running per slug, unchanged: the bindi
 
 ### Harness parity and qualification
 
-Every live execution fixture for the Antigravity harness uses a Gemini model. The rules, progression and quota diagnostics now accept optional `--model <vendor-id>`, validate all arguments, retain the authenticated catalogue, version and binary SHA-256, and separate requested from observed model identity. Rules and progression require the requested ID in native planner records; a no-turn `/usage` result stays explicitly unobserved. Synthetic wiring tests are not live qualification. Per-model captures were held for CLI 1.5.23's `V2Migrated` posture failure and still await a capture run after the separate fix in mono#4219; do not bypass the check. The following must be observed with Claude Sonnet and Opus before code relies on it:
+The rules, progression and quota diagnostics accept optional `--model <vendor-id>`, retain the authenticated catalogue, version and binary SHA-256, and separate requested from observed identity. The unchanged default-model control now passes after mono#4219 and remains Gemini evidence only. The recapture records 28 explicit-Claude sessions plus that control and five no-turn quota reads, all exit 0. Every Claude session exclusively observes its requested ID. Synthetic wiring tests are not live qualification, and the original failed control is retained historically. The investigation fills every row below with observed, not observed or not obtainable evidence and reasons; observed subsets must not be expanded to unmeasured cases:
 
 | Boss relies on        | What could differ for a Claude model                                           | Failure if unverified                                     |
 | --------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------- |
@@ -227,22 +229,22 @@ Every live execution fixture for the Antigravity harness uses a Gemini model. Th
 
 Qualification has two studies, and they do different jobs:
 
-1. **Capture study — chooses.** After the posture compatibility fix, run the model-selecting diagnostics against Sonnet and Opus in isolated per-run homes, never the developer's home, on a machine with an Antigravity login. CI cannot authenticate, so this is a local study with committed, redacted artifacts. It qualifies the catalogue IDs and chosen rung mapping, establishes the token-input convention and identifies any adapter, transcript and error-vocabulary changes. It gates the driver code, which is written from its fixtures.
+1. **Capture study — chooses.** The post-fix diagnostics and isolated launcher captures now supply committed redacted artifacts for Sonnet and Opus. They establish execution of the six IDs, the chosen rung forms and fresh-input convention, and support reuse of the observed adapter/transcript/Stop paths. Independence, genuine provider errors and unreported token classes remain explicit gaps. The study gates driver code and registration according to that evidence; its passing subsets do not silently close the remaining rows.
 2. **End-to-end ledger — validates.** After registration at 0%, pinned executions run through a real isolated engine to merged pull requests and are recorded in an acceptance ledger. Fixture-driven tests cannot find integration faults between allocation, launch, hooks, completion and accounting; only the genuine path can.
 
 The ledger sits at the end, so it gates only what comes after it: the repo owner's decision to fund the share. It does not gate registration, and it cannot hold back pinned runs, which reach a 0% driver by design. The Antigravity precedent is recorded honestly: its ledger had no completed entries when traffic was opened on 2026-11-21. This design does not pretend the ledger is enforced. It asks that the ledger exist and be current, so the decision is informed.
 
 ### Input and harness decisions from the investigation
 
-- **Prompt input:** retain the production bracketed-paste launcher, holding the brief until composer readiness and CLI startup evidence are present. Do not replace it with `-i`. Print-mode (`-p`) probes do not establish interactive readiness, trust-dialog handling or duplicate-submission prevention.
-- **Settings verifier:** mono#4219 implements the separate compatibility fix: compare the supported settings-log shape structurally, tolerate only `V2Migrated:false`, and still compare every allow/deny/ask entry and permission preset. Preserve rejection of dropped rules, changed settings, unknown fields, missing hooks and missing authentication. Repeat the guarded control and per-model captures after that fix before qualifying Claude.
-- **Hook adapter:** add only tool spellings observed in Claude captures, with regression fixtures. Preserve denial of unknown non-MCP tools; the audit establishes no need for a speculative Claude-specific map.
-- **Transcript:** keep the Antigravity native dialect regardless of model vendor. Replay Claude planner/tool records, especially repeated tool names, denied results and pending-batch resets, before declaring the parser reusable.
-- **Usage:** verify fresh versus gross input against native planner records and JSON totals; the existing reader assumes fresh input plus cache reads. Until Claude evidence resolves that convention, report it as unknown. Preserve missing categories and mixed-model attribution; support thinking/cache-write only if actually reported.
-- **Stop:** capture parent idle/non-idle, interruptions and termination reasons before changing the vocabulary. A child Stop or print-process exit cannot prove parent completion; retain unknown reasons as diagnostic `Other`.
-- **Errors:** preserve quota, short-window throttle and overload categories. Add third-party wording only with genuine redacted errors and reset/retry evidence; a 429 alone does not prove weekly exhaustion.
+- **Prompt input:** retain the production bracketed-paste launcher. All eight interactive captures record one readiness/paste/submit sequence and exactly one accepted initial brief. Low/medium/high standard and high reviewer sessions execute subsequent inputs. This is local PTY/launcher evidence, not a production engine or Ghostty acceptance run.
+- **Settings verifier:** the post-mono#4219 control and every model-session log pass structural verification with `V2Migrated:false`. Preserve comparison of every allow/deny/ask entry and permission preset, and rejection of dropped rules, unknown fields, missing hooks or authentication. No policy relaxation is indicated.
+- **Hook adapter:** reuse the observed `read_file`, `write_file`, `run_command`, `define_subagent` and `invoke_subagent` mappings and retain denial of `manage_task`. Both reviewer captures attempted and were denied native and shell writes; no output file was created. Standard allowed calls completed without dialogs. No positive approval-dialog interaction or native `edit_file` call was observed; do not generalize beyond the captured map or add speculative spellings.
+- **Transcript:** keep the Antigravity native dialect regardless of vendor. Production replay accepted all 31 retained streams, including repeated calls/results, reviewer denials, background notices, children and multiple turns. Add regression fixtures from these captures. Thinking records and mixed-model streams were not observed; preserve existing missing/mixed treatment without calling it live-qualified.
+- **Usage:** use fresh input plus separate cache reads, supported by exact native/JSON reconciliation for both families. Preserve missing categories and mixed-model attribution. Per-step thinking/cache-write fields were absent; no support for invented fields or synthetic zeroes is justified.
+- **Stop:** retain parent identity and `fullyIdle` gating. Production replay emits no boundary for child or non-idle Stops, and one for each idle parent Stop. Esc interrupted the foreground turn while the background command survived; a recovery reply was non-idle until that command finished. Only `NO_TOOL_CALL` was captured, with no `USER_CANCELED` hook. No new termination vocabulary is justified; retain unknown reasons as diagnostic `Other`.
+- **Errors:** no genuine quota, throttle or overload error occurred. Keep those rows open and preserve their separate categories; permission denials are not provider exhaustion. Add third-party classifier wording only from genuine errors with reset/retry evidence. A 429 alone does not prove weekly exhaustion, and quota must not be exhausted to manufacture a fixture.
 
-The investigation establishes a settings-log incompatibility and a menu/launch integration requirement. It does not establish either failure or parity of the Claude adapter, transcript parser or error classifier.
+Before registration, implement the family-aware effort resolver and captured regression fixtures, the harness/native-owner/startup prerequisites and the driver-keyed unpriced accounting gate with the now-observed input convention. No new adapter spelling, transcript dialect or Stop reason is required by the measured cases. Controlled quota evidence and genuine provider-error coverage remain open qualification gates; account terms remain a recorded risk. Both models' overall verdict is not qualified for registration.
 
 ### Rollout
 
@@ -252,7 +254,7 @@ No entry funds allocated traffic. The new slug is registered at 0%; a fresh inst
 
 - **Cross-group consumption.** If a Claude-model run also spends Gemini quota (for example through auxiliary calls), a hold could land on the wrong slug. The capture study measures it. If the groups are coupled, the `agy-3p` entry additionally carries the Gemini windows as flagged windows, which mono#4184's model already expresses. A wrongly attributed failed-run hold self-heals through the existing re-probe interval.
 - **Missing five-hour bucket.** The older fixture has no `3p-5h`; the current live capture does. An absent bucket means unknown/not reported, never full allowance and not by itself a malformed read.
-- **Error wording.** Claude-group quota and overload messages are unrecorded. An unrecognised message means no hold and repeated failing dispatch; the capture study must provoke or otherwise obtain one, and state plainly if it could not.
+- **Error wording.** Claude-group quota and overload messages remain unrecorded after the recapture. An unrecognised message means no hold and repeated failing dispatch. Capture genuine errors when encountered; do not exhaust quota to provoke one or classify permission denials as provider errors.
 - **Harness sweep misses a site.** A literal slug comparison left behind degrades `agy-3p` silently. Mitigated by the registry-driven test, not by review alone.
 - **Shared login.** Both slugs use one Antigravity login. A credential failure takes both down; quota separation does not imply credential separation.
 - **File overlap with work in flight.** The split files overlap with Kiro's registration; the quota files overlap with the recovery chain; the experiment registry overlaps with mono#4169. Orders are fixed in the breakdown.
@@ -277,7 +279,7 @@ Order and parallelism:
 
 ### Qualify Claude models under the Antigravity harness
 
-The model-selecting probes and the catalogue/quota investigation are implemented; the linked evidence record leaves each unmeasured parity row explicit. After the separate CLI 1.5.23 posture fix, run the captures with Claude Sonnet 5.5 and Opus 5.5 in isolated per-run homes and commit redacted artifacts. Verify both cube and scratch rules layouts, progression permissions and the isolated production launcher. Amend this design where execution findings change the decisions above.
+The model-selecting probes and post-fix capture pass are complete. The linked investigation records all six IDs, both rules layouts, progression, production-launcher sessions, interactive reviewer denials, Stop/recovery, native/JSON usage and all quota buckets. It keeps each unavailable or unobserved parity case explicit, and this design incorporates the observed IDs/rungs and input convention. Overall registration qualification remains open for the reasons above.
 
 Major deliverables:
 

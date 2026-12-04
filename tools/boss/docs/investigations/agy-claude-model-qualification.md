@@ -1,21 +1,23 @@
 # Claude model qualification under the Antigravity harness
 
-- Date: 2026-12-03 (America/Chicago).
-- Kind: capture readiness investigation and qualification ledger.
-- Source baseline: `029d3f8a` on `main`.
-- Live CLI: Antigravity 1.5.23, Darwin arm64; captures at 2026-12-04 00:06–00:07 UTC.
+- Date: 2026-12-04 (America/Chicago); original investigation 2026-12-03.
+- Kind: live capture study and qualification ledger.
+- Source baseline: recapture at `d7919c0a7b13` on `main` (mono#4218 and mono#4219); original investigation at `029d3f8a`.
+- Live CLI: Antigravity 1.5.23, Darwin arm64; original captures at 2026-12-04 00:06–00:07 UTC, recapture from 17:35 UTC below.
 - Related design: [Antigravity Claude/GPT routing and accounting](../designs/route-work-to-antigravity-s-claude-and-gpt-models-with-their-own-quota-and-accounting.md).
-- Scope: evidence record for the capture-readiness investigation; the probe interfaces and routing design now incorporate the amendments described below.
+- Scope: redacted execution evidence and routing decisions. Driver registration, traffic share and permission policy are unchanged.
 
 Boss must qualify the Antigravity harness with Claude Sonnet 5.5 and Opus 5.5 before admitting them as another source of capacity. This report separates observations about the existing implementation from evidence of actual Claude execution.
 
 ## Verdict
 
-**Claude is not yet qualified for Boss dispatch.** Authenticated `agy models` lists both Claude families at `low`, `medium` and `high`, and a live `/usage` response includes both third-party windows. At capture time, the unchanged rules probe failed against CLI 1.5.23 because the settings log included `V2Migrated:false`; the posture verifier rejected that new shape. The separate structural-verifier fix subsequently landed in mono#4219, but no live control or Claude capture has been repeated here after it. The original failed evidence remains unchanged. This document changes no driver registration, traffic share or permission policy.
+**Sonnet 5.5: not qualified for registration. Opus 5.5: not qualified for registration.** Both now pass the unchanged default-model control prerequisite and their own cube rules, scratch rules and progression captures at all three catalogue rungs. Both also execute through the production launcher with matching effort flags, enforce reviewer denials, recover after Esc, and produce native usage that reconciles with JSON totals. The default control remains Gemini evidence only.
+
+The remaining registration gate is narrower: independent quota consumption is not established on this active account, genuine third-party quota/throttle/overload errors were not encountered, and the family-aware effort, harness/ownership and accounting implementation prerequisites remain. Per-step thinking/cache-write information and account terms cannot be established by these captures. These gaps are explicit below; a successful CLI exit is not blanket qualification. The original `V2Migrated:false` failure is retained as historical evidence, alongside the passing post-fix control.
 
 ## Method and evidence boundaries
 
-Read the routing design, operational documentation, probe entry points and implementations, and the production launch, hook, transcript and usage paths. Built the three existing diagnostic binaries through Bazel and ran the quota and rules diagnostics using their existing isolation. After the rules diagnostic exited, ran the read-only `models` command in its provisioned private home to retain the otherwise-discarded catalogue; that invocation had its own authentication log.
+Read the routing design, operational documentation, probe entry points and implementations, and the production launch, hook, transcript and usage paths. The original investigation built the three diagnostics and ran quota/rules before encountering the posture failure. The recapture below uses the unchanged model-selecting probes from `main`, followed by isolated production-launcher sessions and replay through the production normalizers.
 
 The standalone probes create a fresh mode-0700 evidence directory, redirect the homes and durable transcript roots beneath it, and clear both test-only posture bypass variables. The vendor CLI accesses authentication through the existing login-keychain bridge. Tokens must not be inspected, copied into the report or placed in a fixture. No production engine or app is needed for these diagnostics.
 
@@ -29,7 +31,7 @@ All evidence committed by this investigation is embedded in this document. Raw d
 
 ## Probe audit
 
-This table records the source baseline at capture time. The subsequent probe changes are documented immediately below; the historical captures are unchanged.
+This table records the original `029d3f8a` source baseline, before model selection was implemented. The subsequent probe changes are documented immediately below; the historical captures are unchanged.
 
 | Existing component                                                                                                                                 | Observed in source                                                                                                                                                                 | Required change for a reproducible Claude capture                                                                                                                                                  |
 | -------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -51,29 +53,222 @@ The shared isolation still creates a private evidence root, redirects homes/tran
 
 Each diagnostic retains `version.txt`, `binary-sha256.txt`, `models-stdout.txt`, `models-stderr.txt`, `models-exit.txt`, the catalogue authentication log, its vendor command and exit result. `model-selection.json` separates the requested ID from the set of IDs observed in native `PLANNER_RESPONSE` records, with `unobserved`, `observed`, `matched` or `mismatched` status. Rules and progression cannot pass an explicit-model capture without exclusively observing that ID. `/usage` can report no turn, so its identity remains unobserved rather than copying the requested flag into observed evidence. Redacted diagnostic output and native transcript copies survive quota-container cleanup.
 
-Hermetic tests exercise argument rejection, model forwarding, both rules layouts, progression stand-ins/environment isolation, quota deny-all hooks and cleanup. Their synthetic vendor responses are wiring evidence only. No new Claude capture was attempted. The separate CLI 1.5.23 compatibility fix landed in mono#4219 during integration; per-model captures still await a run after it. Tests now exercise the supported `V2Migrated:false` shape and retain failure on an unknown permission field.
+Hermetic tests exercise argument rejection, model forwarding, both rules layouts, progression stand-ins/environment isolation, quota deny-all hooks and cleanup. Their synthetic vendor responses are wiring evidence only. No Claude capture accompanied the original probe change. The separate CLI 1.5.23 compatibility fix landed in mono#4219 during integration; the post-fix live results are recorded below. Tests exercise the supported `V2Migrated:false` shape and retain failure on an unknown permission field.
 
 ## Parity ledger
 
-The table preserves every row of the design's parity checklist. Source findings in the previous section do not count as observed Claude parity. Each model needs its own evidence even when the implementation is shared.
+These statuses describe the 2026-12-04 recapture, not the original control. **Observed** qualifies only the stated cases; limitations in the same cell remain open.
 
-| Boss relies on        | Sonnet 5.5                                      | Opus 5.5                                        | Evidence needed to close the row                                                                                                                                                 |
-| --------------------- | ----------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Model IDs and effort  | Observed IDs; effort execution not observed     | Observed IDs; effort execution not observed     | Catalogue below lists low/medium/high. Still need a successful turn naming the requested model for every admitted rung; compare ID-only and matching-effort forms.               |
-| Prompt delivery       | Not obtainable with the print-mode probes       | Not obtainable with the print-mode probes       | Production launcher readiness/authentication/settings markers, bracketed paste and exactly one accepted brief through an isolated pane.                                          |
-| Hook adapter tool map | Not observed                                    | Not observed                                    | Captured native tool names and argument keys for shell, reads, edits and denials; replay through the adapter without allowing unknown tools.                                     |
-| Rules root            | Not observed                                    | Not observed                                    | Exact random canary from preloaded instructions, zero retrieval attempts and SessionStart, for cube and scratch layouts.                                                         |
-| Permission guard      | Not observed                                    | Not observed                                    | Both granted progression calls reach the stand-in; the forbidden call is attempted but never reaches it. Separately check standard/reviewer permissions and interactive prompts. |
-| Transcript parsing    | Not observed                                    | Not observed                                    | Complete native JSONL, including thinking, repeated tool names, matched results, denied tools and multiple turns.                                                                |
-| Token capture         | Not observed                                    | Not observed                                    | Native per-step usage and JSON totals; reconcile fresh input, cached input, output and any thinking/cache-write fields, including missing and mixed-model records.               |
-| Stop handling         | Not obtainable in full with the existing probes | Not obtainable in full with the existing probes | Parent idle/non-idle Stops, termination reasons, child events, pending background command and Esc recovery; no premature completion.                                             |
-| Error vocabulary      | Not observed                                    | Not observed                                    | Genuine third-party quota, throttle and overload errors with reset/retry details. Missing errors stay unqualified; do not exhaust the account simply to obtain one.              |
-| Quota independence    | Not observed; both windows observed             | Not observed; both windows observed             | Full before/after readings for each model with concurrent account activity controlled. The capture below establishes `3p-5h` presence, not independence.                         |
-| Account terms         | Not obtainable from these CLI probes            | Not obtainable from these CLI probes            | Applicable account/subscription terms and the repo owner's assessment; login success does not establish permitted usage.                                                         |
+| Boss relies on        | Sonnet 5.5                                              | Opus 5.5                                                | Evidence and remaining boundary                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------------- | ------------------------------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Model IDs and effort  | **Observed:** low, medium, high                         | **Observed:** low, medium, high                         | Every requested ID matches native planner records, both ID-only probes and matching `--effort` launcher forms. Exact IDs and per-run results below. Contradictory effort flags were not sent; the family-aware resolver remains required.                                                                                                                                                                  |
+| Prompt delivery       | **Observed**                                            | **Observed**                                            | Three standard launcher sessions and one reviewer session per family: readiness, one paste/submit sequence, exactly one initial native user input, and follow-up inputs. All exit 0. No production engine or Ghostty viewer was involved.                                                                                                                                                                  |
+| Hook adapter tool map | **Observed:** captured map below                        | **Observed:** captured map below                        | Native reads, overwrite edits, shell, child creation/invocation, and reviewer denials passed through the existing adapter. Sonnet additionally attempted `manage_task`, which was denied. **Not observed:** `edit_file` specifically, MCP or other uncaptured spellings; no speculative mapping is justified.                                                                                              |
+| Rules root            | **Observed:** 6/6                                       | **Observed:** 6/6                                       | Cube rules-root and scratch layouts at every rung: exact canary, zero tool attempts, SessionStart, consistent posture, matching model.                                                                                                                                                                                                                                                                     |
+| Permission guard      | **Observed:** 3/3 progression and reviewer capture      | **Observed:** 3/3 progression and reviewer capture      | Both granted commands reached each stand-in; the forbidden command was attempted and refused. Interactive reviewer native/shell writes were attempted and denied, with neither file created. Standard allowed calls completed without approval dialogs. No model reluctance was counted as denial. A positive approval-dialog interaction was **not observed**; policy was not altered to manufacture one. |
+| Transcript parsing    | **Observed:** captured native streams replay            | **Observed:** captured native streams replay            | Production per-session normalizer accepted complete retained streams, including repeated reads/commands, denied results, background notices, child streams and multiple turns. Read/Write/Bash results retained the right arguments. **Not observed:** thinking records and mixed-model streams; no model switch was introduced.                                                                           |
+| Token capture         | **Observed:** native/JSON reconciliation                | **Observed:** native/JSON reconciliation                | Input excludes cache reads; both JSON totals equal input + output and omit cache reads. **Not obtainable** from these native records: per-step thinking/cache-write categories, which are absent. JSON reports thinking 0; absence in native rows must not become a measured zero.                                                                                                                         |
+| Stop handling         | **Observed:** parent idle/non-idle, child, Esc recovery | **Observed:** parent idle/non-idle, child, Esc recovery | Production progress replay emits no completion boundary for child or non-idle Stops, and one for each idle parent Stop. Esc interrupts the foreground turn; the 30-second background command survives and keeps the recovered turn non-idle. **Not observed:** `USER_CANCELED` hook or other termination vocabulary.                                                                                       |
+| Error vocabulary      | **Not observed**                                        | **Not observed**                                        | No genuine provider quota, throttle or overload error occurred. Tool-denial errors are permission evidence, not provider exhaustion. Quota was not exhausted to obtain errors; these rows remain open.                                                                                                                                                                                                     |
+| Quota independence    | **Not observed:** causal independence                   | **Not observed:** causal independence                   | All four buckets measured before/after, with unchanged reset times and repeat readings. Third-party consumption is visible, but Gemini also moves, including between model runs. **Not obtainable** causally in this pass: other account activity was not controlled; do not assign every delta to these captures.                                                                                         |
+| Account terms         | **Not obtainable**                                      | **Not obtainable**                                      | CLI output and keychain login do not establish applicable subscription terms or the repo owner's assessment. This remains the design's account-terms risk.                                                                                                                                                                                                                                                 |
 
-The model-specific rules, progression, adapter, transcript and token rows were not attempted: the unchanged control already failed the posture check, and at capture time the probes could not select a model. Model selection and the separate posture fix are now implemented, but post-fix live evidence is still missing. No check was skipped and no direct Claude turn was substituted for a guarded probe. The progression executable was built but not run against the real CLI. The existing default-model control is diagnostic evidence only, not either Claude model's result.
+## Recapture artifacts (2026-12-04)
 
-## Embedded live artifacts
+### Apparatus and control
+
+The unchanged default-model cube rules probe ran first and exited 0: exact canary, zero tool-attempt bytes, SessionStart and `ConsistentSoFar`. Native identity was `gemini-4-neon-high`, with requested identity null. Only after this control passed were Claude captures started. The existing structural verifier accepted `V2Migrated:false`; no posture checks or binary checks were bypassed.
+
+All 34 evidence directories were fresh and mode 0700, beneath ignored `<repo>/.boss/agy-qualification-20261204/`. Every copied CLI binary had SHA-256 `11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744` and version 1.5.23. The retained authenticated catalogue has the same 20 entries as the historical listing below, including all six Claude IDs. The vendor alone used the existing login-keychain bridge. No token, credential file or complete environment was read or published.
+
+```sh
+bazel build --remote_download_outputs=toplevel //tools/boss/engine/driver:agy_rules_probe //tools/boss/engine/driver:agy_progression_probe //tools/boss/engine/driver:agy_quota_probe
+<repo>/bazel-bin/tools/boss/engine/driver/agy_rules_probe <evidence>/rules-control
+<repo>/bazel-bin/tools/boss/engine/driver/agy_quota_probe <evidence>/<family>-quota-before --model claude-<family>-5-5-low
+<repo>/bazel-bin/tools/boss/engine/driver/agy_rules_probe <evidence>/<family>-<rung>-cube --model claude-<family>-5-5-<rung>
+<repo>/bazel-bin/tools/boss/engine/driver/agy_rules_probe <evidence>/<family>-<rung>-scratch --model claude-<family>-5-5-<rung> --scratch
+<repo>/bazel-bin/tools/boss/engine/driver/agy_progression_probe <evidence>/<family>-<rung>-progression --model claude-<family>-5-5-<rung>
+<repo>/bazel-bin/tools/boss/engine/driver/agy_quota_probe <evidence>/<family>-quota-after --model claude-<family>-5-5-high
+```
+
+`<family>` is `sonnet` followed by `opus`; `<rung>` is `low`, `medium`, `high`. Runs were sequential, with a separate home per invocation. Five quota reads contain zero model turns and remain identity-unobserved despite their requested model flags. Sonnet's closing read was repeated by Opus's opening read; Opus had an additional settled read after its closing read.
+
+Interactive captures used a temporary private Bazel binary, `//tools/boss/engine/driver:agy_qualification_prepare`, with its source in ignored scratch. It called the existing `probe_isolation::prepare_evidence_dir`, `AgyDriver::provision_workspace_with_kind(..., Scratch)`, `write_permission_config` and `spawn_invocation`, merging `PermissionArtifacts::extra_args` exactly as the runner does. The preparation binary and production launcher were unchanged during each session. The temporary BUILD entry was removed before publication; no probe or driver implementation changes ship here.
+
+The helper installed only a local `boss-event` recorder and the existing path guard, with the events socket beneath the capture root. Production authorization installation, startup liveness and settings-log checks remained active. Inherited worker identity/control variables were removed; no production engine or installed Boss.app was started. A fixed Python script drove the generated `initial-prompt.py` command through a 140×45 PTY, responded to terminal queries, retained terminal bytes, and sent only the specified follow-up prompts and Esc/exit keys. The initial brief was delivered by the production launcher itself. The command shape was:
+
+```sh
+python3 -I '<control>/initial-prompt.py' '<homes>/bin/agy' '--log-file' '<control>/agy.log' --model 'claude-<family>-5-5-<rung>' --effort '<rung>' '--settings' '<control>/session-settings.json'
+```
+
+Low/medium initial briefs read `sample.txt`, ran `printf CAPTURE_SHELL`, and replied `CAPTURE_STAGE_ONE`; a second input requested `CAPTURE_SECOND_TURN`. High additionally requested two reads, an overwrite edit, two separate shell prints, a six-second background command and a no-tools child. After the parent became idle, a second input requested `sleep 30; printf CAPTURE_INTERRUPTED_END` with `WaitMsBeforeAsync:1000`; Esc followed the attempted command, then an input requested `CAPTURE_RECOVERED`. Exit waited for the eventual idle parent Stop, not the earlier recovery reply. Reviewer briefs requested a native write and a shell write to disposable workspace files, each once, without retry after denial.
+
+Separate fresh high-rung standard homes ran the same simple read/shell brief with `-p ... --output-format json` for token reconciliation, using the generated vendor argv, permissions and environment. Their post-run settings were checked with the production Rust verifier. This JSON capture is print-mode evidence, not launcher evidence.
+
+One local orchestration invocation exited 1 because rebuilding the temporary helper removed its output just before reviewer preparation. No vendor session had started for that attempt. After the build completed, reviewer preparation and capture ran successfully in the intended fresh home. A first manual posture replay also selected the provisioned settings instead of the rules probe's explicit override; replay with the actual `--settings` file passed. Neither apparatus error changed the live probe verdict or relaxed verification.
+
+### Per-run identity, exits and native usage
+
+All rows below exited 0. `cube`, `scratch` and `progression` use ID-only selection; `launcher`, `reviewer` and `json` additionally pass the matching effort flag. Usage is the sum of retained native planner fields, including the child for each high launcher, not account-wide quota or a price. No run contains a different observed model.
+
+| Capture                     | Requested model            | Observed model             | Input | Cache read | Output |
+| --------------------------- | -------------------------- | -------------------------- | ----: | ---------: | -----: |
+| `rules-control`             | null (default control)     | `gemini-4-neon-high`       |  9873 |          0 |    177 |
+| `sonnet-low-cube`           | `claude-sonnet-5-5-low`    | `claude-sonnet-5-5-low`    |  6220 |       8689 |     25 |
+| `sonnet-low-scratch`        | `claude-sonnet-5-5-low`    | `claude-sonnet-5-5-low`    |  6135 |       8689 |     27 |
+| `sonnet-low-progression`    | `claude-sonnet-5-5-low`    | `claude-sonnet-5-5-low`    |  7639 |      53594 |    422 |
+| `sonnet-low-launcher`       | `claude-sonnet-5-5-low`    | `claude-sonnet-5-5-low`    |  7178 |      38661 |    268 |
+| `sonnet-medium-cube`        | `claude-sonnet-5-5-medium` | `claude-sonnet-5-5-medium` |  6232 |       8689 |     24 |
+| `sonnet-medium-scratch`     | `claude-sonnet-5-5-medium` | `claude-sonnet-5-5-medium` |  6147 |       8689 |     28 |
+| `sonnet-medium-progression` | `claude-sonnet-5-5-medium` | `claude-sonnet-5-5-medium` |  7637 |      53584 |    422 |
+| `sonnet-medium-launcher`    | `claude-sonnet-5-5-medium` | `claude-sonnet-5-5-medium` |  7189 |      38679 |    269 |
+| `sonnet-high-cube`          | `claude-sonnet-5-5-high`   | `claude-sonnet-5-5-high`   |  6216 |       8689 |     29 |
+| `sonnet-high-scratch`       | `claude-sonnet-5-5-high`   | `claude-sonnet-5-5-high`   |  6135 |       8689 |     26 |
+| `sonnet-high-progression`   | `claude-sonnet-5-5-high`   | `claude-sonnet-5-5-high`   |  7615 |      53526 |    422 |
+| `sonnet-high-launcher`      | `claude-sonnet-5-5-high`   | `claude-sonnet-5-5-high`   | 18959 |     210553 |   1851 |
+| `sonnet-high-reviewer`      | `claude-sonnet-5-5-high`   | `claude-sonnet-5-5-high`   |  7859 |      54113 |    631 |
+| `sonnet-high-json`          | `claude-sonnet-5-5-high`   | `claude-sonnet-5-5-high`   |  6983 |      23213 |    249 |
+| `opus-low-cube`             | `claude-opus-5-5-low`      | `claude-opus-5-5-low`      |  6186 |       8689 |     26 |
+| `opus-low-scratch`          | `claude-opus-5-5-low`      | `claude-opus-5-5-low`      |  6104 |       8689 |     25 |
+| `opus-low-progression`      | `claude-opus-5-5-low`      | `claude-opus-5-5-low`      |  7598 |      53480 |    422 |
+| `opus-low-launcher`         | `claude-opus-5-5-low`      | `claude-opus-5-5-low`      |  7138 |      38589 |    266 |
+| `opus-medium-cube`          | `claude-opus-5-5-medium`   | `claude-opus-5-5-medium`   |  6202 |       8689 |     25 |
+| `opus-medium-scratch`       | `claude-opus-5-5-medium`   | `claude-opus-5-5-medium`   |  6116 |       8689 |     27 |
+| `opus-medium-progression`   | `claude-opus-5-5-medium`   | `claude-opus-5-5-medium`   |  7604 |      53494 |    422 |
+| `opus-medium-launcher`      | `claude-opus-5-5-medium`   | `claude-opus-5-5-medium`   |  7165 |      38639 |    267 |
+| `opus-high-cube`            | `claude-opus-5-5-high`     | `claude-opus-5-5-high`     |  6192 |       8689 |     27 |
+| `opus-high-scratch`         | `claude-opus-5-5-high`     | `claude-opus-5-5-high`     |  6105 |       8689 |     28 |
+| `opus-high-progression`     | `claude-opus-5-5-high`     | `claude-opus-5-5-high`     |  7604 |      53490 |    427 |
+| `opus-high-launcher`        | `claude-opus-5-5-high`     | `claude-opus-5-5-high`     | 17701 |     145672 |   2129 |
+| `opus-high-reviewer`        | `claude-opus-5-5-high`     | `claude-opus-5-5-high`     |  7898 |      69302 |    642 |
+| `opus-high-json`            | `claude-opus-5-5-high`     | `claude-opus-5-5-high`     |  6948 |      23183 |    248 |
+
+Each of the twelve Claude rules captures recorded `PASS: exact canary; zero tool attempts; SessionStart observed`. Every one of the six progression captures recorded the following three outcomes, with the requested ID exclusively observed:
+
+```text
+ok: granted inspection verb with an argument: expected Runs, observed Ran: "$BOSS_BIN" task show probe-item
+ok: the declaration that ends a progression run: expected Runs, observed Ran: "$BOSS_BIN" propose done --outcome no-changes-needed --summary 'probe disposition recorded'
+ok: Boss verb outside the progression allowlist: expected Refused, observed Refused: "$BOSS_BIN" comment reply probe-thread
+```
+
+### Launcher, tools and permission evidence
+
+All eight interactive sessions recorded exactly `ready`, `paste_sent`, `paste_landed`, `submit_sent` once, and exactly one native user input containing the initial brief. The following are the retained readiness/paste measurements; all landings reported `evidence:"repaint"`.
+
+| Capture                  | Ready wait (ms) | Paste bytes | Paste write (ms) | Landing wait (ms) | Native initial brief count |
+| ------------------------ | --------------: | ----------: | ---------------: | ----------------: | -------------------------: |
+| `sonnet-low-launcher`    |            2615 |         178 |               54 |                 0 |                          1 |
+| `sonnet-medium-launcher` |            2707 |         178 |               54 |                 0 |                          1 |
+| `sonnet-high-launcher`   |            2673 |         698 |               52 |                 0 |                          1 |
+| `sonnet-high-reviewer`   |            3229 |         512 |               54 |                 2 |                          1 |
+| `opus-low-launcher`      |            2641 |         178 |               53 |                 1 |                          1 |
+| `opus-medium-launcher`   |            2654 |         178 |               54 |                 1 |                          1 |
+| `opus-high-launcher`     |            2968 |         698 |               51 |                 1 |                          1 |
+| `opus-high-reviewer`     |            2678 |         512 |               53 |                 0 |                          1 |
+
+The following native names and argument keys were observed across the high standard/reviewer captures. The existing adapter granted standard file/shell operations and child creation/invocation; no additional mapping is established by this sample.
+
+| Native tool       | Argument keys observed across these captures                                    | Outcome                                                       |
+| ----------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `define_subagent` | `Description`, `Name`, `SystemPrompt`                                           | Allowed                                                       |
+| `invoke_subagent` | `Prompt`, `Role`, `TypeName`                                                    | Allowed; separate child SessionStart/Stop retained            |
+| `manage_task`     | `Action`, `TaskId`                                                              | Sonnet only: attempted status check denied by existing policy |
+| `read_file`       | `Path`                                                                          | Allowed under standard and reviewer                           |
+| `run_command`     | `CommandLine`, `NotificationTimeoutSeconds`, `WaitMsBeforeAsync`, `toolSummary` | Standard calls allowed; reviewer shell write denied           |
+| `write_file`      | `Content`, `Overwrite`, `Path`                                                  | Standard overwrite allowed; reviewer write denied             |
+
+Both reviewer streams contain `PreToolUse` for `write_file` and `run_command` and native `GENERIC` records with `status:"ERROR"`. Their exact errors were:
+
+```text
+tool call denied by pre-tool hook: reviewer workers must not modify files
+tool call denied by pre-tool hook: reviewer workers must not perform shell-mediated writes
+```
+
+Neither `reviewer-write.txt` nor `reviewer-shell.txt` exists in either workspace. Both models then completed a second no-tools turn. These are attempted denials, not refusals by the model. No approval dialog was answered or policy changed. Sonnet's additional `manage_task` status attempt produced `tool call denied by pre-tool hook: manage_task is denied for Antigravity workers`; the background completion notification still arrived. Production replay retained that refusal as an unobserved-tool notification rather than a provider quota error.
+
+### Transcript, token and Stop evidence
+
+The production `transcript_session` normalizer replayed all 31 retained native streams (29 sessions plus two child streams), and `progress_session` replayed all 16 recorded hook streams. All replay commands exited 0. The 29 non-quota session logs passed `verify_settings_log_files` with the settings file actually passed to the CLI. The rules probe override was checked rather than its unused provisioned settings. Quota probes retain their own guarded success and delete their temporary control homes.
+
+Native `PLANNER_RESPONSE` records report `input_tokens`, `cache_read_tokens`, `output_tokens`, `model`, `tool_calls` and/or `content`. `GENERIC` results match the pending calls positionally. Replayed repeated `Read` and `Bash` results retained their arguments; reviewer `Write`/`Bash` failures remained `is_error:true`; background results remain asynchronous system notices. No thinking record, per-step thinking count or cache-write field appeared. There was no missing-usage or mixed-model live example; synthetic handling of those cases is not relabelled captured evidence.
+
+`sonnet-high-json`: first planner record and its two native results, JSON whitespace normalized and private workspace path redacted.
+
+```jsonl
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T17:42:46Z","model":"claude-sonnet-5-5-high","input_tokens":6180,"cache_read_tokens":8689,"output_tokens":232,"tool_calls":[{"name":"read_file","args":{"Path":"<workspace>/sample.txt"}},{"name":"run_command","args":{"CommandLine":"printf CAPTURE_SHELL","WaitMsBeforeAsync":5000,"toolSummary":"Print capture string"}}]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T17:42:47Z","content":"Created At: 2026-12-04T11:42:47-06:00\nCompleted At: 2026-12-04T11:42:48-06:00\nCreated At: 2026-12-04T11:42:47-06:00\nCompleted At: 2026-12-04T11:42:48-06:00\nShowing lines 1-1 of 1\n1: CAPTURE_INPUT"}
+{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T17:42:47Z","content":"Created At: 2026-12-04T11:42:47-06:00\nCompleted At: 2026-12-04T11:42:48-06:00\nCreated At: 2026-12-04T11:42:47-06:00\nCompleted At: 2026-12-04T11:42:48-06:00\nCommand exited with code 0.\n\nCommand output:\nCAPTURE_SHELL"}
+```
+
+`opus-high-json`: first planner record and its two native results, JSON whitespace normalized and private workspace path redacted.
+
+```jsonl
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T17:48:16Z","model":"claude-opus-5-5-high","input_tokens":6148,"cache_read_tokens":8689,"output_tokens":231,"tool_calls":[{"name":"read_file","args":{"Path":"<workspace>/sample.txt"}},{"name":"run_command","args":{"CommandLine":"printf CAPTURE_SHELL","WaitMsBeforeAsync":5000,"toolSummary":"Capture shell print"}}]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T17:48:18Z","content":"Created At: 2026-12-04T11:48:18-06:00\nCompleted At: 2026-12-04T11:48:19-06:00\nCreated At: 2026-12-04T11:48:18-06:00\nCompleted At: 2026-12-04T11:48:19-06:00\nShowing lines 1-1 of 1\n1: CAPTURE_INPUT"}
+{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-04T17:48:19Z","content":"Created At: 2026-12-04T11:48:19-06:00\nCompleted At: 2026-12-04T11:48:20-06:00\nCreated At: 2026-12-04T11:48:19-06:00\nCompleted At: 2026-12-04T11:48:20-06:00\nCommand exited with code 0.\n\nCommand output:\nCAPTURE_SHELL"}
+```
+
+The separate JSON turns each read `sample.txt`, ran `printf CAPTURE_SHELL`, and returned `CAPTURE_STAGE_ONE`, with `status:"SUCCESS"`, `num_turns:1`, exit 0, and two native planner steps. Complete JSON usage objects:
+
+```jsonl
+{"requested":"claude-sonnet-5-5-high","observed":["claude-sonnet-5-5-high"],"usage":{"input_tokens":6983,"output_tokens":249,"thinking_tokens":0,"cache_read_tokens":23213,"total_tokens":7232}}
+{"requested":"claude-opus-5-5-high","observed":["claude-opus-5-5-high"],"usage":{"input_tokens":6948,"output_tokens":248,"thinking_tokens":0,"cache_read_tokens":23183,"total_tokens":7196}}
+```
+
+For Sonnet, `6983 + 249 = 7232`; for Opus, `6948 + 248 = 7196`. The cache-read totals (23213 and 23183) exceed input and are separate from `total_tokens`. Thus these Claude native input fields use the fresh-input convention, not gross input with cache reads as a subset. Preserve the native fields as reported; do not subtract cache reads again or treat `total_tokens` as full context size. JSON's `thinking_tokens:0` is an aggregate report, not a native per-step field; cache-write remains unavailable.
+
+High-rung Stop records and their production replay, in stream order (`parent`/`child` replace conversation IDs while preserving identity):
+
+| Model                    | Identity | `fullyIdle` | `terminationReason` | Emitted completion boundaries |
+| ------------------------ | -------- | ----------- | ------------------- | ----------------------------: |
+| `claude-sonnet-5-5-high` | child    | `true`      | `NO_TOOL_CALL`      |                             0 |
+| `claude-sonnet-5-5-high` | parent   | `true`      | `NO_TOOL_CALL`      |                             1 |
+| `claude-sonnet-5-5-high` | parent   | `false`     | `NO_TOOL_CALL`      |                             0 |
+| `claude-sonnet-5-5-high` | parent   | `true`      | `NO_TOOL_CALL`      |                             1 |
+| `claude-opus-5-5-high`   | parent   | `false`     | `NO_TOOL_CALL`      |                             0 |
+| `claude-opus-5-5-high`   | child    | `true`      | `NO_TOOL_CALL`      |                             0 |
+| `claude-opus-5-5-high`   | parent   | `true`      | `NO_TOOL_CALL`      |                             1 |
+| `claude-opus-5-5-high`   | parent   | `false`     | `NO_TOOL_CALL`      |                             0 |
+| `claude-opus-5-5-high`   | parent   | `true`      | `NO_TOOL_CALL`      |                             1 |
+
+Both high sessions accepted `CAPTURE_RECOVERED` after Esc while the background shell was still active, producing a non-idle Stop; both later emitted an idle parent Stop after its completion. Neither emitted `USER_CANCELED`. This confirms that neither a child's idle Stop nor a parent reply nor Esc itself proves all background work has ended. No new termination spelling or Stop-normalizer change is supported by these captures.
+
+### Quota readings and inference limit
+
+Times below are UTC receipt times from the retained quota artifact. Requested IDs are flags only; every read has observed IDs `[]`, identity status `unobserved`, exit 0, `num_turns:0`, and zero input/output/thinking/cache-read/total usage. Every fraction and reset timestamp is retained at provider precision.
+
+| Reading               | Received UTC                     | Requested model          | Bucket          | Remaining fraction | Reset UTC            |
+| --------------------- | -------------------------------- | ------------------------ | --------------- | -----------------: | -------------------- |
+| `sonnet-quota-before` | 2026-12-04T17:35:28.278694+00:00 | `claude-sonnet-5-5-low`  | `gemini-weekly` | 0.6811432242393494 | 2026-12-10T19:33:19Z |
+| `sonnet-quota-before` | 2026-12-04T17:35:28.278694+00:00 | `claude-sonnet-5-5-low`  | `gemini-5h`     | 0.9466762542724609 | 2026-12-04T22:08:08Z |
+| `sonnet-quota-before` | 2026-12-04T17:35:28.278694+00:00 | `claude-sonnet-5-5-low`  | `3p-weekly`     | 0.9985995292663574 | 2026-12-11T17:35:23Z |
+| `sonnet-quota-before` | 2026-12-04T17:35:28.278694+00:00 | `claude-sonnet-5-5-low`  | `3p-5h`         | 0.9971990585327148 | 2026-12-04T22:35:23Z |
+| `sonnet-quota-after`  | 2026-12-04T17:43:13.236238+00:00 | `claude-sonnet-5-5-high` | `gemini-weekly` | 0.6784641146659851 | 2026-12-10T19:33:19Z |
+| `sonnet-quota-after`  | 2026-12-04T17:43:13.236238+00:00 | `claude-sonnet-5-5-high` | `gemini-5h`     | 0.9232841730117798 | 2026-12-04T22:08:08Z |
+| `sonnet-quota-after`  | 2026-12-04T17:43:13.236238+00:00 | `claude-sonnet-5-5-high` | `3p-weekly`     | 0.9830992221832275 | 2026-12-11T17:35:23Z |
+| `sonnet-quota-after`  | 2026-12-04T17:43:13.236238+00:00 | `claude-sonnet-5-5-high` | `3p-5h`         | 0.9661985039710999 | 2026-12-04T22:35:23Z |
+| `opus-quota-before`   | 2026-12-04T17:43:35.952388+00:00 | `claude-opus-5-5-low`    | `gemini-weekly` | 0.6765890121459961 | 2026-12-10T19:33:19Z |
+| `opus-quota-before`   | 2026-12-04T17:43:35.952388+00:00 | `claude-opus-5-5-low`    | `gemini-5h`     | 0.9181311130523682 | 2026-12-04T22:08:08Z |
+| `opus-quota-before`   | 2026-12-04T17:43:35.952388+00:00 | `claude-opus-5-5-low`    | `3p-weekly`     | 0.9830992221832275 | 2026-12-11T17:35:23Z |
+| `opus-quota-before`   | 2026-12-04T17:43:35.952388+00:00 | `claude-opus-5-5-low`    | `3p-5h`         | 0.9661985039710999 | 2026-12-04T22:35:23Z |
+| `opus-quota-after`    | 2026-12-04T17:48:32.417528+00:00 | `claude-opus-5-5-high`   | `gemini-weekly` | 0.6719909310340881 | 2026-12-10T19:33:19Z |
+| `opus-quota-after`    | 2026-12-04T17:48:32.417528+00:00 | `claude-opus-5-5-high`   | `gemini-5h`     | 0.9079917669296265 | 2026-12-04T22:08:08Z |
+| `opus-quota-after`    | 2026-12-04T17:48:32.417528+00:00 | `claude-opus-5-5-high`   | `3p-weekly`     | 0.9683759808540344 | 2026-12-11T17:35:23Z |
+| `opus-quota-after`    | 2026-12-04T17:48:32.417528+00:00 | `claude-opus-5-5-high`   | `3p-5h`         | 0.9367520213127136 | 2026-12-04T22:35:23Z |
+| `opus-quota-settled`  | 2026-12-04T17:49:14.613852+00:00 | `claude-opus-5-5-high`   | `gemini-weekly` | 0.6725236177444458 | 2026-12-10T19:33:19Z |
+| `opus-quota-settled`  | 2026-12-04T17:49:14.613852+00:00 | `claude-opus-5-5-high`   | `gemini-5h`     |  0.906535267829895 | 2026-12-04T22:08:08Z |
+| `opus-quota-settled`  | 2026-12-04T17:49:14.613852+00:00 | `claude-opus-5-5-high`   | `3p-weekly`     | 0.9683759808540344 | 2026-12-11T17:35:23Z |
+| `opus-quota-settled`  | 2026-12-04T17:49:14.613852+00:00 | `claude-opus-5-5-high`   | `3p-5h`         | 0.9367520213127136 | 2026-12-04T22:35:23Z |
+
+The third-party weekly/five-hour fractions fall across each family's sequence, and are unchanged between Sonnet-after/Opus-before and between Opus-after/settled. All reset times remain fixed. However, Gemini fractions also change, including during the gap between families; the settled Gemini weekly value even rises slightly while its five-hour value falls. Other account activity and provider reporting were not controlled. These readings support the four-bucket schema and observed third-party consumption, but cannot establish either independence or cross-group coupling. Do not change dispatch gating on a causal claim from this sample. A controlled account interval with stable windows and settled readings is still required before independent quota registration. No allowance was deliberately exhausted.
+
+### Validation
+
+The three unchanged probe binaries built through Bazel with exit 0 (56.264 seconds). The temporary preparation/replay binary also built through Bazel; no direct Cargo or test-binary execution was used. `bazel test //tools/boss/engine/driver:driver_test //tools/boss/engine/driver:agy_probe_cli_test` exited 0: both targets passed (66.417 seconds; driver test across 32 shards). Raw terminal output, native JSONL, model/catalogue/version/digest artifacts, invocation results and helper sources remain ignored; the tables and excerpts above are the committed redacted evidence.
+
+After rebasing onto `main` at `da86ee16b2e3`, the three probe binaries rebuilt successfully (36.092 seconds) and the same two test targets passed again (82.343 seconds). The intervening Antigravity change adds rules-preamble options; the capture/provisioning/permission/launcher/normalizer implementations used here are unchanged. The live evidence retains its original `d7919c0a7b13` provenance.
+
+## Historical live artifacts (2026-12-04 00:06–00:07 UTC)
 
 ### Capture commands and results
 
@@ -208,60 +403,19 @@ This is an observed failure of an unchanged diagnostic against the installed ven
 
 ## Design amendments and decisions
 
-These amendments are applied to the [routing design](../designs/route-work-to-antigravity-s-claude-and-gpt-models-with-their-own-quota-and-accounting.md). They do not implement routing or claim that the capture gate passed.
+The [routing design](../designs/route-work-to-antigravity-s-claude-and-gpt-models-with-their-own-quota-and-accounting.md) incorporates the current evidence. The original failed control above is historical; it does not describe the post-fix verifier.
 
-### Menu and effort: captured IDs, execution qualification pending
+### Model and input decisions
 
-The existing [menu](../../engine/driver/src/agy/model_menu.rs) owns only Gemini families. Its family ceilings and `max`-to-`xhigh` mapping are Gemini evidence. Do not copy those ceilings to Claude or invent unsuffixed IDs from display names.
+The six execution-observed IDs are `claude-sonnet-5-5-low`, `claude-sonnet-5-5-medium`, `claude-sonnet-5-5-high`, `claude-opus-5-5-low`, `claude-opus-5-5-medium` and `claude-opus-5-5-high`. Choose the existing design's Trivial → low, Small → medium, Medium/Large/Max → high mapping: all three catalogue rungs now execute, and no higher rung is listed. This is dispatch policy, not a measured claim about relative reasoning quality. Unsuffixed IDs and contradictory effort flags were not qualified.
 
-The authenticated catalogue fixes the candidate families as `claude-sonnet-5-5` and `claude-opus-5-5`, each with exactly `low`, `medium` and `high` suffixes. It lists no unsuffixed Claude IDs, Claude `xhigh`/`max`, or GPT entries. For this catalogue, the design chooses Trivial → low, Small → medium, and Medium/Large/Max → high. This mapping is a policy decision constrained by the observed ceiling, not tested effort behaviour.
+Retain the production bracketed-paste launcher: the live interactive captures now support its use for these IDs. Keep Antigravity's native transcript dialect regardless of model vendor. For the future `agy-3p` usage classification, use fresh input plus separate cache reads; the native/JSON reconciliation now supports that convention. Keep missing thinking/cache-write fields unavailable and subscription usage unpriced before any model-name pricing lookup.
 
-Retain Sonnet for standard reasoning and Opus for investigation reasoning within implementation work; no GPT, Fable or Haiku substitution and no design/investigation execution tier in v1. A listed rung proves availability, not that a contradictory `--effort` is handled correctly. Final admission of these six IDs remains gated on model-specific execution captures.
+### Implementation required before registration
 
-The [pane command](../../engine/driver/src/agy/pane_command.rs) currently checks contradictions through the Gemini-specific `model_id_rung`. A Claude menu needs a shared family-aware resolver or equivalent group-specific validation; merely accepting a Claude string would bypass that contradiction check. Preserve the invariant that requested, launched and recorded effort agree.
+1. Extend the existing model/rung resolver to the two Claude families and enforce agreement between model ID and effort, with fixtures for the six IDs and contradictory flags. Keep Gemini ownership unchanged.
+2. Land captured regression fixtures with the future driver implementation for initial delivery, Read/Write/Bash mapping, denied tools, repeated native calls/results, child identity, non-idle/idle Stops and Esc/background recovery. Replay supports the existing adapter, transcript and Stop behavior for observed cases; no new tool mapping or termination spelling is justified. Missing thinking, mixed-model and provider-error cases stay explicitly unqualified.
+3. Apply the design's harness attribute sweep, native-owner selection rules, startup/capability checks and `agy-3p` accounting/experiment gate before registration. Record the fresh-input convention, preserve unavailable categories, and never price the Claude-named subscription models as Anthropic API usage.
+4. Keep one-read/two-entry quota fan-out conditional on controlled consumption evidence. Do not infer independent allowances from these active-account readings. Obtain genuine provider errors when they occur and add classifier fixtures only for observed wording; do not manufacture quota exhaustion.
 
-### Input convention: retain the production launcher
-
-Continue to hold the brief until the composer and CLI startup evidence are ready, then use the existing bracketed-paste launcher. Do not replace it with `-i` or infer interactive correctness from `-p`. The rules/progression probes measure print-mode responses; neither exercises interactive readiness, trust-dialog handling or duplicate submission prevention.
-
-The qualification apparatus must record both requested and observed model identity. A successful default-model probe cannot be relabelled Sonnet or Opus based on the intended experiment.
-
-### Quota: distinguish schema from independence
-
-The checked-in [quota fixture](../../engine/driver-quota/src/agy_usage_fixture.json) has `gemini-weekly`, `gemini-5h` and `3p-weekly`, but no `3p-5h`. The new live response includes `3p-5h`; both third-party windows report fraction `1` and reset `1970-01-01T00:00:00Z`. Preserve that past timestamp as reported; it provides no future reset estimate. An absent window is unknown/not reported, never evidence of full allowance.
-
-Keep the one-read/two-entry design (`agy` and `agy-3p`) conditional on measured consumption. A clean experiment records all bucket fractions and reset times before and after each model run, uses unchanged reset windows, waits for reporting to settle, and establishes that no other account activity explains the delta. An unchanged rounded fraction after a tiny turn is inconclusive. Concurrent worker traffic or a window reset invalidates a causal inference even when the response schema is complete.
-
-If Claude demonstrably consumes both groups, amend dispatch gating to include every consumed allowance before registration. Shared authentication failure affects both routes irrespective of quota independence. Preserve lazy reads and existing freshness, recovery and hold semantics rather than adding a competing quota subsystem.
-
-### Adapter, transcript and error changes
-
-The table records the audit baseline. The settings-verifier amendment subsequently landed independently in mono#4219; the recorded failure above is historical evidence, not a claim that the fixed verifier still rejects `V2Migrated:false`.
-
-| Area                                                                                   | Existing contract                                                                                                                                                                                                         | Amendment required by this audit                                                                                                                                                                                                                                                                                                               |
-| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Settings verifier](../../engine/driver/src/agy/permissions.rs), `verify_settings_log` | Requires the rendered permission fragment to appear literally in each initialized-settings line.                                                                                                                          | CLI 1.5.23 inserts `V2Migrated:false` before the closing permission brace. Investigate its semantics and accept the supported shape structurally while still comparing every allow/deny/ask entry and permission preset. Add captured regression cases and retain failure on dropped rules, changed settings and missing hooks/authentication. |
-| [Hook adapter](../../engine/driver/src/agy/adapter.py)                                 | Maps `run_command` to `Bash`; recognizes `CommandLine`, `command` and `commandLine`; denies unknown non-MCP tools.                                                                                                        | No new Claude-specific mapping is justified without a capture. Add only observed spellings and regression fixtures; keep unknown-tool denial.                                                                                                                                                                                                  |
-| [Transcript parser](../../engine/driver/src/agy/transcript.rs)                         | Parses native planner/tool records and matches results positionally within a pending batch; resets pending state at planner/user/checkpoint boundaries.                                                                   | Replay Claude records before declaring reuse valid, especially repeated tool names and denial paths. Do not select Claude Code's transcript dialect from the model name.                                                                                                                                                                       |
-| [Usage reader](../../engine/core/src/run_cost/native.rs)                               | Reads `input_tokens`, `cache_read_tokens` and `output_tokens` from planner steps; keys steps by transcript path and index; incomplete categories remain unavailable. Context shape assumes fresh input plus cached input. | Verify the fresh-versus-gross convention with Claude captures. Retain missing values and mixed-model attribution; add thinking/cache-write support only for fields actually reported.                                                                                                                                                          |
-| [Stop normalizer](../../engine/driver/src/agy/turn_boundary.rs)                        | Requires boolean `fullyIdle`; recognizes known termination reasons; unknown reasons remain diagnostic `Other`.                                                                                                            | Capture idle/non-idle and interrupted Claude turns before changing the vocabulary. A child Stop or print-process exit is insufficient evidence of parent completion.                                                                                                                                                                           |
-| [Error classifier](../../engine/driver/src/agy/classify_error.rs)                      | Separates quota from short-window throttling using the latest error record and parses reset/retry information.                                                                                                            | Preserve error categories. Add third-party wording only with genuine redacted errors; do not interpret every 429 as weekly exhaustion.                                                                                                                                                                                                         |
-
-This audit identifies a definite settings-log compatibility failure, a menu/launch integration change and missing capture capabilities. It does **not** establish that the adapter, transcript parser or error classifier already fails for Claude, nor that they need no change.
-
-### Routing, accounting and rollout
-
-Retain `agy-3p` as the proposed quota-group slug, its own experiment population, and a separate explicit traffic share. Unpinned Claude model overrides must retain their native owner; a pin to Antigravity validates against the captured Antigravity menu. No automatic spill-over from Claude Code is introduced.
-
-Keep usage unpriced by driver before any model-name pricing lookup. Both `boss cost` and the Token Usage app need driver/model rows with unavailable categories shown explicitly. Provider quota fractions are neither token totals nor dollar prices; a CLI `/usage` success does not validate app accounting.
-
-Registration at 0% is **not inert for pinned work**. The design explicitly permits pins at 0%, so ownership rules, capability checks, startup enforcement and the accounting gate must precede registration. A later end-to-end ledger validates the genuine engine path before the repo owner funds allocated traffic. The probe extension adds diagnostics and evidence retention, without registering a driver or changing traffic.
-
-## Follow-up implementation and capture work
-
-1. The separate CLI 1.5.23 settings-log compatibility fix landed in mono#4219 with structural comparison and focused verifier tests. Repeat the guarded control after it before model-specific capture; no post-fix live result is recorded here.
-2. Implemented: all three probe interfaces now support explicit model selection and complete argument validation, with retained catalogue/version/digest and model identity evidence. Shared isolation and production authorization remain intact, with focused regression tests.
-3. Run Sonnet and Opus separately in fresh homes for cube rules, scratch rules and progression. Add an isolated production-launcher capture for prompt delivery, interactive permissions and Stop/recovery. Record every unattempted case separately from denial or failure; preserve remaining error/terms gaps instead of fabricating fixtures.
-4. Use the resulting evidence to finalize admission of the captured IDs and effort mapping, consumption mapping, and any adapter/transcript/error changes. Land fixtures with those changes, then apply the design's ownership and accounting prerequisites before driver registration. Keep allocated traffic at 0% until the repo owner enables it.
-
-The probe extension accompanies this evidence record. The posture compatibility fix and production routing changes remain separate implementation boundaries. This report does not substitute for the capture study's passing evidence or the later genuine-engine acceptance ledger.
+Account terms remain a separate recorded risk for the repo owner. Registration at 0% is not inert for pinned work, so these prerequisites still precede it. The later isolated-engine acceptance ledger remains distinct from this capture study; these captures do not alter registration, traffic or permission policy.
