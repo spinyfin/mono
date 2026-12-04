@@ -779,7 +779,9 @@ final class CoordinatorChatModel: ObservableObject {
     var canSend: Bool { sendUnavailableReason == nil }
 
     var canSubmitDraft: Bool {
-        canSend && draftAttachmentLimitMessage == nil && (!Self.isBlank(draft) || !draftAttachments.isEmpty)
+        canSend && draftAttachmentLimitMessage == nil
+            && !draftAttachments.contains { $0.rejection == .conversionFailed }
+            && (!Self.isBlank(draft) || !draftAttachments.isEmpty)
     }
 
     var draftAttachmentLimitMessage: String? {
@@ -837,7 +839,8 @@ final class CoordinatorChatModel: ObservableObject {
     /// when the chat backend is not live or the request could not be written.
     @discardableResult
     func send(text: String, attachments: [CoordinatorChatDraftAttachment] = []) -> Bool {
-        guard canSend, attachments.count <= CoordinatorChatImagePaths.maxAttachments,
+        guard canSend, !attachments.contains(where: { $0.rejection == .conversionFailed }),
+              attachments.count <= CoordinatorChatImagePaths.maxAttachments,
               !Self.isBlank(text) || !attachments.isEmpty else { return false }
         let clientMessageId = makeClientMessageId()
         let sendGeneration = awaitingPostReconnectFetch ? nil : generation

@@ -25,6 +25,7 @@ enum CoordinatorChatAttachmentRejectionReason: Equatable, Sendable {
     case totalTooLarge(maxBytes: UInt64)
     case unknown
     case fileAccess
+    case conversionFailed
     case notRegularFile
     case unsupportedFormat
     case tooLarge(maxBytes: UInt64)
@@ -38,6 +39,8 @@ enum CoordinatorChatAttachmentRejectionReason: Equatable, Sendable {
             return "These images together are too large (max \(Self.formatBytes(maxBytes)))."
         case .unknown:
             return "The coordinator couldn’t accept these images. Remove or replace them and try again."
+        case .conversionFailed:
+            return "Couldn’t convert this image. Remove it and try another file."
         case .fileAccess:
             return "Couldn't read this image."
         case .notRegularFile:
@@ -165,6 +168,11 @@ enum CoordinatorChatImageStaging {
             }
             return attachments
         }
+        for type in CoordinatorChatHEIF.types {
+            if let data = pasteboard.data(forType: NSPasteboard.PasteboardType(type.identifier)) {
+                return [stageHEIF(data, filename: "pasted.heic")]
+            }
+        }
         if attachments.isEmpty, let image = NSImage(pasteboard: pasteboard) {
             if let attachment = stagePNG(image, filename: "pasted.png") {
                 attachments.append(attachment)
@@ -177,7 +185,10 @@ enum CoordinatorChatImageStaging {
         if let urls = fileURLs(on: pasteboard), !urls.isEmpty {
             return urls.contains(where: isImageFile)
         }
-        return NSImage(pasteboard: pasteboard) != nil
+        return CoordinatorChatHEIF.types.contains {
+            pasteboard.availableType(from: [NSPasteboard.PasteboardType($0.identifier)]) != nil
+        }
+            || NSImage(pasteboard: pasteboard) != nil
     }
 
     static func fileURLs(on pasteboard: NSPasteboard) -> [URL]? {
@@ -201,6 +212,15 @@ enum CoordinatorChatImageStaging {
                 }
                 continue
             }
+            if let type = CoordinatorChatHEIF.types.first(where: { provider.hasItemConformingToTypeIdentifier($0.identifier) }) {
+                let data: Data? = await withCheckedContinuation { continuation in
+                    _ = provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
+                        continuation.resume(returning: data)
+                    }
+                }
+                attachments.append(stageHEIF(data, filename: "pasted.heic"))
+                continue
+            }
             if let image = await loadImage(from: provider),
                let attachment = stagePNG(image, filename: "pasted.png")
             {
@@ -220,6 +240,9 @@ enum CoordinatorChatImageStaging {
         let url = source.standardizedFileURL
         guard isImageFile(url) else { return nil }
         let filename = url.lastPathComponent
+        if CoordinatorChatHEIF.isHEIF(url) {
+            return stageHEIF(try? Data(contentsOf: url), filename: filename)
+        }
         let dest = stagingDirectory().appendingPathComponent(filename)
         do {
             try FileManager.default.copyItem(at: url, to: dest)
@@ -274,7 +297,7 @@ enum CoordinatorChatImageStaging {
         return FileManager.default.temporaryDirectory
     }
 
-    private static func stagingDirectory() -> URL {
+    static func stagingDirectory() -> URL {
         let dir = writableRoot().appendingPathComponent(directoryName, isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(
