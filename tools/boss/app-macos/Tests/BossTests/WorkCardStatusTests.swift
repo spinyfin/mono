@@ -82,6 +82,25 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(status(task, .merge).tone, .progress)
     }
 
+    func testBlockedMergePopoverPresentsReasonOnceAndRetainsMetadata() {
+        let reason = "Review before merging: The approved and repaired patches are too large to compare automatically (198055 bytes)."
+        for state in ["needs_review", "lapsed", "invalidated"] {
+            var task = task()
+            task.mergeIntent = .init(status: state, approvedHeadSha: "97039ca1234",
+                                     decidedHeadSha: "8d2a3561234", detail: reason)
+            task.mergeBlockingState = .init(kind: MergeBlockingKind.mergeBlocked,
+                badgeLabel: "Merge blocked", statusLine: reason, tooltip: reason)
+            task.reviewRequiredState = "unknown"
+            let context = WorkCardSnapshotContext(column: .review, showsConflictClearedBadge: true)
+            let merge = status(task, .merge, context: context)
+            XCTAssertEqual(merge.summary, "Merge: " + reason)
+            XCTAssertEqual(merge.detail, "97039ca → 8d2a356\nConflict cleared automatically.\nReview state unknown")
+            XCTAssertEqual(task.mergeIntent?.popoverText, reason + "\n97039ca → 8d2a356")
+            task.mergeIntent?.automaticMerges = 2
+            XCTAssertTrue(status(task, .merge).detail.contains("Re-merged automatically 2×"))
+        }
+    }
+
     func testDocumentLinksDoNotInventPRChecks() {
         var task = task()
         task.prURL = "https://example.com/design.md"

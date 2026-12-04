@@ -900,13 +900,19 @@ struct WorkMergeIntent: Hashable {
         } else {
             lines.append(detail ?? "Ended: \(status.replacingOccurrences(of: "_", with: " "))")
         }
+        return ([lines.joined(separator: "\n")] + popoverDetailLines).joined(separator: "\n")
+    }
+
+    /// Metadata that supplements a merge reason already presented by the caller.
+    var popoverDetailLines: [String] {
+        var lines: [String] = []
         if let approved = approvedHeadSha, let decided = decidedHeadSha, approved != decided {
             lines.append("\(Self.short(approved)) → \(Self.short(decided))")
         }
         if automaticMerges > 0 {
             lines.append("Re-merged automatically \(automaticMerges)×")
         }
-        return lines.joined(separator: "\n")
+        return lines
     }
 
     private static func short(_ sha: String) -> String { String(sha.prefix(7)) }

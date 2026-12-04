@@ -118,6 +118,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         let blocking = task.mergeBlockingState
         let resolving = blocking?.kind == MergeBlockingKind.resolvingConflict || task.mergeQueueState == "resolving_conflicts"
             || (context.column == .doing && task.status == "blocked" && task.blockedReason == "merge_conflict")
+        var presentsEndedIntentReason = false
         var result = Self(id: .merge, tone: .neutral, symbol: symbol, summary: "Merge: not requested", link: pr)
         guard pr != nil else {
             result.summary = "Merge: no pull request"
@@ -140,6 +141,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         } else if blocking?.kind == MergeBlockingKind.queueRejected || blocking?.kind == MergeBlockingKind.mergeBlocked {
             result = Self(id: .merge, tone: task.mergeIntent?.isActive == true ? .progress : .attention,
                           symbol: "nosign", summary: "Merge: " + (blocking?.statusLine ?? "request rejected"))
+            presentsEndedIntentReason = blocking?.kind == MergeBlockingKind.mergeBlocked
         } else if task.mergeQueueState == "queued" && queue?.isTrunkTerminal != true {
             let position = queue?.position.map { ", position \($0)" } ?? ""
             let waiting = (queue?.isTrunk == true ? queue?.trunkBadgeText : queue?.displayState).map { ", \($0)" } ?? ""
@@ -154,10 +156,14 @@ struct WorkCardStatus: Equatable, Identifiable {
         }
         // CI-caused rejection belongs to CI alone; an ended intent stays neutral.
         let dequeued = [MergeBlockingKind.queueRejected, MergeBlockingKind.queueRejectedCi, MergeBlockingKind.queueRejectedConflict].contains(blocking?.kind ?? "")
-        let blockDetail = blocking.map { dequeued ? "Dequeued: " + $0.tooltip : $0.tooltip }
+        // merge_blocked projects the ended intent reason used by the summary.
+        // Compose its metadata here instead of adding two full explanations.
+        let blockDetail = presentsEndedIntentReason ? nil : blocking.map { dequeued ? "Dequeued: " + $0.tooltip : $0.tooltip }
+        let intentDetail = presentsEndedIntentReason
+            ? task.mergeIntent?.popoverDetailLines.joined(separator: "\n") : task.mergeIntent?.popoverText
         result.detail = [queue?.disarmError, blockDetail, queue?.statusLabel,
                          queue?.isTrunk == true ? queue?.trunkBadgeText : queue?.displayState,
-                         task.mergeIntent?.popoverText].compactMap { $0 }.joined(separator: "\n")
+                         intentDetail].compactMap { $0 }.joined(separator: "\n")
         if let enqueuedAt = queue?.enqueuedAt { result.detail += "\nQueued at \(enqueuedAt)" }
         if WorkBlockedBadge.conflictClearedVisible(forTask: task, cleared: context.showsConflictClearedBadge,
                                                    isResolvingConflicts: resolving) {
