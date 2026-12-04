@@ -57,7 +57,6 @@ fn audited_live_requests() -> Vec<FrontendRequest> {
         R::ListHostedPaneStatuses,
         R::ListTmuxWorkerStatuses,
         R::ListWorkerLiveStates,
-        R::RecheckWorkerLiveness { run_id: "run".into() },
         R::MetricsListLive,
         R::MetricsShowLive { name: "n".into() },
         R::ProbeStatus { probe_id: "p".into() },
@@ -355,5 +354,18 @@ fn update_work_item_redirect_follows_the_patch() {
     assert_eq!(
         worker_progression(&request(WorkItemPatch::default())),
         (WorkerAccess::Redirect(WorkerRedirect::General), ProgressionAccess::Deny)
+    );
+}
+
+#[test]
+fn liveness_recheck_is_replayable_but_ordered_and_runtime_only() {
+    let request = FrontendRequest::RecheckWorkerLiveness { run_id: "run".into() };
+    assert_eq!(
+        replay_admission(&request),
+        (ReplayContract::Always, AdmissionLane::Ordered)
+    );
+    assert_eq!(
+        worker_progression(&request),
+        (WorkerAccess::Runtime, ProgressionAccess::Deny)
     );
 }

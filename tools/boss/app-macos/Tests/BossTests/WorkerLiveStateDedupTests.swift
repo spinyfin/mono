@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import Boss
 
@@ -40,11 +41,15 @@ final class WorkerLiveStateDedupTests: XCTestCase {
         let first = makeLiveState(lastEventAt: "2026-06-01T00:00:00Z", lastToolEndedAt: nil)
         store.update(states: [first])
         let publishedBefore = store.bySlot
+        var publications = 0
+        let subscription = store.objectWillChange.sink { publications += 1 }
+        defer { subscription.cancel() }
 
         // A heartbeat that only advances the timestamps — same shape as
         // what the engine now reports as `changed = false`.
         let heartbeat = makeLiveState(lastEventAt: "2026-06-01T00:00:30Z", lastToolEndedAt: nil)
         store.update(states: [heartbeat])
+        XCTAssertEqual(publications, 0, "value-equal pushes must not invalidate observers")
 
         XCTAssertEqual(
             store.bySlot[1]?.lastEventAt,

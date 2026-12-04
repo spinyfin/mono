@@ -75,10 +75,13 @@ final class LiveWorkerStateStore: ObservableObject {
         guard WorkerLiveState.hasUniqueIds(states) else { return }
         let newByRunID = Dictionary(uniqueKeysWithValues: states.map { ($0.runId, $0) })
         checkRequests = checkRequests.filter { newByRunID[$0.value] != nil }
-        checksByRunID = checksByRunID.filter { runID, check in
+        let prunedChecks = checksByRunID.filter { runID, check in
             guard let state = newByRunID[runID] else { return false }
             guard case .failed = check else { return true }
             return !feedUnavailable && state.needsAttention
+        }
+        if prunedChecks != checksByRunID {
+            checksByRunID = prunedChecks
         }
         let newBySlot = Dictionary(uniqueKeysWithValues: states.map { ($0.slotId, $0) })
         let newActiveAgentCount = newBySlot.values.count { Self.aliveActivities.contains($0.activity) }
