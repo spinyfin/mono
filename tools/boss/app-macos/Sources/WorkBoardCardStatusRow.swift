@@ -143,7 +143,7 @@ struct WorkCardStatusPopoverContent: View {
                                         .font(.caption2)
                                 }
                                 if let onRevealPrerequisite {
-                                    Button("Show card") {
+                                    Button(prereq.workItemID.hasPrefix("proj_") ? "Show project" : "Show card") {
                                         onRevealPrerequisite(prereq)
                                     }
                                     .font(.caption2)
