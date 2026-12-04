@@ -712,6 +712,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: finding_dispositions::migrate,
         },
         Migration {
+            id: "20261204_2310_preserve_gatekeeper_questions".into(),
+            legacy_version: None,
+            apply: schema_gatekeeper::migrate_preserve_questions,
+        },
+        Migration {
             id: "20261109_1930_preserved_archive_cleanup".into(),
             legacy_version: None,
             apply: preserved_cleanup::migrate_archive_cleanup,

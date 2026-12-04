@@ -77,6 +77,7 @@ CREATE VIEW open_operator_questions AS
                             'origin', CASE ge.disposition
                                 WHEN 'forwarded' THEN 'rewritten'
                                 WHEN 'raised_card' THEN 'raised_by_coordinator'
+                                WHEN 'superseded_by_newer_event' THEN 'superseded_by_newer_event'
                                 WHEN 'passthrough_unavailable' THEN 'passthrough_unavailable'
                                 WHEN 'passthrough_timeout' THEN 'passthrough_timeout'
                                 WHEN 'passthrough_loop_cap' THEN 'passthrough_loop_cap'
@@ -262,4 +263,87 @@ fn rebuild_operator_questions(conn: &Connection) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Engine reason churn must leave questions available to the fail-open sweep,
+/// while human and non-engine coordinator/maintenance actors (`boss`, `human`,
+/// `boothby`, `progression`) still override active gatekeeper holds.
+pub(super) fn migrate_preserve_questions(conn: &Connection) -> Result<()> {
+    let engine = boss_protocol::LAST_STATUS_ACTOR_ENGINE;
+    let triggers_sql = format!(
+        "DROP TRIGGER IF EXISTS operator_questions_task_override;
+         CREATE TRIGGER operator_questions_task_override
+         AFTER UPDATE OF status, blocked_reason, deleted_at ON tasks
+         WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
+           AND (NEW.deleted_at IS NOT OLD.deleted_at
+             OR NEW.status IS NOT OLD.status
+             OR NEW.blocked_reason IS NOT OLD.blocked_reason)
+         BEGIN
+             UPDATE operator_questions
+             SET status = 'withdrawn', withdrawn_reason = CASE
+                 WHEN NEW.deleted_at IS NOT NULL THEN 'task_deleted'
+                 WHEN NEW.status != 'blocked' THEN 'status_edited'
+                 ELSE 'reason_edited' END
+             WHERE work_item_id = NEW.id
+               AND status IN ('open', 'pending_gatekeeper')
+               AND (status = 'open'
+                 OR NEW.deleted_at IS NOT NULL
+                 OR COALESCE((SELECT actor FROM task_status_audit_context), '{engine}') != '{engine}')
+               AND (NEW.deleted_at IS NOT NULL
+                 OR (NEW.status IS NOT OLD.status AND NEW.status != 'blocked')
+                 OR (NEW.blocked_reason IS NOT OLD.blocked_reason
+                     AND ((status = 'open' AND NEW.blocked_reason IS NOT 'awaiting_operator_answer')
+                       OR (status = 'pending_gatekeeper' AND NEW.blocked_reason IS NOT 'awaiting_gatekeeper'))));
+         END;
+
+         DROP TRIGGER IF EXISTS gatekeeper_events_task_override;
+         CREATE TRIGGER gatekeeper_events_task_override
+         AFTER UPDATE OF status, blocked_reason, deleted_at ON tasks
+         WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
+           AND (NEW.deleted_at IS NOT OLD.deleted_at
+             OR NEW.status IS NOT OLD.status
+             OR NEW.blocked_reason IS NOT OLD.blocked_reason)
+         BEGIN
+             UPDATE gatekeeper_events
+             SET state = 'resolved',
+                 disposition = 'superseded_by_operator',
+                 resolved_at = strftime('%s', 'now')
+             WHERE work_item_id = NEW.id
+               AND state IN ('queued', 'evaluating')
+               AND trigger_kind != 'unparkable_question'
+               AND (NEW.deleted_at IS NOT NULL
+                 OR COALESCE((SELECT actor FROM task_status_audit_context), '{engine}') != '{engine}')
+               AND (NEW.deleted_at IS NOT NULL
+                 OR (NEW.status IS NOT OLD.status AND NEW.status != 'blocked')
+                 OR (NEW.blocked_reason IS NOT OLD.blocked_reason
+                     AND NEW.blocked_reason IS NOT 'awaiting_gatekeeper'));
+         END;"
+    );
+    conn.execute_batch(&triggers_sql)?;
+    // Narrow the per-item uniqueness index to visible `open` cards so a second
+    // execution's parkable `pending_gatekeeper` question can wait behind an
+    // existing open card and promote onto the Kanban surface once the slot frees.
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS operator_questions_one_open_per_item;
+         CREATE UNIQUE INDEX operator_questions_one_open_per_item
+             ON operator_questions(work_item_id) WHERE status = 'open';",
+    )?;
+    conn.execute_batch(OPEN_OPERATOR_QUESTIONS_VIEW_SQL)?;
+
+    if table_exists(conn, "operator_question_links")? {
+        conn.execute_batch("DROP TRIGGER IF EXISTS operator_question_links_canonical_withdrawn;")?;
+        conn.execute_batch(crate::question_dedup::CANONICAL_WITHDRAWN_TRIGGER_SQL)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn restore_pre_audit_triggers_for_upgrade_test(conn: &Connection) {
+    conn.execute_batch(TASK_OVERRIDE_TRIGGERS_SQL).unwrap();
+    conn.execute(
+        "DELETE FROM schema_migrations WHERE id = '20261204_2310_preserve_gatekeeper_questions'",
+        [],
+    )
+    .unwrap();
 }

@@ -474,6 +474,10 @@ pub(crate) fn raise_engine_decision_in_tx(
     // Withdraw any stale open question on this item so the one-open-per-item
     // index never blocks raising the required confirmation decision.
     super::pr_flow::withdraw_questions(tx, &execution.work_item_id, "superseded_by_finding_confirmation")?;
+    // `withdraw_questions` above already withdrew every `pending_gatekeeper` row
+    // on `execution.work_item_id`, so `insert_question_with_liveness` produces no
+    // preserved attentions here.
+    let mut preserved = Vec::new();
     let super::pr_flow::QuestionInsertOutcome::Opened(question_id) = super::pr_flow::insert_question_with_liveness(
         tx,
         execution_id,
@@ -485,10 +489,15 @@ pub(crate) fn raise_engine_decision_in_tx(
         &question,
         question_worker,
         None,
+        &mut preserved,
     )?
     else {
         return Ok(None);
     };
+    debug_assert!(
+        preserved.is_empty(),
+        "withdraw_questions already cleared pending_gatekeeper rows for this item"
+    );
     tx.execute(
         &format!(
             "UPDATE pr_review_finding_dispositions SET confirmation_question_id = ?1, updated_at = ?3
