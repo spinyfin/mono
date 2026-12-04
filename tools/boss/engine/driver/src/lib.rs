@@ -1306,6 +1306,29 @@ pub struct AgentJsonlFileIngress {
     pub workspace_path: PathBuf,
 }
 
+/// An explicit, driver-owned parent-session binding for a native file source.
+/// The shared tail still enforces containment, descriptor identity and complete
+/// lines. Returning `None` means the launch handshake has not bound this file.
+pub trait ProgressFileBinding: Send + Sync + std::fmt::Debug {
+    fn session_for_file(&self, path: &Path) -> anyhow::Result<Option<String>>;
+}
+
+/// Additional native evidence required before a persistent terminal accepts input.
+/// This is a control contract, not an activity reducer. Engines retain prompts in
+/// their existing queue and use the ordinary progress stream for live activity.
+pub trait BoundaryControl: Send + Sync {
+    fn verify_boundary(&self) -> anyhow::Result<()>;
+    fn input_ready(&self) -> anyhow::Result<bool>;
+    fn authorize_input(&self, text: &str) -> anyhow::Result<()>;
+    fn begin_interrupt(&self) -> anyhow::Result<()>;
+    fn interrupt_settled(&self) -> anyhow::Result<bool>;
+    /// The active native generation, so cancellation can follow an already
+    /// admitted queued turn without waiting for the previous attempt's deadline.
+    fn interrupt_generation(&self) -> anyhow::Result<Option<u64>>;
+    fn finish_interrupt(&self) -> anyhow::Result<()>;
+    fn stop_delivery(&self) -> anyhow::Result<()>;
+}
+
 /// The transport a driver's [`Capability::ProgressObservation`] event source
 /// rides. Three disjoint transports exist (see
 /// `tools/boss/docs/investigations/codex-progress-channel-decision-2026-07-24.md`):
@@ -2353,6 +2376,11 @@ pub trait AgentDriver: Send + Sync {
     /// Must agree with the wiring's variant for every real config.
     fn progress_ingress_kind(&self) -> ProgressIngressKind;
 
+    /// Override the rollout metadata dialect with an authenticated launch binding.
+    fn progress_file_binding(&self, _run_id: &str) -> Option<Arc<dyn ProgressFileBinding>> {
+        None
+    }
+
     /// Decode one raw event-source payload into a typed [`WorkerEvent`] that
     /// drives the (driver-agnostic) activity machine. For the Claude driver
     /// the raw payload is a hook JSON object; this delegates to
@@ -2654,6 +2682,11 @@ pub trait AgentDriver: Send + Sync {
     /// [`InterruptDelivery::Unsupported`].
     fn interrupt(&self) -> InterruptDelivery {
         InterruptDelivery::Unsupported
+    }
+
+    /// Opt in to native-boundary-only input and synchronous interrupt confirmation.
+    fn boundary_control(&self, _run_id: &str) -> Option<Box<dyn BoundaryControl>> {
+        None
     }
 
     /// The recipe for interrupting one in-flight turn on this driver: which

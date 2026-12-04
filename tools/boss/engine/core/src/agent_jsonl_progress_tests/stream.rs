@@ -11,6 +11,42 @@ use super::*;
 use crate::agent_jsonl_discovery::DISCOVERY_POLL;
 use crate::events_socket::IncomingHookEvent;
 
+#[derive(Debug)]
+struct BoundNativeFile(PathBuf);
+
+impl boss_engine_driver::ProgressFileBinding for BoundNativeFile {
+    fn session_for_file(&self, path: &Path) -> anyhow::Result<Option<String>> {
+        Ok((path == self.0).then(|| "parent".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn native_binding_rejects_child_and_drains_final_records_without_session_meta() {
+    let temp = TempDir::new().unwrap();
+    let parent = temp.path().join("parent-messages.jsonl");
+    let child = temp.path().join("child-messages.jsonl");
+    let bytes = b"{\"payload\":{\"type\":\"turn_end\",\"turnId\":\"one\",\"stopReason\":\"cancelled\"}}\n";
+    fs::write(&parent, bytes).unwrap();
+    fs::write(&child, bytes).unwrap();
+    let prepared = PreparedSource::new(AgentJsonlFileIngress {
+        directory: temp.path().to_path_buf(),
+        filename_prefix: String::new(),
+        filename_suffix: ".jsonl".into(),
+        workspace_path: temp.path().to_path_buf(),
+    })
+    .unwrap()
+    .with_binding(Some(Arc::new(BoundNativeFile(fs::canonicalize(&parent).unwrap()))));
+    assert!(validate_candidate(&prepared, &child).unwrap().is_none());
+    let candidate = validate_candidate(&prepared, &parent).unwrap().unwrap();
+    let (writer, mut reader) = tokio::io::duplex(4096);
+    let (_tx, halt) = watch::channel(StreamHalt::Drain);
+    let task = tokio::spawn(stream_file_bytes(prepared, candidate, writer, halt));
+    let mut drained = Vec::new();
+    reader.read_to_end(&mut drained).await.unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(drained, bytes);
+}
+
 #[derive(Clone, Default)]
 struct CaptureSink {
     events: Arc<Mutex<Vec<IncomingHookEvent>>>,

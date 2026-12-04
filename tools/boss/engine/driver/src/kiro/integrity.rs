@@ -156,9 +156,9 @@ pub fn hash_private_file(path: &Path) -> anyhow::Result<String> {
 
 /// Render `<control_dir>/kiro-hook.py`.
 ///
-/// Crucially, `UserPromptSubmit` checks only whether `prompt.strip() == handshake_token`
-/// (recording `session_id` and `cwd` and exiting 2 to stop the check line before any
-/// model call) and NEVER writes any prompt text to disk or logs.
+/// `UserPromptSubmit` blocks the integrity check line and consumes an exact,
+/// one-shot Boss prompt permit for real turns. Prompt text is never written to
+/// this hook's state or logs. Tool authorization remains PermissionRequest-only.
 pub fn render_hook_script(
     control_dir: &Path,
     handshake_token: &str,
@@ -178,6 +178,8 @@ pub fn render_hook_script(
 """Boss lifecycle hook handler for Kiro V3. Never logs prompt text."""
 
 import json
+import fcntl
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -248,10 +250,41 @@ def main() -> int:
             sys.stderr.write("boss configuration-integrity check line held\n")
             sys.stderr.flush()
             return 2
+        # Only Boss's one-shot permit can admit a prompt. Closing the permit
+        # during Escape cancellation discards text left in the native queue.
+        # The admission is durable before returning, so cancellation also waits
+        # for a turn that passed this hook but has not written turn_start yet.
+        try:
+            control = Path(CONFIG["control_dir"])
+            lock_fd = os.open(control / "input-admission.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(lock_fd, "r+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with os.fdopen(os.open(control / "bound-session.json", os.O_RDONLY | os.O_NOFOLLOW)) as source:
+                    bound = json.load(source)
+                if not session_id or bound.get("session_id") != session_id:
+                    sys.stderr.write("Boss prompt admission requires the bound parent session\n")
+                    return 2
+                path = control / "input-admission.json"
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as source:
+                    state = json.load(source)
+                digest = "sha256:" + hashlib.sha256(str(prompt_value or "").strip().encode()).hexdigest()
+                if state.get("stopped") or state.get("interrupting") or state.get("permitted") != digest:
+                    sys.stderr.write("Boss has not admitted this prompt at a confirmed turn boundary\n")
+                    return 2
+                state["permitted"] = None
+                state["admitted"] += 1
+                write_private_json(path, state)
+        except Exception as error:
+            sys.stderr.write("Boss prompt admission failed: " + str(error) + "\n")
+            return 2
         forward_to_boss_event(raw_bytes)
         return 0
 
     if event == "SessionStart":
+        with os.fdopen(os.open(Path(CONFIG["control_dir"]) / "bound-session.json", os.O_RDONLY | os.O_NOFOLLOW)) as source:
+            bound = json.load(source)
+        if not session_id or bound.get("session_id") != session_id:
+            return 0
         write_private_json(
             Path(CONFIG["session_start_attestation"]),
             {{
@@ -402,6 +435,10 @@ pub fn seal_manifest_for_spawn(
         HANDSHAKE_ATTESTATION_FILENAME,
         SESSION_START_ATTESTATION_FILENAME,
     ] {
+        // Resume identity survives an interrupted launch and engine restart.
+        if stale == BOUND_SESSION_FILENAME && resume_session_id.is_some() {
+            continue;
+        }
         let p = control_dir.join(stale);
         if p.exists() {
             fs::remove_file(&p)?;

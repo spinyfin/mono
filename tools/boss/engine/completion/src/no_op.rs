@@ -398,7 +398,7 @@ impl WorkerCompletionHandler {
     ///
     /// Idempotent against an already-finalized execution: the DB write
     /// returns `None` for a non-live row, which maps to `AlreadyTerminal`.
-    pub(super) async fn finalize_driver_terminal_error(
+    pub async fn finalize_driver_terminal_error(
         &self,
         execution: &crate::work::WorkExecution,
         detail: &str,

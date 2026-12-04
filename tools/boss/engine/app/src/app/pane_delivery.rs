@@ -557,6 +557,13 @@ impl ServerState {
     /// behaviour. Every pane-injection site goes through this so they cannot
     /// disagree about what is injectable.
     pub(super) fn pane_input_posture_for_run(&self, run_id: &str, slot_id: u8) -> PaneInputPosture {
+        if let Some(control) = self.boundary_control_for_run(run_id) {
+            return if control.input_ready().unwrap_or(false) {
+                PaneInputPosture::Parked
+            } else {
+                PaneInputPosture::Refused
+            };
+        }
         let activity = self.pane_typed_input_activity(slot_id);
         // Skip the mid-turn capability lookup when activity alone decides.
         // The later transport boundary still resolves the driver's executable
@@ -794,6 +801,9 @@ impl ServerState {
         let submit_settle = boss_engine_completion::driver_transcript::driver_for_execution(&self.work_db, run_id)
             .map(|driver| driver.pane_submit_settle())
             .unwrap_or_default();
+        if let Some(control) = driver.boundary_control(run_id) {
+            control.authorize_input(text).map_err(PaneSendFailure::Tmux)?;
+        }
         let result = tmux
             .send_keys_with_submit_settle(&session_name, text, submit_settle)
             .await;

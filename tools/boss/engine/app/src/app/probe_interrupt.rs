@@ -265,6 +265,32 @@ async fn interrupt_and_confirm(
     run_id: &str,
     slot_id: u8,
 ) -> Result<(ProbeInterruptOutcome, u8), InterruptFailure> {
+    if let Some(control) = server_state.boundary_control_for_run(run_id) {
+        refuse_if_write_transport_not_ready(server_state, run_id)?;
+        return server_state
+            .interrupt_at_native_boundary(run_id, control.as_ref())
+            .await
+            .map(|(_, attempts)| {
+                (
+                    if attempts == 0 {
+                        ProbeInterruptOutcome::NotNeeded
+                    } else {
+                        ProbeInterruptOutcome::Interrupted
+                    },
+                    attempts,
+                )
+            })
+            .map_err(|error| InterruptFailure {
+                outcome: ProbeInterruptOutcome::Failed,
+                attempts: server_state
+                    .pane_input_driver(run_id)
+                    .ok()
+                    .and_then(|d| d.interrupt_plan())
+                    .map_or(0, |p| p.max_attempts),
+                detail: error.to_string(),
+                worker_gone: false,
+            });
+    }
     match server_state.pane_typed_input_activity(slot_id) {
         // Already parked: nothing to interrupt, and interrupting anyway would
         // cost the worker a turn for no reason. On Claude Code it would cost

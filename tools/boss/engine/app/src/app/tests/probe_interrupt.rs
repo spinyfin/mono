@@ -38,6 +38,393 @@ use super::tmux_stub::RecordingPaneRunner;
 /// reading as "what reached tmux", not a delivery-fixture type name.
 type RecordingTmux = RecordingPaneRunner;
 
+/// An isolated native Kiro session. It uses real driver contracts and generated
+/// integrity artifacts; only the terminal transport is a recording stand-in.
+struct KiroNativeFixture {
+    control: std::path::PathBuf,
+    messages: std::path::PathBuf,
+    container: std::path::PathBuf,
+}
+
+impl KiroNativeFixture {
+    fn new(run: &str, workspace: &Path, admitted: u64) -> Self {
+        use boss_engine_driver::kiro::{KIRO_SONNET_MODEL, environment, home, integrity, profile};
+        let container = home::kiro_run_container_for_run(run).unwrap();
+        let control = home::control_dir_for_run(run).unwrap();
+        let kiro = home::kiro_home_for_run(run).unwrap();
+        for dir in [
+            &control,
+            &kiro.join("agents"),
+            &kiro.join("settings"),
+            &kiro.join("steering"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let hook = control.join(integrity::HOOK_SCRIPT_FILENAME);
+        std::fs::write(&hook, integrity::render_hook_script(&control, "check", None)).unwrap();
+        std::fs::write(
+            kiro.join("agents/boss-worker.json"),
+            profile::render_agent_profile_json(&hook, KIRO_SONNET_MODEL).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(kiro.join("settings/cli.json"), profile::CLI_SETTINGS_JSON).unwrap();
+        for name in ["kiro-exec.py", integrity::INTEGRITY_CHECK_SCRIPT_FILENAME] {
+            std::fs::write(control.join(name), "# isolated fixture\n").unwrap();
+        }
+        let binary = environment::KiroBinaryIdentity::builder()
+            .executable_path(control.join("unused-cli"))
+            .cli_version("3.8.1")
+            .sha256("fixture")
+            .size_bytes(0)
+            .build();
+        let manifest = integrity::write_integrity_artifacts(
+            &integrity::KiroIntegrityArtifactsInput::builder()
+                .run_id(run)
+                .worker_kind(boss_engine_driver::WorkerKind::Standard)
+                .workspace_path(workspace)
+                .kiro_home(&kiro)
+                .process_home(&container.join("home"))
+                .control_dir(&control)
+                .dump_dir(&container.join("dump"))
+                .tmp_dir(&container.join("tmp"))
+                .binary_identity(&binary)
+                .handshake_token("check")
+                .expected_model(KIRO_SONNET_MODEL)
+                .build(),
+        )
+        .unwrap();
+        std::fs::write(home::workspace_path_stamp(&control), workspace.to_str().unwrap()).unwrap();
+        std::fs::write(
+            control.join(integrity::BOUND_SESSION_FILENAME),
+            serde_json::json!({"session_id":"parent", "workspace_key":manifest.workspace_key}).to_string(),
+        )
+        .unwrap();
+        for (name, event) in [
+            (integrity::HANDSHAKE_ATTESTATION_FILENAME, "UserPromptSubmit"),
+            (integrity::SESSION_START_ATTESTATION_FILENAME, "SessionStart"),
+        ] {
+            std::fs::write(control.join(name), serde_json::json!({"session_id":"parent", "cwd":workspace, "hook_event_name":event, "blocked":true, "at_unix_ms":1}).to_string()).unwrap();
+        }
+        std::fs::write(
+            control.join("input-admission.json"),
+            serde_json::json!({"admitted":admitted, "permitted":null, "interrupting":false, "stopped":false})
+                .to_string(),
+        )
+        .unwrap();
+        let messages = kiro
+            .join("sessions")
+            .join(manifest.workspace_key)
+            .join("parent/messages.jsonl");
+        std::fs::create_dir_all(messages.parent().unwrap()).unwrap();
+        std::fs::write(&messages, "").unwrap();
+        let fixture = Self {
+            control,
+            messages,
+            container,
+        };
+        fixture.append("turn_start", "first", None);
+        fixture
+    }
+
+    fn append(&self, kind: &str, turn: &str, session: Option<&str>) {
+        use std::io::Write;
+        let row = serde_json::json!({"id":format!("{kind}-{turn}-{session:?}"), "sessionId": session,
+            "payload":{"type":kind, "turnId":turn, "name":"Stop", "stopReason":"cancelled"}});
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(&self.messages).unwrap(),
+            "{row}"
+        )
+        .unwrap();
+    }
+}
+
+impl Drop for KiroNativeFixture {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.container).unwrap();
+    }
+}
+
+#[derive(Clone)]
+struct NativeProgressSink {
+    state: Arc<ServerState>,
+    events: Arc<std::sync::Mutex<Vec<WorkerEvent>>>,
+}
+
+#[async_trait]
+impl boss_engine_runtime::stdout_progress::WorkerEventSink for NativeProgressSink {
+    fn progress_identity_store(&self) -> Option<Arc<dyn boss_engine_driver::ProgressIdentityStore>> {
+        Some(self.state.work_db.clone())
+    }
+
+    async fn dispatch_worker_event(&self, incoming: boss_engine_runtime::events_socket::IncomingHookEvent) {
+        self.state.live_worker_states.apply_event(3, &incoming.event);
+        self.events.lock().unwrap().push(incoming.event);
+    }
+}
+
+#[tokio::test]
+async fn kiro_native_ingress_restores_sqlite_checkpoint_and_drains_final_parent_boundary() {
+    use boss_engine_runtime::agent_jsonl_progress::{
+        AgentJsonlProgressManager, IngressCheckpoint, IngressCheckpointStore,
+    };
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    register_tmux_identity_for_test(&state, &run, "native-checkpoint", "native-token");
+    let fixture = KiroNativeFixture::new(&run, dir.path(), 2);
+    fixture.append("turn_end", "first", None);
+    fixture.append("turn_start", "second", None);
+    let driver = Arc::new(boss_engine_driver::kiro::KiroDriver::default());
+    let ingress = boss_engine_driver::AgentJsonlFileIngress {
+        directory: boss_engine_driver::kiro::home::kiro_home_for_run(&run)
+            .unwrap()
+            .join("sessions"),
+        filename_prefix: "messages".into(),
+        filename_suffix: ".jsonl".into(),
+        workspace_path: dir.path().to_path_buf(),
+    };
+    let before = AgentJsonlProgressManager::new();
+    let before_sink = NativeProgressSink {
+        state: state.clone(),
+        events: Arc::default(),
+    };
+    before
+        .prepare_run(
+            &run,
+            driver.clone(),
+            ingress,
+            before_sink.clone(),
+            state.work_db.clone(),
+        )
+        .unwrap();
+    before.activate_run(&run);
+    let checkpoint = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(checkpoint @ IngressCheckpoint::Attached { consumed_bytes, .. }) =
+                state.work_db.load_ingress_checkpoint(&run).unwrap()
+                && consumed_bytes == std::fs::metadata(&fixture.messages).unwrap().len()
+            {
+                break checkpoint;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    before.stop_run(&run);
+    drop(before);
+    assert!(
+        matches!(boss_engine_runtime::agent_jsonl_discovery::probe_correlated_rollout(state.work_db.as_ref(), &run, 0),
+        boss_engine_driver::discovery::RolloutLiveness::Present { correlation: Ok(ref session), .. } if session == "parent")
+    );
+    assert_eq!(
+        before_sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, WorkerEvent::Stop { .. }))
+            .count(),
+        1
+    );
+    fixture.append("ContextualHookInvoked", "first", None);
+    fixture.append("turn_end", "second", Some("child"));
+    // The shared reader checkpoints semantic events. This subsequent native
+    // activity proves it consumed both ignored records without inventing Stop.
+    fixture.append("assistant", "second", None);
+    let after = AgentJsonlProgressManager::new();
+    let after_sink = NativeProgressSink {
+        state: state.clone(),
+        events: Arc::default(),
+    };
+    after
+        .resume_run(&run, driver, checkpoint, after_sink.clone(), state.work_db.clone())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(IngressCheckpoint::Attached { consumed_bytes, .. }) =
+                state.work_db.load_ingress_checkpoint(&run).unwrap()
+                && consumed_bytes == std::fs::metadata(&fixture.messages).unwrap().len()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        after_sink.events.lock().unwrap().as_slice(),
+        [WorkerEvent::ModelProgress { .. }]
+    ));
+    assert_eq!(
+        state.live_worker_states.get(3).unwrap().activity,
+        boss_protocol::WorkerActivity::Working
+    );
+    fixture.append("turn_end", "second", None);
+    after.drain_run(&run);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while after_sink.events.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        after_sink.events.lock().unwrap().as_slice(),
+        [
+            WorkerEvent::ModelProgress { .. },
+            WorkerEvent::Stop {
+                stop_reason: boss_protocol::StopReason::Interrupted,
+                ..
+            }
+        ]
+    ));
+}
+
+#[tokio::test]
+async fn kiro_cancel_discards_boss_queue_and_cancels_admitted_native_queue() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let runner = tmux_hosted(&state, &run, 3);
+    let fixture = Arc::new(KiroNativeFixture::new(&run, dir.path(), 2));
+    let (_, queued) = state
+        .send_input_to_worker_with_receipt(&run, "held follow-up".into())
+        .await
+        .unwrap();
+    assert!(queued.is_some());
+    assert!(runner.stdin().is_empty());
+    let producer = {
+        let fixture = fixture.clone();
+        let runner = runner.clone();
+        tokio::spawn(async move {
+            while runner.escape_presses() == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            fixture.append("turn_end", "first", None);
+            fixture.append("ContextualHookInvoked", "first", None);
+            fixture.append("turn_start", "queued", None);
+            fixture.append("turn_end", "queued", Some("child"));
+            while runner.escape_presses() < 2 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            fixture.append("turn_end", "queued", None);
+        })
+    };
+    let result = tokio::time::timeout(Duration::from_secs(8), state.interrupt_worker_pane(&run))
+        .await
+        .unwrap()
+        .unwrap();
+    producer.await.unwrap();
+    assert_eq!(result, 3);
+    assert_eq!(runner.escape_presses(), 2);
+    assert!(runner.stdin().is_empty());
+    assert_eq!(
+        state.probe_lifecycle_state(&queued.unwrap()),
+        Some(ProbeDeliveryState::Dropped)
+    );
+    let admission: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.control.join("input-admission.json")).unwrap()).unwrap();
+    assert_eq!(admission["interrupting"], false);
+}
+
+#[tokio::test]
+async fn kiro_cancel_never_settles_from_a_late_hook_or_silence_and_fails_bounded() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let runner = tmux_hosted(&state, &run, 3);
+    let fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+    fixture.append("ContextualHookInvoked", "first", None);
+    fixture.append("turn_end", "first", Some("child"));
+    let error = state.interrupt_worker_pane(&run).await.unwrap_err();
+    assert!(error.to_string().contains("did not settle"), "{error}");
+    assert_eq!(runner.escape_presses(), 3);
+    assert!(runner.stdin().is_empty());
+}
+
+#[tokio::test]
+async fn kiro_interrupting_probe_writes_only_after_the_native_boundary() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let runner = tmux_hosted(&state, &run, 3);
+    let fixture = Arc::new(KiroNativeFixture::new(&run, dir.path(), 1));
+    let discarded = state.queue_probe(run.clone(), "old follow-up".into(), false);
+    let probe = state.queue_probe(run.clone(), "inspect the current state".into(), false);
+    let boundary = {
+        let fixture = fixture.clone();
+        let runner = runner.clone();
+        tokio::spawn(async move {
+            while runner.escape_presses() == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert!(runner.stdin().is_empty(), "probe cannot enter the running composer");
+            fixture.append("turn_end", "first", None);
+        })
+    };
+    let confirmer = confirm_write_when_it_lands(&state, &runner, &run);
+    let delivery = super::super::probe_interrupt::deliver_probe_interrupting(&state, &run, &probe).await;
+    boundary.await.unwrap();
+    confirmer.await.unwrap();
+    assert_eq!(delivery.interrupt, ProbeInterruptOutcome::Interrupted);
+    assert_eq!(delivery.state, ProbeDeliveryState::Consumed);
+    assert_eq!(runner.escape_presses(), 1);
+    assert_eq!(runner.stdin().len(), 1);
+    assert_eq!(
+        state.probe_lifecycle_state(&discarded),
+        Some(ProbeDeliveryState::Dropped)
+    );
+}
+
+#[tokio::test]
+async fn kiro_engine_restart_preserves_generation_against_child_events_and_late_stop() {
+    use boss_engine_driver::{AgentDriver, ProgressSessionConfig, ProgressStreamSource};
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+    let driver = boss_engine_driver::kiro::KiroDriver::default();
+    let config = ProgressSessionConfig {
+        run_id: Some(run.clone()),
+        source: ProgressStreamSource::AgentJsonlFile,
+        transcript_path: Some(fixture.messages.clone()),
+        ..Default::default()
+    };
+    let mut reader = driver.progress_session(&config).unwrap();
+    for (kind, turn) in [("turn_start", "old"), ("turn_end", "old"), ("turn_start", "new")] {
+        reader
+            .normalize_progress_events(
+                &serde_json::json!({"payload":{"type":kind,"turnId":turn,"stopReason":"cancelled"}}),
+            )
+            .unwrap();
+    }
+    let persisted = serde_json::to_vec(&reader.resume_state().unwrap()).unwrap();
+    drop(reader);
+    let mut reader = driver.progress_session(&config).unwrap();
+    reader
+        .restore_resume_state(&serde_json::from_slice(&persisted).unwrap())
+        .unwrap();
+    for raw in [
+        serde_json::json!({"hook_event_name":"Stop","session_id":"parent"}),
+        serde_json::json!({"payload":{"type":"ContextualHookInvoked","name":"Stop","turnId":"old"}}),
+        serde_json::json!({"sessionId":"child","payload":{"type":"turn_end","turnId":"new","stopReason":"cancelled"}}),
+    ] {
+        assert!(reader.normalize_progress_events(&raw).unwrap().is_empty());
+    }
+    assert_eq!(
+        state.live_worker_states.get(3).unwrap().activity,
+        boss_protocol::WorkerActivity::Working
+    );
+    let events = reader
+        .normalize_progress_events(
+            &serde_json::json!({"payload":{"type":"turn_end","turnId":"new","stopReason":"cancelled"}}),
+        )
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    state.live_worker_states.apply_event(3, &events[0]);
+    assert_ne!(
+        state.live_worker_states.get(3).unwrap().activity,
+        boss_protocol::WorkerActivity::Working
+    );
+}
+
 /// Point `server_state`'s pane delivery at a recording tmux and register
 /// `run_id` as a tmux-hosted pane on `slot_id`.
 fn tmux_hosted(server_state: &Arc<ServerState>, run_id: &str, slot_id: u8) -> Arc<RecordingTmux> {
