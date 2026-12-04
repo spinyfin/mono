@@ -2710,6 +2710,10 @@ pub(super) fn insert_question_row(
     } else {
         "S8_operator_question".to_owned()
     };
+    let now = now_string();
+    if routing.0 == "open" {
+        crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(conn, &task.id, Some(ids.0), &now)?;
+    }
     let question_json = serde_json::to_string(question)?;
     conn.execute(
         "INSERT INTO operator_questions
@@ -2723,7 +2727,7 @@ pub(super) fn insert_question_row(
             question_json,
             routing.0,
             if routing.0 == "withdrawn" { Some("task_not_parkable") } else { None },
-            now_string(),
+            now,
             stuck_classification,
             routing.1,
         ],
