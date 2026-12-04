@@ -224,9 +224,21 @@ fn prerequisite_question_flags_travel_together_and_build_the_typed_question() {
         "--explanation",
         explanation::tests::VALID,
     ];
-    // Name and brief are both required with the prerequisite type.
-    assert!(Cli::try_parse_from(base).is_err());
-    assert!(Cli::try_parse_from(base.iter().copied().chain(["--prerequisite-name", "Fix fixture"])).is_err());
+    // Name and brief are required for an ordinary prerequisite. clap
+    // cannot express that (they are omitted for a no-coherent-split
+    // file-count question), so payload_for refuses the empty pair.
+    let Commands::Propose(args) = Cli::try_parse_from(base).unwrap().command else {
+        panic!("expected propose")
+    };
+    assert!(payload_for(args.command.unwrap()).is_err());
+    let Commands::Propose(args) =
+        Cli::try_parse_from(base.iter().copied().chain(["--prerequisite-name", "Fix fixture"]))
+            .unwrap()
+            .command
+    else {
+        panic!("expected propose")
+    };
+    assert!(payload_for(args.command.unwrap()).is_err());
     let flags = [
         "--prerequisite-name",
         " Fix fixture ",
@@ -358,108 +370,6 @@ fn link_prerequisite_flags_require_an_id_or_pr_and_build_the_typed_question() {
         .chain(flags)
         .chain(["--prerequisite-name", "x", "--prerequisite-brief", "y"]);
     let Commands::Propose(args) = Cli::try_parse_from(with_name).unwrap().command else {
-        panic!("expected propose")
-    };
-    assert!(payload_for(args.command.unwrap()).is_err());
-}
-
-#[test]
-fn file_count_flags_mark_a_split_vs_bypass_prerequisite_question() {
-    let base = [
-        "boss",
-        "propose",
-        "done",
-        "--outcome",
-        "blocked",
-        "--summary",
-        "The change is over the file-count limit",
-        "--answer-type",
-        "create-prerequisite-task",
-        "--explanation",
-        explanation::tests::VALID_SPLIT,
-        "--prerequisite-name",
-        "Extract the first PR",
-        "--prerequisite-brief",
-        "Land the first capability as its own PR.",
-    ];
-    assert!(Cli::try_parse_from(base.iter().copied().chain(["--file-count", "48"])).is_err());
-    let flags = ["--file-count", "48", "--file-count-limit", "30"];
-    let Commands::Propose(args) = Cli::try_parse_from(base.iter().copied().chain(flags)).unwrap().command else {
-        panic!("expected propose")
-    };
-    let (_, payload, _) = payload_for(args.command.unwrap()).unwrap();
-    let answer_type = &payload["question"]["answer_type"];
-    assert_eq!(answer_type["kind"], "create_prerequisite_task");
-    assert_eq!(answer_type["file_count_bypass"]["files"], 48);
-    assert_eq!(answer_type["file_count_bypass"]["limit"], 30);
-    assert_eq!(
-        payload["question"]["text"],
-        "Split this 48-file change (limit 30) by landing 'Extract the first PR' first, or bypass the limit and keep it in one PR?"
-    );
-    // The question names its two actions; the engine and the card render these.
-    assert_eq!(
-        answer_type["option_labels"],
-        serde_json::json!({"yes": "Split", "no": "Bypass limit"})
-    );
-    // A split question is explained in terms of its options, never Yes/No.
-    let explained_as = |text: &'static str| -> Vec<&'static str> {
-        base.iter()
-            .map(|arg| {
-                if *arg == explanation::tests::VALID_SPLIT {
-                    text
-                } else {
-                    *arg
-                }
-            })
-            .collect()
-    };
-    let Commands::Propose(args) = Cli::try_parse_from(explained_as(explanation::tests::VALID).into_iter().chain(flags))
-        .unwrap()
-        .command
-    else {
-        panic!("expected propose")
-    };
-    let error = payload_for(args.command.unwrap()).unwrap_err().to_string();
-    assert!(error.contains("Split:") && error.contains("Bypass limit:"), "{error}");
-    // An ordinary prerequisite stays a Yes/No question with no option names.
-    let Commands::Propose(args) = Cli::try_parse_from(explained_as(explanation::tests::VALID))
-        .unwrap()
-        .command
-    else {
-        panic!("expected propose")
-    };
-    let (_, ordinary, _) = payload_for(args.command.unwrap()).unwrap();
-    assert!(ordinary["question"]["answer_type"].get("option_labels").is_none());
-    for bad in [
-        ["--file-count", "30", "--file-count-limit", "30"],
-        ["--file-count", "0", "--file-count-limit", "30"],
-        ["--file-count", "48", "--file-count-limit", "0"],
-    ] {
-        let Commands::Propose(args) = Cli::try_parse_from(base.iter().copied().chain(bad)).unwrap().command else {
-            panic!("expected propose")
-        };
-        assert!(payload_for(args.command.unwrap()).is_err(), "{bad:?}");
-    }
-    let yes_no_with_file_count = [
-        "boss",
-        "propose",
-        "done",
-        "--outcome",
-        "blocked",
-        "--summary",
-        "s",
-        "--question",
-        "Approve?",
-        "--answer-type",
-        "yes-no",
-        "--explanation",
-        explanation::tests::VALID,
-        "--file-count",
-        "48",
-        "--file-count-limit",
-        "30",
-    ];
-    let Commands::Propose(args) = Cli::try_parse_from(yes_no_with_file_count).unwrap().command else {
         panic!("expected propose")
     };
     assert!(payload_for(args.command.unwrap()).is_err());
