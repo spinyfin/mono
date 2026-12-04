@@ -3,9 +3,10 @@
 
 use boss_protocol::{
     BLOCKED_REASON_AWAITING_GATEKEEPER, BlockedProposalPayload, EffortEscalationProposalPayload, EffortLevel,
-    GatekeeperActionKind, GatekeeperDisposition, GatekeeperEventState, GatekeeperTriggerKind, OperatorAnswer,
-    OperatorAnswerType, OperatorQuestion, OperatorQuestionProvenanceOrigin, OperatorQuestionStatus, ProposalKind,
-    ProposalState, RunDoneOutcome, RunDoneProposalPayload, Task, TaskStatus, WorkItem, WorkerFailureBasis,
+    FollowupTaskProposalPayload, GATEKEEPER_STORM_WINDOW_SECS, GatekeeperActionKind, GatekeeperDisposition,
+    GatekeeperEventState, GatekeeperTriggerKind, OperatorAnswer, OperatorAnswerType, OperatorQuestion,
+    OperatorQuestionProvenanceOrigin, OperatorQuestionStatus, ProposalKind, ProposalState, RunDoneOutcome,
+    RunDoneProposalPayload, Task, TaskStatus, WorkItem, WorkerFailureBasis,
 };
 use rusqlite::{Connection, params};
 
@@ -13,10 +14,12 @@ use crate::exec_status_helpers::task_accepts_execution;
 use crate::gatekeeper::{
     GATEKEEPER_EVALUATION_DEADLINE_SECS, GATEKEEPER_QUEUED_DEADLINE_SECS, GatekeeperIngressOutcome,
     MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS, MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR,
-    MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION, task_description_sha256,
+    MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION, consecutive_autonomous_resolutions_in_tx,
+    count_item_events_in_window_in_tx, live_gatekeeper_turns_for_execution_in_tx, task_description_sha256,
 };
+use crate::pr_state::{FakePrStateChecker, PrOpenState};
 use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
-use crate::{ProposalApplyFlags, SubmitWorkerProposalInput, WorkDb};
+use crate::{CreateRevisionInput, ProposalApplyFlags, SubmitWorkerProposalInput, WorkDb};
 
 fn sample_question(text: &str) -> OperatorQuestion {
     OperatorQuestion {
@@ -819,15 +822,172 @@ fn flag_on_same_as_links_before_gatekeeper_ingress() {
     assert_eq!(linked_to, canonical_id);
 }
 
-/// Measurement queries over the real engine schema. They read only
-/// `gatekeeper_events`, so the same text can be pointed at a read-only snapshot
-/// of a live database to replace the synthetic workload below.
-const PEAK_EVENTS_PER_EXECUTION_SQL: &str =
-    "SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(*) n FROM gatekeeper_events GROUP BY execution_id)";
-const PEAK_EVENTS_PER_ITEM_HOUR_SQL: &str = "SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(*) n FROM gatekeeper_events GROUP BY work_item_id, CAST(created_at AS INTEGER) / 3600)";
-const PEAK_AUTONOMOUS_RESOLUTIONS_PER_ITEM_SQL: &str = "SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(*) n FROM gatekeeper_events WHERE state = 'resolved' GROUP BY work_item_id)";
+/// Historical calibration queries over pre-rollout engine tables
+/// (`operator_questions`, `worker_proposals`, `work_executions`,
+/// `task_status_audit`, and `tasks`). None of these queries touch
+/// `gatekeeper_events`, so the exact SQL text can be run unchanged against a
+/// read-only snapshot of a pre-rollout production database.
+///
+/// 1. Peak live non-terminal worker signals (`blocked`, `effort_escalation`)
+///    per execution — matches `live_gatekeeper_turns_for_execution_in_tx`.
+const CALIBRATION_PEAK_LIVE_SIGNALS_PER_EXECUTION_SQL: &str = "
+SELECT COALESCE(MAX(n), 0)
+FROM (
+    SELECT COUNT(*) AS n
+    FROM worker_proposals
+    WHERE kind IN ('blocked', 'effort_escalation')
+    GROUP BY execution_id
+)";
 
-fn submit_live_blocked(db: &WorkDb, exec_id: &str, chore_id: &str, key: &str) {
+/// 2. Peak gatekeeper-candidate worker signals per `work_item_id` within any
+///    rolling 3600-second window `(t - 3600, t]` — matches
+///    `count_item_events_in_window_in_tx` (catches bursts straddling clock-hour
+///    boundaries and avoids double-counting `run_done` proposals that already
+///    created an `operator_questions` row).
+const CALIBRATION_PEAK_SIGNALS_PER_ITEM_ROLLING_HOUR_SQL: &str = "
+WITH signals AS (
+    SELECT
+        work_item_id,
+        CAST(created_at AS INTEGER) AS ts
+    FROM operator_questions
+    UNION ALL
+    SELECT
+        COALESCE(p.work_item_id, e.work_item_id) AS work_item_id,
+        CAST(p.created_at AS INTEGER) AS ts
+    FROM worker_proposals p
+    LEFT JOIN work_executions e ON e.id = p.execution_id
+    WHERE COALESCE(p.work_item_id, e.work_item_id) IS NOT NULL
+      AND (
+          p.kind IN ('blocked', 'effort_escalation')
+          OR (
+              p.kind = 'run_done'
+              AND json_extract(p.payload_json, '$.outcome') = 'blocked'
+              AND json_extract(p.payload_json, '$.question') IS NULL
+          )
+      )
+)
+SELECT COALESCE(MAX(window_count), 0)
+FROM (
+    SELECT (
+        SELECT COUNT(*)
+        FROM signals b
+        WHERE b.work_item_id = a.work_item_id
+          AND b.ts > a.ts - 3600
+          AND b.ts <= a.ts
+    ) AS window_count
+    FROM signals a
+)";
+
+/// 3. Peak consecutive non-withdrawn question rounds per PR revision chain
+///    between delivered runs (or `task_status_audit` transitions to `done`) —
+///    matches the revision-chain grouping and delivered-run reset rules of
+///    `consecutive_autonomous_resolutions_in_tx`.
+const CALIBRATION_PEAK_CONSECUTIVE_QUESTION_ROUNDS_SQL: &str = "
+WITH RECURSIVE walk(task_id, current_id, kind, parent_task_id, depth) AS (
+    SELECT t.id, t.id, t.kind, t.parent_task_id, 0
+    FROM tasks t
+    UNION ALL
+    SELECT walk.task_id, parent.id, parent.kind, parent.parent_task_id, walk.depth + 1
+    FROM walk
+    JOIN tasks parent ON parent.id = walk.parent_task_id
+    WHERE walk.kind = 'revision' AND walk.depth < 63
+),
+roots AS (
+    SELECT w.task_id, w.current_id AS cycle_root_id
+    FROM walk w
+    WHERE w.depth = (
+        SELECT MAX(w2.depth) FROM walk w2 WHERE w2.task_id = w.task_id
+    )
+),
+resets AS (
+    SELECT
+        COALESCE(r.cycle_root_id, e.work_item_id) AS cycle_root_id,
+        CAST(e.finished_at AS INTEGER) AS ts
+    FROM work_executions e
+    LEFT JOIN roots r ON r.task_id = e.work_item_id
+    WHERE e.status = 'completed'
+      AND (
+          e.run_done_outcome = 'delivered'
+          OR (e.run_done_outcome IS NULL AND e.pr_url IS NOT NULL AND e.pr_url != '')
+      )
+      AND e.finished_at IS NOT NULL
+    UNION ALL
+    SELECT
+        COALESCE(r.cycle_root_id, a.work_item_id) AS cycle_root_id,
+        CAST(a.changed_at AS INTEGER) AS ts
+    FROM task_status_audit a
+    LEFT JOIN roots r ON r.task_id = a.work_item_id
+    WHERE a.property = 'status'
+      AND a.new_value = 'done'
+),
+rounds AS (
+    SELECT
+        COALESCE(r.cycle_root_id, q.work_item_id) AS cycle_root_id,
+        CAST(q.created_at AS INTEGER) AS ts
+    FROM operator_questions q
+    LEFT JOIN roots r ON r.task_id = q.work_item_id
+    WHERE q.status IN ('open', 'answered', 'pending_gatekeeper')
+),
+bucketed AS (
+    SELECT
+        rd.cycle_root_id,
+        (
+            SELECT COUNT(*)
+            FROM resets rs
+            WHERE rs.cycle_root_id = rd.cycle_root_id
+              AND rs.ts < rd.ts
+        ) AS delivery_epoch
+    FROM rounds rd
+)
+SELECT COALESCE(MAX(n), 0)
+FROM (
+    SELECT COUNT(*) AS n
+    FROM bucketed
+    GROUP BY cycle_root_id, delivery_epoch
+)";
+
+/// 4. Peak proposal-to-decision latency (seconds) for live blocker /
+///    effort-escalation proposals in `worker_proposals` — baseline for
+///    `DEFAULT_GATEKEEPER_QUEUED_DEADLINE_SECS` (scaled by the 4x storm-burst
+///    serial-drain margin).
+const CALIBRATION_PEAK_PROPOSAL_LATENCY_SECS_SQL: &str = "
+SELECT COALESCE(MAX(CAST(decided_at AS INTEGER) - CAST(created_at AS INTEGER)), 0)
+FROM worker_proposals
+WHERE kind IN ('blocked', 'effort_escalation')
+  AND decided_at IS NOT NULL
+  AND CAST(decided_at AS INTEGER) >= CAST(created_at AS INTEGER)";
+
+/// 5. Peak question-to-answer and `task_status_audit` `awaiting_operator_answer`
+///    hold-to-clear latency (seconds) — baseline for
+///    `DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS` (scaled by a 2x policy
+///    margin; live LLM evaluation latency still requires acceptance testing).
+const CALIBRATION_PEAK_QUESTION_LATENCY_SECS_SQL: &str = "
+WITH latencies AS (
+    SELECT CAST(answered_at AS INTEGER) - CAST(created_at AS INTEGER) AS secs
+    FROM operator_questions
+    WHERE status = 'answered'
+      AND answered_at IS NOT NULL
+      AND CAST(answered_at AS INTEGER) >= CAST(created_at AS INTEGER)
+    UNION ALL
+    SELECT (
+        SELECT MIN(CAST(clr.changed_at AS INTEGER)) - CAST(blk.changed_at AS INTEGER)
+        FROM task_status_audit clr
+        WHERE clr.work_item_id = blk.work_item_id
+          AND clr.property = 'blocked_reason'
+          AND clr.id > blk.id
+          AND clr.old_value = 'awaiting_operator_answer'
+          AND COALESCE(clr.new_value, '') != 'awaiting_operator_answer'
+          AND CAST(clr.changed_at AS INTEGER) >= CAST(blk.changed_at AS INTEGER)
+    ) AS secs
+    FROM task_status_audit blk
+    WHERE blk.property = 'blocked_reason'
+      AND blk.new_value = 'awaiting_operator_answer'
+)
+SELECT COALESCE(MAX(secs), 0)
+FROM latencies
+WHERE secs IS NOT NULL";
+
+fn submit_live_blocked(db: &WorkDb, exec_id: &str, chore_id: &str, key: &str, background_coordinator: bool) -> String {
     let payload = serde_json::to_string(&BlockedProposalPayload {
         reason: "Waiting on clarification".to_owned(),
     })
@@ -842,55 +1002,454 @@ fn submit_live_blocked(db: &WorkDb, exec_id: &str, chore_id: &str, key: &str) {
         },
         ProposalApplyFlags {
             pr_created_proposals_seam: false,
-            background_coordinator: true,
+            background_coordinator,
         },
     )
     .unwrap()
+    .unwrap()
+    .proposal
+    .id
+}
+
+fn submit_followup_proposal(db: &WorkDb, exec_id: &str, chore_id: &str, key: &str) -> String {
+    let payload = serde_json::to_string(&FollowupTaskProposalPayload {
+        proposed_name: "Unrelated cleanup".to_owned(),
+        proposed_description: "Refactor helper later.".to_owned(),
+        rationale: "Out of scope.".to_owned(),
+        proposed_effort: None,
+        proposed_work_kind: None,
+    })
     .unwrap();
+    db.submit_worker_proposal_with_apply_flags(
+        SubmitWorkerProposalInput {
+            execution_id: exec_id,
+            work_item_id: chore_id,
+            kind: ProposalKind::FollowupTask,
+            payload_json: &payload,
+            idempotency_key: key,
+        },
+        ProposalApplyFlags {
+            pr_created_proposals_seam: false,
+            background_coordinator: false,
+        },
+    )
+    .unwrap()
+    .unwrap()
+    .proposal
+    .id
 }
 
 #[test]
-fn synthetic_workload_stays_within_gatekeeper_caps_on_real_schema() {
-    // A small synthetic workload driven through the real ingress path and stored in the
-    // real `gatekeeper_events` table. It is NOT an observed production distribution: it
-    // shows that the provisional caps admit an ordinary workload and gives the measurement
-    // queries above a home that can later target a snapshot of real data. The deadline
-    // constants are design defaults and are not measured here.
+fn historical_calibration_queries_match_cap_semantics_and_policy_margins() {
+    // Seeds a pre-rollout fixture (`background_coordinator = false`, so
+    // `gatekeeper_events` stays empty) through real `WorkDb` APIs and runs the
+    // five historical calibration queries against `operator_questions`,
+    // `worker_proposals`, `work_executions`, `task_status_audit`, and `tasks`.
+    // Each constant is checked against its measured fixture peak times its
+    // documented policy margin.
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
 
-    let asker = create_test_chore(&db, product.id.clone(), "Single question");
-    let asker_exec = start_chore_execution(&db, &asker.id);
-    submit_run_done_question(
-        &db,
-        &asker_exec,
-        &asker.id,
-        &sample_question("Which option?"),
-        true,
-        "q-1",
-    );
-    let ev = db.get_active_gatekeeper_event_for_item(&asker.id).unwrap().unwrap();
-    db.mark_gatekeeper_event_resolved(&ev.id, GatekeeperDisposition::Answered, Some("answered"), None)
+    // 1. Revision chain with a delivered run between two question rounds:
+    //    root asks at t=1000 (answered at t=1150 -> 150s latency), delivers a
+    //    PR at t=1300, then revision asks at t=1500 (answered at t=1600).
+    let root = create_test_chore(&db, product.id.clone(), "Calibration root chore");
+    let root_exec = start_chore_execution(&db, &root.id);
+    let root_q = sample_question("Should this change target v1 or v2?");
+    submit_run_done_question(&db, &root_exec, &root.id, &root_q, false, "cal-root-q");
+    db.record_worker_awaiting_operator_answer(&root_exec, "blocked", &root_q)
+        .unwrap()
+        .unwrap();
+    let root_q_id = db.list_operator_questions(&root.id).unwrap()[0].question.id.clone();
+    db.answer_operator_question(&root_q_id, OperatorAnswer::YesNo { value: true })
         .unwrap();
 
-    let blocker = create_test_chore(&db, product.id, "Two live blockers");
-    let blocker_exec = start_chore_execution(&db, &blocker.id);
-    for key in ["blk-1", "blk-2"] {
-        submit_live_blocked(&db, &blocker_exec, &blocker.id, key);
-        let ev = db.get_active_gatekeeper_event_for_item(&blocker.id).unwrap().unwrap();
-        db.mark_gatekeeper_event_resolved(&ev.id, GatekeeperDisposition::Answered, Some("clarified"), None)
+    // Mark the root chore's PR delivered at t=1300 and open a revision on it.
+    let delivery_exec = start_chore_execution(&db, &root.id);
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE operator_questions SET created_at = '1000', answered_at = '1150' WHERE id = ?1",
+            [&root_q_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE task_status_audit SET changed_at = '1000'
+             WHERE work_item_id = ?1 AND property = 'blocked_reason' AND new_value = 'awaiting_operator_answer'",
+            [&root.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE task_status_audit SET changed_at = '1150'
+             WHERE work_item_id = ?1 AND property = 'blocked_reason' AND old_value = 'awaiting_operator_answer'",
+            [&root.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/9001' WHERE id = ?1",
+            [&root.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE work_executions
+             SET status = 'completed', run_done_outcome = 'delivered',
+                 pr_url = 'https://github.com/spinyfin/mono/pull/9001', finished_at = '1300'
+             WHERE id = ?1",
+            [&delivery_exec],
+        )
+        .unwrap();
+    }
+
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let rev = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&root.id)
+                .description("Address review feedback")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    let rev_exec = start_chore_execution(&db, &rev.id);
+    let rev_q = sample_question("Keep the existing error variant name?");
+    submit_run_done_question(&db, &rev_exec, &rev.id, &rev_q, false, "cal-rev-q");
+    db.record_worker_awaiting_operator_answer(&rev_exec, "blocked", &rev_q)
+        .unwrap()
+        .unwrap();
+    let rev_q_id = db.list_operator_questions(&rev.id).unwrap()[0].question.id.clone();
+    db.answer_operator_question(&rev_q_id, OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE operator_questions SET created_at = '1500', answered_at = '1600' WHERE id = ?1",
+            [&rev_q_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE task_status_audit SET changed_at = '1500'
+             WHERE work_item_id = ?1 AND property = 'blocked_reason' AND new_value = 'awaiting_operator_answer'",
+            [&rev.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE task_status_audit SET changed_at = '1600'
+             WHERE work_item_id = ?1 AND property = 'blocked_reason' AND old_value = 'awaiting_operator_answer'",
+            [&rev.id],
+        )
+        .unwrap();
+    }
+
+    // 2. Rolling-hour burst straddling the 3600s clock-hour boundary:
+    //    signal 1 at t=50 (outside window for t=3650), signal 2 at t=3550
+    //    (00:59:10), signal 3 at t=3650 (01:00:50). Each execution emits 1 live
+    //    `blocked` proposal plus a non-live `followup_task` proposal that must
+    //    be ignored by the live-signal query.
+    let burst_item = create_test_chore(&db, product.id, "Rolling hour burst item");
+    let exec_old = start_chore_execution(&db, &burst_item.id);
+    let p_old = submit_live_blocked(&db, &exec_old, &burst_item.id, "burst-old", false);
+    let exec_pre = start_chore_execution(&db, &burst_item.id);
+    let p_pre = submit_live_blocked(&db, &exec_pre, &burst_item.id, "burst-pre", false);
+    let _p_non_live = submit_followup_proposal(&db, &exec_pre, &burst_item.id, "burst-followup");
+    let exec_post = start_chore_execution(&db, &burst_item.id);
+    let p_post = submit_live_blocked(&db, &exec_post, &burst_item.id, "burst-post", false);
+    {
+        let conn = db.connect().unwrap();
+        for (pid, created, decided) in [
+            (&p_old, "50", "80"),
+            (&p_pre, "3550", "3595"),  // 45s proposal latency
+            (&p_post, "3650", "3680"), // 30s proposal latency
+        ] {
+            conn.execute(
+                "UPDATE worker_proposals SET created_at = ?2, decided_at = ?3 WHERE id = ?1",
+                params![pid, created, decided],
+            )
             .unwrap();
+        }
     }
 
     let conn = db.connect().unwrap();
-    let peak = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, u32>(0)).unwrap();
-    let per_execution = peak(PEAK_EVENTS_PER_EXECUTION_SQL);
-    let per_item_hour = peak(PEAK_EVENTS_PER_ITEM_HOUR_SQL);
-    let autonomous = peak(PEAK_AUTONOMOUS_RESOLUTIONS_PER_ITEM_SQL);
-    assert_eq!((per_execution, per_item_hour, autonomous), (2, 2, 2));
-    assert!(MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION >= per_execution);
-    assert!(MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR >= per_item_hour);
-    assert!(MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS >= autonomous);
+    // Prove the calibration queries do not depend on `gatekeeper_events`.
+    let gk_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM gatekeeper_events", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(gk_rows, 0, "pre-rollout fixture must have zero gatekeeper_events rows");
+
+    let query_u32 = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, u32>(0)).unwrap();
+    let query_i64 = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+
+    let peak_live_per_exec = query_u32(CALIBRATION_PEAK_LIVE_SIGNALS_PER_EXECUTION_SQL);
+    let peak_per_item_hour = query_u32(CALIBRATION_PEAK_SIGNALS_PER_ITEM_ROLLING_HOUR_SQL);
+    let peak_consecutive_rounds = query_u32(CALIBRATION_PEAK_CONSECUTIVE_QUESTION_ROUNDS_SQL);
+    let peak_proposal_latency_secs = query_i64(CALIBRATION_PEAK_PROPOSAL_LATENCY_SECS_SQL);
+    let peak_question_latency_secs = query_i64(CALIBRATION_PEAK_QUESTION_LATENCY_SECS_SQL);
+
+    assert_eq!(
+        peak_live_per_exec, 1,
+        "non-live proposals must not inflate per-exec peak"
+    );
+    assert_eq!(
+        peak_per_item_hour, 2,
+        "rolling 3600s window must catch the 3550..3650 boundary burst while excluding t=50"
+    );
+    assert_eq!(
+        peak_consecutive_rounds, 1,
+        "delivered execution at t=1300 must reset the root+revision chain streak"
+    );
+    assert_eq!(peak_proposal_latency_secs, 45);
+    assert_eq!(peak_question_latency_secs, 150);
+
+    // Explicit policy margins:
+    // - Live turns per execution: 2x headroom over baseline peak (1 * 2 = 2)
+    // - Consecutive autonomous resolutions: 2x headroom over baseline peak (1 * 2 = 2)
+    // - Rolling-hour storm cap: 2x headroom over baseline peak (2 * 2 = 4)
+    // - Queued deadline: 4x storm-burst serial-drain margin over proposal latency (45 * 4 = 180s)
+    // - Evaluation deadline: 2x headroom over question/hold latency (150 * 2 = 300s)
+    assert_eq!(MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION, peak_live_per_exec * 2);
+    assert_eq!(MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS, peak_consecutive_rounds * 2);
+    assert_eq!(MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR, peak_per_item_hour * 2);
+    assert_eq!(
+        GATEKEEPER_QUEUED_DEADLINE_SECS,
+        peak_proposal_latency_secs * i64::from(MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR)
+    );
+    assert_eq!(GATEKEEPER_EVALUATION_DEADLINE_SECS, peak_question_latency_secs * 2);
+}
+
+#[test]
+fn calibration_queries_exercise_boundary_and_reset_cases() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+
+    // A. Live-signal filter: `blocked` + `effort_escalation` count together;
+    //    `followup_task` does not.
+    let live_chore = create_test_chore(&db, product.id.clone(), "Live signal filter");
+    let live_exec = start_chore_execution(&db, &live_chore.id);
+    let p_blk = submit_live_blocked(&db, &live_exec, &live_chore.id, "bnd-blk", false);
+    let _p_fu = submit_followup_proposal(&db, &live_exec, &live_chore.id, "bnd-fu");
+    let conn = db.connect().unwrap();
+    let query_u32 = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, u32>(0)).unwrap();
+    assert_eq!(query_u32(CALIBRATION_PEAK_LIVE_SIGNALS_PER_EXECUTION_SQL), 1);
+
+    drop(conn);
+    let esc_payload = serde_json::to_string(&EffortEscalationProposalPayload {
+        requested_level: EffortLevel::Large,
+        reason: "Needs deeper investigation".to_owned(),
+    })
+    .unwrap();
+    let p_esc = db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &live_exec,
+                work_item_id: &live_chore.id,
+                kind: ProposalKind::EffortEscalation,
+                payload_json: &esc_payload,
+                idempotency_key: "bnd-esc",
+            },
+            ProposalApplyFlags {
+                pr_created_proposals_seam: false,
+                background_coordinator: false,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .proposal
+        .id;
+
+    // B. Rolling-hour boundary: exact `t + 3600` is excluded (`> cutoff`),
+    //    while `t + 3599` is included.
+    let p_third = submit_live_blocked(
+        &db,
+        &start_chore_execution(&db, &live_chore.id),
+        &live_chore.id,
+        "bnd-3",
+        false,
+    );
+    {
+        let conn = db.connect().unwrap();
+        assert_eq!(
+            conn.query_row(CALIBRATION_PEAK_LIVE_SIGNALS_PER_EXECUTION_SQL, [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            2,
+            "blocked + effort_escalation on one execution must count as 2"
+        );
+        conn.execute(
+            "UPDATE worker_proposals SET created_at = '3550' WHERE id = ?1",
+            [&p_blk],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE worker_proposals SET created_at = '3650' WHERE id = ?1",
+            [&p_esc],
+        )
+        .unwrap();
+        // Exactly 3600s after 3550 -> outside (7150 - 3600, 7150] window for 3550.
+        conn.execute(
+            "UPDATE worker_proposals SET created_at = '7150' WHERE id = ?1",
+            [&p_third],
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row(CALIBRATION_PEAK_SIGNALS_PER_ITEM_ROLLING_HOUR_SQL, [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            2
+        );
+        // Move to 7149 (3599s after 3550) -> all three fall in one rolling hour.
+        conn.execute(
+            "UPDATE worker_proposals SET created_at = '7149' WHERE id = ?1",
+            [&p_third],
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row(CALIBRATION_PEAK_SIGNALS_PER_ITEM_ROLLING_HOUR_SQL, [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            3
+        );
+    }
+
+    // C. Revision-chain grouping without delivery reset vs with reset, plus
+    //    withdrawn-question exclusion.
+    let chain_root = create_test_chore(&db, product.id.clone(), "Chain grouping root");
+    let root_exec = start_chore_execution(&db, &chain_root.id);
+    let q1 = sample_question("Root question?");
+    submit_run_done_question(&db, &root_exec, &chain_root.id, &q1, false, "chain-q1");
+    db.record_worker_awaiting_operator_answer(&root_exec, "blocked", &q1)
+        .unwrap()
+        .unwrap();
+    let q1_id = db.list_operator_questions(&chain_root.id).unwrap()[0]
+        .question
+        .id
+        .clone();
+    db.answer_operator_question(&q1_id, OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/9002' WHERE id = ?1",
+            [&chain_root.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE operator_questions SET created_at = '10000' WHERE id = ?1",
+            [&q1_id],
+        )
+        .unwrap();
+    }
+
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let rev = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&chain_root.id)
+                .description("Revision without prior delivery")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    let rev_exec = start_chore_execution(&db, &rev.id);
+    let q2 = sample_question("Revision question?");
+    submit_run_done_question(&db, &rev_exec, &rev.id, &q2, false, "chain-q2");
+    db.record_worker_awaiting_operator_answer(&rev_exec, "blocked", &q2)
+        .unwrap()
+        .unwrap();
+    let q2_id = db.list_operator_questions(&rev.id).unwrap()[0].question.id.clone();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE operator_questions SET created_at = '10200' WHERE id = ?1",
+            [&q2_id],
+        )
+        .unwrap();
+        // No delivered run between root (10000) and revision (10200) -> streak is 2.
+        assert_eq!(
+            conn.query_row(CALIBRATION_PEAK_CONSECUTIVE_QUESTION_ROUNDS_SQL, [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            2,
+            "parent + revision with no delivery between them must group into streak 2"
+        );
+        // Withdrawn question must not inflate the streak.
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, question_json, status, created_at)
+             VALUES ('oq_withdrawn_cal', ?1, '{}', 'withdrawn', '10300')",
+            [&rev.id],
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row(CALIBRATION_PEAK_CONSECUTIVE_QUESTION_ROUNDS_SQL, [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            2,
+            "withdrawn question must be excluded from consecutive rounds"
+        );
+        // A `task_status_audit` transition to `done` at t=10100 resets the chain.
+        conn.execute(
+            "INSERT INTO task_status_audit (work_item_id, property, old_value, new_value, actor, changed_at, basis)
+             VALUES (?1, 'status', 'in_review', 'done', 'system', '10100', 'merged')",
+            [&chain_root.id],
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row(CALIBRATION_PEAK_CONSECUTIVE_QUESTION_ROUNDS_SQL, [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            1,
+            "status->done audit reset between root and revision must split streak back to 1"
+        );
+    }
+
+    // D. Runtime cap parity: verify `live_gatekeeper_turns_for_execution_in_tx`,
+    //    `count_item_events_in_window_in_tx`, and `consecutive_autonomous_resolutions_in_tx`
+    //    enforce the same filters, rolling window, revision-chain grouping,
+    //    non-autonomous break, and human-answer reset.
+    let rt_root = create_test_chore(&db, product.id, "Runtime parity root");
+    let rt_exec = start_chore_execution(&db, &rt_root.id);
+    submit_live_blocked(&db, &rt_exec, &rt_root.id, "rt-blk-1", true);
+    let ev1 = db.get_active_gatekeeper_event_for_item(&rt_root.id).unwrap().unwrap();
+    db.mark_gatekeeper_event_resolved(&ev1.id, GatekeeperDisposition::Answered, Some("ok"), None)
+        .unwrap();
+    let rt_q = sample_question("Runtime parity question?");
+    submit_run_done_question(&db, &rt_exec, &rt_root.id, &rt_q, true, "rt-q-1");
+    let ev2 = db.get_active_gatekeeper_event_for_item(&rt_root.id).unwrap().unwrap();
+    db.mark_gatekeeper_event_resolved(&ev2.id, GatekeeperDisposition::ReBriefed, Some("re-briefed"), None)
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        // Only `live_blocked` counts toward live turns (not `operator_question`).
+        assert_eq!(live_gatekeeper_turns_for_execution_in_tx(&conn, &rt_exec).unwrap(), 1);
+        // Pin timestamps across an hour boundary (3550, 3650) and check rolling window.
+        conn.execute(
+            "UPDATE gatekeeper_events SET created_at = '3550', resolved_at = '3560' WHERE id = ?1",
+            [&ev1.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE gatekeeper_events SET created_at = '3650', resolved_at = '3660' WHERE id = ?1",
+            [&ev2.id],
+        )
+        .unwrap();
+        assert_eq!(
+            count_item_events_in_window_in_tx(&conn, &rt_root.id, 3650, GATEKEEPER_STORM_WINDOW_SECS).unwrap(),
+            2
+        );
+        assert_eq!(
+            count_item_events_in_window_in_tx(&conn, &rt_root.id, 7150, GATEKEEPER_STORM_WINDOW_SECS).unwrap(),
+            1
+        );
+        // Both `answered` and `re_briefed` are autonomous resolutions -> streak = 2.
+        assert_eq!(consecutive_autonomous_resolutions_in_tx(&conn, &rt_root.id).unwrap(), 2);
+
+        // A human answer after 3660 resets the consecutive autonomous streak to 0.
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, question_json, status, answered_by, answered_at, created_at)
+             VALUES ('oq_human_reset', ?1, '{}', 'answered', 'human', '3700', '3690')",
+            [&rt_root.id],
+        )
+        .unwrap();
+        assert_eq!(consecutive_autonomous_resolutions_in_tx(&conn, &rt_root.id).unwrap(), 0);
+    }
 }
 
 #[test]

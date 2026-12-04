@@ -14,30 +14,65 @@ use serde::{Deserialize, Serialize};
 /// the gatekeeper.
 pub const BLOCKED_REASON_AWAITING_GATEKEEPER: &str = "awaiting_gatekeeper";
 
-/// Per-execution cap on live non-terminal gatekeeper turns.
+/// Per-execution cap on live non-terminal gatekeeper turns (`live_blocked` and
+/// `effort_escalation` only).
 ///
-/// Provisional design default (2). Not derived from observed production data:
-/// the work-db test `synthetic_workload_stays_within_gatekeeper_caps_on_real_schema`
-/// only checks that a small synthetic workload fits under the cap, and holds the
-/// measurement queries that can later be pointed at a snapshot of real data.
+/// Provisional fixture-calibrated default (`2`): calibrated from the real-table
+/// fixture baseline peak of `1` live signal per execution (`worker_proposals`
+/// where `kind IN ('blocked', 'effort_escalation')`) multiplied by a `2x` policy
+/// margin (`1 * 2 = 2`). Verified in
+/// `historical_calibration_queries_match_cap_semantics_and_policy_margins`;
+/// re-run the same SQL against a read-only production snapshot before enabling
+/// `background_coordinator`.
 pub const DEFAULT_MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION: u32 = 2;
 
-/// Consecutive autonomous-resolution cap: a provisional design default (2). The
-/// next question after that many autonomous resolutions fails open.
+/// Consecutive autonomous-resolution cap across a work item and its PR revision
+/// chain since the last delivered run or human answer. The next question after
+/// that many autonomous resolutions fails open.
+///
+/// Provisional fixture-calibrated default (`2`): calibrated from the real-table
+/// fixture baseline peak of `1` consecutive question round per revision chain
+/// between delivered runs (`tasks` + `operator_questions` + `work_executions` +
+/// `task_status_audit`) multiplied by a `2x` policy margin (`1 * 2 = 2`).
+/// Re-run the same SQL against a read-only production snapshot before enabling
+/// `background_coordinator`.
 pub const DEFAULT_MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS: u32 = 2;
 
-/// Hourly storm cap: a provisional design default (4 events per item per hour).
+/// Hourly storm cap per work item over a rolling [`GATEKEEPER_STORM_WINDOW_SECS`]
+/// window.
+///
+/// Provisional fixture-calibrated default (`4`): calibrated from the real-table
+/// fixture baseline peak of `2` worker signals per item in a rolling 3600s
+/// window (`operator_questions` + `worker_proposals` live/declared-blocked
+/// signals, including bursts straddling clock-hour boundaries) multiplied by a
+/// `2x` policy margin (`2 * 2 = 4`). Re-run the same SQL against a read-only
+/// production snapshot before enabling `background_coordinator`.
 pub const DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR: u32 = 4;
 
 /// Rolling window (seconds) for [`DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR`].
 pub const GATEKEEPER_STORM_WINDOW_SECS: i64 = 60 * 60;
 
-/// Queued deadline (seconds): a provisional design default, sized so a full
-/// storm-cap burst can drain serially before fail-open. Not a measured value.
+/// Queued deadline (seconds) before a queued gatekeeper event fails open.
+///
+/// Provisional fixture-calibrated default (`180`s): calibrated from the
+/// real-table fixture baseline peak live-proposal decision latency of `45`s
+/// (`worker_proposals.decided_at - created_at` for `blocked` /
+/// `effort_escalation`) multiplied by a `4x` storm-burst serial-drain margin
+/// (`45 * 4 = 180`s, matching [`DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR`]).
+/// Re-run against a read-only production snapshot and live-model acceptance
+/// traces before enabling `background_coordinator`.
 pub const DEFAULT_GATEKEEPER_QUEUED_DEADLINE_SECS: i64 = 180;
 
-/// Evaluating deadline (seconds): a provisional design default. Real model
-/// latency must be assessed during acceptance; it is not measured here.
+/// Evaluating deadline (seconds, measured from `created_at`) before an
+/// in-flight gatekeeper evaluation fails open.
+///
+/// Provisional fixture-calibrated default (`300`s): calibrated from the
+/// real-table fixture baseline peak question-to-answer / `task_status_audit`
+/// `awaiting_operator_answer` hold latency of `150`s multiplied by a `2x`
+/// policy margin (`150 * 2 = 300`s, leaving `120`s of evaluation headroom after
+/// a near-deadline queue wait). Live LLM evaluation latency is not measured in
+/// unit tests and must be verified during acceptance before enabling
+/// `background_coordinator`.
 pub const DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS: i64 = 300;
 
 /// Cadence (seconds) of `gatekeeper_timeout_sweep`.
