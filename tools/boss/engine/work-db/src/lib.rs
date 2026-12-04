@@ -1541,6 +1541,7 @@ pub use trunk_merge_intents::{ActiveTrunkMergeIntent, TrunkMergeIntent, TrunkMer
 mod legacy_store_cleanup;
 pub use legacy_store_cleanup::{LegacyStoreCleanup, LegacyStoreCleanupStatus};
 mod finding_confirmation;
+pub mod finding_decision;
 mod finding_decision_reconcile;
 mod finding_disposition_report;
 mod finding_dispositions;

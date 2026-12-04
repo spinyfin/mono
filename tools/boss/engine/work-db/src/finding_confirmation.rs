@@ -892,6 +892,7 @@ pub(crate) fn link_question(
         ),
         params![question_id, execution.work_item_id, now_string()],
     )?;
+    super::finding_decision::enqueue(tx, question_id, question)?;
     Ok(())
 }
 
@@ -1013,6 +1014,7 @@ pub(crate) fn raise_engine_decision_in_tx(
         ),
         params![question_id, execution.work_item_id, now_string()],
     )?;
+    super::finding_decision::enqueue(tx, &question_id, &question)?;
     crate::task_status_audit::execute(
         tx,
         "finding_confirmation",
@@ -1521,6 +1523,10 @@ mod tests {
             drop(conn);
             db.reconcile_stale_attention_signals().unwrap();
             db.reconcile_stale_attention_signals().unwrap();
+            for pending in db.prepare_finding_decisions().unwrap() {
+                // A failed prose call restores the evidence-bearing original.
+                assert!(db.finish_finding_decision(&pending, &pending.original).unwrap());
+            }
             let questions = db.list_operator_questions(&revision_id).unwrap();
             assert_eq!(questions.len(), 1, "reconciliation is idempotent");
             let question = &questions[0].question;
@@ -2336,6 +2342,9 @@ mod tests {
         let questions = db.list_operator_questions(&revision_id).unwrap();
         assert_eq!(questions.len(), 1, "engine must raise one open decision: {questions:?}");
         assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
+        for pending in db.prepare_finding_decisions().unwrap() {
+            assert!(db.finish_finding_decision(&pending, &pending.original).unwrap());
+        }
         let stored_q = db
             .execution_operator_question(&execution_id)
             .unwrap()

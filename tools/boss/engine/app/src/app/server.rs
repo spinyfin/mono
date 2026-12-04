@@ -1994,6 +1994,7 @@ async fn serve_scoped(
             .await;
         boss_engine_runtime::gatekeeper_timeout_sweep::spawn_loop(sweep);
     }
+    let _finding_decision_handle = finding_decision::spawn(server_state.clone());
 
     let _guardrail_reconcile_handle = boss_engine_runtime::guardrail_reconcile::spawn_loop(
         server_state.work_db.clone(),

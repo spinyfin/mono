@@ -771,12 +771,13 @@ fn insert_scope_question(
     let now = now_string();
     let preserved =
         crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(conn, work_item_id, Some(execution_id), &now)?;
+    let question_id = next_id("oq");
     conn.execute(
         "INSERT INTO operator_questions
          (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
          VALUES (?1, ?2, ?3, ?4, ?5, 'open', NULL, ?6, 'S8_operator_question')",
         params![
-            next_id("oq"),
+            question_id,
             work_item_id,
             execution_id,
             proposal_id,
@@ -784,7 +785,8 @@ fn insert_scope_question(
             now,
         ],
     )?;
-    Ok(preserved)
+            question_json,
+            now,
 }
 
 fn park_decision_chore(conn: &Connection, item_id: &str, question: &str) -> Result<()> {
