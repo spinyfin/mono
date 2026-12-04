@@ -706,6 +706,18 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
         "list_work_item_ids_in_merge_queue",
         "a set of ids the merge poller reads to choose how deeply to probe a PR; it nominates and mints nothing",
     ),
+    (
+        "promote_all_active_gatekeeper_events_unavailable",
+        "fail-open kill-switch drain that restores visibility of hidden pending_gatekeeper questions; mints no execution or upkeep",
+    ),
+    (
+        "promote_gatekeeper_event_passthrough",
+        "single-event fail-open transition by event id (not a candidate listing); mints no execution or upkeep",
+    ),
+    (
+        "promote_overdue_gatekeeper_events",
+        "fail-open timeout safety net that surfaces overdue pending_gatekeeper questions so none are stranded invisible; mints no execution or upkeep",
+    ),
 ];
 
 const LISTING_KEYWORDS: &[&str] = &[

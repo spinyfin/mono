@@ -39,15 +39,32 @@ pub(crate) fn park_task_for_worker_failure_basis(
     now: &str,
     question: Option<&boss_protocol::OperatorQuestion>,
 ) -> Result<()> {
+    park_task_for_worker_failure_basis_with_reason(tx, work_item_id, diagnostic, basis, now, question, None)
+}
+
+fn park_task_for_worker_failure_basis_with_reason(
+    tx: &rusqlite::Transaction<'_>,
+    work_item_id: &str,
+    diagnostic: &str,
+    basis: WorkerFailureBasis,
+    now: &str,
+    question: Option<&boss_protocol::OperatorQuestion>,
+    blocked_reason_override: Option<&str>,
+) -> Result<()> {
     let Some(task) = query_task(tx, work_item_id)?.filter(|task| task.deleted_at.is_none()) else {
         return Ok(());
     };
-    let linked_detail = if question.is_some() {
+    let linked_detail = if question.is_some() && blocked_reason_override.is_none() {
         crate::question_dedup::linked_blocked_detail_for_item(tx, work_item_id)?
     } else {
         None
     };
     let trimmed = diagnostic.trim();
+    let target_blocked_reason = blocked_reason_override.unwrap_or(if question.is_some() {
+        "awaiting_operator_answer"
+    } else {
+        "worker_failed"
+    });
     match task.status {
         TaskStatus::Active | TaskStatus::Todo => {
             let detail_text = match (linked_detail.as_deref(), question) {
@@ -69,12 +86,8 @@ pub(crate) fn park_task_for_worker_failure_basis(
                     work_item_id,
                     detail_text,
                     now,
-                    if question.is_some() {
-                        "awaiting_operator_answer"
-                    } else {
-                        "worker_failed"
-                    },
-                    question.is_none() && basis.waives_progression_grace(),
+                    target_blocked_reason,
+                    target_blocked_reason == "worker_failed" && basis.waives_progression_grace(),
                 ],
             )?;
         }
@@ -715,7 +728,22 @@ impl WorkDb {
         detail: &str,
         basis: WorkerFailureBasis,
     ) -> Result<Option<WorkerFailureCompletion>> {
-        self.record_worker_failure_or_question(execution_id, detail, None, basis)
+        self.record_worker_failure_or_question(execution_id, detail, None, basis, false)
+    }
+
+    /// Variant of [`Self::record_worker_failure_with_basis`] for bare
+    /// `declared_blocked` exits when `background_coordinator` is enabled:
+    /// routes a parkable task into `blocked: awaiting_gatekeeper` with a
+    /// queued `declared_blocked` gatekeeper event (falling back to
+    /// `worker_failed` immediately when storm- or loop-capped).
+    pub fn record_worker_failure_with_gatekeeper(
+        &self,
+        execution_id: &str,
+        detail: &str,
+        basis: WorkerFailureBasis,
+        route_bare_blocked_to_gatekeeper: bool,
+    ) -> Result<Option<WorkerFailureCompletion>> {
+        self.record_worker_failure_or_question(execution_id, detail, None, basis, route_bare_blocked_to_gatekeeper)
     }
 
     /// Test-only shorthand recording [`WorkerFailureBasis::DeclaredBlocked`];
@@ -736,6 +764,7 @@ impl WorkDb {
             detail,
             Some(question),
             WorkerFailureBasis::DeclaredBlocked,
+            false,
         )
     }
 
@@ -745,6 +774,7 @@ impl WorkDb {
         detail: &str,
         question: Option<&boss_protocol::OperatorQuestion>,
         basis: WorkerFailureBasis,
+        route_bare_blocked_to_gatekeeper: bool,
     ) -> Result<Option<WorkerFailureCompletion>> {
         let mut conn = self.connect()?;
         let mut tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -854,14 +884,16 @@ impl WorkDb {
                 )?;
                 insert_question_with_liveness(&tx, execution_id, &proposal_id, question, None, None)?;
             }
+            let pending_gatekeeper = crate::gatekeeper::execution_has_pending_gatekeeper_question(&tx, execution_id)?;
+            let active_unparkable = crate::gatekeeper::execution_has_active_unparkable_event(&tx, execution_id)?;
             let fallback_question = if let Some(question) = question {
-                let has_open_question = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE execution_id = ?1 AND status = 'open')
+                let has_open_or_pending_question = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper'))
                          OR EXISTS(SELECT 1 FROM operator_question_links WHERE execution_id = ?1 AND status = 'open')",
                     [execution_id],
                     |row| row.get::<_, bool>(0),
                 )?;
-                (!has_open_question).then_some(question)
+                (!has_open_or_pending_question && !active_unparkable).then_some(question)
             } else {
                 None
             };
@@ -876,12 +908,42 @@ impl WorkDb {
                     question,
                 )?);
             } else if raised_confirmation_question.is_none() {
-                park_task_for_worker_failure_basis(&tx, &work_item_id, trimmed, basis, &now, question)?;
+                let mut blocked_reason_override = if pending_gatekeeper {
+                    Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
+                } else {
+                    None
+                };
+                if question.is_none()
+                    && route_bare_blocked_to_gatekeeper
+                    && query_task(&tx, &work_item_id)?.is_some_and(|task| {
+                        task.deleted_at.is_none() && matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
+                    })
+                    && matches!(
+                        crate::gatekeeper::ingress_declared_blocked_in_tx(&tx, execution_id, &work_item_id, trimmed)?,
+                        crate::gatekeeper::GatekeeperIngressOutcome::Queued { .. }
+                    )
+                {
+                    blocked_reason_override = Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER);
+                }
+                park_task_for_worker_failure_basis_with_reason(
+                    &tx,
+                    &work_item_id,
+                    trimmed,
+                    basis,
+                    &now,
+                    question,
+                    blocked_reason_override,
+                )?;
             }
 
             if question.is_some()
+                && !active_unparkable
                 && !query_task(&tx, &work_item_id)?.is_some_and(|task| {
-                    task.deleted_at.is_none() && task.blocked_reason.as_deref() == Some("awaiting_operator_answer")
+                    task.deleted_at.is_none()
+                        && matches!(
+                            task.blocked_reason.as_deref(),
+                            Some("awaiting_operator_answer" | boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
+                        )
                 })
             {
                 super::pr_flow::withdraw_questions(&tx, &work_item_id, "task_not_parkable")?;
@@ -2433,7 +2495,7 @@ pub(super) fn migrate_operator_questions(conn: &Connection) -> Result<()> {
 pub(super) fn withdraw_questions(conn: &Connection, work_item_id: &str, reason: &str) -> Result<()> {
     conn.execute(
         "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = ?2
-         WHERE work_item_id = ?1 AND status = 'open'",
+         WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper')",
         params![work_item_id, reason],
     )?;
     crate::question_dedup::withdraw_links(conn, work_item_id, reason)?;
@@ -2484,9 +2546,38 @@ pub(super) enum QuestionInsertOutcome {
     Opened(String),
     /// The item was linked to an existing open canonical question with this id.
     Linked(String),
-    /// The item could not park on the question (a withdrawn audit row may have
-    /// been recorded when the task exists).
-    NotParkable,
+    /// The item could not park on the question. Carries the id of the withdrawn
+    /// audit row when the task exists, so callers need no follow-up lookup.
+    NotParkable(Option<String>),
+}
+
+/// Link `question` onto an existing open canonical question when the item can
+/// park and a matching one exists. Returns the canonical id when linked.
+pub(super) fn try_link_to_canonical_question(
+    conn: &Connection,
+    task: &Task,
+    parkable: bool,
+    execution_id: &str,
+    proposal_id: &str,
+    question: &OperatorQuestion,
+    dedup_payload: &serde_json::Value,
+) -> Result<Option<String>> {
+    if !parkable {
+        return Ok(None);
+    }
+    let Some(canonical_id) = crate::question_dedup::find_matching_open_question(conn, task, question, dedup_payload)?
+    else {
+        return Ok(None);
+    };
+    crate::question_dedup::link_to_existing_question(
+        conn,
+        &canonical_id,
+        &task.id,
+        execution_id,
+        proposal_id,
+        question,
+    )?;
+    Ok(Some(canonical_id))
 }
 
 /// Persist the pre-transaction observation, rechecking durable eligibility.
@@ -2515,23 +2606,15 @@ pub(super) fn insert_question_with_liveness(
     // surface where this decision can be answered. The row is `open` only when
     // the item can actually park on it (see `record_worker_failure_or_question`).
     let Some(task) = query_task(conn, &execution.work_item_id)? else {
-        return Ok(QuestionInsertOutcome::NotParkable);
+        return Ok(QuestionInsertOutcome::NotParkable(None));
     };
     // Open only when the item can actually park on the question. Shared with
     // over-limit auto-split so a helper execution cannot wipe a domain hold.
     let parkable = question_parkable(&task, execution.kind);
-    if parkable
-        && let Some(payload) = dedup_payload
-        && let Some(canonical_id) = crate::question_dedup::find_matching_open_question(conn, &task, question, payload)?
+    if let Some(payload) = dedup_payload
+        && let Some(canonical_id) =
+            try_link_to_canonical_question(conn, &task, parkable, execution_id, proposal_id, question, payload)?
     {
-        crate::question_dedup::link_to_existing_question(
-            conn,
-            &canonical_id,
-            &task.id,
-            execution_id,
-            proposal_id,
-            question,
-        )?;
         return Ok(QuestionInsertOutcome::Linked(canonical_id));
     }
     let stuck_classification = if task.blocked_reason.is_some() || task.dispatch_failed_reason.is_some() {
@@ -2547,16 +2630,17 @@ pub(super) fn insert_question_with_liveness(
         "S8_operator_question".to_owned()
     };
     let question_id = next_id("oq");
+    let question_json = serde_json::to_string(question)?;
     conn.execute(
         "INSERT INTO operator_questions
-         (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         (id, work_item_id, execution_id, proposal_id, question_json, original_question_json, status, withdrawn_reason, created_at, stuck_classification)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9)",
         params![
             question_id,
             task.id,
             execution_id,
             proposal_id,
-            serde_json::to_string(question)?,
+            question_json,
             if parkable { "open" } else { "withdrawn" },
             if parkable { None } else { Some("task_not_parkable") },
             now_string(),
@@ -2566,7 +2650,7 @@ pub(super) fn insert_question_with_liveness(
     Ok(if parkable {
         QuestionInsertOutcome::Opened(question_id)
     } else {
-        QuestionInsertOutcome::NotParkable
+        QuestionInsertOutcome::NotParkable(Some(question_id))
     })
 }
 
@@ -2712,6 +2796,7 @@ impl WorkDb {
             }
             return Err(OperatorQuestionError::Conflict {
                 state: match question.status {
+                    OperatorQuestionStatus::PendingGatekeeper => "pending_gatekeeper",
                     OperatorQuestionStatus::Answered => "answered",
                     OperatorQuestionStatus::Dismissed => "dismissed",
                     _ => "withdrawn",
@@ -2745,11 +2830,13 @@ impl WorkDb {
         if let OperatorAnswer::MultipleChoice { value } = &answer {
             super::finding_confirmation::record_answer(&tx, &question.question.id, value, &now)?;
         }
-        let canonical_proposal_id: String = tx.query_row(
-            "SELECT proposal_id FROM operator_questions WHERE id = ?1",
-            [&question.question.id],
-            |row| row.get(0),
-        )?;
+        let canonical_proposal_id: String = tx
+            .query_row(
+                "SELECT proposal_id FROM operator_questions WHERE id = ?1",
+                [&question.question.id],
+                |row| row.get::<_, Option<String>>(0),
+            )?
+            .unwrap_or_default();
         let mut pending = PendingEvents::new();
         // Only the owner's choice of a structured item-local disposition acts on
         // the item; non-owner answerers and `resume` options resume as normal,

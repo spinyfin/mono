@@ -21,7 +21,9 @@ use anyhow::{Context, Result, anyhow};
 use boss_pr_review_sources::SourcePacket;
 use boss_protocol::{ProposalKind, ProposalSubmissionError};
 
-use crate::work::{OrphanedGuideSubmission, SubmitWorkerProposalInput, SubmitWorkerProposalOutcome, WorkDb};
+use crate::work::{
+    OrphanedGuideSubmission, ProposalApplyFlags, SubmitWorkerProposalInput, SubmitWorkerProposalOutcome, WorkDb,
+};
 
 /// Validate a review-guide body for `execution_id` against its pinned
 /// workspace, returning the validated guide.
@@ -64,6 +66,23 @@ pub fn submit_worker_proposal_with_flags(
     input: SubmitWorkerProposalInput<'_>,
     pr_created_proposals_seam_enabled: bool,
 ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
+    submit_worker_proposal_with_apply_flags(
+        db,
+        input,
+        ProposalApplyFlags {
+            pr_created_proposals_seam: pr_created_proposals_seam_enabled,
+            background_coordinator: false,
+        },
+    )
+}
+
+/// Submit a worker proposal with full [`ProposalApplyFlags`] (including
+/// `background_coordinator`), validating a review guide's body first.
+pub fn submit_worker_proposal_with_apply_flags(
+    db: &WorkDb,
+    input: SubmitWorkerProposalInput<'_>,
+    flags: ProposalApplyFlags,
+) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
     let guide = (input.kind == ProposalKind::ReviewGuide).then(|| {
         db.load_review_guide_for_validation(input.execution_id, input.payload_json)
             .map(|guide| {
@@ -73,11 +92,11 @@ pub fn submit_worker_proposal_with_flags(
                 guide.validated(validation)
             })
     });
-    db.submit_worker_proposal_with_guide_and_liveness(
+    db.submit_worker_proposal_with_guide_liveness_and_flags(
         input,
         guide.as_ref(),
         &|pid| crate::durable_liveness::probe_recorded_pid(pid).is_alive(),
-        pr_created_proposals_seam_enabled,
+        flags,
     )
 }
 

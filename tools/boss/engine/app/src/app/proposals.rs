@@ -708,6 +708,7 @@ pub(super) async fn submit_for_caller(
     // unconditionally-hardened behaviour on the flag matters.
     let pr_created_proposals_seam_enabled = server_state.feature_flags.is_enabled("worker_proposals")
         && server_state.feature_flags.is_enabled("pr_created_proposals_seam");
+    let background_coordinator_enabled = server_state.feature_flags.is_enabled("background_coordinator");
     // A progression verb mutates the taxonomy, so it never takes the generic
     // auto-apply route: it is scope-checked and applied in its own transaction,
     // and only a live progression run may submit one (a worker's identical
@@ -715,10 +716,13 @@ pub(super) async fn submit_for_caller(
     let outcome = if kind.is_progression_verb() {
         work_db.submit_progression_verb(submission, server_state.pr_state_checker.as_ref())
     } else {
-        boss_engine_runtime::review_guide_validation::submit_worker_proposal_with_flags(
+        boss_engine_runtime::review_guide_validation::submit_worker_proposal_with_apply_flags(
             work_db,
             submission,
-            pr_created_proposals_seam_enabled,
+            boss_work_db::ProposalApplyFlags {
+                pr_created_proposals_seam: pr_created_proposals_seam_enabled,
+                background_coordinator: background_coordinator_enabled,
+            },
         )
     };
 

@@ -949,9 +949,11 @@ mod execution_retention;
 mod executions_runs;
 mod family_outcomes;
 mod feedback_target;
+pub mod gatekeeper;
 mod github_api_usage_db;
 mod github_merge_intents;
 mod merge_conflict_merging;
+mod schema_gatekeeper;
 pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
 mod merge_intent;
 mod merge_intent_audit;
@@ -1323,6 +1325,11 @@ pub struct PrPollStateOutcome {
     /// from the probe, or a preserved lane reads as a change on every poll.
     pub merge_queue_state: Option<String>,
 }
+pub use gatekeeper::{
+    GATEKEEPER_EVALUATION_DEADLINE_SECS, GATEKEEPER_QUEUED_DEADLINE_SECS, GatekeeperIngressOutcome,
+    GatekeeperPromotionSummary, GatekeeperStartupReconciliation, MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS,
+    MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR, MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION,
+};
 pub use pr_flow::QueuedMergeQueueMember;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -1339,6 +1346,7 @@ pub use pr_state::StaticPrStateChecker;
 pub use pr_state::bounded_base_verdict;
 pub use pr_state::classify_pr_merge_state;
 pub use preserved_cleanup::{CLOSED_CHAIN_RETENTION_SECS, PreservedCleanup, PreservedCleanupReason};
+pub use proposals::ProposalApplyFlags;
 pub use proposals::SubmitWorkerProposalInput;
 pub use proposals::SubmitWorkerProposalOutcome;
 pub use review_verdicts::{

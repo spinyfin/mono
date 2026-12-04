@@ -802,12 +802,15 @@ impl WorkerCompletionHandler {
              explanation is recorded on the task. This attempt will not be retried automatically.",
             execution.id
         );
+        let route_bare_blocked_to_gatekeeper =
+            question.is_none() && self.feature_flags.is_enabled("background_coordinator");
         if !self
-            .finalize_worker_failure_or_question(
+            .finalize_worker_failure_or_question_with_gatekeeper(
                 execution,
                 &detail,
                 question.as_ref(),
                 WorkerFailureBasis::DeclaredBlocked,
+                route_bare_blocked_to_gatekeeper,
             )
             .await
         {

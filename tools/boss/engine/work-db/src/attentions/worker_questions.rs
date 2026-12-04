@@ -150,7 +150,7 @@ pub(super) fn stored_question(conn: &Connection, group: &AttentionGroup) -> Resu
     };
     conn.query_row(
         &format!(
-            "{} WHERE execution_id = ?1",
+            "{} WHERE execution_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
             super::super::pr_flow::OPERATOR_QUESTION_RECORD_SELECT
         ),
         [execution_id],
