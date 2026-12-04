@@ -147,36 +147,36 @@ async fn incomplete_or_invalid_model_output_needs_review() {
     ));
     assert_eq!(
         parse_decision(
-            Reply {
+            &Reply {
                 decision: Verdict::Equivalent,
                 summary: String::new(),
                 files: vec!["src/feature.rs".into()],
             },
             &comparison,
         ),
-        Decision::NeedsReview("Repair review did not give a one-line explanation.".into())
+        Err("Repair review did not give a one-line explanation.".into())
     );
     assert_eq!(
         parse_decision(
-            Reply {
+            &Reply {
                 decision: Verdict::Equivalent,
                 summary: "Safe".into(),
                 files: vec![],
             },
             &comparison,
         ),
-        Decision::NeedsReview("Repair review did not identify the affected files.".into())
+        Err("Repair review did not identify the affected files.".into())
     );
     assert_eq!(
         parse_decision(
-            Reply {
+            &Reply {
                 decision: Verdict::Equivalent,
                 summary: "Safe".into(),
                 files: vec!["unrelated.rs".into()],
             },
             &comparison,
         ),
-        Decision::NeedsReview("Repair review named a file outside the PR: unrelated.rs".into())
+        Err("Repair review named a file outside the PR: unrelated.rs".into())
     );
 }
 
@@ -406,7 +406,7 @@ async fn claude_errors_preserve_retryability_through_review_mapping() {
         } else {
             assert!(matches!(result, Ok(Decision::NeedsReview(_))));
         }
-        assert_eq!(model.prompts.lock().unwrap().len(), 1);
+        assert_eq!(model.prompts.lock().unwrap().len(), if transient { 1 } else { 3 });
     }
 }
 
