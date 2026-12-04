@@ -1,5 +1,5 @@
 load("@mono_crates//:defs.bzl", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/boss/engine/core:engine_binary.bzl", "ENGINE_BINARY_BAZEL_RUN_COMMAND")
 load("//tools/boss/engine/core:runtime.bzl", "TEST_ALIASES", "TEST_DEPS")
 
@@ -94,6 +94,7 @@ rust_test(
     },
     crate = ":app",
     data = [
+        ":socket_peer",
         "//tools/boss/bossctl",
         # Config loading requires an engine-owned cube, just like the engine.
         "//tools/cube",
@@ -101,6 +102,7 @@ rust_test(
     ],
     edition = "2024",
     env = {
+        "SOCKET_PEER_TEST_BINARY": "$(rootpath :socket_peer)",
         "BOSSCTL_TEST_BINARY": "$(rootpath //tools/boss/bossctl)",
         "BOSS_EVENT_BIN": "/opt/boss/bin/boss-event",
         "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
@@ -127,4 +129,12 @@ rust_test(
         normal = True,
         normal_dev = True,
     ),
+)
+
+rust_binary(
+    name = "socket_peer",
+    testonly = True,
+    srcs = ["tests/socket_peer.rs"],
+    edition = "2024",
+    deps = ["@mono_crates//:serde_json"],
 )

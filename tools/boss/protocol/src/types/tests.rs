@@ -683,6 +683,12 @@ fn status_actor_is_engine_cascade_true_only_for_engine() {
     assert!(!StatusActor::Boss.is_engine_cascade());
     assert!(!StatusActor::Boothby.is_engine_cascade());
     assert!(!StatusActor::Progression.is_engine_cascade());
+    assert!(!StatusActor::BgCoordinator.is_engine_cascade());
+    assert_eq!(StatusActor::BgCoordinator.as_str(), "bg_coordinator");
+    assert_eq!(
+        serde_json::to_string(&StatusActor::BgCoordinator).unwrap(),
+        "\"bg_coordinator\""
+    );
 }
 
 // ── short_id_label tests ─────────────────────────────────────────────────

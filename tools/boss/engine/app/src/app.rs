@@ -76,6 +76,7 @@ mod approval_prompt;
 pub(crate) mod attachments;
 mod attentions;
 mod automations;
+mod background_confinement;
 mod blocking_dialog;
 mod board_progress;
 mod broadcasts;
@@ -1053,6 +1054,9 @@ struct ServerState {
     /// includes this pid as an ancestor is treated as the Boss tier
     /// for RPC authorization.
     boss_pid: StdMutex<Option<libc::pid_t>>,
+    /// Engine-owned background session trust root; never supplied by an RPC.
+    #[builder(default)]
+    bg_coordinator_pid: StdMutex<Option<libc::pid_t>>,
     /// Run ids whose terminal-execution contradiction is currently being
     /// resolved (see
     /// [`crate::app::worker_events::converge_terminal_execution_contradiction`]).
@@ -2752,6 +2756,7 @@ async fn handle_frontend_connection(
         if let Some(denial) = server_state
             .worker_tier_denial(&peer_class, &request)
             .or(row_scope_denial)
+            .or_else(|| server_state.coordinator_denial(&peer_class, peer_pid, &request))
         {
             let handoff_authorization = match &request {
                 FrontendRequest::SetCoordinatorHandoff { authorization, .. } => Some(authorization.as_str()),

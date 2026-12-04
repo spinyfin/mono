@@ -725,3 +725,5 @@ async fn publish_output_citing_the_origin_pr_first_binds_the_pr_on_the_execution
         Some(SOURCE_CAPTURE_PR_URL)
     );
 }
+
+mod background_confinement;
