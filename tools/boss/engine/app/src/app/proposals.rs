@@ -768,13 +768,16 @@ pub(super) async fn submit_for_caller(
                 // Order the wait against the hook stream so the snapshot
                 // cannot use an earlier Stop to hide a current input prompt.
                 let declared_after_seq = Some(server_state.accepted_hook_seq.load(Ordering::SeqCst));
-                match server_state.wait_registry.declare_after(
-                    &caller.execution_id,
-                    payload.reason,
-                    payload.waiting_on,
-                    payload.duration_secs,
-                    now,
-                    declared_after_seq,
+                match server_state.wait_registry.declare_with(
+                    boss_engine_completion::wait_registry::DeclareWaitInput::builder()
+                        .execution_id(&caller.execution_id)
+                        .reason(payload.reason)
+                        .maybe_waiting_on(payload.waiting_on)
+                        .duration_secs(payload.duration_secs)
+                        .now_epoch_secs(now)
+                        .maybe_declared_after_seq(declared_after_seq)
+                        .proposal_id(&proposal.id)
+                        .build(),
                 ) {
                     Ok(record) => {
                         server_state.broadcast_live_worker_states().await;

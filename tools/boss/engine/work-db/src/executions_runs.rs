@@ -145,6 +145,30 @@ impl WorkDb {
     /// Errors when the execution is unknown or already terminal —
     /// callers shouldn't try to reap a row that's already done.
     pub fn mark_execution_orphaned(&self, execution_id: &str, reason: &str) -> Result<WorkExecution> {
+        self.mark_execution_orphaned_inner(execution_id, reason, None)
+    }
+
+    /// Transition a non-terminal execution to `orphaned` and atomically record
+    /// its unique `stale_reap` guardrail event in the same transaction.
+    ///
+    /// Fails without inserting a guardrail event when the execution is unknown
+    /// or already terminal, so repeated sweeps or races count at most once per
+    /// execution.
+    pub fn mark_execution_orphaned_with_stale_reap(
+        &self,
+        execution_id: &str,
+        reason: &str,
+        stale_reap: StaleReapGuardrailInput,
+    ) -> Result<WorkExecution> {
+        self.mark_execution_orphaned_inner(execution_id, reason, Some(stale_reap))
+    }
+
+    fn mark_execution_orphaned_inner(
+        &self,
+        execution_id: &str,
+        reason: &str,
+        stale_reap: Option<StaleReapGuardrailInput>,
+    ) -> Result<WorkExecution> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing = query_execution(&tx, execution_id).require("execution", execution_id)?;
@@ -225,6 +249,9 @@ impl WorkDb {
         )?;
         let mut pending = PendingEvents::new();
         stage_execution_terminal(&mut pending, &tx, execution_id, &updated.work_item_id)?;
+        if let Some(reap) = stale_reap.as_ref() {
+            crate::execution_guardrails::insert_stale_reap_event_in_tx(&tx, execution_id, reap)?;
+        }
         commit_and_publish(tx, pending, &self.event_bus)?;
         drop(conn);
         if existing.kind == ExecutionKind::PrReviewGuide

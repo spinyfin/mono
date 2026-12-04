@@ -125,6 +125,7 @@ pub(crate) fn stage_execution_terminal(
 ) -> Result<()> {
     if let Some(execution) = query_execution(conn, execution_id)? {
         crate::ci_repair_outcomes::record_terminal_execution(conn, &execution)?;
+        crate::execution_guardrails::settle_active_waits_for_terminal_execution(conn, &execution)?;
     }
     let host_id: Option<String> = conn
         .query_row(

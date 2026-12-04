@@ -548,11 +548,29 @@ pub const DEFAULT_AUTO_REAP_THRESHOLD_SECS: i64 = 7_200;
 /// workspace-sharing catastrophe; reaping first closes that gap (same
 /// requirement as the `bossctl agents stop` leak in #1006; this is
 /// another retire path that skipped teardown).
+/// Outcome of physical teardown after a stale-reap transition.
+///
+/// Reported separately from the execution's `stale_reap` guardrail event so
+/// cleanup failures or retries never inflate stale-reap counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaleReapCleanupOutcome {
+    Cleaned,
+    Failed { detail: String },
+}
+
 #[async_trait::async_trait]
 pub trait StaleWorkerReaper: Send + Sync {
     /// Kill the worker process tree for `execution_id` and release its
     /// pane/slot. Idempotent: a worker already gone is a no-op.
     async fn reap_worker(&self, execution_id: &str);
+
+    /// Like [`Self::reap_worker`], returning whether physical teardown was
+    /// confirmed so callers can report physical cleanup failure separately
+    /// from the stale-reap transition itself.
+    async fn reap_worker_with_outcome(&self, execution_id: &str) -> StaleReapCleanupOutcome {
+        self.reap_worker(execution_id).await;
+        StaleReapCleanupOutcome::Cleaned
+    }
 }
 
 /// Counts from one pass of the sweep; logged at `info` when a reap
@@ -1518,13 +1536,23 @@ async fn execute_auto_reap(
         "stale-worker sweep: two-hour token-verified auto-reap firing",
     );
 
-    // 1. Orphan + audit.
+    // 1. Orphan + stale-reap guardrail event (atomic) + audit.
     let reason = format!(
         "stale-worker-auto-reap: tmux session {session_name} confirmed live and idle for more than \
          {auto_reap_threshold_secs}s (last driver event: {progress_at}); worker force-reaped after a \
          token-verified recheck"
     );
-    if let Err(err) = work_db.mark_execution_orphaned(execution_id, &reason) {
+    let reap_guardrail = crate::work::StaleReapGuardrailInput::builder()
+        .reap_path(crate::work::StaleReapPath::TmuxAutoReap)
+        .occurred_at(now_epoch_secs)
+        .observed_at(now_epoch_secs)
+        .threshold_secs(auto_reap_threshold_secs)
+        .last_progress_at(progress_at)
+        .session_name(session_name)
+        .slot_id(state.slot_id)
+        .detail(&reason)
+        .build();
+    if let Err(err) = work_db.mark_execution_orphaned_with_stale_reap(execution_id, &reason, reap_guardrail) {
         tracing::warn!(
             execution_id,
             ?err,
@@ -1565,7 +1593,16 @@ async fn execute_auto_reap(
     //    live identity — including the spawn token, checked as part of the
     //    tmux probe's own dead/alive classification — immediately before
     //    this call.
-    reaper.reap_worker(execution_id).await;
+    if let StaleReapCleanupOutcome::Failed { detail } = reaper.reap_worker_with_outcome(execution_id).await {
+        record_stale_reap_cleanup_failure(
+            work_db,
+            execution_id,
+            crate::work::StaleReapPath::TmuxAutoReap,
+            crate::work::StaleReapCleanupStage::PaneTeardown,
+            now_epoch_secs,
+            detail,
+        );
+    }
 
     // 5. Release engine bookkeeping immediately after pane teardown. The
     // reaper normally does this itself; this guarded shared cleanup covers
@@ -1575,7 +1612,7 @@ async fn execute_auto_reap(
     // 6. Lease release comes last: it is a remote RPC and must not leave an
     // await between the pane reaper's release and this guarded cleanup.
     if let Some(lease_id) = execution.cube_lease_id.as_deref() {
-        crate::workspace_lease_release::release_lease_after_inferred_death(
+        let lease_outcome = crate::workspace_lease_release::release_lease_after_inferred_death(
             work_db,
             execution,
             crate::workspace_lease_release::PaneStatus::Gone,
@@ -1584,6 +1621,30 @@ async fn execute_auto_reap(
             cube_client.force_release_lease(lease_id, Some("stale-worker auto-reap: two-hour idle tmux worker")),
         )
         .await;
+        match lease_outcome {
+            crate::workspace_lease_release::LeaseReleaseOutcome::Released
+            | crate::workspace_lease_release::LeaseReleaseOutcome::NoLease => {}
+            crate::workspace_lease_release::LeaseReleaseOutcome::Kept { reason } => {
+                record_stale_reap_cleanup_failure(
+                    work_db,
+                    execution_id,
+                    crate::work::StaleReapPath::TmuxAutoReap,
+                    crate::work::StaleReapCleanupStage::LeaseRelease,
+                    now_epoch_secs,
+                    format!("lease kept: {reason:?}"),
+                );
+            }
+            crate::workspace_lease_release::LeaseReleaseOutcome::CubeFailed { error } => {
+                record_stale_reap_cleanup_failure(
+                    work_db,
+                    execution_id,
+                    crate::work::StaleReapPath::TmuxAutoReap,
+                    crate::work::StaleReapCleanupStage::LeaseRelease,
+                    now_epoch_secs,
+                    format!("cube release failed: {error}"),
+                );
+            }
+        }
     }
 
     dispatch_events
@@ -1720,12 +1781,22 @@ async fn run_cadence_fallback(
         "stale-worker sweep: worker alive but no progress past threshold; reaping execution and releasing slot",
     );
 
-    // Mark the execution orphaned so the DB reflects the wedge and
+    // Mark the execution orphaned (atomically recording the stale-reap
+    // guardrail event) so the DB reflects the wedge and
     // `bossctl agents transcript <exec-id>` still works.
     let reason = format!(
         "stale-worker-reconcile: no hook event since {last_event_at} (> {stale_threshold_secs}s) while working with no tool in flight; worker presumed wedged on a backgrounded/idle wait"
     );
-    if let Err(err) = work_db.mark_execution_orphaned(execution_id, &reason) {
+    let reap_guardrail = crate::work::StaleReapGuardrailInput::builder()
+        .reap_path(crate::work::StaleReapPath::CadenceFallback)
+        .occurred_at(now_epoch_secs)
+        .observed_at(now_epoch_secs)
+        .threshold_secs(effective_threshold_secs)
+        .last_progress_at(last_event_at)
+        .slot_id(state.slot_id)
+        .detail(&reason)
+        .build();
+    if let Err(err) = work_db.mark_execution_orphaned_with_stale_reap(execution_id, &reason, reap_guardrail) {
         tracing::warn!(
             execution_id,
             ?err,
@@ -1784,7 +1855,16 @@ async fn run_cadence_fallback(
     // This must precede any lease release; a lease freed while the
     // process lives is what turned the false cancel into a
     // workspace-sharing catastrophe.
-    reaper.reap_worker(execution_id).await;
+    if let StaleReapCleanupOutcome::Failed { detail } = reaper.reap_worker_with_outcome(execution_id).await {
+        record_stale_reap_cleanup_failure(
+            work_db,
+            execution_id,
+            crate::work::StaleReapPath::CadenceFallback,
+            crate::work::StaleReapCleanupStage::PaneTeardown,
+            now_epoch_secs,
+            detail,
+        );
+    }
 
     // Release the worker pool slot so the orphan sweep detects the
     // chore and creates a fresh ready execution for redispatch.
@@ -1815,6 +1895,36 @@ async fn run_cadence_fallback(
 
     outcome.reaped += 1;
 }
+
+fn record_stale_reap_cleanup_failure(
+    work_db: &WorkDb,
+    execution_id: &str,
+    reap_path: crate::work::StaleReapPath,
+    stage: crate::work::StaleReapCleanupStage,
+    observed_at: i64,
+    detail: String,
+) {
+    let input = crate::work::StaleReapCleanupFailureInput::builder()
+        .execution_id(execution_id)
+        .reap_path(reap_path)
+        .stage(stage)
+        .observed_at(observed_at)
+        .detail(detail)
+        .build();
+    if let Err(err) = work_db.record_stale_reap_cleanup_failure(input) {
+        tracing::warn!(
+            execution_id,
+            %reap_path,
+            %stage,
+            ?err,
+            "stale-worker sweep: failed to persist physical cleanup failure guardrail event",
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "stale_worker_sweep_guardrail_tests.rs"]
+mod guardrail_tests;
 
 #[cfg(test)]
 #[path = "stale_worker_sweep_tests.rs"]

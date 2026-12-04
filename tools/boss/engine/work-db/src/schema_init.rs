@@ -525,6 +525,46 @@ mod tests {
             "expected pr_review_verdicts_since metadata stamp in the baseline"
         );
 
+        let guardrail_tables_exist: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN ('execution_declared_waits', 'execution_guardrail_events')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            guardrail_tables_exist, 2,
+            "expected execution_declared_waits and execution_guardrail_events tables on fresh DB"
+        );
+
+        let guardrail_since_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
+                rusqlite::params![super::super::execution_guardrails::EXECUTION_GUARDRAILS_SINCE_METADATA_KEY],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            guardrail_since_exists,
+            "expected execution_guardrails_since metadata stamp on fresh DB"
+        );
+
+        let guardrail_one_active_idx: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sqlite_master
+                     WHERE type = 'index' AND name = 'execution_declared_waits_one_active_per_exec_idx'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            guardrail_one_active_idx,
+            "expected partial unique index enforcing at most one active wait per execution"
+        );
+
         let run_cost_columns: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('work_runs')
@@ -1469,6 +1509,10 @@ mod floor_tests {
         steps.push((
             super::super::review_batch_quota::MIGRATION_ID,
             Box::new(|c| super::super::review_batch_quota::migrate(c).unwrap()),
+        ));
+        steps.push((
+            super::super::execution_guardrails::MIGRATION_ID,
+            Box::new(|c| super::super::execution_guardrails::migrate(c).unwrap()),
         ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {

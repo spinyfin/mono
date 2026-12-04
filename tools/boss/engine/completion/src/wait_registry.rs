@@ -16,16 +16,34 @@
 //! command renews the active wait and charges the new duration against the
 //! total, so overlapping renewals cannot run forever.
 //!
-//! State is in-memory only, mirroring [`crate::hold_registry::HoldRegistry`]
+//! In-memory nudge-hold state mirrors [`crate::hold_registry::HoldRegistry`]
 //! and [`crate::nudge_breaker::NudgeBreaker`]: an engine restart clears every
-//! wait, which is the safe direction — nudges resume rather than silently
-//! protecting a run whose worker is no longer around to renew. The
-//! `worker_proposals` row remains the durable audit of each declaration.
+//! live nudge hold, which is the safe direction — nudges resume rather than
+//! silently protecting a run whose worker is no longer around to renew. When a
+//! [`boss_work_db::WorkDb`] is attached via [`WaitRegistry::with_work_db`],
+//! each wait also receives a durable identity and monotonic per-execution
+//! generation in `execution_declared_waits`, and actual expirations (without
+//! earlier cancellation or superseding renewal) persist idempotent
+//! `wait_expired` events in `execution_guardrail_events`.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use boss_protocol::{WAIT_MAX_DURATION_SECS, WAIT_MAX_TOTAL_SECS_PER_EXECUTION};
+use boss_work_db::{DeclareDurableWaitInput, WorkDb};
+
+/// Parameters for [`WaitRegistry::declare_with`].
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
+pub struct DeclareWaitInput {
+    pub execution_id: String,
+    pub reason: String,
+    pub waiting_on: Option<String>,
+    pub duration_secs: u64,
+    pub now_epoch_secs: i64,
+    pub declared_after_seq: Option<u64>,
+    pub proposal_id: Option<String>,
+}
 
 /// One execution's currently granted wait, plus the cumulative budget it
 /// has already consumed.
@@ -42,6 +60,11 @@ pub struct WaitRecord {
     /// Newest accepted hook sequence when declared, used to project a stopped
     /// worker as waiting on its job while keeping mid-turn prompts visible.
     pub declared_after_seq: Option<u64>,
+    /// Durable `execution_declared_waits.id` when backed by `WorkDb`.
+    pub wait_id: Option<String>,
+    /// Monotonic per-execution wait generation.
+    #[builder(default)]
+    pub generation: u64,
 }
 
 /// Why [`WaitRegistry::declare`] refused a wait.
@@ -88,22 +111,44 @@ struct WaitState {
     active: Option<WaitRecord>,
     total_granted_secs: u64,
     expiry_logged: bool,
+    expiry_persisted: bool,
     /// Incremented on each accepted declaration so park/resume bookkeeping
     /// can tell a later wait from the one a slot already parked on.
     generation: u64,
 }
 
-/// In-memory `execution_id -> WaitState` registry. Thread-safe; cheap to
-/// clone-share behind an `Arc`.
-#[derive(Debug, Default)]
+/// In-memory `execution_id -> WaitState` registry with optional durable
+/// guardrail persistence in [`WorkDb`]. Thread-safe; cheap to clone-share
+/// behind an `Arc`.
+#[derive(Default)]
 pub struct WaitRegistry {
     inner: Mutex<HashMap<String, WaitState>>,
-    submit_locks: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    submit_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    work_db: Option<Arc<WorkDb>>,
+}
+
+impl std::fmt::Debug for WaitRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaitRegistry")
+            .field("durable", &self.work_db.is_some())
+            .finish()
+    }
 }
 
 impl WaitRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a wait registry backed by `work_db` so wait declarations,
+    /// renewals, cancellations and expirations persist durable guardrail
+    /// evidence while keeping restart nudge-hold semantics unchanged.
+    pub fn with_work_db(work_db: Arc<WorkDb>) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            submit_locks: Mutex::new(HashMap::new()),
+            work_db: Some(work_db),
+        }
     }
 
     /// Per-execution async lock that serialises the whole wait submission
@@ -176,11 +221,62 @@ impl WaitRegistry {
         now_epoch_secs: i64,
         declared_after_seq: Option<u64>,
     ) -> Result<WaitRecord, WaitDeclareError> {
+        self.declare_with(
+            DeclareWaitInput::builder()
+                .execution_id(execution_id)
+                .reason(reason)
+                .maybe_waiting_on(waiting_on)
+                .duration_secs(duration_secs)
+                .now_epoch_secs(now_epoch_secs)
+                .maybe_declared_after_seq(declared_after_seq)
+                .build(),
+        )
+    }
+
+    /// Grant (or renew) a wait using a structured [`DeclareWaitInput`],
+    /// optionally linking its originating proposal id and persisting durable
+    /// lifecycle state when backed by [`WorkDb`].
+    pub fn declare_with(&self, input: DeclareWaitInput) -> Result<WaitRecord, WaitDeclareError> {
+        let DeclareWaitInput {
+            execution_id,
+            reason,
+            waiting_on,
+            duration_secs,
+            now_epoch_secs,
+            declared_after_seq,
+            proposal_id,
+        } = input;
         let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
-        let state = guard.entry(execution_id.to_owned()).or_default();
+        let state = guard.entry(execution_id.clone()).or_default();
         Self::validate(duration_secs, state.total_granted_secs)?;
 
         let expires_at_epoch = now_epoch_secs.saturating_add(duration_secs as i64);
+        let (wait_id, generation) = if let Some(work_db) = &self.work_db {
+            let durable_input = DeclareDurableWaitInput::builder()
+                .execution_id(&execution_id)
+                .maybe_proposal_id(proposal_id.as_deref())
+                .reason(&reason)
+                .maybe_waiting_on(waiting_on.as_deref())
+                .declared_at_epoch(now_epoch_secs)
+                .expires_at_epoch(expires_at_epoch)
+                .granted_secs(duration_secs)
+                .maybe_declared_after_seq(declared_after_seq)
+                .build();
+            match work_db.record_declared_wait(durable_input) {
+                Ok(recorded) => (Some(recorded.wait_id), recorded.generation),
+                Err(err) => {
+                    tracing::warn!(
+                        execution_id = %execution_id,
+                        ?err,
+                        "failed to persist durable wait declaration; tracking in memory only"
+                    );
+                    (None, state.generation.saturating_add(1))
+                }
+            }
+        } else {
+            (None, state.generation.saturating_add(1))
+        };
+
         let record = WaitRecord::builder()
             .reason(reason)
             .maybe_waiting_on(waiting_on)
@@ -188,13 +284,18 @@ impl WaitRegistry {
             .expires_at_epoch(expires_at_epoch)
             .granted_secs(duration_secs)
             .maybe_declared_after_seq(declared_after_seq)
+            .maybe_wait_id(wait_id)
+            .generation(generation)
             .build();
         state.total_granted_secs = state.total_granted_secs.saturating_add(duration_secs);
-        state.generation = state.generation.saturating_add(1);
+        state.generation = generation;
         state.active = Some(record.clone());
         state.expiry_logged = false;
+        state.expiry_persisted = false;
         tracing::info!(
-            execution_id,
+            execution_id = %execution_id,
+            wait_id = record.wait_id.as_deref().unwrap_or("(in-memory)"),
+            generation,
             reason = %record.reason,
             waiting_on = record.waiting_on.as_deref().unwrap_or("(none)"),
             duration_secs,
@@ -205,24 +306,55 @@ impl WaitRegistry {
         Ok(record)
     }
 
-    /// The unexpired wait for `execution_id`, if any. Logs expiry once the
-    /// first time a previously-active wait is observed past its deadline.
+    /// The unexpired wait for `execution_id`, if any. Logs expiry and persists
+    /// the idempotent `wait_expired` guardrail event once the first time a
+    /// previously-active wait is observed past its deadline.
     pub fn active(&self, execution_id: &str, now_epoch_secs: i64) -> Option<WaitRecord> {
-        let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
-        let state = guard.get_mut(execution_id)?;
-        let record = state.active.as_ref()?;
-        if record.expires_at_epoch > now_epoch_secs {
-            return Some(record.clone());
-        }
-        if !state.expiry_logged {
-            tracing::info!(
-                execution_id,
-                reason = %record.reason,
-                expires_at_epoch = record.expires_at_epoch,
-                total_granted_secs = state.total_granted_secs,
-                "worker wait expired — produce-a-PR nudge ladder resumes"
-            );
-            state.expiry_logged = true;
+        let pending_expiry = {
+            let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
+            let state = guard.get_mut(execution_id)?;
+            let record = state.active.as_ref()?;
+            if record.expires_at_epoch > now_epoch_secs {
+                return Some(record.clone());
+            }
+            if !state.expiry_logged {
+                tracing::info!(
+                    execution_id,
+                    wait_id = record.wait_id.as_deref().unwrap_or("(in-memory)"),
+                    generation = state.generation,
+                    reason = %record.reason,
+                    expires_at_epoch = record.expires_at_epoch,
+                    total_granted_secs = state.total_granted_secs,
+                    "worker wait expired — produce-a-PR nudge ladder resumes"
+                );
+                state.expiry_logged = true;
+            }
+            if !state.expiry_persisted {
+                record.wait_id.clone().map(|wait_id| (wait_id, state.generation))
+            } else {
+                None
+            }
+        };
+        if let (Some(work_db), Some((wait_id, generation))) = (&self.work_db, pending_expiry) {
+            match work_db.record_wait_expired_by_id(&wait_id, now_epoch_secs) {
+                Ok(_) => {
+                    let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
+                    if let Some(state) = guard.get_mut(execution_id)
+                        && state.generation == generation
+                    {
+                        state.expiry_persisted = true;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        execution_id,
+                        wait_id,
+                        generation,
+                        ?err,
+                        "failed to persist wait expiry guardrail event; reconciliation will retry"
+                    );
+                }
+            }
         }
         None
     }
@@ -260,7 +392,19 @@ impl WaitRegistry {
 
     /// Drop all wait state for `execution_id`. Called when the execution
     /// ends so a later occupant of the same map slot cannot inherit budget.
+    /// When backed by [`WorkDb`], also settles any durable active wait at the
+    /// current wall-clock time (cancelling unexpired waits or recording
+    /// already-overdue expiry).
     pub fn forget(&self, execution_id: &str) {
+        self.forget_at(
+            execution_id,
+            boss_engine_utils::epoch_time::now_epoch_secs(),
+            "wait_forgotten",
+        );
+    }
+
+    /// [`Self::forget`] with an explicit timestamp and cancellation reason.
+    pub fn forget_at(&self, execution_id: &str, now_epoch_secs: i64, reason: &str) {
         self.inner
             .lock()
             .expect("WaitRegistry mutex poisoned")
@@ -269,6 +413,11 @@ impl WaitRegistry {
             .lock()
             .expect("WaitRegistry mutex poisoned")
             .remove(execution_id);
+        if let Some(work_db) = &self.work_db
+            && let Err(err) = work_db.settle_active_waits_for_execution(execution_id, now_epoch_secs, reason)
+        {
+            tracing::warn!(execution_id, reason, ?err, "failed to settle durable wait on forget");
+        }
     }
 }
 
@@ -454,5 +603,115 @@ mod tests {
         assert!(registry.active("exec_a", 60).is_none());
         assert!(registry.lapsed("exec_a", 60));
         assert_eq!(registry.total_granted_secs("exec_a"), 60);
+    }
+
+    fn seed_db_execution() -> (tempfile::TempDir, Arc<WorkDb>, String) {
+        let (dir, db) = boss_work_db::test_support::open_db();
+        let product = boss_work_db::test_support::create_test_product(&db);
+        let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id, "wait chore");
+        let exec = boss_work_db::test_support::create_ready_chore_execution(&db, &task.id);
+        db.start_execution_run(&exec.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+            .unwrap();
+        (dir, Arc::new(db), exec.id)
+    }
+
+    #[test]
+    fn durable_wait_repeated_polls_persist_single_expiry_with_deadline_and_observation() {
+        let (_dir, db, exec_id) = seed_db_execution();
+        let registry = WaitRegistry::with_work_db(db.clone());
+        let record = registry
+            .declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id(&exec_id)
+                    .reason("bazel build")
+                    .waiting_on("task-1")
+                    .duration_secs(60)
+                    .now_epoch_secs(1_000)
+                    .proposal_id("prop_wait_1")
+                    .build(),
+            )
+            .unwrap();
+        assert_eq!(record.generation, 1);
+        let wait_id = record.wait_id.clone().expect("durable wait_id");
+
+        // Repeated polls before expiry produce zero events.
+        for t in [1_000, 1_030, 1_059] {
+            assert!(registry.active(&exec_id, t).is_some());
+        }
+        assert!(db.list_execution_guardrail_events(&exec_id).unwrap().is_empty());
+
+        // Repeated polls after expiry persist exactly one event at the first observation time.
+        assert!(registry.active(&exec_id, 1_085).is_none());
+        assert!(registry.active(&exec_id, 1_090).is_none());
+        assert!(registry.active(&exec_id, 1_120).is_none());
+
+        let events = db.list_execution_guardrail_events(&exec_id).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].event_kind,
+            boss_work_db::ExecutionGuardrailEventKind::WaitExpired
+        );
+        assert_eq!(events[0].wait_id.as_deref(), Some(wait_id.as_str()));
+        assert_eq!(events[0].wait_generation, Some(1));
+        assert_eq!(events[0].occurred_at, 1_060);
+        assert_eq!(events[0].observed_at, 1_085);
+    }
+
+    #[test]
+    fn durable_wait_renewal_before_deadline_prevents_expiry_while_forget_before_deadline_cancels() {
+        let (_dir, db, exec_id) = seed_db_execution();
+        let registry = WaitRegistry::with_work_db(db.clone());
+        let g1 = registry.declare(&exec_id, "step 1".into(), None, 60, 1_000).unwrap();
+        assert_eq!(g1.generation, 1);
+
+        // Renew before gen 1 expires.
+        let g2 = registry.declare(&exec_id, "step 2".into(), None, 120, 1_040).unwrap();
+        assert_eq!(g2.generation, 2);
+        assert!(registry.active(&exec_id, 1_070).is_some());
+        assert!(db.list_execution_guardrail_events(&exec_id).unwrap().is_empty());
+
+        // Cancel before gen 2 expires.
+        registry.forget_at(&exec_id, 1_100, "completed");
+        assert!(registry.active(&exec_id, 1_200).is_none());
+        assert_eq!(
+            db.reconcile_durable_waits(2_000).unwrap(),
+            boss_work_db::GuardrailWaitReconcileOutcome::default()
+        );
+        assert!(db.list_execution_guardrail_events(&exec_id).unwrap().is_empty());
+
+        let waits = db.list_durable_waits_for_execution(&exec_id).unwrap();
+        assert_eq!(waits.len(), 2);
+        assert_eq!(waits[0].state, boss_work_db::DurableWaitState::Renewed);
+        assert_eq!(waits[0].superseded_by_generation, Some(2));
+        assert_eq!(waits[1].state, boss_work_db::DurableWaitState::Cancelled);
+    }
+
+    #[test]
+    fn durable_wait_generations_remain_monotonic_across_restart() {
+        let (_dir, db, exec_id) = seed_db_execution();
+        let before_restart = WaitRegistry::with_work_db(db.clone());
+        let g1 = before_restart
+            .declare(&exec_id, "before restart".into(), None, 120, 1_000)
+            .unwrap();
+        assert_eq!(g1.generation, 1);
+        drop(before_restart);
+
+        // Fresh registry models an engine restart: in-memory hold is cleared,
+        // while a new declaration continues monotonic generation numbering and
+        // supersedes gen 1 cleanly.
+        let after_restart = WaitRegistry::with_work_db(db.clone());
+        assert!(after_restart.active(&exec_id, 1_050).is_none());
+        let g2 = after_restart
+            .declare(&exec_id, "after restart".into(), None, 60, 1_050)
+            .unwrap();
+        assert_eq!(g2.generation, 2);
+        assert_ne!(g2.wait_id, g1.wait_id);
+
+        assert!(after_restart.active(&exec_id, 1_120).is_none());
+        let events = db.list_execution_guardrail_events(&exec_id).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].wait_generation, Some(2));
+        assert_eq!(events[0].occurred_at, 1_110);
+        assert_eq!(events[0].observed_at, 1_120);
     }
 }
