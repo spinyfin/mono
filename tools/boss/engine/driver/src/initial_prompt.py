@@ -485,6 +485,63 @@ def _reply_prefix(buffer):
     return not body or all(byte in allowed for byte in body)
 
 
+_INITIALIZED_TAIL = "}, toolPermission="
+
+
+def parse_initialized(text):
+    """Parse `permissions=&{Allow:[..] Deny:[..] Ask:[..] K:v...}, toolPermission=P`."""
+    head = "permissions=&{Allow:["
+    if not text.startswith(head) or _INITIALIZED_TAIL not in text:
+        raise ValueError("unrecognised settings-initialized shape")
+    rest = text[len(head):]
+    allow, sep, rest = rest.partition("] Deny:[")
+    deny, sep2, rest = rest.partition("] Ask:[")
+    if not sep or not sep2:
+        raise ValueError("unrecognised settings-initialized shape")
+    body, _, tool = rest.rpartition(_INITIALIZED_TAIL)
+    close = body.rfind("]")
+    if close < 0:
+        raise ValueError("unrecognised settings-initialized shape")
+    extras = []
+    for field in body[close + 1:].split():
+        name, colon, value = field.partition(":")
+        if not colon:
+            raise ValueError("unrecognised settings-initialized shape")
+        extras.append((name, value))
+    return allow, deny, body[:close], extras, tool.rstrip()
+
+
+def initialized_mismatch(expected_text, line, tolerated=()):
+    """Return why `line` differs from the rendered posture, or None if it matches.
+
+    Allow, Deny, Ask and the toolPermission preset must equal the rendered ones
+    exactly; only `(name, value)` pairs in `tolerated` (supplied by Rust in
+    `settings-log-check.json`) may appear beyond them.
+    """
+    marker = "CLI settings initialized: "
+    _, found, text = line.partition(marker)
+    if not found:
+        return "no settings text after the marker"
+    try:
+        expected = parse_initialized(expected_text)
+        allow, deny, ask, extras, tool = parse_initialized(text.strip())
+    except ValueError as error:
+        return str(error)
+    for label, want, got in (("Allow", expected[0], allow), ("Deny", expected[1], deny),
+                             ("Ask", expected[2], ask), ("toolPermission", expected[4], tool)):
+        if want != got:
+            return f"{label} differs: expected [{want}], observed [{got}]"
+    tolerated_set = frozenset(tolerated)
+    seen = set()
+    for name, value in extras:
+        if name in seen:
+            return f"unexpected repeated permissions field {name}"
+        seen.add(name)
+        if (name, value) not in tolerated_set:
+            return f"unexpected permissions field {name}:{value}"
+    return None
+
+
 SETTINGS_LOG_POLL = 0.25
 SETTINGS_SETTLE = 2
 
@@ -500,6 +557,9 @@ class SettingsLogWatcher:
         check = json.loads(Path(check_path).read_text())
         self.log_path = Path(check["log_path"])
         self.expected = check["expected"]
+        self.tolerated = frozenset(
+            (name, value) for name, value in check.get("tolerated_permission_fields", ())
+        )
         # Lines that must appear before admission, and lines that must never
         # appear. Optional: a check file without them gates on settings alone.
         self.authentication = check.get("authentication")
@@ -557,9 +617,10 @@ class SettingsLogWatcher:
         if terminated:
             self.pending = {text for text in self.pending if text not in line}
         if terminated and "CLI settings initialized" in line:
-            if self.expected not in line:
+            mismatch = initialized_mismatch(self.expected, line, self.tolerated)
+            if mismatch:
                 raise RuntimeError(
-                    f"agy initialized settings that differ from rendered posture: {line}"
+                    f"agy initialized settings that differ from rendered posture ({mismatch}): {line}"
                 )
             if not self.initialized:
                 self.initialized = True

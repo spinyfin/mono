@@ -682,6 +682,7 @@ pub fn write_session_settings(input: &PermissionInput) -> anyhow::Result<Permiss
         serde_json::to_string(&serde_json::json!({
             "log_path": super::home::log_file_for_run(&input.run_id)?,
             "expected": expected_initialized_fragment(&settings),
+            "tolerated_permission_fields": TOLERATED_PERMISSION_FIELDS,
             "require": [HOOKS_LOADED_LINE, super::credentials::AUTHENTICATED],
             "authentication": super::credentials::AUTHENTICATED,
             "forbid": [HOOKS_UNPARSEABLE_LINE, HOOKS_NONE_LOADED_LINE],
@@ -723,7 +724,9 @@ pub const HOOKS_UNPARSEABLE_LINE: &str = "failed to parse hooks.json";
 pub const HOOKS_NONE_LOADED_LINE: &str = "loaded 0 named hooks";
 
 /// The text the CLI logs after `CLI settings initialized: ` for `settings`,
-/// as Go formats the struct: space-separated slices, `Ask` empty.
+/// as Go formats the struct: space-separated slices, `Ask` empty. This is the
+/// shape the launcher's check file carries; the CLI's own line is compared to
+/// it structurally by [`check_initialized_line`], never as a substring.
 fn expected_initialized_fragment(settings: &SessionSettings) -> String {
     format!(
         "permissions=&{{Allow:[{}] Deny:[{}] Ask:[]}}, toolPermission={}",
@@ -731,6 +734,91 @@ fn expected_initialized_fragment(settings: &SessionSettings) -> String {
         settings.deny_rules().join(" "),
         settings.tool_permission
     )
+}
+
+/// Extra fields the CLI may print inside the permissions struct, with the only
+/// value each is known to be safe at.
+///
+/// `V2Migrated` (CLI 1.5.23 and later) is the permission-grants store's
+/// "legacy grants were migrated to the v2 format" marker: the binary carries
+/// it as `PermissionGrants.V2Migrated` / `GrantsV2Migrated`. It records
+/// storage-format bookkeeping, not a rule, and the CLI prints `false` while the
+/// effective Allow/Deny/Ask lists still equal the rendered ones. Any other
+/// value, or any other unknown field, is refused rather than ignored: a field
+/// we have not examined could change what the lists mean.
+pub(crate) const TOLERATED_PERMISSION_FIELDS: &[(&str, &str)] = &[("V2Migrated", "false")];
+
+/// The structured content of one `CLI settings initialized` line.
+#[derive(Debug, PartialEq, Eq)]
+struct InitializedPermissions<'a> {
+    allow: &'a str,
+    deny: &'a str,
+    ask: &'a str,
+    extras: Vec<(&'a str, &'a str)>,
+    tool_permission: &'a str,
+}
+
+/// Parse the text after `CLI settings initialized: ` as Go prints
+/// `permissions=&{Allow:[..] Deny:[..] Ask:[..] <Field>:<value>...}, toolPermission=<preset>`.
+fn parse_initialized(text: &str) -> anyhow::Result<InitializedPermissions<'_>> {
+    const TAIL: &str = "}, toolPermission=";
+    let malformed = || anyhow::anyhow!("unrecognised settings-initialized shape");
+    let rest = text.strip_prefix("permissions=&{Allow:[").ok_or_else(malformed)?;
+    let (allow, rest) = rest.split_once("] Deny:[").ok_or_else(malformed)?;
+    let (deny, rest) = rest.split_once("] Ask:[").ok_or_else(malformed)?;
+    let tail_at = rest.rfind(TAIL).ok_or_else(malformed)?;
+    let (body, tool_permission) = (&rest[..tail_at], &rest[tail_at + TAIL.len()..]);
+    let close = body.rfind(']').ok_or_else(malformed)?;
+    let (ask, fields) = (&body[..close], &body[close + 1..]);
+    let mut extras = Vec::new();
+    for field in fields.split_whitespace() {
+        extras.push(field.split_once(':').ok_or_else(malformed)?);
+    }
+    Ok(InitializedPermissions {
+        allow,
+        deny,
+        ask,
+        extras,
+        tool_permission: tool_permission.trim_end(),
+    })
+}
+
+/// Compare the CLI's initialised-settings text to the rendered posture: every
+/// Allow, Deny and Ask entry and the `toolPermission` preset exactly, plus only
+/// the [`TOLERATED_PERMISSION_FIELDS`] at their safe values.
+fn check_initialized_line(settings: &SessionSettings, text: &str) -> anyhow::Result<()> {
+    let observed = parse_initialized(text)?;
+    let allow = settings.allow_rules().join(" ");
+    let deny = settings.deny_rules().join(" ");
+    if observed.allow != allow {
+        bail!("Allow differs: expected `[{allow}]`, observed `[{}]`", observed.allow);
+    }
+    if observed.deny != deny {
+        bail!("Deny differs: expected `[{deny}]`, observed `[{}]`", observed.deny);
+    }
+    if !observed.ask.is_empty() {
+        bail!("Ask differs: expected `[]`, observed `[{}]`", observed.ask);
+    }
+    if observed.tool_permission != settings.tool_permission {
+        bail!(
+            "toolPermission differs: expected `{}`, observed `{}`",
+            settings.tool_permission,
+            observed.tool_permission
+        );
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for (name, value) in &observed.extras {
+        if seen.contains(name) {
+            bail!("unexpected repeated permissions field `{name}`");
+        }
+        seen.push(name);
+        if !TOLERATED_PERMISSION_FIELDS.contains(&(*name, *value)) {
+            bail!(
+                "unexpected permissions field `{name}:{value}`; refusing a field whose meaning has not been verified"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Check the `agy` log of a spawned run against the settings rendered for it.
@@ -773,13 +861,17 @@ pub fn verify_settings_log(rendered_settings: &str, log: &str) -> anyhow::Result
     let mut initialised = false;
     for line in log.lines().filter(|line| line.contains("CLI settings initialized")) {
         initialised = true;
-        if !line.contains(&expected) {
-            bail!(
-                "agy initialised settings that differ from the rendered posture; \
+        let differs = |reason: &dyn std::fmt::Display| {
+            anyhow::anyhow!(
+                "agy initialised settings that differ from the rendered posture ({reason}); \
                  expected `{expected}`, log line `{}`",
                 line.trim()
-            );
-        }
+            )
+        };
+        let (_, text) = line
+            .split_once("CLI settings initialized: ")
+            .ok_or_else(|| differs(&"no settings text after the marker"))?;
+        check_initialized_line(&settings, text).map_err(|reason| differs(&format!("{reason:#}")))?;
     }
     // This process must load the guard chain and authenticate independently
     // of the earlier probe; a shared-keychain refresh can race between them.

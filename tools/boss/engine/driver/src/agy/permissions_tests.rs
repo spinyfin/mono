@@ -668,6 +668,12 @@ fn write_permission_config_renders_settings_over_the_provisioned_trust_only_file
             "control dir must not be trusted: {kind:?} {trusted:?}"
         );
         assert_eq!(json["permissions"].get("allow").is_some(), is_deny_by_default(kind));
+        let log_check = read_json(&control_dir_for_run(&run_id).unwrap().join("settings-log-check.json"));
+        assert_eq!(
+            log_check["tolerated_permission_fields"],
+            serde_json::json!(TOLERATED_PERMISSION_FIELDS),
+            "settings-log-check.json must carry the Rust tolerated fields list: {kind:?}"
+        );
         // The file passes the same validation the post-spawn check applies.
         parse_rendered(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         // Idempotent.
@@ -928,6 +934,107 @@ fn log_check_fails_when_the_cli_initialised_a_different_posture() {
         init_line(&allow, &deny, "always-proceed")
     );
     assert!(verify_settings_log(&file, &log).is_err());
+}
+
+/// The same line with `extra` printed after `Ask`, as CLI 1.5.23 prints
+/// `V2Migrated:false`.
+fn init_line_with_extra(allow: &str, deny: &str, level: &str, extra: &str) -> String {
+    init_line(allow, deny, level).replace("Ask:[]}", &format!("Ask:[] {extra}}}"))
+}
+
+fn full_log(init: &str) -> String {
+    format!("{init}\n{HOOKS_LOADED_LINE}\nChainedAuth: authenticated via keyring\n")
+}
+
+#[test]
+fn log_check_accepts_both_the_old_and_the_1_5_23_line_shapes() {
+    for kind in ALL_KINDS {
+        let settings = rendered(kind);
+        let file = settings.to_json().unwrap();
+        let (allow, deny) = (settings.allow_rules().join(" "), settings.deny_rules().join(" "));
+        for init in [
+            init_line(&allow, &deny, "request-review"),
+            init_line_with_extra(&allow, &deny, "request-review", "V2Migrated:false"),
+        ] {
+            assert_eq!(
+                verify_settings_log(&file, &full_log(&init)).unwrap(),
+                SettingsLogCheck::ConsistentSoFar,
+                "{kind:?}: {init}"
+            );
+        }
+    }
+}
+
+#[test]
+fn log_check_still_fails_a_changed_posture_in_the_1_5_23_shape() {
+    let settings = rendered(WorkerKind::Standard);
+    let file = settings.to_json().unwrap();
+    let allow = settings.allow_rules().join(" ");
+    let mut dropped = settings.deny_rules().to_vec();
+    dropped.pop();
+    let deny = settings.deny_rules().join(" ");
+    for (label, line) in [
+        (
+            "dropped deny rule",
+            init_line_with_extra(&allow, &dropped.join(" "), "request-review", "V2Migrated:false"),
+        ),
+        (
+            "changed preset",
+            init_line_with_extra(&allow, &deny, "always-proceed", "V2Migrated:false"),
+        ),
+        (
+            "extra allow rule",
+            init_line_with_extra(
+                &format!("{allow} read_file(/x)"),
+                &deny,
+                "request-review",
+                "V2Migrated:false",
+            ),
+        ),
+        (
+            "ask entries",
+            init_line_with_extra(&allow, &deny, "request-review", "V2Migrated:false")
+                .replace("Ask:[]", "Ask:[command(rm)]"),
+        ),
+    ] {
+        let error = format!("{:#}", verify_settings_log(&file, &full_log(&line)).unwrap_err());
+        assert!(error.contains("differ from the rendered posture"), "{label}: {error}");
+    }
+}
+
+#[test]
+fn log_check_rejects_unknown_or_unverified_permission_fields() {
+    let settings = rendered(WorkerKind::Standard);
+    let file = settings.to_json().unwrap();
+    let (allow, deny) = (settings.allow_rules().join(" "), settings.deny_rules().join(" "));
+    for extra in [
+        "V2Migrated:true",
+        "SomethingNew:false",
+        "V2Migrated:false SomethingNew:1",
+        "V2Migrated:false V2Migrated:false",
+        "V2Migrated",
+    ] {
+        let line = init_line_with_extra(&allow, &deny, "request-review", extra);
+        let error = format!("{:#}", verify_settings_log(&file, &full_log(&line)).unwrap_err());
+        assert!(error.contains("differ from the rendered posture"), "{extra}: {error}");
+    }
+}
+
+#[test]
+fn log_check_rejects_an_unparseable_initialised_line() {
+    let file = rendered(WorkerKind::Standard).to_json().unwrap();
+    let line = "I1114 cli_setting_manager.go:98] CLI settings initialized: permissions=garbled";
+    assert!(verify_settings_log(&file, &full_log(line)).is_err());
+}
+
+#[test]
+fn log_check_without_a_settings_line_is_not_yet_initialised() {
+    let file = rendered(WorkerKind::Standard).to_json().unwrap();
+    let log = format!("{HOOKS_LOADED_LINE}\nChainedAuth: authenticated via keyring\n");
+    assert_eq!(
+        verify_settings_log(&file, &log).unwrap(),
+        SettingsLogCheck::NotYetInitialized
+    );
 }
 
 #[test]
