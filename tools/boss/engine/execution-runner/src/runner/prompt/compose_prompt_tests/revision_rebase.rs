@@ -92,7 +92,14 @@ fn dispatch_notice_reads_the_revision_chain_roots_conflict_snapshot() {
         .unwrap();
     let mut execution = revision_execution(pr);
     execution.work_item_id = revision.id;
-    for (mergeable, expected) in [("CONFLICTING", true), ("MERGEABLE", false), ("UNKNOWN", false)] {
+    for (mergeable, expected) in [
+        ("CONFLICTING", true),
+        ("conflicting", true),
+        ("MERGEABLE", false),
+        ("mergeable", false),
+        ("UNKNOWN", false),
+        ("unknown", false),
+    ] {
         db.connect()
             .unwrap()
             .execute(
@@ -101,12 +108,35 @@ fn dispatch_notice_reads_the_revision_chain_roots_conflict_snapshot() {
             )
             .unwrap();
         let notice = super::super::revision_rebase::revision_conflict_notice(&db, &execution).unwrap();
-        assert_eq!(notice.contains("Conflict known at dispatch"), expected);
+        assert_eq!(
+            notice.contains("Conflict known at dispatch"),
+            expected,
+            "mergeable={mergeable}"
+        );
         if expected {
-            assert!(notice.contains("Rebase first, preserve both sides"));
-            assert!(notice.contains("no conflicting-file list"));
+            assert!(notice.contains("conflicts with `main`"), "{notice}");
+            assert!(
+                notice.contains("this revision absorbs resolving that conflict"),
+                "{notice}"
+            );
+            assert!(notice.contains("Rebase first, preserve both sides"), "{notice}");
+            assert!(notice.contains("no conflicting-file list"), "{notice}");
+            assert!(
+                notice.contains("Completion is rejected if the pushed head still conflicts"),
+                "{notice}"
+            );
         }
     }
+    // Even when pr_mergeable_state has not been polled to `conflicting` yet (or on a
+    // queue-eviction conflict where GitHub still reports `mergeable`), an active
+    // `conflict_resolutions` attempt on the chain root triggers the notice with its base branch.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_mergeable_state = 'mergeable' WHERE id = ?1",
+            [&parent.id],
+        )
+        .unwrap();
     let attempt = db
         .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
             product_id: product.id,
@@ -122,13 +152,8 @@ fn dispatch_notice_reads_the_revision_chain_roots_conflict_snapshot() {
         .unwrap();
     db.set_conflict_resolution_diagnosis(&attempt.id,
         r#"{"schema_version":1,"base_sha":"base","head_sha":"head","files":[{"path":"src/review.rs","shape":"content"}],"error":null}"#).unwrap();
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE tasks SET pr_mergeable_state = 'CONFLICTING' WHERE id = ?1",
-            [&parent.id],
-        )
-        .unwrap();
     let notice = super::super::revision_rebase::revision_conflict_notice(&db, &execution).unwrap();
+    assert!(notice.contains("Conflict known at dispatch"), "{notice}");
+    assert!(notice.contains("conflicts with `main`"), "{notice}");
     assert!(notice.contains("src/review.rs"), "{notice}");
 }

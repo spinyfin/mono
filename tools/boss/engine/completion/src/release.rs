@@ -355,10 +355,11 @@ impl WorkerCompletionHandler {
         )
     }
 
-    /// True when `execution` is a merge-conflict revision whose parent
-    /// chore still owns a live (`pending` / `running`) `conflict_resolutions`
-    /// row — i.e. the engine's own ledger still believes this conflict needs
-    /// resolving.
+    /// True when `execution` is a revision that owns a live (`pending` /
+    /// `running`) `conflict_resolutions` row on its parent PR — either a
+    /// dedicated `merge-conflict:<crz_id>` revision or a normal revision that
+    /// absorbed the active conflict attempt (`attempt.revision_task_id ==
+    /// Some(task.id)`).
     ///
     /// Requiring a live attempt is what keeps [`Self::conflict_revision_stop_refusal`]
     /// from second-guessing a worker that correctly escalated: a worker that
@@ -366,20 +367,18 @@ impl WorkerCompletionHandler {
     /// leaves the attempt terminal, and dogging it about GitHub's `mergeable`
     /// after it deliberately declined to resolve would be exactly the
     /// pointless nudging this change exists to reduce.
-    ///
-    /// Also checks that the live attempt is the one THIS revision was
-    /// spawned for: `created_via` carries the owning attempt id as
-    /// `merge-conflict:<crz_id>`. Without this check, a revision whose own
-    /// attempt was retired (superseded by a fresh attempt minted for a
-    /// later base move) would be refused and nudged about a conflict a
-    /// different, newer revision now owns. Falls back to "any live
-    /// attempt on the parent" when `created_via` doesn't carry a
-    /// parseable id (older executions).
     pub(super) fn has_active_conflict_attempt(&self, execution: &crate::work::WorkExecution) -> bool {
         let Ok(WorkItem::Task(task)) = self.work_db.get_work_item(&execution.work_item_id) else {
             return false;
         };
-        let Some(parent_id) = task.parent_task_id else {
+        if task.kind != TaskKind::Revision {
+            return false;
+        }
+        let Some(parent_id) = task
+            .parent_task_id
+            .clone()
+            .or_else(|| self.work_db.get_revision_chain_root_task_id(&task.id))
+        else {
             return false;
         };
         let Some(attempt) = self
@@ -391,23 +390,24 @@ impl WorkerCompletionHandler {
         };
         match task.created_via.strip_prefix(CREATED_VIA_MERGE_CONFLICT_PREFIX) {
             Some(owning_attempt_id) if !owning_attempt_id.is_empty() => attempt.id == owning_attempt_id,
-            _ => true,
+            Some(_) => true,
+            None => attempt.revision_task_id.as_deref() == Some(task.id.as_str()),
         }
     }
 
-    /// GitHub-authoritative refusal gate for a merge-conflict revision that
+    /// GitHub-authoritative refusal gate for a conflict-owning revision that
     /// reached a Stop boundary without moving the bound PR's head.
     ///
     /// The generic [`probe_push_to_existing_pr`] nudge ends by offering the
     /// sanctioned `propose done --outcome no-changes-needed` terminal for a run with nothing left
-    /// to push. For a conflict revision that is the wrong contract — whether
-    /// a conflict remains is objectively checkable and the engine already
-    /// holds the bound PR URL, so it must check rather than take the
-    /// worker's word. (Incident 2026-07-23, spinyfin/mono#2070: the worker
-    /// declared the conflict "already resolved and pushed in a prior
-    /// attempt" off divergent local `jj` state, having never queried
-    /// `mergeable` at all; GitHub said `CONFLICTING` / `DIRTY` throughout,
-    /// and the run only recovered after a manual message.)
+    /// to push. For a revision that owns an active conflict attempt (dedicated
+    /// or absorbed) that is the wrong contract — whether a conflict remains is
+    /// objectively checkable and the engine already holds the bound PR URL, so
+    /// it must check rather than take the worker's word. (Incident 2026-07-23,
+    /// spinyfin/mono#2070: the worker declared the conflict "already resolved
+    /// and pushed in a prior attempt" off divergent local `jj` state, having
+    /// never queried `mergeable` at all; GitHub said `CONFLICTING` / `DIRTY`
+    /// throughout, and the run only recovered after a manual message.)
     ///
     /// Returns `Some((probe_text, fingerprint))` when the engine must refuse
     /// the "nothing left to do" reading, or `None` when the claim is
@@ -433,7 +433,7 @@ impl WorkerCompletionHandler {
         bound_pr_url: &str,
         prefetched: Option<Box<ConflictSignalPrefetch>>,
     ) -> Option<(String, String)> {
-        if !self.is_merge_conflict_revision(execution) {
+        if execution.kind != ExecutionKind::RevisionImplementation {
             return None;
         }
         // Always recompute ownership via `has_active_conflict_attempt` rather

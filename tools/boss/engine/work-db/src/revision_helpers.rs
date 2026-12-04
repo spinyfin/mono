@@ -262,16 +262,18 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
 
     // ── 5. Find chain tail for auto-sequencing ──────────────────────────────
     // Snapshot the latest non-done revision for this chain root *before*
-    // inserting the new one.  The new revision will be gated on this tail
-    // so that back-to-back revisions targeting the same PR always execute
-    // one-after-another rather than racing as concurrent workers.
-    let is_conflict = input.created_via.as_deref().is_some_and(|source| {
-        source.trim().starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX)
-            || source
-                .trim()
-                .starts_with(boss_protocol::CREATED_VIA_PROGRESSION_REBASE_PREFIX)
+    // inserting the new one. The new revision will be gated on this tail
+    // so that back-to-back revisions targeting the same PR — including
+    // merge-conflict revisions — always execute in FIFO order rather than
+    // jumping ahead of existing revisions or racing as concurrent workers.
+    // Only an explicit progression `supersede-revision` rebase replacement
+    // (`progression:rebase:*`) reorders stuck automatic work.
+    let is_progression_rebase = input.created_via.as_deref().is_some_and(|source| {
+        source
+            .trim()
+            .starts_with(boss_protocol::CREATED_VIA_PROGRESSION_REBASE_PREFIX)
     });
-    let chain_tail_id = if is_conflict {
+    let chain_tail_id = if is_progression_rebase {
         None
     } else {
         find_latest_active_revision_in_chain(conn, &root_id)?
@@ -299,11 +301,12 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
 
     // ── 8. Auto-gate: block new revision on chain tail ───────────────────────
     // When a prior unfinished revision exists, the new one must wait for it
-    // before the dispatcher can run it.  This prevents two workers from
-    // committing to the same PR branch simultaneously.
-    let has_chain_tail_gate = chain_tail_id.is_some() || is_conflict;
-    if is_conflict {
-        super::revision_sequencing::prioritize_conflict_revision(pending, conn, &new_revision.id, &root_id, &now)?;
+    // before the dispatcher can run it. This prevents two workers from
+    // committing to the same PR branch simultaneously and ensures a later
+    // revision never jumps ahead of an existing one.
+    let has_chain_tail_gate = chain_tail_id.is_some() || is_progression_rebase;
+    if is_progression_rebase {
+        super::revision_sequencing::prioritize_progression_rebase(pending, conn, &new_revision.id, &root_id, &now)?;
     }
     if let Some(tail_id) = chain_tail_id {
         deps::insert_edge(conn, &new_revision.id, &tail_id, RELATION_BLOCKS, &now)?;

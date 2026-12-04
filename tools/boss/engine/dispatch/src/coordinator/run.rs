@@ -1290,45 +1290,64 @@ impl ExecutionCoordinator {
         self.kick();
     }
 
-    /// Phase 3 cutover: for revision_implementation executions with merge-conflict
-    /// provenance, resolve the linked `conflict_resolutions` row (via
-    /// `created_via = "merge-conflict:<crz_id>"`) and collect its diagnosis:
-    /// resolve the `conflict_resolutions` row a merge-conflict revision was
-    /// spawned from (via `created_via = "merge-conflict:<crz_id>"`) and
-    /// collect its diagnosis. No-op when the revision's provenance is not a
-    /// merge conflict (e.g. operator/CI-fix revisions). Respawns probe again:
-    /// the base branch may have advanced since the previous diagnosis.
+    /// Pre-spawn conflict diagnosis for `revision_implementation` executions:
+    /// when a merge-conflict revision owns an attempt (`created_via =
+    /// "merge-conflict:<crz_id>"`) OR a normal revision is starting while its
+    /// chain root has an active `conflict_resolutions` attempt (e.g. absorbed
+    /// conflict resolution), collect the fresh merge-tree diagnosis onto that
+    /// attempt so the worker prompt receives the exact conflicting-file list.
+    /// Respawns probe again because the base branch may have advanced.
     async fn collect_revision_conflict_diagnosis_pre_spawn(
         &self,
         execution: &WorkExecution,
         work_item: &WorkItem,
         lease: &CubeWorkspaceLease,
     ) {
-        let created_via = match work_item {
-            WorkItem::Task(task) | WorkItem::Chore(task) => task.created_via.as_str(),
+        let task = match work_item {
+            WorkItem::Task(task) | WorkItem::Chore(task) => task,
             _ => return,
         };
-        let Some(crz_id) = created_via.strip_prefix(boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX) else {
-            return;
-        };
-        let attempt = match self.work_db.get_conflict_resolution(crz_id) {
-            Ok(Some(a)) => a,
-            Ok(None) => {
-                tracing::debug!(
-                    execution_id = %execution.id,
-                    crz_id,
-                    "collect_conflict_diagnosis: revision's linked attempt row missing; skipping",
-                );
-                return;
+        let attempt = if let Some(crz_id) = task
+            .created_via
+            .strip_prefix(boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX)
+        {
+            match self.work_db.get_conflict_resolution(crz_id) {
+                Ok(Some(a)) => a,
+                Ok(None) => {
+                    tracing::debug!(
+                        execution_id = %execution.id,
+                        crz_id,
+                        "collect_conflict_diagnosis: revision's linked attempt row missing; skipping",
+                    );
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        crz_id,
+                        ?err,
+                        "collect_conflict_diagnosis: failed to look up revision's linked attempt; skipping",
+                    );
+                    return;
+                }
             }
-            Err(err) => {
-                tracing::warn!(
-                    execution_id = %execution.id,
-                    crz_id,
-                    ?err,
-                    "collect_conflict_diagnosis: failed to look up revision's linked attempt; skipping",
-                );
-                return;
+        } else {
+            let root_id = self
+                .work_db
+                .get_revision_chain_root_task_id(&task.id)
+                .unwrap_or_else(|| task.parent_task_id.clone().unwrap_or_else(|| task.id.clone()));
+            match self.work_db.active_conflict_resolution_for_work_item(&root_id) {
+                Ok(Some(a)) => a,
+                Ok(None) => return,
+                Err(err) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        root_id = %root_id,
+                        ?err,
+                        "collect_conflict_diagnosis: failed to look up active conflict attempt for chain root; skipping",
+                    );
+                    return;
+                }
             }
         };
         self.collect_conflict_diagnosis_for_attempt(&attempt, lease).await;

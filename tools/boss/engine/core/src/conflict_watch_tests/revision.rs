@@ -258,6 +258,14 @@ async fn detection_mints_runnable_revision_when_in_review_siblings_exist() {
             &checker,
         )
         .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed'
+             WHERE work_item_id = ?1 AND kind = 'revision_implementation'",
+            [&prior.id],
+        )
+        .unwrap();
     db.update_work_item(
         &prior.id,
         WorkItemPatch {
@@ -340,4 +348,218 @@ async fn a_requested_merge_keeps_its_paused_label_through_the_revision_handoff_u
 
     assert!(on_resolved(&db, pub_.as_ref(), None, &candidate(&product, &chore, pr), &[], "", "").await);
     assert_eq!(detail(&db), None, "retiring the signal must clear the paused label");
+}
+
+#[tokio::test]
+async fn detection_absorbs_conflict_into_pending_findings_revision_without_minting_second_revision() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/3401";
+    let (product, chore) = make_in_review(&db, "C-pending-findings", pr);
+    let checker = open_checker();
+
+    // Pending review-findings revision on the PR (`todo` with a `ready` writer execution).
+    let findings = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(chore.clone())
+                .description("PR review: 8 finding(s)")
+                .created_via("pr_review:exec_findings_3401")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    assert_eq!(findings.status, TaskStatus::Todo);
+    let findings_execs = db.list_executions(Some(&findings.id)).unwrap();
+    assert_eq!(findings_execs.len(), 1);
+    assert_eq!(findings_execs[0].status, boss_protocol::ExecutionStatus::Ready);
+
+    let pub_ = Arc::new(RecordingPublisher::default());
+    assert!(
+        on_conflict_detected(
+            &db,
+            pub_.as_ref(),
+            None,
+            &checker,
+            &candidate(&product, &chore, pr),
+            &probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only())),
+        )
+        .await,
+        "conflict detection must record the conflict and arm the in-flight signal"
+    );
+
+    // No second revision was minted: only the pending findings revision exists under the chore.
+    let revisions: Vec<String> = {
+        let conn = db.connect().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id FROM tasks WHERE parent_task_id = ?1 AND kind = 'revision' AND deleted_at IS NULL")
+            .unwrap();
+        stmt.query_map([&chore], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        revisions,
+        vec![findings.id.clone()],
+        "must not mint a separate conflict revision while a findings revision is pending"
+    );
+
+    // Parent remains `in_review` and the conflict attempt links to the absorbing findings revision.
+    let (parent_status, parent_reason) = chore_status(&db, &chore);
+    assert_eq!(parent_status, TaskStatus::InReview);
+    assert!(parent_reason.is_none());
+    let attempt = db
+        .active_conflict_resolution_for_work_item(&chore)
+        .unwrap()
+        .expect("active conflict attempt must be recorded");
+    assert_eq!(attempt.revision_task_id.as_deref(), Some(findings.id.as_str()));
+    assert_eq!(
+        db.list_executions(Some(&findings.id)).unwrap()[0].status,
+        boss_protocol::ExecutionStatus::Ready,
+        "pending findings revision execution must remain ready"
+    );
+
+    // Repeat sweep at the same SHA is an idempotent no-op.
+    assert!(
+        !on_conflict_detected(
+            &db,
+            pub_.as_ref(),
+            None,
+            &checker,
+            &candidate(&product, &chore, pr),
+            &probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only())),
+        )
+        .await
+    );
+    assert_eq!(
+        db.list_conflict_resolutions(None, &[], Some(&chore), None)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Retiring the conflict signal must mark the attempt `succeeded` WITHOUT archiving the findings revision.
+    assert!(on_resolved(&db, pub_.as_ref(), None, &candidate(&product, &chore, pr), &[], "", "").await);
+    let retired = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
+    assert_eq!(retired.status, "succeeded");
+    let findings_after = task(&db, &findings.id);
+    assert_eq!(findings_after.status, TaskStatus::Todo);
+    assert!(
+        findings_after.deleted_at.is_none(),
+        "retiring an absorbed conflict attempt must never archive/tombstone the normal findings revision"
+    );
+}
+
+#[tokio::test]
+async fn detection_absorbs_conflict_into_running_findings_revision_and_recovers_if_it_fails() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/3402";
+    let (product, chore) = make_in_review(&db, "C-running-findings", pr);
+    let checker = open_checker();
+
+    let findings = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(chore.clone())
+                .description("PR review: 3 finding(s)")
+                .created_via("pr_review:exec_findings_3402")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&findings.id])
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'running' WHERE work_item_id = ?1",
+            [&findings.id],
+        )
+        .unwrap();
+
+    let pub_ = Arc::new(RecordingPublisher::default());
+    assert!(
+        on_conflict_detected(
+            &db,
+            pub_.as_ref(),
+            None,
+            &checker,
+            &candidate(&product, &chore, pr),
+            &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-1"),
+        )
+        .await
+    );
+
+    let attempt = db
+        .active_conflict_resolution_for_work_item(&chore)
+        .unwrap()
+        .expect("active conflict attempt");
+    assert_eq!(attempt.revision_task_id.as_deref(), Some(findings.id.as_str()));
+
+    let count_revisions = || -> Vec<String> {
+        let conn = db.connect().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id FROM tasks WHERE parent_task_id = ?1 AND kind = 'revision' AND deleted_at IS NULL ORDER BY created_at ASC, id ASC")
+            .unwrap();
+        stmt.query_map([&chore], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        count_revisions(),
+        vec![findings.id.clone()],
+        "must not mint a separate conflict revision while a findings revision is running"
+    );
+
+    // If the running findings revision fails without resolving the conflict, the next sweep
+    // supersedes the absorbed attempt, keeps the failed findings revision intact, and mints
+    // a dedicated conflict revision now that no live revision remains on the PR.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1",
+            [&findings.id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'worker_failed' WHERE id = ?1",
+            [&findings.id],
+        )
+        .unwrap();
+
+    assert!(
+        on_conflict_detected(
+            &db,
+            pub_.as_ref(),
+            None,
+            &checker,
+            &candidate(&product, &chore, pr),
+            &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-2"),
+        )
+        .await
+    );
+
+    let failed_findings = task(&db, &findings.id);
+    assert_eq!(failed_findings.status, TaskStatus::Blocked);
+    assert_eq!(failed_findings.blocked_reason.as_deref(), Some("worker_failed"));
+    assert!(
+        failed_findings.deleted_at.is_none(),
+        "superseding an absorbed attempt must not archive the failed findings revision"
+    );
+
+    let fresh_attempt = db
+        .active_conflict_resolution_for_work_item(&chore)
+        .unwrap()
+        .expect("fresh conflict attempt must spawn after absorbing revision died");
+    let conflict_rev_id = fresh_attempt.revision_task_id.expect("dedicated conflict revision");
+    assert_ne!(conflict_rev_id, findings.id);
+    let conflict_rev = task(&db, &conflict_rev_id);
+    assert_eq!(conflict_rev.description, "Resolve merge conflict against main");
 }
