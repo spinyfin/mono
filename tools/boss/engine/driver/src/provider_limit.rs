@@ -100,6 +100,88 @@ pub fn format_quota_terminal_detail(driver_name: &str, signal: &ProviderLimitSig
     out
 }
 
+/// A hard spawn/run-time refusal reported directly by a driver (hard rate
+/// limit / quota refusal, auth failure, or credits exhausted) — never inferred
+/// from a weekly-plan quota reading notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardDriverRefusal {
+    /// Short, credential-redacted explanation reported by the driver.
+    pub reason: String,
+    /// Provider-reported reset instant when present (hard rate limit / quota
+    /// exhaustion); `None` for auth or credits refusals so the engine re-probes
+    /// on its bounded recovery window.
+    pub reset_epoch_s: Option<i64>,
+}
+
+const CREDIT_REFUSAL_MARKERS: &[&str] = &[
+    "billing_error",
+    "credit balance is too low",
+    "credit balance too low",
+    "insufficient_quota",
+    "insufficient credits",
+    "out of credits",
+    "credits exhausted",
+    "payment required",
+];
+
+const AUTH_REFUSAL_MARKERS: &[&str] = &[
+    "authentication_error",
+    "authentication error",
+    "authentication_failed",
+    "authentication failed",
+    "invalid api key",
+    "invalid_api_key",
+    "invalid x-api-key",
+    "could not resolve authentication",
+    "not logged in",
+    "login required",
+    "oauth token",
+    "token expired",
+    "expired token",
+    "unauthorized",
+];
+
+/// Classify whether `text` from `driver_slug` at spawn or run time is a hard
+/// driver refusal (hard rate limit, auth failure, or credits exhausted).
+pub fn classify_hard_driver_refusal(driver_slug: &str, text: &str, now_epoch_s: i64) -> Option<HardDriverRefusal> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let registry = crate::DriverRegistry::default();
+    if let Some(driver) = registry.get(driver_slug)
+        && let Some(signal) = driver.extract_provider_limit(trimmed, now_epoch_s)
+        && signal.worker_error_class(now_epoch_s) == WorkerErrorClass::QuotaExhausted
+    {
+        return Some(HardDriverRefusal {
+            reason: signal.provider_message,
+            reset_epoch_s: signal.reset_epoch_s,
+        });
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_credit = contains_any(&lower, CREDIT_REFUSAL_MARKERS) || has_status_token(&lower, "402");
+    let is_auth = contains_any(&lower, AUTH_REFUSAL_MARKERS) || has_status_token(&lower, "401");
+    if !is_credit && !is_auth {
+        return None;
+    }
+    let line = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            let l = line.to_ascii_lowercase();
+            contains_any(&l, CREDIT_REFUSAL_MARKERS)
+                || contains_any(&l, AUTH_REFUSAL_MARKERS)
+                || has_status_token(&l, "401")
+                || has_status_token(&l, "402")
+        })
+        .unwrap_or(trimmed);
+    let reason = clip_to_bytes(&redact_text(line), 256);
+    Some(HardDriverRefusal {
+        reason,
+        reset_epoch_s: None,
+    })
+}
+
 /// Bounded tail of a driver's private log with credentials and account
 /// identifiers redacted in place. Prefers error-report lines when any are
 /// present, and keeps the *newest* lines when the bound forces a cut.
@@ -461,5 +543,52 @@ mod tests {
         let signal = signal_from_text(ProviderLimitKind::QuotaExhausted, &tail, 0);
         assert!(signal.provider_message.contains("RESOURCE_EXHAUSTED"));
         assert_eq!(signal.reset_epoch_s, Some(3 * 3600));
+    }
+
+    #[test]
+    fn classify_hard_driver_refusal_detects_credits_auth_and_hard_rate_limits() {
+        let now = NOW_2026;
+        let credits = classify_hard_driver_refusal(
+            "claude",
+            "API Error: 402 billing_error: Your credit balance is too low to access the Anthropic API",
+            now,
+        )
+        .expect("credits exhaustion must classify as a hard refusal");
+        assert!(
+            credits.reason.to_ascii_lowercase().contains("credit balance"),
+            "{credits:?}"
+        );
+        assert_eq!(credits.reset_epoch_s, None);
+
+        let auth = classify_hard_driver_refusal(
+            "claude",
+            "authentication_error: invalid x-api-key (401 Unauthorized)",
+            now,
+        )
+        .expect("auth failure must classify as a hard refusal");
+        assert!(auth.reason.to_ascii_lowercase().contains("authentication"), "{auth:?}");
+        assert_eq!(auth.reset_epoch_s, None);
+
+        let oauth = classify_hard_driver_refusal("claude", "OAuth token has expired. Please obtain a new token.", now)
+            .expect("expired oauth token must classify as a hard refusal");
+        assert!(oauth.reason.to_ascii_lowercase().contains("oauth"), "{oauth:?}");
+
+        let quota = classify_hard_driver_refusal("claude", "You've hit your limit · resets in 3h", now)
+            .expect("hard quota limit must classify as a hard refusal");
+        assert_eq!(quota.reset_epoch_s, Some(now + 3 * 3600));
+    }
+
+    #[test]
+    fn classify_hard_driver_refusal_ignores_short_rate_limits_and_ordinary_errors() {
+        let now = NOW_2026;
+        assert_eq!(
+            classify_hard_driver_refusal("claude", "429 rate_limit_error retry after 8 seconds", now),
+            None
+        );
+        assert_eq!(
+            classify_hard_driver_refusal("claude", "process exited with status 1: connection reset by peer", now),
+            None
+        );
+        assert_eq!(classify_hard_driver_refusal("claude", "", now), None);
     }
 }

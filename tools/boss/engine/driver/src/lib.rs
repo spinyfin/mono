@@ -2927,7 +2927,10 @@ pub use codex::CodexDriver;
 pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;
 pub use kiro::KiroDriver;
-pub use provider_limit::{ProviderLimitKind, ProviderLimitSignal, format_quota_terminal_detail, redact_diagnostic};
+pub use provider_limit::{
+    HardDriverRefusal, ProviderLimitKind, ProviderLimitSignal, classify_hard_driver_refusal,
+    format_quota_terminal_detail, redact_diagnostic,
+};
 pub use registry::{DriverRegistry, UnknownDriverSlug};
 
 pub mod test_support;

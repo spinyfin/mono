@@ -1466,6 +1466,10 @@ mod floor_tests {
             super::super::attentions::ANSWER_ACTOR_MIGRATION_ID,
             Box::new(|c| super::super::attentions::migrate_answer_actor(c).unwrap()),
         ));
+        steps.push((
+            super::super::review_batch_quota::MIGRATION_ID,
+            Box::new(|c| super::super::review_batch_quota::migrate(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

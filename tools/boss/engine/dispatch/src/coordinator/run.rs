@@ -568,6 +568,75 @@ impl ExecutionCoordinator {
                 }
             }
             Err(err) => {
+                let err_detail = format!("{err:#}");
+                // A hard spawn-time driver refusal (hard rate limit, auth
+                // failure, or credits exhausted) on a review-batch member must
+                // park the batch and release its review-pool reservation rather
+                // than burning retries or stranding the reservation.
+                if execution.kind == ExecutionKind::PrReview
+                    && !self.lifecycle.is_unconfirmed_spawn_abort(&err)
+                    && let Ok(Some(member)) = self.work_db.review_batch_member_for_execution(&execution.id)
+                {
+                    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+                    match self.work_db.is_review_member_hard_driver_refusal(
+                        &execution.id,
+                        &member.requested_driver,
+                        &err_detail,
+                        now,
+                    ) {
+                        Ok(true) => {
+                            self.lifecycle
+                                .teardown_driver_workspace(
+                                    &execution.id,
+                                    Some(&lease.workspace_path),
+                                    TeardownReason::SpawnFailed,
+                                )
+                                .await;
+                            self.lifecycle
+                                .apply_proven_workspace_release(
+                                    &execution,
+                                    &lease.lease_id,
+                                    TerminalCause::ProvenStopped,
+                                    adapter.as_ref(),
+                                )
+                                .await;
+                            match self.work_db.park_review_batch_if_hard_driver_refusal(
+                                &execution.id,
+                                &member.requested_driver,
+                                &err_detail,
+                                now,
+                            ) {
+                                Ok(Some(reconciled)) => {
+                                    tracing::warn!(
+                                        execution_id = %execution.id,
+                                        work_item_id = %execution.work_item_id,
+                                        driver = %member.requested_driver,
+                                        parked = reconciled.parked,
+                                        error = %err_detail,
+                                        "review member hit a hard driver refusal at spawn; parked batch and released pool reservation",
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(park_err) => {
+                                    tracing::error!(
+                                        execution_id = %execution.id,
+                                        ?park_err,
+                                        "failed to park review batch on spawn-time driver refusal",
+                                    );
+                                }
+                            }
+                            return;
+                        }
+                        Ok(false) => {}
+                        Err(park_err) => {
+                            tracing::error!(
+                                execution_id = %execution.id,
+                                ?park_err,
+                                "failed to classify spawn-time driver refusal for review member",
+                            );
+                        }
+                    }
+                }
                 // FIRST, before anything that can block or fail: say what
                 // went wrong, in the log and in the dispatch stream.
                 //
@@ -583,7 +652,6 @@ impl ExecutionCoordinator {
                 // `err` here is already a full anyhow chain naming the failing
                 // spawn step (prompt composition, driver provision, permission
                 // config, the initial-input script, or tmux session creation).
-                let err_detail = format!("{err:#}");
                 let spawn_failure = self
                     .lifecycle
                     .spawn_failure_classification(&err)

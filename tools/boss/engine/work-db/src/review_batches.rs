@@ -294,7 +294,13 @@ fn parse_classification(row: &Row<'_>, index: usize) -> rusqlite::Result<ReviewC
     serde_json::from_str(&value).map_err(|error| conversion_error(index, error))
 }
 
-fn map_review_batch(row: &Row<'_>) -> rusqlite::Result<ReviewBatch> {
+pub(super) const REVIEW_BATCH_COLUMNS: &str = "id, cycle_root_id, base_sha, classification_json, created_at, \
+     phase, pr_number, pr_url, status, target_sha, updated_at, \
+     completed_at, final_verdict_proposal_id, merge_sha, generation, explicit, \
+     producing_work_item_id, single_reviewer, delta_rereview_arm, \
+     quota_parked_reason, quota_parked_until";
+
+pub(super) fn map_review_batch(row: &Row<'_>) -> rusqlite::Result<ReviewBatch> {
     Ok(ReviewBatch {
         id: row.get(0)?,
         generation: row.get(14)?,
@@ -315,6 +321,8 @@ fn map_review_batch(row: &Row<'_>) -> rusqlite::Result<ReviewBatch> {
         producing_work_item_id: row.get(16)?,
         single_reviewer: row.get(17)?,
         delta_rereview_arm: parse_optional_discriminator(row, 18)?,
+        quota_parked_reason: row.get(19)?,
+        quota_parked_until: row.get(20)?,
     })
 }
 
@@ -620,11 +628,6 @@ fn insert_batch_member_in_tx(
         .build())
 }
 
-/// Look up the latest generation for an immutable target, against any
-/// open connection or transaction. Shared by the public
-/// [`WorkDb::review_batch_for_target`] and the in-transaction lookup in
-/// [`WorkDb::create_pre_merge_review_batch`] so the SELECT
-/// and `map_review_batch` stay in one place.
 fn review_batch_for_target_in(
     conn: &rusqlite::Connection,
     cycle_root_id: &str,
@@ -632,11 +635,11 @@ fn review_batch_for_target_in(
     target_sha: &str,
 ) -> Result<Option<ReviewBatch>> {
     conn.query_row(
-        "SELECT id, cycle_root_id, base_sha, classification_json, created_at,
-                phase, pr_number, pr_url, status, target_sha, updated_at,
-                completed_at, final_verdict_proposal_id, merge_sha, generation, explicit, producing_work_item_id, single_reviewer, delta_rereview_arm
-         FROM pr_review_batches WHERE cycle_root_id = ?1 AND phase = ?2 AND target_sha = ?3
-         ORDER BY generation DESC LIMIT 1",
+        &format!(
+            "SELECT {REVIEW_BATCH_COLUMNS} FROM pr_review_batches \
+             WHERE cycle_root_id = ?1 AND phase = ?2 AND target_sha = ?3 \
+             ORDER BY generation DESC LIMIT 1"
+        ),
         params![cycle_root_id, phase.as_str(), target_sha],
         map_review_batch,
     )
@@ -662,15 +665,9 @@ fn batch_executions_in_tx(tx: &rusqlite::Transaction<'_>, batch_id: &str) -> Res
         .collect()
 }
 
-/// Look up a batch by its durable id, against any open connection or
-/// transaction. Shared by [`WorkDb::review_batch`] and
-/// [`try_advance_review_batch_quorum_in_tx`].
 pub(super) fn review_batch_by_id_in(conn: &rusqlite::Connection, batch_id: &str) -> Result<Option<ReviewBatch>> {
     conn.query_row(
-        "SELECT id, cycle_root_id, base_sha, classification_json, created_at,
-                phase, pr_number, pr_url, status, target_sha, updated_at,
-                completed_at, final_verdict_proposal_id, merge_sha, generation, explicit, producing_work_item_id, single_reviewer, delta_rereview_arm
-         FROM pr_review_batches WHERE id = ?1",
+        &format!("SELECT {REVIEW_BATCH_COLUMNS} FROM pr_review_batches WHERE id = ?1"),
         params![batch_id],
         map_review_batch,
     )
@@ -678,10 +675,7 @@ pub(super) fn review_batch_by_id_in(conn: &rusqlite::Connection, batch_id: &str)
     .map_err(Into::into)
 }
 
-/// Return every role-specific attempt for a batch, in deterministic
-/// role/attempt order, against any open connection or transaction. Shared by
-/// [`WorkDb::review_batch_members`] and [`try_advance_review_batch_quorum_in_tx`].
-fn review_batch_members_in(conn: &rusqlite::Connection, batch_id: &str) -> Result<Vec<ReviewBatchMember>> {
+pub(super) fn review_batch_members_in(conn: &rusqlite::Connection, batch_id: &str) -> Result<Vec<ReviewBatchMember>> {
     let mut statement = conn.prepare(
         "SELECT id, batch_id, attempt, created_at, provider_effort,
                 requested_driver, resolved_model, role, status, updated_at,
@@ -852,7 +846,7 @@ fn load_focus_or_off(conn: &Connection) -> boss_protocol::DispatchFocus {
 /// so a revision that is in scope on its own account (it was explicitly
 /// launched) has its push reviewed even though the root that owns the PR is
 /// not: see `dispatch_focus`.
-fn pre_merge_dispatch_hold_on(
+pub(super) fn pre_merge_dispatch_hold_on(
     conn: &Connection,
     cycle_root_id: &str,
     producing_work_item_id: Option<&str>,
@@ -1234,7 +1228,7 @@ pub(super) fn fail_review_batch_with_attention(
     body_markdown: String,
 ) -> Result<()> {
     tx.execute(
-        "UPDATE pr_review_batches SET status = 'failed', completed_at = ?2, updated_at = ?2 WHERE id = ?1",
+        "UPDATE pr_review_batches SET status = 'failed', completed_at = ?2, updated_at = ?2, quota_parked_reason = NULL, quota_parked_until = NULL WHERE id = ?1",
         params![batch.id, now],
     )?;
     super::workitems::insert_attention_item_row(
@@ -1629,6 +1623,7 @@ pub(crate) fn try_advance_review_batch_quorum_in_tx(
                     "UPDATE pr_review_batches SET status = 'supervising', updated_at = ?2 WHERE id = ?1",
                     params![batch_id, now],
                 )?;
+                super::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(tx, batch_id, pending)?;
                 Ok(ReviewBatchQuorumOutcome::SupervisorDispatched)
             } else {
                 let (title, body) = insufficient_quorum_attention(tx, &batch, &members)?;
@@ -1954,6 +1949,12 @@ impl WorkDb {
                 "review admission: reservation cleanup failed; checking capacity anyway"
             );
         }
+        if let Err(err) = self.reconcile_review_batches_for_quota_for_pool(review_pool_size) {
+            tracing::warn!(
+                ?err,
+                "review admission: driver-refusal batch reconciliation failed; checking capacity anyway"
+            );
+        }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if super::parking::is_parked(&tx, &input.cycle_root_id)? {
@@ -2156,11 +2157,14 @@ impl WorkDb {
             Some(pair) => leaf_member_inputs(&input.classification, &execution_ids, pair)?,
         };
         let (batch, _) = create_review_batch_in_tx(&tx, input, &members, generation, explicit)?;
+        let mut pending = PendingEvents::new();
+        super::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &batch.id, &mut pending)?;
+        let batch = review_batch_by_id_in(&tx, &batch.id)?.unwrap_or(batch);
         resolve_admission_deferred_attention_for_cycle_in_tx(&tx, &batch.cycle_root_id, &batch.target_sha)?;
         if explicit {
             super::resolve_attention_kind_in_tx(&tx, &batch.cycle_root_id, super::CHURN_GUARD_PARKED_ATTENTION_KIND)?;
         }
-        tx.commit()?;
+        commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(ReviewBatchDispatch::Created { batch, executions })
     }
 
@@ -2211,7 +2215,10 @@ impl WorkDb {
         let registry = boss_engine_driver::DriverRegistry::default();
         let member = post_merge_member_input(&registry, &input.classification, execution.id.clone())?;
         let (batch, _) = create_review_batch_in_tx(&tx, input, std::slice::from_ref(&member), 1, false)?;
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        super::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &batch.id, &mut pending)?;
+        let batch = review_batch_by_id_in(&tx, &batch.id)?.unwrap_or(batch);
+        commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(ReviewBatchDispatch::Created {
             batch,
             executions: vec![execution],
@@ -2268,37 +2275,21 @@ impl WorkDb {
     /// Return all persisted batches for a review cycle root, newest first.
     pub fn review_batches_for_cycle_root(&self, cycle_root_id: &str) -> Result<Vec<ReviewBatch>> {
         let conn = self.connect()?;
-        let mut statement = conn.prepare(
-            "SELECT id, cycle_root_id, base_sha, classification_json, created_at,
-                    phase, pr_number, pr_url, status, target_sha, updated_at,
-                    completed_at, final_verdict_proposal_id, merge_sha, generation, explicit, producing_work_item_id, single_reviewer, delta_rereview_arm
-             FROM pr_review_batches
-             WHERE cycle_root_id = ?1
-             ORDER BY created_at DESC, generation DESC, id DESC",
-        )?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT {REVIEW_BATCH_COLUMNS} FROM pr_review_batches \
+             WHERE cycle_root_id = ?1 ORDER BY created_at DESC, generation DESC, id DESC"
+        ))?;
         Ok(statement
             .query_map(params![cycle_root_id], map_review_batch)?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Return every non-terminal batch (`collecting` / `supervising` /
-    /// `applying`) engine-wide, oldest first, so a stuck batch — one whose
-    /// members should long since have settled — sorts to the front.
-    /// The `bossctl review live-batches` diagnostic uses this to
-    /// answer "is anything stuck right now" without knowing which work item
-    /// to look at first; `reap_inert_review_batches` is the automated
-    /// counterpart that acts on staleness rather than merely reporting it.
     pub fn list_live_review_batches(&self, limit: i64) -> Result<Vec<ReviewBatch>> {
         let conn = self.connect()?;
-        let mut statement = conn.prepare(
-            "SELECT id, cycle_root_id, base_sha, classification_json, created_at,
-                    phase, pr_number, pr_url, status, target_sha, updated_at,
-                    completed_at, final_verdict_proposal_id, merge_sha, generation, explicit, producing_work_item_id, single_reviewer, delta_rereview_arm
-             FROM pr_review_batches
-             WHERE status NOT IN ('completed', 'failed')
-             ORDER BY created_at ASC, id ASC
-             LIMIT ?1",
-        )?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT {REVIEW_BATCH_COLUMNS} FROM pr_review_batches \
+             WHERE status NOT IN ('completed', 'failed') ORDER BY created_at ASC, id ASC LIMIT ?1"
+        ))?;
         Ok(statement
             .query_map(params![limit], map_review_batch)?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -2634,7 +2625,9 @@ impl WorkDb {
             .execution_id(retry.id.clone())
             .build();
         insert_batch_member_in_tx(&tx, &member.batch_id, &member_input, &now)?;
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        super::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &member.batch_id, &mut pending)?;
+        commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(RetryDeadReviewBatchMember::Retried(Box::new(retry)))
     }
 
@@ -2764,7 +2757,8 @@ impl WorkDb {
                  t.deleted_at IS NOT NULL
                  OR (b.phase != 'post_merge' AND t.status IN ('done', 'archived'))
                  OR (
-                   CAST(b.updated_at AS INTEGER) < CAST(?1 AS INTEGER)
+                   b.quota_parked_reason IS NULL
+                   AND CAST(b.updated_at AS INTEGER) < CAST(?1 AS INTEGER)
                    AND NOT EXISTS (
                      SELECT 1
                      FROM pr_review_batch_members m
@@ -2875,7 +2869,8 @@ impl WorkDb {
                 .optional()?;
             let changed = tx.execute(
                 "UPDATE pr_review_batches
-                 SET status = 'failed', completed_at = ?2, updated_at = ?2
+                 SET status = 'failed', completed_at = ?2, updated_at = ?2,
+                     quota_parked_reason = NULL, quota_parked_until = NULL
                  WHERE id = ?1 AND status NOT IN ('completed', 'failed')",
                 params![batch_id, now],
             )?;

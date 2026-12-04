@@ -1125,6 +1125,36 @@ pub async fn run_one_pass_tracked(
                         UpkeepPhase::ReviewBatchUpkeep => {
                             trace.enter(PassPhase::ReviewBatchUpkeep, 0);
                             if !clock.should_yield(false) {
+                                let quota_reconcile = match completion_handler {
+                                    Some(handler) => {
+                                        work_db.reconcile_review_batches_for_quota_for_pool(handler.review_pool_size())
+                                    }
+                                    None => work_db.reconcile_review_batches_for_quota(),
+                                };
+                                match quota_reconcile {
+                                    Ok(reconciled) => {
+                                        if reconciled.unblocked > 0
+                                            || reconciled.parked > 0
+                                            || reconciled.readmitted > 0
+                                        {
+                                            tracing::info!(
+                                                unblocked = reconciled.unblocked,
+                                                parked = reconciled.parked,
+                                                readmitted = reconciled.readmitted,
+                                                "merge poller: reconciled live review batches for driver availability"
+                                            );
+                                        }
+                                        if reconciled.should_kick_scheduler() {
+                                            publisher.kick_scheduler();
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            ?err,
+                                            "merge poller: failed to reconcile live review batches for driver availability"
+                                        );
+                                    }
+                                }
                                 if let Err(err) = work_db.sweep_reported_live_review_batch_members() {
                                     tracing::warn!(?err, "merge poller: failed to sweep reported live batch members");
                                 }

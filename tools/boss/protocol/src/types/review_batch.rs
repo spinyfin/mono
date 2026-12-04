@@ -455,6 +455,16 @@ pub struct ReviewBatch {
     /// arm from this column instead of live flags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_rereview_arm: Option<DeltaRereviewBatchArm>,
+    /// Visible reason set when a batch's pinned reviewer driver actually
+    /// refused at spawn or run time (hard rate limit, auth failure, or credits
+    /// exhausted). While `Some`, the batch has released its review-pool
+    /// reservation and waits to be re-admitted when the driver recovers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_parked_reason: Option<String>,
+    /// Earliest reset or re-probe epoch (UTC seconds) for the refused driver(s)
+    /// holding this parked batch, when [`Self::quota_parked_reason`] is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_parked_until: Option<i64>,
 }
 
 fn first_generation() -> i64 {
