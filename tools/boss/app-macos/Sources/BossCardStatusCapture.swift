@@ -6,7 +6,7 @@ import SwiftUI
 enum BossCardStatusCapture {
     private static var window: NSWindow?
 
-    static func snapshot(_ index: Int, liveStatus: String = "Running the app tests") -> WorkCardSnapshot {
+    static func snapshot(_ index: Int, liveStatus: String = "Running the app tests", workerHung: Bool = false) -> WorkCardSnapshot {
         let names = ["No PR yet", "CI running", "CI failed", "AI findings",
                      "Conflict deferred", "Conflict needs attention", "Worker active", "Revision in flight", "In merge queue", "Merge requested waiting", "Dequeued"]
         var task = WorkTask(
@@ -61,7 +61,7 @@ enum BossCardStatusCapture {
             name: "Spock", slotId: 1, runId: "capture-worker", model: "gpt-6",
             shellPid: 0, lastEventAt: nil, currentTool: "bazel", lastToolEndedAt: nil,
             activity: .working, liveStatus: liveStatus, liveStatusAt: nil,
-            recoveryStatus: nil, tmuxHosted: true
+            recoveryStatus: nil, tmuxHosted: true, hungSince: workerHung ? "2026-12-03T12:00:00Z" : nil
         ) : nil
         if index == 6 { task.status = "active" }
         var context = WorkCardSnapshotContext(
@@ -91,12 +91,8 @@ enum BossCardStatusCapture {
     }
 
     static func workerCheckStatus(_ phase: Int) -> WorkCardStatus {
-        var status = snapshot(6, liveStatus: "Exploring codebase with grep and read").statuses.first { $0.id == .worker }!
-        if phase < 2 {
-            status.tone = .attention
-            status.popoverTitle = "Worker hung"
-            status.detail = "Spock · gpt-6\nHung — driver has stopped responding\nExploring codebase with grep and read"
-        }
+        var status = snapshot(6, liveStatus: "Exploring codebase with grep and read", workerHung: phase < 2)
+            .statuses.first { $0.id == .worker }!
         if phase == 1 { status.workerCheck = .checking }
         return status
     }

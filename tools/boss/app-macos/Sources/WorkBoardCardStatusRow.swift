@@ -85,8 +85,8 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(status.summary)
-        .accessibilityLabel(status.summary)
+        .help(status.iconLabel)
+        .accessibilityLabel(status.iconLabel)
         .accessibilityHint("Show status details")
         .popover(isPresented: Binding(
             get: { isPresented },

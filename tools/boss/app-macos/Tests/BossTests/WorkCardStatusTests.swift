@@ -250,7 +250,9 @@ final class WorkCardStatusTests: XCTestCase {
             XCTAssertEqual(worker.tone, tone)
             if activity != .terminated {
                 XCTAssertEqual(worker.summary, "Worker: Spock")
-                XCTAssertTrue(worker.popoverTitle?.hasPrefix("Spock — Worker ") == true)
+                XCTAssertEqual(worker.popoverTitle ?? worker.summary, "Worker: Spock")
+                XCTAssertTrue(worker.iconLabel.contains(AgentActivityState(runtime: nil, liveState: live).tooltip))
+                XCTAssertTrue(worker.iconLabel.contains("Running tests"))
                 XCTAssertEqual(worker.workerRunID, "worker")
                 XCTAssertTrue(worker.detail.contains("gpt-6"))
                 XCTAssertTrue(worker.detail.contains("Running tests"))
@@ -538,10 +540,13 @@ final class WorkCardStatusTests: XCTestCase {
     private func assertNoBodyLineRepeatsTitle(_ status: WorkCardStatus, file: StaticString = #filePath, line: UInt = #line) {
         let bodyLines = status.detail.isEmpty ? [] : status.detail.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         XCTAssertFalse(bodyLines.contains(""), "Unexpected empty line in detail for \(status.id): \(status.detail.debugDescription)", file: file, line: line)
-        let titleBody = status.summary.split(separator: ":", maxSplits: 1).dropFirst().first.map {
-            String($0).trimmingCharacters(in: .whitespaces)
-        } ?? status.summary
-        var parts = [status.summary, titleBody]
+        let titles = [status.popoverTitle ?? status.summary, status.summary]
+        var parts = titles.flatMap { title in
+            let titleBody = title.split(separator: ":", maxSplits: 1).dropFirst().first.map {
+                String($0).trimmingCharacters(in: .whitespaces)
+            } ?? title
+            return [title, titleBody]
+        }
         for separator in [" — ", " · ", ", "] {
             parts = parts.flatMap { $0.components(separatedBy: separator) }
         }
@@ -555,15 +560,38 @@ final class WorkCardStatusTests: XCTestCase {
         }
     }
 
+    func testWorkerCaptureUsesLiveStateComposition() {
+        for phase in 0..<3 {
+            let worker = BossCardStatusCapture.workerCheckStatus(phase)
+            XCTAssertEqual(worker.popoverTitle ?? worker.summary, "Worker: Spock")
+            XCTAssertEqual(worker.tone, phase < 2 ? .attention : .progress)
+            XCTAssertEqual(worker.workerRunID, "capture-worker")
+            XCTAssertEqual(worker.workerCheck, phase == 1 ? .checking : nil)
+            XCTAssertTrue(worker.detail.contains(phase < 2
+                ? "Hung — driver has stopped responding" : "Agent is actively working"))
+            assertNoBodyLineRepeatsTitle(worker)
+        }
+    }
+
     func testNoPopoverBodyLineRepeatsTitleOrItsParts() {
         // Worker
-        let live = WorkerLiveState(name: "Nog", slotId: 1, runId: "worker", model: "gemini-4-neon-medium",
-            shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: .working,
-            liveStatus: "Running Python analysis on review results", liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true)
-        let worker = status(task(), .worker, context: .init(column: .doing, liveState: live))
-        XCTAssertEqual(worker.summary, "Worker: Nog")
-        XCTAssertEqual(worker.detail, "gemini-4-neon-medium\nAgent is actively working\nRunning Python analysis on review results")
-        assertNoBodyLineRepeatsTitle(worker)
+        for (activity, hungSince, expectedActivity) in [
+            (WorkerActivity.working, nil, "Agent is actively working"),
+            (.working, "2026-12-03T12:00:00Z", "Hung — driver has stopped responding"),
+            (.waitingForInput, nil, "Waiting on user input"),
+        ] {
+            let live = WorkerLiveState(name: "Nog", slotId: 1, runId: "worker", model: "gemini-4-neon-medium",
+                shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: activity,
+                liveStatus: "Running Python analysis on review results", liveStatusAt: nil, recoveryStatus: nil,
+                tmuxHosted: true, hungSince: hungSince)
+            let worker = status(task(), .worker, context: .init(column: .doing, liveState: live, workerCheck: .checking))
+            XCTAssertEqual(worker.popoverTitle ?? worker.summary, "Worker: Nog")
+            XCTAssertEqual(worker.detail, "gemini-4-neon-medium\n\(expectedActivity)\nRunning Python analysis on review results")
+            XCTAssertEqual(worker.iconLabel, "Worker: Nog — \(expectedActivity) — Running Python analysis on review results")
+            XCTAssertEqual(worker.workerRunID, "worker")
+            XCTAssertEqual(worker.workerCheck, live.needsAttention ? .checking : nil)
+            assertNoBodyLineRepeatsTitle(worker)
+        }
 
         // CI (no checks + auto-fixed, and with structured checks)
         var ciTask = task()
@@ -686,6 +714,9 @@ final class WorkCardStatusTests: XCTestCase {
         let revisionContext = WorkCardSnapshotContext(column: .review, inReviewRevisions: [
             .init(id: "rev-1", revisionSeq: 1, name: "Fix", revisionParentPrUrl: revisionTask.prURL, blockedReason: "dependency")
         ])
-        assertNoBodyLineRepeatsTitle(status(revisionTask, .revision, context: revisionContext))
+        let revision = status(revisionTask, .revision, context: revisionContext)
+        XCTAssertEqual(revision.summary, "Revision: waiting for dependencies")
+        XCTAssertEqual(revision.detail, "dependency")
+        assertNoBodyLineRepeatsTitle(revision)
     }
 }

@@ -68,6 +68,8 @@ struct WorkCardStatus: Equatable, Identifiable {
     let symbol: String
     var summary: String
     var popoverTitle: String? = nil
+    var iconDescription: String? = nil
+    var iconLabel: String { iconDescription ?? summary }
     var workerRunID: String? = nil
     var workerCheck: LiveWorkerStateStore.CheckState? = nil
     var position: Int? = nil
@@ -373,9 +375,8 @@ struct WorkCardStatus: Equatable, Identifiable {
                     symbol: "person.crop.circle.fill",
                     summary: "Worker: \(live.displayName)",
                     detail: detailLines.joined(separator: "\n"))
-        let workerStatus = live.hungSince != nil ? "Worker hung"
-            : needsAttention ? "Worker needs attention" : "Worker " + live.activity.label.lowercased()
-        result.popoverTitle = "\(live.displayName) — \(workerStatus)"
+        result.iconDescription = (["Worker: \(live.displayName)", activity, progress]
+            .compactMap { $0 }.filter { !$0.isEmpty }).joined(separator: " — ")
         result.workerRunID = live.runId
         result.workerCheck = needsAttention ? context.workerCheck : nil
         return result
