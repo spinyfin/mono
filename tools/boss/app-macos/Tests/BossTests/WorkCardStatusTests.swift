@@ -2812,4 +2812,77 @@ final class WorkCardStatusTests: XCTestCase {
             "Ready for review.\n33 / 30 files: within small-overage allowance"
         )
     }
+
+    func testCIClickRefreshesPRChecksAndAppliesRuntimePatchInline() throws {
+        let model = ChatViewModel(socketPath: "/tmp/pr-recheck-\(UUID().uuidString).sock")
+        model.engine.simulateConnectedForTesting = true
+        model.products = [WorkProduct(id: "product", name: "Mono", slug: "mono", description: "",
+            repoRemoteURL: nil, status: "active", createdAt: "", updatedAt: "")]
+        model.selectedWorkProductID = "product"
+        var stale = WorkTask(id: "card-pr", productID: "product", projectID: nil, kind: "chore",
+            name: "PR card", description: "", status: "in_review", priority: "medium", ordinal: 1,
+            prURL: "https://github.com/spinyfin/mono/pull/4181", deletedAt: nil, createdAt: "", updatedAt: "")
+        stale.ciRequiredState = "fail"
+        stale.prMergeableState = "conflicting"
+        stale.mergeBlockingState = WorkMergeBlockingState(
+            kind: MergeBlockingKind.queueRejectedCi,
+            badgeLabel: "Queue rejected: CI",
+            statusLine: "Merge queue rejected due to failing checks",
+            tooltip: "The merge queue evicted this pull request because required checks failed."
+        )
+        let runtime = WorkTaskRuntime(workItemID: stale.id, executionStatus: nil,
+            runStatus: nil, executionID: nil, dispatchRetryAt: nil, dispatchWaitReason: nil, dispatchWaitSince: nil)
+        model.choresByProductID = ["product": [stale]]
+        model.taskRuntimesByID = [stale.id: runtime]
+        let row = WorkCardRenderState(model: model, id: stale.id, column: .review, style: .classic)
+        model.presentationUpdates.flush()
+
+        var requests: [[String: Any]] = []
+        model.engine.outboundRecorder = { requests.append($0) }
+
+        let initialCI = try XCTUnwrap(row.value?.snapshot.statuses.first { $0.id == .ci })
+        XCTAssertEqual(initialCI.tone, .pending)
+        let requestID = try XCTUnwrap(model.recheckWorker(initialCI))
+        model.presentationUpdates.flush()
+
+        let checkingCI = try XCTUnwrap(row.value?.snapshot.statuses.first { $0.id == .ci })
+        XCTAssertEqual(checkingCI.prCheck, .checking)
+        XCTAssertEqual(requests.last?["type"] as? String, "recheck_pr_checks")
+        XCTAssertEqual(requests.last?["work_item_id"] as? String, stale.id)
+        XCTAssertNil(model.recheckWorker(checkingCI), "duplicate clicks coalesce while refresh is in flight")
+
+        var refreshed = stale
+        refreshed.ciRequiredState = "success"
+        refreshed.mergeBlockingState = WorkMergeBlockingState(
+            kind: MergeBlockingKind.conflict,
+            badgeLabel: "Conflict",
+            statusLine: "Pull request has merge conflicts",
+            tooltip: "This pull request has merge conflicts with its base branch."
+        )
+        model.applyEventForTest(.workRuntimePatch(
+            productId: "product",
+            cards: [WorkRuntimePatchCard(item: .chore(refreshed), runtime: runtime)],
+            absent: [],
+            isComplete: true,
+            requestId: requestID,
+            revision: 2
+        ))
+        model.presentationUpdates.flush()
+
+        let greenCI = try XCTUnwrap(row.value?.snapshot.statuses.first { $0.id == .ci })
+        let conflictMerge = try XCTUnwrap(row.value?.snapshot.statuses.first { $0.id == .merge })
+        XCTAssertNil(greenCI.prCheck)
+        XCTAssertEqual(greenCI.tone, .good)
+        XCTAssertEqual(greenCI.summary, "CI: all required checks passed")
+        XCTAssertEqual(conflictMerge.tone, .attention)
+        XCTAssertEqual(conflictMerge.summary, "Merge: conflict needs attention")
+
+        let failingID = try XCTUnwrap(model.recheckWorker(greenCI))
+        model.applyEventForTest(.workError(message: "Could not refresh checks: rate limit", requestId: failingID))
+        model.presentationUpdates.flush()
+        let failedRefreshCI = try XCTUnwrap(row.value?.snapshot.statuses.first { $0.id == .ci })
+        XCTAssertEqual(failedRefreshCI.prCheck, .failed("Could not refresh checks: rate limit"))
+        XCTAssertEqual(failedRefreshCI.tone, .good, "refresh transport failure keeps last known check state")
+        XCTAssertNil(model.workErrorMessage, "refresh failures render inline in the popover, never as a modal")
+    }
 }

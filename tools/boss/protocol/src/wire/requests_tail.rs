@@ -25,6 +25,14 @@ macro_rules! remaining_requests {
                 run_id: String,
             },
 
+            /// Re-fetch the bound pull request's check, mergeability, and merge-queue
+            /// state from GitHub and return a fresh runtime card patch for the chain.
+            /// Replies with [`FrontendEvent::WorkRuntimePatch`] or
+            /// [`FrontendEvent::WorkError`].
+            RecheckPrChecks {
+                work_item_id: String,
+            },
+
             /// Re-evaluate current pane/driver liveness and return a fresh worker snapshot.
             RecheckWorkerLiveness {
                 run_id: String,

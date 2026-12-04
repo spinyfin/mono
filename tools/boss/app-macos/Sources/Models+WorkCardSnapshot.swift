@@ -63,6 +63,7 @@ struct WorkCardSnapshotContext: Equatable {
     var workerCheck: LiveWorkerStateStore.CheckState? = nil
     /// Clock used for "running for" elapsed text on attached workers.
     var now: Date? = nil
+    var prCheck: LiveWorkerStateStore.CheckState? = nil
     var dispatchWaitBlocker: DispatchWaitBlocker? = nil
     var dispatchFailures: [DispatchFailureAttempt] = []
     /// Pre-resolved free-text live-status subtitle. Callers compute any

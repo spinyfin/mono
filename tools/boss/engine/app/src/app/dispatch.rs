@@ -352,6 +352,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::QueryExecutions { .. } => on_heap(|| executions::handle_query_executions(ctx, r)),
         r @ FrontendRequest::ReadCiJobLog { .. } => on_heap(|| ci_jobs::handle_read_ci_job_log(ctx, r)),
         r @ FrontendRequest::ReapRun { .. } => on_heap(|| executions::handle_reap_run(ctx, r)),
+        r @ FrontendRequest::RecheckPrChecks { .. } => on_heap(|| pr_status::handle_recheck_pr_checks(ctx, r)),
         r @ FrontendRequest::RecheckWorkerLiveness { .. } => on_heap(|| panes::handle_recheck_worker_liveness(ctx, r)),
         r @ FrontendRequest::RecordEffortEscalation { .. } => {
             on_heap(|| effort::handle_record_effort_escalation(ctx, r))

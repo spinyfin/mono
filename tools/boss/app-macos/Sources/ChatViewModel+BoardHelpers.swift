@@ -458,14 +458,13 @@ extension ChatViewModel {
         let revisions = (inReviewRevisions(forParentTaskID: task.id) + doneRevisions(forParentTaskID: task.id))
             .sorted { ($0.revisionSeq ?? 0) < ($1.revisionSeq ?? 0) }
             .map(WorkCardRevisionRollup.init(revision:))
-        let targetPR = task.prURL ?? task.revisionParentPrUrl
         return WorkCardStatusInputs(
             runtime: runtime,
             inReviewRevisions: revisions,
             showsConflictClearedBadge: showsConflictClearedBadge(forPR: task.prURL),
             showsCIAutoFixedBadge: showsCIAutoFixedBadge(forPR: task.prURL),
             ciFailureBadge: ciFailureBadge(forPR: task.prURL),
-            ciRepairStatus: targetPR.flatMap { pr in ciRemediations.first { $0.prURL == pr }?.status }
+            ciRepairStatus: Self.effectiveCiRepairStatus(for: task, in: ciRemediations)
         )
     }
 
@@ -607,6 +606,7 @@ extension ChatViewModel {
                 attachedWorkers: attachedWorkers,
                 workerCheck: workCardWorkerCheck(liveState: liveState, attachedWorkers: attachedWorkers),
                 now: now,
+                prCheck: liveWorkerStates.prChecksByTaskID[task.id],
                 dispatchWaitBlocker: WorkCardLiveStatus.isQueued(task: task, runtime: runtime)
                     && WorkCardLiveStatus.isPendingExecution(runtime)
                     ? runtime?.dispatchWaitBlocker : nil,
@@ -642,5 +642,33 @@ extension ChatViewModel {
                 boardStyle: boardStyle
             )
         )
+    }
+
+    static func effectiveCiRepairStatus(for task: WorkTask, in remediations: [EngineAttemptListEntry]) -> String? {
+        guard let prURL = task.prURL ?? task.revisionParentPrUrl,
+              let latest = remediations.first(where: { $0.prURL == prURL }) else {
+            return nil
+        }
+        if latest.extra["repair_stopped"] == "false" {
+            return nil
+        }
+        if latest.extra["repair_stopped"] == "true" {
+            return latest.status
+        }
+        if latest.status == "abandoned",
+           let reason = latest.failureReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+           [
+               "merge_queue_trigger_superseded",
+               "new_head_sha_inflight",
+               "superseded_by_resolved_ci",
+               "superseded_by_conflict",
+               "superseded_by_merge_rebase",
+               "superseded_by_newer_attempt",
+               "pr_merged",
+               "verified_requeue",
+           ].contains(reason) {
+            return nil
+        }
+        return latest.status
     }
 }

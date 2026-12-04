@@ -160,6 +160,8 @@ struct WorkCardStatus: Equatable, Identifiable {
     var attachedWorkers: [WorkCardAttachedWorker] = []
     /// Count badge on the worker icon when more than one worker is attached.
     var workerCount: Int? = nil
+    var workItemID: String? = nil
+    var prCheck: LiveWorkerStateStore.CheckState? = nil
     var position: Int? = nil
     var detail: String = ""
     var shaComparison: WorkMergeIntent.ShaComparison? = nil
@@ -168,10 +170,27 @@ struct WorkCardStatus: Equatable, Identifiable {
     var repairReview: WorkMergeRepairReview? = nil
     var link: URL? = nil
     struct BuildLink: Equatable { let name: String; let url: URL }
+    struct CheckItem: Equatable, Identifiable {
+        enum State: String, Equatable { case passed, failed, pending }
+        var id: String { "\(name):\(state.rawValue):\(url?.absoluteString ?? "")" }
+        let name: String
+        let state: State
+        let statusLabel: String
+        let url: URL?
+    }
+    struct DistinctBlockerLine: Equatable {
+        let tone: Tone
+        let symbol: String
+        let text: String
+        var builds: [BuildLink] = []
+    }
     var builds: [BuildLink] = []
     /// Concrete blocking PR links (e.g. a dependency PR a revision waits on).
     var blockerLinks: [BuildLink] = []
     var requestMerge: Bool = false
+    var checks: [CheckItem] = []
+    var footerNote: String? = nil
+    var distinctBlocker: DistinctBlockerLine? = nil
     var linkTitle: String = "Open pull request"
     var secondaryLink: URL? = nil
     var secondaryLinkTitle: String? = nil
@@ -231,53 +250,208 @@ struct WorkCardStatus: Equatable, Identifiable {
         return [checks, aiReview.status, merging, worker(task, context), revision(task, context: context, pr: pr)]
     }
 
+    private struct CiRepairPresentation {
+        let exhausted: Bool
+        let repairing: Bool
+        let stopped: Bool
+    }
+
+    private static func resolveCiRepair(_ task: WorkTask, context: WorkCardSnapshotContext) -> CiRepairPresentation {
+        let exhausted = context.ciFailureBadge?.state == .exhausted || task.blockedReason == "ci_failure_exhausted"
+            || ["ci_transient_exhausted", "ci_fix_exhausted"].contains(task.reviewBlockedCategory ?? "")
+        let ciFixRevisionRunning = task.hasInProgressCiFixRevision
+        let infraRetrying = task.ciFailureClassifications.first?.isAutoRetry == true
+        let repairEnded = ["failed", "abandoned"].contains(context.ciRepairStatus ?? "")
+        // Exhausted budgets always win; only a non-blocked CI-fix revision whose
+        // structured target matches the current failure counts as repairing.
+        let repairing = !exhausted && (ciFixRevisionRunning || infraRetrying || (!repairEnded && (context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
+            || ["ci_transient_retrying", "ci_fix_revision_live"].contains(task.reviewBlockedCategory ?? ""))))
+        let stopped = !repairing && !exhausted && repairEnded
+        return CiRepairPresentation(exhausted: exhausted, repairing: repairing, stopped: stopped)
+    }
+
+    private struct ParsedCheckDetail {
+        var headChecks: [CheckItem] = []
+        var headBuilds: [BuildLink] = []
+        var headLines: [String] = []
+        var queueBuilds: [BuildLink] = []
+        var queueLines: [String] = []
+        var prHeadCiState: String? = nil
+    }
+
+    private static func parseCheckDetail(_ raw: String?) -> ParsedCheckDetail {
+        guard let data = raw?.data(using: .utf8),
+              let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return ParsedCheckDetail()
+        }
+        var out = ParsedCheckDetail()
+        for entry in entries {
+            let validURL: URL? = (entry["target_url"] as? String).flatMap { rawURL in
+                guard let url = URL(string: rawURL), ["https", "http"].contains(url.scheme) else { return nil }
+                return url
+            }
+            if (entry["surface"] as? String) == "merge_queue" {
+                if let headState = entry["pr_head_ci_state"] as? String, !headState.isEmpty {
+                    out.prHeadCiState = headState
+                }
+                if let url = validURL {
+                    out.queueBuilds.append(BuildLink(name: entry["name"] as? String ?? "Merge queue build", url: url))
+                }
+                if let name = entry["name"] as? String {
+                    out.queueLines.append((entry["conclusion"] as? String).map { "\(name): \($0)" } ?? name)
+                }
+                continue
+            }
+            guard let name = entry["name"] as? String, !name.isEmpty else { continue }
+            if let url = validURL {
+                out.headBuilds.append(BuildLink(name: name, url: url))
+            }
+            let conclusion = (entry["conclusion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let state: CheckItem.State
+            let statusLabel: String
+            if let explicitState = entry["state"] as? String {
+                switch explicitState {
+                case "passed":
+                    state = .passed
+                    statusLabel = entry["status_label"] as? String ?? "passed"
+                case "failed":
+                    state = .failed
+                    statusLabel = entry["status_label"] as? String ?? "failed"
+                default:
+                    state = .pending
+                    statusLabel = entry["status_label"] as? String ?? "running"
+                }
+            } else if let conclusion, !conclusion.isEmpty {
+                let upper = conclusion.uppercased()
+                if ["SUCCESS", "NEUTRAL", "SKIPPED"].contains(upper) {
+                    state = .passed
+                    statusLabel = upper == "SUCCESS" ? "passed" : conclusion.lowercased()
+                } else {
+                    state = .failed
+                    statusLabel = upper == "FAILURE" ? "failed" : conclusion.lowercased()
+                }
+            } else {
+                state = .pending
+                statusLabel = "running"
+            }
+            out.headChecks.append(CheckItem(name: name, state: state, statusLabel: statusLabel, url: validURL))
+            if let conclusion, !conclusion.isEmpty {
+                out.headLines.append("\(name): \(conclusion)")
+            } else if let explicitState = entry["state"] as? String {
+                out.headLines.append("\(name): \(entry["status_label"] as? String ?? explicitState)")
+            } else {
+                out.headLines.append(name)
+            }
+        }
+        return out
+    }
+
+    private static func distinctCiCardBlocker(
+        _ task: WorkTask,
+        context: WorkCardSnapshotContext,
+        queueBuilds: [BuildLink]
+    ) -> DistinctBlockerLine? {
+        let blocking = task.mergeBlockingState
+        let resolving = blocking?.kind == MergeBlockingKind.resolvingConflict
+            || task.mergeQueueState == "resolving_conflicts"
+            || (context.column == .doing && task.status == "blocked" && task.blockedReason == "merge_conflict")
+        if blocking?.kind == MergeBlockingKind.queueRejectedCi {
+            let repair = resolveCiRepair(task, context: context)
+            let suffix = repair.repairing ? " (repair in progress)"
+                : repair.stopped ? " (automatic repair stopped)"
+                : repair.exhausted ? " (automatic repair exhausted)"
+                : ""
+            return DistinctBlockerLine(
+                tone: repair.repairing ? .pending : .attention,
+                symbol: "nosign",
+                text: "Merge queue: rejected due to failing merge-group checks\(suffix)",
+                builds: queueBuilds
+            )
+        }
+        if resolving {
+            return DistinctBlockerLine(
+                tone: .progress,
+                symbol: "arrow.triangle.branch",
+                text: "Merge conflict: resolving conflicts with base branch"
+            )
+        }
+        if PrMergeability.isConflicting(task.prMergeableState)
+            || blocking.map({ MergeBlockingKind.conveysConflict($0.kind) }) == true {
+            let deferred = task.conflictResolutionDeferred && task.blockedReason != "merge_conflict"
+            let text = blocking?.kind == MergeBlockingKind.queueRejectedConflict
+                ? "Merge queue: rejected due to merge conflict with base branch"
+                : deferred
+                    ? "Merge conflict: conflicts with base branch (resolves when merge is requested)"
+                    : "Merge conflict: pull request conflicts with base branch"
+            return DistinctBlockerLine(
+                tone: deferred ? .pending : .attention,
+                symbol: deferred ? "arrow.triangle.branch" : "exclamationmark.triangle.fill",
+                text: text
+            )
+        }
+        if blocking?.kind == MergeBlockingKind.queueRejected {
+            return DistinctBlockerLine(
+                tone: .attention,
+                symbol: "nosign",
+                text: "Merge queue: " + (blocking?.statusLine ?? "request rejected")
+            )
+        }
+        return nil
+    }
+
     private static func ci(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> Self {
         var result = Self(id: .ci, tone: .neutral, symbol: "checkmark.circle", summary: "CI: no run reported")
+        let parsed = parseCheckDetail(task.ciRequiredDetail)
+        let effectiveState = parsed.prHeadCiState ?? task.ciRequiredState
         if pr != nil {
-            switch task.mergeBlockingState?.kind == MergeBlockingKind.queueRejectedCi ? "fail" : task.ciRequiredState {
-            case "success": result = Self(id: .ci, tone: .good, symbol: "checkmark.circle.fill", summary: "CI: all required checks passed")
+            switch effectiveState {
+            case "success":
+                result = Self(id: .ci, tone: .good, symbol: "checkmark.circle.fill", summary: "CI: all required checks passed")
             case "fail":
-                let exhausted = context.ciFailureBadge?.state == .exhausted || task.blockedReason == "ci_failure_exhausted"
-                    || ["ci_transient_exhausted", "ci_fix_exhausted"].contains(task.reviewBlockedCategory ?? "")
-                let queueFailure = task.mergeBlockingState?.kind == MergeBlockingKind.queueRejectedCi
-                let ciFixRevisionRunning = task.hasInProgressCiFixRevision
-                let infraRetrying = task.ciFailureClassifications.first?.isAutoRetry == true
-                let repairEnded = ["failed", "abandoned"].contains(context.ciRepairStatus ?? "")
-                // Exhausted budgets always win; only a non-blocked CI-fix revision whose
-                // structured target matches the current failure counts as repairing.
-                let repairing = !exhausted && (ciFixRevisionRunning || infraRetrying || (!repairEnded && (context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
-                    || ["ci_transient_retrying", "ci_fix_revision_live"].contains(task.reviewBlockedCategory ?? ""))))
-                let stopped = !repairing && !exhausted && repairEnded
-                // Without repair evidence the failure awaits diagnosis (amber), except a current-head queue failure with no fix.
-                let needsAttention = exhausted || stopped || (queueFailure && !repairing)
-                result = Self(id: .ci, tone: needsAttention ? .attention : .pending, symbol: "xmark.circle.fill",
-                              summary: repairing ? "CI: failed, repair in progress" : stopped ? "CI: failed, automatic repair stopped" : exhausted ? "CI: failed, automatic repair exhausted" : queueFailure ? "CI: failed, needs attention" : "CI: failed, repair eligibility unknown; awaiting diagnosis")
+                let repair = resolveCiRepair(task, context: context)
+                let needsAttention = repair.exhausted || repair.stopped
+                result = Self(
+                    id: .ci,
+                    tone: needsAttention ? .attention : .pending,
+                    symbol: "xmark.circle.fill",
+                    summary: repair.repairing ? "CI: failed, repair in progress"
+                        : repair.stopped ? "CI: failed, automatic repair stopped"
+                        : repair.exhausted ? "CI: failed, automatic repair exhausted"
+                        : "CI: failed, repair eligibility unknown; awaiting diagnosis"
+                )
                 if let badge = context.ciFailureBadge {
                     let count = badge.attemptCountLabel
                     if !count.isEmpty {
                         result.summary += " · \(count)"
                     }
                 }
-                if exhausted {
+                if repair.exhausted {
                     result.grantCiFixWorkItemID = task.id
                     if task.status == "done" {
                         result.grantCiFixDisabledReason = "This pull request has merged"
                     } else if task.status == "cancelled" {
                         result.grantCiFixDisabledReason = "This pull request is closed"
-                    } else if ciFixRevisionRunning {
+                    } else if task.hasInProgressCiFixRevision {
                         result.grantCiFixDisabledReason = "A CI-fix revision is already queued or running"
                     }
                 }
-                if ciFixRevisionRunning {
+                if task.hasInProgressCiFixRevision {
                     result.ciFixRevisionStatus = task.inProgressRevisionStatus?.summary
                         ?? "CI-fix revision is queued"
                 }
-            case "in_progress": result = Self(id: .ci, tone: .progress, symbol: "clock", summary: "CI: checks running")
-            default: break
+            case "in_progress":
+                result = Self(id: .ci, tone: .progress, symbol: "clock", summary: "CI: checks running")
+            default:
+                break
             }
+            result.workItemID = task.id
+            result.prCheck = context.prCheck
             result.link = pr?.appendingPathComponent("checks")
             result.linkTitle = "Open checks and builds"
+            result.distinctBlocker = distinctCiCardBlocker(task, context: context, queueBuilds: parsed.queueBuilds)
         }
+        result.checks = parsed.headChecks
+        result.builds = parsed.headBuilds
         var detailLines: [String] = []
         let visibleClassifications = task.ciRequiredState == "success"
             ? task.ciFailureClassifications.filter {
@@ -290,19 +464,9 @@ struct WorkCardStatus: Equatable, Identifiable {
                 detailLines.append(line)
             }
         }
-        if let data = task.ciRequiredDetail?.data(using: .utf8),
-           let checks = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-            result.builds = checks.compactMap { check in
-                guard let raw = check["target_url"] as? String, let url = URL(string: raw),
-                      ["https", "http"].contains(url.scheme) else { return nil }
-                return BuildLink(name: check["name"] as? String ?? "Build", url: url)
-            }
-            detailLines.append(contentsOf: checks.compactMap { check in
-                guard let name = check["name"] as? String else { return nil }
-                return (check["conclusion"] as? String).map { "\(name): \($0)" } ?? name
-            })
-        }
-        if context.showsCIAutoFixedBadge && context.ciFailureBadge == nil {
+        detailLines.append(contentsOf: parsed.headLines)
+        if context.showsCIAutoFixedBadge && context.ciFailureBadge == nil && effectiveState != "fail" {
+            result.footerNote = "CI was automatically fixed."
             detailLines.append("CI was automatically fixed.")
         }
         result.detail = detailLines.uniquedLines().joined(separator: "\n")
@@ -717,6 +881,20 @@ struct WorkCardStatus: Equatable, Identifiable {
         } else if PrMergeability.isConflicting(task.prMergeableState)
                     || blocking.map({ MergeBlockingKind.conveysConflict($0.kind) }) == true {
             result = Self(id: .merge, tone: .attention, symbol: "exclamationmark.triangle.fill", summary: "Merge: conflict needs attention")
+        } else if blocking?.kind == MergeBlockingKind.queueRejectedCi {
+            let repair = resolveCiRepair(task, context: context)
+            let summary: String
+            if repair.repairing {
+                summary = "Merge: merge queue rejected due to failing checks, repair in progress"
+            } else if repair.stopped {
+                summary = "Merge: merge queue rejected due to failing checks, automatic repair stopped"
+            } else if repair.exhausted {
+                summary = "Merge: merge queue rejected due to failing checks, automatic repair exhausted"
+            } else {
+                summary = "Merge: " + (blocking?.statusLine ?? "Merge queue rejected due to failing checks")
+            }
+            result = Self(id: .merge, tone: repair.repairing ? .pending : .attention, symbol: "nosign", summary: summary)
+            presentsBlockingStatusLine = !repair.repairing && !repair.stopped && !repair.exhausted
         } else if blocking?.kind == MergeBlockingKind.queueRejected
                     || blocking?.kind == MergeBlockingKind.mergeBlocked
                     || blocking?.kind == MergeBlockingKind.mergePaused {
@@ -814,6 +992,20 @@ struct WorkCardStatus: Equatable, Identifiable {
         ].compactMap { $0 }.filter { !$0.isEmpty })
         if let enqueuedAt = queue?.enqueuedAt {
             detailLines.append(Self.formatPopoverTimestamp(enqueuedAt, prefix: "Queued"))
+        }
+        if blocking?.kind == MergeBlockingKind.queueRejectedCi {
+            let parsed = parseCheckDetail(task.ciRequiredDetail)
+            let effectiveCi = parsed.prHeadCiState ?? task.ciRequiredState
+            if effectiveCi == "success" {
+                detailLines.append("Current head checks passed on the pull request.")
+            }
+            if !parsed.queueLines.isEmpty {
+                result.builds = parsed.queueBuilds
+                detailLines.append(contentsOf: parsed.queueLines)
+            } else if effectiveCi != "fail" {
+                result.builds = parsed.headBuilds
+                detailLines.append(contentsOf: parsed.headLines)
+            }
         }
         if WorkBlockedBadge.conflictClearedVisible(forTask: task, cleared: context.showsConflictClearedBadge,
                                                    isResolvingConflicts: resolving) {

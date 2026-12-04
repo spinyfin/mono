@@ -29,6 +29,7 @@ final class WorkCardRenderState: ObservableObject {
     private var lastLiveState: WorkerLiveState?
     private var lastWorkerCheck: LiveWorkerStateStore.CheckState?
     private var lastAttached: [WorkerLiveState] = []
+    private var lastPRCheck: LiveWorkerStateStore.CheckState?
     private var style: KanbanBoardStyle
     /// Set once a hidden card has rendered its hidden state (no selection, so
     /// no popover). It then waits for the board to come back, which
@@ -51,7 +52,8 @@ final class WorkCardRenderState: ObservableObject {
     }
 
     private func refresh(model: ChatViewModel, id: String, column: WorkBoardColumnKey, mode: WorkPresentationUpdates.CardRefreshMode) {
-        if mode == .liveOnly && column != .doing && column != .review { return }
+        let prCheck = model.liveWorkerStates.prChecksByTaskID[id]
+        if mode == .liveOnly && prCheck == lastPRCheck && column != .doing && column != .review { return }
         let isHidden = model.navigator.mode != .kanban
         if isHidden && settledWhileHidden { return }
         if mode != .liveOnly { settledWhileHidden = isHidden }
@@ -71,8 +73,9 @@ final class WorkCardRenderState: ObservableObject {
         let live = resolved.live
         let attached = resolved.attached
         let check = resolved.check
-        if mode == .liveOnly && live == lastLiveState && attached == lastAttached && check == lastWorkerCheck { return }
+        if mode == .liveOnly && live == lastLiveState && attached == lastAttached && check == lastWorkerCheck && prCheck == lastPRCheck { return }
         lastWorkerCheck = check
+        lastPRCheck = prCheck
         lastLiveState = live
         lastAttached = attached
         let snapshot = model.workCardSnapshot(

@@ -678,7 +678,9 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::QueryExecutions { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ReadCiJobLog { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ReapRun { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::RecheckWorkerLiveness { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::RecheckPrChecks { .. } | R::RecheckWorkerLiveness { .. } => {
+            ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+        }
         // Effort changes require the explicit escalation proposal.
         R::RecordEffortEscalation { .. } => ordered_unreplayable(
             WorkerAccess::Redirect(WorkerRedirect::EffortEscalation),
