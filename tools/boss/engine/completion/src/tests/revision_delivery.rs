@@ -349,7 +349,7 @@ async fn absorbing_findings_revision_rejected_when_pushed_head_still_conflicts_a
         let attempt = db
             .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
                 product_id: product,
-                work_item_id: root,
+                work_item_id: root.clone(),
                 pr_url: pr.into(),
                 pr_number: 3405,
                 head_branch: "my-feature".into(),
@@ -367,6 +367,42 @@ async fn absorbing_findings_revision_rejected_when_pushed_head_still_conflicts_a
             )
             .unwrap();
         db.set_conflict_resolution_revision_task_id(&attempt.id, &revision)
+            .unwrap();
+        // Simulate a clean mergeability sweep running `retire_stale_pending_conflict_attempts`
+        // while the absorbing revision is still in_review with a restarted queued writer:
+        // the attempt must survive so the completion gate below still enforces head movement.
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision])
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO work_executions (id, work_item_id, repo_remote_url, kind, status, created_at)
+                 SELECT 'exec_prior_completed', work_item_id, repo_remote_url, 'revision_implementation', 'completed',
+                        '2026-12-03T00:00:00Z'
+                 FROM work_executions WHERE id = ?1",
+                [&execution_id],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'ready' WHERE id = ?1",
+                [&execution_id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.retire_stale_pending_conflict_attempts(&root, true).unwrap(),
+            0,
+            "clean sweep must not abandon queue-eviction attempt linked to restarted in_review absorbing revision"
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+                [&execution_id],
+            )
             .unwrap();
 
         let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
