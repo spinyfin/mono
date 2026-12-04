@@ -734,7 +734,7 @@ final class WorkCardStatusTests: XCTestCase {
         )
         let nogStatus = status(task, .worker, context: .init(column: .doing, liveState: nog))
         XCTAssertEqual(nogStatus.workerPersona, "Nog")
-        let resolvedAvatar = try XCTUnwrap(WorkCardStatusPopoverContent.headerAvatar(for: nogStatus))
+        let resolvedAvatar = try XCTUnwrap(WorkCardStatusDetail.headerAvatar(for: nogStatus))
         let expectedPortrait = try XCTUnwrap(TrekIconAssets.portrait(forPersona: "Nog"))
         XCTAssertTrue(resolvedAvatar === expectedPortrait)
 
@@ -746,17 +746,17 @@ final class WorkCardStatusTests: XCTestCase {
         )
         let unknownStatus = status(task, .worker, context: .init(column: .doing, liveState: unknown))
         XCTAssertEqual(unknownStatus.workerPersona, "UnknownWorker")
-        XCTAssertNil(WorkCardStatusPopoverContent.headerAvatar(for: unknownStatus))
+        XCTAssertNil(WorkCardStatusDetail.headerAvatar(for: unknownStatus))
 
         let idleWorkerStatus = status(task, .worker, context: .init(column: .review))
         XCTAssertNil(idleWorkerStatus.workerPersona)
-        XCTAssertNil(WorkCardStatusPopoverContent.headerAvatar(for: idleWorkerStatus))
+        XCTAssertNil(WorkCardStatusDetail.headerAvatar(for: idleWorkerStatus))
 
         let nonWorkerWithPersona = WorkCardStatus(
             id: .ci, tone: .good, symbol: "checkmark.circle", summary: "CI: passed",
             workerPersona: "Nog"
         )
-        XCTAssertNil(WorkCardStatusPopoverContent.headerAvatar(for: nonWorkerWithPersona))
+        XCTAssertNil(WorkCardStatusDetail.headerAvatar(for: nonWorkerWithPersona))
     }
 
     func testWorkerPopoverContentRendersKnownAvatarAndFallsBackToGlyphForUnknown() throws {
