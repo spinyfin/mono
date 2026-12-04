@@ -256,6 +256,7 @@ fn load_recent_execution_usage(conn: &Connection, since_epoch_s: i64, now: i64) 
              WHERE CAST(finished_at AS INTEGER) >= ?1
                AND CAST(finished_at AS INTEGER) <= ?2
                AND started_at IS NOT NULL
+               AND EXISTS (SELECT 1 FROM work_runs wr2 WHERE wr2.execution_id = work_executions.id)
              ORDER BY CAST(finished_at AS INTEGER) DESC, id
              LIMIT ?3
          )
@@ -273,9 +274,6 @@ fn load_recent_execution_usage(conn: &Connection, since_epoch_s: i64, now: i64) 
            FROM recent_executions we
            CROSS JOIN work_runs wr INDEXED BY work_runs_execution_idx ON wr.execution_id = we.id
            LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
-          WHERE CAST(we.finished_at AS INTEGER) >= ?1
-            AND CAST(we.finished_at AS INTEGER) <= ?2
-            AND we.started_at IS NOT NULL
           ORDER BY CAST(we.finished_at AS INTEGER) DESC",
     )?;
     let rows = stmt.query_map(params![since_epoch_s, now, RUN_HISTORY_MAX_EXECUTIONS], |row| {
@@ -926,6 +924,14 @@ mod tests {
             conn.execute(
                 "INSERT INTO work_runs VALUES (?1, NULL, 100, 10, 0, 80, 2, NULL)",
                 [format!("exec-{i}")],
+            )
+            .unwrap();
+        }
+        // Newer spawn failures must not displace executions with measured runs.
+        for i in 0..super::RUN_HISTORY_MAX_EXECUTIONS {
+            conn.execute(
+                "INSERT INTO work_executions VALUES (?1, 'codex', 'gpt-sol', '0', '9000')",
+                [format!("runless-{i}")],
             )
             .unwrap();
         }
