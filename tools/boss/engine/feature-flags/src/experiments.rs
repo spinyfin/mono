@@ -2348,6 +2348,8 @@ mod tests {
         assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT));
         assert!(position(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT) < position(SLIM_WORKER_BRIEF_EXPERIMENT));
         assert!(position(CI_AS_BUILD_EXPERIMENT) < position(SLIM_WORKER_BRIEF_EXPERIMENT));
+        assert!(position(CI_FIX_DETAILED_BRIEF_EXPERIMENT) < position(SLIM_WORKER_BRIEF_EXPERIMENT));
+        assert!(position(crate::flags::ci_as_checkleft::KEY) < position(SLIM_WORKER_BRIEF_EXPERIMENT));
         let spec = EXPERIMENTS
             .iter()
             .find(|spec| spec.key == SLIM_WORKER_BRIEF_EXPERIMENT)
