@@ -2673,10 +2673,35 @@ pub(super) fn insert_question_with_liveness(
     {
         return Ok(QuestionInsertOutcome::Linked(canonical_id));
     }
+    let question_id = next_id("oq");
+    insert_question_row(
+        conn,
+        &task,
+        (execution_id, proposal_id, &question_id),
+        question,
+        worker,
+        (if parkable { "open" } else { "withdrawn" }, None),
+    )?;
+    Ok(if parkable {
+        QuestionInsertOutcome::Opened(question_id)
+    } else {
+        QuestionInsertOutcome::NotParkable(Some(question_id))
+    })
+}
+
+/// Shared question storage and stuck classification for legacy and gatekeeper ingress.
+pub(super) fn insert_question_row(
+    conn: &Connection,
+    task: &Task,
+    ids: (&str, &str, &str),
+    question: &OperatorQuestion,
+    worker: Option<&super::stuck_report::QuestionWorkerObservation>,
+    routing: (&str, Option<&str>),
+) -> Result<()> {
     let stuck_classification = if task.blocked_reason.is_some() || task.dispatch_failed_reason.is_some() {
-        let durable = super::stuck_report::classification(conn, &task, None)?;
+        let durable = super::stuck_report::classification(conn, task, None)?;
         if let Some(worker) = worker
-            && worker.still_eligible(conn, &task, &durable)?
+            && worker.still_eligible(conn, task, &durable)?
         {
             "S15_orphan_live_pid".to_owned()
         } else {
@@ -2685,29 +2710,25 @@ pub(super) fn insert_question_with_liveness(
     } else {
         "S8_operator_question".to_owned()
     };
-    let question_id = next_id("oq");
     let question_json = serde_json::to_string(question)?;
     conn.execute(
         "INSERT INTO operator_questions
-         (id, work_item_id, execution_id, proposal_id, question_json, original_question_json, status, withdrawn_reason, created_at, stuck_classification)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9)",
+         (id, work_item_id, execution_id, proposal_id, question_json, original_question_json, status, withdrawn_reason, created_at, stuck_classification, gatekeeper_event_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
-            question_id,
+            ids.2,
             task.id,
-            execution_id,
-            proposal_id,
+            ids.0,
+            ids.1,
             question_json,
-            if parkable { "open" } else { "withdrawn" },
-            if parkable { None } else { Some("task_not_parkable") },
+            routing.0,
+            if routing.0 == "withdrawn" { Some("task_not_parkable") } else { None },
             now_string(),
-            stuck_classification
+            stuck_classification,
+            routing.1,
         ],
     )?;
-    Ok(if parkable {
-        QuestionInsertOutcome::Opened(question_id)
-    } else {
-        QuestionInsertOutcome::NotParkable(Some(question_id))
-    })
+    Ok(())
 }
 
 pub(super) use crate::mappers::{OPERATOR_QUESTION_RECORD_SELECT, map_question};

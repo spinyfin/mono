@@ -383,7 +383,7 @@ fn loop_cap_and_storm_cap_fail_open_directly_to_open_human_cards() {
     }
     assert!(db.is_gatekeeper_loop_capped(&chore_loop.id).unwrap());
 
-    // 3rd question immediately fails open with passthrough_loop_cap!
+    // The third question exceeds the autonomous-resolution cap and fails open.
     let exec_3 = start_chore_execution(&db, &chore_loop.id);
     let q3 = sample_question("Third consecutive question?");
     submit_run_done_question(&db, &exec_3, &chore_loop.id, &q3, true, "loop-3");
@@ -411,7 +411,7 @@ fn loop_cap_and_storm_cap_fail_open_directly_to_open_human_cards() {
             .get_active_gatekeeper_event_for_item(&chore_storm.id)
             .unwrap()
             .unwrap();
-        // Mark forwarded (non-autonomous) so loop cap does NOT fire before storm cap!
+        // Forwarding resets the autonomous streak, isolating the storm-cap behavior.
         db.mark_gatekeeper_event_resolved(&ev.id, GatekeeperDisposition::Forwarded, Some("forwarded"), None)
             .unwrap();
         db.connect()
@@ -427,7 +427,7 @@ fn loop_cap_and_storm_cap_fail_open_directly_to_open_human_cards() {
             .unwrap();
     }
 
-    // 5th event in the same hour hits storm cap -> immediate passthrough_rate_limit!
+    // The fifth event exceeds the hourly cap and fails open.
     let exec_5 = start_chore_execution(&db, &chore_storm.id);
     let q5 = sample_question("Fifth question in an hour?");
     submit_run_done_question(&db, &exec_5, &chore_storm.id, &q5, true, "storm-5");
@@ -470,14 +470,15 @@ fn task_override_trigger_supersedes_active_gatekeeper_event_and_withdraws_pendin
         .unwrap();
     assert_eq!(db.list_gatekeeper_actions_for_event(&ev.id).unwrap(), vec![action]);
 
-    // Human moves task from blocked -> todo: triggers must supersede event & withdraw pending question.
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE tasks SET status = 'todo', blocked_reason = NULL WHERE id = ?1",
-            [&chore.id],
-        )
-        .unwrap();
+    // An explicit human move withdraws the question and cancels evaluation.
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "task_update",
+        "human",
+        "UPDATE tasks SET status = 'todo', blocked_reason = NULL WHERE id = ?1",
+        [&chore.id],
+    )
+    .unwrap();
 
     let ev_after = db.get_gatekeeper_event(&ev.id).unwrap().unwrap();
     assert_eq!(ev_after.state, GatekeeperEventState::Resolved);
@@ -608,7 +609,7 @@ fn migration_preserves_existing_operator_questions_and_foreign_key_links() {
     let q = sample_question("Shared build gate?");
     let q_json = serde_json::to_string(&q).unwrap();
 
-    // Rewind the database to the pre-gatekeeper schema with populated operator_questions + operator_question_links!
+    // The upgrade fixture retains questions and foreign-key links from the pre-gatekeeper schema.
     {
         let conn = db.connect().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
@@ -619,7 +620,7 @@ fn migration_preserves_existing_operator_questions_and_foreign_key_links() {
              DROP TABLE IF EXISTS operator_questions;
              DROP TABLE IF EXISTS gatekeeper_actions;
              DROP TABLE IF EXISTS gatekeeper_events;
-             DELETE FROM schema_migrations WHERE id = '20261203_2105_background_coordinator_gatekeeper';",
+             DELETE FROM schema_migrations WHERE id IN ('20261203_2105_background_coordinator_gatekeeper', '20261204_2310_preserve_gatekeeper_questions');",
         )
         .unwrap();
         crate::pr_flow::migrate_operator_questions(&conn).unwrap();
@@ -648,7 +649,7 @@ fn migration_preserves_existing_operator_questions_and_foreign_key_links() {
     }
     drop(db);
 
-    // Re-open through WorkDb::open -> runs migration inside BEGIN IMMEDIATE with PRAGMA foreign_keys = ON!
+    // Opening the database applies the migration in an immediate transaction with foreign keys enabled.
     let reopened = WorkDb::open(path).unwrap();
     let conn = reopened.connect().unwrap();
     let (preserved_q, orig_json): (String, Option<String>) = conn
@@ -834,162 +835,37 @@ fn flag_on_same_as_links_before_gatekeeper_ingress() {
 ///
 /// 1. Peak live non-terminal worker signals (`blocked`, `effort_escalation`)
 ///    per execution — matches `live_gatekeeper_turns_for_execution_in_tx`.
-const CALIBRATION_PEAK_LIVE_SIGNALS_PER_EXECUTION_SQL: &str = "
-SELECT COALESCE(MAX(n), 0)
-FROM (
-    SELECT COUNT(*) AS n
-    FROM worker_proposals
-    WHERE kind IN ('blocked', 'effort_escalation')
-    GROUP BY execution_id
-)";
+const CALIBRATION_PEAK_LIVE_SIGNALS_PER_EXECUTION_SQL: &str =
+    include_str!("../../calibration/peak_live_signals_per_execution.sql");
 
 /// 2. Peak gatekeeper-candidate worker signals per `work_item_id` within any
 ///    rolling 3600-second window `(t - 3600, t]` — matches
 ///    `count_item_events_in_window_in_tx` (catches bursts straddling clock-hour
 ///    boundaries and avoids double-counting `run_done` proposals that already
 ///    created an `operator_questions` row).
-const CALIBRATION_PEAK_SIGNALS_PER_ITEM_ROLLING_HOUR_SQL: &str = "
-WITH signals AS (
-    SELECT
-        work_item_id,
-        CAST(created_at AS INTEGER) AS ts
-    FROM operator_questions
-    UNION ALL
-    SELECT
-        COALESCE(p.work_item_id, e.work_item_id) AS work_item_id,
-        CAST(p.created_at AS INTEGER) AS ts
-    FROM worker_proposals p
-    LEFT JOIN work_executions e ON e.id = p.execution_id
-    WHERE COALESCE(p.work_item_id, e.work_item_id) IS NOT NULL
-      AND (
-          p.kind IN ('blocked', 'effort_escalation')
-          OR (
-              p.kind = 'run_done'
-              AND json_extract(p.payload_json, '$.outcome') = 'blocked'
-              AND json_extract(p.payload_json, '$.question') IS NULL
-          )
-      )
-)
-SELECT COALESCE(MAX(window_count), 0)
-FROM (
-    SELECT (
-        SELECT COUNT(*)
-        FROM signals b
-        WHERE b.work_item_id = a.work_item_id
-          AND b.ts > a.ts - 3600
-          AND b.ts <= a.ts
-    ) AS window_count
-    FROM signals a
-)";
+const CALIBRATION_PEAK_SIGNALS_PER_ITEM_ROLLING_HOUR_SQL: &str =
+    include_str!("../../calibration/peak_signals_per_item_rolling_hour.sql");
 
 /// 3. Peak consecutive non-withdrawn question rounds per PR revision chain
 ///    between delivered runs (or `task_status_audit` transitions to `done`) —
 ///    matches the revision-chain grouping and delivered-run reset rules of
 ///    `consecutive_autonomous_resolutions_in_tx`.
-const CALIBRATION_PEAK_CONSECUTIVE_QUESTION_ROUNDS_SQL: &str = "
-WITH RECURSIVE walk(task_id, current_id, kind, parent_task_id, depth) AS (
-    SELECT t.id, t.id, t.kind, t.parent_task_id, 0
-    FROM tasks t
-    UNION ALL
-    SELECT walk.task_id, parent.id, parent.kind, parent.parent_task_id, walk.depth + 1
-    FROM walk
-    JOIN tasks parent ON parent.id = walk.parent_task_id
-    WHERE walk.kind = 'revision' AND walk.depth < 63
-),
-roots AS (
-    SELECT w.task_id, w.current_id AS cycle_root_id
-    FROM walk w
-    WHERE w.depth = (
-        SELECT MAX(w2.depth) FROM walk w2 WHERE w2.task_id = w.task_id
-    )
-),
-resets AS (
-    SELECT
-        COALESCE(r.cycle_root_id, e.work_item_id) AS cycle_root_id,
-        CAST(e.finished_at AS INTEGER) AS ts
-    FROM work_executions e
-    LEFT JOIN roots r ON r.task_id = e.work_item_id
-    WHERE e.status = 'completed'
-      AND (
-          e.run_done_outcome = 'delivered'
-          OR (e.run_done_outcome IS NULL AND e.pr_url IS NOT NULL AND e.pr_url != '')
-      )
-      AND e.finished_at IS NOT NULL
-    UNION ALL
-    SELECT
-        COALESCE(r.cycle_root_id, a.work_item_id) AS cycle_root_id,
-        CAST(a.changed_at AS INTEGER) AS ts
-    FROM task_status_audit a
-    LEFT JOIN roots r ON r.task_id = a.work_item_id
-    WHERE a.property = 'status'
-      AND a.new_value = 'done'
-),
-rounds AS (
-    SELECT
-        COALESCE(r.cycle_root_id, q.work_item_id) AS cycle_root_id,
-        CAST(q.created_at AS INTEGER) AS ts
-    FROM operator_questions q
-    LEFT JOIN roots r ON r.task_id = q.work_item_id
-    WHERE q.status IN ('open', 'answered', 'pending_gatekeeper')
-),
-bucketed AS (
-    SELECT
-        rd.cycle_root_id,
-        (
-            SELECT COUNT(*)
-            FROM resets rs
-            WHERE rs.cycle_root_id = rd.cycle_root_id
-              AND rs.ts < rd.ts
-        ) AS delivery_epoch
-    FROM rounds rd
-)
-SELECT COALESCE(MAX(n), 0)
-FROM (
-    SELECT COUNT(*) AS n
-    FROM bucketed
-    GROUP BY cycle_root_id, delivery_epoch
-)";
+const CALIBRATION_PEAK_CONSECUTIVE_QUESTION_ROUNDS_SQL: &str =
+    include_str!("../../calibration/peak_consecutive_question_rounds.sql");
 
 /// 4. Peak proposal-to-decision latency (seconds) for live blocker /
 ///    effort-escalation proposals in `worker_proposals` — baseline for
 ///    `DEFAULT_GATEKEEPER_QUEUED_DEADLINE_SECS` (scaled by the 4x storm-burst
 ///    serial-drain margin).
-const CALIBRATION_PEAK_PROPOSAL_LATENCY_SECS_SQL: &str = "
-SELECT COALESCE(MAX(CAST(decided_at AS INTEGER) - CAST(created_at AS INTEGER)), 0)
-FROM worker_proposals
-WHERE kind IN ('blocked', 'effort_escalation')
-  AND decided_at IS NOT NULL
-  AND CAST(decided_at AS INTEGER) >= CAST(created_at AS INTEGER)";
+const CALIBRATION_PEAK_PROPOSAL_LATENCY_SECS_SQL: &str =
+    include_str!("../../calibration/peak_proposal_latency_secs.sql");
 
 /// 5. Peak question-to-answer and `task_status_audit` `awaiting_operator_answer`
 ///    hold-to-clear latency (seconds) — baseline for
 ///    `DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS` (scaled by a 2x policy
 ///    margin; live LLM evaluation latency still requires acceptance testing).
-const CALIBRATION_PEAK_QUESTION_LATENCY_SECS_SQL: &str = "
-WITH latencies AS (
-    SELECT CAST(answered_at AS INTEGER) - CAST(created_at AS INTEGER) AS secs
-    FROM operator_questions
-    WHERE status = 'answered'
-      AND answered_at IS NOT NULL
-      AND CAST(answered_at AS INTEGER) >= CAST(created_at AS INTEGER)
-    UNION ALL
-    SELECT (
-        SELECT MIN(CAST(clr.changed_at AS INTEGER)) - CAST(blk.changed_at AS INTEGER)
-        FROM task_status_audit clr
-        WHERE clr.work_item_id = blk.work_item_id
-          AND clr.property = 'blocked_reason'
-          AND clr.id > blk.id
-          AND clr.old_value = 'awaiting_operator_answer'
-          AND COALESCE(clr.new_value, '') != 'awaiting_operator_answer'
-          AND CAST(clr.changed_at AS INTEGER) >= CAST(blk.changed_at AS INTEGER)
-    ) AS secs
-    FROM task_status_audit blk
-    WHERE blk.property = 'blocked_reason'
-      AND blk.new_value = 'awaiting_operator_answer'
-)
-SELECT COALESCE(MAX(secs), 0)
-FROM latencies
-WHERE secs IS NOT NULL";
+const CALIBRATION_PEAK_QUESTION_LATENCY_SECS_SQL: &str =
+    include_str!("../../calibration/peak_question_latency_secs.sql");
 
 fn submit_live_blocked(db: &WorkDb, exec_id: &str, chore_id: &str, key: &str, background_coordinator: bool) -> String {
     let payload = serde_json::to_string(&BlockedProposalPayload {
@@ -1477,5 +1353,187 @@ fn ingress_distinguishes_missing_items_active_events_and_live_caps() {
         db.enqueue_gatekeeper_live_signal(&exec, GatekeeperTriggerKind::LiveBlocked, "{}")
             .unwrap(),
         GatekeeperIngressOutcome::TaskMissing
+    );
+}
+
+#[test]
+fn replacing_unparkable_question_preserves_attention_and_engine_disposition() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Repeated helper questions");
+    let first = start_chore_execution(&db, &chore.id);
+    let second = start_chore_execution(&db, &chore.id);
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&chore.id])
+        .unwrap();
+    drop(conn);
+    let q = sample_question("Keep the existing release configuration?");
+    submit_run_done_question(&db, &first, &chore.id, &q, true, "first-helper");
+    let original = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    submit_run_done_question(&db, &second, &chore.id, &q, true, "second-helper");
+    let preserved = db.get_gatekeeper_event(&original.id).unwrap().unwrap();
+    assert_eq!(preserved.state, GatekeeperEventState::Passthrough);
+    assert_eq!(
+        preserved.disposition,
+        Some(GatekeeperDisposition::PassthroughUnavailable)
+    );
+    let groups = db
+        .list_attention_groups(&chore.product_id, None, None, Some("question"), None)
+        .unwrap();
+    assert!(groups.iter().any(|g| g.grouping_key
+        == format!(
+            "worker_question|{first}|{}",
+            original.operator_question_id.as_deref().unwrap()
+        )));
+    assert_eq!(
+        db.get_active_gatekeeper_event_for_item(&chore.id)
+            .unwrap()
+            .unwrap()
+            .execution_id,
+        second
+    );
+}
+
+#[test]
+fn in_review_reason_changes_leave_unparkable_question_available_to_timeout() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Helper during CI recovery");
+    let exec = start_chore_execution(&db, &chore.id);
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&chore.id])
+        .unwrap();
+    drop(conn);
+    let q = sample_question("Keep the existing release configuration?");
+    submit_run_done_question(&db, &exec, &chore.id, &q, true, "helper-ci");
+    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "ci_recovery",
+        "engine",
+        "UPDATE tasks SET blocked_reason = 'ci_failed' WHERE id = ?1",
+        [&chore.id],
+    )
+    .unwrap();
+    assert!(db.get_gatekeeper_event(&event.id).unwrap().unwrap().state.is_active());
+    let promoted = db
+        .promote_overdue_gatekeeper_events(
+            event.created_at.parse::<i64>().unwrap() + GATEKEEPER_QUEUED_DEADLINE_SECS,
+            GATEKEEPER_QUEUED_DEADLINE_SECS,
+            GATEKEEPER_EVALUATION_DEADLINE_SECS,
+        )
+        .unwrap();
+    assert_eq!(promoted.len(), 1);
+    assert!(promoted[0].question_attention.is_some());
+}
+
+#[test]
+fn engine_replaces_live_signal_with_distinct_disposition() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Live signal replacement");
+    let exec = start_chore_execution(&db, &chore.id);
+    db.enqueue_gatekeeper_live_signal(&exec, GatekeeperTriggerKind::LiveBlocked, "{}")
+        .unwrap();
+    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    let q = sample_question("Keep the existing release configuration?");
+    submit_run_done_question(&db, &exec, &chore.id, &q, true, "replace-live");
+    assert_eq!(
+        db.get_gatekeeper_event(&event.id).unwrap().unwrap().disposition,
+        Some(GatekeeperDisposition::SupersededByNewerEvent)
+    );
+}
+
+#[test]
+fn engine_reason_change_preserves_pending_question_until_attention_fallback() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Pending question during recovery");
+    let exec = start_chore_execution(&db, &chore.id);
+    let q = sample_question("Keep the existing release configuration?");
+    submit_run_done_question(&db, &exec, &chore.id, &q, true, "pending-recovery");
+    db.record_worker_awaiting_operator_answer(&exec, "blocked", &q)
+        .unwrap()
+        .unwrap();
+    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "recovery",
+        "engine",
+        "UPDATE tasks SET blocked_reason = 'worker_failed' WHERE id = ?1",
+        [&chore.id],
+    )
+    .unwrap();
+    assert!(db.get_gatekeeper_event(&event.id).unwrap().unwrap().state.is_active());
+    assert_eq!(
+        db.list_operator_questions(&chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::PendingGatekeeper
+    );
+    let promoted = db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+    assert_eq!(promoted.len(), 1);
+    assert!(promoted[0].question_attention.is_some());
+    assert_eq!(
+        load_task(&db, &chore.id).blocked_reason.as_deref(),
+        Some("worker_failed")
+    );
+}
+
+#[test]
+fn superseded_question_attention_keeps_its_original_typed_answer() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let prerequisite = create_test_chore(&db, product.id.clone(), "Original prerequisite");
+    let chore = create_test_chore(&db, product.id, "Redeclared helper");
+    let exec = start_chore_execution(&db, &chore.id);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&chore.id])
+        .unwrap();
+    let mut q = sample_question("Wait for the original prerequisite?");
+    q.answer_type = OperatorAnswerType::LinkPrerequisiteTask {
+        existing_id: Some(prerequisite.id.clone()),
+        existing_pr: None,
+        work_item_id: prerequisite.id.clone(),
+        name: prerequisite.name.clone(),
+        pr_url: None,
+    };
+    submit_run_done_question(&db, &exec, &chore.id, &q, true, "original-typed");
+    let original = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    submit_run_done_question(
+        &db,
+        &exec,
+        &chore.id,
+        &sample_question("Use a different configuration?"),
+        true,
+        "new-question",
+    );
+    let groups = db
+        .list_attention_groups(&chore.product_id, None, None, Some("question"), None)
+        .unwrap();
+    let key = format!("worker_question|{exec}|{}", original.operator_question_id.unwrap());
+    let group = groups.iter().find(|g| g.grouping_key == key).unwrap();
+    let members = db.list_attentions_for_group(&group.id).unwrap();
+    db.answer_attention(&members[0].id, Some("yes".into()), false, false)
+        .unwrap();
+    let actioned = db
+        .action_attention_group(
+            &group.id,
+            false,
+            &Default::default(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    assert_eq!(actioned.produced_work_item_ids.len(), 1);
+    let dependencies = db
+        .list_dependencies(boss_protocol::ListDependenciesInput {
+            work_item: actioned.produced_work_item_ids[0].clone(),
+            direction: Some(boss_protocol::DependencyDirection::Prereqs),
+        })
+        .unwrap();
+    assert!(
+        dependencies
+            .prerequisites
+            .iter()
+            .any(|edge| edge.prerequisite_id == prerequisite.id)
     );
 }
