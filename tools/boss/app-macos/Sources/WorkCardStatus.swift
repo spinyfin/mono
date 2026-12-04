@@ -265,6 +265,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             result = Self(id: .merge, tone: .attention, symbol: "nosign", summary: "Merge: could not pause merging", detail: error)
         } else if queue?.state == "merged" {
             result = Self(id: .merge, tone: .good, symbol: symbol, summary: "Merge: merged")
+            presentsQueueState = true
         } else if resolving {
             result = Self(id: .merge, tone: .progress, symbol: symbol, summary: "Merge: resolving conflicts")
         } else if task.conflictResolutionDeferred && task.blockedReason != "merge_conflict"

@@ -586,7 +586,24 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(reviewWithFindings.detail, "Unresolved findings remain.\nLast reviewed abc1234; current head def5678\nFinding count is not supplied by the engine.")
         assertNoBodyLineRepeatsTitle(reviewWithFindings)
 
-        // Merge (queued GitHub, queued Trunk, conflict, blocked, changes_requested, unrequested)
+        for (state, category, expectedSummary) in [
+            ("not_reviewed", "review_gave_up", "AI review: failed without a verdict; needs attention"),
+            ("stale", "", "AI review: stale (older head abcdef1, current head not reviewed)"),
+            ("", "", "AI review: not started"),
+        ] {
+            var review = task()
+            review.aiReviewState = state.isEmpty ? nil : state
+            review.reviewBlockedCategory = category.isEmpty ? nil : category
+            review.lastReviewedSha = state == "stale" ? "abcdef1234567890" : nil
+            review.reviewBlockedReason = "Review service unavailable."
+            review.aiReviewBadge = .init(label: "Review", systemImage: "clock", tooltip: "Last attempt at 10:00")
+            let reviewStatus = status(review, .aiReview)
+            XCTAssertEqual(reviewStatus.summary, expectedSummary)
+            XCTAssertEqual(reviewStatus.detail, "Review service unavailable.\nLast attempt at 10:00")
+            assertNoBodyLineRepeatsTitle(reviewStatus)
+        }
+
+        // Merge
         var queuedGitHub = task()
         queuedGitHub.mergeQueueState = "queued"
         queuedGitHub.mergeQueueDetail = #"{"position":1,"state":"AWAITING_CHECKS","enqueued_at":"2026-12-03T10:00:00Z"}"#
@@ -598,6 +615,46 @@ final class WorkCardStatusTests: XCTestCase {
         queuedTrunk.mergeQueueState = "queued"
         queuedTrunk.mergeQueueDetail = #"{"source":"trunk","state":"tests_passed"}"#
         assertNoBodyLineRepeatsTitle(status(queuedTrunk, .merge))
+
+        var mergedTask = task()
+        mergedTask.mergeQueueDetail = #"{"state":"merged","enqueued_at":"2026-12-03T10:00:00Z"}"#
+        mergedTask.reviewRequiredState = "approved"
+        let merged = status(mergedTask, .merge, context: .init(column: .review, showsConflictClearedBadge: true))
+        XCTAssertEqual(merged.summary, "Merge: merged")
+        XCTAssertEqual(merged.detail, "Queued at 2026-12-03T10:00:00Z\nConflict cleared automatically.\nApproved")
+        XCTAssertFalse(merged.detail.lowercased().contains("merged"))
+        assertNoBodyLineRepeatsTitle(merged)
+
+        var endedIntent = task()
+        endedIntent.mergeIntent = .init(status: "needs_review", approvedHeadSha: "97039ca1234",
+                                        decidedHeadSha: "8d2a3561234", detail: "Review before merging")
+        endedIntent.mergeBlockingState = .init(kind: MergeBlockingKind.mergeBlocked, badgeLabel: "Merge blocked",
+                                               statusLine: "Review before merging", tooltip: "Review before merging")
+        let ended = status(endedIntent, .merge)
+        XCTAssertEqual(ended.summary, "Merge: Review before merging")
+        XCTAssertTrue(ended.detail.contains("97039ca → 8d2a356"))
+        assertNoBodyLineRepeatsTitle(ended)
+
+        var activeIntent = task()
+        activeIntent.mergeIntent = .init(status: "active", approvedHeadSha: "97039ca1234")
+        let active = status(activeIntent, .merge)
+        XCTAssertEqual(active.summary, "Merge: requested, waiting for readiness")
+        assertNoBodyLineRepeatsTitle(active)
+
+        var disarmTask = task()
+        disarmTask.mergeQueueDetail = #"{"disarm_error":"Queue service unavailable","status_label":"Retry after reconnecting"}"#
+        let disarm = status(disarmTask, .merge)
+        XCTAssertEqual(disarm.summary, "Merge: could not pause merging")
+        XCTAssertTrue(disarm.detail.contains("Queue service unavailable"))
+        XCTAssertTrue(disarm.detail.contains("Retry after reconnecting"))
+        assertNoBodyLineRepeatsTitle(disarm)
+
+        var resolvingTask = task()
+        resolvingTask.mergeBlockingState = .init(kind: MergeBlockingKind.resolvingConflict, badgeLabel: "Resolving",
+                                                statusLine: "Resolving conflicts", tooltip: "A repair worker is updating the branch.")
+        let resolving = status(resolvingTask, .merge)
+        XCTAssertEqual(resolving.summary, "Merge: resolving conflicts")
+        assertNoBodyLineRepeatsTitle(resolving)
 
         var conflictTask = task()
         conflictTask.prMergeableState = "conflicting"
@@ -613,6 +670,10 @@ final class WorkCardStatusTests: XCTestCase {
         var changesRequestedTask = task()
         changesRequestedTask.reviewRequiredState = "changes_requested"
         assertNoBodyLineRepeatsTitle(status(changesRequestedTask, .merge))
+        changesRequestedTask.hasInProgressRevision = true
+        let revising = status(changesRequestedTask, .merge)
+        XCTAssertEqual(revising.summary, "Merge: requested changes being revised")
+        assertNoBodyLineRepeatsTitle(revising)
 
         assertNoBodyLineRepeatsTitle(status(task(), .merge))
 
