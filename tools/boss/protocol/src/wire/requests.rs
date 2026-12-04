@@ -139,13 +139,13 @@ pub enum FrontendRequest {
     /// only never-started rows (`queued` / `ready` / `waiting_dependency`)
     /// are accepted. Live or mid-flight rows are refused with a message
     /// that points at `bossctl agents stop` (or `work cancel` for the
-    /// broader non-terminal case). Operator-supplied `reason` is recorded
+    /// broader non-terminal case). The caller-supplied `reason` is recorded
     /// in the engine audit trail and the terminalization log line so the
     /// cancellation is distinct from `orphaned` (engine lost the run) and
     /// `abandoned`.
     CancelExecution {
         execution_id: String,
-        /// Operator-supplied reason for the audit trail. Optional; when
+        /// Caller-supplied reason for the audit trail. Optional; when
         /// absent the engine records a default of `explicit cancel`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -233,7 +233,7 @@ pub enum FrontendRequest {
         body: String,
     },
 
-    /// Operator-authored reply in a bucket-2 comment's thread.
+    /// Human-authored follow-up reply in a bucket-2 comment's thread.
     /// Only valid while the comment is `answered` — replying to any other
     /// status is a `WorkError` (in particular, a comment still `answering`
     /// rejects a second follow-up rather than queuing it; design
@@ -1872,7 +1872,7 @@ pub enum FrontendRequest {
         reason: Option<String>,
     },
 
-    /// Operator entry point for the auto-populate Planner/Materializer.
+    /// Manual entry point for the auto-populate Planner/Materializer.
     /// Builds the same `PlannerInput` the design-PR-merge
     /// trigger builds — from the project's stored `design_doc_path`,
     /// fetched live from GitHub — and runs the identical claim →
