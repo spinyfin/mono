@@ -538,6 +538,9 @@ pub async fn on_conflict_detected_with(
         && latest.pr_url == candidate.pr_url
         && matches!(latest.status.as_str(), "failed" | "abandoned")
         && !work_db
+            .is_conflict_attempt_waived_by_human_resume(&latest.id)
+            .unwrap_or(false)
+        && !work_db
             .has_live_conflict_revision_for_pr(&candidate.pr_url)
             .unwrap_or(true)
     {
@@ -636,6 +639,7 @@ pub async fn on_conflict_detected_with(
     // upfront flip+unblock cycle to avoid redundant state changes on every
     // sweep. The blocked-parent reconciliation is handled below via the
     // re-arm path; we fall through there when `rearm` says blocked.
+    let mut superseded_stale_attempt = retire_dead_superseded_conflict_revisions(work_db, &candidate.work_item_id) > 0;
     match work_db.active_conflict_resolution_for_work_item(&candidate.work_item_id) {
         Ok(Some(ref active_crz)) if active_crz.revision_task_id.is_some() => {
             match work_db.rearm_blocked_merge_conflict_signal(&candidate.work_item_id) {
@@ -657,6 +661,7 @@ pub async fn on_conflict_detected_with(
                         SupersedeOutcome::Superseded => {
                             // Fall through: mark_chore_blocked → insert_conflict_resolution
                             // creates a new row → spawn fresh revision.
+                            superseded_stale_attempt = true;
                         }
                         SupersedeOutcome::StoppedRepeatedBlocker(updated) => {
                             publish_repeated_declared_blocker_stop(publisher, work_db, &updated).await;
@@ -819,6 +824,7 @@ pub async fn on_conflict_detected_with(
                                     // at the now-freed UNIQUE key, and spawns a
                                     // replacement revision — which unblocks the parent
                                     // back to in_review once it spawns.
+                                    superseded_stale_attempt = true;
                                 }
                                 SupersedeOutcome::StoppedRepeatedBlocker(updated) => {
                                     publish_repeated_declared_blocker_stop(publisher, work_db, &updated).await;
@@ -1106,6 +1112,26 @@ pub async fn on_conflict_detected_with(
                                         attempt_id = ?latest.as_ref().map(|c| c.id.as_str()),
                                         "conflict_watch: base or PR head advanced after repeated declared blocker; inserting a fresh attempt",
                                     );
+                                } else if let Some(latest_row) = latest.as_ref()
+                                    && work_db
+                                        .is_conflict_attempt_waived_by_human_resume(&latest_row.id)
+                                        .unwrap_or(false)
+                                {
+                                    tracing::info!(
+                                        work_item_id = %candidate.work_item_id,
+                                        pr_url = %candidate.pr_url,
+                                        attempt_id = %latest_row.id,
+                                        terminal_status = other,
+                                        "conflict_watch: latest terminal conflict attempt was waived by human resume; freeing slot for fresh attempt",
+                                    );
+                                    if let Err(err) = work_db.release_conflict_resolution_key(&latest_row.id) {
+                                        tracing::warn!(
+                                            work_item_id = %candidate.work_item_id,
+                                            attempt_id = %latest_row.id,
+                                            ?err,
+                                            "conflict_watch: failed to release human-waived conflict attempt UNIQUE key",
+                                        );
+                                    }
                                 } else {
                                     tracing::debug!(
                                         work_item_id = %candidate.work_item_id,
@@ -1562,14 +1588,29 @@ pub async fn on_conflict_detected_with(
             // it back so the parent stays in Review while the fix continues.
             task_unblocked_for_revision =
                 blocking_signal::unblock_for_revision(work_db, SignalKind::MergeConflict, candidate, &a.id);
+        } else if a.status == "abandoned" {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                attempt_id = %a.id,
+                failure_reason = ?a.failure_reason,
+                churn_guard_threshold = crate::work::CHURN_GUARD_THRESHOLD,
+                churn_guard_window_secs = crate::work::CHURN_GUARD_WINDOW_SECS,
+                "conflict_watch: conflict resolution attempt pre-abandoned; stopping automatic remediation for human attention",
+            );
         }
         // a.status == "abandoned" (churn guard) with no revision_task_id:
         // parent stays blocked — this is the human-attention terminal.
     }
 
+    let attempt_stopped = attempt
+        .as_ref()
+        .is_some_and(|a| matches!(a.status.as_str(), "abandoned" | "failed"));
+
     // Publish parent state-change event.
     // - Flipped to blocked (churn cap, create_revision failure, UNIQUE-collision
-    //   with no active revision): "blocked_merge_conflict"
+    //   with no active revision), or superseded a dead revision / stopped an
+    //   attempt on an already-blocked parent: "blocked_merge_conflict"
     // - Fix vehicle spawned (parent is now/stays `in_review` with revision
     //   in Doing): "conflict_revision_in_flight"
     // - Pure no-op (idempotent UNIQUE collision with existing revision): no event
@@ -1581,7 +1622,7 @@ pub async fn on_conflict_detected_with(
                 "conflict_revision_in_flight",
             )
             .await;
-    } else if task_flipped_to_blocked {
+    } else if task_flipped_to_blocked || attempt_stopped || superseded_stale_attempt {
         publisher
             .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "blocked_merge_conflict")
             .await;
@@ -1602,13 +1643,19 @@ pub async fn on_conflict_detected_with(
         base_ref_oid = ?probe.base_ref_oid,
         attempt_id = ?attempt.as_ref().map(|a| a.id.as_str()),
         attempt_status = ?attempt.as_ref().map(|a| a.status.as_str()),
+        attempt_failure_reason = ?attempt.as_ref().and_then(|a| a.failure_reason.as_deref()),
         task_flipped_to_blocked,
         task_unblocked_for_revision,
+        superseded_stale_attempt,
         raw_mergeable = %probe.raw_mergeable,
         raw_merge_state_status = %probe.raw_merge_state_status,
         "conflict_watch: PR conflicts with base; conflict detection ran",
     );
-    task_flipped_to_blocked || task_unblocked_for_revision || minted_revision
+    task_flipped_to_blocked
+        || task_unblocked_for_revision
+        || minted_revision
+        || attempt_stopped
+        || superseded_stale_attempt
 }
 
 /// Result of inspecting an in-flight conflict-resolution attempt for staleness
@@ -1788,6 +1835,41 @@ fn supersede_if_stale(
         "superseded by a fresh merge-conflict detection cycle",
     );
     SupersedeOutcome::Superseded
+}
+
+/// Close any `merge-conflict:` revision of `work_item_id` whose spawning
+/// attempt was already superseded on an earlier pass (for example when its
+/// worker was still draining at supersession time) and that no longer has a
+/// live or queued execution.
+fn retire_dead_superseded_conflict_revisions(work_db: &WorkDb, work_item_id: &str) -> usize {
+    let Ok(revision_ids) = work_db.open_superseded_conflict_revisions(work_item_id) else {
+        return 0;
+    };
+    let mut closed = 0;
+    for revision_task_id in &revision_ids {
+        if work_db
+            .is_conflict_revision_running_or_queued(revision_task_id)
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let archival_reason = format!(
+            "spawning merge-conflict attempt was already superseded and revision is no longer running \
+             (work_item_id={work_item_id}, revision_task_id={revision_task_id})"
+        );
+        if let Ok(Some(_)) = work_db.close_moot_revision_task(
+            revision_task_id,
+            ArchiveProvenance::new(ARCHIVE_MECHANISM_CONFLICT_WATCH_SUPERSESSION, &archival_reason),
+        ) {
+            closed += 1;
+            tracing::info!(
+                work_item_id,
+                revision_task_id,
+                "conflict_watch: closed a dead merge-conflict revision of an already-superseded attempt",
+            );
+        }
+    }
+    closed
 }
 
 /// Close `revision_task_id` (a moot merge-conflict/CI-fix revision) because

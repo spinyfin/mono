@@ -187,3 +187,402 @@ async fn churn_abandoned_attempt_spawns_no_revision() {
     );
     assert_eq!(reason.as_deref(), Some("merge_conflict"));
 }
+
+#[tokio::test]
+async fn conflict_watch_does_not_supersede_or_churn_abandon_revision_resumed_by_human() {
+    use crate::work::SubmitWorkerProposalInput;
+    use boss_protocol::{OperatorAnswer, ProposalKind};
+    use serde_json::json;
+
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/255";
+    let (product, chore) = make_in_review(&db, "C-resumed-rev", pr);
+
+    db.record_merge_intent(&chore, pr, Some("head456")).unwrap();
+
+    // Plant two prior superseded conflict attempts in the same 1h window so the
+    // next detection spawns the 3rd attempt (meaning a spurious supersession +
+    // 4th insert would immediately trip CHURN_GUARD_THRESHOLD = 3).
+    for sha in ["s1", "s2"] {
+        let earlier = db
+            .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+                product_id: product.clone(),
+                work_item_id: chore.clone(),
+                pr_url: pr.into(),
+                pr_number: 255,
+                head_branch: "feature".into(),
+                base_branch: "main".into(),
+                base_sha_at_trigger: Some(sha.into()),
+                head_sha_before: Some("head456".into()),
+            })
+            .unwrap()
+            .unwrap();
+        db.abandon_conflict_resolution_for_supersede(&earlier.id, "superseded_stale_head")
+            .unwrap();
+    }
+
+    // 3rd attempt spawns a conflict revision via conflict_watch.
+    let pub_ = Arc::new(RecordingPublisher::default());
+    on_conflict_detected(
+        &db,
+        pub_.as_ref(),
+        None,
+        &open_checker(),
+        &candidate(&product, &chore, pr),
+        &probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only())),
+    )
+    .await;
+
+    let active_attempt = db
+        .active_conflict_resolution_for_work_item(&chore)
+        .unwrap()
+        .expect("3rd attempt must be active");
+    let rev_id = active_attempt
+        .revision_task_id
+        .clone()
+        .expect("3rd attempt must spawn a conflict revision");
+
+    // Step 1: The conflict worker rebases, preserves commit `6926ed00`, and fails
+    // on a dangling `bin/checkleft` symlink in the push hook (`worker_failed`, `autostart = 0`).
+    let worker_exec = db.list_executions(Some(&rev_id)).unwrap().pop().unwrap_or_else(|| {
+        db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&rev_id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .preferred_workspace_id("ws-255")
+                .pr_url(pr)
+                .build(),
+        )
+        .unwrap()
+    });
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions
+            SET status = 'running',
+                preferred_workspace_id = 'ws-255',
+                cube_workspace_id = 'ws-255',
+                preserved_commit_id = '6926ed00'
+          WHERE id = ?1",
+        rusqlite::params![worker_exec.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'active', autostart = 0 WHERE id = ?1",
+        rusqlite::params![rev_id],
+    )
+    .unwrap();
+    drop(conn);
+    db.record_worker_failure(&worker_exec.id, "bin/checkleft: dangling symlink")
+        .unwrap();
+
+    // Step 2: Progression (`S13_revision_chain`) diagnoses the broken symlink and
+    // asks the human to `resume` or `park`.
+    let prog = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&rev_id)
+                .kind(ExecutionKind::Progression)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    db.capture_progression_neighbourhood(&prog.id).unwrap();
+    db.record_progression_episode(&prog.id, "fp-255", "S13_revision_chain")
+        .unwrap();
+    let payload = json!({
+        "outcome": "blocked",
+        "summary": "Waiting on external repair before retrying",
+        "criterion": "1",
+        "question": {
+            "text": "The checkleft shim failed on this machine. What should happen next?",
+            "answer_type": {
+                "kind": "multiple_choice",
+                "choices": ["Resume conflict revision", "Park this item"],
+                "options": [
+                    {"label": "Resume conflict revision", "disposition": "resume"},
+                    {"label": "Park this item", "disposition": "park"}
+                ]
+            },
+            "explanation": "Context:\nThe revision failed before pushing.\nRecommendation:\nResume once repaired."
+        }
+    })
+    .to_string();
+    let submitted = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &prog.id,
+            work_item_id: &rev_id,
+            kind: ProposalKind::RunDone,
+            payload_json: &payload,
+            idempotency_key: "prog-255",
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        submitted.proposal.state,
+        boss_protocol::ProposalState::Applied,
+        "decision_reason={:?}",
+        submitted.proposal.decision_reason
+    );
+    db.finish_progression_declared(&prog.id).unwrap();
+
+    // Step 3: Human answers `resume`.
+    let answer_outcome = db
+        .answer_operator_question(
+            &rev_id,
+            OperatorAnswer::MultipleChoice {
+                value: "Resume conflict revision".into(),
+            },
+        )
+        .unwrap();
+    assert!(
+        answer_outcome.minted_execution,
+        "answering resume must mint a ready execution"
+    );
+
+    // Step 4: One minute later, `conflict_watch` polls the PR. It must NOT treat
+    // the resumed revision as dead, must NOT archive it, and must NOT create/abandon
+    // a 4th conflict_resolutions attempt.
+    on_conflict_detected(
+        &db,
+        pub_.as_ref(),
+        None,
+        &open_checker(),
+        &candidate(&product, &chore, pr),
+        &probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only())),
+    )
+    .await;
+
+    let rev_after = task(&db, &rev_id);
+    assert_eq!(
+        rev_after.status,
+        TaskStatus::Todo,
+        "resumed conflict revision must stay live in todo, not be archived by conflict_watch"
+    );
+    assert!(rev_after.deleted_at.is_none());
+    assert!(rev_after.archived_at.is_none());
+
+    let attempts = db.list_conflict_resolutions(None, &[], Some(&chore), None).unwrap();
+    assert_eq!(
+        attempts.len(),
+        3,
+        "no 4th replacement attempt may be minted while the resumed revision is queued"
+    );
+    assert_eq!(
+        db.get_conflict_resolution(&active_attempt.id).unwrap().unwrap().status,
+        "pending"
+    );
+    let open_stopped: Vec<_> = db
+        .list_attention_items_for_work_item(&chore)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.kind == crate::work::CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND && a.status == "open")
+        .collect();
+    assert!(
+        open_stopped.is_empty(),
+        "conflict_remediation_stopped attention must not fire when the human-resumed revision is running/queued"
+    );
+}
+
+#[tokio::test]
+async fn genuinely_dead_fourth_attempt_clears_in_progress_flag_and_surfaces_needs_human() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/258";
+    let (product, chore) = make_in_review(&db, "C-dead-stop-card", pr);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_mergeable_state = 'conflicting', ci_required_state = 'success' WHERE id = ?1",
+            [&chore],
+        )
+        .unwrap();
+    db.record_merge_intent(&chore, pr, Some("head456")).unwrap();
+    db.start_merge_conflict_resolution(&chore, pr, "main").unwrap();
+
+    // Attempt 1 (`s1`) spawned a conflict revision (`stray_rev`) that was still draining when
+    // `s1` was superseded, and then stopped idle (`todo, autostart = 0` with a failed execution).
+    let first_earlier = db
+        .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+            product_id: product.clone(),
+            work_item_id: chore.clone(),
+            pr_url: pr.into(),
+            pr_number: 258,
+            head_branch: "feature".into(),
+            base_branch: "main".into(),
+            base_sha_at_trigger: Some("s1".into()),
+            head_sha_before: Some("head000".into()),
+        })
+        .unwrap()
+        .unwrap();
+    let stray_rev = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&chore)
+                .description("Stray superseded conflict revision")
+                .created_via(format!(
+                    "{}{}",
+                    boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX,
+                    first_earlier.id
+                ))
+                .force_duplicate(true)
+                .build(),
+            &open_checker(),
+        )
+        .unwrap();
+    db.set_conflict_resolution_revision_task_id(&first_earlier.id, &stray_rev.id)
+        .unwrap();
+    db.abandon_conflict_resolution_for_supersede(&first_earlier.id, "superseded_stale_head")
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1",
+        [&stray_rev.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'todo', autostart = 0 WHERE id = ?1",
+        [&stray_rev.id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let second_earlier = db
+        .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+            product_id: product.clone(),
+            work_item_id: chore.clone(),
+            pr_url: pr.into(),
+            pr_number: 258,
+            head_branch: "feature".into(),
+            base_branch: "main".into(),
+            base_sha_at_trigger: Some("s2".into()),
+            head_sha_before: Some("head456".into()),
+        })
+        .unwrap()
+        .unwrap();
+    db.abandon_conflict_resolution_for_supersede(&second_earlier.id, "superseded_stale_head")
+        .unwrap();
+
+    let pub_ = Arc::new(RecordingPublisher::default());
+    on_conflict_detected(
+        &db,
+        pub_.as_ref(),
+        None,
+        &open_checker(),
+        &candidate(&product, &chore, pr),
+        &probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only())),
+    )
+    .await;
+    assert_eq!(
+        task(&db, &stray_rev.id).status,
+        TaskStatus::Archived,
+        "dead conflict revision of an already-superseded attempt must be closed on conflict detection"
+    );
+
+    let active_attempt = db.active_conflict_resolution_for_work_item(&chore).unwrap().unwrap();
+    let rev_id = active_attempt.revision_task_id.unwrap();
+
+    // Simulate the 3rd attempt's worker failing with NO human resume.
+    let worker_exec = db.list_executions(Some(&rev_id)).unwrap().pop().unwrap_or_else(|| {
+        db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&rev_id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .pr_url(pr)
+                .build(),
+        )
+        .unwrap()
+    });
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+            rusqlite::params![worker_exec.id],
+        )
+        .unwrap();
+    db.record_worker_failure(&worker_exec.id, "unresolved semantic conflict")
+        .unwrap();
+    // Put parent in blocked: merge_conflict before the 4th detection pass to exercise
+    // the pre-blocked re-arm path where task_flipped_to_blocked is false.
+    db.mark_chore_blocked_merge_conflict(&chore, pr).unwrap();
+    pub_.events.lock().await.clear();
+
+    let transitioned = on_conflict_detected(
+        &db,
+        pub_.as_ref(),
+        None,
+        &open_checker(),
+        &candidate(&product, &chore, pr),
+        &probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only())),
+    )
+    .await;
+    assert!(
+        transitioned,
+        "superseding dead revision into churn stop must report transition"
+    );
+    assert!(
+        !pub_.events.lock().await.is_empty(),
+        "conflict_watch must publish work_item_changed when superseding into churn stop on an already-blocked parent"
+    );
+
+    let archived_rev = task(&db, &rev_id);
+    assert_eq!(archived_rev.status, TaskStatus::Archived);
+
+    let parent = match db.get_work_item(&chore).unwrap() {
+        WorkItem::Chore(t) | WorkItem::Task(t) => t,
+        other => panic!("expected chore, got {other:?}"),
+    };
+    assert_eq!(parent.status, TaskStatus::Blocked);
+    assert_eq!(parent.blocked_reason.as_deref(), Some("merge_conflict"));
+    assert!(
+        !parent.has_in_progress_revision,
+        "archived revision must not leave has_in_progress_revision = true"
+    );
+    let blocking = parent.merge_blocking_state.expect("must have merge_blocking_state");
+    assert_eq!(blocking.kind, boss_protocol::MERGE_BLOCKING_KIND_CONFLICT);
+    assert!(
+        blocking.badge_label.contains("needs a human"),
+        "{}",
+        blocking.badge_label
+    );
+    let stopped_attentions: Vec<_> = db
+        .list_attention_items_for_work_item(&chore)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.kind == crate::work::CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND && a.status == "open")
+        .collect();
+    assert_eq!(
+        stopped_attentions.len(),
+        1,
+        "conflict_remediation_stopped attention must still fire for genuinely repeated failed resolutions"
+    );
+
+    // If a human now explicitly resets the conflict churn watermark, conflict_watch re-arms
+    // past the prior failed/abandoned attempts, spawns a fresh conflict revision, and does not
+    // re-open `conflict_remediation_stopped`.
+    assert!(db.record_human_conflict_churn_reset(&chore).unwrap());
+    let rearmed = on_conflict_detected(
+        &db,
+        pub_.as_ref(),
+        None,
+        &open_checker(),
+        &candidate(&product, &chore, pr),
+        &probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only())),
+    )
+    .await;
+    assert!(rearmed, "conflict_watch must re-arm after explicit human churn reset");
+    let fresh_active = db
+        .active_conflict_resolution_for_work_item(&chore)
+        .unwrap()
+        .expect("fresh attempt must be active after human reset");
+    assert!(fresh_active.revision_task_id.is_some());
+    let open_after_reset: Vec<_> = db
+        .list_attention_items_for_work_item(&chore)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.kind == crate::work::CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND && a.status == "open")
+        .collect();
+    assert!(open_after_reset.is_empty());
+}
