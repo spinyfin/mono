@@ -2329,13 +2329,46 @@ async fn maybe_spawn_conflict_revision(
     match work_db.absorbable_revision_for_work_item(&candidate.work_item_id) {
         Ok(Some(absorbing_revision_id)) => {
             match work_db.set_conflict_resolution_revision_task_id(&attempt.id, &absorbing_revision_id) {
-                Ok(Some(_)) => {}
+                Ok(Some(_)) => {
+                    // Pending absorbing revisions receive `revision_conflict_notice`
+                    // at dispatch prompt composition; an already-running absorbing
+                    // worker is notified via the completion-gate rejection in
+                    // `conflict_delivery_gate.rs`, which carries full rebase
+                    // instructions and blocks completion until the PR is mergeable.
+                    conflict_ladder::record_tier(
+                        work_db,
+                        attempt,
+                        tier,
+                        "deferred",
+                        &format!("existing revision {absorbing_revision_id} on this PR absorbs conflict resolution"),
+                    );
+                    tracing::info!(
+                        work_item_id = %candidate.work_item_id,
+                        pr_url = %candidate.pr_url,
+                        attempt_id = %attempt.id,
+                        absorbing_revision_id = %absorbing_revision_id,
+                        "conflict_watch: existing pending/running revision on PR absorbs merge conflict; \
+                         not spawning a separate conflict revision",
+                    );
+                    return ConflictSpawn::Absorbed {
+                        revision_task_id: absorbing_revision_id,
+                    };
+                }
                 Ok(None) => {
                     tracing::warn!(
                         attempt_id = %attempt.id,
                         revision_task_id = %absorbing_revision_id,
-                        "conflict_watch: attempt row vanished before absorbing revision_task_id could be stamped",
+                        "conflict_watch: attempt row vanished or became terminal before absorbing \
+                         revision_task_id could be stamped",
                     );
+                    conflict_ladder::record_tier(
+                        work_db,
+                        attempt,
+                        tier,
+                        "deferred",
+                        &format!("attempt vanished before absorbing revision {absorbing_revision_id} could be linked"),
+                    );
+                    return ConflictSpawn::Deferred;
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -2344,26 +2377,16 @@ async fn maybe_spawn_conflict_revision(
                         ?err,
                         "conflict_watch: failed to stamp absorbing revision_task_id",
                     );
+                    conflict_ladder::record_tier(
+                        work_db,
+                        attempt,
+                        tier,
+                        "deferred",
+                        &format!("failed to stamp absorbing revision {absorbing_revision_id}: {err}"),
+                    );
+                    return ConflictSpawn::Transient;
                 }
             }
-            conflict_ladder::record_tier(
-                work_db,
-                attempt,
-                tier,
-                "deferred",
-                &format!("existing revision {absorbing_revision_id} on this PR absorbs conflict resolution"),
-            );
-            tracing::info!(
-                work_item_id = %candidate.work_item_id,
-                pr_url = %candidate.pr_url,
-                attempt_id = %attempt.id,
-                absorbing_revision_id = %absorbing_revision_id,
-                "conflict_watch: existing pending/running revision on PR absorbs merge conflict; \
-                 not spawning a separate conflict revision",
-            );
-            return ConflictSpawn::Absorbed {
-                revision_task_id: absorbing_revision_id,
-            };
         }
         Ok(None) => {}
         Err(err) => {

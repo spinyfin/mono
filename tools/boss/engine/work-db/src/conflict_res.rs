@@ -135,7 +135,6 @@ impl WorkDb {
         let conn = self.connect()?;
         let root_id = crate::chain_helpers::chain_root(&conn, work_item_id)?;
         let member_ids = crate::chain_helpers::collect_chain_revision_ids(&conn, &root_id)?;
-        let writer_kind = "kind NOT IN ('pr_review', 'pr_review_guide', 'progression', 'answer_agent')";
         let mut candidates: Vec<(bool, String, String)> = Vec::new();
         for rev_id in member_ids {
             let Some(task) = query_task(&conn, &rev_id)? else {
@@ -144,23 +143,9 @@ impl WorkDb {
             if task.created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX) {
                 continue;
             }
-            if !is_conflict_revision_running_or_queued_on(&conn, &rev_id)? {
+            let Some(started) = absorbable_revision_state_on(&conn, &task)? else {
                 continue;
-            }
-            let (started, any_writer): (bool, bool) = conn.query_row(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM work_executions
-                                    WHERE work_item_id = ?1 AND {writer_kind}
-                                      AND status IN ('claimed', 'running', 'waiting_human')),
-                            EXISTS(SELECT 1 FROM work_executions
-                                    WHERE work_item_id = ?1 AND {writer_kind})"
-                ),
-                params![rev_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            if !any_writer && !task.autostart {
-                continue;
-            }
+            };
             candidates.push((started, task.created_at, rev_id));
         }
         candidates.sort_by(|a, b| (!a.0, &a.1, &a.2).cmp(&(!b.0, &b.1, &b.2)));
@@ -170,20 +155,19 @@ impl WorkDb {
     /// Is this conflict-resolution revision genuinely being, or about to be,
     /// worked? Checked in order:
     ///   1. The task row must exist and not be soft-deleted.
-    ///   2. A writer execution a worker has started (claimed, running, waiting
-    ///      on a human) means a worker may be writing to the PR branch, so the
-    ///      revision is live whatever the task `status` says (a `blocked` task
-    ///      can still own a running execution). Read-only review/progression
-    ///      runs do not count as writers.
+    ///   2. An execution a worker has started (claimed, running, waiting on
+    ///      a human, review or merge) means a worker may be writing to the PR
+    ///      branch, so the revision is live whatever the task `status` says
+    ///      (a `blocked` task can still own a running execution).
     ///   3. A `blocked` revision parked on an architectural-mismatch question
     ///      — open, or dismissed without an answer — is still the attempt's
     ///      live fix vehicle. Dismissal applies none of the answer's effects,
     ///      so the poller must not supersede it or mint a competitor.
-    ///   4. A `blocked: dependency` revision with a queued writer execution, a
-    ///      restarted `in_review` revision (one with a prior `completed` writer
-    ///      and a new queued writer), or a `todo`/`active` revision with a
-    ///      queued writer execution (or never dispatched within a short grace
-    ///      window) is live too. A task whose writer executions are all
+    ///   4. For a `todo`/`active` task, a still-queued execution (queued,
+    ///      ready, waiting on a dependency) is live too, as is a task that has
+    ///      never been dispatched and was created within a short grace
+    ///      window. A queued execution behind a `blocked` task is not: no
+    ///      worker will be dispatched for it. A task whose executions are all
     ///      terminal is dead: the task `status` survives a worker death or
     ///      engine restart, so it is not trusted on its own.
     pub fn is_conflict_revision_running_or_queued(&self, revision_task_id: &str) -> Result<bool> {
@@ -1980,38 +1964,125 @@ pub(crate) fn mark_conflict_resolution_succeeded_at_rung_in_tx(
     Ok(updated)
 }
 
+const WRITER_EXECUTION_KIND_SQL: &str = "kind NOT IN ('pr_review', 'pr_review_guide', 'progression', 'answer_agent')";
+
+/// True when `work_item_id` has a live writer execution (`claimed`/`running`/
+/// `waiting_human`), or has a newly queued writer execution (`queued`/`ready`/
+/// `waiting_dependency`/`dispatch_paused`) on an absorbing revision or a
+/// restarted `in_review` revision (one with a prior `completed` writer).
+/// Used by queue-eviction retirement so a restarted `in_review` absorbing
+/// revision is not retired before its new run completes.
+pub(crate) fn has_active_or_queued_writer_execution_on(
+    conn: &Connection,
+    work_item_id: &str,
+    created_via: &str,
+) -> Result<bool> {
+    let (started, queued, completed): (bool, bool, bool) = conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL}
+                              AND status IN ('claimed', 'running', 'waiting_human')),
+                    EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL}
+                              AND status IN ('queued', 'ready', 'waiting_dependency', 'dispatch_paused')),
+                    EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL}
+                              AND status = 'completed')"
+        ),
+        params![work_item_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if started {
+        return Ok(true);
+    }
+    let is_absorbing = !created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX);
+    Ok(queued && (completed || is_absorbing))
+}
+
+/// Absorption-specific liveness predicate for non-conflict revisions.
+/// Returns `Ok(Some(started))` when `task` can absorb a merge conflict (where
+/// `started` is true for a running writer execution), or `Ok(None)` otherwise.
+fn absorbable_revision_state_on(conn: &Connection, task: &Task) -> Result<Option<bool>> {
+    if task.deleted_at.is_some() {
+        return Ok(None);
+    }
+    let (started, queued, completed, any): (bool, bool, bool, bool) = conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL}
+                              AND status IN ('claimed', 'running', 'waiting_human')),
+                    EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL}
+                              AND status IN ('queued', 'ready', 'waiting_dependency')),
+                    EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL}
+                              AND status = 'completed'),
+                    EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL})"
+        ),
+        params![task.id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    if started {
+        return Ok(Some(true));
+    }
+    if task.parked_at.is_some() {
+        return Ok(None);
+    }
+    if task.status == TaskStatus::Blocked {
+        let open_question: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')
+                 OR EXISTS(SELECT 1 FROM operator_question_links WHERE work_item_id = ?1 AND status = 'open')",
+            [&task.id],
+            |row| row.get(0),
+        )?;
+        if open_question || (task.blocked_reason.as_deref() == Some("dependency") && queued) {
+            return Ok(Some(false));
+        }
+        return Ok(None);
+    }
+    if task.status == TaskStatus::InReview {
+        return Ok((completed && queued).then_some(false));
+    }
+    if !matches!(task.status, TaskStatus::Todo | TaskStatus::Active) {
+        return Ok(None);
+    }
+    if queued {
+        return Ok(Some(false));
+    }
+    if any || !task.autostart {
+        return Ok(None);
+    }
+    let created: i64 = task.created_at.parse().unwrap_or(0);
+    let now: i64 = now_string().parse().unwrap_or(0);
+    Ok((now - created <= UNDISPATCHED_REVISION_GRACE_SECS).then_some(false))
+}
+
 /// Same liveness rules as [`WorkDb::is_conflict_revision_running_or_queued`],
 /// evaluated on an already-open connection so a caller holding an IMMEDIATE
 /// transaction sees a consistent snapshot.
 fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id: &str) -> Result<bool> {
-    let row: Option<(String, Option<String>, String, Option<String>)> = conn
+    let row: Option<(String, String)> = conn
         .query_row(
-            "SELECT status, blocked_reason, created_at, parked_at
-             FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+            "SELECT status, created_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
             params![revision_task_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((status, blocked_reason, created_at, parked_at)) = row else {
+    let Some((status, created_at)) = row else {
         return Ok(false);
     };
-    let writer_kind = "kind NOT IN ('pr_review', 'pr_review_guide', 'progression', 'answer_agent')";
-    let (started, queued, completed, any): (bool, bool, bool, bool) = conn.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM work_executions
-                            WHERE work_item_id = ?1 AND {writer_kind}
-                              AND status IN ('claimed', 'running', 'waiting_human')),
-                    EXISTS(SELECT 1 FROM work_executions
-                            WHERE work_item_id = ?1 AND {writer_kind}
-                              AND status IN ('queued', 'ready', 'waiting_dependency')),
-                    EXISTS(SELECT 1 FROM work_executions
-                            WHERE work_item_id = ?1 AND {writer_kind}
-                              AND status = 'completed'),
-                    EXISTS(SELECT 1 FROM work_executions
-                            WHERE work_item_id = ?1 AND {writer_kind})"
-        ),
+    let (started, queued, any): (bool, bool, bool) = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_executions
+                        WHERE work_item_id = ?1
+                          AND status NOT IN ('queued', 'ready', 'waiting_dependency',
+                                             'completed', 'failed', 'abandoned', 'cancelled', 'orphaned')),
+                EXISTS(SELECT 1 FROM work_executions
+                        WHERE work_item_id = ?1
+                          AND status IN ('queued', 'ready', 'waiting_dependency')),
+                EXISTS(SELECT 1 FROM work_executions WHERE work_item_id = ?1)",
         params![revision_task_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     if started {
         return Ok(true);
@@ -2031,12 +2102,6 @@ fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id
             )?)
     {
         return Ok(true);
-    }
-    if status == "blocked" {
-        return Ok(blocked_reason.as_deref() == Some("dependency") && queued);
-    }
-    if status == "in_review" {
-        return Ok(completed && queued);
     }
     if !matches!(status.as_str(), "todo" | "active") {
         return Ok(false);

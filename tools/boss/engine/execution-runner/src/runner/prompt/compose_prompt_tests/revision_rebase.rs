@@ -156,4 +156,35 @@ fn dispatch_notice_reads_the_revision_chain_roots_conflict_snapshot() {
     assert!(notice.contains("Conflict known at dispatch"), "{notice}");
     assert!(notice.contains("conflicts with `main`"), "{notice}");
     assert!(notice.contains("src/review.rs"), "{notice}");
+
+    // Dedicated `merge-conflict:*` revisions must NOT include the absorption clause.
+    let conflict_rev = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&parent.id)
+                .description("Resolve merge conflicts")
+                .created_via(format!(
+                    "{}{}",
+                    crate::work::CREATED_VIA_MERGE_CONFLICT_PREFIX,
+                    attempt.id
+                ))
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    let mut conflict_exec = revision_execution(pr);
+    conflict_exec.work_item_id = conflict_rev.id;
+    let dedicated_notice = super::super::revision_rebase::revision_conflict_notice(&db, &conflict_exec).unwrap();
+    assert!(
+        dedicated_notice.contains("Conflict known at dispatch"),
+        "{dedicated_notice}"
+    );
+    assert!(
+        dedicated_notice.contains("conflicts with `main`."),
+        "{dedicated_notice}"
+    );
+    assert!(
+        !dedicated_notice.contains("absorbs"),
+        "dedicated conflict revision must not say it absorbs the conflict: {dedicated_notice}"
+    );
 }

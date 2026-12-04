@@ -125,7 +125,11 @@ impl WorkerCompletionHandler {
             format!("Known conflicting files: {}.", files.join(", "))
         };
         let detail = format!(
-            "A mergeable revision was not delivered to {pr_url}: {reason}. A changed local or remote head alone does not prove the conflict is resolved. {files}"
+            "A mergeable revision was not delivered to {pr_url}: {reason}. A changed local or remote head alone does \
+             not prove the conflict is resolved. {files} Rebase onto the PR's base branch via \
+             `\"$CUBE_BIN\" workspace local-rebase --pr <bound-pr-number> --json`, resolve every conflicted commit \
+             from the base upward (integrating both sides), re-run validation, push with `\"$CUBE_BIN\" pr update`, \
+             and verify GitHub reports `MERGEABLE` before declaring done."
         );
         if !self
             .finalize_worker_failure(execution, &detail, WorkerFailureBasis::DeliveredWithoutPr)
