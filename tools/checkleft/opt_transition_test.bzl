@@ -1,5 +1,6 @@
 """Analysis test that checkleft_opt builds checkleft in opt with pipelining off."""
 
+load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 
 # Inspect settings directly: output directory mnemonics also encode transition
@@ -97,3 +98,15 @@ checkleft_opt_config_test = rule(
         ),
     },
 )
+
+def _materialized_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+    executable = target[DefaultInfo].files_to_run.executable
+    producers = [action for action in analysistest.target_actions(env) if executable in action.outputs.to_list()]
+    asserts.equals(env, 1, len(producers))
+    if producers:
+        asserts.equals(env, "CopyOptExecutable", producers[0].mnemonic, "the downloaded executable must contain bytes, not a symlink to an intermediate output")
+    return analysistest.end(env)
+
+checkleft_opt_materialized_test = analysistest.make(_materialized_impl)

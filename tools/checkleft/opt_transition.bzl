@@ -26,10 +26,16 @@ def _opt_binary_impl(ctx):
     binary = ctx.attr.binary[0]
     src = binary[DefaultInfo].files_to_run.executable
     out = ctx.actions.declare_file(ctx.label.name)
-    ctx.actions.symlink(
-        output = out,
-        target_file = src,
-        is_executable = True,
+
+    # Repobin downloads top-level outputs before executing them. A symlink here
+    # can leave its intermediate target remote and therefore dangling locally.
+    # Copy the bytes into the declared output so that it is self-contained.
+    ctx.actions.run_shell(
+        inputs = [src],
+        outputs = [out],
+        arguments = [src.path, out.path],
+        command = 'cp "$1" "$2" && chmod +x "$2"',
+        mnemonic = "CopyOptExecutable",
     )
     return [
         DefaultInfo(
