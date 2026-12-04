@@ -577,6 +577,7 @@ pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
     },
     RetiredExperiment {
         key: TERSE_WORKER_OUTPUT_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::All,
         on: "2026-12-02",
         outcome: RetiredExperimentOutcome::Restarted,
         successor: Some(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
@@ -590,12 +591,14 @@ pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
     },
     RetiredExperiment {
         key: REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::All,
         on: "2026-12-03",
         outcome: RetiredExperimentOutcome::Adopted,
         successor: None,
     },
     RetiredExperiment {
         key: POST_MERGE_REVIEW_SLIM_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::All,
         on: "2026-12-03",
         outcome: RetiredExperimentOutcome::Adopted,
         successor: None,
@@ -2384,6 +2387,9 @@ mod tests {
         ];
         assert_eq!(EXPERIMENTS.len(), expected.len());
         let retired_expected = [
+            (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
+            (REVIEW_GUIDE_WHEN_READY_EXPERIMENT, ApplicableDrivers::All),
+            (POST_MERGE_REVIEW_SLIM_EXPERIMENT, ApplicableDrivers::All),
             (BATCHED_SEARCH_EXPERIMENT, ApplicableDrivers::All),
             (WORKER_AUTOCOMPACT_EXPERIMENT, ApplicableDrivers::Only(&["claude"])),
             (
