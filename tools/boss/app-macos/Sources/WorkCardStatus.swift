@@ -105,11 +105,13 @@ struct WorkCardStatus: Equatable, Identifiable {
             case "fail":
                 let exhausted = context.ciFailureBadge?.state == .exhausted || task.blockedReason == "ci_failure_exhausted"
                     || ["ci_transient_exhausted", "ci_fix_exhausted"].contains(task.reviewBlockedCategory ?? "")
-                let stopped = ["failed", "abandoned"].contains(context.ciRepairStatus ?? "")
-                let repairing = !exhausted && !stopped && (context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
-                    || ["ci_transient_retrying", "ci_fix_revision_live"].contains(task.reviewBlockedCategory ?? ""))
-                result = Self(id: .ci, tone: exhausted || stopped ? .attention : .pending, symbol: "xmark.circle.fill",
-                              summary: stopped ? "CI: failed, automatic repair stopped" : exhausted ? "CI: failed, automatic repair exhausted" : repairing ? "CI: failed, automatic repair in progress" : "CI: failed, repair eligibility unknown; awaiting diagnosis")
+                let revisionRunning = task.hasInProgressRevision && !task.inRevisionBlockedOnly
+                let repairEnded = ["failed", "abandoned"].contains(context.ciRepairStatus ?? "")
+                let repairing = revisionRunning || (!exhausted && !repairEnded && (context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
+                    || ["ci_transient_retrying", "ci_fix_revision_live"].contains(task.reviewBlockedCategory ?? "")))
+                let stopped = !repairing && repairEnded
+                result = Self(id: .ci, tone: repairing ? .pending : .attention, symbol: "xmark.circle.fill",
+                              summary: repairing ? "CI: failed, repair in progress" : stopped ? "CI: failed, automatic repair stopped" : exhausted ? "CI: failed, automatic repair exhausted" : "CI: failed, needs attention")
             case "in_progress": result = Self(id: .ci, tone: .progress, symbol: "clock", summary: "CI: checks running")
             default: break
             }

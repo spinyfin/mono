@@ -1032,6 +1032,13 @@ mod floor_tests {
                 Box::new(|c| super::super::merge_blocking::migrate(c).unwrap()),
             ),
             (
+                super::super::github_dequeue_identity::MIGRATION_ID,
+                Box::new(|c| {
+                    c.execute_batch("ALTER TABLE tasks ADD COLUMN github_dequeue_head_sha TEXT")
+                        .unwrap()
+                }),
+            ),
+            (
                 super::super::merge_blocking::QUEUE_DEPARTURES_MIGRATION_ID,
                 Box::new(|c| super::super::merge_blocking::migrate_github_queue_departures(c).unwrap()),
             ),

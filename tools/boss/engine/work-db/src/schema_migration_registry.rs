@@ -506,6 +506,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: driver_allocation::traffic_split_migration::migrate,
         },
         Migration {
+            id: crate::github_dequeue_identity::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::github_dequeue_identity::migrate,
+        },
+        Migration {
             id: merge_blocking::QUEUE_DEPARTURES_MIGRATION_ID.into(),
             legacy_version: None,
             apply: merge_blocking::migrate_github_queue_departures,

@@ -89,6 +89,7 @@ pub(crate) fn persist_github_queue_departure(
     pr_url: &str,
     queue_reason: &str,
     event_created_at: i64,
+    head_sha: Option<&str>,
 ) -> Result<bool> {
     if !table_has_column(tx, "tasks", "github_dequeue_reason")? {
         return Ok(false);
@@ -98,10 +99,12 @@ pub(crate) fn persist_github_queue_departure(
         "UPDATE tasks
          SET github_dequeue_reason = ?2,
              github_dequeue_pr_url = ?3,
-             github_dequeue_at = ?4
+             github_dequeue_at = ?4,
+             github_dequeue_head_sha = ?5
          WHERE id = ?1
-           AND (github_dequeue_at IS NULL OR github_dequeue_at < ?4)",
-        rusqlite::params![work_item_id, reason, pr_url, event_created_at],
+           AND (github_dequeue_at IS NULL OR github_dequeue_at < ?4
+                OR (github_dequeue_at = ?4 AND github_dequeue_head_sha IS NULL))",
+        rusqlite::params![work_item_id, reason, pr_url, event_created_at, head_sha],
     )?;
     Ok(changed > 0)
 }
@@ -115,7 +118,8 @@ pub(crate) fn clear_github_queue_departure(tx: &Connection, work_item_id: &str, 
         "UPDATE tasks
          SET github_dequeue_reason = NULL,
              github_dequeue_pr_url = NULL,
-             github_dequeue_at = NULL
+             github_dequeue_at = NULL,
+             github_dequeue_head_sha = NULL
          WHERE id = ?1 AND (github_dequeue_pr_url IS NULL OR github_dequeue_pr_url = ?2)",
         rusqlite::params![work_item_id, pr_url],
     )?;
@@ -297,7 +301,11 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
             "SELECT id, github_dequeue_pr_url, github_dequeue_reason
              FROM tasks
              WHERE id IN ({placeholders})
-               AND github_dequeue_reason IS NOT NULL"
+               AND github_dequeue_reason IS NOT NULL
+               AND (lower(github_dequeue_reason) != 'failed_checks'
+                    OR github_dequeue_head_sha IS NULL
+                    OR pr_head_sha IS NULL
+                    OR github_dequeue_head_sha = pr_head_sha)"
         );
         let mut stmt = conn.prepare(&dep_sql)?;
         let dep_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
@@ -319,7 +327,11 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
         "SELECT work_item_id, last_dequeue_reason, fix_owed_since
          FROM merge_intents
          WHERE work_item_id IN ({placeholders})
-           AND status = '{MERGE_INTENT_ACTIVE}'"
+           AND status = '{MERGE_INTENT_ACTIVE}'
+           AND (last_dequeue_reason = 'merge_conflict' OR EXISTS (
+               SELECT 1 FROM tasks t WHERE t.id = merge_intents.work_item_id
+                 AND (t.github_dequeue_head_sha IS NULL OR t.pr_head_sha IS NULL
+                      OR t.github_dequeue_head_sha = t.pr_head_sha)))"
     );
     let mut stmt = conn.prepare(&gh_eviction_sql)?;
     let gh_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {

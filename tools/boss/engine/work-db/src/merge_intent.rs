@@ -851,6 +851,20 @@ impl WorkDb {
         queue_reason: &str,
         event_created_at: i64,
     ) -> Result<MergeQueueDeparture> {
+        let head = self.get_pr_status_snapshot(work_item_id)?.and_then(|s| s.head_sha);
+        self.note_merge_intent_left_queue_at_head(work_item_id, pr_url, queue_reason, event_created_at, head.as_deref())
+    }
+
+    /// The timeline event owns the failed head, even when a newer PR head
+    /// has already been observed. Never attribute a replay to that newer head.
+    pub fn note_merge_intent_left_queue_at_head(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        queue_reason: &str,
+        event_created_at: i64,
+        head_sha: Option<&str>,
+    ) -> Result<MergeQueueDeparture> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let reason = queue_reason.to_ascii_lowercase();
@@ -861,6 +875,7 @@ impl WorkDb {
                 pr_url,
                 &reason,
                 event_created_at,
+                head_sha,
             )?;
             tx.commit()?;
             return Ok(MergeQueueDeparture::NoIntent);
@@ -878,7 +893,14 @@ impl WorkDb {
         if observed == 0 {
             return Ok(MergeQueueDeparture::Standing);
         }
-        crate::merge_blocking::persist_github_queue_departure(&tx, work_item_id, pr_url, &reason, event_created_at)?;
+        crate::merge_blocking::persist_github_queue_departure(
+            &tx,
+            work_item_id,
+            pr_url,
+            &reason,
+            event_created_at,
+            head_sha,
+        )?;
         let departure = if reason.eq_ignore_ascii_case("failed_checks") {
             // The rebounce producer decides whether a fix is minted, through
             // the real maintenance, budget, suppression and episode gates, and

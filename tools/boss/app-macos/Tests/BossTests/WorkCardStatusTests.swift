@@ -41,7 +41,7 @@ final class WorkCardStatusTests: XCTestCase {
         var task = task()
         let cases: [(String?, WorkCardStatus.Tone)] = [
             (nil, .neutral), ("unknown", .neutral), ("future_state", .neutral),
-            ("success", .good), ("fail", .pending), ("in_progress", .progress)
+            ("success", .good), ("fail", .attention), ("in_progress", .progress)
         ]
         for (raw, tone) in cases {
             task.ciRequiredState = raw
@@ -63,6 +63,22 @@ final class WorkCardStatusTests: XCTestCase {
 
     }
 
+    func testCurrentQueueFailureWithHumanRevisionOverridesStoppedRepair() {
+        var task = task()
+        task.ciRequiredState = "success"
+        let stopped = WorkCardSnapshotContext(column: .review, ciRepairStatus: "abandoned")
+        // The engine omits superseded queue failures; green wins over repair history.
+        XCTAssertEqual(status(task, .ci, context: stopped).tone, .good)
+        task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
+            badgeLabel: "CI", statusLine: "CI failed", tooltip: "Current head failed in queue")
+        XCTAssertEqual(status(task, .ci, context: stopped).tone, .attention)
+        task.hasInProgressRevision = true
+        XCTAssertEqual(status(task, .ci, context: stopped).tone, .pending)
+        XCTAssertFalse(status(task, .ci, context: stopped).summary.contains("stopped"))
+        task.inRevisionBlockedOnly = true
+        XCTAssertEqual(status(task, .ci, context: stopped).tone, .attention)
+    }
+
     func testQueuePositionAndCIRejectionAreNotDuplicateMergeFailures() {
         var task = task()
         task.mergeQueueState = "queued"
@@ -74,7 +90,7 @@ final class WorkCardStatusTests: XCTestCase {
             badgeLabel: "CI", statusLine: "CI failed", tooltip: "Build failed")
         task.ciRequiredDetail = #"[{"name":"merge-group","conclusion":"FAILURE","target_url":"https://buildkite.com/example/builds/1"}]"#
         XCTAssertEqual(status(task, .merge).tone, .neutral)
-        XCTAssertEqual(status(task, .ci).tone, .pending)
+        XCTAssertEqual(status(task, .ci).tone, .attention)
         XCTAssertEqual(status(task, .ci).builds.first?.url.absoluteString, "https://buildkite.com/example/builds/1")
         task.mergeBlockingState?.kind = MergeBlockingKind.queueRejected
         XCTAssertEqual(status(task, .merge).tone, .attention)
