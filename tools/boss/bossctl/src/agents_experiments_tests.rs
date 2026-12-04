@@ -2,7 +2,7 @@ use super::experiments::{prompt_text, short_label, status_lines};
 use super::*;
 use boss_protocol::{
     ExecutionExperiments, ExperimentApplication, ExperimentFamily, ExperimentLaunch, FamilyEnrolmentStatus,
-    FamilyExperiment, LaunchPromptState, LaunchPromptSummary,
+    FamilyExperiment, LaunchOptionsSummary, LaunchPromptState, LaunchPromptSummary,
 };
 use std::collections::BTreeMap;
 
@@ -21,6 +21,7 @@ fn launch(outcomes: &[(&str, Option<&str>)]) -> ExperimentLaunch {
                     ExperimentApplication {
                         applied: reason.is_none(),
                         reason: reason.map(str::to_owned),
+                        channel: None,
                     },
                 )
             })
@@ -240,77 +241,152 @@ fn summary(arms_value: Option<BTreeMap<String, String>>, outcomes: &[(&str, Opti
         prompt_bytes: 42,
         arms: arms_value,
         applications: launch(outcomes).applications,
+        instruction_payload: None,
+        launch_options: None,
     }
 }
 
 #[test]
-fn prompt_view_notes_launch_line_delivery_when_directive_is_not_in_body() {
-    let launch = summary(
-        arms(&[("terse_worker_output_instructions", "treatment")]),
-        &[("terse_worker_output_instructions", None)],
+fn prompt_view_renders_recorded_channel_launch_options_and_driver_instructions() {
+    let mut launch = summary(
+        arms(&[
+            ("terse_worker_output_instructions", "treatment"),
+            ("blocking_waits", "treatment"),
+            ("codex_review_sol", "treatment"),
+        ]),
+        &[
+            ("terse_worker_output_instructions", None),
+            ("blocking_waits", None),
+            ("codex_review_sol", None),
+        ],
     );
-    // On Claude/Codex/Grok the engine passes the terse directive on the driver
-    // launch line rather than in the persisted prompt body.
+    // Use an arbitrary custom driver slug to prove rendering reads the
+    // recorded channel rather than a hard-coded driver/key table.
+    launch.driver = "codex-custom".to_owned();
+    launch
+        .applications
+        .get_mut("terse_worker_output_instructions")
+        .unwrap()
+        .channel = Some("instructions".to_owned());
+    launch.applications.get_mut("blocking_waits").unwrap().channel = Some("launch_option".to_owned());
+    launch.applications.get_mut("codex_review_sol").unwrap().channel = Some("model".to_owned());
+    launch.instruction_payload = Some("Do not narrate between tool calls.".to_owned());
+    launch.launch_options = Some(LaunchOptionsSummary {
+        lean_environment: false,
+        codex_background_terminal_timeout_ms: Some(900_000),
+        skip_prepush_checkleft_gate: true,
+    });
     let body = "You are a reusable worker running one execution inside a dedicated repo workspace.\n";
-    let text = prompt_text("exec_1", LaunchPromptState::Recorded, Some(&launch), Some(body), false);
+    let text = prompt_text(
+        "exec_1",
+        None,
+        LaunchPromptState::Recorded,
+        Some(&launch),
+        Some(body),
+        false,
+    );
     assert!(
-        text.contains("execution exec_1 launch 4 (claude / opus / tmux, 42 bytes"),
+        text.contains("execution exec_1 launch 4 (codex-custom / opus / tmux, 42 bytes"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  terse_worker_output_instructions: treatment, applied (driver instruction channel)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  blocking_waits: treatment, applied (driver launch option)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  codex_review_sol: treatment, applied (model/effort routing)\n"),
         "{text}"
     );
     assert!(
         text.contains(
-            "terse_worker_output_instructions: treatment, applied (delivered through the driver's instruction channel on the launch line, not part of the prompt body below)"
+            "launch options:\n  codex_background_terminal_timeout_ms: 900000\n  skip_prepush_checkleft_gate: true\n"
         ),
         "{text}"
     );
-    let (header, prompt) = text.split_once("---\n").expect("separator");
+    assert!(
+        text.contains("--- driver instructions ---\nDo not narrate between tool calls.\n---\n"),
+        "{text}"
+    );
+    let (header, prompt) = text.split_once("\n---\n").expect("separator");
     assert!(!header.contains("You are a reusable worker"));
     assert_eq!(prompt, body);
 }
 
 #[test]
-fn prompt_view_omits_launch_line_note_for_prompt_placed_driver() {
+fn prompt_view_renders_prompt_channel_and_legacy_unrecorded_channel() {
     let mut launch = summary(
-        arms(&[("terse_worker_output_instructions", "treatment")]),
-        &[("terse_worker_output_instructions", None)],
+        arms(&[
+            ("terse_worker_output_instructions", "treatment"),
+            ("legacy_exp", "treatment"),
+        ]),
+        &[("terse_worker_output_instructions", None), ("legacy_exp", None)],
     );
     launch.driver = "agy".to_owned();
+    launch
+        .applications
+        .get_mut("terse_worker_output_instructions")
+        .unwrap()
+        .channel = Some("prompt".to_owned());
     let body = "You are a reusable worker.\n\n**Do not narrate between tool calls.**\n";
-    let text = prompt_text("exec_1", LaunchPromptState::Recorded, Some(&launch), Some(body), false);
+    let text = prompt_text(
+        "exec_1",
+        None,
+        LaunchPromptState::Recorded,
+        Some(&launch),
+        Some(body),
+        false,
+    );
     assert!(
-        text.contains("  terse_worker_output_instructions: treatment, applied\n"),
+        text.contains("  terse_worker_output_instructions: treatment, applied (in prompt body)\n"),
         "{text}"
     );
-    assert!(!text.contains("not part of the prompt body below"), "{text}");
+    assert!(text.contains("  legacy_exp: treatment, applied\n"), "{text}");
+    assert!(!text.contains("launch options:"), "{text}");
+    assert!(!text.contains("--- driver instructions ---"), "{text}");
     let (_, prompt) = text.split_once("---\n").expect("separator");
     assert_eq!(prompt, body);
 }
 
 #[test]
-fn prompt_view_reports_drawn_not_applied_pruned_and_missing() {
+fn prompt_view_reports_drawn_not_applied_pruned_missing_and_unknown_launch() {
     let launch = summary(
         arms(&[("delta_rereview", "treatment")]),
         &[("delta_rereview", Some("review_role"))],
     );
-    let pruned = prompt_text("exec_1", LaunchPromptState::Pruned, Some(&launch), None, false);
+    let pruned = prompt_text("exec_1", None, LaunchPromptState::Pruned, Some(&launch), None, false);
     assert!(
         pruned.contains("treatment drawn, not applied: only applies to a specific review role; this run is not one"),
         "{pruned}"
     );
     assert!(pruned.contains("prompt body removed by retention"), "{pruned}");
 
-    let missing = prompt_text("exec_2", LaunchPromptState::NotRecorded, None, None, false);
+    let missing = prompt_text("exec_2", None, LaunchPromptState::NotRecorded, None, None, false);
     assert!(missing.contains("no launch prompt was recorded"), "{missing}");
+
+    let unknown_launch = prompt_text("exec_2", Some(99), LaunchPromptState::NotRecorded, None, None, false);
+    assert_eq!(unknown_launch, "execution exec_2: has no recorded launch 99\n");
 }
 
 #[test]
 fn prompt_json_is_the_stored_record() {
-    let launch = summary(
+    let mut launch = summary(
         arms(&[("terse_worker_output", "treatment")]),
         &[("terse_worker_output", None)],
     );
+    launch.applications.get_mut("terse_worker_output").unwrap().channel = Some("instructions".to_owned());
+    launch.instruction_payload = Some("Keep it brief.".to_owned());
+    launch.launch_options = Some(LaunchOptionsSummary {
+        lean_environment: true,
+        codex_background_terminal_timeout_ms: None,
+        skip_prepush_checkleft_gate: false,
+    });
     let text = prompt_text(
         "exec_1",
+        None,
         LaunchPromptState::Recorded,
         Some(&launch),
         Some("hello"),
@@ -321,4 +397,10 @@ fn prompt_json_is_the_stored_record() {
     assert_eq!(value["state"], "recorded");
     assert_eq!(value["prompt"], "hello");
     assert_eq!(value["launch"]["applications"]["terse_worker_output"]["applied"], true);
+    assert_eq!(
+        value["launch"]["applications"]["terse_worker_output"]["channel"],
+        "instructions"
+    );
+    assert_eq!(value["launch"]["instruction_payload"], "Keep it brief.");
+    assert_eq!(value["launch"]["launch_options"]["lean_environment"], true);
 }

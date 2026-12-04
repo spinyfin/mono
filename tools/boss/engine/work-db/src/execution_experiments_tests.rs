@@ -40,10 +40,13 @@ fn record_launch(db: &WorkDb, execution: &WorkExecution, prompt: &str, applicati
 
 fn mixed_outcomes() -> TreatmentApplications {
     let mut applications = TreatmentApplications::new();
-    applications.insert("terse_worker_output".into(), TreatmentApplication::Applied);
+    applications.insert(
+        "terse_worker_output".into(),
+        TreatmentApplication::applied(Some("instructions")),
+    );
     applications.insert(
         "delta_rereview".into(),
-        TreatmentApplication::NotApplied("review_role".into()),
+        TreatmentApplication::not_applied("review_role"),
     );
     applications
 }
@@ -109,9 +112,14 @@ fn the_prompt_view_returns_the_persisted_prompt_with_its_outcomes() {
     assert_eq!(summary.launch_id, launch_id);
     assert!(summary.applications["terse_worker_output"].applied);
     assert_eq!(
+        summary.applications["terse_worker_output"].channel.as_deref(),
+        Some("instructions")
+    );
+    assert_eq!(
         summary.applications["delta_rereview"].reason.as_deref(),
         Some("review_role")
     );
+    assert_eq!(summary.applications["delta_rereview"].channel, None);
     assert_eq!(summary.arms.unwrap()["terse_worker_output"], "treatment");
 }
 

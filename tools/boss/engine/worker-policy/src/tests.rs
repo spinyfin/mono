@@ -611,6 +611,7 @@ fn execution_experiments_are_stripped_for_workers() {
                 boss_protocol::ExperimentApplication {
                     applied: true,
                     reason: None,
+                    channel: None,
                 },
             )]),
         }),

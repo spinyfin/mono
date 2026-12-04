@@ -3,10 +3,45 @@ use super::*;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "outcome", content = "reason", rename_all = "snake_case")]
+#[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum TreatmentApplication {
-    Applied,
-    NotApplied(String),
+    Applied {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+    },
+    NotApplied {
+        reason: String,
+    },
+}
+
+impl TreatmentApplication {
+    pub fn applied(channel: Option<&str>) -> Self {
+        Self::Applied {
+            channel: channel.map(str::to_owned),
+        }
+    }
+
+    pub fn not_applied(reason: impl Into<String>) -> Self {
+        Self::NotApplied { reason: reason.into() }
+    }
+
+    pub fn is_applied(&self) -> bool {
+        matches!(self, Self::Applied { .. })
+    }
+
+    pub fn channel(&self) -> Option<&str> {
+        match self {
+            Self::Applied { channel } => channel.as_deref(),
+            Self::NotApplied { .. } => None,
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Applied { .. } => None,
+            Self::NotApplied { reason } => Some(reason.as_str()),
+        }
+    }
 }
 
 pub type TreatmentApplications = BTreeMap<String, TreatmentApplication>;
@@ -23,6 +58,8 @@ pub struct LaunchEvidenceInput<'a> {
     pub arms: Option<&'a str>,
     pub applications: &'a TreatmentApplications,
     pub transport: &'a str,
+    pub instruction_payload: Option<&'a str>,
+    pub launch_options: Option<&'a boss_protocol::LaunchOptionsSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -38,6 +75,8 @@ pub struct LaunchEvidenceSummary {
     pub prompt_pruned_at: Option<String>,
     pub arms: Option<String>,
     pub applications: TreatmentApplications,
+    pub instruction_payload: Option<String>,
+    pub launch_options: Option<boss_protocol::LaunchOptionsSummary>,
 }
 
 /// Result of reading one launch's prompt body.
@@ -78,10 +117,22 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             prompt_bytes INTEGER NOT NULL,
             arms TEXT,
             applications TEXT NOT NULL,
-            prompt_pruned_at TEXT
+            prompt_pruned_at TEXT,
+            instruction_payload TEXT,
+            launch_options TEXT
         );
         CREATE INDEX IF NOT EXISTS worker_launch_evidence_execution ON worker_launch_evidence(execution_id, id);",
     )?;
+    Ok(())
+}
+
+pub(super) fn migrate_instructions_and_options(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "worker_launch_evidence", "instruction_payload")? {
+        conn.execute_batch("ALTER TABLE worker_launch_evidence ADD COLUMN instruction_payload TEXT")?;
+    }
+    if !crate::schema_init::table_has_column(conn, "worker_launch_evidence", "launch_options")? {
+        conn.execute_batch("ALTER TABLE worker_launch_evidence ADD COLUMN launch_options TEXT")?;
+    }
     Ok(())
 }
 
@@ -90,6 +141,16 @@ fn parse_launch_applications(execution_id: &str, launch_id: i64, raw: &str) -> O
         Ok(applications) => Some(applications),
         Err(err) => {
             tracing::warn!(%execution_id, launch_id, %err, "unreadable launch applications JSON");
+            None
+        }
+    }
+}
+
+fn parse_launch_options(execution_id: &str, launch_id: i64, raw: &str) -> Option<boss_protocol::LaunchOptionsSummary> {
+    match serde_json::from_str(raw) {
+        Ok(options) => Some(options),
+        Err(err) => {
+            tracing::warn!(%execution_id, launch_id, %err, "unreadable launch options JSON");
             None
         }
     }
@@ -139,11 +200,16 @@ impl WorkDb {
                 "launch evidence requires an outcome for every assigned experiment"
             );
         }
+        let launch_options_json = input
+            .launch_options
+            .filter(|options| !options.is_empty())
+            .map(serde_json::to_string)
+            .transpose()?;
         conn.execute(
             "INSERT INTO worker_launch_evidence
-             (execution_id, run_id, driver, model, transport, created_at, prompt, arms, applications, prompt_bytes)
+             (execution_id, run_id, driver, model, transport, created_at, prompt, arms, applications, prompt_bytes, instruction_payload, launch_options)
              VALUES (?1, (SELECT id FROM work_runs WHERE execution_id = ?1 AND status = 'active'
-                          ORDER BY rowid DESC LIMIT 1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                          ORDER BY rowid DESC LIMIT 1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 input.execution_id,
                 input.driver,
@@ -153,7 +219,9 @@ impl WorkDb {
                 input.prompt,
                 input.arms,
                 serde_json::to_string(input.applications)?,
-                input.prompt.len() as i64
+                input.prompt.len() as i64,
+                input.instruction_payload,
+                launch_options_json,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -177,7 +245,8 @@ impl WorkDb {
         anyhow::ensure!((1..=100).contains(&limit), "launch evidence limit must be 1..=100");
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT id, run_id, driver, model, transport, created_at, prompt_bytes, arms, applications, prompt_pruned_at
+            "SELECT id, run_id, driver, model, transport, created_at, prompt_bytes, arms, applications, prompt_pruned_at,
+                    instruction_payload, launch_options
              FROM worker_launch_evidence WHERE execution_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![execution_id, before.unwrap_or(i64::MAX), limit], |row| {
@@ -193,15 +262,21 @@ impl WorkDb {
                     arms: row.get(7)?,
                     applications: BTreeMap::new(),
                     prompt_pruned_at: row.get(9)?,
+                    instruction_payload: row.get(10)?,
+                    launch_options: None,
                 },
                 row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(11)?,
             ))
         })?;
         let mut summaries = Vec::new();
         for row in rows {
-            let (mut summary, applications) = row?;
+            let (mut summary, applications, launch_options) = row?;
             summary.applications =
                 parse_launch_applications(execution_id, summary.launch_id, &applications).unwrap_or_default();
+            summary.launch_options = launch_options
+                .as_deref()
+                .and_then(|raw| parse_launch_options(execution_id, summary.launch_id, raw));
             summaries.push(summary);
         }
         let has_history = !summaries.is_empty()

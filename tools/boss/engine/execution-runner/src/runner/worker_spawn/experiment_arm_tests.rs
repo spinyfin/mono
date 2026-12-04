@@ -808,18 +808,19 @@ async fn terse_worker_output_instructions_reach_every_registered_driver_through_
         if has_channel {
             assert_eq!(treated.prompt_text, untreated.prompt_text, "{slug}");
         }
+        let expected_channel = if has_channel {
+            WORKER_OUTPUT_CHANNEL_INSTRUCTIONS
+        } else {
+            WORKER_OUTPUT_CHANNEL_PROMPT
+        };
         assert_eq!(
             treated.spawn_config.worker_output_channel,
-            Some(if has_channel {
-                WORKER_OUTPUT_CHANNEL_INSTRUCTIONS
-            } else {
-                WORKER_OUTPUT_CHANNEL_PROMPT
-            }),
+            Some(expected_channel),
             "{slug}"
         );
         assert_eq!(
             treated.applications.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
-            Some(&crate::work::TreatmentApplication::Applied)
+            Some(&crate::work::TreatmentApplication::applied(Some(expected_channel)))
         );
         assert_eq!(
             treated.spawn_config.experiment_arms.as_deref(),
@@ -845,13 +846,10 @@ async fn terse_worker_output_instructions_reach_every_registered_driver_through_
             assert_eq!(composed.spawn_config.worker_output_channel, None, "{slug} {arm:?}");
             assert_eq!(
                 composed.applications.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
-                Some(&crate::work::TreatmentApplication::NotApplied(
-                    match arm {
-                        ExperimentArm::Control => "control",
-                        _ => "stopped",
-                    }
-                    .into()
-                ))
+                Some(&crate::work::TreatmentApplication::not_applied(match arm {
+                    ExperimentArm::Control => "control",
+                    _ => "stopped",
+                }))
             );
             assert_eq!(
                 composed.spawn_config.experiment_arms.as_deref(),
@@ -868,9 +866,7 @@ async fn terse_worker_output_instructions_reach_every_registered_driver_through_
         assert_eq!(retired.spawn_config.worker_output_channel, None, "{slug} retired key");
         assert_eq!(
             retired.applications.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
-            Some(&crate::work::TreatmentApplication::NotApplied(
-                "retired_restarted".into()
-            ))
+            Some(&crate::work::TreatmentApplication::not_applied("retired_restarted"))
         );
     }
 }
@@ -1330,7 +1326,7 @@ async fn ci_as_build_reaches_the_prompt_only_when_treated_in_an_eligible_repo() 
     assert_eq!(treated.prompt_text.matches(CI_AS_BUILD_HEADING).count(), 1);
     assert_eq!(
         treated.applications.get(CI_AS_BUILD_EXPERIMENT),
-        Some(&crate::work::TreatmentApplication::Applied)
+        Some(&crate::work::TreatmentApplication::applied(Some("prompt")))
     );
     assert_eq!(
         treated.spawn_config.experiment_arms.as_deref(),
@@ -1342,7 +1338,7 @@ async fn ci_as_build_reaches_the_prompt_only_when_treated_in_an_eligible_repo() 
     assert_eq!(ineligible.prompt_text.matches(CI_AS_BUILD_HEADING).count(), 0);
     assert_eq!(
         ineligible.applications.get(CI_AS_BUILD_EXPERIMENT),
-        Some(&crate::work::TreatmentApplication::NotApplied("repository".into()))
+        Some(&crate::work::TreatmentApplication::not_applied("repository"))
     );
 
     // Treated reviewer in an eligible repo: excluded by worker kind, not repository or no_launch_treatment.
@@ -1350,7 +1346,7 @@ async fn ci_as_build_reaches_the_prompt_only_when_treated_in_an_eligible_repo() 
     assert_eq!(reviewer.prompt_text.matches(CI_AS_BUILD_HEADING).count(), 0);
     assert_eq!(
         reviewer.applications.get(CI_AS_BUILD_EXPERIMENT),
-        Some(&crate::work::TreatmentApplication::NotApplied("worker_kind".into()))
+        Some(&crate::work::TreatmentApplication::not_applied("worker_kind"))
     );
 
     for (arm, recorded) in [
@@ -1426,7 +1422,7 @@ async fn treated_reviewer_records_worker_kind_exclusion() {
         composed
             .applications
             .get(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
-        Some(&crate::work::TreatmentApplication::NotApplied("worker_kind".into()))
+        Some(&crate::work::TreatmentApplication::not_applied("worker_kind"))
     );
 }
 
@@ -1540,7 +1536,7 @@ async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
     );
     assert_eq!(
         applied.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-        Some(&TreatmentApplication::Applied)
+        Some(&TreatmentApplication::applied(Some("prompt")))
     );
 
     // 2. Treated CI-fix revision without failure detail -> failure_detail_unavailable.
@@ -1548,7 +1544,7 @@ async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
     assert!(!missing_detail.prompt_text.contains("### Detailed failure"));
     assert_eq!(
         missing_detail.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-        Some(&TreatmentApplication::NotApplied("failure_detail_unavailable".into()))
+        Some(&TreatmentApplication::not_applied("failure_detail_unavailable"))
     );
 
     // 3. Treated CI-fix revision on the queue-CI verification path -> queue_ci_verification.
@@ -1556,7 +1552,7 @@ async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
     assert!(!queue_path.prompt_text.contains("### Detailed failure"));
     assert_eq!(
         queue_path.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-        Some(&TreatmentApplication::NotApplied("queue_ci_verification".into()))
+        Some(&TreatmentApplication::not_applied("queue_ci_verification"))
     );
 
     // 4. Control / stopped CI-fix revision -> preserves assignment reason.
@@ -1565,7 +1561,7 @@ async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
         assert!(!untreated.prompt_text.contains("### Detailed failure"));
         assert_eq!(
             untreated.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-            Some(&TreatmentApplication::NotApplied(expected_reason.into()))
+            Some(&TreatmentApplication::not_applied(expected_reason))
         );
     }
 
@@ -1575,7 +1571,7 @@ async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
     let non_ci_fix = compose_with(Some(treated_arms), workspace.path()).await;
     assert_eq!(
         non_ci_fix.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-        Some(&TreatmentApplication::NotApplied("worker_kind".into()))
+        Some(&TreatmentApplication::not_applied("worker_kind"))
     );
 }
 
@@ -1595,7 +1591,7 @@ async fn delta_rereview_records_specific_exclusion_reasons_for_non_delta_launche
     let implementer = compose_with(Some(treated_arms.clone()), workspace.path()).await;
     assert_eq!(
         implementer.applications.get(DELTA_REREVIEW_EXPERIMENT),
-        Some(&TreatmentApplication::NotApplied("review_role".into()))
+        Some(&TreatmentApplication::not_applied("review_role"))
     );
 
     // Helper for batch-backed PrReview executions with different phases/roles.
@@ -1677,21 +1673,21 @@ async fn delta_rereview_records_specific_exclusion_reasons_for_non_delta_launche
     let multi_leaf = compose_batch_review(ReviewBatchPhase::PreMerge, ReviewBatchMemberRole::CodexReviewer).await;
     assert_eq!(
         multi_leaf.applications.get(DELTA_REREVIEW_EXPERIMENT),
-        Some(&TreatmentApplication::NotApplied("review_round".into()))
+        Some(&TreatmentApplication::not_applied("review_round"))
     );
 
     // 3. Post-merge reviewer -> review_phase.
     let post_merge = compose_batch_review(ReviewBatchPhase::PostMerge, ReviewBatchMemberRole::PostMergeReviewer).await;
     assert_eq!(
         post_merge.applications.get(DELTA_REREVIEW_EXPERIMENT),
-        Some(&TreatmentApplication::NotApplied("review_phase".into()))
+        Some(&TreatmentApplication::not_applied("review_phase"))
     );
 
     // 4. Supervisor -> supervisor_role.
     let supervisor = compose_batch_review(ReviewBatchPhase::PreMerge, ReviewBatchMemberRole::Supervisor).await;
     assert_eq!(
         supervisor.applications.get(DELTA_REREVIEW_EXPERIMENT),
-        Some(&TreatmentApplication::NotApplied("supervisor_role".into()))
+        Some(&TreatmentApplication::not_applied("supervisor_role"))
     );
 }
 
@@ -1842,7 +1838,9 @@ async fn ci_as_checkleft_reaches_the_prompt_only_when_treated_in_an_eligible_rep
     );
     assert_eq!(
         treated.applications.get(key),
-        Some(&crate::work::TreatmentApplication::Applied)
+        Some(&crate::work::TreatmentApplication::applied(Some(
+            "prompt_and_launch_option"
+        )))
     );
 
     // Treated, but repo has no CHECKS.yaml/CHECKS.toml: prompt is control.
@@ -1850,8 +1848,8 @@ async fn ci_as_checkleft_reaches_the_prompt_only_when_treated_in_an_eligible_rep
     assert_eq!(ineligible.prompt_text.matches(CI_AS_CHECKLEFT_HEADING).count(), 0);
     assert_eq!(
         ineligible.applications.get(key),
-        Some(&crate::work::TreatmentApplication::NotApplied(
-            "worker_kind_or_repository".into()
+        Some(&crate::work::TreatmentApplication::not_applied(
+            "worker_kind_or_repository"
         ))
     );
 

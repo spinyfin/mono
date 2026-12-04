@@ -43,10 +43,9 @@ pub(crate) fn applies_to_execution(kind: &ExecutionKind) -> bool {
 /// the workspace at pane spawn guarantees the prompt and the enforcement gates
 /// (env, PreToolUse guard, rules file) never diverge.
 pub(crate) fn applied(applications: &TreatmentApplications) -> bool {
-    matches!(
-        applications.get(crate::feature_flags::flags::ci_as_checkleft::KEY),
-        Some(TreatmentApplication::Applied)
-    )
+    applications
+        .get(crate::feature_flags::flags::ci_as_checkleft::KEY)
+        .is_some_and(TreatmentApplication::is_applied)
 }
 
 /// The "CI is your checkleft gate" section injected for treated runs.
