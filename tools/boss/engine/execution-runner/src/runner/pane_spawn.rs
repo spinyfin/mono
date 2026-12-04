@@ -401,6 +401,15 @@ fn worker_launch_options(
     standard_worker: bool,
     arms: &crate::feature_flags::ExperimentArmSet,
 ) -> crate::driver::LaunchOptions {
+    worker_launch_options_in(crate::driver::DriverRegistry::shared(), driver, standard_worker, arms)
+}
+
+fn worker_launch_options_in(
+    registry: &crate::driver::DriverRegistry,
+    driver: &str,
+    standard_worker: bool,
+    arms: &crate::feature_flags::ExperimentArmSet,
+) -> crate::driver::LaunchOptions {
     let is_claude = driver == "claude";
     crate::driver::LaunchOptions {
         lean_environment: is_claude && arms.is_treated(crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
@@ -409,7 +418,7 @@ fn worker_launch_options(
             && arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT))
         .then_some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),
         worker_output_directive: (standard_worker
-            && super::prompt::driver_has_worker_instruction_channel(driver)
+            && super::prompt::driver_has_worker_instruction_channel_in(registry, driver)
             && arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT))
         .then_some(super::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE),
     }
@@ -417,7 +426,7 @@ fn worker_launch_options(
 
 #[cfg(test)]
 mod launch_options_tests {
-    use super::worker_launch_options;
+    use super::{worker_launch_options, worker_launch_options_in};
     use crate::feature_flags::{
         BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm, ExperimentArmSet,
         TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
@@ -550,18 +559,26 @@ mod launch_options_tests {
             )),
         );
         for slug in registry.slugs_for_harness(crate::driver::HARNESS_AGY) {
-            let driver = registry.require(slug).expect("registered slug");
-            assert!(
-                !crate::runner::prompt::harness_has_worker_instruction_channel(driver.descriptor().harness),
-                "{slug} (harness={}) must not report a worker instruction channel",
-                driver.descriptor().harness,
-            );
             assert_eq!(
-                worker_launch_options(slug, true, &treated_arms),
+                worker_launch_options_in(&registry, slug, true, &treated_arms),
                 Default::default(),
                 "{slug}"
             );
         }
+        let mut descriptor = crate::driver::test_support::stub_descriptor();
+        descriptor.name = "claude-alias";
+        descriptor.harness = crate::driver::HARNESS_CLAUDE;
+        let registry = registry.with_driver(
+            "claude-alias",
+            std::sync::Arc::new(crate::driver::test_support::StubDriver::new(
+                descriptor,
+                crate::driver::CapabilitySet::new([]),
+            )),
+        );
+        assert_eq!(
+            worker_launch_options_in(&registry, "claude-alias", true, &treated_arms).worker_output_directive,
+            Some(crate::runner::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE)
+        );
         // The retired prompt-placement key no longer treats anything.
         assert_eq!(
             worker_launch_options(

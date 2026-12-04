@@ -880,18 +880,63 @@ mod tests {
         );
         let agy_slugs = reg.slugs_for_harness(crate::HARNESS_AGY);
         assert_eq!(agy_slugs, vec!["agy", "agy-harness-alias"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let homes = tmp.path().join("boss-agy-homes");
+        let _env = crate::agy::test_environment::env_for_provision(&homes);
+        let store = crate::transcript_store::transcript_store_root().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         for slug in agy_slugs {
             let driver = reg.require(slug).unwrap();
-            let d = driver.descriptor();
-            assert!(d.is_agy_harness(), "{slug}");
-            assert_eq!(d.binary, crate::HARNESS_AGY, "{slug}");
+            let run_id = format!("run-{slug}");
+            let state = runtime
+                .block_on(driver.provision_workspace(tmp.path(), "prompt", &run_id))
+                .unwrap()
+                .unwrap();
+            let process_home = crate::agy::AgyRuntimeState::from_driver_runtime_state(&state)
+                .unwrap()
+                .process_home;
+            let brain = process_home.join(".gemini/antigravity-cli/brain");
+            let expected = std::fs::canonicalize(store.join(&run_id).join("transcripts/agy/sessions")).unwrap();
             assert_eq!(
-                crate::transcript_store::durable_transcript_namespace(d),
-                crate::transcript_store::AGY_TRANSCRIPT_DRIVER,
-                "{slug}",
+                std::fs::read_link(&brain).unwrap().canonicalize().unwrap(),
+                expected,
+                "{slug}"
             );
-            assert!(
-                driver.transcript_containment_root("exec_harness_test").is_ok(),
+            assert_eq!(
+                driver.transcript_containment_root(&run_id).unwrap(),
+                Some(expected.clone()),
+                "{slug}"
+            );
+            let stamped = brain.join("cid/.system_generated/logs/transcript_full.jsonl");
+            std::fs::create_dir_all(stamped.parent().unwrap()).unwrap();
+            std::fs::write(&stamped, "transcript\n").unwrap();
+            let recorded = driver
+                .transcript_path_for_session(&serde_json::json!({
+                    "hookEventName": "Stop",
+                    "conversationId": "cid",
+                    "transcriptPath": stamped,
+                }))
+                .unwrap();
+            let durable = expected.join("cid/.system_generated/logs/transcript_full.jsonl");
+            assert_eq!(std::path::Path::new(&recorded), durable, "{slug}");
+            runtime
+                .block_on(driver.teardown_workspace(Some(tmp.path()), &run_id, Some(&state)))
+                .unwrap();
+            assert!(!stamped.exists(), "{slug} teardown must reclaim the temporary path");
+            assert_eq!(
+                crate::transcript_store::persistable_transcript_path(&stamped)
+                    .canonicalize()
+                    .unwrap(),
+                durable,
+                "{slug}"
+            );
+            assert_eq!(std::fs::read_to_string(recorded).unwrap(), "transcript\n");
+            assert_eq!(
+                driver.transcript_containment_root(&run_id).unwrap(),
+                Some(expected),
                 "{slug}"
             );
         }

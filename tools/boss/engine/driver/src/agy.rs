@@ -51,7 +51,7 @@ pub use environment::{
 };
 pub use pending_tools::REFUSED_TOOL_PREFIX;
 #[cfg(test)]
-mod test_environment;
+pub(crate) mod test_environment;
 mod transcript;
 mod turn_boundary;
 mod turn_end_recovery;

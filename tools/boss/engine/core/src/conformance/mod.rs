@@ -162,7 +162,7 @@ fn agy_cli_binary() -> Option<std::path::PathBuf> {
         let path = std::path::PathBuf::from(raw);
         return Some(path.canonicalize().unwrap_or(path));
     }
-    which(crate::driver::HARNESS_AGY)
+    which(crate::driver::AgentDriver::descriptor(&crate::driver::AgyDriver::default()).binary)
 }
 
 /// Resolve `bin` on `PATH` via `which`, same lookup every live-CLI pin needs

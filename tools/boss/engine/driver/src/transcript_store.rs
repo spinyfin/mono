@@ -40,12 +40,6 @@ pub const AGY_BRAIN_LEAF: &str = "brain";
 /// running on [`crate::HARNESS_AGY`] shares this durable transcript namespace.
 pub const AGY_TRANSCRIPT_DRIVER: &str = crate::HARNESS_AGY;
 
-/// Durable transcript namespace for `descriptor` (`<state>/executions/<run_id>/transcripts/<namespace>/sessions`).
-/// Keyed on [`crate::DriverDescriptor::harness`] rather than [`crate::DriverDescriptor::name`].
-pub fn durable_transcript_namespace(descriptor: &crate::DriverDescriptor) -> &'static str {
-    descriptor.harness
-}
-
 /// Resolve Boss's durable worker transcript store.
 ///
 /// Production uses `<Boss state root>/executions`, alongside other

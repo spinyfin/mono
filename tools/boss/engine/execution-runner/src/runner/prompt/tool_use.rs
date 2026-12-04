@@ -73,9 +73,14 @@ pub(in crate::runner) fn harness_has_worker_instruction_channel(harness: &str) -
 /// driver's [`crate::driver::DriverDescriptor::harness`] through the shared
 /// registry, falling back to `driver` itself for unregistered test names.
 pub(in crate::runner) fn driver_has_worker_instruction_channel(driver: &str) -> bool {
-    let harness = crate::driver::DriverRegistry::shared()
-        .get(driver)
-        .map_or(driver, |d| d.descriptor().harness);
+    driver_has_worker_instruction_channel_in(crate::driver::DriverRegistry::shared(), driver)
+}
+
+pub(in crate::runner) fn driver_has_worker_instruction_channel_in(
+    registry: &crate::driver::DriverRegistry,
+    driver: &str,
+) -> bool {
+    let harness = registry.get(driver).map_or(driver, |d| d.descriptor().harness);
     harness_has_worker_instruction_channel(harness)
 }
 

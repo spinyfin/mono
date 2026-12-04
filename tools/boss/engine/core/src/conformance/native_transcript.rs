@@ -13,7 +13,9 @@
 //! 2. normalizing that fixture through each registered driver surfaces a
 //!    well-formed `[blocked]` marker as assistant text;
 //! 3. every driver whose harness is [`crate::driver::HARNESS_AGY`] resolves
-//!    each Antigravity-harness-keyed behaviour in the engine.
+//!    binary discovery and native transcript normalization. The driver, app,
+//!    and runner tests exercise durable storage, background tasks, and launch
+//!    instruction channels through their production seams.
 //!
 //! Add a fixture when registering a driver on a new harness. There is no
 //! default; missing coverage is a hard test failure.
@@ -108,25 +110,12 @@ fn assert_every_agy_harness_driver_resolves_harness_behaviours(registry: &Driver
             .unwrap_or_else(|err| panic!("registered slug must resolve: {slug}: {err}"));
         let descriptor = driver.descriptor();
         assert!(descriptor.is_agy_harness(), "{slug} must satisfy is_agy_harness()");
-        assert_eq!(descriptor.binary, HARNESS_AGY, "{slug} must invoke the agy binary");
-
-        // Durable transcript store namespace matches the Antigravity harness.
-        assert_eq!(
-            crate::driver::transcript_store::durable_transcript_namespace(descriptor),
-            crate::driver::transcript_store::AGY_TRANSCRIPT_DRIVER,
-            "{slug} durable transcript namespace must follow the agy harness",
-        );
-
-        // Antigravity quota probe covers the driver's harness.
-        assert!(
-            crate::agy_quota_probe::AgyQuotaProbe::serves_harness(descriptor.harness),
-            "{slug} must be served by AgyQuotaProbe's harness",
-        );
 
         // Host capability binary probe maps this slug to the `agy` binary.
         assert!(
-            binaries.contains(&(slug, HARNESS_AGY)),
-            "{slug} must appear in host capability binary probes with binary {HARNESS_AGY:?}; got {binaries:?}",
+            binaries.contains(&(slug, descriptor.binary)),
+            "{slug} must appear in host capability binary probes with binary {:?}; got {binaries:?}",
+            descriptor.binary,
         );
 
         // Native-dialect transcript conformance resolves by harness and surfaces [blocked].

@@ -212,41 +212,40 @@ impl ServerState {
         else {
             return false;
         };
-        if !tracks_agy_background_tasks(driver.as_ref()) {
-            return false;
-        }
-        let transcript_path = self
-            .transcript_path_cache
-            .get(execution_id)
-            .or_else(|| self.work_db.transcript_path_for_execution(execution_id).ok().flatten());
-        let Some(transcript_path) = transcript_path else {
-            return false;
-        };
-        let containment_root = match driver.transcript_containment_root(execution_id) {
-            Ok(root) => root,
-            Err(error) => {
-                if self.agy_background_tasks.first_warning(execution_id) {
-                    tracing::warn!(execution_id, %error, "agy transcript containment check failed");
-                }
+        agy_background_task_for_driver(driver.as_ref(), || {
+            let transcript_path = self
+                .transcript_path_cache
+                .get(execution_id)
+                .or_else(|| self.work_db.transcript_path_for_execution(execution_id).ok().flatten());
+            let Some(transcript_path) = transcript_path else {
                 return false;
-            }
-        };
-        self.agy_background_tasks.poll_with_probe(
-            execution_id,
-            std::path::Path::new(&transcript_path),
-            containment_root.as_deref(),
-            now,
-            || match self.live_worker_states.shell_pid_for_run(execution_id) {
-                Some(pid) if pid > 0 && super::process_signals::pid_is_alive(pid as libc::pid_t) => {
-                    BackgroundTaskLiveness::Alive
+            };
+            let containment_root = match driver.transcript_containment_root(execution_id) {
+                Ok(root) => root,
+                Err(error) => {
+                    if self.agy_background_tasks.first_warning(execution_id) {
+                        tracing::warn!(execution_id, %error, "agy transcript containment check failed");
+                    }
+                    return false;
                 }
-                // Only a dead worker is positive evidence the task is gone. A
-                // live process whose task is quiet stays covered until the
-                // per-task horizon expires.
-                Some(pid) if pid > 0 => BackgroundTaskLiveness::Exited,
-                _ => BackgroundTaskLiveness::Unknown,
-            },
-        )
+            };
+            self.agy_background_tasks.poll_with_probe(
+                execution_id,
+                std::path::Path::new(&transcript_path),
+                containment_root.as_deref(),
+                now,
+                || match self.live_worker_states.shell_pid_for_run(execution_id) {
+                    Some(pid) if pid > 0 && super::process_signals::pid_is_alive(pid as libc::pid_t) => {
+                        BackgroundTaskLiveness::Alive
+                    }
+                    // Only a dead worker is positive evidence the task is gone. A
+                    // live process whose task is quiet stays covered until the
+                    // per-task horizon expires.
+                    Some(pid) if pid > 0 => BackgroundTaskLiveness::Exited,
+                    _ => BackgroundTaskLiveness::Unknown,
+                },
+            )
+        })
     }
 
     /// Push the current live-worker-state snapshot on the
@@ -460,18 +459,17 @@ impl ServerState {
 /// running on the Antigravity harness writes the same `brain/` transcript
 /// schema and needs unmatched-background-task suppression for hung-worker
 /// detection.
-pub(crate) fn tracks_agy_background_tasks(driver: &dyn boss_engine_driver::AgentDriver) -> bool {
-    driver.descriptor().is_agy_harness()
+fn agy_background_task_for_driver(driver: &dyn boss_engine_driver::AgentDriver, scan: impl FnOnce() -> bool) -> bool {
+    driver.descriptor().is_agy_harness() && scan()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
+    use super::agy_background_task_for_driver;
+    use boss_engine_completion::agy_background_task::{BackgroundTaskLiveness, BackgroundTaskScanCache};
+    use boss_engine_driver::DriverRegistry;
     use boss_engine_driver::test_support::AgyHarnessAliasDriver;
-    use boss_engine_driver::{DriverRegistry, HARNESS_AGY};
-
-    use super::tracks_agy_background_tasks;
+    use std::sync::Arc;
 
     #[test]
     fn every_agy_harness_driver_tracks_background_tasks() {
@@ -479,19 +477,32 @@ mod tests {
             "agy-harness-alias",
             Arc::new(AgyHarnessAliasDriver::new("agy-harness-alias")),
         );
-        let agy_slugs = registry.slugs_for_harness(HARNESS_AGY);
-        assert!(
-            agy_slugs.len() >= 2,
-            "expected at least the built-in agy driver plus the synthetic alias, got {agy_slugs:?}"
-        );
-        for slug in registry.slugs() {
-            let driver = registry.require(slug).expect("registered slug");
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("transcript.jsonl");
+        std::fs::write(&path, concat!(
+            r#"{"type":"GENERIC","source":"MODEL","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-1\n"}"#,
+            "\n"
+        )).unwrap();
+        let cases = registry
+            .slugs_for_harness(boss_engine_driver::HARNESS_AGY)
+            .into_iter()
+            .map(|slug| (slug, true))
+            .chain(std::iter::once(("claude", false)));
+        for (slug, expected) in cases {
+            let driver = registry.require(slug).unwrap();
+            let cache = BackgroundTaskScanCache::new();
+            let mut scanned = false;
             assert_eq!(
-                tracks_agy_background_tasks(driver.as_ref()),
-                driver.descriptor().is_agy_harness(),
-                "driver {slug} (harness={}) background-task gate must follow harness, not slug",
-                driver.descriptor().harness,
+                agy_background_task_for_driver(driver.as_ref(), || {
+                    scanned = true;
+                    cache.poll_with_probe(slug, &path, Some(tmp.path()), 1_700_000_000, || {
+                        BackgroundTaskLiveness::Alive
+                    })
+                }),
+                expected,
+                "{slug}"
             );
+            assert_eq!(scanned, expected, "{slug} scan gate");
         }
     }
 }
