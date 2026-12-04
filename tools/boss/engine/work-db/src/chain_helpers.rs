@@ -824,6 +824,44 @@ pub(crate) fn cascade_project_id_to_revisions(
     Ok(())
 }
 
+/// Propagate a chain root's priority to every open (non-deleted, non-terminal)
+/// revision in its chain.
+///
+/// Rule: when a parent (chain root) changes priority, every open revision in the
+/// chain (`deleted_at IS NULL` and `status NOT IN ('done', 'archived')`)
+/// follows it, including `critical` and its provenance (`critical_set_by`,
+/// `critical_set_at`). Terminal (`done`, `archived`) and soft-deleted revisions
+/// retain their historical priority.
+pub(crate) fn cascade_priority_to_open_revisions(
+    conn: &Connection,
+    root_id: &str,
+    priority: &str,
+    critical_set_by: Option<&str>,
+    critical_set_at: Option<&str>,
+    now: &str,
+) -> Result<Vec<String>> {
+    let revision_ids = collect_chain_revision_ids(conn, root_id)?;
+    let mut updated = Vec::new();
+    for rev_id in revision_ids {
+        let rows = conn.execute(
+            "UPDATE tasks
+             SET priority = ?2,
+                 critical_set_by = ?3,
+                 critical_set_at = ?4,
+                 updated_at = ?5
+             WHERE id = ?1
+               AND kind = 'revision'
+               AND deleted_at IS NULL
+               AND status NOT IN ('done', 'archived')",
+            params![rev_id, priority, critical_set_by, critical_set_at, now],
+        )?;
+        if rows > 0 {
+            updated.push(rev_id);
+        }
+    }
+    Ok(updated)
+}
+
 /// Refuse a manual status change that the engine would immediately revert:
 /// moving a `revision` task off `archived` when its chain root's PR has
 /// already merged or closed. `reconcile_revision_execution`'s dispatch-time

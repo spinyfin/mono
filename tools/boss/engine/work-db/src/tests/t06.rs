@@ -2339,3 +2339,220 @@ fn review_section_is_attached_on_tree_and_single_row_reads() {
     };
     assert_eq!(from_item.review_section, Some(boss_protocol::ReviewSection::Blocked));
 }
+
+#[test]
+fn create_revision_inherits_priority_from_chain_root_including_critical() {
+    let db = WorkDb::open(temp_db_path("revision-inherit-priority")).unwrap();
+    let product_id = make_revision_product(&db, "inherit-priority");
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+
+    // 1. Ordinary priority (`high`, `low`) is inherited when `priority` is omitted.
+    let high_parent = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/601");
+    db.update_work_item_as_actor(
+        &high_parent,
+        WorkItemPatch {
+            priority: Some("high".to_owned()),
+            ..WorkItemPatch::default()
+        },
+        boss_protocol::LAST_STATUS_ACTOR_BOSS,
+    )
+    .unwrap();
+    let high_rev = db.create_revision(revision_input(&high_parent), &checker).unwrap();
+    assert_eq!(high_rev.priority, "high");
+    assert_eq!(high_rev.critical_set_by, None);
+
+    // 2. `critical` is inherited by both engine and coordinator (`boss`) callers
+    //    without requiring new human authorization, preserving provenance.
+    let crit_product_id = make_revision_product(&db, "inherit-priority-crit");
+    let crit_parent = make_in_review_chore(&db, &crit_product_id, "https://github.com/spinyfin/mono/pull/602");
+    db.update_work_item_as_actor(
+        &crit_parent,
+        WorkItemPatch {
+            priority: Some("critical".to_owned()),
+            ..WorkItemPatch::default()
+        },
+        boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+    )
+    .unwrap();
+
+    let engine_rev = db.create_revision(revision_input(&crit_parent), &checker).unwrap();
+    assert_eq!(engine_rev.priority, "critical");
+    assert_eq!(
+        engine_rev.critical_set_by.as_deref(),
+        Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+    );
+    assert!(engine_rev.critical_set_at.is_some());
+
+    let boss_rev = db
+        .create_revision_as_actor(
+            revision_input(&engine_rev.id),
+            &checker,
+            boss_protocol::LAST_STATUS_ACTOR_BOSS,
+        )
+        .unwrap();
+    assert_eq!(boss_rev.priority, "critical");
+    assert_eq!(
+        boss_rev.critical_set_by.as_deref(),
+        Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+    );
+    assert!(boss_rev.critical_set_at.is_some());
+}
+
+#[test]
+fn create_revision_explicit_priority_overrides_inherited_and_gates_critical() {
+    let db = WorkDb::open(temp_db_path("revision-explicit-priority")).unwrap();
+    let product_id = make_revision_product(&db, "explicit-priority");
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+
+    let crit_parent = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/603");
+    db.update_work_item_as_actor(
+        &crit_parent,
+        WorkItemPatch {
+            priority: Some("critical".to_owned()),
+            ..WorkItemPatch::default()
+        },
+        boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+    )
+    .unwrap();
+
+    // Explicit non-critical overrides inherited `critical`.
+    let overridden = db
+        .create_revision_as_actor(
+            CreateRevisionInput::builder()
+                .parent_task_id(&crit_parent)
+                .description("Lower-priority polish")
+                .priority("low")
+                .build(),
+            &checker,
+            boss_protocol::LAST_STATUS_ACTOR_BOSS,
+        )
+        .unwrap();
+    assert_eq!(overridden.priority, "low");
+    assert_eq!(overridden.critical_set_by, None);
+    assert_eq!(overridden.critical_set_at, None);
+
+    // Explicit `critical` is refused for non-human actors even when the parent is `critical`.
+    for actor in [
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        boss_protocol::LAST_STATUS_ACTOR_BOSS,
+        boss_protocol::LAST_STATUS_ACTOR_BOOTHBY,
+    ] {
+        let err = db
+            .create_revision_as_actor(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&crit_parent)
+                    .description("Should be refused")
+                    .priority("critical")
+                    .build(),
+                &checker,
+                actor,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("reserved for the human owner"), "{actor}: {err}");
+        assert!(err.contains(&format!("`{actor}`")), "{actor}: {err}");
+    }
+
+    // Explicit `critical` from a human succeeds with human provenance.
+    let human_rev = db
+        .create_revision_as_actor(
+            CreateRevisionInput::builder()
+                .parent_task_id(&crit_parent)
+                .description("Human explicit critical")
+                .priority("critical")
+                .build(),
+            &checker,
+            boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+        )
+        .unwrap();
+    assert_eq!(human_rev.priority, "critical");
+    assert_eq!(
+        human_rev.critical_set_by.as_deref(),
+        Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+    );
+    assert!(human_rev.critical_set_at.is_some());
+}
+
+#[test]
+fn parent_priority_change_propagates_to_open_revisions_only() {
+    let db = WorkDb::open(temp_db_path("revision-priority-cascade")).unwrap();
+    let product_id = make_revision_product(&db, "priority-cascade");
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let parent = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/604");
+
+    let open_todo = db.create_revision(revision_input(&parent), &checker).unwrap();
+    let open_in_review = db.create_revision(revision_input(&parent), &checker).unwrap();
+    let done_rev = db.create_revision(revision_input(&parent), &checker).unwrap();
+    let archived_rev = db.create_revision(revision_input(&parent), &checker).unwrap();
+    let deleted_rev = db.create_revision(revision_input(&parent), &checker).unwrap();
+
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review' WHERE id = ?1",
+            params![open_in_review.id],
+        )
+        .unwrap();
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", params![done_rev.id])
+            .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'archived' WHERE id = ?1",
+            params![archived_rev.id],
+        )
+        .unwrap();
+    }
+    db.delete_work_item(&deleted_rev.id).unwrap();
+
+    // Raising parent to `critical` propagates to open revisions (`todo`, `in_review`)
+    // and leaves terminal/deleted revisions untouched.
+    db.update_work_item_as_actor(
+        &parent,
+        WorkItemPatch {
+            priority: Some("critical".to_owned()),
+            ..WorkItemPatch::default()
+        },
+        boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+    )
+    .unwrap();
+
+    let read_task = |id: &str| -> Task {
+        let conn = db.connect().unwrap();
+        crate::query_ensure::query_task(&conn, id).unwrap().unwrap()
+    };
+
+    for id in [&open_todo.id, &open_in_review.id] {
+        let rev = read_task(id);
+        assert_eq!(rev.priority, "critical", "open revision {id} must follow parent");
+        assert_eq!(
+            rev.critical_set_by.as_deref(),
+            Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+        );
+        assert!(rev.critical_set_at.is_some());
+    }
+    for id in [&done_rev.id, &archived_rev.id, &deleted_rev.id] {
+        let rev = read_task(id);
+        assert_eq!(
+            rev.priority, "medium",
+            "terminal/deleted revision {id} must retain historical priority"
+        );
+        assert_eq!(rev.critical_set_by, None);
+    }
+
+    // Lowering parent from `critical` to `low` clears critical provenance on open revisions.
+    db.update_work_item_as_actor(
+        &parent,
+        WorkItemPatch {
+            priority: Some("low".to_owned()),
+            ..WorkItemPatch::default()
+        },
+        boss_protocol::LAST_STATUS_ACTOR_BOSS,
+    )
+    .unwrap();
+
+    for id in [&open_todo.id, &open_in_review.id] {
+        let rev = read_task(id);
+        assert_eq!(rev.priority, "low", "open revision {id} must follow parent down");
+        assert_eq!(rev.critical_set_by, None);
+        assert_eq!(rev.critical_set_at, None);
+    }
+}

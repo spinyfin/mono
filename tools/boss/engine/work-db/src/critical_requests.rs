@@ -110,6 +110,15 @@ impl WorkDb {
                     params![item_id, now],
                 )?;
                 changed.push(item_id.to_owned());
+                let cascaded = crate::chain_helpers::cascade_priority_to_open_revisions(
+                    &tx,
+                    item_id,
+                    crate::critical_priority::PRIORITY_CRITICAL,
+                    Some("human"),
+                    Some(&now),
+                    &now,
+                )?;
+                changed.extend(cascaded);
             }
         }
         tx.execute(
@@ -241,5 +250,61 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn confirm_critical_request_cascades_to_open_revisions() {
+        let (_dir, db, ids) = fixture();
+        let parent_id = &ids[0];
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/999' WHERE id = ?1",
+                [parent_id],
+            )
+            .unwrap();
+        let checker = crate::FakePrStateChecker::always(crate::PrOpenState::Open);
+        let open_rev = db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(parent_id)
+                    .description("Open revision")
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        let done_rev = db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(parent_id)
+                    .description("Done revision")
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&done_rev.id])
+            .unwrap();
+
+        let req_id = db
+            .request_critical(std::slice::from_ref(parent_id), "ship now")
+            .unwrap();
+        let changed = db.resolve_critical_request(&req_id, true).unwrap();
+        assert!(changed.contains(parent_id));
+        assert!(changed.contains(&open_rev.id));
+        assert!(!changed.contains(&done_rev.id));
+
+        let open_after = crate::query_ensure::query_task(&db.connect().unwrap(), &open_rev.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(open_after.priority, "critical");
+        assert_eq!(open_after.critical_set_by.as_deref(), Some("human"));
+        assert!(open_after.critical_set_at.is_some());
+
+        let done_after = crate::query_ensure::query_task(&db.connect().unwrap(), &done_rev.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(done_after.priority, "medium");
     }
 }

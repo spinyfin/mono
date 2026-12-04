@@ -325,8 +325,9 @@ pub struct CreateRevisionInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 
-    /// One of `low` / `medium` / `high`. Omitted → inherits from the
-    /// parent task's priority.
+    /// One of `low` / `medium` / `high` / `critical`. Omitted → inherits
+    /// from the chain root's current priority (including `critical`).
+    /// Explicit `critical` requires a human caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
 

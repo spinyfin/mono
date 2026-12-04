@@ -67,6 +67,50 @@ async fn detection_spawns_revision_and_stamps_attempt() {
 }
 
 #[tokio::test]
+async fn spawned_revision_inherits_critical_priority_from_chain_root() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("boss.db");
+    let db = WorkDb::open(db_path).unwrap();
+    let pr = "https://github.com/foo/bar/pull/101";
+    let (product, chore) = make_in_review(&db, "C-rev-critical", pr);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET priority = 'critical', critical_set_by = 'human', critical_set_at = '2026-10-29T00:00:00Z' WHERE id = ?1",
+            rusqlite::params![chore],
+        )
+        .unwrap();
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let flipped = on_ci_failure_detected(
+        &db,
+        pub_.as_ref(),
+        &fix_checker(),
+        &candidate(&product, &chore, pr),
+        &probe(pr, "head-1"),
+        &one_failure(),
+    )
+    .await;
+    assert!(flipped);
+
+    let attempt = db
+        .active_ci_remediation_for_work_item(&chore)
+        .unwrap()
+        .expect("a pending attempt row must exist");
+    let rev_id = attempt.revision_task_id.expect("revision_task_id must be set");
+    let revision = match db.get_work_item(&rev_id).unwrap() {
+        WorkItem::Task(t) => t,
+        other => panic!("expected revision task, got {other:?}"),
+    };
+    assert_eq!(revision.priority, "critical");
+    assert_eq!(
+        revision.critical_set_by.as_deref(),
+        Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+    );
+    assert_eq!(revision.critical_set_at.as_deref(), Some("2026-10-29T00:00:00Z"));
+}
+
+#[tokio::test]
 async fn spawned_revision_pins_standard_reasoning_regardless_of_chain_root() {
     // Engine-minted CI-fix revisions must classify by their own shape (the
     // failing check + log excerpt is attached — nothing to diagnose) rather
