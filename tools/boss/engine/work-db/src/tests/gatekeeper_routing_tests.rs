@@ -1667,11 +1667,16 @@ fn superseding_pending_parkable_question_promotes_open_card_instead_of_attention
 
     let task = load_task(&db, &chore.id);
     assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
-    assert_eq!(
-        task.operator_question.as_ref().map(|q| q.id.as_str()),
-        Some(oq1_id.as_str()),
-        "parkable pending question must promote to an open Kanban card"
-    );
+    let card = task
+        .operator_question
+        .as_ref()
+        .expect("parkable pending question must promote to an open Kanban card");
+    assert_eq!(card.id.as_str(), oq1_id.as_str());
+    let prov = card
+        .provenance
+        .as_deref()
+        .expect("promoted parkable card must carry provenance");
+    assert_eq!(prov.origin, OperatorQuestionProvenanceOrigin::SupersededByNewerEvent);
 
     let groups = db
         .list_attention_groups(&chore.product_id, None, None, Some("question"), None)
@@ -1776,5 +1781,222 @@ fn engine_reason_churn_then_legacy_question_does_not_collide_with_pending_gateke
             .iter()
             .any(|g| g.grouping_key == format!("worker_question|{first}|{oq1_id}")),
         "lingering pending_gatekeeper question must be preserved as attention"
+    );
+}
+
+#[test]
+fn two_executions_submitting_questions_while_task_active_keeps_first_on_card_surface() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Two active executions asking");
+    let first = start_chore_execution(&db, &chore.id);
+    let second = start_chore_execution(&db, &chore.id);
+
+    // Execution A submits a parkable question while the task is still active (before completion parks it).
+    let q1 = sample_question("Approve switching the cache backend?");
+    submit_run_done_question(&db, &first, &chore.id, &q1, true, "active-two-1");
+    let ev1 = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    let oq1_id = ev1.operator_question_id.clone().unwrap();
+    assert_eq!(load_task(&db, &chore.id).status, TaskStatus::Active);
+
+    // Execution B submits a second question while the task is STILL active.
+    let q2 = sample_question("Should we also rotate the signing key?");
+    submit_run_done_question(&db, &second, &chore.id, &q2, true, "active-two-2");
+
+    // Execution A's parkable question stays on the Kanban card surface (never demoted to Notifications).
+    let ev1_after = db.get_gatekeeper_event(&ev1.id).unwrap().unwrap();
+    assert_eq!(ev1_after.state, GatekeeperEventState::Resolved);
+    assert_eq!(
+        ev1_after.disposition,
+        Some(GatekeeperDisposition::SupersededByNewerEvent)
+    );
+    assert_eq!(ev1_after.result_question_id.as_deref(), Some(oq1_id.as_str()));
+    assert!(
+        ev1_after
+            .decision_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("promoted to open card")),
+        "promoted event should record promotion summary, got {:?}",
+        ev1_after.decision_summary
+    );
+
+    let task = load_task(&db, &chore.id);
+    assert_eq!(task.status, TaskStatus::Blocked);
+    assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    let card = task
+        .operator_question
+        .as_ref()
+        .expect("first execution's parkable question must remain on the Kanban card");
+    assert_eq!(card.id.as_str(), oq1_id.as_str());
+    let prov = card
+        .provenance
+        .as_deref()
+        .expect("promoted card must carry engine-supersession provenance");
+    assert_eq!(prov.origin, OperatorQuestionProvenanceOrigin::SupersededByNewerEvent);
+
+    // Execution B's incoming question is queued as unparkable_question because the card slot is held.
+    let ev2 = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    assert_eq!(ev2.execution_id, second);
+    assert_eq!(ev2.trigger_kind, GatekeeperTriggerKind::UnparkableQuestion);
+    assert_eq!(ev2.state, GatekeeperEventState::Queued);
+
+    let groups = db
+        .list_attention_groups(&chore.product_id, None, None, Some("question"), None)
+        .unwrap();
+    assert!(
+        groups.is_empty(),
+        "parkable pending question must not be demoted to Notifications when a second execution asks"
+    );
+}
+
+#[test]
+fn lingering_pending_gatekeeper_cleared_on_dedup_link_so_canonical_withdrawal_promotes_link() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let pr_url = "https://github.com/spinyfin/mono/pull/9999";
+
+    let canonical_chore = create_test_chore(&db, product.id.clone(), "Canonical holder");
+    let linked_chore = create_test_chore(&db, product.id.clone(), "Linked peer");
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET pr_url = ?2 WHERE id IN (?1, ?3)",
+            params![canonical_chore.id, pr_url, linked_chore.id],
+        )
+        .unwrap();
+    }
+
+    // 1. Canonical item has an open owner question.
+    let shared_q = sample_question("Copy sandbox.sh onto build-1 through build-4?");
+    let canon_exec = start_chore_execution(&db, &canonical_chore.id);
+    submit_run_done_question(&db, &canon_exec, &canonical_chore.id, &shared_q, false, "dedup-canon-1");
+    db.record_worker_awaiting_operator_answer(&canon_exec, "blocked", &shared_q)
+        .unwrap()
+        .unwrap();
+
+    // 2. Linked item has a pending_gatekeeper question, then engine churn leaves it lingering.
+    let linked_exec1 = start_chore_execution(&db, &linked_chore.id);
+    let pending_q = sample_question("Earlier unrelated question on linked item?");
+    submit_run_done_question(&db, &linked_exec1, &linked_chore.id, &pending_q, true, "dedup-pend-1");
+    db.record_worker_awaiting_operator_answer(&linked_exec1, "blocked", &pending_q)
+        .unwrap()
+        .unwrap();
+    let ev_pending = db
+        .get_active_gatekeeper_event_for_item(&linked_chore.id)
+        .unwrap()
+        .unwrap();
+    let oq_pending_id = ev_pending.operator_question_id.clone().unwrap();
+
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "engine_retry",
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        "UPDATE tasks SET status = 'active', blocked_reason = NULL WHERE id = ?1",
+        [&linked_chore.id],
+    )
+    .unwrap();
+    assert_eq!(
+        db.list_operator_questions(&linked_chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::PendingGatekeeper
+    );
+
+    // 3. Linked item's second execution submits a matching question -> deduplicates onto canonical_chore.
+    let linked_exec2 = start_chore_execution(&db, &linked_chore.id);
+    let payload = serde_json::json!({
+        "outcome": "blocked",
+        "summary": "blocked on shared question",
+        "question": {
+            "text": shared_q.text,
+            "answer_type": shared_q.answer_type,
+            "explanation": shared_q.explanation,
+        }
+    })
+    .to_string();
+    let outcome = db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &linked_exec2,
+                work_item_id: &linked_chore.id,
+                kind: ProposalKind::RunDone,
+                payload_json: &payload,
+                idempotency_key: "dedup-link-2",
+            },
+            ProposalApplyFlags {
+                background_coordinator: true,
+                ..ProposalApplyFlags::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outcome.preserved_attentions.len(),
+        1,
+        "clearing the lingering pending_gatekeeper row must return its preserved attention for publication"
+    );
+    assert_eq!(
+        outcome.preserved_attentions[0].1.grouping_key,
+        format!("worker_question|{linked_exec1}|{oq_pending_id}")
+    );
+    db.record_worker_awaiting_operator_answer(&linked_exec2, "blocked", &shared_q)
+        .unwrap()
+        .unwrap();
+
+    // 4. Withdraw the canonical question; the linked item must be promoted to an open card (not withdrawn).
+    crate::pr_flow::withdraw_questions(&db.connect().unwrap(), &canonical_chore.id, "restarted_without_answer")
+        .unwrap();
+    let linked_task = load_task(&db, &linked_chore.id);
+    let promoted = linked_task
+        .operator_question
+        .as_ref()
+        .expect("linked question must be promoted to an open card when canonical is withdrawn");
+    assert!(
+        promoted.id.starts_with("oq_prom_"),
+        "expected promoted question id, got {}",
+        promoted.id
+    );
+}
+
+#[test]
+fn preserve_superseded_questions_does_not_claim_promotion_when_row_already_withdrawn() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Stale decision_summary guard");
+    let first = start_chore_execution(&db, &chore.id);
+    let second = start_chore_execution(&db, &chore.id);
+
+    let q1 = sample_question("First question?");
+    submit_run_done_question(&db, &first, &chore.id, &q1, true, "summary-guard-1");
+    db.record_worker_awaiting_operator_answer(&first, "blocked", &q1)
+        .unwrap()
+        .unwrap();
+    let ev1 = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    let oq1_id = ev1.operator_question_id.clone().unwrap();
+
+    // Withdraw the question row directly while leaving the gatekeeper event active so promotion returns false.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'manual_test' WHERE id = ?1",
+            [&oq1_id],
+        )
+        .unwrap();
+
+    let q2 = sample_question("Second question?");
+    submit_run_done_question(&db, &second, &chore.id, &q2, true, "summary-guard-2");
+
+    let ev1_after = db.get_gatekeeper_event(&ev1.id).unwrap().unwrap();
+    assert_eq!(ev1_after.state, GatekeeperEventState::Resolved);
+    assert_eq!(
+        ev1_after.disposition,
+        Some(GatekeeperDisposition::SupersededByNewerEvent)
+    );
+    assert!(
+        !ev1_after
+            .decision_summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("promoted to open card"),
+        "decision_summary must not claim promotion when promote_pending_question_to_open_in_tx returned false: {:?}",
+        ev1_after.decision_summary
     );
 }

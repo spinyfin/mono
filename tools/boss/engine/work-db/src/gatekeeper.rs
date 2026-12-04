@@ -252,22 +252,29 @@ pub(crate) fn live_gatekeeper_turns_for_execution_in_tx(conn: &Connection, execu
 /// `work_item_id` before inserting a newer terminal event on the same item.
 ///
 /// When `incoming_takes_question_slot` is `false` and the superseded event owns
-/// a `pending_gatekeeper` question on a task still held at
-/// `blocked: awaiting_gatekeeper`, that question is promoted to an `'open'`
-/// Kanban card rather than demoted to an attention group.
+/// a `pending_gatekeeper` question on a parkable task (`active`, `todo`,
+/// `blocked: awaiting_gatekeeper`, or `blocked: awaiting_operator_answer`),
+/// that question is promoted to an `'open'` Kanban card rather than demoted to
+/// an attention group. Any fallback attentions filed for unparkable questions
+/// are appended to `preserved_attentions` so the caller publishes
+/// `AttentionCreated` after commit.
 pub(crate) fn supersede_active_events_for_item_in_tx(
     conn: &Connection,
+    pending: &mut PendingEvents,
     work_item_id: &str,
     incoming_execution_id: &str,
     incoming_takes_question_slot: bool,
     now: &str,
+    preserved_attentions: &mut Vec<(Attention, AttentionGroup)>,
 ) -> Result<usize> {
     preserve_superseded_questions(
         conn,
+        Some(pending),
         work_item_id,
         Some(incoming_execution_id),
         incoming_takes_question_slot,
         now,
+        preserved_attentions,
     )?;
     let changed = conn.execute(
         "UPDATE gatekeeper_events
@@ -314,14 +321,24 @@ pub(crate) fn supersede_active_events_for_execution_in_tx(
 /// event) on `work_item_id` before another path inserts an `'open'` or
 /// `'pending_gatekeeper'` question row, avoiding `operator_questions_one_open_per_item`
 /// unique-index collisions while preserving superseded questions from other
-/// executions as attentions.
+/// executions as attentions. Returns any newly created `(Attention, AttentionGroup)`
+/// entries so the caller can publish `AttentionCreated` after commit.
 pub(crate) fn clear_pending_gatekeeper_for_item_in_tx(
     conn: &Connection,
     work_item_id: &str,
     incoming_execution_id: Option<&str>,
     now: &str,
-) -> Result<()> {
-    preserve_superseded_questions(conn, work_item_id, incoming_execution_id, true, now)?;
+) -> Result<Vec<(Attention, AttentionGroup)>> {
+    let mut preserved = Vec::new();
+    preserve_superseded_questions(
+        conn,
+        None,
+        work_item_id,
+        incoming_execution_id,
+        true,
+        now,
+        &mut preserved,
+    )?;
     conn.execute(
         "UPDATE gatekeeper_events
          SET state = 'resolved',
@@ -337,12 +354,12 @@ pub(crate) fn clear_pending_gatekeeper_for_item_in_tx(
          WHERE work_item_id = ?1 AND status = 'pending_gatekeeper'",
         [work_item_id],
     )?;
-    Ok(())
+    Ok(preserved)
 }
 
-/// Promote a `pending_gatekeeper` question to `'open'` and flip the holding
-/// task from `awaiting_gatekeeper` to `awaiting_operator_answer`. Returns
-/// `true` when the row transitioned to `'open'`.
+/// Promote a `pending_gatekeeper` question to `'open'` and park/flip the
+/// holding task to `blocked: awaiting_operator_answer`. Returns `true` when
+/// the row transitioned to `'open'`.
 fn promote_pending_question_to_open_in_tx(
     conn: &Connection,
     event_id: &str,
@@ -377,13 +394,16 @@ fn promote_pending_question_to_open_in_tx(
         "gatekeeper_passthrough",
         boss_protocol::LAST_STATUS_ACTOR_ENGINE,
         "UPDATE tasks
-         SET blocked_reason = 'awaiting_operator_answer',
+         SET status = 'blocked',
+             blocked_reason = 'awaiting_operator_answer',
              blocked_detail = COALESCE(?2, blocked_detail),
+             autostart = 0,
+             last_status_actor = 'engine',
              updated_at = ?3
          WHERE id = ?1
            AND deleted_at IS NULL
-           AND status = 'blocked'
-           AND blocked_reason = ?4",
+           AND (status IN ('active', 'todo')
+                OR (status = 'blocked' AND blocked_reason = ?4))",
         params![work_item_id, question_text, now, BLOCKED_REASON_AWAITING_GATEKEEPER,],
     )?;
     Ok(true)
@@ -393,10 +413,12 @@ fn promote_pending_question_to_open_in_tx(
 /// supersedes an active gatekeeper evaluation on `work_item_id`.
 fn preserve_superseded_questions(
     conn: &Connection,
+    mut pending: Option<&mut PendingEvents>,
     work_item_id: &str,
     incoming_execution_id: Option<&str>,
     incoming_takes_question_slot: bool,
     now: &str,
+    preserved_attentions: &mut Vec<(Attention, AttentionGroup)>,
 ) -> Result<()> {
     let events = {
         let mut stmt = conn.prepare(&format!(
@@ -433,36 +455,50 @@ fn preserve_superseded_questions(
 
         let can_hold = !incoming_takes_question_slot
             && event.trigger_kind == GatekeeperTriggerKind::OperatorQuestion
-            && task.status == boss_protocol::TaskStatus::Blocked
-            && task.blocked_reason.as_deref() == Some(BLOCKED_REASON_AWAITING_GATEKEEPER);
+            && (matches!(
+                task.status,
+                boss_protocol::TaskStatus::Active | boss_protocol::TaskStatus::Todo
+            ) || (task.status == boss_protocol::TaskStatus::Blocked
+                && matches!(
+                    task.blocked_reason.as_deref(),
+                    Some(BLOCKED_REASON_AWAITING_GATEKEEPER | "awaiting_operator_answer")
+                )));
 
         if can_hold && let Some(oq_id) = event.operator_question_id.as_deref() {
             conn.execute(
                 "UPDATE gatekeeper_events
                  SET state = 'resolved',
                      disposition = 'superseded_by_newer_event',
-                     resolved_at = ?2,
-                     decision_summary = 'Evaluation superseded by newer engine event; pending question promoted to open card'
+                     resolved_at = ?2
                  WHERE id = ?1",
                 params![event.id, now],
             )?;
             if promote_pending_question_to_open_in_tx(conn, &event.id, &event.work_item_id, oq_id, now)? {
+                conn.execute(
+                    "UPDATE gatekeeper_events
+                     SET decision_summary = 'Evaluation superseded by newer engine event; pending question promoted to open card'
+                     WHERE id = ?1",
+                    [&event.id],
+                )?;
+                if let Some(pending) = pending.as_deref_mut() {
+                    stage_task_board_change(pending, conn, &event.work_item_id)?;
+                }
                 continue;
             }
         }
 
-        let filed = create_question_fallback(conn, &event)?.is_some();
-        let summary = if filed {
-            Some("Evaluation superseded by newer engine event; question preserved as attention")
+        let summary = if let Some(attention) = create_question_fallback(conn, &event)? {
+            preserved_attentions.push(attention);
+            "Evaluation superseded by newer engine event; question preserved as attention"
         } else {
-            None
+            "Evaluation superseded by newer engine event"
         };
         conn.execute(
             "UPDATE gatekeeper_events
              SET state = 'resolved',
                  disposition = 'superseded_by_newer_event',
                  resolved_at = ?2,
-                 decision_summary = COALESCE(?3, decision_summary)
+                 decision_summary = ?3
              WHERE id = ?1",
             params![event.id, now, summary],
         )?;
@@ -600,12 +636,26 @@ fn ingress_cap_passthrough_disposition(
     Ok(None)
 }
 
+/// Post-commit side-effect sinks threaded through transactional gatekeeper
+/// ingress helpers so board invalidations and preserved fallback attentions
+/// are published only after the enclosing transaction commits.
+pub(crate) struct GatekeeperTxSinks<'a> {
+    pub pending: &'a mut PendingEvents,
+    pub preserved_attentions: &'a mut Vec<(Attention, AttentionGroup)>,
+}
+
 /// Route a worker-raised `OperatorQuestion` from `apply_run_done` through
 /// gatekeeper ingress when `background_coordinator` is enabled.
 ///
-/// - Parkable task within caps: inserts `gatekeeper_events(queued,
+/// - Parkable task within caps (with no other execution already holding a
+///   `pending_gatekeeper` question): inserts `gatekeeper_events(queued,
 ///   operator_question)` and `operator_questions(pending_gatekeeper,
 ///   original_question_json, gatekeeper_event_id)`.
+/// - Parkable task where another execution already holds a `pending_gatekeeper`
+///   `operator_question`: keeps that existing question on the Kanban card
+///   surface (promoting it to `open` when the incoming event is queued) rather
+///   than demoting it to Notifications, and routes the incoming question as an
+///   `unparkable_question`.
 /// - Parkable task at storm cap or loop cap: inserts
 ///   `gatekeeper_events(passthrough, passthrough_rate_limit |
 ///   passthrough_loop_cap)` and `operator_questions(open,
@@ -624,6 +674,7 @@ pub(crate) fn ingress_operator_question_in_tx(
     question: &OperatorQuestion,
     original_payload_json: &str,
     worker: Option<&super::stuck_report::QuestionWorkerObservation>,
+    sinks: &mut GatekeeperTxSinks<'_>,
 ) -> Result<GatekeeperIngressOutcome> {
     question
         .answer_type
@@ -634,19 +685,39 @@ pub(crate) fn ingress_operator_question_in_tx(
         return Ok(GatekeeperIngressOutcome::TaskMissing);
     };
     let parkable = super::pr_flow::question_parkable(&task, execution.kind);
+    let existing_other_pending_operator_q: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM gatekeeper_events ge
+             JOIN operator_questions oq ON oq.id = ge.operator_question_id
+             WHERE ge.work_item_id = ?1
+               AND ge.state IN ('queued', 'evaluating')
+               AND ge.trigger_kind = 'operator_question'
+               AND ge.execution_id != ?2
+               AND oq.status = 'pending_gatekeeper'
+         )",
+        params![task.id, execution_id],
+        |row| row.get(0),
+    )?;
     let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     let now = now_epoch.to_string();
     let desc_sha = task_description_sha256(&task.description);
     let cap_disposition = ingress_cap_passthrough_disposition(conn, &task.id, now_epoch)?;
     let event_id = next_id("gk");
 
-    if !parkable {
-        // Keep the typed answer contract even when the task cannot hold an open card.
-        let super::pr_flow::QuestionInsertOutcome::NotParkable(Some(question_id)) =
-            super::pr_flow::insert_question_with_liveness(conn, execution_id, proposal_id, question, worker, None)?
-        else {
-            anyhow::bail!("unparkable question for execution {execution_id} was not retained as a withdrawn row");
-        };
+    if !parkable || existing_other_pending_operator_q {
+        // Keep the typed answer contract even when the task cannot hold a new
+        // open card (either genuinely unparkable or another execution's
+        // parkable pending question already owns the item's single card slot).
+        let question_id = next_id("oq");
+        let preserved = super::pr_flow::insert_question_row(
+            conn,
+            &task,
+            (execution_id, proposal_id, &question_id),
+            question,
+            worker,
+            ("withdrawn", None),
+        )?;
+        sinks.preserved_attentions.extend(preserved);
         if let Some(disposition) = cap_disposition {
             let event = GatekeeperEvent::builder()
                 .id(event_id.clone())
@@ -676,7 +747,15 @@ pub(crate) fn ingress_operator_question_in_tx(
             });
         }
 
-        supersede_active_events_for_item_in_tx(conn, &task.id, execution_id, false, &now)?;
+        supersede_active_events_for_item_in_tx(
+            conn,
+            sinks.pending,
+            &task.id,
+            execution_id,
+            false,
+            &now,
+            sinks.preserved_attentions,
+        )?;
         let event = GatekeeperEvent::builder()
             .id(event_id.clone())
             .work_item_id(task.id.clone())
@@ -723,7 +802,7 @@ pub(crate) fn ingress_operator_question_in_tx(
             .resolved_at(now.clone())
             .build();
         insert_gatekeeper_event_row(conn, &event)?;
-        super::pr_flow::insert_question_row(
+        let preserved = super::pr_flow::insert_question_row(
             conn,
             &task,
             (execution_id, proposal_id, &question_id),
@@ -731,6 +810,7 @@ pub(crate) fn ingress_operator_question_in_tx(
             worker,
             ("open", Some(&event_id)),
         )?;
+        sinks.preserved_attentions.extend(preserved);
         return Ok(GatekeeperIngressOutcome::Passthrough {
             event_id,
             disposition,
@@ -738,7 +818,15 @@ pub(crate) fn ingress_operator_question_in_tx(
         });
     }
 
-    supersede_active_events_for_item_in_tx(conn, &task.id, execution_id, true, &now)?;
+    supersede_active_events_for_item_in_tx(
+        conn,
+        sinks.pending,
+        &task.id,
+        execution_id,
+        true,
+        &now,
+        sinks.preserved_attentions,
+    )?;
     let event = GatekeeperEvent::builder()
         .id(event_id.clone())
         .work_item_id(task.id.clone())
@@ -754,7 +842,7 @@ pub(crate) fn ingress_operator_question_in_tx(
         .created_at(now.clone())
         .build();
     insert_gatekeeper_event_row(conn, &event)?;
-    super::pr_flow::insert_question_row(
+    let preserved = super::pr_flow::insert_question_row(
         conn,
         &task,
         (execution_id, proposal_id, &question_id),
@@ -762,6 +850,7 @@ pub(crate) fn ingress_operator_question_in_tx(
         worker,
         ("pending_gatekeeper", Some(&event_id)),
     )?;
+    sinks.preserved_attentions.extend(preserved);
     Ok(GatekeeperIngressOutcome::Queued {
         event_id,
         operator_question_id: Some(question_id),
@@ -776,6 +865,7 @@ pub(crate) fn ingress_declared_blocked_in_tx(
     execution_id: &str,
     work_item_id: &str,
     diagnostic: &str,
+    sinks: &mut GatekeeperTxSinks<'_>,
 ) -> Result<GatekeeperIngressOutcome> {
     let Some(task) = query_task(conn, work_item_id)?.filter(|t| t.deleted_at.is_none()) else {
         return Ok(GatekeeperIngressOutcome::TaskMissing);
@@ -823,7 +913,15 @@ pub(crate) fn ingress_declared_blocked_in_tx(
         });
     }
 
-    supersede_active_events_for_item_in_tx(conn, &task.id, execution_id, false, &now)?;
+    supersede_active_events_for_item_in_tx(
+        conn,
+        sinks.pending,
+        &task.id,
+        execution_id,
+        false,
+        &now,
+        sinks.preserved_attentions,
+    )?;
     let event = GatekeeperEvent::builder()
         .id(event_id.clone())
         .work_item_id(task.id.clone())

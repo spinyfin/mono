@@ -27,6 +27,7 @@ use boss_protocol::{
 use serde_json::{Value, json};
 
 mod gated_answer;
+mod gatekeeper_supersession;
 mod review_guide_loop;
 
 fn operator_question_payload() -> Value {
