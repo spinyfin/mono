@@ -1903,6 +1903,7 @@ async fn every_kind_can_be_submitted() {
             }),
             ProposalKind::RunDone => json!({"outcome": "delivered", "summary": "S"}),
             ProposalKind::Wait => json!({"reason": "bazel test", "duration_secs": 60}),
+            ProposalKind::SupersedeRevision => json!({"revision":"task_revision","reason":"Unstarted recovery"}),
             ProposalKind::Revise => json!({"brief": "Fix it"}),
             ProposalKind::Precursor => json!({"name": "Fix it on main", "brief": "Stand-alone."}),
             ProposalKind::Depend | ProposalKind::Undepend => json!({"on": "task_x"}),

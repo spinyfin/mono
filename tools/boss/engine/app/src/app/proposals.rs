@@ -119,6 +119,11 @@ boss_metrics::register_counter!(
     "SubmitProposal accepted a proposal of kind `wait` — a worker declared a time-bounded wait.",
 );
 boss_metrics::register_counter!(
+    PROPOSAL_SUBMITTED_SUPERSEDE_REVISION,
+    "worker_proposals.submitted.supersede_revision",
+    "Progression replaced an unstarted revision with a rebase revision.",
+);
+boss_metrics::register_counter!(
     PROPOSAL_SUBMITTED_REVISE,
     "worker_proposals.submitted.revise",
     "SubmitProposal accepted a progression verb of kind `revise`.",
@@ -192,6 +197,7 @@ pub fn register_metrics(registry: &Registry) {
     registry.register_counter(&PROPOSAL_SUBMITTED_RUN_DONE);
     registry.register_counter(&PROPOSAL_SUBMITTED_WAIT);
     registry.register_counter(&PROPOSAL_SUBMITTED_REVISE);
+    registry.register_counter(&PROPOSAL_SUBMITTED_SUPERSEDE_REVISION);
     registry.register_counter(&PROPOSAL_SUBMITTED_PRECURSOR);
     registry.register_counter(&PROPOSAL_SUBMITTED_DEPEND);
     registry.register_counter(&PROPOSAL_SUBMITTED_UNDEPEND);
@@ -220,6 +226,7 @@ fn record_proposal_submitted(metrics: &Registry, kind: ProposalKind) {
         ProposalKind::RunDone => PROPOSAL_SUBMITTED_RUN_DONE.inc(metrics),
         ProposalKind::Wait => PROPOSAL_SUBMITTED_WAIT.inc(metrics),
         ProposalKind::Revise => PROPOSAL_SUBMITTED_REVISE.inc(metrics),
+        ProposalKind::SupersedeRevision => PROPOSAL_SUBMITTED_SUPERSEDE_REVISION.inc(metrics),
         ProposalKind::Precursor => PROPOSAL_SUBMITTED_PRECURSOR.inc(metrics),
         ProposalKind::Depend => PROPOSAL_SUBMITTED_DEPEND.inc(metrics),
         ProposalKind::Undepend => PROPOSAL_SUBMITTED_UNDEPEND.inc(metrics),

@@ -45,6 +45,8 @@ use boss_protocol::{
 
 #[path = "progression_verb_effects.rs"]
 mod effects;
+#[path = "progression_supersede.rs"]
+mod supersede;
 pub(crate) use effects::{refuse_restart_holds, restart_item};
 #[cfg(test)]
 #[path = "progression_verbs_tests.rs"]
@@ -261,6 +263,11 @@ pub(crate) struct Applied {
     /// (lease release, typed success events) after this transaction commits.
     /// Replay leaves this `None` so those effects are not duplicated.
     pub signal_retirement: Option<crate::SignalRetirement>,
+    /// Item the fingerprint and create-budget records are charged to.
+    /// `None` means the run's stuck item. Supersede charges the chain root
+    /// when it replaces that stuck item, so archiving the target cannot
+    /// reset the bound.
+    pub accounting_item: Option<String>,
 }
 
 /// The run a verb was submitted from, loaded and checked once per submission.
@@ -323,12 +330,26 @@ impl VerbContext {
 
     /// Refuse a repeat of `verb` at this run's fingerprint; subject is audit context.
     pub(crate) fn refuse_repeat(&self, conn: &Connection, verb: ProposalKind, subject: &str) -> VerbResult<()> {
+        self.refuse_repeat_on(conn, verb, subject, &self.item.id)
+    }
+
+    /// Same as [`Self::refuse_repeat`], keyed on `item` rather than the run's
+    /// stuck item. Supersede charges the chain root when the target is the
+    /// stuck item itself, and writes `progression_actions` under that same
+    /// key so archiving that item cannot reset the bound.
+    pub(crate) fn refuse_repeat_on(
+        &self,
+        conn: &Connection,
+        verb: ProposalKind,
+        subject: &str,
+        item: &str,
+    ) -> VerbResult<()> {
         let prior: Option<String> = conn
             .query_row(
                 "SELECT execution_id FROM progression_actions
                  WHERE work_item_id = ?1 AND fingerprint = ?2 AND verb = ?3
                  ORDER BY rowid LIMIT 1",
-                params![self.item.id, self.fingerprint, verb.as_str()],
+                params![item, self.fingerprint, verb.as_str()],
                 |row| row.get(0),
             )
             .optional()?;
@@ -340,7 +361,7 @@ impl VerbContext {
                 } else {
                     format!(" on {subject}")
                 },
-                item: self.item.id.clone(),
+                item: item.to_owned(),
                 fingerprint: self.fingerprint.clone(),
                 prior_execution,
             }
@@ -379,7 +400,7 @@ pub(crate) fn refuse_over_create_budget(conn: &Connection, item: &str) -> VerbRe
     let sql = format!(
         "SELECT ({used_sql}), ({max_sql}),
                 (SELECT COUNT(*) FROM progression_actions a
-                 WHERE a.work_item_id = t.id AND a.verb IN ('revise', 'precursor')
+                 WHERE a.work_item_id = t.id AND a.verb IN ('revise', 'precursor', 'supersede_revision')
                    AND CAST(a.created_at AS INTEGER) > CAST(strftime('%s','now') AS INTEGER) - ({window_sql}))
          FROM tasks t WHERE t.id = ?1"
     );
@@ -408,7 +429,7 @@ fn refuse_unverified_network_action(conn: &Connection, ctx: &VerbContext, kind: 
     use crate::progression_network::NetworkVerdict;
     if !matches!(
         kind,
-        ProposalKind::Precursor | ProposalKind::Revise | ProposalKind::Redispatch
+        ProposalKind::Precursor | ProposalKind::Revise | ProposalKind::SupersedeRevision | ProposalKind::Redispatch
     ) {
         return Ok(());
     }
@@ -502,6 +523,13 @@ fn apply_verb(
 ) -> VerbResult<Applied> {
     refuse_unverified_network_action(conn, ctx, kind)?;
     match kind {
+        ProposalKind::SupersedeRevision => supersede::apply(
+            conn,
+            pending,
+            ctx,
+            &payload::<boss_protocol::SupersedeRevisionProposalPayload>(kind, payload_json)?,
+            pr_checker,
+        ),
         ProposalKind::Revise => effects::revise(
             conn,
             pending,
@@ -689,6 +717,7 @@ impl WorkDb {
                 now,
             ],
         )?;
+        let accounting_item = applied.accounting_item.as_deref().unwrap_or(ctx.item.id.as_str());
         tx.execute(
             "INSERT INTO progression_actions
                  (id, work_item_id, execution_id, proposal_id, fingerprint, stuck_kind, verb, subject, result_ref,
@@ -696,7 +725,7 @@ impl WorkDb {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 next_id("pact"),
-                ctx.item.id,
+                accounting_item,
                 ctx.execution_id,
                 id,
                 ctx.fingerprint,

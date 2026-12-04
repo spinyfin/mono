@@ -36,8 +36,12 @@ fn has_pending_writer(conn: &Connection, task_id: &str) -> Result<bool> {
 fn is_conflict_revision(conn: &Connection, task_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND kind = 'revision'
-         AND created_via LIKE ?2)",
-        params![task_id, format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}%")],
+         AND (created_via LIKE ?2 OR created_via LIKE ?3))",
+        params![
+            task_id,
+            format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}%"),
+            format!("{}%", boss_protocol::CREATED_VIA_PROGRESSION_REBASE_PREFIX)
+        ],
         |row| row.get(0),
     )?)
 }

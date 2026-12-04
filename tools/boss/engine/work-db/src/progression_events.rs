@@ -28,13 +28,15 @@ pub(super) const RESET_CALIBRATED_COOLDOWN_MIGRATION_ID: &str = "20261120_2240_p
 /// evaluated for runs that are still inside their cooldown.
 pub(crate) fn run_ended_early_sql(run: &str, item: &str) -> String {
     let prefix = boss_protocol::CREATED_VIA_PROGRESSION_PREFIX;
+    let rebase = boss_protocol::CREATED_VIA_PROGRESSION_REBASE_PREFIX;
     format!(
         "(EXISTS (SELECT 1 FROM operator_questions oq
                   WHERE oq.work_item_id = {item}.id AND oq.execution_id = {run}.id AND oq.status = 'answered')
           OR EXISTS (SELECT 1 FROM operator_question_links l
                      WHERE l.work_item_id = {item}.id AND l.execution_id = {run}.id AND l.status = 'answered')
           OR EXISTS (SELECT 1 FROM tasks filed
-                     JOIN work_executions filer ON filed.created_via = '{prefix}' || filer.id
+                     JOIN work_executions filer ON (filed.created_via = '{prefix}' || filer.id
+                          OR filed.created_via = '{rebase}' || filer.id)
                      WHERE filer.work_item_id = {item}.id AND filer.kind = 'progression'
                        AND (filer.id = {run}.id OR
                             MAX(COALESCE(CAST(filed.deleted_at AS INTEGER), 0),

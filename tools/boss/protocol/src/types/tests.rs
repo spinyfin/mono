@@ -1444,10 +1444,23 @@ fn is_known_created_via_recognises_engine_trigger_prefixes() {
     assert!(is_known_created_via("pr-comment:owner/repo#42:comment_id"));
     assert!(is_known_created_via("doc-comment:pr_doc:repo:main:doc.md"));
     assert!(is_known_created_via("guide-comment:prgs_abc"));
+    assert!(is_known_created_via("progression:exec_abc"));
+    assert!(is_known_created_via("progression:rebase:exec_abc"));
 
     // Unknown values still return false
     assert!(!is_known_created_via("something_undocumented"));
     assert!(!is_known_created_via(""));
+}
+
+#[test]
+fn automatic_revision_prefixes_exclude_owner_recovery_stamps() {
+    assert!(AUTOMATIC_REVISION_PREFIXES.contains(&CREATED_VIA_PROGRESSION_PREFIX));
+    assert!(AUTOMATIC_REVISION_PREFIXES.contains(&CREATED_VIA_MERGE_CONFLICT_PREFIX));
+    assert!(AUTOMATIC_REVISION_PREFIXES.contains(&CREATED_VIA_CI_FIX_PREFIX));
+    assert!(AUTOMATIC_REVISION_PREFIXES.contains(&CREATED_VIA_PR_REVIEW_PREFIX));
+    assert!(!AUTOMATIC_REVISION_PREFIXES.contains(&CREATED_VIA_CONFLICT_RECOVERY_PREFIX));
+    assert_eq!(CREATED_VIA_ENGINE_REVISION_RECONCILE, "engine:revision-reconcile");
+    assert_eq!(CREATED_VIA_EXPLICIT_START, "explicit-start");
 }
 
 // ── TaskKind / ExecutionKind round-trip tests ────────────────────────────

@@ -25,6 +25,9 @@ mod answer_actions;
 #[path = "progression_queue_ci_gate_tests.rs"]
 mod queue_ci_gate;
 
+#[path = "progression_supersede_tests.rs"]
+mod supersede;
+
 struct Fx {
     db: WorkDb,
     product: String,

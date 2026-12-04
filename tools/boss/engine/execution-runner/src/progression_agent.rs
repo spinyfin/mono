@@ -47,6 +47,7 @@ pub fn render_progression_claude_md(scratch_dir: &str, boss: &str) -> String {
      Act (your brief lists each verb with your remaining budget):\n\
      \n\
      - `{boss} propose revise --brief '<text>'`: a revision on the item's own open PR.\n\
+     - `{boss} propose supersede-revision <id> --reason '<evidence>'`: replace an unstarted automatic revision with a rebase, preserving its work and external prerequisites. Never stops a live worker or owner-started work.\n\
      - `{boss} propose precursor --name '<name>' --brief '<text>'`: a chore the item waits on.\n\
      - `{boss} propose depend --on <id>` / `undepend --on <id>`: an edge in the neighbourhood.\n\
      - `{boss} propose redispatch [--brief-addendum '<text>']`: restart the item.\n\
@@ -160,6 +161,7 @@ mod tests {
         let md = render_progression_claude_md("/scratch/x", "boss");
         for verb in [
             "propose revise",
+            "propose supersede-revision",
             "propose precursor",
             "propose depend",
             "undepend --on",

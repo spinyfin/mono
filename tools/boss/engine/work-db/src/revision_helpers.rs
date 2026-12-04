@@ -265,10 +265,12 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
     // inserting the new one.  The new revision will be gated on this tail
     // so that back-to-back revisions targeting the same PR always execute
     // one-after-another rather than racing as concurrent workers.
-    let is_conflict = input
-        .created_via
-        .as_deref()
-        .is_some_and(|source| source.trim().starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX));
+    let is_conflict = input.created_via.as_deref().is_some_and(|source| {
+        source.trim().starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX)
+            || source
+                .trim()
+                .starts_with(boss_protocol::CREATED_VIA_PROGRESSION_REBASE_PREFIX)
+    });
     let chain_tail_id = if is_conflict {
         None
     } else {

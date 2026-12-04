@@ -1250,6 +1250,13 @@ mod floor_tests {
                 }),
             ),
             (
+                "20261202_1800_execution_owner_started_at",
+                Box::new(|c| {
+                    c.execute_batch("ALTER TABLE work_executions ADD COLUMN owner_started_at TEXT")
+                        .unwrap();
+                }),
+            ),
+            (
                 super::super::auto_stop_notice::MIGRATION_ID,
                 Box::new(|c| super::super::auto_stop_notice::migrate(c).unwrap()),
             ),

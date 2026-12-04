@@ -34,7 +34,7 @@ fn truncated(text: &str) -> String {
 /// Stamp the row a verb created as the progression agent's own. The insert
 /// helpers record the actor in the status ledger but leave `last_status_actor` at
 /// its column default, so the stamp is written here.
-fn stamp_progression_actor(conn: &Connection, id: &str) -> Result<()> {
+pub(super) fn stamp_progression_actor(conn: &Connection, id: &str) -> Result<()> {
     conn.execute(
         "UPDATE tasks SET last_status_actor = ?2 WHERE id = ?1",
         params![id, PROGRESSION],
@@ -48,7 +48,7 @@ fn stamp_progression_actor(conn: &Connection, id: &str) -> Result<()> {
 /// Revisions are always parented on their chain root. An `in_review` revision
 /// has delivered and no longer blocks a new attempt, unless its implementation
 /// has been restarted. The PR may need another fix before it can merge.
-fn open_progression_revision(conn: &Connection, root: &str) -> Result<Option<String>> {
+pub(super) fn open_progression_revision(conn: &Connection, root: &str) -> Result<Option<String>> {
     let writer = live_chain_writer_sql("t");
     Ok(conn
         .query_row(
@@ -110,6 +110,7 @@ pub(super) fn revise(
         subject: String::new(),
         result_ref: Some(revision.id),
         signal_retirement: None,
+        accounting_item: None,
     })
 }
 
@@ -179,6 +180,7 @@ pub(super) fn precursor(
         subject: String::new(),
         result_ref: Some(chore.id),
         signal_retirement: None,
+        accounting_item: None,
     })
 }
 
@@ -219,6 +221,7 @@ pub(super) fn depend(
         result_ref: Some(on.clone()),
         subject: on,
         signal_retirement: None,
+        accounting_item: None,
     })
 }
 
@@ -300,6 +303,7 @@ pub(super) fn undepend(
         result_ref: Some(on.clone()),
         subject: on,
         signal_retirement: None,
+        accounting_item: None,
     })
 }
 
@@ -396,6 +400,7 @@ pub(super) fn redispatch(
         subject: String::new(),
         result_ref: Some(execution.id),
         signal_retirement: None,
+        accounting_item: None,
     })
 }
 
@@ -412,6 +417,10 @@ pub(crate) fn refuse_restart_holds(conn: &Connection, item: &Task, verb: Proposa
         }
         .into());
     }
+    refuse_owner_holds(conn, item, verb)
+}
+
+pub(super) fn refuse_owner_holds(conn: &Connection, item: &Task, verb: ProposalKind) -> VerbResult<()> {
     let question_open: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')",
         [&item.id],
@@ -520,17 +529,18 @@ pub(crate) fn restart_item(
                 PROGRESSION,
             ),
         )?;
-        conn.execute(
-            "UPDATE tasks SET last_status_actor = ?2 WHERE id = ?1",
-            params![item.id, PROGRESSION],
-        )?;
+        stamp_progression_actor(conn, &item.id)?;
         execution
     };
     // The churn guard's window and the brief's redispatch allowance count by this
     // stamp; a reused row keeps its own provenance.
     conn.execute(
-        "UPDATE work_executions SET created_via = ?2 WHERE id = ?1 AND created_via IS NULL",
-        params![execution.id, created_via],
+        "UPDATE work_executions SET created_via = ?2 WHERE id = ?1 AND (created_via IS NULL OR created_via = ?3)",
+        params![
+            execution.id,
+            created_via,
+            boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE
+        ],
     )?;
     stage_task_board_change(pending, conn, &item.id)?;
     Ok(execution)
@@ -628,6 +638,7 @@ pub(super) fn clear_signal(
         subject: reason.to_owned(),
         result_ref: Some(item.id.clone()),
         signal_retirement: Some(retirement),
+        accounting_item: None,
     })
 }
 
@@ -705,6 +716,7 @@ pub(super) fn archive_revision(
         result_ref: Some(revision.id),
         subject: target,
         signal_retirement: None,
+        accounting_item: None,
     })
 }
 
@@ -814,5 +826,6 @@ pub(super) fn unblock(conn: &Connection, pending: &mut PendingEvents, ctx: &Verb
         subject: String::new(),
         result_ref: Some(item.id.clone()),
         signal_retirement: None,
+        accounting_item: None,
     })
 }

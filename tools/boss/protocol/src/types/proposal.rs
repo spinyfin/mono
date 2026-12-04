@@ -50,6 +50,8 @@ pub enum ProposalKind {
     ///
     /// Create a revision on the stuck item's own open PR.
     Revise,
+    /// Replace an unstarted automatic revision with a rebase revision.
+    SupersedeRevision,
     /// Create a precursor chore and make the stuck item depend on it.
     Precursor,
     /// Add a dependency edge inside the neighbourhood.
@@ -83,6 +85,7 @@ impl ProposalKind {
         ProposalKind::RunDone,
         ProposalKind::Wait,
         ProposalKind::Revise,
+        ProposalKind::SupersedeRevision,
         ProposalKind::Precursor,
         ProposalKind::Depend,
         ProposalKind::Undepend,
@@ -98,6 +101,7 @@ impl ProposalKind {
     /// `WorkDb::submit_progression_verb`.
     pub const PROGRESSION_VERBS: &'static [ProposalKind] = &[
         ProposalKind::Revise,
+        ProposalKind::SupersedeRevision,
         ProposalKind::Precursor,
         ProposalKind::Depend,
         ProposalKind::Undepend,
@@ -111,6 +115,7 @@ impl ProposalKind {
     pub fn is_progression_verb(self) -> bool {
         match self {
             ProposalKind::Revise
+            | ProposalKind::SupersedeRevision
             | ProposalKind::Precursor
             | ProposalKind::Depend
             | ProposalKind::Undepend
@@ -150,6 +155,7 @@ impl ProposalKind {
             ProposalKind::RunDone => "run_done",
             ProposalKind::Wait => "wait",
             ProposalKind::Revise => "revise",
+            ProposalKind::SupersedeRevision => "supersede_revision",
             ProposalKind::Precursor => "precursor",
             ProposalKind::Depend => "depend",
             ProposalKind::Undepend => "undepend",
@@ -185,6 +191,7 @@ impl std::str::FromStr for ProposalKind {
             "run_done" => Ok(ProposalKind::RunDone),
             "wait" => Ok(ProposalKind::Wait),
             "revise" => Ok(ProposalKind::Revise),
+            "supersede_revision" => Ok(ProposalKind::SupersedeRevision),
             "precursor" => Ok(ProposalKind::Precursor),
             "depend" => Ok(ProposalKind::Depend),
             "undepend" => Ok(ProposalKind::Undepend),
@@ -195,7 +202,7 @@ impl std::str::FromStr for ProposalKind {
             other => Err(format!(
                 "unknown proposal kind `{other}`; expected one of: attention, effort_escalation, \
                  blocked, deferred_scope, followup_task, automation_outcome, pr_created, review_guide, review_report, \
-                 review_verdict, finding_disposition, run_done, wait, revise, precursor, depend, undepend, redispatch, clear_signal, \
+                 review_verdict, finding_disposition, run_done, wait, revise, supersede_revision, precursor, depend, undepend, redispatch, clear_signal, \
                  archive_revision, unblock"
             )),
         }
@@ -694,6 +701,14 @@ pub const WAIT_MAX_TOTAL_SECS_PER_EXECUTION: u64 = 4 * 60 * 60;
 // ---------------------------------------------------------------------------
 // Progression verbs (design 2.4 / 2.5)
 // ---------------------------------------------------------------------------
+
+/// Payload for [`ProposalKind::SupersedeRevision`]: an unstarted automatic
+/// revision and the recorded evidence for replacing it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SupersedeRevisionProposalPayload {
+    pub revision: String,
+    pub reason: String,
+}
 
 /// Payload for [`ProposalKind::Revise`]: the brief of a revision on the item's
 /// own open PR. Counts against the create budget.

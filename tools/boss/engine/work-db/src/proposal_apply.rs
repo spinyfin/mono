@@ -120,6 +120,7 @@ pub fn apply_policy(kind: ProposalKind) -> ProposalApplyPolicy {
         // synchronously at submission for this kind despite being gated.
         ProposalKind::FollowupTask => ProposalApplyPolicy::Gated,
         ProposalKind::Revise
+        | ProposalKind::SupersedeRevision
         | ProposalKind::Precursor
         | ProposalKind::Depend
         | ProposalKind::Undepend
@@ -254,6 +255,7 @@ pub(super) fn apply_in_transaction(
              stage_followup_task_in_transaction and remains Gated for human acceptance"
         ),
         ProposalKind::Revise
+        | ProposalKind::SupersedeRevision
         | ProposalKind::Precursor
         | ProposalKind::Depend
         | ProposalKind::Undepend
