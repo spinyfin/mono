@@ -5,6 +5,9 @@ import SwiftUI
 struct CoordinatorChatTurnSource: Equatable {
     let label: String
     let content: String
+    let isRecognized: Bool
+
+    private static let internalProducers: Set<String> = ["session-task"]
 
     static func isExternal(_ boundary: CoordinatorChatTurnBoundaryItem) -> Bool {
         boundary.origin == .peer || boundary.origin == .taskNotification || boundary.origin == .unknown
@@ -15,13 +18,24 @@ struct CoordinatorChatTurnSource: Equatable {
         let raw = boundary.originDetail ?? ""
         let fields = raw.data(using: .utf8)
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
-        let body = fields["body"] as? String ?? fields["text"] as? String ?? ""
-        let name = [fields["description"], fields["name"], fields["sender"], fields["producer"], fields["server"], fields["from"]]
-            .compactMap { $0 as? String }.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        let summary = Self.tag("summary", in: body)
-        let description = summary ?? name
-        if fields["handback"] as? Bool == true || body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<task-notification>") {
-            let status = Self.tag("status", in: body)
+        let rawBody = fields["body"] as? String ?? fields["text"] as? String ?? ""
+        let trimmedBody = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isTaskNotificationEnvelope = trimmedBody.hasPrefix("<task-notification>")
+        let summary = Self.tag("summary", in: rawBody)
+        let resultText = isTaskNotificationEnvelope ? Self.tag("result", in: rawBody) : nil
+        let rawDescription = Self.nonEmpty(fields["description"] as? String)
+        let producer = Self.nonInternalProducer(fields["producer"] as? String)
+        let senderName = [
+            fields["name"] as? String,
+            fields["sender"] as? String,
+            producer,
+            fields["server"] as? String,
+            fields["from"] as? String,
+        ].compactMap(Self.nonEmpty).first
+        let description = summary ?? senderName ?? rawDescription
+        let hasAgentId = fields["agentId"] != nil || fields["agent_id"] != nil
+        if fields["handback"] as? Bool == true || isTaskNotificationEnvelope {
+            let status = Self.tag("status", in: rawBody)
             let action: String
             switch status {
             case "completed": action = "finished"
@@ -29,19 +43,59 @@ struct CoordinatorChatTurnSource: Equatable {
             case "stopped", "cancelled", "killed": action = "stopped"
             default: action = fields["handback"] as? Bool == true ? "finished" : "update"
             }
-            let isAgent = fields["handback"] as? Bool == true || fields["agentId"] != nil
-                || fields["agent_id"] != nil || Self.tag("task-type", in: body) == "local_agent"
+            let isAgent = fields["handback"] as? Bool == true || hasAgentId
+                || Self.tag("task-type", in: rawBody) == "local_agent"
             let subject = isAgent ? "Background agent" : "Background task"
             label = description.map { "\(subject) \(action): \($0)" } ?? "\(subject) \(action)"
+            isRecognized = true
         } else if boundary.origin == .taskNotification {
-            label = description.map { "Background task notification: \($0)" } ?? "Background task notification"
-        } else if let name {
-            label = fields["agentId"] != nil || fields["agent_id"] != nil
-                ? "Report from background agent: \(name)" : "Message from \(name)"
+            if hasAgentId {
+                let action: String
+                switch boundary.stopReason {
+                case "completed": action = "finished"
+                case "failed": action = "failed"
+                case "stopped", "cancelled", "killed": action = "stopped"
+                default: action = "notification"
+                }
+                label = description.map { "Background agent \(action): \($0)" } ?? "Background agent \(action)"
+                isRecognized = true
+            } else {
+                label = description.map { "Background task notification: \($0)" } ?? "Background task notification"
+                isRecognized = description != nil
+            }
+        } else if let name = senderName ?? rawDescription {
+            label = hasAgentId ? "Report from background agent: \(name)" : "Message from \(name)"
+            isRecognized = true
         } else {
             label = "Message from another agent"
+            isRecognized = false
         }
-        content = body.isEmpty ? (raw.isEmpty ? "Message content unavailable in this transcript." : raw) : body
+
+        if isTaskNotificationEnvelope {
+            content = resultText ?? summary ?? rawBody
+        } else if !rawBody.isEmpty {
+            content = rawBody
+        } else if let rawDescription {
+            content = rawDescription
+        } else if !raw.isEmpty {
+            content = raw
+        } else {
+            content = "Message content unavailable in this transcript."
+        }
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func nonInternalProducer(_ value: String?) -> String? {
+        guard let trimmed = nonEmpty(value), !internalProducers.contains(trimmed.lowercased()) else {
+            return nil
+        }
+        return trimmed
     }
 
     private static func tag(_ name: String, in text: String) -> String? {
@@ -50,6 +104,29 @@ struct CoordinatorChatTurnSource: Equatable {
         else { return nil }
         let value = String(text[start.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? nil : value
+    }
+
+    private static func resolveAgent(in fields: inout [String: Any], agents: [CoordinatorChatAgentItem]) -> Bool {
+        let body = fields["body"] as? String ?? fields["text"] as? String ?? ""
+        let candidates = [
+            fields["agentId"] as? String,
+            fields["agent_id"] as? String,
+            fields["runId"] as? String,
+            Self.tag("task-id", in: body),
+            Self.tag("tool-use-id", in: body),
+            fields["name"] as? String,
+            fields["sender"] as? String,
+            Self.nonInternalProducer(fields["producer"] as? String),
+            fields["description"] as? String,
+        ].compactMap(Self.nonEmpty)
+        for candidate in candidates {
+            if let agent = agents.first(where: { $0.sessionId == candidate || $0.name == candidate }) {
+                fields["name"] = agent.name
+                fields["agentId"] = agent.sessionId
+                return true
+            }
+        }
+        return false
     }
 
     private static func isCoordinatorResponse(_ item: CoordinatorChatItem) -> Bool {
@@ -85,38 +162,58 @@ struct CoordinatorChatTurnSource: Equatable {
             let firstResponse = result.indices.dropFirst(start).first {
                 isCoordinatorResponse(result[$0])
             } ?? result.endIndex
+
+            let rawOriginDetail = boundary.originDetail
+            var fields = rawOriginDetail?.data(using: .utf8)
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            var fieldsChanged = Self.resolveAgent(in: &fields, agents: agents)
+
             if let peerIndex = result.indices.dropFirst(start).prefix(while: { $0 < firstResponse }).last(where: {
                 if case let .message(message) = result[$0].kind { return message.role == .peer }
                 return false
             }), case let .message(peer) = result[peerIndex].kind {
-                let data = boundary.originDetail?.data(using: .utf8)
-                var fields = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
-                let sourceBody = fields["body"] as? String ?? ""
-                let sourceName = fields["name"] as? String ?? ""
-                let sameSender = sourceName.isEmpty || sourceName == peer.sender || agents
-                    .contains { $0.sessionId == sourceName && $0.name == peer.sender }
-                // Reports received during a reply, or from another sender,
-                // are independent activity and must retain their own content.
-                if sameSender && (sourceBody.isEmpty || sourceBody == peer.text) {
-                    if sourceName.isEmpty { fields["name"] = peer.sender }
-                    if sourceBody.isEmpty { fields["body"] = peer.text }
-                    boundary.originDetail = (try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]))
-                        .flatMap { String(data: $0, encoding: .utf8) }
+                let sourceBody = Self.nonEmpty(fields["body"] as? String ?? fields["text"] as? String) ?? ""
+                let sourceIdentities = Set([
+                    fields["name"] as? String,
+                    fields["agentId"] as? String,
+                    fields["agent_id"] as? String,
+                    fields["sender"] as? String,
+                    fields["producer"] as? String,
+                    fields["runId"] as? String,
+                    fields["server"] as? String,
+                    fields["from"] as? String,
+                ].compactMap(Self.nonEmpty))
+                let peerSender = Self.nonEmpty(peer.sender) ?? ""
+                let peerText = peer.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let senderMatches = !peerSender.isEmpty && (
+                    sourceIdentities.contains(peerSender)
+                        || agents.contains { $0.name == peerSender && sourceIdentities.contains($0.sessionId) }
+                )
+                let senderConflicts = !sourceIdentities.isEmpty && !senderMatches
+                let bodyMatches = !sourceBody.isEmpty && sourceBody == peerText
+                let bodyConflicts = !sourceBody.isEmpty && sourceBody != peerText
+                let barePeerBoundary = boundary.origin == .peer && rawOriginDetail == nil
+
+                // Require positive correlation (matching identity or content), or a bare
+                // peer turn boundary with no origin metadata, to merge and remove the peer row.
+                if !senderConflicts && !bodyConflicts && (senderMatches || bodyMatches || barePeerBoundary) {
+                    if Self.nonEmpty(fields["name"] as? String) == nil, !peerSender.isEmpty {
+                        fields["name"] = peerSender
+                    }
+                    if sourceBody.isEmpty, !peer.text.isEmpty {
+                        fields["body"] = peer.text
+                    }
+                    if fields["agentId"] == nil {
+                        _ = Self.resolveAgent(in: &fields, agents: agents)
+                    }
+                    fieldsChanged = true
                     result.remove(at: peerIndex)
                 }
             }
-            if let raw = boundary.originDetail, let data = raw.data(using: .utf8),
-               var fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                let identities = [fields["agentId"] as? String, fields["agent_id"] as? String,
-                    fields["runId"] as? String, Self.tag("task-id", in: fields["body"] as? String ?? ""),
-                    Self.tag("tool-use-id", in: fields["body"] as? String ?? ""), fields["name"] as? String]
-                let identity = identities.compactMap { $0 }.first
-                if let agent = agents.first(where: { $0.sessionId == identity || $0.name == identity }) {
-                    fields["name"] = agent.name
-                    fields["agentId"] = agent.sessionId
-                    boundary.originDetail = (try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]))
-                        .flatMap { String(data: $0, encoding: .utf8) }
-                }
+
+            if fieldsChanged {
+                boundary.originDetail = (try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]))
+                    .flatMap { String(data: $0, encoding: .utf8) }
             }
             let response = result.indices.dropFirst(start).first {
                 isCoordinatorResponse(result[$0])
@@ -131,7 +228,7 @@ struct CoordinatorChatTurnSource: Equatable {
     }
 
     static func logUnrecognized(_ boundary: CoordinatorChatTurnBoundaryItem) {
-        guard isExternal(boundary), Self(boundary: boundary).label == "Message from another agent" else { return }
+        guard isExternal(boundary), !Self(boundary: boundary).isRecognized else { return }
         // Content stays private in unified logging; no raw reports in public logs.
         Logger(subsystem: "dev.spinyfin.bossmacapp", category: "coordinator-chat")
             .warning("Unrecognized agent message source: \(boundary.originDetail ?? "missing source metadata", privacy: .private)")

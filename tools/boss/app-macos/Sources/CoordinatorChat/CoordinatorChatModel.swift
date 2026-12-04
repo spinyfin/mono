@@ -493,17 +493,33 @@ final class CoordinatorChatModel: ObservableObject {
     /// re-rendering stays cheap, fast enough that streaming still feels live.
     static let defaultPublishInterval: Duration = .milliseconds(125)
 
-    @Published private(set) var generation: String?
+    @Published private(set) var generation: String? {
+        didSet {
+            if generation != oldValue { loggedUnrecognizedSourceIds.removeAll() }
+        }
+    }
     @Published private(set) var items: [CoordinatorChatItem] = [] {
-        didSet { cachedTranscriptItems = nil }
+        didSet {
+            if items.isEmpty { loggedUnrecognizedSourceIds.removeAll() }
+            let transcript = buildTranscriptItems()
+            cachedTranscriptItems = transcript
+            logUnrecognizedSources(in: transcript)
+        }
     }
     private var cachedTranscriptItems: [CoordinatorChatItem]?
+    private var loggedUnrecognizedSourceIds: Set<String> = []
 
     /// Items rendered in the transcript list. Context-usage updates are
     /// internal telemetry (surfaced in the status footer via `state.usage`)
     /// and must not appear as transcript rows.
     var transcriptItems: [CoordinatorChatItem] {
         if let cachedTranscriptItems { return cachedTranscriptItems }
+        let transcript = buildTranscriptItems()
+        cachedTranscriptItems = transcript
+        return transcript
+    }
+
+    private func buildTranscriptItems() -> [CoordinatorChatItem] {
         let agents = items.compactMap(\.agent)
         let agentIds = Set(agents.map(\.sessionId))
         let visible = items.filter { item in
@@ -511,9 +527,19 @@ final class CoordinatorChatModel: ObservableObject {
             if let owner = item.owningAgentId, agentIds.contains(owner) { return false }
             return true
         }
-        let transcript = CoordinatorChatTurnSource.transcript(visible, agents: agents)
-        cachedTranscriptItems = transcript
-        return transcript
+        return CoordinatorChatTurnSource.transcript(visible, agents: agents)
+    }
+
+    private func logUnrecognizedSources(in transcript: [CoordinatorChatItem]) {
+        for item in transcript {
+            guard case let .turnBoundary(boundary) = item.kind,
+                  CoordinatorChatTurnSource.isExternal(boundary)
+            else { continue }
+            let source = CoordinatorChatTurnSource(boundary: boundary)
+            if !source.isRecognized, loggedUnrecognizedSourceIds.insert(item.id).inserted {
+                CoordinatorChatTurnSource.logUnrecognized(boundary)
+            }
+        }
     }
     @Published private(set) var connectionState: CoordinatorChatConnectionState = .initial
     @Published private(set) var streamingDisplay: CoordinatorChatStreamingDisplay?

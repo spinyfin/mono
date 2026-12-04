@@ -269,9 +269,6 @@ private struct CoordinatorChatTurnBoundaryView: View {
             if CoordinatorChatTurnSource.isExternal(boundary) {
                 CoordinatorChatTurnSourceView(source: CoordinatorChatTurnSource(boundary: boundary),
                     hasResponse: boundary.sourceHasResponse)
-                    .onChange(of: boundary.originDetail, initial: true) { _, _ in
-                        CoordinatorChatTurnSource.logUnrecognized(boundary)
-                    }
             } else {
                 HStack(spacing: 8) {
                     VStack { Divider() }

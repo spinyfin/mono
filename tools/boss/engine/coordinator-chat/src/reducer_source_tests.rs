@@ -96,7 +96,66 @@ fn older_projections_replay_to_recover_discarded_source_details() {
         .unwrap();
     let fields: serde_json::Value = serde_json::from_str(detail).unwrap();
     assert_eq!(fields["producer"], "session-task");
+    assert_eq!(fields["runId"], "0mwxrt7l2-63594418");
+    assert_eq!(fields["description"], "BACKGROUND-DONE-58");
     assert_eq!(recovered.reducer.items(), live.items());
+}
+
+#[test]
+fn origin_detail_redacts_json_escaped_secrets_and_bounds_oversized_body() {
+    let escaped_secret = "tok\"en\\with\nnewline";
+    let mut reducer = ConversationReducer::with_tool_text_limit(CredentialRedactor::new(escaped_secret), 64);
+    reducer.apply_record(&update_record(
+        1,
+        json!({
+            "sessionUpdate": "async_task_spawned",
+            "asyncTaskId": "turn-1",
+            "taskType": "turn",
+            "description": format!("Task {escaped_secret}")
+        }),
+    ));
+    let huge_body = format!("prefix {escaped_secret} {}", "x".repeat(256));
+    reducer.apply_record(&update_record(
+        2,
+        json!({
+            "sessionUpdate": "async_task_state_update",
+            "asyncTaskId": "turn-1",
+            "state": "completed"
+        }),
+    ));
+    reducer.apply_record(&update_record(
+        3,
+        json!({
+            "sessionUpdate": "usage_update",
+            "used": 100,
+            "size": 1000,
+            "_meta": {
+                "_claude/origin": {
+                    "kind": "task-notification",
+                    "producer": "session-task",
+                    "runId": "run-123",
+                    "body": huge_body
+                }
+            }
+        }),
+    ));
+    let detail = reducer
+        .items()
+        .iter()
+        .find_map(|item| match &item.kind {
+            CoordinatorChatItemKind::TurnBoundary(boundary) => boundary.origin_detail.as_deref(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!detail.contains("tok"));
+    assert!(!detail.contains("newline"));
+    let fields: serde_json::Value = serde_json::from_str(detail).unwrap();
+    assert_eq!(fields["description"], format!("Task {REDACTED_PLACEHOLDER}"));
+    assert_eq!(fields["producer"], "session-task");
+    assert_eq!(fields["runId"], "run-123");
+    let body = fields["body"].as_str().unwrap();
+    assert!(body.starts_with(&format!("prefix {REDACTED_PLACEHOLDER} ")));
+    assert!(body.len() < 160, "expected bounded body, got {} bytes", body.len());
 }
 
 #[test]
