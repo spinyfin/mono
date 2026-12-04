@@ -9,7 +9,7 @@ import SwiftUI
 /// surface — or, if the viewer has since closed, when this is the board,
 /// so a confirmation always has a window to appear in. Confirm, cancel,
 /// and dismiss pass the presented confirmation's `workItemID` and ignore
-/// callbacks that no longer match `pendingMergeRevisionConfirmation`, so
+/// callbacks whose decision ID no longer matches `pendingMergeRevisionConfirmation`, so
 /// a stale click in a second window cannot confirm or cancel a different
 /// queued task.
 struct MergeRevisionConfirmationAlert: ViewModifier {
@@ -23,18 +23,18 @@ struct MergeRevisionConfirmationAlert: ViewModifier {
             isPresented: Binding(
                 get: { model.shouldPresentMergeRevisionConfirmation(on: surface) },
                 set: { newValue in
-                    if !newValue, let workItemID = presented?.workItemID {
-                        model.cancelMergeRevisionConfirmation(workItemID: workItemID)
+                    if !newValue, let presented {
+                        model.cancelMergeRevisionConfirmation(workItemID: presented.workItemID, confirmationID: presented.id)
                     }
                 }
             ),
             presenting: presented,
             actions: { confirmation in
                 Button("Cancel", role: .cancel) {
-                    model.cancelMergeRevisionConfirmation(workItemID: confirmation.workItemID)
+                    model.cancelMergeRevisionConfirmation(workItemID: confirmation.workItemID, confirmationID: confirmation.id)
                 }
                 Button("Merge anyway") {
-                    model.confirmMergeRevision(workItemID: confirmation.workItemID)
+                    model.confirmMergeRevision(workItemID: confirmation.workItemID, confirmationID: confirmation.id)
                 }
             },
             message: { confirmation in

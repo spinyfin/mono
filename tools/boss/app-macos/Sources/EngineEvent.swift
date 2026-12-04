@@ -346,7 +346,7 @@ enum EngineEvent {
     /// is no lease to release when the window closes.
     case liveWorkspaceTerminalReady(workItemID: String, workspacePath: String)
     /// No merge initiated; these open revisions must be acknowledged before merging.
-    case mergeConfirmationRequired(workItemID: String, revisions: [OpenMergeRevision])
+    case mergeConfirmationRequired(workItemID: String, requestID: String?, revisions: [OpenMergeRevision])
     /// Response to the merge request: a neutral acknowledgement of the current
     /// merge status, not necessarily a new submission. Values from the engine's
     /// MergeAction::as_str are: "merge_requested" (GitHub accepted the request),
@@ -356,7 +356,7 @@ enum EngineEvent {
     /// including a failed or conflict-superseded intent), "already_merged",
     /// "rebasing_onto_base", "rebase_waiting_for_checks", and "merge_in_progress".
     /// The last three report preparation already underway or waiting on checks.
-    case mergeWhenReadyAccepted(workItemID: String, prURL: String, action: String)
+    case mergeWhenReadyAccepted(workItemID: String, requestID: String?, prURL: String, action: String)
     /// GitHub OAuth auth-state push (OAuth device-flow design §4).
     /// Delivered both as the immediate reply to a `git_hub_auth_*`
     /// request and proactively on the `github.auth` topic as the

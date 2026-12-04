@@ -242,6 +242,7 @@ extension ChatViewModel {
             handleWorkItemRefused(id: id, code: code, message: message, suggestedAction: suggestedAction, requestId: requestId)
         case .workError(let message, let requestId):
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
+            if settleMergeRequestError(message: message, requestID: requestId) { return }
             if let requestId, reviewGuideOpenRequests.remove(requestId) != nil {
                 appendSystemMessage("Review guide open: \(message)")
                 return
@@ -306,7 +307,7 @@ extension ChatViewModel {
             }
             openingReviewTerminalIDs.removeAll()
             openingLiveWorkspaceTerminalIDs.removeAll()
-            failOutstandingMergeRequests(message: message)
+            if requestId == nil { failOutstandingMergeRequests(message: message) }
             // Mirror the disconnect path, but only when this WorkError is
             // the in-flight `get_review_guide_content` envelope — the
             // generic reply's message is otherwise as likely to belong to
@@ -728,10 +729,12 @@ extension ChatViewModel {
             if reviewTerminalVM.windowIsOpen {
                 reviewTerminalVM.state = .ready(content)
             }
-        case .mergeConfirmationRequired(let workItemID, let revisions):
-            handleMergeConfirmation(workItemID: workItemID, revisions: revisions)
-        case .mergeWhenReadyAccepted(let workItemID, _, let action):
+        case .mergeConfirmationRequired(let workItemID, let requestID, let revisions):
+            handleMergeConfirmation(workItemID: workItemID, requestID: requestID, revisions: revisions)
+        case .mergeWhenReadyAccepted(let workItemID, let requestID, _, let action):
+            guard let requestID, mergeRequestIDsByTaskID[workItemID] == requestID else { break }
             recordMergeAcknowledgement(for: workItemID)
+            clearMergeRevisionConfirmation(for: workItemID)
             // Engine successfully initiated the merge. Clear the in-flight
             // guard so the button re-enables if the user wants to retry.
             // The PR-reconciler was kicked on the engine side, so a
@@ -1039,11 +1042,12 @@ extension ChatViewModel {
     /// Clear `mergeFeedbackNotice` 5s after it was set, unless a newer
     /// notice (for the same or a different task) has already replaced it.
     /// Mirrors `scheduleDragRefusalDismiss`.
-    private func scheduleMergeFeedbackDismiss(for taskID: String) {
+    func scheduleMergeFeedbackDismiss(for taskID: String) {
+        guard let notice = mergeFeedbackNotice, notice.taskID == taskID else { return }
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             await MainActor.run { [weak self] in
-                guard let self, self.mergeFeedbackNotice?.taskID == taskID else { return }
+                guard let self, self.mergeFeedbackNotice == notice else { return }
                 self.mergeFeedbackNotice = nil
             }
         }

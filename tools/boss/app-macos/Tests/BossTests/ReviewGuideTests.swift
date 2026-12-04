@@ -614,6 +614,7 @@ final class ReviewGuideTests: XCTestCase {
         model.openReviewGuide(for: task)
         model.pendingReviewGuideRequestId = "req_guide"
         model.mergingWhenReadyIDs.insert("task_other")
+        model.mergeRequestIDsByTaskID["task_other"] = "req_merge"
 
         model.applyEventForTest(.workError(message: "merge queue failed", requestId: "req_merge"))
 

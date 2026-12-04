@@ -8,6 +8,7 @@ struct WorkCardRenderValue: Equatable {
     let isRevealed: Bool
     let dragRefusal: ChatViewModel.DragRefusalNotice?
     let mergeFeedbackMessage: String?
+    let mergeErrorMessage: String?
     let isRequestingMerge: Bool
     let revealGeneration: UUID
     let isRevealTarget: Bool
@@ -69,6 +70,7 @@ final class WorkCardRenderState: ObservableObject {
             isRevealed: model.revealHighlightID == id,
             dragRefusal: model.dragRefusalNotice?.taskID == id ? model.dragRefusalNotice : nil,
             mergeFeedbackMessage: model.mergeFeedbackNotice?.taskID == id ? model.mergeFeedbackNotice?.message : nil,
+            mergeErrorMessage: model.mergeErrorNoticesByTaskID[id],
             isRequestingMerge: model.mergingWhenReadyIDs.contains(id),
             revealGeneration: model.revealGeneration, isRevealTarget: model.revealScrollTarget == id,
             revisionComposerPresented: model.revisionComposerTaskID == id,
@@ -106,6 +108,7 @@ struct WorkBoardObservedCard: View, @MainActor Equatable {
                 revisionHighlight: model.revisionHighlightState(for: id),
                 isRevealed: value.isRevealed, dragRefusal: value.dragRefusal,
                 mergeFeedbackMessage: value.mergeFeedbackMessage,
+                mergeErrorMessage: value.mergeErrorMessage,
                 isRequestingMerge: value.isRequestingMerge)
                 .background {
                     RevealCardViewport(cardID: id, generation: value.revealGeneration,

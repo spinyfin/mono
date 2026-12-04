@@ -25,6 +25,7 @@ struct MergeWhenReadyControl: View {
     /// reaches the button action and so cannot be logged here.
     var workItemID: String? = nil
     var surface = "unknown"
+    var onPresentConfirmation: () -> Void = {}
     var onConfirm: () -> Void
 
     @State private var showConfirmation = false
@@ -48,7 +49,6 @@ struct MergeWhenReadyControl: View {
                     .controlSize(.regular)
             }
         }
-        .disabled(isRequesting)
         .onChange(of: showConfirmation) { _, presented in
             if presented {
                 record("confirmation_shown", ["dialog": "merge_when_ready"])
@@ -82,7 +82,12 @@ struct MergeWhenReadyControl: View {
         Button {
             dialogAnswered = false
             record("button_clicked")
-            showConfirmation = true
+            if isRequesting {
+                onConfirm()
+            } else {
+                showConfirmation = true
+                onPresentConfirmation()
+            }
         } label: {
             if style == .compact {
                 ZStack {

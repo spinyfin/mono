@@ -26,7 +26,8 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
             ("merge_requested", "The merge request for this PR was accepted.")
         ]
         for (action, expected) in cases {
-            model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "card", prURL: "u", action: action))
+            model.mergeRequestIDsByTaskID["card"] = "feedback-request"
+            model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "card", requestID: model.mergeRequestIDsByTaskID["card"], prURL: "u", action: action))
             XCTAssertEqual(model.mergeFeedbackNotice?.message, expected)
             XCTAssertNil(model.workErrorMessage)
             XCTAssertNil(model.mergeErrorNoticesByTaskID["card"])
@@ -62,7 +63,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         XCTAssertNil(model.mergeFeedbackNotice)
         model.mergeWhenReady(for: task)
         XCTAssertEqual(sends, 1)
-        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: task.id, prURL: "u", action: "merge_requested"))
+        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: task.id, requestID: model.mergeRequestIDsByTaskID[task.id], prURL: "u", action: "merge_requested"))
         XCTAssertFalse(published)
         XCTAssertEqual(model.mergeFeedbackNotice?.message, "The merge request for this PR was accepted.")
         withExtendedLifetime(subscription) {}
@@ -86,18 +87,19 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         XCTAssertEqual(model.mergeErrorNoticesByTaskID[task.id], "rejected")
     }
 
-    func testConfirmationWaitDoesNotTimeOutAndDisconnectedConfirmRestoresControl() {
+    func testConfirmationWaitDoesNotTimeOutAndDisconnectedConfirmRestoresControl() throws {
         let model = makeModel()
         let task = makeMergeTask(id: "merge_confirmation")
         model.engine.simulateConnectedForTesting = true
         model.mergeWhenReady(for: task)
         let started = model.mergeRequestStartedAt[task.id]!
-        model.handleMergeConfirmation(workItemID: task.id, revisions: [OpenMergeRevision(id: "r", label: "revision", status: "open")])
+        model.handleMergeConfirmation(workItemID: task.id, requestID: model.mergeRequestIDsByTaskID[task.id], revisions: [OpenMergeRevision(id: "r", label: "revision", status: "open")])
         model.expireMergeRequest(for: task.id, startedAt: started)
-        XCTAssertTrue(model.mergingWhenReadyIDs.contains(task.id))
-        XCTAssertNil(model.mergeErrorNoticesByTaskID[task.id])
+        XCTAssertFalse(model.mergingWhenReadyIDs.contains(task.id))
+        XCTAssertNotNil(model.mergeErrorNoticesByTaskID[task.id])
+        XCTAssertNotNil(model.pendingMergeRevisionConfirmation)
         model.engine.simulateConnectedForTesting = false
-        model.confirmMergeRevision(workItemID: task.id)
+        model.confirmMergeRevision(workItemID: task.id, confirmationID: try XCTUnwrap(model.pendingMergeRevisionConfirmation?.id))
         XCTAssertFalse(model.mergingWhenReadyIDs.contains(task.id))
         XCTAssertNotNil(model.mergeErrorNoticesByTaskID[task.id])
     }
@@ -113,32 +115,36 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         XCTAssertNil(model.mergeRequestStartedAt[task.id])
     }
 
-    func testConfirmationAfterReconnectRestoresTheDuplicateGuard() {
+    func testConfirmationAfterReconnectRestoresTheDuplicateGuard() throws {
         let model = makeModel()
         let task = makeMergeTask(id: "merge_reconnect")
         model.engine.simulateConnectedForTesting = true
         model.mergeWhenReady(for: task, origin: .reviewGuideViewer)
-        model.handleMergeConfirmation(workItemID: task.id, revisions: [OpenMergeRevision(id: "r", label: "revision", status: "open")])
+        model.handleMergeConfirmation(workItemID: task.id, requestID: model.mergeRequestIDsByTaskID[task.id], revisions: [OpenMergeRevision(id: "r", label: "revision", status: "open")])
+        let oldConfirmationID = try XCTUnwrap(model.pendingMergeRevisionConfirmation?.id)
         model.engine.simulateConnectedForTesting = false
         model.applyEventForTest(.disconnected)
         model.engine.simulateConnectedForTesting = true
         var sends = 0
         model.engine.outboundRecorder = { _ in sends += 1 }
-        model.confirmMergeRevision(workItemID: task.id)
+        model.confirmMergeRevision(workItemID: task.id, confirmationID: oldConfirmationID)
         model.mergeWhenReady(for: task)
         XCTAssertEqual(sends, 1)
         XCTAssertTrue(model.mergingWhenReadyIDs.contains(task.id))
         XCTAssertNotNil(model.mergeRequestStartedAt[task.id])
         XCTAssertNil(model.mergeErrorNoticesByTaskID[task.id])
-        XCTAssertEqual(model.mergeRevisionConfirmationOrigins[task.id], .reviewGuideViewer)
+        XCTAssertEqual(model.mergeRevisionConfirmationOrigins[task.id], .board)
+        XCTAssertNil(model.pendingMergeRevisionConfirmation, "a reconnect invalidates old consent")
     }
 
     func testTrunkEnqueuedSetsDistinctFeedbackText() {
         let model = makeModel()
         model.mergingWhenReadyIDs.insert("task_1")
+        model.mergeRequestIDsByTaskID["task_1"] = "request-" + "task_1"
 
+        model.mergeRequestIDsByTaskID["task_1"] = "feedback-request"
         model.applyEventForTest(.mergeWhenReadyAccepted(
-            workItemID: "task_1",
+            workItemID: "task_1", requestID: model.mergeRequestIDsByTaskID["task_1"],
             prURL: "https://github.com/x/y/pull/1",
             action: "trunk_enqueued"
         ))
@@ -151,9 +157,11 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
     func testTrunkAlreadyEnqueuedSetsDistinctFeedbackText() {
         let model = makeModel()
         model.mergingWhenReadyIDs.insert("task_1")
+        model.mergeRequestIDsByTaskID["task_1"] = "request-" + "task_1"
 
+        model.mergeRequestIDsByTaskID["task_1"] = "feedback-request"
         model.applyEventForTest(.mergeWhenReadyAccepted(
-            workItemID: "task_1",
+            workItemID: "task_1", requestID: model.mergeRequestIDsByTaskID["task_1"],
             prURL: "https://github.com/x/y/pull/1",
             action: "trunk_already_enqueued"
         ))
@@ -165,19 +173,22 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
     func testGitHubMergeRequestGetsFeedbackText() {
         let model = makeModel()
 
-        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "t", prURL: "u", action: "merge_requested"))
+        model.mergeRequestIDsByTaskID["t"] = "feedback-request"
+        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "t", requestID: model.mergeRequestIDsByTaskID["t"], prURL: "u", action: "merge_requested"))
         XCTAssertEqual(model.mergeFeedbackNotice?.message, "The merge request for this PR was accepted.")
     }
 
     func testUnrecognisedActionFallsBackRatherThanCrashing() {
         let model = makeModel()
-        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "t", prURL: "u", action: "some_future_action"))
+        model.mergeRequestIDsByTaskID["t"] = "feedback-request"
+        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "t", requestID: model.mergeRequestIDsByTaskID["t"], prURL: "u", action: "some_future_action"))
         XCTAssertEqual(model.mergeFeedbackNotice?.message, "The merge request for this PR was accepted.")
     }
 
     func testClearMergeFeedbackDismissesNotice() {
         let model = makeModel()
-        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "task_1", prURL: "u", action: "trunk_enqueued"))
+        model.mergeRequestIDsByTaskID["task_1"] = "feedback-request"
+        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "task_1", requestID: model.mergeRequestIDsByTaskID["task_1"], prURL: "u", action: "trunk_enqueued"))
         XCTAssertNotNil(model.mergeFeedbackNotice)
 
         model.clearMergeFeedback()
@@ -186,8 +197,10 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
 
     func testSecondAcceptedActionReplacesThePreviousNotice() {
         let model = makeModel()
-        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "task_1", prURL: "u", action: "trunk_enqueued"))
-        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "task_2", prURL: "u", action: "merge_requested"))
+        model.mergeRequestIDsByTaskID["task_1"] = "feedback-request"
+        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "task_1", requestID: model.mergeRequestIDsByTaskID["task_1"], prURL: "u", action: "trunk_enqueued"))
+        model.mergeRequestIDsByTaskID["task_2"] = "feedback-request"
+        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "task_2", requestID: model.mergeRequestIDsByTaskID["task_2"], prURL: "u", action: "merge_requested"))
 
         XCTAssertEqual(model.mergeFeedbackNotice?.taskID, "task_2")
         XCTAssertEqual(model.mergeFeedbackNotice?.message, "The merge request for this PR was accepted.")
@@ -231,7 +244,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         )
 
         model.applyEventForTest(.mergeWhenReadyAccepted(
-            workItemID: task.id,
+            workItemID: task.id, requestID: model.mergeRequestIDsByTaskID[task.id],
             prURL: "https://github.com/x/y/pull/1",
             action: "trunk_enqueued"
         ))
@@ -295,7 +308,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         XCTAssertFalse(confirmation.alertMessage.contains("todo"))
     }
 
-    func testOpenRevisionConfirmationRequiresExplicitConsent() {
+    func testOpenRevisionConfirmationRequiresExplicitConsent() throws {
         let model = makeModel()
         model.engine.simulateConnectedForTesting = true
         let revisions = [OpenMergeRevision(id: "revision", label: "ID-test", status: "blocked")]
@@ -303,18 +316,20 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         model.engine.outboundRecorder = { requests.append($0) }
 
         model.mergingWhenReadyIDs.insert("root")
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "root", revisions: revisions))
+        model.mergeRequestIDsByTaskID["root"] = "request-" + "root"
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "root", requestID: model.mergeRequestIDsByTaskID["root"], revisions: revisions))
         XCTAssertTrue(requests.isEmpty)
         XCTAssertEqual(model.pendingMergeRevisionConfirmation?.workItemID, "root")
         XCTAssertEqual(model.pendingMergeRevisionConfirmation?.revisions, revisions)
-        model.cancelMergeRevisionConfirmation(workItemID: "root")
+        model.cancelMergeRevisionConfirmation(workItemID: "root", confirmationID: try XCTUnwrap(model.pendingMergeRevisionConfirmation?.id))
         XCTAssertTrue(requests.isEmpty)
         XCTAssertNil(model.pendingMergeRevisionConfirmation)
         XCTAssertFalse(model.mergingWhenReadyIDs.contains("root"))
 
         model.mergingWhenReadyIDs.insert("root")
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "root", revisions: revisions))
-        model.confirmMergeRevision(workItemID: "root")
+        model.mergeRequestIDsByTaskID["root"] = "request-" + "root"
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "root", requestID: model.mergeRequestIDsByTaskID["root"], revisions: revisions))
+        model.confirmMergeRevision(workItemID: "root", confirmationID: try XCTUnwrap(model.pendingMergeRevisionConfirmation?.id))
         XCTAssertNil(model.pendingMergeRevisionConfirmation)
         XCTAssertEqual(requests.last?["type"] as? String, "merge_when_ready")
         XCTAssertEqual(requests.last?["confirmed_revisions"] as? [[String: String]], revisions.map(\.wirePayload))
@@ -326,9 +341,10 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         let first = [OpenMergeRevision(id: "r1", label: "one", status: "open")]
         let second = [OpenMergeRevision(id: "r2", label: "two", status: "blocked")]
         model.mergingWhenReadyIDs = ["task_a", "task_b"]
+        model.mergeRequestIDsByTaskID = Dictionary(uniqueKeysWithValues: ["task_a", "task_b"].map { ($0, "request-" + $0) })
 
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", revisions: first))
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", revisions: second))
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", requestID: model.mergeRequestIDsByTaskID["task_a"], revisions: first))
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", requestID: model.mergeRequestIDsByTaskID["task_b"], revisions: second))
 
         XCTAssertEqual(model.pendingMergeRevisionConfirmation?.workItemID, "task_a")
         XCTAssertEqual(model.pendingMergeRevisionConfirmation?.revisions, first)
@@ -336,7 +352,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         XCTAssertEqual(model.queuedMergeRevisionConfirmations.first?.revisions, second)
     }
 
-    func testConfirmingFirstPromotesQueuedSecondAndSendsOnlyFirstRevisions() async {
+    func testConfirmingFirstPromotesQueuedSecondAndSendsOnlyFirstRevisions() async throws {
         let model = makeModel()
         model.engine.simulateConnectedForTesting = true
         let first = [OpenMergeRevision(id: "r1", label: "one", status: "open")]
@@ -344,10 +360,11 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         var requests: [[String: Any]] = []
         model.engine.outboundRecorder = { requests.append($0) }
         model.mergingWhenReadyIDs = ["task_a", "task_b"]
+        model.mergeRequestIDsByTaskID = Dictionary(uniqueKeysWithValues: ["task_a", "task_b"].map { ($0, "request-" + $0) })
 
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", revisions: first))
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", revisions: second))
-        model.confirmMergeRevision(workItemID: "task_a")
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", requestID: model.mergeRequestIDsByTaskID["task_a"], revisions: first))
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", requestID: model.mergeRequestIDsByTaskID["task_b"], revisions: second))
+        model.confirmMergeRevision(workItemID: "task_a", confirmationID: try XCTUnwrap(model.pendingMergeRevisionConfirmation?.id))
 
         XCTAssertEqual(requests.count, 1)
         XCTAssertEqual(requests[0]["type"] as? String, "merge_when_ready")
@@ -362,41 +379,43 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         XCTAssertEqual(requests.count, 1, "promoting the queued confirmation must not send merge_when_ready")
     }
 
-    func testCancellingFirstPromotesQueuedSecondWithoutSending() async {
+    func testCancellingFirstPromotesQueuedSecondWithoutSending() async throws {
         let model = makeModel()
         let first = [OpenMergeRevision(id: "r1", label: "one", status: "open")]
         let second = [OpenMergeRevision(id: "r2", label: "two", status: "blocked")]
         var requests: [[String: Any]] = []
         model.engine.outboundRecorder = { requests.append($0) }
         model.mergingWhenReadyIDs = ["task_a", "task_b"]
+        model.mergeRequestIDsByTaskID = Dictionary(uniqueKeysWithValues: ["task_a", "task_b"].map { ($0, "request-" + $0) })
 
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", revisions: first))
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", revisions: second))
-        model.cancelMergeRevisionConfirmation(workItemID: "task_a")
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", requestID: model.mergeRequestIDsByTaskID["task_a"], revisions: first))
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", requestID: model.mergeRequestIDsByTaskID["task_b"], revisions: second))
+        model.cancelMergeRevisionConfirmation(workItemID: "task_a", confirmationID: try XCTUnwrap(model.pendingMergeRevisionConfirmation?.id))
         XCTAssertTrue(requests.isEmpty)
         XCTAssertFalse(model.mergingWhenReadyIDs.contains("task_a"))
 
         await waitForMainQueueTurn()
 
         XCTAssertEqual(model.pendingMergeRevisionConfirmation?.workItemID, "task_b")
-        XCTAssertTrue(model.mergingWhenReadyIDs.contains("task_b"))
+        XCTAssertFalse(model.mergingWhenReadyIDs.contains("task_b"))
         XCTAssertTrue(requests.isEmpty)
     }
 
-    func testDeferredPromotionDoesNotOverwriteNewerPendingConfirmation() async {
+    func testDeferredPromotionDoesNotOverwriteNewerPendingConfirmation() async throws {
         let model = makeModel()
         model.engine.simulateConnectedForTesting = true
         let first = [OpenMergeRevision(id: "r1", label: "one", status: "open")]
         let second = [OpenMergeRevision(id: "r2", label: "two", status: "blocked")]
         let third = [OpenMergeRevision(id: "r3", label: "three", status: "open")]
         model.mergingWhenReadyIDs = ["task_a", "task_b", "task_c"]
+        model.mergeRequestIDsByTaskID = Dictionary(uniqueKeysWithValues: ["task_a", "task_b", "task_c"].map { ($0, "request-" + $0) })
 
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", revisions: first))
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", revisions: second))
-        model.confirmMergeRevision(workItemID: "task_a")
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", requestID: model.mergeRequestIDsByTaskID["task_a"], revisions: first))
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", requestID: model.mergeRequestIDsByTaskID["task_b"], revisions: second))
+        model.confirmMergeRevision(workItemID: "task_a", confirmationID: try XCTUnwrap(model.pendingMergeRevisionConfirmation?.id))
         XCTAssertNil(model.pendingMergeRevisionConfirmation)
 
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_c", revisions: third))
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_c", requestID: model.mergeRequestIDsByTaskID["task_c"], revisions: third))
         XCTAssertEqual(model.pendingMergeRevisionConfirmation?.workItemID, "task_c")
 
         await waitForMainQueueTurn()
@@ -406,42 +425,44 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
             "a confirmation that arrived into the empty slot must not be overwritten by deferred promotion"
         )
         XCTAssertEqual(model.queuedMergeRevisionConfirmations.map(\.workItemID), ["task_b"])
-        XCTAssertTrue(model.mergingWhenReadyIDs.contains("task_c"))
-        XCTAssertTrue(model.mergingWhenReadyIDs.contains("task_b"))
+        XCTAssertFalse(model.mergingWhenReadyIDs.contains("task_c"))
+        XCTAssertFalse(model.mergingWhenReadyIDs.contains("task_b"))
     }
 
-    func testPromotionDropsQueuedConfirmationAfterInFlightGuardCleared() async {
+    func testWorkErrorClearsPendingAndQueuedConfirmations() async {
         let model = makeModel()
         let first = [OpenMergeRevision(id: "r1", label: "one", status: "open")]
         let second = [OpenMergeRevision(id: "r2", label: "two", status: "blocked")]
         model.mergingWhenReadyIDs = ["task_a", "task_b"]
+        model.mergeRequestIDsByTaskID = Dictionary(uniqueKeysWithValues: ["task_a", "task_b"].map { ($0, "request-" + $0) })
 
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", revisions: first))
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", revisions: second))
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", requestID: model.mergeRequestIDsByTaskID["task_a"], revisions: first))
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", requestID: model.mergeRequestIDsByTaskID["task_b"], revisions: second))
         model.applyEventForTest(.workError(message: "merge failed", requestId: nil))
         XCTAssertTrue(model.mergingWhenReadyIDs.isEmpty)
-        XCTAssertEqual(model.pendingMergeRevisionConfirmation?.workItemID, "task_a")
+        XCTAssertNil(model.pendingMergeRevisionConfirmation)
 
-        model.cancelMergeRevisionConfirmation(workItemID: "task_a")
         await waitForMainQueueTurn()
 
         XCTAssertNil(model.pendingMergeRevisionConfirmation)
         XCTAssertTrue(model.queuedMergeRevisionConfirmations.isEmpty)
     }
 
-    func testMismatchedConfirmAndCancelAreIgnored() {
+    func testMismatchedConfirmAndCancelAreIgnored() throws {
         let model = makeModel()
         let revisions = [OpenMergeRevision(id: "r1", label: "one", status: "open")]
         var requests: [[String: Any]] = []
         model.engine.outboundRecorder = { requests.append($0) }
         model.mergingWhenReadyIDs.insert("task_a")
-        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", revisions: revisions))
+        model.mergeRequestIDsByTaskID["task_a"] = "request-" + "task_a"
+        model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", requestID: model.mergeRequestIDsByTaskID["task_a"], revisions: revisions))
 
-        model.confirmMergeRevision(workItemID: "task_other")
-        model.cancelMergeRevisionConfirmation(workItemID: "task_other")
+        model.confirmMergeRevision(workItemID: "task_other", confirmationID: try XCTUnwrap(model.pendingMergeRevisionConfirmation?.id))
+        model.cancelMergeRevisionConfirmation(workItemID: "task_other", confirmationID: try XCTUnwrap(model.pendingMergeRevisionConfirmation?.id))
 
         XCTAssertEqual(model.pendingMergeRevisionConfirmation?.workItemID, "task_a")
-        XCTAssertTrue(model.mergingWhenReadyIDs.contains("task_a"))
+        XCTAssertEqual(model.pendingMergeRevisionConfirmation?.revisions, revisions)
+        XCTAssertFalse(model.mergingWhenReadyIDs.contains("task_a"))
         XCTAssertTrue(requests.isEmpty)
     }
 
@@ -453,7 +474,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         model.engine.simulateConnectedForTesting = true
         model.mergeWhenReady(for: task, origin: .reviewGuideViewer)
         model.applyEventForTest(.mergeConfirmationRequired(
-            workItemID: task.id,
+            workItemID: task.id, requestID: model.mergeRequestIDsByTaskID[task.id],
             revisions: [OpenMergeRevision(id: "r", label: "L", status: "open")]
         ))
 
@@ -478,7 +499,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         model.engine.simulateConnectedForTesting = true
         model.mergeWhenReady(for: task, origin: .board)
         model.applyEventForTest(.mergeConfirmationRequired(
-            workItemID: task.id,
+            workItemID: task.id, requestID: model.mergeRequestIDsByTaskID[task.id],
             revisions: [OpenMergeRevision(id: "r", label: "L", status: "open")]
         ))
 
@@ -491,9 +512,10 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         let model = makeModel()
         model.isReviewGuideViewerWindowOpen = true
         model.mergingWhenReadyIDs.insert("root")
+        model.mergeRequestIDsByTaskID["root"] = "request-" + "root"
         model.mergeRevisionConfirmationOrigins["root"] = .reviewGuideViewer
         model.handleMergeConfirmation(
-            workItemID: "root",
+            workItemID: "root", requestID: model.mergeRequestIDsByTaskID["root"],
             revisions: [OpenMergeRevision(id: "r", label: "L", status: "open")]
         )
 

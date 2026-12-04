@@ -26,6 +26,7 @@ extension ChatViewModel {
     /// `origin` names the window that should present it. `nil` means no
     /// confirmation is showing.
     struct MergeRevisionConfirmation: Equatable {
+        let id = UUID()
         let workItemID: String
         let revisions: [OpenMergeRevision]
         let origin: MergeRevisionConfirmationOrigin
@@ -46,11 +47,31 @@ extension ChatViewModel {
         MergeRequestDiagnostics.record("request_started", body: ["work_item_id": task.id, "origin": String(describing: origin)])
         guard let prURL = task.prURL, !prURL.isEmpty else {
             MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": task.id, "reason": "no_pr"])
+            recordMergeClick(for: task.id, outcome: "no pull request")
+            mergeErrorNoticesByTaskID[task.id] = "This card has no pull request to merge."
             return
         }
         _ = prURL  // consumed by the engine; kept here for the guard above
         guard !mergingWhenReadyIDs.contains(task.id) else {
             MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": task.id, "reason": "request_in_flight"])
+            recordMergeClick(for: task.id, outcome: "waiting for reply")
+            mergeErrorNoticesByTaskID[task.id] = "A merge request is still waiting for a reply. Boss will restore the control if it times out."
+            return
+        }
+        // Consent outlives the RPC guard. Repeated attempts must not discard it.
+        if pendingMergeRevisionConfirmation?.workItemID == task.id
+            || queuedMergeRevisionConfirmations.contains(where: { $0.workItemID == task.id }) {
+            recordMergeClick(for: task.id, outcome: "awaiting revision decision")
+            mergeErrorNoticesByTaskID[task.id] = "Merge needs confirmation because revisions are open. Answer the pending confirmation to continue."
+            if let pending = pendingMergeRevisionConfirmation, pending.workItemID == task.id {
+                // Force a new presentation transition without changing the consent
+                // payload or sending an RPC. Old window callbacks stay invalid.
+                pendingMergeRevisionConfirmation = nil
+                queuedMergeRevisionConfirmations.insert(MergeRevisionConfirmation(
+                    workItemID: pending.workItemID, revisions: pending.revisions, origin: pending.origin
+                ), at: 0)
+                presentNextQueuedMergeRevisionConfirmationIfNeeded()
+            }
             return
         }
         // A prior failure banner must not survive a fresh attempt — otherwise
@@ -63,7 +84,9 @@ extension ChatViewModel {
         beginMergeRequestFeedback(for: task.id)
         // A send dropped while disconnected never gets a reply; release the
         // in-flight state now so the control isn't stuck.
-        if engine.sendMergeWhenReady(workItemID: task.id) == nil {
+        if let requestID = engine.sendMergeWhenReady(workItemID: task.id) {
+            mergeRequestIDsByTaskID[task.id] = requestID
+        } else {
             MergeRequestDiagnostics.record("send_failed", body: ["work_item_id": task.id])
             mergingWhenReadyIDs.remove(task.id)
             mergeRequestStartedAt.removeValue(forKey: task.id)
@@ -72,15 +95,14 @@ extension ChatViewModel {
         }
     }
 
-    /// If a different task's confirmation is already showing, queue this one
-    /// rather than overwriting `pendingMergeRevisionConfirmation` — an
-    /// overwrite would silently strand the first task's dialog: its entry in
-    /// `mergingWhenReadyIDs` would never clear because neither
-    /// `confirmMergeRevision(workItemID:)` nor
-    /// `cancelMergeRevisionConfirmation(workItemID:)` would ever run for it.
-    func handleMergeConfirmation(workItemID: String, revisions: [OpenMergeRevision]) {
-        guard mergingWhenReadyIDs.contains(workItemID) else { return }
+    /// Queue decisions independently of outstanding requests. The reply
+    /// releases the RPC guard even when no window can present its dialog.
+    func handleMergeConfirmation(workItemID: String, requestID: String?, revisions: [OpenMergeRevision]) {
+        guard let requestID, mergeRequestIDsByTaskID[workItemID] == requestID else { return }
+        mergingWhenReadyIDs.remove(workItemID)
         mergeRequestStartedAt.removeValue(forKey: workItemID)
+        mergeRequestIDsByTaskID.removeValue(forKey: workItemID)
+        mergeErrorNoticesByTaskID[workItemID] = "Merge needs confirmation because revisions are open. Answer the pending confirmation to continue."
         let origin = mergeRevisionConfirmationOrigins[workItemID] ?? .board
         let confirmation = MergeRevisionConfirmation(
             workItemID: workItemID, revisions: revisions, origin: origin
@@ -112,18 +134,21 @@ extension ChatViewModel {
 
     /// User confirmed merging while revisions are open: resend the merge
     /// request with the confirmed revisions attached. Ignored when
-    /// `workItemID` is not the currently pending confirmation — a stale
-    /// click from another window must not confirm a different task.
-    func confirmMergeRevision(workItemID: String) {
+    /// the decision no longer matches the pending confirmation. A stale
+    /// window callback must not approve a newer decision, even for the same PR.
+    func confirmMergeRevision(workItemID: String, confirmationID: UUID) {
         MergeRequestDiagnostics.record("confirmation_answer", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "confirm", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID])
         guard let confirmation = pendingMergeRevisionConfirmation,
-              confirmation.workItemID == workItemID else { return }
+              confirmation.workItemID == workItemID,
+              confirmation.id == confirmationID else { return }
         pendingMergeRevisionConfirmation = nil
         mergingWhenReadyIDs.insert(workItemID)
         mergeErrorNoticesByTaskID.removeValue(forKey: workItemID)
         mergeRevisionConfirmationOrigins[workItemID] = confirmation.origin
         beginMergeRequestFeedback(for: workItemID)
-        if engine.sendMergeWhenReady(workItemID: confirmation.workItemID, confirmedRevisions: confirmation.revisions) == nil {
+        if let requestID = engine.sendMergeWhenReady(workItemID: confirmation.workItemID, confirmedRevisions: confirmation.revisions) {
+            mergeRequestIDsByTaskID[workItemID] = requestID
+        } else {
             MergeRequestDiagnostics.record("send_failed", body: ["work_item_id": workItemID])
             mergingWhenReadyIDs.remove(workItemID)
             mergeRequestStartedAt.removeValue(forKey: workItemID)
@@ -136,12 +161,14 @@ extension ChatViewModel {
     /// User declined merging while revisions are open: drop the in-flight
     /// guard so a fresh attempt can be made later. Ignored when
     /// `workItemID` is not the currently pending confirmation.
-    func cancelMergeRevisionConfirmation(workItemID: String) {
+    func cancelMergeRevisionConfirmation(workItemID: String, confirmationID: UUID) {
         MergeRequestDiagnostics.record("confirmation_answer", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "cancel", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID])
         guard let confirmation = pendingMergeRevisionConfirmation,
-              confirmation.workItemID == workItemID else { return }
+              confirmation.workItemID == workItemID,
+              confirmation.id == confirmationID else { return }
         pendingMergeRevisionConfirmation = nil
         mergingWhenReadyIDs.remove(confirmation.workItemID)
+        mergeErrorNoticesByTaskID.removeValue(forKey: workItemID)
         mergeRevisionConfirmationOrigins.removeValue(forKey: confirmation.workItemID)
         presentNextQueuedMergeRevisionConfirmationIfNeeded()
     }
@@ -157,20 +184,25 @@ extension ChatViewModel {
     /// The queued item stays in the array until this callback runs. If
     /// `handleMergeConfirmation` installs a new pending confirmation in
     /// between, the callback leaves the queue untouched rather than
-    /// overwriting that newer pending item (which would strand its
-    /// `mergingWhenReadyIDs` slot). Entries whose in-flight guard has
-    /// since been cleared (e.g. by a `workError`) are dropped.
+    /// overwriting that newer pending item. Failures clear the queue
+    /// directly, independently of the RPC guard.
     private func presentNextQueuedMergeRevisionConfirmationIfNeeded() {
         guard pendingMergeRevisionConfirmation == nil, !queuedMergeRevisionConfirmations.isEmpty else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             guard self.pendingMergeRevisionConfirmation == nil else { return }
-            self.queuedMergeRevisionConfirmations.removeAll {
-                !self.mergingWhenReadyIDs.contains($0.workItemID)
-            }
             guard !self.queuedMergeRevisionConfirmations.isEmpty else { return }
             self.pendingMergeRevisionConfirmation = self.queuedMergeRevisionConfirmations.removeFirst()
         }
+    }
+
+    func clearMergeRevisionConfirmation(for workItemID: String) {
+        queuedMergeRevisionConfirmations.removeAll { $0.workItemID == workItemID }
+        if pendingMergeRevisionConfirmation?.workItemID == workItemID {
+            pendingMergeRevisionConfirmation = nil
+        }
+        mergeRevisionConfirmationOrigins.removeValue(forKey: workItemID)
+        presentNextQueuedMergeRevisionConfirmationIfNeeded()
     }
 
     private func presentingSurface(for confirmation: MergeRevisionConfirmation) -> MergeRevisionConfirmationOrigin {
