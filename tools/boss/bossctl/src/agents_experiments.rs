@@ -56,14 +56,32 @@ pub(super) fn short_label(experiments: &ExecutionExperiments) -> String {
 
 /// A recorded not-applied reason in plain words. Unknown reasons are shown
 /// as recorded, with underscores read as spaces.
+///
+/// Mirrors the engine's emitted `TreatmentApplication::NotApplied` reason
+/// codes in `tools/boss/engine/execution-runner/src/runner/`
+/// (`worker_spawn/application.rs`, `worker_spawn.rs`,
+/// `worker_spawn/codex_review_sol.rs`, `prompt.rs`, `prompt/tool_use.rs`,
+/// `pane_spawn.rs`) and `tools/boss/engine/effort/src/lib.rs`, and the
+/// matching Swift table in `tools/boss/app-macos/Sources/WorkerExperiments.swift`.
 pub(super) fn reason_text(reason: &str) -> String {
     match reason {
-        "review_role" => "reviewer worker kind".to_owned(),
+        "review_role" => "only applies to a specific review role; this run is not one".to_owned(),
+        "supervisor_role" => "does not apply to the review supervisor role".to_owned(),
+        "review_phase" => "does not apply to this review phase".to_owned(),
+        "review_round" => "only applies to subsequent review rounds".to_owned(),
+        "review_profile" => "does not apply to this review profile".to_owned(),
         "worker_kind" => "this worker kind does not take it".to_owned(),
-        "worker_kind_or_driver" => "this worker kind or driver does not take it".to_owned(),
-        "worker_kind_or_repository" => "this worker kind or repository does not take it".to_owned(),
+        "repository" => "this repository does not take it".to_owned(),
         "driver" => "this driver does not take it".to_owned(),
         "driver_not_applicable" => "experiment does not apply to this driver".to_owned(),
+        "not_no_evidence_ci_fix" => "only applies to no-evidence CI-fix revisions".to_owned(),
+        "queue_ci_verification" => "does not apply to merge-queue CI verification".to_owned(),
+        "failure_detail_unavailable" => "CI failure detail was unavailable".to_owned(),
+        "not_treated" => "not in the treatment arm".to_owned(),
+        "ci_fix" => "does not apply to CI-fix revisions".to_owned(),
+        "model_precedence" => "overridden by a higher-precedence model pin or pool tier".to_owned(),
+        "effort_unchanged" => "routed model and effort already match the default".to_owned(),
+        "not_evaluated" => "not evaluated during spawn resolution".to_owned(),
         "not_a_launch_phase_treatment" => "not decided at launch".to_owned(),
         "no_launch_treatment" => "no launch-time change for this experiment".to_owned(),
         "launch_experiments_unconfigured" => "launch experiments are not configured on this launcher".to_owned(),
@@ -72,6 +90,21 @@ pub(super) fn reason_text(reason: &str) -> String {
         "retired_dropped" => "experiment retired; dropped".to_owned(),
         "retired_restarted" => "experiment retired; restarted under a new key".to_owned(),
         other => other.replace('_', " "),
+    }
+}
+
+/// For treatments delivered outside the persisted prompt body (on the driver's
+/// launch line or as a launch option), explain where the treatment went so
+/// `agents prompt` does not show "applied" above a prompt body that lacks it.
+fn launch_line_delivery_note(key: &str, driver: &str) -> Option<&'static str> {
+    match (key, driver) {
+        ("terse_worker_output_instructions", "claude" | "codex" | "grok") => Some(
+            "delivered through the driver's instruction channel on the launch line, not part of the prompt body below",
+        ),
+        ("blocking_waits", "codex") | ("claude_lean_environment_v2", "claude") => {
+            Some("delivered as a driver launch option, not part of the prompt body below")
+        }
+        _ => None,
     }
 }
 
@@ -164,6 +197,12 @@ fn family_lines(lines: &mut Vec<String>, family: &ExperimentFamily, run_arms: &B
             ));
         }
     }
+    if family.unlisted_status != FamilyEnrolmentStatus::NotEnrolled {
+        lines.push(format!(
+            "    other experiments: family: {}",
+            family_text(family.unlisted_status, None)
+        ));
+    }
 }
 
 /// `agents prompt` output: a header naming the launch and its recorded
@@ -215,7 +254,13 @@ pub(super) fn prompt_text(
                     outln!(out, "experiments:");
                     for (key, arm) in arms {
                         let detail = match (arm.as_str(), launch.applications.get(key)) {
-                            ("treatment", Some(a)) if a.applied => "treatment, applied".to_owned(),
+                            ("treatment", Some(a)) if a.applied => {
+                                if let Some(note) = launch_line_delivery_note(key, &launch.driver) {
+                                    format!("treatment, applied ({note})")
+                                } else {
+                                    "treatment, applied".to_owned()
+                                }
+                            }
                             ("treatment", Some(a)) => format!(
                                 "treatment drawn, not applied: {}",
                                 reason_text(a.reason.as_deref().unwrap_or("no reason recorded"))

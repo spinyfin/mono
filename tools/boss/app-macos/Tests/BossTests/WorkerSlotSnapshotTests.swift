@@ -406,7 +406,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
                 Self.makeLiveState(
                     experiments: WorkerExperiments(
                         arms: ["terse_worker_output": "treatment"], outcomes: [:],
-                        hasLaunchRecord: false, family: [:]
+                        hasLaunchRecord: false, family: [:], familyUnlistedStatus: nil
                     )
                 )
             ),

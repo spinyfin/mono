@@ -37,7 +37,11 @@ final class WorkerExperimentsTests: XCTestCase {
         ])
         let lines = live.experiments.lines
         XCTAssertEqual(lines.count, 2)
-        XCTAssertTrue(lines.contains("Experiment: delta re-review (treatment drawn, not applied: reviewer worker kind)"))
+        XCTAssertTrue(
+            lines.contains(
+                "Experiment: delta re-review (treatment drawn, not applied: only applies to a specific review role; this run is not one)"
+            )
+        )
         XCTAssertTrue(lines.contains("Experiment: terse output (control)"))
         XCTAssertEqual(live.experiments.caption, "\(lines[0]) +1 more")
     }
@@ -55,11 +59,25 @@ final class WorkerExperimentsTests: XCTestCase {
                     "terse_worker_output": ["status": "enrolled", "counted_arm": "treatment"],
                     "delta_rereview": ["status": "mixed"],
                 ],
+                "unlisted_status": "not_enrolled",
             ],
         ])
         let tooltip = live.experiments.tooltip
         XCTAssertTrue(tooltip.contains("terse output: the PR family counts as treatment in the cost report"))
         XCTAssertTrue(tooltip.contains("delta re-review: mixed arms across the family, excluded from the cost report"))
+        XCTAssertFalse(tooltip.contains("other experiments:"))
+    }
+
+    func testFamilyUnlistedNotRecordedAppearsInTooltip() throws {
+        let live = try parse([
+            "arms": [:],
+            "family": [
+                "experiments": [:],
+                "unlisted_status": "not_recorded",
+            ],
+        ])
+        let tooltip = live.experiments.tooltip
+        XCTAssertTrue(tooltip.contains("other experiments: family arms not recorded"))
     }
 
     func testExperimentsParticipateInLiveStateEquality() throws {

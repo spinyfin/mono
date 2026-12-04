@@ -20,13 +20,21 @@ struct WorkerExperiments: Hashable {
     let hasLaunchRecord: Bool
     /// The run's PR family: how each experiment counts for the cost report.
     let family: [String: FamilyEntry]
+    /// Enrolment status for experiment keys absent from `family` (e.g. `"not_recorded"`).
+    let familyUnlistedStatus: String?
 
     struct FamilyEntry: Hashable {
         let status: String
         let countedArm: String?
     }
 
-    static let notRecorded = WorkerExperiments(arms: nil, outcomes: [:], hasLaunchRecord: false, family: [:])
+    static let notRecorded = WorkerExperiments(
+        arms: nil,
+        outcomes: [:],
+        hasLaunchRecord: false,
+        family: [:],
+        familyUnlistedStatus: nil
+    )
 
     /// Plain-language name of an experiment key. Unknown keys read as their
     /// key with spaces, so a new experiment is shown without an app release.
@@ -54,25 +62,46 @@ struct WorkerExperiments: Hashable {
     }
 
     /// A recorded not-applied reason in plain words.
+    ///
+    /// Mirrors the engine's emitted `TreatmentApplication::NotApplied` reason
+    /// codes in `tools/boss/engine/execution-runner/src/runner/`
+    /// (`worker_spawn/application.rs`, `worker_spawn.rs`,
+    /// `worker_spawn/codex_review_sol.rs`, `prompt.rs`, `prompt/tool_use.rs`,
+    /// `pane_spawn.rs`) and `tools/boss/engine/effort/src/lib.rs`, and the
+    /// matching Rust table in `tools/boss/bossctl/src/agents_experiments.rs`.
     static func reasonText(_ reason: String?) -> String {
         switch reason {
-        case "review_role": return "reviewer worker kind"
+        case "review_role": return "only applies to a specific review role; this run is not one"
+        case "supervisor_role": return "does not apply to the review supervisor role"
+        case "review_phase": return "does not apply to this review phase"
+        case "review_round": return "only applies to subsequent review rounds"
+        case "review_profile": return "does not apply to this review profile"
         case "worker_kind": return "this worker kind does not take it"
-        case "worker_kind_or_driver": return "this worker kind or driver does not take it"
-        case "worker_kind_or_repository": return "this worker kind or repository does not take it"
+        case "repository": return "this repository does not take it"
         case "driver": return "this driver does not take it"
         case "driver_not_applicable": return "experiment does not apply to this driver"
+        case "not_no_evidence_ci_fix": return "only applies to no-evidence CI-fix revisions"
+        case "queue_ci_verification": return "does not apply to merge-queue CI verification"
+        case "failure_detail_unavailable": return "CI failure detail was unavailable"
+        case "not_treated": return "not in the treatment arm"
+        case "ci_fix": return "does not apply to CI-fix revisions"
+        case "model_precedence": return "overridden by a higher-precedence model pin or pool tier"
+        case "effort_unchanged": return "routed model and effort already match the default"
+        case "not_evaluated": return "not evaluated during spawn resolution"
         case "not_a_launch_phase_treatment": return "not decided at launch"
         case "no_launch_treatment": return "no launch-time change for this experiment"
         case "launch_experiments_unconfigured": return "launch experiments are not configured on this launcher"
         case "remote_launch_options_unsupported": return "remote launcher cannot apply it"
+        case "retired_adopted_unconditionally": return "experiment retired; adopted for every run"
+        case "retired_dropped": return "experiment retired; dropped"
+        case "retired_restarted": return "experiment retired; restarted under a new key"
         case nil, "": return "no reason recorded"
         case let other?: return other.replacingOccurrences(of: "_", with: " ")
         }
     }
 
     /// One experiment's line, e.g. "terse output (treatment)" or
-    /// "delta re-review (treatment drawn, not applied: reviewer worker kind)".
+    /// "delta re-review (treatment drawn, not applied: only applies to a specific review role; this run is not one)".
     func detail(forKey key: String) -> String? {
         guard let arm = arms?[key] else { return nil }
         let name = Self.label(forKey: key)
@@ -105,20 +134,27 @@ struct WorkerExperiments: Hashable {
         return "\(first) +\(lines.count - 1) more"
     }
 
+    private static func familyStatusText(status: String, countedArm: String?) -> String {
+        switch (status, countedArm) {
+        case ("enrolled", let arm?): return "the PR family counts as \(arm) in the cost report"
+        case ("enrolled", nil): return "enrolled, not in the cost report yet"
+        case ("mixed", _): return "mixed arms across the family, excluded from the cost report"
+        case ("stopped", _): return "experiment stopped, excluded from the cost report"
+        case ("not_applicable", _): return "not applicable to the family's driver"
+        case ("not_recorded", _): return "family arms not recorded"
+        default: return "not enrolled"
+        }
+    }
+
     var tooltip: String {
         var parts = lines
         for key in family.keys.sorted() {
             guard let entry = family[key] else { continue }
             let name = Self.label(forKey: key)
-            switch (entry.status, entry.countedArm) {
-            case ("enrolled", let arm?): parts.append("\(name): the PR family counts as \(arm) in the cost report")
-            case ("enrolled", nil): parts.append("\(name): enrolled, not in the cost report yet")
-            case ("mixed", _): parts.append("\(name): mixed arms across the family, excluded from the cost report")
-            case ("stopped", _): parts.append("\(name): experiment stopped, excluded from the cost report")
-            case ("not_applicable", _): parts.append("\(name): not applicable to the family's driver")
-            case ("not_recorded", _): parts.append("\(name): family arms not recorded")
-            default: parts.append("\(name): not enrolled")
-            }
+            parts.append("\(name): \(Self.familyStatusText(status: entry.status, countedArm: entry.countedArm))")
+        }
+        if let unlisted = familyUnlistedStatus, unlisted != "not_enrolled" {
+            parts.append("other experiments: \(Self.familyStatusText(status: unlisted, countedArm: nil))")
         }
         return parts.joined(separator: "\n")
     }
@@ -140,12 +176,20 @@ struct WorkerExperiments: Hashable {
             }
         }
         var family: [String: FamilyEntry] = [:]
+        var familyUnlistedStatus: String?
         if let family_ = object["family"] as? [String: Any] {
+            familyUnlistedStatus = family_["unlisted_status"] as? String
             for (key, value) in (family_["experiments"] as? [String: Any]) ?? [:] {
                 guard let entry = value as? [String: Any], let status = entry["status"] as? String else { continue }
                 family[key] = FamilyEntry(status: status, countedArm: entry["counted_arm"] as? String)
             }
         }
-        return WorkerExperiments(arms: arms, outcomes: outcomes, hasLaunchRecord: hasLaunch, family: family)
+        return WorkerExperiments(
+            arms: arms,
+            outcomes: outcomes,
+            hasLaunchRecord: hasLaunch,
+            family: family,
+            familyUnlistedStatus: familyUnlistedStatus
+        )
     }
 }

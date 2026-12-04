@@ -129,7 +129,9 @@ fn a_drawn_but_not_applied_treatment_says_why() {
     };
     let lines = status_lines(&experiments).join("\n");
     assert!(
-        lines.contains("delta_rereview: treatment drawn, not applied: reviewer worker kind"),
+        lines.contains(
+            "delta_rereview: treatment drawn, not applied: only applies to a specific review role; this run is not one"
+        ),
         "{lines}"
     );
     assert!(lines.contains("family: mixed arms across launches"), "{lines}");
@@ -167,6 +169,40 @@ fn family_only_experiments_and_ineligible_families_are_labelled() {
     assert!(
         lines.contains("other_experiment: not drawn by this run; family: not enrolled"),
         "{lines}"
+    );
+    assert!(!lines.contains("other experiments:"), "{lines}");
+}
+
+#[test]
+fn family_unlisted_not_recorded_status_is_rendered() {
+    let mut fam = family(&[]);
+    fam.unlisted_status = FamilyEnrolmentStatus::NotRecorded;
+    let experiments = ExecutionExperiments {
+        arms: arms(&[]),
+        launch: None,
+        family: Some(fam),
+    };
+    let lines = status_lines(&experiments).join("\n");
+    assert!(
+        lines.contains("other experiments: family: launch arms not recorded for the family"),
+        "{lines}"
+    );
+}
+
+#[test]
+fn hosted_pane_status_reports_unknown_experiments_when_execution_unreadable() {
+    let pane = HostedPaneStatus {
+        slot_id: 2,
+        run_id: "exec_unreadable".to_owned(),
+        crew_name: "Data".to_owned(),
+        summary: None,
+        task_title: None,
+        state: HostedPaneState::Husk,
+    };
+    let text = hosted_pane_status_text(false, &pane, None, None);
+    assert!(
+        text.contains("experiments:   unknown (execution record could not be read)"),
+        "{text}"
     );
 }
 
@@ -208,20 +244,45 @@ fn summary(arms_value: Option<BTreeMap<String, String>>, outcomes: &[(&str, Opti
 }
 
 #[test]
-fn prompt_view_shows_the_inserted_directive_of_a_treated_worker() {
+fn prompt_view_notes_launch_line_delivery_when_directive_is_not_in_body() {
     let launch = summary(
-        arms(&[("terse_worker_output", "treatment")]),
-        &[("terse_worker_output", None)],
+        arms(&[("terse_worker_output_instructions", "treatment")]),
+        &[("terse_worker_output_instructions", None)],
     );
-    let body = "You are a worker.\nKeep your final report terse.\n";
+    // On Claude/Codex/Grok the engine passes the terse directive on the driver
+    // launch line rather than in the persisted prompt body.
+    let body = "You are a reusable worker running one execution inside a dedicated repo workspace.\n";
     let text = prompt_text("exec_1", LaunchPromptState::Recorded, Some(&launch), Some(body), false);
     assert!(
         text.contains("execution exec_1 launch 4 (claude / opus / tmux, 42 bytes"),
         "{text}"
     );
-    assert!(text.contains("terse_worker_output: treatment, applied"), "{text}");
+    assert!(
+        text.contains(
+            "terse_worker_output_instructions: treatment, applied (delivered through the driver's instruction channel on the launch line, not part of the prompt body below)"
+        ),
+        "{text}"
+    );
     let (header, prompt) = text.split_once("---\n").expect("separator");
-    assert!(!header.contains("Keep your final report terse."));
+    assert!(!header.contains("You are a reusable worker"));
+    assert_eq!(prompt, body);
+}
+
+#[test]
+fn prompt_view_omits_launch_line_note_for_prompt_placed_driver() {
+    let mut launch = summary(
+        arms(&[("terse_worker_output_instructions", "treatment")]),
+        &[("terse_worker_output_instructions", None)],
+    );
+    launch.driver = "agy".to_owned();
+    let body = "You are a reusable worker.\n\n**Do not narrate between tool calls.**\n";
+    let text = prompt_text("exec_1", LaunchPromptState::Recorded, Some(&launch), Some(body), false);
+    assert!(
+        text.contains("  terse_worker_output_instructions: treatment, applied\n"),
+        "{text}"
+    );
+    assert!(!text.contains("not part of the prompt body below"), "{text}");
+    let (_, prompt) = text.split_once("---\n").expect("separator");
     assert_eq!(prompt, body);
 }
 
@@ -233,7 +294,7 @@ fn prompt_view_reports_drawn_not_applied_pruned_and_missing() {
     );
     let pruned = prompt_text("exec_1", LaunchPromptState::Pruned, Some(&launch), None, false);
     assert!(
-        pruned.contains("treatment drawn, not applied: reviewer worker kind"),
+        pruned.contains("treatment drawn, not applied: only applies to a specific review role; this run is not one"),
         "{pruned}"
     );
     assert!(pruned.contains("prompt body removed by retention"), "{pruned}");

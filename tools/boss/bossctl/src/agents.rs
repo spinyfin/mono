@@ -2182,6 +2182,8 @@ fn hosted_pane_status_text(
         for line in experiments::status_lines(&execution.experiments) {
             outln!(out, "{line}");
         }
+    } else {
+        outln!(out, "  experiments:   unknown (execution record could not be read)");
     }
     for line in stored_error_lines(run, execution) {
         outln!(out, "{line}");
