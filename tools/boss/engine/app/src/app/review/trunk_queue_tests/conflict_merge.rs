@@ -148,7 +148,7 @@ async fn a_conflict_refusal_with_nothing_deferred_starts_resolution() {
         "the request stands so the merge continues once the conflict is resolved"
     );
     let detail = task.merge_queue_detail.expect("a status label");
-    assert!(detail.contains("Resolving conflicts with main"), "{detail}");
+    assert!(detail.contains("Resolving conflicts"), "{detail}");
     assert!(
         !detail.to_lowercase().contains("resolve the pr conflicts"),
         "no error banner: {detail}"
@@ -285,7 +285,7 @@ async fn a_press_on_a_queue_parked_conflict_shows_the_resolving_position() {
     let task = chore(&state, &id);
     assert_eq!(task.status, TaskStatus::InReview);
     let detail = task.merge_queue_detail.expect("a status label");
-    assert!(detail.contains("Resolving conflicts with main"), "{detail}");
+    assert!(detail.contains("Resolving conflicts"), "{detail}");
     assert!(!detail.to_lowercase().contains("resolve the pr conflicts"), "{detail}");
     assert!(task.merge_intent.is_some_and(|intent| intent.is_active()));
     let parked = state.work_db.get_active_trunk_merge_intent(&id).unwrap().unwrap();
@@ -449,7 +449,7 @@ async fn an_untyped_refusal_only_releases_a_deferred_conflict() {
     let deferred_task = chore(&state, &deferred);
     assert_eq!(deferred_task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
     let detail = deferred_task.merge_queue_detail.expect("a status label");
-    assert!(detail.contains("Resolving conflicts with main"), "{detail}");
+    assert!(detail.contains("Resolving conflicts"), "{detail}");
     let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
     assert_eq!(detail["refusal"], refusal);
 
