@@ -78,6 +78,7 @@ struct WorkCardStatus: Equatable, Identifiable {
     struct BuildLink: Equatable { let name: String; let url: URL }
     var builds: [BuildLink] = []
     var linkTitle: String = "Open pull request"
+    var workerPersona: String? = nil
 
     private struct ResolvedReview {
         let status: WorkCardStatus
@@ -374,7 +375,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         var result = Self(id: .worker, tone: needsAttention ? (live.recoveryStatus == nil ? .attention : .pending) : .progress,
                     symbol: "person.crop.circle.fill",
                     summary: "Worker: \(live.displayName)",
-                    detail: detailLines.joined(separator: "\n"))
+                    detail: detailLines.joined(separator: "\n"), workerPersona: live.name)
         result.iconDescription = (["Worker: \(live.displayName)", activity, progress]
             .compactMap { $0 }.filter { !$0.isEmpty }).joined(separator: " — ")
         result.workerRunID = live.runId

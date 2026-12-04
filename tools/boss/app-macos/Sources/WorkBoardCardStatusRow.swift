@@ -141,9 +141,7 @@ struct WorkCardStatusDetail: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(status.workerCheck == .checking ? "Worker" : status.popoverTitle ?? status.summary, systemImage: status.symbol)
-                .font(.headline)
-                .foregroundStyle(status.tone.color)
+            popoverHeader
             if status.workerCheck == .checking {
                 HStack { ProgressView().controlSize(.small); Text("Checking…") }
             } else if case .failed(let message) = status.workerCheck {
@@ -152,6 +150,33 @@ struct WorkCardStatusDetail: View {
             if status.workerCheck != .checking && !status.detail.isEmpty && status.detail != status.summary {
                 Text(status.detail).font(.caption).textSelection(.enabled)
             }
+        }
+    }
+
+    private var headerTitle: String {
+        status.workerCheck == .checking ? "Worker" : status.popoverTitle ?? status.summary
+    }
+
+    @ViewBuilder
+    private var popoverHeader: some View {
+        if status.id == .worker,
+           let persona = status.workerPersona,
+           let nsImage = TrekIconAssets.portrait(forPersona: persona) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .interpolation(.none)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 24, height: 24)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                Text(headerTitle)
+                    .font(.headline)
+                    .foregroundStyle(status.tone.color)
+            }
+        } else {
+            Label(headerTitle, systemImage: status.symbol)
+                .font(.headline)
+                .foregroundStyle(status.tone.color)
         }
     }
 }

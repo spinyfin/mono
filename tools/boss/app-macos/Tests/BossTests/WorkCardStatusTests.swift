@@ -256,6 +256,9 @@ final class WorkCardStatusTests: XCTestCase {
                 XCTAssertEqual(worker.workerRunID, "worker")
                 XCTAssertTrue(worker.detail.contains("gpt-6"))
                 XCTAssertTrue(worker.detail.contains("Running tests"))
+                XCTAssertEqual(worker.workerPersona, "Spock")
+            } else {
+                XCTAssertNil(worker.workerPersona)
             }
         }
     }
@@ -718,5 +721,28 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(revision.summary, "Revision: waiting for dependencies")
         XCTAssertEqual(revision.detail, "dependency")
         assertNoBodyLineRepeatsTitle(revision)
+    }
+
+    func testWorkerPopoverHeaderResolvesKnownAvatarAndFallsBackForUnknown() {
+        let task = task()
+        let nog = WorkerLiveState(
+            name: "Nog", slotId: 1, runId: "worker-nog", model: "gemini-4-neon-medium",
+            shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil,
+            activity: .working, liveStatus: "Running Python analysis", liveStatusAt: nil,
+            recoveryStatus: nil, tmuxHosted: true
+        )
+        let nogStatus = status(task, .worker, context: .init(column: .doing, liveState: nog))
+        XCTAssertEqual(nogStatus.workerPersona, "Nog")
+        XCTAssertNotNil(TrekPortraitGrid.cell(forPersona: "Nog"))
+
+        let unknown = WorkerLiveState(
+            name: "UnknownWorker", slotId: 2, runId: "worker-unknown", model: "gemini-4-neon-medium",
+            shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil,
+            activity: .working, liveStatus: "Working", liveStatusAt: nil,
+            recoveryStatus: nil, tmuxHosted: true
+        )
+        let unknownStatus = status(task, .worker, context: .init(column: .doing, liveState: unknown))
+        XCTAssertEqual(unknownStatus.workerPersona, "UnknownWorker")
+        XCTAssertNil(TrekPortraitGrid.cell(forPersona: "UnknownWorker"))
     }
 }
