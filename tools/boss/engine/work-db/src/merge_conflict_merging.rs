@@ -467,9 +467,31 @@ pub(crate) fn cancel(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn resolving_revision_detail(existing: Option<&str>) -> String {
+    let mut detail = existing
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .filter(|value| value.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = detail.as_object_mut() {
+        obj.remove("paused_label");
+        obj.insert("source".into(), serde_json::Value::String("conflict_resolution".into()));
+        obj.insert(
+            "status_label".into(),
+            serde_json::Value::String("Resolving conflicts…".into()),
+        );
+        obj.insert(
+            "section_order".into(),
+            serde_json::json!(boss_engine_storage_values::merge_queue_section::QUEUED_NO_POSITION_SECTION_ORDER),
+        );
+    }
+    detail.to_string()
+}
+
 /// Keep resolver bookkeeping blocked internally while reporting the ongoing
-/// merge to board clients. Only this engine-owned request can override a
-/// conflict block; human moves and other blocking reasons remain authoritative.
+/// merge to board clients. Only this engine-owned request — or a live merge
+/// intent whose conflict-resolution revision is still in progress — can
+/// override a conflict block; human moves and other blocking reasons remain
+/// authoritative.
 pub(crate) fn project(tasks: &mut [Task], chores: &mut [Task]) {
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         // A stopped-merge explanation only describes a card under review. A
@@ -480,13 +502,24 @@ pub(crate) fn project(tasks: &mut [Task], chores: &mut [Task]) {
         {
             task.merge_queue_detail = None;
         }
-        if task.merge_queue_state.as_deref() == Some(RESOLVING_MERGE_CONFLICT)
+        let resolving_with_active_intent = task.merge_queue_state.is_none()
+            && task
+                .merge_intent
+                .as_ref()
+                .is_some_and(|intent| intent.status == boss_protocol::MERGE_INTENT_ACTIVE)
+            && task.has_in_progress_revision
+            && !task.in_revision_blocked_only;
+        if (task.merge_queue_state.as_deref() == Some(RESOLVING_MERGE_CONFLICT) || resolving_with_active_intent)
             && task.status == TaskStatus::Blocked
             && task.blocked_reason.as_deref() == Some("merge_conflict")
         {
             task.status = TaskStatus::InReview;
             task.blocked_reason = None;
             task.blocked_detail = None;
+            if resolving_with_active_intent {
+                task.merge_queue_state = Some(RESOLVING_MERGE_CONFLICT.to_owned());
+                task.merge_queue_detail = Some(resolving_revision_detail(task.merge_queue_detail.as_deref()));
+            }
         }
     }
 }
@@ -1066,7 +1099,7 @@ mod tests {
             );
             assert_eq!(
                 BoardRow {
-                    status: task.status,
+                    status: task.status.clone(),
                     autostart: task.autostart,
                     blocked_reason: task.blocked_reason,
                     merge_queue_state: task.merge_queue_state
@@ -1831,5 +1864,94 @@ mod tests {
         );
         assert_eq!(human_reason("some_new_code"), "conflict resolution didn't finish");
         assert_eq!(human_reason("Rebase failed"), "Rebase failed");
+    }
+
+    #[test]
+    fn live_merge_intent_with_in_progress_conflict_revision_stays_in_merging_until_cancelled() {
+        let (db, product, id, attempt) = fixture(true);
+        let intent = db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
+        let revision = db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(&id)
+                    .description("Resolve merge conflict")
+                    .created_via(format!("{}{attempt}", boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX))
+                    .build(),
+                &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+            )
+            .unwrap();
+        db.set_conflict_resolution_revision_task_id(&attempt, &revision.id)
+            .unwrap();
+
+        let assert_in_merging = |task: &Task| {
+            assert_eq!(task.status, TaskStatus::InReview);
+            assert_eq!(task.blocked_reason, None);
+            assert_eq!(task.merge_queue_state.as_deref(), Some(RESOLVING_MERGE_CONFLICT));
+            assert!(
+                task.merge_queue_detail
+                    .as_deref()
+                    .unwrap()
+                    .contains("Resolving conflicts")
+            );
+            assert_eq!(task.review_section, None);
+            assert_eq!(
+                BoardRow {
+                    status: task.status.clone(),
+                    autostart: task.autostart,
+                    blocked_reason: task.blocked_reason.clone(),
+                    merge_queue_state: task.merge_queue_state.clone(),
+                }
+                .position()
+                .group,
+                Some(BoardGroup::Merging)
+            );
+        };
+
+        assert_in_merging(&card(&db, &product, &id));
+        let single = match db.get_work_item(&id).unwrap() {
+            WorkItem::Chore(task) | WorkItem::Task(task) => task,
+            _ => unreachable!(),
+        };
+        assert_in_merging(&single);
+
+        assert!(
+            db.end_merge_intent(
+                &intent.id,
+                &MergeIntentEnd {
+                    status: boss_protocol::MERGE_INTENT_WITHDRAWN,
+                    reason: boss_protocol::MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW,
+                    detail: None,
+                    decided_head_sha: None,
+                },
+            )
+            .unwrap()
+        );
+
+        let assert_left_merging = |task: &Task| {
+            assert_eq!(task.status, TaskStatus::Blocked);
+            assert_eq!(task.blocked_reason.as_deref(), Some("merge_conflict"));
+            assert_eq!(task.merge_queue_state, None);
+            assert_eq!(task.review_section, Some(ReviewSection::Blocked));
+            assert_eq!(
+                BoardRow {
+                    status: task.status.clone(),
+                    autostart: task.autostart,
+                    blocked_reason: task.blocked_reason.clone(),
+                    merge_queue_state: task.merge_queue_state.clone(),
+                }
+                .position(),
+                boss_engine_board_gesture::BoardPosition {
+                    column: boss_protocol::BoardColumn::Review,
+                    group: None,
+                }
+            );
+        };
+
+        assert_left_merging(&card(&db, &product, &id));
+        let single_after = match db.get_work_item(&id).unwrap() {
+            WorkItem::Chore(task) | WorkItem::Task(task) => task,
+            _ => unreachable!(),
+        };
+        assert_left_merging(&single_after);
     }
 }
