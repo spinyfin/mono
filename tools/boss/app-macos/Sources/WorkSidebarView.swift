@@ -193,12 +193,6 @@ struct WorkSidebarView: View, @MainActor Equatable {
         .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom) {
             HStack {
-                Button {
-                    model.refreshWork()
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.borderless)
                 Spacer()
                 if !value.isConnected {
                     Label("Disconnected", systemImage: "circle.fill")
