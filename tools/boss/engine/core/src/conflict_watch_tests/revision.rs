@@ -449,6 +449,21 @@ async fn detection_absorbs_conflict_into_pending_findings_revision_without_minti
         findings_after.deleted_at.is_none(),
         "retiring an absorbed conflict attempt must never archive/tombstone the normal findings revision"
     );
+    assert!(!db.has_live_conflict_revision_for_pr(pr).unwrap());
+    assert!(
+        on_conflict_detected(
+            &db,
+            pub_.as_ref(),
+            None,
+            &checker,
+            &candidate(&product, &chore, pr),
+            &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "new-head"),
+        )
+        .await
+    );
+    let fresh = db.active_conflict_resolution_for_work_item(&chore).unwrap().unwrap();
+    assert_ne!(fresh.id, attempt.id);
+    assert_eq!(fresh.revision_task_id.as_deref(), Some(findings.id.as_str()));
 }
 
 #[derive(Default)]
@@ -463,10 +478,27 @@ impl LiveWorkerNotifier for RecordingLiveWorkerNotifier {
     }
 }
 
+struct NoMechanicalCube;
+
+crate::stub_cube_client! { NoMechanicalCube {
+    async fn ensure_repo(&self, _origin: &str) -> anyhow::Result<CubeRepoHandle> {
+        panic!("a running absorbing revision must bypass mechanical remediation");
+    }
+} }
+
 #[tokio::test]
-async fn detection_absorbs_conflict_into_running_findings_revision_and_recovers_if_it_fails() {
+async fn inline_ladder_absorbs_running_findings_revision() {
+    running_findings_absorption(false).await;
+}
+
+#[tokio::test]
+async fn deferred_ladder_absorbs_running_findings_revision() {
+    running_findings_absorption(true).await;
+}
+
+async fn running_findings_absorption(deferred: bool) {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
     let pr = "https://github.com/spinyfin/mono/pull/3402";
     let (product, chore) = make_in_review(&db, "C-running-findings", pr);
     let checker = open_checker();
@@ -496,6 +528,17 @@ async fn detection_absorbs_conflict_into_running_findings_revision_and_recovers_
 
     let pub_ = Arc::new(RecordingPublisher::default());
     let notifier = RecordingLiveWorkerNotifier::default();
+    let cube = Arc::new(NoMechanicalCube);
+    let job = crate::conflict_remediation::LadderRemediationJob::new(db.clone(), pub_.clone(), cube.clone())
+        .with_pr_checker(Arc::new(open_checker()));
+    let queue = crate::conflict_remediation::ConflictRemediationQueue::new(Arc::new(job));
+    let remediation = || {
+        if deferred {
+            ConflictRemediationMode::Deferred(&queue)
+        } else {
+            ConflictRemediationMode::Inline(cube.as_ref())
+        }
+    };
     assert!(
         on_conflict_detected_with_options(
             &db,
@@ -504,7 +547,7 @@ async fn detection_absorbs_conflict_into_running_findings_revision_and_recovers_
             &candidate(&product, &chore, pr),
             &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-1"),
             ConflictDetectOptions {
-                remediation: ConflictRemediationMode::Disabled,
+                remediation: remediation(),
                 deferral: boss_feature_flags::ConflictDeferralArm::Off,
                 live_worker_notifier: Some(&notifier),
             },
@@ -518,8 +561,29 @@ async fn detection_absorbs_conflict_into_running_findings_revision_and_recovers_
         .expect("active conflict attempt");
     assert_eq!(attempt.revision_task_id.as_deref(), Some(findings.id.as_str()));
 
+    assert_eq!(
+        queue.tracked_len(),
+        0,
+        "absorption must happen before queueing a ladder job"
+    );
+
     // The running absorbing worker must receive a non-interrupting mid-run rebase notice
     // and remain running (not failed) so it can resolve the conflict in the same pass.
+    assert!(
+        !on_conflict_detected_with_options(
+            &db,
+            pub_.as_ref(),
+            &checker,
+            &candidate(&product, &chore, pr),
+            &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-1"),
+            ConflictDetectOptions {
+                remediation: remediation(),
+                deferral: boss_feature_flags::ConflictDeferralArm::Off,
+                live_worker_notifier: Some(&notifier),
+            },
+        )
+        .await
+    );
     let delivered = notifier.delivered.lock().unwrap().clone();
     assert_eq!(
         delivered.len(),
