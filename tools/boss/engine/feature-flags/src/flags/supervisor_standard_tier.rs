@@ -1,3 +1,4 @@
+use crate::QualificationSource;
 use crate::{ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentSpec, FeatureFlagSpec};
 
 /// Key of the experiment that runs a treated family's review supervisor on the

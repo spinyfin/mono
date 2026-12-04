@@ -1,6 +1,7 @@
 use crate::{
     ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec,
 };
+use crate::{GuardrailSample, QualificationSource};
 
 /// Key of the delta re-review experiment: from the second pre-merge review
 /// round on, run one Light-tier reviewer with no supervisor and a delta brief.

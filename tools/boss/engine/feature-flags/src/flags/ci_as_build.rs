@@ -1,6 +1,7 @@
 use crate::{
     ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec,
 };
+use crate::{GuardrailSample, QualificationSource};
 
 /// Key of the CI-as-build experiment: a treated Standard worker in a Bazel
 /// repository that runs Buildkite CI on its PRs does not run a full local

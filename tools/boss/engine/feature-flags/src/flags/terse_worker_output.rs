@@ -1,6 +1,7 @@
 use crate::{
     ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec,
 };
+use crate::{GuardrailSample, QualificationSource};
 
 /// Key of the first terse worker output experiment, which put the directive
 /// in the worker prompt body. Retired in favour of

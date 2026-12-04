@@ -1,6 +1,7 @@
 use crate::{
     ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec,
 };
+use crate::{GuardrailSample, QualificationSource};
 
 /// Key of the experiment that gives a treated family's CI-fix revision a
 /// detailed failure brief (failing jobs, Bazel targets and capped error excerpts) instead of today's short "Fix failing CI: …" context.

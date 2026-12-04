@@ -1,4 +1,5 @@
 use crate::{ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentSpec, FeatureFlagSpec};
+use crate::{GuardrailSample, QualificationSource};
 
 /// Key of the experiment that routes a treated family's Claude design and
 /// investigation runs one step down: `large` effort at `high`, and `small` or

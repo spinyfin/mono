@@ -1,4 +1,5 @@
 use crate::{ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentSpec, FeatureFlagSpec};
+use crate::{GuardrailSample, QualificationSource};
 
 /// Key of the Claude-only lean-environment restart: launch Claude workers without
 /// personal skills/slash commands, inherited MCP servers, unused built-in tools,

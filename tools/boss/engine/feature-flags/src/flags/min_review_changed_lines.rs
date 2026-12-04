@@ -1,6 +1,7 @@
 use crate::{
     ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec,
 };
+use crate::{GuardrailSample, QualificationSource};
 
 /// Key of the re-review minimum-size experiment: a revision push that changes
 /// fewer than [`MIN_REVIEW_CHANGED_LINES_TREATMENT`] lines since the last

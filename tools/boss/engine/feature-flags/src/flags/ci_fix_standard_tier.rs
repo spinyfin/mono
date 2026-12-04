@@ -2,6 +2,7 @@ use crate::{
     ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentRunPredicate, ExperimentSpec,
     FeatureFlagSpec,
 };
+use crate::{GuardrailSample, QualificationSource};
 
 /// Key of the experiment that gives a treated family's CI-fix revision, minted
 /// with no failure evidence, standard reasoning at `medium` effort.
