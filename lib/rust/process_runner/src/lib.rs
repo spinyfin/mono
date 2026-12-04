@@ -35,6 +35,17 @@ pub fn output_blocking_timeout_in_group(
     output_bounded(command, timeout, true, on_spawn, |_| {})
 }
 
+/// Like the group runner, but invalidates cancellation handles before any reap.
+#[cfg(unix)]
+pub fn output_blocking_timeout_in_group_with_lifecycle(
+    command: &mut Command,
+    timeout: Duration,
+    on_spawn: impl FnOnce(u32),
+    before_reap: impl FnOnce(),
+) -> std::io::Result<Output> {
+    output_with_lifecycle(command, timeout, true, on_spawn, |_| {}, before_reap)
+}
+
 /// SIGKILL every process in the group led by `pgid`. Best-effort: a group that
 /// has already exited is not an error.
 #[cfg(unix)]
@@ -55,7 +66,18 @@ pub fn output_bounded(
     timeout: Duration,
     kill_group: bool,
     on_spawn: impl FnOnce(u32),
+    on_poll: impl FnMut(Duration),
+) -> std::io::Result<Output> {
+    output_with_lifecycle(command, timeout, kill_group, on_spawn, on_poll, || {})
+}
+
+fn output_with_lifecycle(
+    command: &mut Command,
+    timeout: Duration,
+    kill_group: bool,
+    on_spawn: impl FnOnce(u32),
     mut on_poll: impl FnMut(Duration),
+    before_reap: impl FnOnce(),
 ) -> std::io::Result<Output> {
     #[cfg(unix)]
     if kill_group {
@@ -64,8 +86,12 @@ pub fn output_bounded(
     }
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut before_reap = Some(before_reap);
     on_spawn(child.id());
-    let kill = |child: &mut std::process::Child| {
+    let mut kill = |child: &mut std::process::Child| {
+        if let Some(callback) = before_reap.take() {
+            callback();
+        }
         #[cfg(unix)]
         if kill_group {
             kill_process_group(child.id());
@@ -94,15 +120,15 @@ pub fn output_bounded(
     let started = Instant::now();
     let deadline = started + timeout;
     let mut poll_delay = Duration::from_millis(1);
-    let status = loop {
+    loop {
         on_poll(started.elapsed());
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
+        match exited_without_reaping(&mut child) {
+            Ok(true) => break,
+            Ok(false) if Instant::now() < deadline => {
                 std::thread::sleep(poll_delay.min(deadline.saturating_duration_since(Instant::now())));
                 poll_delay = (poll_delay * 2).min(Duration::from_millis(20));
             }
-            Ok(None) => {
+            Ok(false) => {
                 kill(&mut child);
                 return Err(timed_out());
             }
@@ -111,7 +137,7 @@ pub fn output_bounded(
                 return Err(err);
             }
         }
-    };
+    }
     let mut drain = |rx: &std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>| {
         loop {
             on_poll(started.elapsed());
@@ -125,15 +151,39 @@ pub fn output_bounded(
     };
     let stdout = drain(&stdout_rx);
     let stderr = drain(&stderr_rx);
+    // Keep the child unreaped while draining: its PID still anchors the group.
+    if stdout.is_err() || stderr.is_err() {
+        kill(&mut child);
+    } else if let Some(callback) = before_reap.take() {
+        callback();
+    }
+    let status = child.wait()?;
     match (stdout, stderr) {
         (Ok(stdout), Ok(stderr)) => Ok(Output { status, stdout, stderr }),
-        (stdout, stderr) => {
-            // A descendant outlived the child holding its pipe; reap the group.
-            #[cfg(unix)]
-            if kill_group {
-                kill_process_group(child.id());
-            }
-            Err(stdout.err().or(stderr.err()).expect("one side failed"))
-        }
+        (stdout, stderr) => Err(stdout.err().or(stderr.err()).expect("one side failed")),
     }
+}
+
+#[cfg(unix)]
+fn exited_without_reaping(child: &mut std::process::Child) -> std::io::Result<bool> {
+    // SAFETY: info is writable and waitid only inspects our unreaped child.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(unsafe { info.si_pid() } != 0)
+    }
+}
+
+#[cfg(not(unix))]
+fn exited_without_reaping(child: &mut std::process::Child) -> std::io::Result<bool> {
+    child.try_wait().map(|status| status.is_some())
 }

@@ -16,7 +16,9 @@ pub struct CommandOutput {
 
 pub use process_runner::output_blocking_timeout;
 #[cfg(unix)]
-pub use process_runner::{kill_process_group, output_blocking_timeout_in_group};
+pub use process_runner::{
+    kill_process_group, output_blocking_timeout_in_group, output_blocking_timeout_in_group_with_lifecycle,
+};
 
 /// Process-spawning seam for components that construct commands.
 #[async_trait]
@@ -361,5 +363,65 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "out");
         assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "err");
         assert!(seen.is_some());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn successful_group_run_preserves_detached_descendant() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"]);
+        let mut pgid = None;
+        let output = output_blocking_timeout_in_group(&mut command, Duration::from_secs(10), |pid| {
+            pgid = Some(pid);
+        })
+        .unwrap();
+        let pid = String::from_utf8(output.stdout).unwrap().trim().parse::<i32>().unwrap();
+        // SAFETY: signal zero checks existence without changing the process.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        kill_process_group(pgid.unwrap());
+        assert!(output.status.success());
+        assert!(alive, "successful group run killed its descendant");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_lifecycle_invalidates_before_reap_on_success_and_timeout() {
+        for script in ["exit 0", "sleep 60 & wait", "sleep 60 & exit 0"] {
+            let pid = std::cell::Cell::new(0);
+            let invalidated = std::cell::Cell::new(false);
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            let result = output_blocking_timeout_in_group_with_lifecycle(
+                &mut command,
+                if script == "exit 0" {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_millis(500)
+                },
+                |id| pid.set(id),
+                || {
+                    // WNOWAIT succeeds only while this is still our child, even
+                    // when it has exited and its output pipes are being drained.
+                    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                    assert_eq!(
+                        unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                pid.get(),
+                                &mut info,
+                                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                            )
+                        },
+                        0
+                    );
+                    invalidated.set(true);
+                },
+            );
+            assert!(invalidated.get());
+            if script == "exit 0" {
+                assert!(result.unwrap().status.success());
+            } else {
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            }
+        }
     }
 }

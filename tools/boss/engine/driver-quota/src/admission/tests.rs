@@ -137,10 +137,11 @@ fn grok_requires_completion_not_billing_or_http_success() {
     for body in ["secret", "{}", r#"{"config":{"creditUsagePercent":0}}"#] {
         assert_eq!(grok(200, body, None), unknown());
     }
+    let reset = crate::now_epoch_s() + 3600;
     assert_eq!(
-        grok(429, "secret", Some(1800000000)),
+        grok(429, "secret", Some(reset)),
         AdmissionOutcome::Exhausted {
-            resets_at_epoch_s: Some(1800000000)
+            resets_at_epoch_s: Some(reset)
         }
     );
     assert_eq!(
@@ -340,4 +341,28 @@ fn codex_matching_groups_without_windows_are_unknown() {
         assert_eq!(codex(&value, "test-model"), unknown(), "{value}");
         assert_eq!(codex(&value, "unrelated-model"), AdmissionOutcome::Verified);
     }
+}
+
+#[test]
+fn short_grok_throttle_is_not_exhaustion() {
+    let now = 1_800_000_000;
+    for seconds in [5, EXHAUSTION_HORIZON_S] {
+        assert_eq!(grok_at(now, 429, "{}", Some(now + seconds)), unknown());
+    }
+    assert!(matches!(
+        grok_at(now, 429, "{}", Some(now + EXHAUSTION_HORIZON_S + 1)),
+        AdmissionOutcome::Exhausted { .. }
+    ));
+    assert!(matches!(
+        grok_at(now, 429, r#"{"error":{"code":"quota_exceeded"}}"#, Some(now + 5)),
+        AdmissionOutcome::Exhausted { .. }
+    ));
+}
+
+#[test]
+fn claude_completed_inference_wins_over_rejected_window() {
+    let rejected = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","overageStatus":"allowed","isUsingOverage":true}}"#;
+    let success = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{"output_tokens":1}}"#;
+    assert_eq!(claude(&format!("{rejected}\n{success}")), AdmissionOutcome::Verified);
+    assert_eq!(claude(&format!("{success}\n{rejected}")), AdmissionOutcome::Verified);
 }

@@ -222,6 +222,13 @@ pub mod codex {
     use crate::DriverQuotaProbe;
     use crate::parse::{parse_codex_rate_limits, unavailable};
 
+    /// Display preserves broad sign-in hints for the quota panel; admission
+    /// uses `is_auth_error` to require explicit authentication failure evidence.
+    fn is_display_auth_error(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        lower.contains("auth") || lower.contains("login") || lower.contains("sign in")
+    }
+
     fn is_auth_error(message: &str) -> bool {
         let lower = message.to_ascii_lowercase();
         [
@@ -302,7 +309,7 @@ pub mod codex {
                     format!("`{}` is not installed or not on PATH", program.display()),
                 ),
                 Ok(Err(AppServerError::Rpc { message, .. })) => {
-                    let kind = if is_auth_error(&message) {
+                    let kind = if is_display_auth_error(&message) {
                         DriverQuotaFailureKind::NotAuthenticated
                     } else {
                         DriverQuotaFailureKind::ProbeFailed
@@ -321,6 +328,41 @@ pub mod codex {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn display_preserves_auth_error_classification() {
+            for message in [
+                "Unauthorized",
+                "invalid auth token",
+                "login required",
+                "missing auth.json",
+                "sign in to continue",
+            ] {
+                assert!(is_display_auth_error(message), "{message}");
+            }
+            assert!(!is_display_auth_error("connection refused"));
+        }
+
+        #[tokio::test]
+        async fn rpc_unauthorized_reports_not_authenticated() {
+            let dir = crate::admission_transport_tests::FixtureDir::new();
+            let program = dir.script(
+                r#"
+read -r initialize
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r request
+printf '%s\n' '{"id":2,"error":{"code":-32000,"message":"Unauthorized"}}'
+"#,
+            );
+            assert!(matches!(
+                CodexQuotaProbe::with_program(program).probe().await,
+                DriverQuotaOutcome::Unavailable {
+                    kind: DriverQuotaFailureKind::NotAuthenticated,
+                    ..
+                }
+            ));
+        }
 
         #[tokio::test]
         async fn missing_executable_reports_not_installed_rather_than_a_blank() {

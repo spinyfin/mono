@@ -24,3 +24,13 @@ pub mod thread_cpu;
 pub mod token;
 
 pub mod atomic_blob;
+
+/// Match an HTTP status code at provider-message token boundaries.
+pub fn has_status_token(lower: &str, code: &str) -> bool {
+    lower
+        .split(|c: char| {
+            c.is_ascii_whitespace()
+                || matches!(c, ':' | ',' | '.' | ';' | '=' | '"' | '[' | ']' | '{' | '}' | '(' | ')')
+        })
+        .any(|word| word == code)
+}
