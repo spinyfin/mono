@@ -122,6 +122,7 @@ pub(super) fn attach_board_derivations(
     caller: &str,
     trace: &mut PopulationTrace,
     review_cache: Option<&BoardReviewCache>,
+    runtimes: &HashMap<&str, &TaskRuntime>,
 ) -> Vec<Task> {
     // Compute revision projections (revision_seq, revision_parent_pr_url)
     // for every `kind = 'revision'` task. These are derived fields —
@@ -133,6 +134,9 @@ pub(super) fn attach_board_derivations(
     // has at least one descendant revision that
     // `TaskStatus::can_still_change_pr`.
     attach_in_progress_revision_flag(&mut tasks, chores);
+    if let Err(err) = super::status_reason::attach(conn, &mut tasks, chores, runtimes) {
+        tracing::warn!(?err, "{caller}: failed to attach status_reason summaries; ignoring");
+    }
     attach_conflict_deferral(conn, &mut tasks, chores, caller);
     crate::merge_blocking::attach(conn, &mut tasks, chores, caller);
     crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag(conn, &mut tasks, chores, caller);
@@ -347,6 +351,8 @@ pub(super) fn read_cards(
         .collect();
 
     let mut trace = PopulationTrace::disabled();
+    let runtime_index: HashMap<&str, &TaskRuntime> =
+        runtimes.iter().map(|(id, runtime)| (id.as_str(), runtime)).collect();
     // A patch names a few chains; recomputing their owners is cheaper
     // than a cache pass, and keeps the patch a pure function of the
     // snapshot.
@@ -359,9 +365,9 @@ pub(super) fn read_cards(
         "get_work_runtime_patch",
         &mut trace,
         None,
+        &runtime_index,
     );
     // Same final step, over the same whole families, as the complete tree.
-    let runtime_index = runtimes.iter().map(|(id, runtime)| (id.as_str(), runtime)).collect();
     super::navigator_projection::attach_navigator(conn, &mut tasks, &mut chores, &runtime_index)?;
 
     let present: HashSet<&str> = tasks.iter().chain(chores.iter()).map(|t| t.id.as_str()).collect();

@@ -216,7 +216,7 @@ pub const DISPATCH_WAIT_REASON_CODES: &[(&str, &str)] = &[
     (DISPATCH_WAIT_REASON_HUMAN_REVIEW, "waiting for a human review decision"),
     (
         DISPATCH_WAIT_REASON_REVIEW_RESERVATION,
-        "waiting for a review reservation",
+        "waiting for a review reservation (review pool full)",
     ),
     (DISPATCH_WAIT_REASON_REVIEW_BATCH, "a review batch is in progress"),
     (

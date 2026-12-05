@@ -64,6 +64,8 @@ final class WorkCardSnapshotTests: XCTestCase {
         "createdVia",
         "hasInProgressRevision",
         "inRevisionBlockedOnly",
+        "inProgressRevisionStatus",
+        "blockedStatusSummary",
         "hasInProgressCiFixRevision",
         "hasAttachments",
         "sourceAutomationId",
@@ -616,6 +618,42 @@ final class WorkCardSnapshotTests: XCTestCase {
                 },
                 mutate: {
                     var t = $0; t.inRevisionBlockedOnly = true; return t
+                }
+            ),
+            Case(
+                name: "inProgressRevisionStatus",
+                context: review,
+                base: {
+                    var t = Self.makeTask(id: "task_1", status: "in_review")
+                    t.prURL = "https://github.com/brianduff/isse/pull/260"
+                    t.hasInProgressRevision = true
+                    t.inProgressRevisionStatus = nil
+                    return t
+                },
+                mutate: {
+                    var t = $0
+                    t.inProgressRevisionStatus = StatusReasonSummary(
+                        tone: "pending",
+                        summary: "Waiting for isse#259 to merge (dependency)"
+                    )
+                    return t
+                }
+            ),
+            Case(
+                name: "blockedStatusSummary",
+                context: backlog,
+                base: {
+                    var t = Self.makeTask(id: "task_1", status: "blocked")
+                    t.blockedStatusSummary = nil
+                    return t
+                },
+                mutate: {
+                    var t = $0
+                    t.blockedStatusSummary = StatusReasonSummary(
+                        tone: "pending",
+                        summary: "Waiting for isse#259 to merge (dependency)"
+                    )
+                    return t
                 }
             ),
             Case(

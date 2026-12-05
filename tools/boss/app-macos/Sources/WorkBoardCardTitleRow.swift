@@ -39,6 +39,9 @@ struct WorkBoardCardTitleRowSlice: Equatable {
             // engine already phrased it ("Needs you: …" / "CI retrying: …").
             self.blockedBy = reason
             self.blockedByPrefix = nil
+        } else if snapshot.status == "blocked", let summary = snapshot.blockedStatusSummary, !summary.summary.isEmpty {
+            self.blockedBy = summary.summary
+            self.blockedByPrefix = nil
         } else {
             self.blockedBy = nil
             self.blockedByPrefix = nil

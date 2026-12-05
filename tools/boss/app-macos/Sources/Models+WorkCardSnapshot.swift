@@ -130,6 +130,8 @@ struct WorkCardSnapshot: Equatable {
     let createdVia: String
     let hasInProgressRevision: Bool
     let inRevisionBlockedOnly: Bool
+    let inProgressRevisionStatus: StatusReasonSummary?
+    let blockedStatusSummary: StatusReasonSummary?
     let hasInProgressCiFixRevision: Bool
     let hasAttachments: Bool
     let sourceAutomationId: String?
@@ -417,6 +419,8 @@ struct WorkCardSnapshot: Equatable {
             createdVia: task.createdVia,
             hasInProgressRevision: task.hasInProgressRevision,
             inRevisionBlockedOnly: task.inRevisionBlockedOnly,
+            inProgressRevisionStatus: task.inProgressRevisionStatus,
+            blockedStatusSummary: task.blockedStatusSummary,
             hasInProgressCiFixRevision: task.hasInProgressCiFixRevision,
             hasAttachments: task.hasAttachments,
             sourceAutomationId: task.sourceAutomationId,

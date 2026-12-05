@@ -422,7 +422,8 @@ extension ChatViewModel {
         now: Date = Date()
     ) -> WorkCardSnapshot {
         UIUpdateCounters.shared.recordCardSnapshotBuild()
-        let runtime = column == .doing || column == .review ? taskRuntime(for: task.id) : nil
+        let runtime = (column == .doing || column == .review || task.status == "blocked")
+            ? taskRuntime(for: task.id) : nil
         let liveStatus = WorkCardLiveStatus.resolve(
             task: task,
             column: column,

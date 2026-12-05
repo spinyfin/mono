@@ -390,8 +390,9 @@ fn project(
             _ => None,
         };
         let reason = wire_reason(&projection.placement.reason);
-        let label =
-            question_reason_label(family, &projection.actions, &reason).unwrap_or_else(|| reason_label(&reason));
+        let label = question_reason_label(family, &projection.actions, &reason)
+            .or_else(|| specific_wait_reason_label(family, runtimes, &reason))
+            .unwrap_or_else(|| reason_label(&reason));
         projections.insert(
             root_id.clone(),
             NavigatorProjection {
@@ -1156,6 +1157,68 @@ fn question_reason_label(
             .filter(|question| &question.id == attention_id)
             .map(|question| question.text.clone())
     })
+}
+
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Prefer the engine's concrete wait/block sentence over a coarse Navigator
+/// wait bucket label so Navigator rows and review popovers agree with kanban
+/// cards (for example `"Waiting for a review reservation (review pool full)"`
+/// or `"Waiting for isse#259 to merge (dependency)"`).
+fn specific_wait_reason_label(
+    family: &FamilyCards<'_>,
+    runtimes: &HashMap<&str, &TaskRuntime>,
+    reason: &boss_protocol::NavigatorReason,
+) -> Option<String> {
+    let boss_protocol::NavigatorReason::Waiting { wait } = reason else {
+        return None;
+    };
+    let root_rt = runtimes.get(family.root.id.as_str()).copied();
+    match wait {
+        boss_protocol::NavigatorWait::ReviewQueued => {
+            if let Some(rt) = root_rt
+                && rt.dispatch_wait_reason.as_deref() == Some(DISPATCH_WAIT_REASON_REVIEW_RESERVATION)
+                && let Some(label) = rt
+                    .dispatch_wait_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return Some(capitalize_first(label));
+            }
+            None
+        }
+        boss_protocol::NavigatorWait::WaitingDependency => {
+            if let Some(summary) = family.root.blocked_status_summary.as_ref() {
+                return Some(summary.summary.clone());
+            }
+            if let Some(summary) = family.root.in_progress_revision_status.as_ref() {
+                return Some(summary.summary.clone());
+            }
+            if let Some(label) = root_rt
+                .and_then(|rt| rt.dispatch_wait_label.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(capitalize_first(label));
+            }
+            None
+        }
+        boss_protocol::NavigatorWait::Quota
+        | boss_protocol::NavigatorWait::FocusHeld
+        | boss_protocol::NavigatorWait::ChainHold => root_rt
+            .and_then(|rt| rt.dispatch_wait_label.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(capitalize_first),
+        _ => None,
+    }
 }
 
 fn reason_label(reason: &boss_protocol::NavigatorReason) -> String {

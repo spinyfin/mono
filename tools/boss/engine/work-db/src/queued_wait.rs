@@ -612,20 +612,7 @@ fn blocker_is_live(conn: &Connection, work_item_id: &str) -> Result<bool> {
 }
 
 fn blocker_for(conn: &Connection, id: &str) -> Result<Option<DispatchWaitBlocker>> {
-    if let Some(task) = query_task(conn, id)? {
-        return Ok(Some(DispatchWaitBlocker {
-            work_item_id: task.id,
-            product_id: task.product_id,
-            short_id: task.short_id,
-            kind: "task".into(),
-        }));
-    }
-    Ok(query_project(conn, id)?.map(|project| DispatchWaitBlocker {
-        work_item_id: project.id,
-        product_id: project.product_id,
-        short_id: project.short_id,
-        kind: "project".into(),
-    }))
+    super::status_reason::dispatch_blocker_for(conn, id)
 }
 
 /// Persisted dispatch hold, read together from the execution row.

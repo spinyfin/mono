@@ -327,4 +327,172 @@ enum BossCardStatusCapture {
             }
         }
     }
+
+    static func startWaitReasons(path: String) {
+        guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+
+        // 1. Dependency-blocked revision (isse#260 waiting on isse#259 in review).
+        var depTask = WorkTask(
+            id: "wr-1", productID: "fixture", projectID: "project", kind: "chore",
+            name: "Rebase PR onto main", description: "", status: "in_review",
+            priority: "medium", ordinal: 1,
+            prURL: "https://github.com/brianduff/isse/pull/260",
+            deletedAt: nil, createdAt: "2026-12-04T12:00:00Z", updatedAt: "2026-12-04T12:00:00Z"
+        )
+        depTask.shortID = 260
+        depTask.ciRequiredState = "success"
+        depTask.prMergeableState = "conflicting"
+        depTask.aiReviewState = "reviewed_all_clear"
+        depTask.hasInProgressRevision = true
+        depTask.inRevisionBlockedOnly = true
+        depTask.inProgressRevisionStatus = StatusReasonSummary(
+            tone: "pending",
+            summary: "Waiting for isse#259 to merge (dependency)",
+            detail: "Add parser support — isse#259 (in review)",
+            blockers: [
+                WaitBlockerRef(
+                    workItemID: "task_dep_259",
+                    productID: "fixture",
+                    shortID: 259,
+                    title: "Add parser support",
+                    status: "in_review",
+                    prURL: "https://github.com/brianduff/isse/pull/259",
+                    prLabel: "isse#259",
+                    stateLabel: "in review"
+                ),
+            ]
+        )
+        let depSnap = WorkCardSnapshot.build(
+            task: depTask,
+            context: WorkCardSnapshotContext(column: .review, projectName: "Isse", showsTerminalButton: true)
+        )
+        let depRevStatus = depSnap.statuses.first { $0.id == .revision }!
+
+        // 2. PR waiting for a review reservation (review pool full).
+        var resTask = WorkTask(
+            id: "wr-2", productID: "fixture", projectID: "project", kind: "chore",
+            name: "Emit metrics for review admission", description: "", status: "in_review",
+            priority: "medium", ordinal: 2,
+            prURL: "https://github.com/spinyfin/mono/pull/4301",
+            deletedAt: nil, createdAt: "2026-12-04T12:00:00Z", updatedAt: "2026-12-04T12:00:00Z"
+        )
+        resTask.shortID = 4301
+        resTask.ciRequiredState = "success"
+        resTask.prMergeableState = "mergeable"
+        resTask.aiReviewState = "not_reviewed"
+        resTask.reviewRequiredState = "unknown"
+        let resRuntime = WorkTaskRuntime(
+            workItemID: resTask.id,
+            executionStatus: "waiting_review",
+            runStatus: nil,
+            executionID: "exec_res",
+            dispatchRetryAt: nil,
+            dispatchWaitReason: "review_reservation",
+            dispatchWaitSince: nil,
+            dispatchWaitLabel: "waiting for a review reservation (review pool full)"
+        )
+        let resLive = WorkCardLiveStatus.resolve(task: resTask, column: .review, runtime: resRuntime, liveState: nil)
+        let resSnap = WorkCardSnapshot.build(
+            task: resTask,
+            context: WorkCardSnapshotContext(
+                column: .review, projectName: "Boss", runtime: resRuntime, liveStatus: resLive, showsTerminalButton: true
+            )
+        )
+        let resReviewStatus = resSnap.statuses.first { $0.id == .aiReview }!
+        let resMergeStatus = resSnap.statuses.first { $0.id == .merge }!
+
+        // 3. Blocked revision with genuinely unknown reason.
+        var unkTask = WorkTask(
+            id: "wr-3", productID: "fixture", projectID: "project", kind: "chore",
+            name: "Unclassified blocked revision", description: "", status: "in_review",
+            priority: "medium", ordinal: 3,
+            prURL: "https://github.com/spinyfin/mono/pull/4302",
+            deletedAt: nil, createdAt: "2026-12-04T12:00:00Z", updatedAt: "2026-12-04T12:00:00Z"
+        )
+        unkTask.shortID = 4302
+        unkTask.ciRequiredState = "success"
+        unkTask.prMergeableState = "mergeable"
+        unkTask.aiReviewState = "reviewed_all_clear"
+        unkTask.hasInProgressRevision = true
+        unkTask.inRevisionBlockedOnly = true
+        unkTask.inProgressRevisionStatus = StatusReasonSummary(
+            tone: "pending",
+            summary: "blocked — reason unknown",
+            reasonUnknown: true
+        )
+        let unkSnap = WorkCardSnapshot.build(
+            task: unkTask,
+            context: WorkCardSnapshotContext(column: .review, projectName: "Boss", showsTerminalButton: true)
+        )
+        let unkRevStatus = unkSnap.statuses.first { $0.id == .revision }!
+
+        func popoverBox(_ status: WorkCardStatus, onRevealRevision: (() -> Void)? = nil) -> some View {
+            WorkCardStatusPopoverContent(status: status, onRevealRevision: onRevealRevision)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                        )
+                )
+        }
+
+        let view = VStack(alignment: .leading, spacing: 20) {
+            Text("Specific wait & block reasons — cards and popovers").font(.title2.bold())
+
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("1. Dependency-blocked revision").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    WorkBoardCardView(snapshot: depSnap, onOpenTerminal: {})
+                        .frame(width: 310)
+                }
+                popoverBox(depRevStatus, onRevealRevision: {})
+                    .padding(.top, 20)
+            }
+
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("2. Review reservation wait (card + AI review & Merge popovers)")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    WorkBoardCardView(snapshot: resSnap, onOpenTerminal: {})
+                        .frame(width: 310)
+                }
+                popoverBox(resReviewStatus)
+                    .padding(.top, 20)
+                popoverBox(resMergeStatus)
+                    .padding(.top, 20)
+            }
+
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("3. Genuinely unknown block reason").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    WorkBoardCardView(snapshot: unkSnap, onOpenTerminal: {})
+                        .frame(width: 310)
+                }
+                popoverBox(unkRevStatus, onRevealRevision: {})
+                    .padding(.top, 20)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(24)
+        .frame(width: 1060, height: 760, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+        let captureWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1060, height: 760),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        captureWindow.contentView = NSHostingView(rootView: view)
+        window = captureWindow
+        DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
+            do {
+                try BossWindowCapture.captureWindow(captureWindow, to: path)
+                NSApp.terminate(nil)
+            } catch {
+                fputs("Wait reasons capture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    }
 }
