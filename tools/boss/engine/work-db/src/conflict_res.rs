@@ -209,6 +209,9 @@ impl WorkDb {
         // created for a transient reason (`revision_create_transient`): no fix was attempted, and
         // counting infrastructure retries would exhaust the budget before
         // the first real attempt.
+        let reset_watermark =
+            crate::conflict_resume::human_conflict_churn_reset_watermark_on(&tx, &input.work_item_id)?;
+        let (reset_created_at, reset_rowid) = reset_watermark.map_or((0, 0), |w| (w.created_at, w.rowid));
         let churn_tripped = if is_ci_merge_rebase {
             false
         } else {
@@ -216,6 +219,8 @@ impl WorkDb {
                 "SELECT COUNT(*) FROM conflict_resolutions
                   WHERE work_item_id = ?1
                     AND CAST(created_at AS INTEGER) >= ?2
+                    AND (CAST(created_at AS INTEGER) > ?6
+                         OR (CAST(created_at AS INTEGER) = ?6 AND rowid > ?7))
                     AND event_source NOT IN ('speculative_predicted', ?3)
                     AND status != 'deferred'
                     AND deferral_end_reason IS NULL
@@ -227,14 +232,31 @@ impl WorkDb {
                     cutoff_secs,
                     CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE,
                     CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION,
-                    crate::REVISION_CREATE_TRANSIENT_REASON
+                    crate::REVISION_CREATE_TRANSIENT_REASON,
+                    reset_created_at,
+                    reset_rowid,
                 ],
                 |row| row.get(0),
             )?;
-            recent_count >= CHURN_GUARD_THRESHOLD
+            let tripped = recent_count >= CHURN_GUARD_THRESHOLD;
+            if tripped {
+                tracing::warn!(
+                    work_item_id = %input.work_item_id,
+                    pr_url = %input.pr_url,
+                    attempt_id = %id,
+                    failure_reason = CHURN_GUARD_REASON,
+                    recent_attempts = recent_count,
+                    churn_guard_threshold = CHURN_GUARD_THRESHOLD,
+                    churn_guard_window_secs = CHURN_GUARD_WINDOW_SECS,
+                    human_resume_reset_created_at = reset_created_at,
+                    human_resume_reset_rowid = reset_rowid,
+                    "conflict_resolutions: pre-abandoning conflict attempt because repeated-attempt churn limit (churn_threshold_exceeded) was reached",
+                );
+            }
+            tripped
         };
         let (status, failure_reason, finished_at): (&str, Option<&str>, Option<&str>) = if churn_tripped {
-            ("abandoned", Some("churn_threshold_exceeded"), Some(now.as_str()))
+            ("abandoned", Some(CHURN_GUARD_REASON), Some(now.as_str()))
         } else {
             ("pending", None, None)
         };
@@ -299,7 +321,7 @@ impl WorkDb {
             crate::merge_conflict_merging::stop(
                 &tx,
                 &input.work_item_id,
-                "Conflict resolution stopped after repeated attempts",
+                crate::merge_conflict_merging::CHURN_STOPPED_REASON,
             )?;
         } else {
             let merging: bool = tx
@@ -621,7 +643,7 @@ impl WorkDb {
                 crate::merge_conflict_merging::stop(
                     &tx,
                     &attempt.work_item_id,
-                    "Conflict resolution needs a revision",
+                    crate::merge_conflict_merging::HANDED_OFF_TO_REVISION_REASON,
                 )?;
             }
         }
@@ -845,6 +867,22 @@ impl WorkDb {
             "conflict_resolutions",
             CREATED_VIA_MERGE_CONFLICT_PREFIX,
             "",
+            work_item_id,
+        )
+    }
+
+    /// Open `merge-conflict:` revisions of `work_item_id` whose spawning
+    /// `conflict_resolutions` attempt was already superseded (`abandoned` with
+    /// `superseded_stale_head` or `superseded_by_newer_attempt`). Used on
+    /// conflicting-PR sweeps to catch revisions whose worker was still draining
+    /// when `close_superseded_moot_revision` first ran.
+    pub fn open_superseded_conflict_revisions(&self, work_item_id: &str) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        open_revisions_of_ended_attempts(
+            &conn,
+            "conflict_resolutions",
+            CREATED_VIA_MERGE_CONFLICT_PREFIX,
+            "AND a.status = 'abandoned' AND a.failure_reason IN ('superseded_stale_head', 'superseded_by_newer_attempt')",
             work_item_id,
         )
     }
@@ -1886,14 +1924,14 @@ pub(crate) fn mark_conflict_resolution_succeeded_at_rung_in_tx(
 /// evaluated on an already-open connection so a caller holding an IMMEDIATE
 /// transaction sees a consistent snapshot.
 fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id: &str) -> Result<bool> {
-    let row: Option<(String, String)> = conn
+    let row: Option<(String, Option<String>, String)> = conn
         .query_row(
-            "SELECT status, created_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+            "SELECT status, blocked_reason, created_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
             params![revision_task_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some((status, created_at)) = row else {
+    let Some((status, blocked_reason, created_at)) = row else {
         return Ok(false);
     };
     let (started, queued, any): (bool, bool, bool) = conn.query_row(
@@ -1911,13 +1949,13 @@ fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id
     if started {
         return Ok(true);
     }
-    // A revision parked on the architectural-mismatch question is waiting
-    // for the repo owner, not dead: it stays the attempt's fix vehicle so
-    // the poller neither supersedes it nor mints a competitor. Dismissing
-    // that question keeps the same hold — the owner closed it without
-    // answering, and only an explicit start resumes the revision.
+    // A revision parked on the architectural-mismatch question or an open
+    // operator question is waiting for the repo owner, not dead; and a revision
+    // gated behind a prerequisite (`blocked: dependency`) with a queued/waiting
+    // execution is likewise queued to run once its prerequisite clears.
     if status == "blocked"
-        && (super::conflict_mismatch::conflict_revision_awaits_mismatch_answer(conn, revision_task_id)?
+        && ((blocked_reason.as_deref() == Some("dependency") && queued)
+            || super::conflict_mismatch::conflict_revision_awaits_mismatch_answer(conn, revision_task_id)?
             || conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')
                      OR EXISTS(SELECT 1 FROM operator_question_links WHERE work_item_id = ?1 AND status = 'open')",
