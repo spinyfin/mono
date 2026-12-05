@@ -142,6 +142,10 @@ pub(crate) struct TierState {
     /// by dispatch focus. Set by the loop before each pass. `None` singles
     /// out no product, so every product is active.
     pub(crate) active_products: Option<HashSet<String>>,
+    /// Unix epoch used to decide whether a PR is dormant. Tests pin this so a
+    /// fixture `updatedAt` cannot age out against the wall clock. `None` reads
+    /// [`boss_engine_utils::epoch_time::now_epoch_secs`] at plan time.
+    pub(crate) epoch_now: Option<i64>,
 }
 
 /// Why a PR is in the tier it is in. Counted into the per-pass log line so a
@@ -399,7 +403,9 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
             &inputs,
             &tiering.memory,
             now,
-            boss_engine_utils::epoch_time::now_epoch_secs(),
+            tiering
+                .epoch_now
+                .unwrap_or_else(boss_engine_utils::epoch_time::now_epoch_secs),
         )
     };
     let sequences = crate::pass::allocate_source_observation_sequences(work_db, &plan.full);
