@@ -69,14 +69,16 @@ pub(crate) async fn stop_live_review_guides(
     }
 }
 
-/// Serialize probe-and-apply for the same PR across the scheduled sweep and
-/// an on-demand click refresh so an older in-flight observation cannot
-/// overwrite a newer one.
-static PR_APPLY_LOCKS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
-> = std::sync::OnceLock::new();
+type PrObservationKey = (std::path::PathBuf, String);
+type PrApplyLock = std::sync::Arc<tokio::sync::Mutex<()>>;
 
-async fn with_pr_apply_locks<R, Fut>(urls: &[String], fut: Fut) -> R
+/// Serialize adaptive/click probe-and-apply and periodic snapshot application.
+/// Scope locks to the database as well as the PR so isolated engines and test
+/// fixtures do not contend for unrelated state.
+static PR_APPLY_LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PrObservationKey, PrApplyLock>>> =
+    std::sync::OnceLock::new();
+
+async fn with_pr_apply_locks<R, Fut>(work_db: &WorkDb, urls: &[String], fut: Fut) -> R
 where
     Fut: std::future::Future<Output = R>,
 {
@@ -92,7 +94,7 @@ where
                 .expect("pr apply locks poisoned");
             keys.iter()
                 .map(|key| {
-                    map.entry(key.clone())
+                    map.entry((work_db.path().to_owned(), key.clone()))
                         .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
                         .clone()
                 })
@@ -105,6 +107,28 @@ where
     let result = fut.await;
     drop(held);
     result
+}
+
+// Sequences are allocated before probing. Keep the newest applied sequence
+// in memory, under the same per-PR apply lock as click and adaptive refreshes.
+static PR_APPLIED_OBSERVATIONS: std::sync::Mutex<Option<std::collections::HashMap<PrObservationKey, i64>>> =
+    std::sync::Mutex::new(None);
+
+fn accept_observation(work_db: &WorkDb, pr_url: &str, sequences: &HashMap<String, i64>) -> bool {
+    let Some(sequence) = sequences.get(pr_url) else {
+        // Without an ordering token a full sweep cannot establish freshness.
+        return false;
+    };
+    let mut observations = PR_APPLIED_OBSERVATIONS.lock().expect("PR observations poisoned");
+    let latest = observations
+        .get_or_insert_with(Default::default)
+        .entry((work_db.path().to_owned(), pr_url.to_owned()))
+        .or_default();
+    if *sequence < *latest {
+        return false;
+    }
+    *latest = *sequence;
+    true
 }
 
 /// The engine services one sweep step may call. Each is absent when the sweep
@@ -198,6 +222,7 @@ pub async fn reconcile_batch(
     pr_urls: &[String],
 ) -> (SweepOutcome, Vec<PollObservation>) {
     with_pr_apply_locks(
+        work_db,
         pr_urls,
         Box::pin(reconcile_batch_unlocked(
             work_db,
@@ -265,6 +290,11 @@ async fn reconcile_batch_unlocked(
     }
     let source_observation_sequences = allocate_source_observation_sequences(work_db, &probe_urls);
     let probe_results = probe.probe_batch(&probe_urls).await;
+    for (url, result) in &probe_results {
+        if result.is_ok() {
+            accept_observation(work_db, url, &source_observation_sequences);
+        }
+    }
 
     let mut seen = std::collections::HashSet::new();
     for candidate in in_review
@@ -399,6 +429,7 @@ pub async fn reconcile_pr_on_demand(
         match tokio::time::timeout(
             crate::RECONCILE_ONE_TIMEOUT,
             with_pr_apply_locks(
+                work_db,
                 std::slice::from_ref(&candidate.pr_url),
                 Box::pin(reconcile_pr_on_demand_inner(work_db, probe, publisher, candidate)),
             ),
@@ -428,6 +459,7 @@ async fn reconcile_pr_on_demand_inner(
         Some(Ok(_)) => {}
     }
 
+    accept_observation(work_db, &candidate.pr_url, &source_observation_sequences);
     let wanted = std::collections::HashSet::from([candidate.pr_url.as_str()]);
     let lists = load_reconcile_lists(work_db, &wanted);
     let [in_review, blocked_conflict, blocked_ci, blocked_other] = &lists.merge;
@@ -1058,6 +1090,36 @@ pub(crate) async fn sweep_one(
     candidate: &PendingMergeCheck,
     outcome: &mut SweepOutcome,
 ) {
+    if publication.1 == "full_sweep" {
+        with_pr_apply_locks(work_db, std::slice::from_ref(&candidate.pr_url), async {
+            let terminal = matches!(probe_results.get(&candidate.pr_url), Some(Ok(probe)) if !matches!(probe.state, PrLifecycleState::Open(_)));
+            if terminal || accept_observation(work_db, &candidate.pr_url, source_observation_sequences) {
+                sweep_one_inner(work_db, probe_results, source_observation_sequences, publication, handlers, candidate, outcome).await;
+            }
+        }).await;
+    } else {
+        sweep_one_inner(
+            work_db,
+            probe_results,
+            source_observation_sequences,
+            publication,
+            handlers,
+            candidate,
+            outcome,
+        )
+        .await;
+    }
+}
+
+async fn sweep_one_inner(
+    work_db: &WorkDb,
+    probe_results: &HashMap<String, std::result::Result<PrLifecycleProbe, String>>,
+    source_observation_sequences: &HashMap<String, i64>,
+    publication: (&dyn ExecutionPublisher, &'static str),
+    handlers: SweepHandlers<'_>,
+    candidate: &PendingMergeCheck,
+    outcome: &mut SweepOutcome,
+) {
     let (publisher, caller) = publication;
     let SweepHandlers {
         cube_client,
@@ -1526,113 +1588,6 @@ pub(crate) async fn sweep_one(
         .await
         {
             outcome.ci_flagged += 1;
-        }
-    }
-}
-
-/// Reap an active GitHub merge-queue remediation once the PR head advances
-/// beyond the head captured by the ordered dequeue timeline. This is
-/// deliberately independent of the current CI rollup: PR-head checks are a
-/// different surface and are normally green throughout a queue-side failure.
-///
-/// Do not compare the synthetic queue commit to the PR head through Git
-/// ancestry. GitHub's squash-mode queue commit has only the base commit as
-/// its parent, so the compare API reports `diverged` even when that exact PR
-/// head produced the failing merged result.
-///
-/// Returns the still-active merge-queue remediation after the reaper runs
-/// (or `None` when none was active / the reaper retired it), so
-/// [`update_pr_poll_state`] can reuse the row without a second sqlite
-/// connection on the same sweep pass.
-async fn reap_superseded_merge_queue_attempt(
-    work_db: &WorkDb,
-    publisher: &dyn ExecutionPublisher,
-    candidate: &PendingMergeCheck,
-    probe_result: &PrLifecycleProbe,
-) -> Option<CiRemediation> {
-    let active = match work_db.active_ci_remediation_for_work_item(&candidate.work_item_id) {
-        Ok(Some(active)) if active.failure_kind.as_deref() == Some("merge_queue_rebounce") => active,
-        Ok(_) => return None,
-        Err(err) => {
-            tracing::warn!(
-                work_item_id = %candidate.work_item_id,
-                ?err,
-                "merge poller: failed to inspect active merge-queue remediation",
-            );
-            return None;
-        }
-    };
-    let Some(current_head_sha) = probe_result.head_ref_oid.as_deref() else {
-        ci_watch::record_declined_evaluation(candidate, &active, None, "merge_queue_reaper_missing_current_head");
-        return Some(active);
-    };
-    // Rows created before the queue detector began storing the PR head used
-    // the synthetic commit as both fields. There is no reliable way to
-    // reconstruct the tested PR head from such a squash commit. Fail closed
-    // while a linked revision is still live (do not re-mint mid-fix). A
-    // concluded linked revision is the only safe escape: a never-linked or
-    // unreadable row remains pinned and is retried on the next sweep.
-    if active.before_commit_sha.as_deref() == Some(active.head_sha_at_trigger.as_str()) {
-        if legacy_merge_queue_attempt_may_retire(work_db, &active) {
-            let retired = ci_watch::retire_superseded_merge_queue_attempt(
-                work_db,
-                publisher,
-                candidate,
-                &active,
-                ci_watch::MergeQueueAttemptRetirementReason::LegacyTriggerRevisionConcluded,
-            )
-            .await;
-            return if retired { None } else { Some(active) };
-        }
-        ci_watch::record_declined_evaluation(
-            candidate,
-            &active,
-            Some(current_head_sha),
-            "merge_queue_reaper_legacy_trigger_has_no_pr_head",
-        );
-        return Some(active);
-    }
-    if crate::work::merge_queue_rebounce_pr_head(&active.head_sha_at_trigger) == current_head_sha {
-        ci_watch::record_declined_evaluation(
-            candidate,
-            &active,
-            Some(current_head_sha),
-            "merge_queue_trigger_head_unchanged",
-        );
-        return Some(active);
-    }
-    let retired = ci_watch::retire_superseded_merge_queue_attempt(
-        work_db,
-        publisher,
-        candidate,
-        &active,
-        ci_watch::MergeQueueAttemptRetirementReason::PrHeadAdvanced { current_head_sha },
-    )
-    .await;
-    if retired { None } else { Some(active) }
-}
-
-/// Whether a pre-head-key merge-queue remediation may leave the fail-closed
-/// legacy branch once its linked fix revision concludes. Keeps a missing,
-/// unreadable, or still-live revision fail-closed so a legacy queue failure
-/// cannot be cleared without evidence that its remediation ran.
-fn legacy_merge_queue_attempt_may_retire(work_db: &WorkDb, active: &CiRemediation) -> bool {
-    let Some(revision_id) = active.revision_task_id.as_deref() else {
-        return false;
-    };
-    match work_db.get_work_item(revision_id) {
-        Ok(WorkItem::Task(task) | WorkItem::Chore(task)) => matches!(
-            task.status,
-            crate::work::TaskStatus::InReview | crate::work::TaskStatus::Done | crate::work::TaskStatus::Archived
-        ),
-        Ok(_) => false,
-        Err(err) => {
-            tracing::warn!(
-                revision_task_id = revision_id,
-                ?err,
-                "merge poller: failed to read legacy merge-queue fix revision; retaining attempt",
-            );
-            false
         }
     }
 }

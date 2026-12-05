@@ -1428,3 +1428,17 @@ pub(crate) fn family_work_sql() -> String {
         family = review_family_cte("SELECT value FROM json_each(?1)", ReviewKey::Owner),
     )
 }
+
+#[cfg(test)]
+mod check_name_tests {
+    #[test]
+    fn pending_review_and_failed_trunk_are_not_outstanding_required_ci() {
+        let detail = serde_json::json!([
+            {"name": "Owner Approval", "state": "pending", "is_required": false},
+            {"name": "Trunk Merge Queue (main)", "state": "failed", "conclusion": "FAILURE", "is_required": false},
+            {"name": "build", "state": "pending", "is_required": true}
+        ])
+        .to_string();
+        assert_eq!(super::ci_check_names(Some(&detail)), vec!["build"]);
+    }
+}

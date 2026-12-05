@@ -384,7 +384,10 @@ fn leaf_to_pr_head_check(name: String, leaf: &serde_json::Value) -> boss_observa
 /// bookkeeping check stay in this list so the card popover can name them;
 /// [`classify_ci_full`] still excludes Trunk from the required-failure set
 /// and the parser still partitions review-signal leaves onto the review axis.
-pub(crate) fn head_checks_from_leaves(leaves: &[serde_json::Value]) -> Vec<boss_observation_contracts::PrHeadCheck> {
+pub(crate) fn head_checks_from_leaves(
+    leaves: &[serde_json::Value],
+    review_signal_names: &[&str],
+) -> Vec<boss_observation_contracts::PrHeadCheck> {
     use std::collections::BTreeMap;
     let mut by_name: BTreeMap<String, &serde_json::Value> = BTreeMap::new();
     for leaf in leaves {
@@ -397,7 +400,13 @@ pub(crate) fn head_checks_from_leaves(leaves: &[serde_json::Value]) -> Vec<boss_
     }
     by_name
         .into_iter()
-        .map(|(name, leaf)| leaf_to_pr_head_check(name, leaf))
+        .map(|(name, leaf)| {
+            let display_only =
+                name.starts_with(TRUNK_QUEUE_CHECK_NAME_PREFIX) || leaf_matches_check_name(leaf, review_signal_names);
+            let mut check = leaf_to_pr_head_check(name, leaf);
+            check.is_required &= !display_only;
+            check
+        })
         .collect()
 }
 
