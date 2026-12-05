@@ -255,6 +255,87 @@ struct WorkCardStatus: Equatable, Identifiable {
         return ResolvedReview(status: result, hasSignal: hasSignal)
     }
 
+    private struct RequestedMergeReadiness {
+        let summary: String
+        var detail: String? = nil
+        var iconDescription: String? = nil
+        var tone: Tone = .progress
+    }
+
+    private static func reviewStartHoldLabel(task: WorkTask, context: WorkCardSnapshotContext) -> String? {
+        guard task.aiReviewState != "reviewing", !task.aiReviewing else { return nil }
+        guard let reason = context.runtime?.dispatchWaitReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !reason.isEmpty,
+              !["review_batch", "review_complete", "awaiting_merge", "conflict_deferred",
+                "human_review", "revision_pending", "unclassified"].contains(reason),
+              let label = context.runtime?.dispatchWaitLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !label.isEmpty
+        else { return nil }
+        return label
+    }
+
+    private static func isWaitingForCurrentHeadAIReview(_ task: WorkTask) -> Bool {
+        switch task.aiReviewState {
+        case "reviewing", "review_queued", "stale":
+            return true
+        case "not_reviewed":
+            return !(!task.hasInProgressRevision && task.aiReviewBadge?.label == "Findings addressed")
+        case nil:
+            if task.aiReviewing || task.reviewBlockedCategory == "review_readmission_pending" {
+                return true
+            }
+            let lastReviewed = task.lastReviewedSha?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return !lastReviewed.isEmpty
+        default:
+            return false
+        }
+    }
+
+    private static func requestedMergeReadiness(task: WorkTask, context: WorkCardSnapshotContext) -> RequestedMergeReadiness {
+        let ciFailed = task.mergeBlockingState?.kind == MergeBlockingKind.queueRejectedCi
+            || task.ciRequiredState == "fail"
+            || task.blockedReason == "ci_failure"
+            || task.blockedReason == "ci_failure_exhausted"
+        if ciFailed {
+            let exhausted = context.ciFailureBadge?.state == .exhausted || task.blockedReason == "ci_failure_exhausted"
+                || ["ci_transient_exhausted", "ci_fix_exhausted"].contains(task.reviewBlockedCategory ?? "")
+            let repairEnded = ["failed", "abandoned"].contains(context.ciRepairStatus ?? "")
+            let repairing = !exhausted && (task.hasInProgressCiFixRevision || (!repairEnded && (
+                context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
+                || ["ci_transient_retrying", "ci_fix_revision_live"].contains(task.reviewBlockedCategory ?? "")
+            )))
+            return RequestedMergeReadiness(
+                summary: repairing ? "Merge: waiting for CI repair" : "Merge: waiting for failing checks"
+            )
+        }
+        if task.hasInProgressRevision {
+            return RequestedMergeReadiness(
+                summary: task.inRevisionBlockedOnly ? "Merge: waiting for blocked revision" : "Merge: waiting for revision"
+            )
+        }
+        if ["review_gave_up", "review_unreviewed_after_reap"].contains(task.reviewBlockedCategory ?? "") {
+            return RequestedMergeReadiness(summary: "Merge: AI review failed; needs attention")
+        }
+        if task.aiReviewState == "reviewed_with_findings" {
+            return RequestedMergeReadiness(summary: "Merge: waiting for review findings")
+        }
+        if isWaitingForCurrentHeadAIReview(task) {
+            let summary = "Merge: waiting for AI review of the current head"
+            if let hold = reviewStartHoldLabel(task: task, context: context) {
+                return RequestedMergeReadiness(
+                    summary: summary,
+                    detail: "Review not started: \(hold)",
+                    iconDescription: "\(summary) — \(hold)"
+                )
+            }
+            return RequestedMergeReadiness(summary: summary)
+        }
+        if task.ciRequiredState == "in_progress" {
+            return RequestedMergeReadiness(summary: "Merge: waiting for required checks")
+        }
+        return RequestedMergeReadiness(summary: "Merge: requested, waiting for readiness")
+    }
+
     private static func merge(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?, aiReview: ResolvedReview) -> Self {
         let symbol = "arrow.triangle.branch"
         let queue = MergeQueueDetail.parse(task.mergeQueueDetail)
@@ -264,6 +345,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         var presentsEndedIntentReason = false
         var presentsQueueState = false
         var presentsBlockingStatusLine = false
+        var readinessDetail: String? = nil
         var result = Self(id: .merge, tone: .neutral, symbol: symbol, summary: "Merge: not requested", link: pr)
         guard let pr else {
             result.summary = "Merge: no pull request"
@@ -297,11 +379,16 @@ struct WorkCardStatus: Equatable, Identifiable {
                           summary: "Merge: in queue" + position + waiting, position: queue?.position)
             presentsQueueState = queueStateLabel != nil
         } else if (task.mergeQueueState == "auto_merge_enabled" || task.mergeIntent?.isActive == true) && queue?.isTrunkTerminal != true {
-            result = Self(id: .merge, tone: .progress, symbol: symbol, summary: "Merge: requested, waiting for readiness")
+            let readiness = requestedMergeReadiness(task: task, context: context)
+            result = Self(id: .merge, tone: readiness.tone, symbol: symbol,
+                          summary: readiness.summary, iconDescription: readiness.iconDescription)
+            readinessDetail = readiness.detail
         }
         if task.reviewRequiredState == "changes_requested" && result.tone != .good && result.tone != .attention {
             result.tone = task.hasInProgressRevision ? .pending : .attention
             result.summary = task.hasInProgressRevision ? "Merge: requested changes being revised" : "Merge: reviewer requested changes"
+            result.iconDescription = nil
+            readinessDetail = nil
             presentsQueueState = false
             presentsBlockingStatusLine = false
         }
@@ -332,6 +419,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             blockDetail,
             queue?.statusLabel,
             presentsQueueState ? nil : queueStateLabel,
+            readinessDetail,
             intentDetail,
         ].compactMap { $0 }.filter { !$0.isEmpty })
         if let enqueuedAt = queue?.enqueuedAt {

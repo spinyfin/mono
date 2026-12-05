@@ -211,6 +211,27 @@ enum BossCardStatusCapture {
         var unknown = baseTask(id: "mp-4", name: "No review signal reported", number: 4218)
         unknown.aiReviewState = nil
 
+        // 5. Conflict cleared automatically, head advanced, standing merge waits on AI review reservation (#4261 shape).
+        var waitingReview = baseTask(id: "mp-5", name: "Conflict cleared; waiting for AI review", number: 4261)
+        waitingReview.aiReviewState = "not_reviewed"
+        waitingReview.lastReviewedSha = "fe5836f000000"
+        waitingReview.aiReviewBadge = AIReviewBadgePresentation(
+            label: "Not reviewed: latest commit", systemImage: "clock",
+            tooltip: "Last reviewed fe5836f; current head 0873dc4 not reviewed"
+        )
+        waitingReview.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "d05ef9b000000")
+        let waitingRuntime = WorkTaskRuntime(
+            workItemID: waitingReview.id, executionStatus: nil, runStatus: nil, executionID: nil,
+            dispatchRetryAt: nil, dispatchWaitReason: "review_reservation", dispatchWaitSince: nil,
+            dispatchWaitLabel: "waiting for a review reservation"
+        )
+        let waitingContext = WorkCardSnapshotContext(
+            column: .review, projectName: "Boss", runtime: waitingRuntime,
+            liveStatus: "Waiting — waiting for a review reservation",
+            showsConflictClearedBadge: true,
+            showsTerminalButton: true, showsMergeWhenReady: true
+        )
+
         let defaultContext = WorkCardSnapshotContext(
             column: .review, projectName: "Boss", showsTerminalButton: true, showsMergeWhenReady: true
         )
@@ -219,6 +240,7 @@ enum BossCardStatusCapture {
             ("2. Clean review on current head", WorkCardSnapshot.build(task: clean, context: defaultContext)),
             ("3. Stale review (older head)", WorkCardSnapshot.build(task: stale, context: defaultContext)),
             ("4. No review signal (unknown)", WorkCardSnapshot.build(task: unknown, context: defaultContext)),
+            ("5. Conflict cleared; waiting for AI review reservation", WorkCardSnapshot.build(task: waitingReview, context: waitingContext)),
         ]
     }
 
@@ -251,10 +273,10 @@ enum BossCardStatusCapture {
             Spacer(minLength: 0)
         }
         .padding(24)
-        .frame(width: 760, height: 920, alignment: .topLeading)
+        .frame(width: 760, height: 1140, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 760, height: 920),
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 1140),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.contentView = NSHostingView(rootView: view)

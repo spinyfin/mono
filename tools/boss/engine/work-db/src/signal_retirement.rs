@@ -227,8 +227,15 @@ pub(crate) fn clear_resolved_signal_in_tx(
         // separately below.
         let transitioned = crate::blocking::clear_blocked_merge_conflict_in_tx(conn, item, pr, actor)?.is_some();
         // The conflict is gone, so the "Merge paused" explanation for it is too,
-        // whether the parent was blocked or already back in review.
-        let cleared = crate::merge_conflict_merging::clear_stopped_on_conflict_lift(conn, item)?;
+        // whether the parent was blocked or already back in review. If a
+        // standing merge request had placed the card in `resolving_conflicts`,
+        // release that phase back to the standing request now so no read sees
+        // conflict resolution still in progress after the conflict cleared.
+        let released = match crate::merge_intent::query_active(conn, item, pr)? {
+            Some(intent) => crate::merge_conflict_merging::release_to_standing_intent(conn, &intent)?,
+            None => false,
+        };
+        let cleared = crate::merge_conflict_merging::clear_stopped_on_conflict_lift(conn, item)? || released;
         (transitioned, cleared)
     };
     let retire_conflict = conflict.as_ref().is_some_and(|a| {

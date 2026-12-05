@@ -1246,18 +1246,18 @@ pub(crate) async fn sweep_one(
             caller,
         )
         .await;
-        if work_db
-            .merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)
-            .unwrap_or(false)
-        {
-            work_db.observe_merge_lifecycle(&candidate.work_item_id, "deferred", "waiting_for_conflict_resolution");
-        }
         if open.mergeability == OpenPrMergeability::Clean
             && !waiting_handed_off_conflict
             && let Some(host) = host
             && !parked
         {
             host.resume_merge_after_conflict(work_db, publisher, candidate).await;
+        }
+        if work_db
+            .merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap_or(false)
+        {
+            work_db.observe_merge_lifecycle(&candidate.work_item_id, "deferred", "waiting_for_conflict_resolution");
         }
         // Trunk merge-queue episodes Boss did not initiate. Runs for every
         // open PR regardless of which mergeability arm above fired: a
