@@ -306,16 +306,32 @@ impl ProbeDepth {
 ///   therefore the harmless direction: the only casualty is an author whose
 ///   sole review is older than the 10 most recent, on a PR busy enough to
 ///   have more than 10 (1 of 60 sampled).
-/// - `contexts(first: 30)` — the CI rollup on the head commit, and
-///   deliberately **not** trimmed further even though the sampled PRs all
-///   carry 3. This connection is the only one whose truncation is not
-///   cosmetic: a dropped failing context reads as a *green* rollup, which
-///   would move a task to Review on a red PR. The asymmetry (a wasted node
-///   budget versus a false green) is worth ~20 nodes.
+/// - `contexts(first: 30)` — the first page of the CI rollup on the head
+///   commit, with `pageInfo` so a follow-up query can fetch the rest. The
+///   first page is deliberately **not** trimmed further even though the
+///   sampled PRs all carry 3: a dropped failing context reads as a *green*
+///   rollup, which would move a task to Review on a red PR. The asymmetry
+///   (a wasted node budget versus a false green) is worth ~20 nodes. Heads
+///   with more than 30 contexts are completed by [`fetch_remaining_context_pages`].
 ///
 /// Together these cut a typical probe from ~300 requested nodes to ~51 —
 /// roughly a 6x GraphQL-cost reduction with no behavioural loss for any
 /// realistically-shaped PR.
+macro_rules! rollup_context_node_fields {
+    () => {
+        concat!(
+            "__typename isRequired ",
+            // `completedAt` is requested for one reader only: it is the episode
+            // discriminator `trunk_queue_adopt` keys adoption on (a head sha is not
+            // one — a PR can be queued twice on an unchanged head) and the only
+            // datum that says how old an eviction is. It is a scalar on a node
+            // already being fetched, so it costs no extra GraphQL nodes.
+            "... on CheckRun { name status conclusion detailsUrl startedAt completedAt } ",
+            "... on StatusContext { context state targetUrl createdAt }"
+        )
+    };
+}
+
 pub(crate) const PR_PROBE_FIELDS: &str = concat!(
     "repository { defaultBranchRef { name } } ",
     "baseRef { target { oid } } ",
@@ -325,15 +341,16 @@ pub(crate) const PR_PROBE_FIELDS: &str = concat!(
     "mergeQueueEntry { state position enqueuedAt } ",
     "autoMergeRequest { enabledAt } ",
     "mergeCommit { oid } updatedAt ",
-    "commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 30) { nodes { ",
-    // `completedAt` is requested for one reader only: it is the episode
-    // discriminator `trunk_queue_adopt` keys adoption on (a head sha is not
-    // one — a PR can be queued twice on an unchanged head) and the only
-    // datum that says how old an eviction is. It is a scalar on a node
-    // already being fetched, so it costs no extra GraphQL nodes.
-    "__typename ... on CheckRun { name status conclusion detailsUrl startedAt completedAt } ",
-    "... on StatusContext { context state targetUrl createdAt } } } } } } }",
+    "commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 30) { ",
+    "pageInfo { hasNextPage endCursor } nodes { ",
+    rollup_context_node_fields!(),
+    " } } } } } }",
 );
+
+/// Extra rollup pages after the first 30. GitHub caps a connection page at
+/// 100; a handful of extra pages covers any realistic check set.
+const ROLLUP_CONTEXT_PAGE_SIZE: u32 = 100;
+const ROLLUP_CONTEXT_MAX_EXTRA_PAGES: u32 = 5;
 
 /// Selection set for a [`ProbeDepth::Shallow`] probe: what the merge and
 /// close transitions read, and nothing a still-open PR's upkeep would need.
@@ -683,6 +700,12 @@ impl CommandMergeProbe {
         };
 
         let nodes: HashMap<_, _> = walk_batch_response(&body, &alias_map).into_iter().collect();
+        let extra_contexts = if depth == ProbeDepth::Full {
+            self.fetch_remaining_context_pages(deadline, &parsed, &nodes, &untrusted)
+                .await
+        } else {
+            HashMap::new()
+        };
         let mut pending = HashMap::new();
         for url in &order {
             let pr_node = nodes.get(url).copied().flatten();
@@ -706,7 +729,10 @@ impl CommandMergeProbe {
                 );
                 continue;
             };
-            let flat = flatten_batched_pr_node(pr_node);
+            let mut flat = flatten_batched_pr_node(pr_node);
+            if let Some(extra) = extra_contexts.get(url) {
+                append_flat_rollup_nodes(&mut flat, extra.clone());
+            }
             if depth == ProbeDepth::Full && combined_status_path(&flat, url).is_some() {
                 pending.insert(url.clone(), Some(flat.to_string()));
                 continue;
@@ -743,6 +769,114 @@ impl CommandMergeProbe {
         }
         out
     }
+
+    /// Follow `pageInfo.hasNextPage` on each full-probe rollup until the
+    /// connection is exhausted or [`ROLLUP_CONTEXT_MAX_EXTRA_PAGES`] is hit.
+    async fn fetch_remaining_context_pages(
+        &self,
+        deadline: tokio::time::Instant,
+        parsed: &HashMap<String, (String, String, u64)>,
+        nodes: &HashMap<String, Option<&serde_json::Value>>,
+        untrusted: &std::collections::HashSet<String>,
+    ) -> HashMap<String, Vec<serde_json::Value>> {
+        let mut cursors: HashMap<String, String> = HashMap::new();
+        for (url, node) in nodes {
+            if untrusted.contains(url) {
+                continue;
+            }
+            let Some(node) = node else { continue };
+            if let Some(cursor) = rollup_context_end_cursor(node) {
+                cursors.insert(url.clone(), cursor);
+            }
+        }
+        let mut extra: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        for _ in 0..ROLLUP_CONTEXT_MAX_EXTRA_PAGES {
+            if cursors.is_empty() {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    remaining = cursors.len(),
+                    "merge poller: rollup context pagination hit the probe deadline; using pages already fetched"
+                );
+                break;
+            }
+            let order: Vec<String> = cursors.keys().cloned().collect();
+            let (query, alias_map) = build_context_page_query(&order, parsed, &cursors);
+            let output = match crate::probe_budget::bounded(
+                deadline,
+                self.output(&["api", "graphql", "-f", &format!("query={query}")]),
+            )
+            .await
+            {
+                Ok(Ok(o)) if !o.stdout.is_empty() => o,
+                Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+                    tracing::warn!(
+                        remaining = order.len(),
+                        "merge poller: rollup context page fetch failed; using pages already fetched"
+                    );
+                    break;
+                }
+            };
+            let body: serde_json::Value = match serde_json::from_slice(&output.stdout) {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(%err, "merge poller: invalid rollup context page response");
+                    break;
+                }
+            };
+            record_rate_limit(&body);
+            let page_nodes = walk_batch_response(&body, &alias_map);
+            let mut next = HashMap::new();
+            for (url, node) in page_nodes {
+                let Some(node) = node else { continue };
+                let contexts = &node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"];
+                if let Some(arr) = contexts["nodes"].as_array() {
+                    extra.entry(url.clone()).or_default().extend(arr.iter().cloned());
+                }
+                if let Some(cursor) = rollup_context_end_cursor(node) {
+                    next.insert(url, cursor);
+                }
+            }
+            cursors = next;
+        }
+        extra
+    }
+}
+
+fn build_context_page_query(
+    order: &[String],
+    parsed: &HashMap<String, (String, String, u64)>,
+    cursors: &HashMap<String, String>,
+) -> (String, BatchAliasMap) {
+    let mut by_repo: std::collections::BTreeMap<(String, String), Vec<&String>> = std::collections::BTreeMap::new();
+    for url in order {
+        let (owner, repo, _) = &parsed[url];
+        by_repo.entry((owner.clone(), repo.clone())).or_default().push(url);
+    }
+    let mut query = format!("{{ {}", boss_gh_telemetry::RATE_LIMIT_SELECTION);
+    let mut alias_map: BatchAliasMap = Vec::new();
+    for (repo_idx, ((owner, repo), urls)) in by_repo.iter().enumerate() {
+        let repo_alias = format!("repo{repo_idx}");
+        query.push_str(&format!(
+            " {repo_alias}: repository(owner: \"{owner}\", name: \"{repo}\") {{"
+        ));
+        let mut pr_aliases = Vec::with_capacity(urls.len());
+        for (pr_idx, url) in urls.iter().enumerate() {
+            let number = parsed[url.as_str()].2;
+            let cursor = cursors[url.as_str()].replace('\\', "\\\\").replace('"', "\\\"");
+            let pr_alias = format!("pr{pr_idx}");
+            query.push_str(&format!(
+                " {pr_alias}: pullRequest(number: {number}) {{ commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: {ROLLUP_CONTEXT_PAGE_SIZE}, after: \"{cursor}\") {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {} }} }} }} }} }} }} }}",
+                rollup_context_node_fields!()
+            ));
+            pr_aliases.push((pr_alias, (*url).clone()));
+        }
+        query.push_str(" }");
+        alias_map.push((repo_alias, pr_aliases));
+    }
+    query.push_str(" }");
+    (query, alias_map)
 }
 
 /// Which PRs of a batched probe response its `errors` array leaves
@@ -950,6 +1084,28 @@ pub(crate) fn flatten_batched_pr_node(node: &serde_json::Value) -> serde_json::V
         "mergeCommit": node["mergeCommit"],
         "updatedAt": node["updatedAt"],
     })
+}
+
+/// Cursor for the next rollup-context page, when GitHub reported one.
+pub(crate) fn rollup_context_end_cursor(pr_node: &serde_json::Value) -> Option<String> {
+    let contexts = &pr_node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"];
+    let has_next = contexts["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+    if !has_next {
+        return None;
+    }
+    contexts["pageInfo"]["endCursor"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn append_flat_rollup_nodes(flat: &mut serde_json::Value, extra: Vec<serde_json::Value>) {
+    if extra.is_empty() {
+        return;
+    }
+    if let Some(arr) = flat.get_mut("statusCheckRollup").and_then(|v| v.as_array_mut()) {
+        arr.extend(extra);
+    }
 }
 
 /// One cached `ETag` for a commit combined-status REST resource, plus the
@@ -1229,13 +1385,13 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
     // the partition is a no-op and the rollup is classified normally.
     let owner = owner_from_pr_url(url).unwrap_or("");
     let review_signal_names = review_signal_checks_for_owner(owner);
+    let pr_checks = head_checks_from_leaves(&rollup);
     let (review_signal_leaves, ci_leaves): (Vec<serde_json::Value>, Vec<serde_json::Value>) = rollup
         .into_iter()
         .partition(|leaf| leaf_matches_check_name(leaf, review_signal_names));
     let classified = classify_ci_full(&ci_leaves, combined_state);
     let ci = classified.status;
     let outstanding_required_checks = classified.outstanding_names;
-    let pr_checks = classified.checks;
     // Read from the same post-partition leaf set `classify_ci` sees, so the
     // two readers of the Trunk leaf can never disagree about which leaves
     // were in scope. (The partition above only ever moves per-org review
@@ -1327,4 +1483,81 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
         outstanding_required_checks,
         pr_checks,
     })
+}
+
+#[cfg(test)]
+mod head_check_display_tests {
+    use super::{append_flat_rollup_nodes, flatten_batched_pr_node, parse_probe_json, rollup_context_end_cursor};
+    use crate::tests::{check_run, json_doc};
+
+    #[test]
+    fn parse_probe_json_lists_review_signal_and_trunk_on_the_head() {
+        let rollup = serde_json::json!([
+            check_run("ci/build", "COMPLETED", "SUCCESS"),
+            check_run("Owner Approval", "IN_PROGRESS", ""),
+            check_run("Trunk Merge Queue (main)", "COMPLETED", "FAILURE"),
+        ]);
+        let body = json_doc("OPEN", "", "MERGEABLE", "CLEAN", ("base-1", "head-1"), &[], rollup);
+        let probe = parse_probe_json("https://github.com/linkedin-multiproduct/mono/pull/1", &body, None).unwrap();
+        let names: Vec<&str> = probe.pr_checks.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"ci/build"));
+        assert!(names.contains(&"Owner Approval"));
+        assert!(names.contains(&"Trunk Merge Queue (main)"));
+        match probe.state {
+            crate::PrLifecycleState::Open(open) => {
+                assert_eq!(open.ci, crate::OpenPrCiStatus::Clean);
+            }
+            other => panic!("expected Open, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_probe_json_lists_more_than_thirty_contexts() {
+        let rollup: Vec<serde_json::Value> = (0..31)
+            .map(|i| check_run(&format!("check-{i:02}"), "COMPLETED", "SUCCESS"))
+            .collect();
+        let body = json_doc(
+            "OPEN",
+            "",
+            "MERGEABLE",
+            "CLEAN",
+            ("base-1", "head-1"),
+            &[],
+            serde_json::Value::Array(rollup),
+        );
+        let probe = parse_probe_json("https://github.com/example/repo/pull/31", &body, None).unwrap();
+        assert_eq!(probe.pr_checks.len(), 31);
+    }
+
+    #[test]
+    fn remaining_context_pages_append_into_the_flat_rollup() {
+        let first: Vec<serde_json::Value> = (0..30)
+            .map(|i| check_run(&format!("check-{i:02}"), "COMPLETED", "SUCCESS"))
+            .collect();
+        let extra = vec![check_run("check-30", "COMPLETED", "SUCCESS")];
+        let node = serde_json::json!({
+            "state": "OPEN",
+            "mergedAt": "",
+            "closedAt": "",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "baseRefOid": "base-1",
+            "headRefOid": "head-1",
+            "labels": { "nodes": [] },
+            "reviews": { "nodes": [] },
+            "commits": { "nodes": [{ "commit": {
+                "oid": "head-1",
+                "statusCheckRollup": { "contexts": {
+                    "pageInfo": { "hasNextPage": true, "endCursor": "cursor30" },
+                    "nodes": first
+                }}
+            }}]}
+        });
+        assert_eq!(rollup_context_end_cursor(&node).as_deref(), Some("cursor30"));
+        let mut flat = flatten_batched_pr_node(&node);
+        append_flat_rollup_nodes(&mut flat, extra);
+        let probe = parse_probe_json("https://github.com/example/repo/pull/32", &flat.to_string(), None).unwrap();
+        assert_eq!(probe.pr_checks.len(), 31);
+        assert!(probe.pr_checks.iter().any(|c| c.name == "check-30"));
+    }
 }

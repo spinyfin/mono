@@ -69,6 +69,44 @@ pub(crate) async fn stop_live_review_guides(
     }
 }
 
+/// Serialize probe-and-apply for the same PR across the scheduled sweep and
+/// an on-demand click refresh so an older in-flight observation cannot
+/// overwrite a newer one.
+static PR_APPLY_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+async fn with_pr_apply_locks<R, Fut>(urls: &[String], fut: Fut) -> R
+where
+    Fut: std::future::Future<Output = R>,
+{
+    let mut keys: Vec<String> = urls.iter().filter(|url| !url.is_empty()).cloned().collect();
+    keys.sort();
+    keys.dedup();
+    let mut held = Vec::with_capacity(keys.len());
+    if !keys.is_empty() {
+        let locks: Vec<std::sync::Arc<tokio::sync::Mutex<()>>> = {
+            let mut map = PR_APPLY_LOCKS
+                .get_or_init(Default::default)
+                .lock()
+                .expect("pr apply locks poisoned");
+            keys.iter()
+                .map(|key| {
+                    map.entry(key.clone())
+                        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                        .clone()
+                })
+                .collect()
+        };
+        for lock in locks {
+            held.push(lock.lock_owned().await);
+        }
+    }
+    let result = fut.await;
+    drop(held);
+    result
+}
+
 /// The engine services one sweep step may call. Each is absent when the sweep
 /// runs bare — a pass that only observes and promotes.
 #[derive(Clone, Copy)]
@@ -159,6 +197,30 @@ pub async fn reconcile_batch(
     host: Option<&dyn SweepHost>,
     pr_urls: &[String],
 ) -> (SweepOutcome, Vec<PollObservation>) {
+    with_pr_apply_locks(
+        pr_urls,
+        Box::pin(reconcile_batch_unlocked(
+            work_db,
+            probe,
+            publisher,
+            cube_client,
+            completion_handler,
+            host,
+            pr_urls,
+        )),
+    )
+    .await
+}
+
+async fn reconcile_batch_unlocked(
+    work_db: &WorkDb,
+    probe: &dyn MergeProbe,
+    publisher: &dyn ExecutionPublisher,
+    cube_client: Option<&dyn CubeClient>,
+    completion_handler: Option<&dyn CompletionRequests>,
+    host: Option<&dyn SweepHost>,
+    pr_urls: &[String],
+) -> (SweepOutcome, Vec<PollObservation>) {
     let mut outcome = SweepOutcome::default();
     let wanted: std::collections::HashSet<&str> = pr_urls.iter().map(String::as_str).collect();
     if wanted.is_empty() {
@@ -172,27 +234,11 @@ pub async fn reconcile_batch(
         super::disarm_drain::drain_pending_merge_disarms(work_db, probe, publisher, host).await;
     }
 
-    let in_review = candidates_for_pr_urls(work_db.list_chores_pending_merge_check(), &wanted);
-    let blocked_conflict = candidates_for_pr_urls(work_db.list_chores_blocked_on_merge_conflict(), &wanted);
-    let blocked_ci = candidates_for_pr_urls(work_db.list_chores_blocked_on_ci_failure(), &wanted);
-    let blocked_other = candidates_for_pr_urls(work_db.list_chores_blocked_other_with_pr(), &wanted);
-    let stranded_blocked = candidates_for_pr_urls(work_db.list_chores_stranded_blocked_remediation(), &wanted);
-    // Watched for a merge or a close only; see `run_one_pass`.
-    let held_active = candidates_for_pr_urls(work_db.list_chores_held_active_with_pr(), &wanted);
-    let orphaned_chains: Vec<crate::work::OrphanedRevisionChain> =
-        match work_db.list_orphaned_in_review_revision_chains() {
-            Ok(chains) => chains
-                .into_iter()
-                .filter(|chain| wanted.contains(chain.pr_url.as_str()))
-                .collect(),
-            Err(err) => {
-                tracing::warn!(
-                    ?err,
-                    "merge poller: targeted reconcile orphaned-chain list query failed"
-                );
-                Vec::new()
-            }
-        };
+    let lists = load_reconcile_lists(work_db, &wanted);
+    let [in_review, blocked_conflict, blocked_ci, blocked_other] = &lists.merge;
+    let stranded_blocked = &lists.stranded_blocked;
+    let held_active = &lists.held_active;
+    let orphaned_chains = &lists.orphaned_chains;
 
     // Probe only the requested URLs that still have a live candidate row.
     // A URL that has dropped off every list costs nothing here and is
@@ -246,7 +292,7 @@ pub async fn reconcile_batch(
         )
         .await;
     }
-    for candidate in &held_active {
+    for candidate in held_active {
         // No open-PR upkeep for a held row: only a merge or a close is acted on.
         let terminal = matches!(
             probe_results.get(&candidate.pr_url),
@@ -271,19 +317,19 @@ pub async fn reconcile_batch(
         )
         .await;
     }
-    for chain in &orphaned_chains {
+    for chain in orphaned_chains {
         if let Some(Ok(probe)) = probe_results.get(&chain.pr_url) {
             settle_orphaned_revision_chain(work_db, publisher, completion_handler, chain, probe, &mut outcome).await;
         }
     }
-    for candidate in &stranded_blocked {
+    for candidate in stranded_blocked {
         sweep_stranded_blocked_remediation(work_db, &probe_results, publisher, host, candidate, &mut outcome).await;
     }
     // See the matching gate in `run_one_pass`: a `trunk_queue` product's
     // dequeue/eviction signal is owned by the Trunk queue poller, not
     // GitHub's merge-queue timeline. Bounded dequeue batches cover the
     // due set, exactly like the full sweep's.
-    run_merge_queue_rebounce_pass(work_db, publisher, &in_review, &blocked_ci, None, &mut outcome).await;
+    run_merge_queue_rebounce_pass(work_db, publisher, in_review, blocked_ci, None, &mut outcome).await;
 
     let reviewer_stale_secs: u64 = 10 * 60;
     let skip_unbatched_review_holds = completion_handler
@@ -332,26 +378,39 @@ pub async fn reconcile_batch(
     (outcome, poll_observations(pr_urls, &probe_results))
 }
 
-/// Reconcile a single PR-bearing work item's check, mergeability, and
-/// merge-queue observation state on explicit operator request (clicking the CI
-/// status icon on a Kanban card). Always probes GitHub live for
-/// `candidate.pr_url` — even when the card is parked or held in Doing — and
-/// returns `Err` when the GitHub probe itself fails so the client can surface
-/// an inline refresh error rather than claiming checks were refreshed.
+/// Reconcile a single PR-bearing work item's check, mergeability and
+/// merge-queue observation state when its Kanban CI status icon is clicked
+/// (`RecheckPrChecks`). Always probes GitHub live for `candidate.pr_url` —
+/// even when the card is parked or held in Doing — and returns `Err` when the
+/// GitHub probe itself fails so the client can surface an inline refresh
+/// error rather than claiming checks were refreshed.
 ///
-/// Runs without `cube_client`, `completion_handler`, or `host` side effects so
-/// clicking a status badge refreshes observed state without synchronously
-/// spawning conflict-resolution workers or mutating git branches.
+/// Shares [`reconcile_batch`]'s candidate lists and `sweep_one` apply path,
+/// serialized per PR with the scheduled sweep so a newer click cannot be
+/// overwritten by an older in-flight observation. Runs without `cube_client`,
+/// `completion_handler`, or `host` side effects so clicking a status badge
+/// refreshes observed state without synchronously spawning conflict-resolution
+/// workers or mutating git branches. Bounded by [`crate::RECONCILE_ONE_TIMEOUT`].
 pub async fn reconcile_pr_on_demand(
     work_db: &WorkDb,
     probe: &dyn MergeProbe,
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
 ) -> std::result::Result<SweepOutcome, String> {
-    gh_scope(
-        callers::MERGE_POLLER_REQUESTED,
-        reconcile_pr_on_demand_inner(work_db, probe, publisher, candidate),
-    )
+    gh_scope(callers::MERGE_POLLER_REQUESTED, async {
+        match tokio::time::timeout(
+            crate::RECONCILE_ONE_TIMEOUT,
+            with_pr_apply_locks(
+                std::slice::from_ref(&candidate.pr_url),
+                Box::pin(reconcile_pr_on_demand_inner(work_db, probe, publisher, candidate)),
+            ),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err("Check refresh timed out".to_owned()),
+        }
+    })
     .await
 }
 
@@ -372,26 +431,11 @@ async fn reconcile_pr_on_demand_inner(
     }
 
     let wanted = std::collections::HashSet::from([candidate.pr_url.as_str()]);
-    let in_review = candidates_for_pr_urls(work_db.list_chores_pending_merge_check(), &wanted);
-    let blocked_conflict = candidates_for_pr_urls(work_db.list_chores_blocked_on_merge_conflict(), &wanted);
-    let blocked_ci = candidates_for_pr_urls(work_db.list_chores_blocked_on_ci_failure(), &wanted);
-    let blocked_other = candidates_for_pr_urls(work_db.list_chores_blocked_other_with_pr(), &wanted);
-    let stranded_blocked = candidates_for_pr_urls(work_db.list_chores_stranded_blocked_remediation(), &wanted);
-    let held_active = candidates_for_pr_urls(work_db.list_chores_held_active_with_pr(), &wanted);
-    let orphaned_chains: Vec<crate::work::OrphanedRevisionChain> =
-        match work_db.list_orphaned_in_review_revision_chains() {
-            Ok(chains) => chains
-                .into_iter()
-                .filter(|chain| wanted.contains(chain.pr_url.as_str()))
-                .collect(),
-            Err(err) => {
-                tracing::warn!(
-                    ?err,
-                    "merge poller: on-demand reconcile orphaned-chain list query failed"
-                );
-                Vec::new()
-            }
-        };
+    let lists = load_reconcile_lists(work_db, &wanted);
+    let [in_review, blocked_conflict, blocked_ci, blocked_other] = &lists.merge;
+    let stranded_blocked = &lists.stranded_blocked;
+    let held_active = &lists.held_active;
+    let orphaned_chains = &lists.orphaned_chains;
 
     let mut seen = std::collections::HashSet::new();
     let mut swept_target = false;
@@ -423,7 +467,7 @@ async fn reconcile_pr_on_demand_inner(
         )
         .await;
     }
-    for row in &held_active {
+    for row in held_active {
         let terminal = matches!(
             probe_results.get(&row.pr_url),
             Some(Ok(probe)) if !matches!(probe.state, PrLifecycleState::Open(_))
@@ -465,16 +509,16 @@ async fn reconcile_pr_on_demand_inner(
         )
         .await;
     }
-    for chain in &orphaned_chains {
+    for chain in orphaned_chains {
         if let Some(Ok(probe)) = probe_results.get(&chain.pr_url) {
             settle_orphaned_revision_chain(work_db, publisher, None, chain, probe, &mut outcome).await;
         }
     }
-    for row in &stranded_blocked {
+    for row in stranded_blocked {
         sweep_stranded_blocked_remediation(work_db, &probe_results, publisher, None, row, &mut outcome).await;
     }
 
-    run_merge_queue_rebounce_pass(work_db, publisher, &in_review, &blocked_ci, None, &mut outcome).await;
+    run_merge_queue_rebounce_pass(work_db, publisher, in_review, blocked_ci, None, &mut outcome).await;
     let covered_by_rebounce = (in_review.iter().any(|r| r.work_item_id == candidate.work_item_id)
         || blocked_ci.iter().any(|r| r.work_item_id == candidate.work_item_id))
         && !work_db.is_parked_or_assume_not(&candidate.work_item_id, "requested_pr_recheck");
@@ -484,6 +528,41 @@ async fn reconcile_pr_on_demand_inner(
     }
 
     Ok(outcome)
+}
+
+struct ReconcileLists {
+    /// in_review, blocked_conflict, blocked_ci, blocked_other
+    merge: [Vec<PendingMergeCheck>; 4],
+    stranded_blocked: Vec<PendingMergeCheck>,
+    held_active: Vec<PendingMergeCheck>,
+    orphaned_chains: Vec<crate::work::OrphanedRevisionChain>,
+}
+
+fn load_reconcile_lists(work_db: &WorkDb, wanted: &std::collections::HashSet<&str>) -> ReconcileLists {
+    let orphaned_chains = match work_db.list_orphaned_in_review_revision_chains() {
+        Ok(chains) => chains
+            .into_iter()
+            .filter(|chain| wanted.contains(chain.pr_url.as_str()))
+            .collect(),
+        Err(err) => {
+            tracing::warn!(
+                ?err,
+                "merge poller: targeted reconcile orphaned-chain list query failed"
+            );
+            Vec::new()
+        }
+    };
+    ReconcileLists {
+        merge: [
+            candidates_for_pr_urls(work_db.list_chores_pending_merge_check(), wanted),
+            candidates_for_pr_urls(work_db.list_chores_blocked_on_merge_conflict(), wanted),
+            candidates_for_pr_urls(work_db.list_chores_blocked_on_ci_failure(), wanted),
+            candidates_for_pr_urls(work_db.list_chores_blocked_other_with_pr(), wanted),
+        ],
+        stranded_blocked: candidates_for_pr_urls(work_db.list_chores_stranded_blocked_remediation(), wanted),
+        held_active: candidates_for_pr_urls(work_db.list_chores_held_active_with_pr(), wanted),
+        orphaned_chains,
+    }
 }
 
 /// Filter a candidate-list query result down to rows whose PR is in

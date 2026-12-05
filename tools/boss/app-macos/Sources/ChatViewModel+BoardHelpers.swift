@@ -537,26 +537,9 @@ extension ChatViewModel {
               let latest = remediations.first(where: { $0.prURL == prURL }) else {
             return nil
         }
-        if latest.extra["repair_stopped"] == "false" {
-            return nil
-        }
         if latest.extra["repair_stopped"] == "true" {
             return latest.status
         }
-        if latest.status == "abandoned",
-           let reason = latest.failureReason?.trimmingCharacters(in: .whitespacesAndNewlines),
-           [
-               "merge_queue_trigger_superseded",
-               "new_head_sha_inflight",
-               "superseded_by_resolved_ci",
-               "superseded_by_conflict",
-               "superseded_by_merge_rebase",
-               "superseded_by_newer_attempt",
-               "pr_merged",
-               "verified_requeue",
-           ].contains(reason) {
-            return nil
-        }
-        return latest.status
+        return nil
     }
 }
