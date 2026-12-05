@@ -634,4 +634,122 @@ async fn a_trunk_submission_refused_over_a_conflict_is_handed_to_resolution() {
     assert!(chore(&state, &id).merge_intent.is_some_and(|intent| intent.is_active()));
 }
 
+/// GitHub's typed conflict refusal after the card has left Review cannot
+/// start resolution. The person sees the same save-failed message as a
+/// waiting request that could not be recorded.
+#[tokio::test]
+async fn a_conflict_refusal_after_the_card_leaves_review_does_not_show_the_typed_banner() {
+    struct LeaveReviewThenConflict {
+        work_db: std::sync::Mutex<Option<Arc<WorkDb>>>,
+        work_item_id: std::sync::Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl boss_engine_runtime::merge_when_ready::DirectMergeExecutor for LeaveReviewThenConflict {
+        async fn execute(&self, _: &str) -> anyhow::Result<boss_engine_runtime::merge_when_ready::DirectMergeSuccess> {
+            let work_db = self.work_db.lock().unwrap().clone().expect("work_db");
+            let work_item_id = self.work_item_id.lock().unwrap().clone().expect("work_item_id");
+            work_db
+                .update_work_item(
+                    &work_item_id,
+                    WorkItemPatch {
+                        status: Some("todo".into()),
+                        ..WorkItemPatch::default()
+                    },
+                )
+                .unwrap();
+            Err(MergeFailure::Conflict.into())
+        }
+
+        async fn disarm(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let server = MockServer::start().await;
+    let executor = Arc::new(LeaveReviewThenConflict {
+        work_db: std::sync::Mutex::new(None),
+        work_item_id: std::sync::Mutex::new(None),
+    });
+    let (state, _temp) = state_with(Some(executor.clone()), None, trunk_client_for(server.uri()));
+    *executor.work_db.lock().unwrap() = Some(state.work_db.clone());
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "handoff-failed-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+    let pr = "https://github.com/brianduff/flunge/pull/2160";
+    let id = in_review_chore(&state.work_db, &product.id, "left-review-chore", pr);
+    *executor.work_item_id.lock().unwrap() = Some(id.clone());
+
+    match press_merge(&state, &id).await {
+        FrontendEvent::WorkError { message } => {
+            assert_eq!(message, super::super::MERGE_REQUEST_SAVE_FAILED);
+            assert_plain_merge_message(&message);
+            assert!(
+                !message.to_lowercase().contains("resolve the pr conflicts"),
+                "typed conflict banner must not reach the person: {message}"
+            );
+        }
+        other => panic!("a failed conflict handoff must refuse without the typed banner, got {other:?}"),
+    }
+    let task = chore(&state, &id);
+    assert_ne!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    assert!(task.merge_intent.is_none());
+}
+
+/// A Merge press on a card already blocked on a merge conflict still refuses
+/// in plain language when the card can no longer enter the resolving state.
+#[tokio::test]
+async fn a_blocked_conflict_handoff_failure_is_plain_language() {
+    let server = MockServer::start().await;
+    let (state, _temp) = state_with(None, conflicting_probe(), trunk_client_for(server.uri()));
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "blocked-handoff-failed-product",
+        Some("git@github.com:brianduff/flunge.git"),
+    );
+    let pr = "https://github.com/brianduff/flunge/pull/2161";
+    let id = in_review_chore(&state.work_db, &product.id, "blocked-ineligible", pr);
+    state.work_db.mark_chore_blocked_merge_conflict(&id, pr).unwrap();
+    state
+        .work_db
+        .update_work_item(
+            &id,
+            WorkItemPatch {
+                status: Some("todo".into()),
+                ..WorkItemPatch::default()
+            },
+        )
+        .unwrap();
+    let sink = make_session_sink();
+    handle_blocked_conflict_merge(
+        &state,
+        &state.work_db,
+        &sink,
+        "req-1",
+        (&product.id, id.clone(), pr.to_owned()),
+        boss_engine_runtime::merge_mechanism::MergeMechanism::Direct,
+        &[],
+    )
+    .await;
+    match tokio::time::timeout(Duration::from_secs(2), sink.next())
+        .await
+        .expect("the press must be answered")
+        .expect("a response should be enqueued")
+        .payload
+    {
+        FrontendEvent::WorkError { message } => {
+            assert_eq!(message, super::super::MERGE_REQUEST_SAVE_FAILED);
+            assert_plain_merge_message(&message);
+            assert!(!message.contains("merge_when_ready:"));
+        }
+        other => panic!("a failed blocked-conflict handoff must refuse in plain language, got {other:?}"),
+    }
+    assert_ne!(
+        chore(&state, &id).merge_queue_state.as_deref(),
+        Some("resolving_conflicts")
+    );
+}
+
 mod continuation;

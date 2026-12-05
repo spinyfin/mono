@@ -272,7 +272,17 @@ pub(super) async fn handle_blocked_conflict_merge(
             let confirmation = match work_db.remember_confirmed_merge_revisions(&work_item_id, &pr_url, confirmed_now) {
                 Ok(confirmation) => confirmation,
                 Err(err) => {
-                    super::review::refuse_merge_when_ready(sink, request_id, &work_item_id, err.to_string());
+                    super::review::refuse_merge_when_ready(
+                        sink,
+                        request_id,
+                        &work_item_id,
+                        super::review::merge_error(
+                            &work_item_id,
+                            Some(&pr_url),
+                            super::review::MERGE_REQUEST_SAVE_FAILED,
+                            &err,
+                        ),
+                    );
                     return;
                 }
             };
@@ -309,7 +319,7 @@ pub(super) async fn handle_blocked_conflict_merge(
                     sink,
                     request_id,
                     &work_item_id,
-                    "merge_when_ready: the PR's merge conflict could not be handed to resolution".to_owned(),
+                    super::review::MERGE_REQUEST_SAVE_FAILED.to_owned(),
                 );
             }
         }

@@ -35,7 +35,7 @@ pub(super) async fn accept(
         Err(err) => {
             let _ = work_db.forget_confirmed_merge_revisions(confirmation);
             tracing::error!(?err, work_item_id, "could not save waiting merge request");
-            let message = "This PR’s merge request could not be saved; try merging again.".to_owned();
+            let message = super::MERGE_REQUEST_SAVE_FAILED.to_owned();
             if reply_already_sent {
                 surface_ci_rebase_card_detail(
                     work_db,

@@ -14,6 +14,10 @@ use super::*;
 
 mod waiting;
 
+/// Shown when a merge request could not be recorded, including when a
+/// conflict handoff could not start.
+pub(super) const MERGE_REQUEST_SAVE_FAILED: &str = "This PR’s merge request could not be saved; try merging again.";
+
 /// Keep diagnostic context in the engine log, never in a Merge banner.
 pub(super) fn merge_error(
     work_item_id: &str,
@@ -761,10 +765,15 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             if kick_reconciler_on_error {
                 event_bus.publish(Event::PrReconcileRequested { pr_url: pr_url.clone() });
             }
-            let error_message = err
-                .downcast_ref::<merge_when_ready::MergeFailure>()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "This PR could not be merged; check it on GitHub and try again.".to_owned());
+            // A typed conflict is handed to resolution; if that handoff
+            // cannot start, ask the person to try merging again.
+            let error_message = if is_conflict {
+                MERGE_REQUEST_SAVE_FAILED.to_owned()
+            } else {
+                err.downcast_ref::<merge_when_ready::MergeFailure>()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "This PR could not be merged; check it on GitHub and try again.".to_owned())
+            };
             if reply_already_sent {
                 if !conflict_released {
                     surface_ci_rebase_card_detail(
