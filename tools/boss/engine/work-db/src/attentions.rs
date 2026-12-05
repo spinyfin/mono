@@ -1220,9 +1220,10 @@ fn describe_followup_override(
     }
 }
 
-/// Source work item with an unmerged PR that an actioned follow-up must wait
-/// for before dispatching.
-struct UnmergedSourcePr {
+/// Unfinished source work item an actioned follow-up must wait for before
+/// dispatching; `pr_url` is set when the item has an open (or unknown-state)
+/// PR.
+struct UnfinishedSource {
     prerequisite_task_id: String,
     product_id: String,
     task_name: String,
@@ -1233,8 +1234,8 @@ struct UnmergedSourcePr {
 
 /// Inspect the originating work item (walking to the chain root when it is a
 /// revision, since only the chain root carries `pr_url` and transitions to
-/// `done` on merge) and return its PR metadata when that PR exists and is not
-/// yet merged.
+/// `done` on merge) and return the item when it is not yet satisfied: not
+/// `done` or deleted, and either has no PR yet or its PR is not merged.
 ///
 /// Returns `None` when:
 /// - the source item is deleted, `done` (merged), or `archived` without a
@@ -1249,11 +1250,11 @@ struct UnmergedSourcePr {
 /// `pr_url` in a non-`done` status, falls back conservatively to treating the
 /// PR as unmerged so a transient GitHub failure never lets a follow-up
 /// dispatch ahead of unmerged code.
-fn resolve_unmerged_source_pr(
+fn resolve_unfinished_source(
     conn: &Connection,
     origin: &Task,
     pr_checker: &dyn PrStateChecker,
-) -> Result<Option<UnmergedSourcePr>> {
+) -> Result<Option<UnfinishedSource>> {
     let pr_owner = if origin.kind == TaskKind::Revision {
         let root_id = chain_root(conn, &origin.id)?;
         match query_task(conn, &root_id)? {
@@ -1274,7 +1275,7 @@ fn resolve_unmerged_source_pr(
         if pr_owner.status == TaskStatus::Archived {
             return Ok(None);
         }
-        return Ok(Some(UnmergedSourcePr {
+        return Ok(Some(UnfinishedSource {
             can_block_same_product: true,
             prerequisite_task_id: pr_owner.id,
             product_id: pr_owner.product_id,
@@ -1295,7 +1296,7 @@ fn resolve_unmerged_source_pr(
             );
         }
     }
-    Ok(Some(UnmergedSourcePr {
+    Ok(Some(UnfinishedSource {
         can_block_same_product: pr_owner.status != TaskStatus::Archived,
         prerequisite_task_id: pr_owner.id,
         product_id: pr_owner.product_id,
@@ -1377,7 +1378,7 @@ fn action_followup_group(
         .with_context(|| format!("followup group {} has no originating task", group.id))?;
     let origin = query_task(conn, origin_id)?
         .with_context(|| format!("followup group {} references a missing task {origin_id}", group.id))?;
-    let unmerged_source_pr = resolve_unmerged_source_pr(conn, &origin, pr_checker)?;
+    let unfinished_source = resolve_unfinished_source(conn, &origin, pr_checker)?;
 
     let mut created_ids = Vec::with_capacity(accepted.len());
     let mut created_refs = Vec::with_capacity(accepted.len());
@@ -1431,14 +1432,14 @@ fn action_followup_group(
 
         let mut depends_on = Vec::new();
         let mut autostart = true;
-        if let Some(source_pr) = &unmerged_source_pr {
-            if product_id == source_pr.product_id {
-                if source_pr.can_block_same_product {
-                    depends_on.push(source_pr.prerequisite_task_id.clone());
+        if let Some(source) = &unfinished_source {
+            if product_id == source.product_id {
+                if source.can_block_same_product {
+                    depends_on.push(source.prerequisite_task_id.clone());
                 }
             } else {
                 autostart = false;
-                let note = format_cross_product_wait_note(&source_pr.task_name, source_pr.pr_url.as_deref());
+                let note = format_cross_product_wait_note(&source.task_name, source.pr_url.as_deref());
                 description = Some(append_description_note(description, &note));
             }
         }

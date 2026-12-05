@@ -923,12 +923,7 @@ impl WorkDb {
         // `chore` kind keeps the task dispatchable instead of permanently
         // wedging it.
         let kind_override = pr_number.is_some().then_some(TaskKind::Followup);
-        let pr_owner_id = if source_task.kind == TaskKind::Revision {
-            chain_root(&tx, &source_task.id)?
-        } else {
-            source_task.id.clone()
-        };
-        let depends_on = crate::review_findings_followup::unfinished_origin_dependency(&tx, &pr_owner_id)?;
+        let depends_on = crate::dep_helpers::unfinished_origin_dependency(&tx, &source_task.id)?;
 
         let new_task = insert_chore_in_tx(
             &tx,
@@ -2246,22 +2241,18 @@ impl WorkDb {
             with_dependency_audit_context(&tx, "add_dependency", boss_protocol::LAST_STATUS_ACTOR_HUMAN, || {
                 insert_validated_dependency_edge(&tx, dependent_id, prerequisite_id, relation, &now)
             })?;
-        let resolved_link_question = if relation == RELATION_BLOCKS {
-            crate::prerequisite_edge_resolution::resolve_matching_link_question(
-                &tx,
-                dependent_id,
-                prerequisite_id,
-                &now,
-                boss_protocol::LAST_STATUS_ACTOR_HUMAN,
-            )?
-        } else {
-            None
-        };
-        let reaped = maybe_engine_block_dependent(&mut pending, &tx, dependent_id, &now)?;
-        if let Some(question) = resolved_link_question {
-            crate::prerequisite_edge_resolution::queue_after_edge(&tx, dependent_id, &question)?;
-            crate::prerequisite_question::stamp_answered_waiting(&tx, dependent_id)?;
-        }
+        let reaped = apply_new_edge_effects(
+            &mut pending,
+            &tx,
+            dependent_id,
+            prerequisite_id,
+            relation,
+            &now,
+            EdgeEffectActors {
+                resolve: boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+                block: "engine",
+            },
+        )?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok((edge, reaped))
     }
