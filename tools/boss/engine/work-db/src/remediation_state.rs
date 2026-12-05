@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 
 /// `(exhausted, failing)` predicates over uncleared CI signals, shared by the
@@ -60,7 +62,7 @@ impl WorkDb {
                 Ok(None) => {}
                 Err(err) => tracing::warn!(%err, "could not project remediation budget"),
             }
-            if row.kind == "ci" {
+            if row.kind == "ci" && !row.extra.contains_key("repair_stopped") {
                 match self.ci_repair_stopped_for_attempt(&row) {
                     Ok(stopped) => {
                         row.extra
@@ -71,6 +73,70 @@ impl WorkDb {
             }
         }
         row
+    }
+
+    fn ci_repair_stopped_value(
+        row: &EngineAttemptListEntry,
+        heads: Option<(Option<String>, Option<String>, Option<String>)>,
+    ) -> bool {
+        let ended_without_fix = match row.status.as_str() {
+            "failed" => true,
+            "abandoned" => !is_superseded_ci_abandon_reason(row.failure_reason.as_deref()),
+            _ => false,
+        };
+        if !ended_without_fix {
+            return false;
+        }
+        if let Some((Some(trigger), before_commit_sha, Some(pr_head_sha))) = heads
+            && !trigger.starts_with("trunk:")
+            && before_commit_sha.as_deref() != Some(trigger.as_str())
+        {
+            return crate::merge_queue_rebounce_pr_head(&trigger).trim() == pr_head_sha;
+        }
+        true
+    }
+
+    fn attach_ci_repair_stopped(conn: &rusqlite::Connection, rows: &mut [EngineAttemptListEntry]) -> Result<()> {
+        let ids: Vec<String> = rows
+            .iter()
+            .filter(|row| row.kind == "ci")
+            .map(|row| row.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            "SELECT cr.id,
+                    NULLIF(TRIM(cr.head_sha_at_trigger), ''),
+                    NULLIF(TRIM(cr.before_commit_sha), ''),
+                    NULLIF(TRIM(t.pr_head_sha), '')
+             FROM ci_remediations cr
+             JOIN tasks t ON t.id = cr.work_item_id
+             WHERE cr.id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut heads_by_id = HashMap::new();
+        let mapped = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ),
+            ))
+        })?;
+        for row in mapped {
+            let (id, heads) = row?;
+            heads_by_id.insert(id, heads);
+        }
+        for row in rows.iter_mut().filter(|row| row.kind == "ci") {
+            let stopped = Self::ci_repair_stopped_value(row, heads_by_id.get(&row.id).cloned());
+            row.extra
+                .insert("repair_stopped".into(), if stopped { "true" } else { "false" }.into());
+        }
+        Ok(())
     }
 
     fn ci_repair_stopped_for_attempt(&self, row: &EngineAttemptListEntry) -> Result<bool> {
@@ -95,13 +161,7 @@ impl WorkDb {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if let Some((Some(trigger), before_commit_sha, Some(pr_head_sha))) = heads
-            && !trigger.starts_with("trunk:")
-            && before_commit_sha.as_deref() != Some(trigger.as_str())
-        {
-            return Ok(crate::merge_queue_rebounce_pr_head(&trigger).trim() == pr_head_sha);
-        }
-        Ok(true)
+        Ok(Self::ci_repair_stopped_value(row, heads))
     }
 
     /// Chip state for a PR's CI failure, derived from uncleared
@@ -223,9 +283,13 @@ impl WorkDb {
         for row in rows {
             out.push(row?);
         }
-        // WorkDb shares one mutex-protected connection. Release the snapshot
-        // statements and connection before the budget projection borrows it.
+        // WorkDb shares one mutex-protected connection. Project repair_stopped
+        // for every CI row on this snapshot connection, then release it before
+        // the budget projection borrows it again.
         drop(stmt);
+        if let Err(err) = Self::attach_ci_repair_stopped(&conn, &mut out) {
+            tracing::warn!(%err, "could not batch-project ci repair_stopped state");
+        }
         drop(conn);
         Ok(out.into_iter().map(|row| self.remediation_entry(row)).collect())
     }

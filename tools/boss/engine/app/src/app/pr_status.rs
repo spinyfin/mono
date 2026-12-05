@@ -103,6 +103,54 @@ impl PrStatusRefreshBudget {
     }
 }
 
+/// Engine-wide bound on Kanban CI-icon click refreshes (`RecheckPrChecks`).
+/// A per-PR cooldown plus a fixed window cap stop a click path from becoming
+/// a second polling loop; when either limit is hit the handler returns the
+/// stored card patch instead of probing GitHub again.
+struct RecheckPrChecksBudget {
+    window: StdMutex<RecheckWindow>,
+}
+
+#[derive(Default)]
+struct RecheckWindow {
+    window_start_secs: i64,
+    count_in_window: u32,
+    last_refresh_by_pr: HashMap<String, i64>,
+}
+
+impl RecheckPrChecksBudget {
+    const WINDOW_SECS: i64 = 60;
+    const MAX_PER_WINDOW: u32 = 20;
+    const PER_PR_COOLDOWN_SECS: i64 = 5;
+
+    fn global() -> &'static Self {
+        static BUDGET: std::sync::OnceLock<RecheckPrChecksBudget> = std::sync::OnceLock::new();
+        BUDGET.get_or_init(|| Self {
+            window: StdMutex::new(RecheckWindow::default()),
+        })
+    }
+
+    fn try_acquire(&self, pr_url: &str, now_secs: i64) -> bool {
+        let mut window = self.window.lock().expect("recheck pr checks budget mutex poisoned");
+        if let Some(&last) = window.last_refresh_by_pr.get(pr_url)
+            && now_secs - last < Self::PER_PR_COOLDOWN_SECS
+        {
+            return false;
+        }
+        if now_secs - window.window_start_secs >= Self::WINDOW_SECS {
+            window.window_start_secs = now_secs;
+            window.count_in_window = 0;
+        }
+        if window.count_in_window < Self::MAX_PER_WINDOW {
+            window.count_in_window += 1;
+            window.last_refresh_by_pr.insert(pr_url.to_owned(), now_secs);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// The effective bound PR for the calling execution, and the task id whose
 /// `tasks` row carries the merge-poller-written PR-state columns
 /// (`pr_mergeable_state`, `pr_merge_state_status`, `pr_head_sha`,
@@ -550,6 +598,30 @@ pub(super) async fn handle_recheck_pr_checks(ctx: Dispatch, req: FrontendRequest
         pr_url: pr_url.clone(),
     };
 
+    let now_secs = boss_engine_utils::epoch_time::now_epoch_secs();
+    if !RecheckPrChecksBudget::global().try_acquire(&pr_url, now_secs) {
+        tracing::debug!(
+            work_item_id = %root_id,
+            pr_url = %pr_url,
+            "recheck_pr_checks: budget exhausted, returning stored runtime patch",
+        );
+        send_recheck_runtime_patch(
+            &server_state,
+            &work_db,
+            &sink,
+            &session_id,
+            &request_id,
+            RecheckPatchIds {
+                product_id,
+                work_item_id,
+                root_id,
+            },
+            false,
+        )
+        .await;
+        return;
+    }
+
     if let Err(err) = boss_engine_merge_poller::reconcile_pr_on_demand(
         &work_db,
         server_state.merge_probe.as_ref(),
@@ -590,20 +662,60 @@ pub(super) async fn handle_recheck_pr_checks(ctx: Dispatch, req: FrontendRequest
         Err(err) => tracing::warn!(?err, work_item_id = %root_id, "recheck_pr_checks: could not read ci card state"),
     }
 
+    send_recheck_runtime_patch(
+        &server_state,
+        &work_db,
+        &sink,
+        &session_id,
+        &request_id,
+        RecheckPatchIds {
+            product_id,
+            work_item_id,
+            root_id,
+        },
+        true,
+    )
+    .await;
+}
+
+struct RecheckPatchIds {
+    product_id: String,
+    work_item_id: String,
+    root_id: String,
+}
+
+async fn send_recheck_runtime_patch(
+    server_state: &ServerState,
+    work_db: &WorkDb,
+    sink: &SessionSink,
+    session_id: &str,
+    request_id: &str,
+    ids: RecheckPatchIds,
+    publish_invalidation: bool,
+) {
+    let RecheckPatchIds {
+        product_id,
+        work_item_id,
+        root_id,
+    } = ids;
     let mut affected = vec![work_item_id.clone()];
     if root_id != work_item_id {
         affected.push(root_id);
     }
-    let revision = publish_runtime_work_invalidation(
-        &server_state,
-        &session_id,
-        &request_id,
-        vec![work_product_topic(&product_id)],
-        "pr_checks_rechecked",
-        Some(product_id.clone()),
-        affected.clone(),
-    )
-    .await;
+    let revision = if publish_invalidation {
+        publish_runtime_work_invalidation(
+            server_state,
+            session_id,
+            request_id,
+            vec![work_product_topic(&product_id)],
+            "pr_checks_rechecked",
+            Some(product_id.clone()),
+            affected.clone(),
+        )
+        .await
+    } else {
+        0
+    };
 
     match work_db.get_work_runtime_patch(&product_id, &affected) {
         Ok(patch) => {
@@ -612,8 +724,8 @@ pub(super) async fn handle_recheck_pr_checks(ctx: Dispatch, req: FrontendRequest
                 patch.items.len(),
             );
             send_response_with_revision(
-                &sink,
-                &request_id,
+                sink,
+                request_id,
                 revision,
                 FrontendEvent::WorkRuntimePatch {
                     product_id,
@@ -622,6 +734,6 @@ pub(super) async fn handle_recheck_pr_checks(ctx: Dispatch, req: FrontendRequest
                 },
             );
         }
-        Err(err) => send_work_error(&sink, &request_id, &err),
+        Err(err) => send_work_error(sink, request_id, &err),
     }
 }

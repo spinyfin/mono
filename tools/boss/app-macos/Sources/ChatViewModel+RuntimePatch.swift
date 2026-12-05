@@ -251,7 +251,7 @@ extension ChatViewModel {
     /// Apply the patch in place, or change nothing and return false when any
     /// card in it is structural. All cards are checked before any is applied,
     /// so a rejected patch leaves the board exactly as it was.
-    private func applyRuntimePatch(productID: String, cards: [WorkRuntimePatchCard]) -> Bool {
+    func applyRuntimePatch(productID: String, cards: [WorkRuntimePatchCard]) -> Bool {
         var patched: [(task: WorkTask, isChore: Bool, runtime: WorkTaskRuntime)] = []
         for card in cards {
             let task: WorkTask

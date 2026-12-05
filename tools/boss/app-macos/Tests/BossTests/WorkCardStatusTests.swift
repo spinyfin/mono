@@ -276,6 +276,12 @@ final class WorkCardStatusTests: XCTestCase {
             finishedAt: "101", startedAt: "100", workItemID: task.id
         )
         XCTAssertNil(ChatViewModel.effectiveCiRepairStatus(for: task, in: [oldHeadEntry]))
+        let missingFlagEntry = EngineAttemptListEntry(
+            id: "cir_missing", productID: "product", createdAt: "100", extra: [:],
+            kind: "ci", prURL: prURL, status: "failed", failureReason: "worker_failed",
+            finishedAt: "101", startedAt: "100", workItemID: task.id
+        )
+        XCTAssertNil(ChatViewModel.effectiveCiRepairStatus(for: task, in: [missingFlagEntry]))
         let currentStoppedEntry = EngineAttemptListEntry(
             id: "cir_cur", productID: "product", createdAt: "100",
             extra: ["repair_stopped": "true"], kind: "ci", prURL: prURL,

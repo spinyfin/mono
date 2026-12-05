@@ -367,7 +367,8 @@ fn ci_check_names(detail: Option<&str>) -> Vec<String> {
     items
         .iter()
         .filter(|item| {
-            item.get("surface").and_then(|v| v.as_str()) != Some("merge_queue")
+            item.get("is_required").and_then(|v| v.as_bool()).unwrap_or(true)
+                && item.get("surface").and_then(|v| v.as_str()) != Some("merge_queue")
                 && item
                     .get("conclusion")
                     .and_then(|v| v.as_str())
