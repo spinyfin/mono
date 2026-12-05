@@ -134,7 +134,7 @@ printf '%s\n' \
   '    for arg in "$@"; do' \
   '      case "$arg" in' \
   '        --build_event_json_file=*)' \
-  '          printf "%s\n" "{\"id\":{\"namedSet\":{\"id\":\"zip\"}},\"namedSetOfFiles\":{\"files\":[{\"name\":\"Boss.zip\",\"uri\":\"file://${STUB_BAZEL_ZIP}\"}]}}" "{\"id\":{\"targetCompleted\":{\"label\":\"//tools/boss/app-macos:Boss\"}},\"completed\":{\"success\":true,\"outputGroup\":[{\"name\":\"default\",\"fileSets\":[{\"id\":\"zip\"}]}]}}" "{\"finished\":{\"exitCode\":{\"code\":0}}}" > "${arg#*=}" ;;' \
+  '          printf "%s\n" "{\"id\":{\"namedSet\":{\"id\":\"zip\"}},\"namedSetOfFiles\":{\"files\":[{\"name\":\"Boss.zip\",\"uri\":\"file://${STUB_BAZEL_ZIP}\"}]}}" "{\"id\":{\"targetCompleted\":{\"label\":\"//tools/boss/app-macos:Boss\"}},\"completed\":{\"success\":true,\"outputGroup\":[{\"name\":\"default\",\"fileSets\":[{\"id\":\"zip\"}]}]}}" "{\"finished\":{\"overallSuccess\":true,\"exitCode\":{\"name\":\"SUCCESS\"}}}" > "${arg#*=}" ;;' \
   '      esac' \
   '    done ;;' \
   '  *) exit 97 ;;' \

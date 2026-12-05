@@ -26,7 +26,9 @@ def release_zip(report):
                     if group['name'] == 'default':
                         roots.extend(item['id'] for item in group.get('fileSets', []))
             if 'finished' in event:
-                finished = event['finished'].get('exitCode', {}).get('code') == 0
+                exit_code = event['finished'].get('exitCode')
+                # Protobuf JSON omits the default int32 value on success.
+                finished = isinstance(exit_code, dict) and exit_code.get('code', 0) == 0
     if not completed or not finished:
         raise ValueError('Boss release build did not finish successfully')
     paths = set()

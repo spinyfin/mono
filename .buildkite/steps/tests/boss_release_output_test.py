@@ -28,7 +28,7 @@ class ReleaseOutputTest(unittest.TestCase):
                  {'name': 'default', 'fileSets': [{'id': 'root'}]}]}},
         ]
         if finished:
-            events.append({'finished': {'exitCode': {'code': 0}}})
+            events.append({'finished': {'overallSuccess': True, 'exitCode': {'name': 'SUCCESS'}}})
         return events
 
     def select(self, events):
@@ -49,6 +49,14 @@ class ReleaseOutputTest(unittest.TestCase):
         for options in [{'success': False}, {'finished': False}]:
             with self.assertRaisesRegex(ValueError, 'did not finish'):
                 self.select(self.events(**options))
+
+    def test_failed_or_missing_exit_code_rejected(self):
+        for finished in [{}, {'overallSuccess': True},
+                         {'exitCode': {'name': 'BUILD_FAILURE', 'code': 1}}]:
+            events = self.events()
+            events[-1]['finished'] = finished
+            with self.assertRaisesRegex(ValueError, 'did not finish'):
+                self.select(events)
 
     def test_unrelated_target_does_not_supply_output(self):
         events = self.events()

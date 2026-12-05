@@ -1,22 +1,24 @@
 # Required checks for branch protection and merge queue
 
-This file is the authoritative list of check names wired into GitHub branch protection on `main` and into the Trunk merge queue for `spinyfin/mono`. It exists so that **renaming a step key in `pipeline.yml` must be accompanied by matching updates in both GitHub branch protection and Trunk** — they are a shared contract.
+`pipeline.yml` bootstraps the build by uploading `pipeline-verify.yml` directly for ordinary builds, or through `boss-release-decide` for main schedule/UI/API builds that need verification and release jobs.
 
-GitHub's branch protection rule and Trunk's merge queue both reference exact check names. If a step key changes in `pipeline.yml` but this file, branch protection, and Trunk are not updated in lockstep, the gate silently waits forever for a check that will never arrive.
+This file is the authoritative list of check names wired into GitHub branch protection on `main` and into the Trunk merge queue for `spinyfin/mono`. It exists so that **renaming a step key in `pipeline-verify.yml` must be accompanied by matching updates in both GitHub branch protection and Trunk** — they are a shared contract.
+
+GitHub's branch protection rule and Trunk's merge queue both reference exact check names. If a step key changes in `pipeline-verify.yml` but this file, branch protection, and Trunk are not updated in lockstep, the gate silently waits forever for a check that will never arrive.
 
 ## Format
 
-Buildkite emits check names in the form `buildkite/mono/<step-key>`, where `<step-key>` matches the `key:` field in `pipeline.yml`.
+Buildkite emits check names in the form `buildkite/mono/<step-key>`, where `<step-key>` matches the `key:` field in `pipeline-verify.yml`.
 
 ## Current required checks
 
 These checks are **required** by GitHub branch protection on `main` (on the PR head) and by the Trunk merge queue on `trunk-merge/*` construction branches (block merge if red):
 
-| Check name                        | Step key in pipeline.yml |
-| --------------------------------- | ------------------------ |
-| `buildkite/mono/bazel-build-test` | `bazel-build-test`       |
-| `buildkite/mono/mac-app-build`    | `mac-app-build`          |
-| `buildkite/mono/checks`           | `checks`                 |
+| Check name                        | Step key in pipeline-verify.yml |
+| --------------------------------- | ------------------------------- |
+| `buildkite/mono/bazel-build-test` | `bazel-build-test`              |
+| `buildkite/mono/mac-app-build`    | `mac-app-build`                 |
+| `buildkite/mono/checks`           | `checks`                        |
 
 ## Trunk merge queue
 
@@ -26,7 +28,7 @@ Those three contexts are last-writer-wins on a shared GitHub commit. Trunk also 
 
 ## How contexts are emitted
 
-Each gating step in `pipeline.yml` carries one explicit `notify: github_commit_status: { context: "buildkite/mono/<name>" }` block, where `<name>` matches the step's `key:` field 1:1, decoupling the context from the step `label:` (which may include emoji and can be changed freely without affecting the gate).
+Each gating step in `pipeline-verify.yml` carries one explicit `notify: github_commit_status: { context: "buildkite/mono/<name>" }` block, where `<name>` matches the step's `key:` field 1:1, decoupling the context from the step `label:` (which may include emoji and can be changed freely without affecting the gate).
 
 `bazel-build-test` runs build and Clippy, then tests, in a single step so the test phase reuses the build phase's outputs. Build or Clippy failures appear in `--- [bazel-build] building and checking Clippy`; test failures appear in `--- [bazel-test] testing`. The Clippy aspect covers the same targets as the build, including Rust test targets, and denies warnings using the shared `.bazelrc` policy. Mono's checkleft configuration disables `lint/rust`; the `checks` status gates the remaining checks. The scheduled `integrity-bazel` step also applies Clippy to its full `//...` build. No required status names change.
 
@@ -34,13 +36,13 @@ The resulting context names are `buildkite/mono/<step-key>` — e.g. `buildkite/
 
 ## `mac-app-build` when the step is not needed
 
-`buildkite/mono/mac-app-build` stays required, and every build still reports it. In a build of `main`, of a merge-queue branch, of a release branch or of a tag, the step that reports it is the one in `pipeline.yml`, as before. In any other build the `mac-app-build-decide` step uploads the step that reports it: the same `mac-app-build` step when a changed file is an input of the macOS app or the installer (`pipeline-mac-app-build.yml`), and otherwise a step with the same context that only prints that it was skipped (`pipeline-mac-app-build-skipped.yml`), which resolves the check to success. Both uploaded steps have the key `mac-app-build-branch`: this is the one context that does not match its step's key, because the key `mac-app-build` is held in every build by the step in `pipeline.yml`, even where its `if` excludes it, and Buildkite rejects an upload that reuses a key. `.buildkite/README.md`, "Deciding whether mac-app-build runs", has the rule and what happens when the decision cannot be made (the real step runs).
+`buildkite/mono/mac-app-build` stays required, and every build still reports it. In a build of `main`, of a merge-queue branch, of a release branch or of a tag, the step that reports it is the one in `pipeline-verify.yml`, as before. In any other build the `mac-app-build-decide` step uploads the step that reports it: the same `mac-app-build` step when a changed file is an input of the macOS app or the installer (`pipeline-mac-app-build.yml`), and otherwise a step with the same context that only prints that it was skipped (`pipeline-mac-app-build-skipped.yml`), which resolves the check to success. Both uploaded steps have the key `mac-app-build-branch`: this is the one context that does not match its step's key, because the key `mac-app-build` is held in every build by the step in `pipeline-verify.yml`, even where its `if` excludes it, and Buildkite rejects an upload that reuses a key. `.buildkite/README.md`, "Deciding whether mac-app-build runs", has the rule and what happens when the decision cannot be made (the real step runs).
 
 Branch protection accepts this check from the Buildkite GitHub App only, so nothing else can post it, and Buildkite writes the status description itself (`Passed in 4 seconds`). A skipped check is therefore told apart by what it links to: a job labelled `mac-app-build (skipped: no macOS app/installer targets affected)`.
 
 `mac-app-build-decide` is not a required check and reports no commit status. If it fails outright (it could not upload either step, three times), the build is red in Buildkite and `buildkite/mono/mac-app-build` is never reported for that commit; retry the `mac-app-build-decide` job, or push again.
 
-Exactly one step in a build may report this context. Two steps reporting one context overwrite each other, and the last to finish wins. `//.buildkite/steps/tests:mac_app_build_decision_test` checks that the two `if` conditions in `pipeline.yml` never both hold, that the uploaded step is the one in `pipeline.yml`, and that no other step reports the context.
+Exactly one step in a build may report this context. Two steps reporting one context overwrite each other, and the last to finish wins. `//.buildkite/steps/tests:mac_app_build_decision_test` checks that the two `if` conditions in `pipeline-verify.yml` never both hold, that the uploaded step is the one in `pipeline-verify.yml`, and that no other step reports the context.
 
 ## Test retries and flaky reports
 
@@ -88,7 +90,7 @@ required so breaking schema changes continue to block merge.
 
 ## Rename contract
 
-If you rename a step key in `pipeline.yml`:
+If you rename a step key in `pipeline-verify.yml`:
 
 1. Update the `notify: github_commit_status: { context: ... }` value in that step to match. For `mac-app-build`, the context is also in `pipeline-mac-app-build.yml` and `pipeline-mac-app-build-skipped.yml`, whose own key (`mac-app-build-branch`) is also in `steps/mac-app-build-decide.sh`.
 2. Update the table above.
@@ -96,7 +98,7 @@ If you rename a step key in `pipeline.yml`:
 4. Update the required statuses on the `main` merge queue in the Trunk web app.
 5. Verify the new check name appears in a real build before deleting the old required status from branch protection and Trunk — otherwise the gate silently drops out.
 
-Open a PR that touches both files (`pipeline.yml` and this file) atomically.
+Open a PR that touches both files (`pipeline-verify.yml` and this file) atomically.
 
 ## ci_watch remediation budget
 

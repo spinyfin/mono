@@ -2,7 +2,7 @@
 
 The rule is exercised on changed-file sets against a small repository on disk
 and a recorded dependency graph; git and bazel are replaced by a function. The
-last class checks that pipeline.yml, the two uploaded fragments,
+last class checks that pipeline-verify.yml, the two uploaded fragments,
 mac-app-build.sh and the rule in the script still describe the same thing.
 """
 import importlib.util
@@ -274,6 +274,7 @@ class DecisionTest(unittest.TestCase):
             ('.bazelversion', 'Bazel workspace configuration'),
             ('.bazelignore', 'Bazel workspace configuration'),
             ('.buildkite/pipeline.yml', 'CI configuration'),
+            ('.buildkite/pipeline-verify.yml', 'CI configuration'),
             ('.buildkite/steps/mac-app-build.sh', 'CI configuration'),
             ('platforms/BUILD.bazel', 'platform definitions'),
         ]:
@@ -511,7 +512,7 @@ def condition(lines):
 
 
 def evaluate(expression, branch, tag):
-    """Evaluate the few Buildkite conditional forms pipeline.yml uses for these steps."""
+    """Evaluate the few Buildkite conditional forms pipeline-verify.yml uses for these steps."""
     joiner = '||' if '||' in expression else '&&'
     assert not ('||' in expression and '&&' in expression), expression
     results = []
@@ -538,6 +539,9 @@ class PipelineTest(unittest.TestCase):
         ordinary = '\n'.join(step('pipeline.yml', 'verification-upload'))
         self.assertIn('pipeline upload .buildkite/pipeline-verify.yml', ordinary)
         decide = step('pipeline.yml', 'boss-release-decide')
+        for key in ['verification-upload', 'boss-release-decide']:
+            upload = '\n'.join(step('pipeline.yml', key))
+            self.assertIn('    retry:\n      automatic:\n        - exit_status: "*"\n          limit: 2\n        - signal_reason: agent_stop\n          limit: 2', upload)
         release = step('pipeline-verify.yml', 'boss-release')
         warm = step('pipeline-verify.yml', 'boss-release-warm')
         self.assertEqual(condition(decide), condition(release))

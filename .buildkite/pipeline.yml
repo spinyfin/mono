@@ -1,6 +1,6 @@
 # Check release idempotency before allocating any verification or warm jobs.
 # Ordinary branch, PR and merge-queue builds upload the same verification graph
-# without consulting release state. The 15-minute schedule is unchanged.
+# without consulting release state.
 steps:
   # Both jobs rendezvous while running, guaranteeing distinct agents; the
   # second waits for the first to populate the cache before invoking Bazel.
@@ -42,6 +42,12 @@ steps:
     command: "buildkite-agent pipeline upload .buildkite/pipeline-verify.yml"
     agents:
       queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+    retry:
+      automatic:
+        - exit_status: "*"
+          limit: 2
+        - signal_reason: agent_stop
+          limit: 2
     timeout_in_minutes: 15
 
   - label: ":mag: boss-release-decide"
@@ -50,4 +56,10 @@ steps:
     command: ".buildkite/steps/boss-release-decide.sh"
     agents:
       queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+    retry:
+      automatic:
+        - exit_status: "*"
+          limit: 2
+        - signal_reason: agent_stop
+          limit: 2
     timeout_in_minutes: 15

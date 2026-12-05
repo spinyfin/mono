@@ -47,8 +47,14 @@ ci_resolve_bazel_step_flags() {
   printf '%s\n' "--compilation_mode=fastbuild"
 }
 
-# Both Mac release steps use exactly this configuration. Never print this
-# array: it contains the shake credentials already embedded in the shipped app.
+# Both Mac release steps use exactly this configuration. Credentials use
+# --define because rules_rust includes them in the rustc action cache key and
+# environment for option_env!; --action_env alone does not. The release build
+# uses --remote_local_fallback because prepare has already pushed the tag: a
+# failed build then needs a manual run. The warm build retains that flag only
+# to keep both steps identical. Plain bazel build with toplevel downloads,
+# rather than bazel_verify_only, puts the zip on the agent for signing.
+# Never print this array: it contains the shake credentials embedded in the app.
 ci_boss_release_build_flags() {
   BUILD_FLAGS=(
     --config=release
