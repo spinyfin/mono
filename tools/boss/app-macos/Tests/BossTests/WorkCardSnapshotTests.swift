@@ -64,6 +64,9 @@ final class WorkCardSnapshotTests: XCTestCase {
         "createdVia",
         "hasInProgressRevision",
         "inRevisionBlockedOnly",
+        "blockedPrerequisites",
+        "blockState",
+        "revisionBlockState",
         "hasInProgressCiFixRevision",
         "hasAttachments",
         "sourceAutomationId",
@@ -616,6 +619,87 @@ final class WorkCardSnapshotTests: XCTestCase {
                 },
                 mutate: {
                     var t = $0; t.inRevisionBlockedOnly = true; return t
+                }
+            ),
+            Case(
+                name: "blockedPrerequisites",
+                context: backlog,
+                base: {
+                    var t = Self.makeTask(id: "rev_1", kind: "revision")
+                    t.status = "blocked"
+                    return t
+                },
+                mutate: {
+                    var t = $0
+                    t.blockedPrerequisites = [
+                        WorkBlockedPrerequisite(
+                            workItemID: "task_prereq",
+                            productID: "prod_1",
+                            prURL: "https://github.com/spinyfin/mono/pull/4255",
+                            summary: "Waiting for PR #4255 to merge: Fix",
+                            humanActionLabel: "needs your merge",
+                            needsHumanAction: true
+                        ),
+                    ]
+                    return t
+                }
+            ),
+            Case(
+                name: "blockState",
+                context: backlog,
+                base: {
+                    var t = Self.makeTask(id: "task_1")
+                    t.status = "blocked"
+                    return t
+                },
+                mutate: {
+                    var t = $0
+                    t.blockState = WorkItemBlockState(
+                        summary: "Blocked: needs attention",
+                        needsHumanAction: true,
+                        details: [],
+                        prerequisites: [
+                            WorkBlockedPrerequisite(
+                                workItemID: "task_prereq",
+                                productID: "prod_1",
+                                prURL: "https://github.com/spinyfin/mono/pull/4255",
+                                summary: "Waiting for PR #4255 to merge: Fix",
+                                humanActionLabel: "needs your merge",
+                                needsHumanAction: true
+                            ),
+                        ]
+                    )
+                    return t
+                }
+            ),
+            Case(
+                name: "revisionBlockState",
+                context: review,
+                base: {
+                    var t = Self.makeTask(id: "task_1")
+                    t.prURL = "https://github.com/spinyfin/mono/pull/1"
+                    t.hasInProgressRevision = true
+                    t.inRevisionBlockedOnly = true
+                    return t
+                },
+                mutate: {
+                    var t = $0
+                    t.revisionBlockState = WorkItemBlockState(
+                        summary: "Revision: needs attention",
+                        needsHumanAction: true,
+                        details: [],
+                        prerequisites: [
+                            WorkBlockedPrerequisite(
+                                workItemID: "task_prereq",
+                                productID: "prod_1",
+                                prURL: "https://github.com/spinyfin/mono/pull/4255",
+                                summary: "Waiting for PR #4255 to merge: Fix",
+                                humanActionLabel: "needs your merge",
+                                needsHumanAction: true
+                            ),
+                        ]
+                    )
+                    return t
                 }
             ),
             Case(

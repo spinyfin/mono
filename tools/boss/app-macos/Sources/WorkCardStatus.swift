@@ -79,6 +79,7 @@ struct WorkCardStatus: Equatable, Identifiable {
     var builds: [BuildLink] = []
     var linkTitle: String = "Open pull request"
     var workerPersona: String? = nil
+    var prerequisites: [WorkBlockedPrerequisite] = []
 
     private struct ResolvedReview {
         let status: WorkCardStatus
@@ -392,14 +393,48 @@ struct WorkCardStatus: Equatable, Identifiable {
 
     private static func revision(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> Self {
         let active = pr != nil && task.hasInProgressRevision
-        let blocked = active && task.inRevisionBlockedOnly
-        let reasons = context.inReviewRevisions.compactMap(\.blockedReason)
-        let actionable = ["human", "review_feedback", "merge_conflict", "ci_failure_exhausted", "deletion_signoff"]
-        let needsHuman = reasons.contains { actionable.contains($0) }
-        let waiting = reasons.contains("dependency") ? "waiting for dependencies" : "blocked; reason not reported as requiring human action"
-        return Self(id: .revision, tone: blocked ? (needsHuman ? .attention : .pending) : active ? .progress : .neutral,
+        let blockedRevision = active && task.inRevisionBlockedOnly
+        if blockedRevision {
+            if let revBlock = task.revisionBlockState {
+                return Self(id: .revision, tone: revBlock.needsHumanAction ? .attention : .pending,
+                            symbol: "arrow.triangle.2.circlepath",
+                            summary: revBlock.summary,
+                            detail: revBlock.details.joined(separator: "\n"),
+                            link: pr,
+                            prerequisites: revBlock.prerequisites)
+            }
+            let reasons = context.inReviewRevisions.compactMap(\.blockedReason)
+            return Self(id: .revision, tone: .pending,
+                        symbol: "arrow.triangle.2.circlepath",
+                        summary: "Revision: blocked; reason not reported as requiring human action",
+                        detail: reasons.joined(separator: "\n"), link: pr,
+                        prerequisites: task.blockedPrerequisites)
+        }
+        if task.status == "blocked" {
+            let symbol = task.kind == "revision" ? "arrow.triangle.2.circlepath" : "exclamationmark.octagon.fill"
+            if let blockState = task.blockState {
+                return Self(id: .revision, tone: blockState.needsHumanAction ? .attention : .pending,
+                            symbol: symbol,
+                            summary: blockState.summary,
+                            detail: blockState.details.joined(separator: "\n"),
+                            link: pr,
+                            prerequisites: blockState.prerequisites)
+            }
+            let fallbackSummary = task.kind == "revision"
+                ? "Revision: blocked; reason not reported as requiring human action"
+                : "Blocked: reason not reported as requiring human action"
+            let detail = (task.blockedDetail?.isEmpty == false ? task.blockedDetail : nil)
+                ?? task.blockedReason
+                ?? ""
+            return Self(id: .revision, tone: .pending,
+                        symbol: symbol,
+                        summary: fallbackSummary,
+                        detail: detail, link: pr,
+                        prerequisites: task.blockedPrerequisites)
+        }
+        return Self(id: .revision, tone: active ? .progress : .neutral,
                     symbol: "arrow.triangle.2.circlepath",
-                    summary: blocked ? "Revision: " + (needsHuman ? "needs attention" : waiting) : active ? "Revision: queued or running" : "Revision: none in flight",
-                    detail: reasons.joined(separator: "\n"), link: pr)
+                    summary: active ? "Revision: queued or running" : "Revision: none in flight",
+                    detail: "", link: pr)
     }
 }
