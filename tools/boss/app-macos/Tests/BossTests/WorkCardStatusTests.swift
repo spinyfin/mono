@@ -918,4 +918,169 @@ final class WorkCardStatusTests: XCTestCase {
             "Unknown worker popover must fall back to the generic symbol"
         )
     }
+
+    func testDependencyBlockedRevisionNamesPrTitleStateAndClickableLink() {
+        var card = task()
+        card.prURL = "https://github.com/brianduff/isse/pull/260"
+        card.hasInProgressRevision = true
+        card.inRevisionBlockedOnly = true
+        card.inProgressRevisionStatus = StatusReasonSummary(
+            tone: "pending",
+            summary: "Waiting for isse#259 to merge (dependency)",
+            detail: "Add parser support — isse#259 (in review)",
+            blockers: [
+                WaitBlockerRef(
+                    workItemID: "task_dep_259",
+                    productID: "fixture",
+                    shortID: 259,
+                    title: "Add parser support",
+                    status: "in_review",
+                    prURL: "https://github.com/brianduff/isse/pull/259",
+                    prLabel: "isse#259",
+                    stateLabel: "in review"
+                ),
+            ]
+        )
+        // Notice: `inReviewRevisions` is intentionally empty (a dependency-blocked
+        // revision is not folded onto the parent card); engine state alone drives it.
+        let rev = status(card, .revision, context: .init(column: .review))
+        XCTAssertEqual(rev.tone, .pending)
+        XCTAssertEqual(rev.summary, "Revision: Waiting for isse#259 to merge (dependency)")
+        XCTAssertFalse(rev.summary.contains("reason not reported as requiring human action"))
+        XCTAssertEqual(rev.detail, "Add parser support — isse#259 (in review)")
+        XCTAssertEqual(rev.blockerLinks.count, 1)
+        XCTAssertEqual(rev.blockerLinks[0].name, "Open isse#259 (in review)")
+        XCTAssertEqual(rev.blockerLinks[0].url.absoluteString, "https://github.com/brianduff/isse/pull/259")
+        assertNoBodyLineRepeatsTitle(rev)
+    }
+
+    func testReviewReservationWaitPropagatesToCardAIReviewAndMergePopovers() {
+        var card = task()
+        card.aiReviewState = "not_reviewed"
+        card.reviewRequiredState = "unknown"
+        let runtime = WorkTaskRuntime(
+            workItemID: card.id,
+            executionStatus: "waiting_review",
+            runStatus: nil,
+            executionID: "exec_1",
+            dispatchRetryAt: nil,
+            dispatchWaitReason: "review_reservation",
+            dispatchWaitSince: nil,
+            dispatchWaitLabel: "waiting for a review reservation (review pool full)"
+        )
+        let liveLine = WorkCardLiveStatus.resolve(task: card, column: .review, runtime: runtime, liveState: nil)
+        XCTAssertEqual(liveLine, "Waiting — waiting for a review reservation (review pool full)")
+
+        let context = WorkCardSnapshotContext(column: .review, runtime: runtime, liveStatus: liveLine)
+        let ai = status(card, .aiReview, context: context)
+        XCTAssertEqual(ai.tone, .progress)
+        XCTAssertEqual(ai.summary, "AI review: waiting for a review reservation (review pool full)")
+        assertNoBodyLineRepeatsTitle(ai)
+
+        let merge = status(card, .merge, context: context)
+        XCTAssertTrue(merge.detail.contains("AI review: waiting for a review reservation (review pool full)"), merge.detail)
+        XCTAssertFalse(merge.detail.contains("Review state unknown"), merge.detail)
+    }
+
+    func testUnknownRevisionBlockReasonSaysReasonUnknownAndLogsDiagnostics() {
+        let recorded = OSAllocatedUnfairLock(initialState: [RevisionPopoverDiagnostics.UnknownRevisionBlockRecord]())
+        RevisionPopoverDiagnostics.resetForTesting()
+        RevisionPopoverDiagnostics.setObserverForTesting { record in
+            recorded.withLock { $0.append(record) }
+        }
+        defer {
+            RevisionPopoverDiagnostics.setObserverForTesting(nil)
+            RevisionPopoverDiagnostics.resetForTesting()
+        }
+
+        // Case 1: engine explicitly flagged `reasonUnknown = true`.
+        var withEngine = task(id: "unk-engine")
+        withEngine.hasInProgressRevision = true
+        withEngine.inRevisionBlockedOnly = true
+        withEngine.inProgressRevisionStatus = StatusReasonSummary(
+            tone: "pending",
+            summary: "blocked — reason unknown",
+            reasonUnknown: true
+        )
+        let revEngine = status(withEngine, .revision)
+        XCTAssertEqual(revEngine.tone, .pending)
+        XCTAssertEqual(revEngine.summary, "Revision: blocked — reason unknown")
+        XCTAssertFalse(revEngine.summary.contains("reason not reported as requiring human action"))
+
+        // Case 2: legacy / missing engine summary with no folded revision reason.
+        var withoutEngine = task(id: "unk-fallback")
+        withoutEngine.hasInProgressRevision = true
+        withoutEngine.inRevisionBlockedOnly = true
+        let revFallback = status(withoutEngine, .revision)
+        XCTAssertEqual(revFallback.tone, .pending)
+        XCTAssertEqual(revFallback.summary, "Revision: blocked — reason unknown")
+        XCTAssertFalse(revFallback.summary.contains("reason not reported as requiring human action"))
+
+        let events = recorded.withLock { $0 }
+        XCTAssertEqual(events.count, 2)
+        XCTAssertEqual(events[0].taskID, "unk-engine")
+        XCTAssertTrue(events[0].hasEngineSummary)
+        XCTAssertEqual(events[1].taskID, "unk-fallback")
+        XCTAssertFalse(events[1].hasEngineSummary)
+    }
+
+    func testWireParserReadsRevisionStatusBlockedSummaryAndEnrichedBlocker() throws {
+        let client = EngineClient(socketPath: "/tmp/work-card-reason-parse.sock")
+        let parsed = try XCTUnwrap(client.parseTask([
+            "id": "task_reason_wire",
+            "product_id": "prod_1",
+            "kind": "chore",
+            "name": "Rebase PR",
+            "description": "",
+            "status": "in_review",
+            "priority": "medium",
+            "pr_url": "https://github.com/brianduff/isse/pull/260",
+            "created_at": "2026-12-04",
+            "updated_at": "2026-12-04",
+            "has_in_progress_revision": true,
+            "in_revision_blocked_only": true,
+            "in_progress_revision_status": [
+                "tone": "pending",
+                "summary": "Waiting for isse#259 to merge (dependency)",
+                "detail": "Add parser — isse#259 (in review)",
+                "blockers": [[
+                    "work_item_id": "task_dep",
+                    "product_id": "prod_1",
+                    "short_id": 259,
+                    "kind": "task",
+                    "title": "Add parser",
+                    "status": "in_review",
+                    "pr_url": "https://github.com/brianduff/isse/pull/259",
+                    "pr_label": "isse#259",
+                    "state_label": "in review",
+                ]],
+            ],
+            "blocked_status_summary": [
+                "tone": "pending",
+                "summary": "Blocked: reason unknown",
+                "reason_unknown": true,
+            ],
+        ]))
+        XCTAssertEqual(parsed.inProgressRevisionStatus?.summary, "Waiting for isse#259 to merge (dependency)")
+        XCTAssertEqual(parsed.inProgressRevisionStatus?.blockers.first?.prLabel, "isse#259")
+        XCTAssertEqual(parsed.blockedStatusSummary?.reasonUnknown, true)
+
+        let rt = try XCTUnwrap(client.parseTaskRuntime([
+            "work_item_id": "task_reason_wire",
+            "dispatch_wait_reason": "waiting_dependency",
+            "dispatch_wait_label": "waiting for isse#259",
+            "dispatch_wait_blocker": [
+                "work_item_id": "task_dep",
+                "product_id": "prod_1",
+                "short_id": 259,
+                "kind": "task",
+                "title": "Add parser",
+                "pr_url": "https://github.com/brianduff/isse/pull/259",
+                "pr_label": "isse#259",
+                "state_label": "in review",
+            ],
+        ]))
+        XCTAssertEqual(rt.dispatchWaitBlocker?.prLabel, "isse#259")
+        XCTAssertEqual(rt.dispatchWaitBlocker?.stateLabel, "in review")
+    }
 }

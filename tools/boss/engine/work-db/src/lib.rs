@@ -1002,6 +1002,7 @@ mod read_only_tests;
 mod remediation_state;
 pub mod remote_input_cleanup;
 mod revision_ai_review;
+mod status_reason;
 pub mod sweep_handles;
 mod unscheduled_wait;
 mod wait_diagnostics;
