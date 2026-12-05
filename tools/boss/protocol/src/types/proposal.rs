@@ -1941,6 +1941,11 @@ pub struct OperatorQuestionView {
     /// inside `Task` / `WorkItem` keeps a small stack footprint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Box<super::OperatorQuestionProvenance>>,
+    /// True while a finding-decision explanation is still being generated.
+    /// The original wording stays on the card and remains answerable.
+    #[serde(default)]
+    #[builder(default)]
+    pub preparing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

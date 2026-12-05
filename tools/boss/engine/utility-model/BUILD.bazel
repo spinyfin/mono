@@ -15,6 +15,7 @@ rust_library(
         "//tools/boss/engine/comment-classifier:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
+        "//tools/boss/engine/finding-decision:__pkg__",
         "//tools/boss/engine/merge-intent-review:__pkg__",
         "//tools/boss/engine/pane-summary:__pkg__",
         "//tools/boss/engine/spawn-setup-probe:__pkg__",

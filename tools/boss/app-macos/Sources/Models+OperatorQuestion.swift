@@ -56,6 +56,9 @@ struct OperatorQuestion: Hashable {
     /// The PR and work item the question is about, when the engine recorded
     /// them. The card renders links from this, never from title text.
     var subject: OperatorQuestionSubject? = nil
+    /// True while the engine is still generating the plain-language explanation.
+    /// The original wording stays visible and remains answerable.
+    var preparing: Bool = false
 
     /// How many options the engine accepts on a multiple-choice question
     /// (`OperatorAnswerType::MIN_CHOICES` / `MAX_CHOICES`).
@@ -148,7 +151,8 @@ struct OperatorQuestion: Hashable {
             choices: choices,
             choiceItems: choiceItems,
             optionLabels: optionLabels,
-            subject: OperatorQuestionSubject.parse(answerTypeDict["subject"])
+            subject: OperatorQuestionSubject.parse(answerTypeDict["subject"]),
+            preparing: (dict["preparing"] as? Bool) ?? false
         )
     }
 
@@ -297,6 +301,8 @@ struct OperatorQuestionPresentation: Equatable {
     var optionLabels: AnswerOptionLabels? = nil
     /// PR and work item this question is about, linked from the card header.
     var subject: OperatorQuestionSubject? = nil
+    /// True while a finding-decision explanation is still being generated.
+    var preparing: Bool = false
 
     /// The inline question is capped here; the popover shows the whole text.
     static let inlineLineLimit = 3
@@ -318,7 +324,8 @@ extension OperatorQuestionPresentation {
             choices: question.choices,
             choiceItems: question.choiceItems,
             optionLabels: question.optionLabels,
-            subject: question.subject
+            subject: question.subject,
+            preparing: question.preparing
         )
     }
 }

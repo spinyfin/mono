@@ -741,6 +741,7 @@ dependencies = [
  "boss-execution-contracts",
  "boss-execution-runner",
  "boss-feature-flags",
+ "boss-finding-decision",
  "boss-gh-telemetry",
  "boss-github",
  "boss-http-retry",
@@ -1570,6 +1571,20 @@ dependencies = [
  "serde",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "boss-finding-decision"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-claude-client",
+ "boss-engine-utility-model",
+ "boss-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

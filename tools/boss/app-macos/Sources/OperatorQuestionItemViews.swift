@@ -55,6 +55,7 @@ struct OperatorQuestionSubjectHeader: View {
 struct OperatorQuestionItemRow: View {
     let item: OperatorChoiceItem
     let subject: OperatorQuestionSubject?
+    var choices: [String] = []
     @State private var showingDetail = false
 
     var body: some View {
@@ -64,10 +65,12 @@ struct OperatorQuestionItemRow: View {
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("operator-question-item-label-\(item.id)")
-            if let file = item.file {
+            if let explanation = FindingDecisionExplanation(item.detail ?? "", choices: choices) {
+                FindingDecisionContent(explanation: explanation)
+            } else if let file = item.file {
                 fileView(file)
             }
-            if let detail = item.detail {
+            if let detail = item.detail, FindingDecisionExplanation(detail, choices: choices) == nil {
                 DisclosureGroup("Details", isExpanded: $showingDetail) {
                     Text(detail)
                         .font(.caption)
@@ -113,6 +116,7 @@ struct OperatorQuestionItemChoiceButtons: View {
     let itemID: String
     let choices: [String]
     let selection: String?
+    var recommendation: FindingDecisionExplanation? = nil
     let onSelect: (String) -> Void
 
     var body: some View {
@@ -125,13 +129,10 @@ struct OperatorQuestionItemChoiceButtons: View {
                     HStack(spacing: 6) {
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                             .accessibilityHidden(true)
-                        Text(choice)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        FindingRecommendationLabel(choice: choice, recommendation: recommendation)
                     }
                 }
-                .buttonStyle(ChoiceButtonStyle(selected: selected))
+                .buttonStyle(ChoiceButtonStyle(selected: selected, recommended: recommendation?.choice == choice))
                 .help(choice)
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("operator-question-item-\(itemID)-choice-\(index)")
@@ -149,6 +150,7 @@ struct OperatorQuestionItemChoiceButtons: View {
 
     private struct ChoiceButtonStyle: ButtonStyle {
         let selected: Bool
+        let recommended: Bool
 
         func makeBody(configuration: Configuration) -> some View {
             configuration.label
@@ -161,7 +163,7 @@ struct OperatorQuestionItemChoiceButtons: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(selected ? Color.accentColor : Color.secondary.opacity(0.35), lineWidth: selected ? 1.5 : 1)
+                        .strokeBorder(selected || recommended ? Color.accentColor : Color.secondary.opacity(0.35), lineWidth: selected || recommended ? 1.5 : 1)
                 )
                 .opacity(configuration.isPressed ? 0.7 : 1)
                 .contentShape(RoundedRectangle(cornerRadius: 6))
