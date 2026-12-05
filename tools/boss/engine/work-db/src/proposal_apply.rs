@@ -248,7 +248,7 @@ pub(super) fn apply_in_transaction(
             ctx.question_worker,
             ctx.background_coordinator_enabled,
         ),
-        ProposalKind::Wait => apply_wait(payload_json).map(ApplyDecision::Applied),
+        ProposalKind::Wait => apply_wait(tx, execution_id, payload_json, proposal_id).map(ApplyDecision::Applied),
         ProposalKind::ReviewVerdict => apply_review_verdict(tx, execution_id, payload_json, proposal_id),
         ProposalKind::FollowupTask => anyhow::bail!(
             "no applier for `followup_task`; it stages via \
@@ -799,12 +799,23 @@ fn apply_blocked(
     Ok(outcome)
 }
 
-/// Persist the wait proposal as applied. The time-bounded hold itself lives
-/// in `boss_engine::wait_registry::WaitRegistry`, which the submit handler
-/// updates after attribution — the proposal row is the durable audit.
-fn apply_wait(payload_json: &str) -> Result<ApplyOutcome> {
-    let _: WaitProposalPayload =
+/// Persist the wait lifecycle atomically with proposal acceptance.
+fn apply_wait(tx: &Transaction<'_>, execution_id: &str, payload_json: &str, proposal_id: &str) -> Result<ApplyOutcome> {
+    let payload: WaitProposalPayload =
         serde_json::from_str(payload_json).context("wait proposal payload_json did not deserialize")?;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    super::execution_guardrails::record_declared_wait_in_tx(
+        tx,
+        crate::DeclareDurableWaitInput::builder()
+            .execution_id(execution_id)
+            .proposal_id(proposal_id)
+            .reason(payload.reason)
+            .maybe_waiting_on(payload.waiting_on)
+            .declared_at_epoch(now)
+            .expires_at_epoch(now.saturating_add(payload.duration_secs as i64))
+            .granted_secs(payload.duration_secs)
+            .build(),
+    )?;
     Ok(ApplyOutcome {
         applied_ref: None,
         post_commit_audit_line: None,

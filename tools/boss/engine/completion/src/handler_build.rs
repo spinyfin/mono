@@ -21,6 +21,7 @@ impl WorkerCompletionHandler {
         let local_metrics = Arc::new(Registry::new());
         register_metrics(&local_metrics);
         crate::answer_agent_observability::register_metrics(&local_metrics);
+        let wait_registry = Arc::new(crate::wait_registry::WaitRegistry::with_work_db(Arc::clone(&work_db)));
         Self {
             stop_locks: Default::default(),
             pending_no_op_completions: Default::default(),
@@ -57,7 +58,7 @@ impl WorkerCompletionHandler {
             background_children_horizon_secs: crate::background_children::DEFAULT_BACKGROUND_CHILDREN_HORIZON_SECS,
             run_done_silence_tracker: Arc::new(BuildWaitTracker::new()),
             hold_registry: Arc::new(crate::hold_registry::HoldRegistry::new()),
-            wait_registry: Arc::new(crate::wait_registry::WaitRegistry::new()),
+            wait_registry,
             teardown_registry: Arc::new(crate::teardown_registry::TeardownRegistry::new()),
             max_review_cycles: boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
             min_review_changed_lines: boss_engine_storage_values::pool_policy::DEFAULT_MIN_REVIEW_CHANGED_LINES,

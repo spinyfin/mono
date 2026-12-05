@@ -484,6 +484,20 @@ impl boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper for ServerState 
     async fn reap_worker(&self, execution_id: &str) {
         let _ = ServerState::release_worker_pane(self, execution_id).await;
     }
+
+    async fn reap_worker_with_outcome(
+        &self,
+        execution_id: &str,
+    ) -> boss_engine_runtime::stale_worker_sweep::StaleReapCleanupOutcome {
+        match ServerState::release_worker_pane(self, execution_id).await {
+            PaneReleaseOutcome::Reaped => boss_engine_runtime::stale_worker_sweep::StaleReapCleanupOutcome::Cleaned,
+            PaneReleaseOutcome::NoLiveWorker => {
+                boss_engine_runtime::stale_worker_sweep::StaleReapCleanupOutcome::Failed {
+                    detail: "pane_teardown_unconfirmed".to_owned(),
+                }
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -1803,7 +1817,9 @@ impl ServerState {
         let live_worker_states_for_completion = live_worker_states.clone();
         let hold_registry = Arc::new(boss_engine_completion::hold_registry::HoldRegistry::new());
         let hold_registry_for_state = hold_registry.clone();
-        let wait_registry = Arc::new(boss_engine_completion::wait_registry::WaitRegistry::new());
+        let wait_registry = Arc::new(boss_engine_completion::wait_registry::WaitRegistry::with_work_db(
+            work_db.clone(),
+        ));
         let wait_registry_for_state = wait_registry.clone();
         // Parked workers' activity folds in their own declared wait, so the
         // live-state registry reads the same registry `boss propose wait`
@@ -2470,6 +2486,7 @@ impl ServerState {
         self.transcript_path_cache.forget(run_id);
         self.run_cost_capture.forget(run_id);
         self.agy_background_tasks.forget(run_id);
+        self.wait_registry.forget(run_id);
     }
 
     pub(super) fn next_fanout_seq(&self) -> u64 {

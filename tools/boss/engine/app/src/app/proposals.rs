@@ -764,21 +764,32 @@ pub(super) async fn submit_for_caller(
             if let Some(payload) = wait_payload
                 && !already_submitted
             {
-                let now = boss_engine_utils::epoch_time::now_epoch_secs();
+                let durable_wait = work_db
+                    .list_durable_waits_for_execution(&caller.execution_id)
+                    .map_err(|err| ProposalSubmissionError::new(ProposalErrorCode::Internal, err.to_string()))?
+                    .into_iter()
+                    .find(|wait| wait.proposal_id.as_deref() == Some(proposal.id.as_str()))
+                    .ok_or_else(|| {
+                        ProposalSubmissionError::new(ProposalErrorCode::Internal, "accepted wait has no durable record")
+                    })?;
+                let now = durable_wait.declared_at;
                 // Order the wait against the hook stream so the snapshot
                 // cannot use an earlier Stop to hide a current input prompt.
                 let declared_after_seq = Some(server_state.accepted_hook_seq.load(Ordering::SeqCst));
-                match server_state.wait_registry.declare_after(
-                    &caller.execution_id,
-                    payload.reason,
-                    payload.waiting_on,
-                    payload.duration_secs,
-                    now,
-                    declared_after_seq,
+                match server_state.wait_registry.declare_with(
+                    boss_engine_completion::wait_registry::DeclareWaitInput::builder()
+                        .execution_id(&caller.execution_id)
+                        .reason(payload.reason)
+                        .maybe_waiting_on(payload.waiting_on)
+                        .duration_secs(payload.duration_secs)
+                        .now_epoch_secs(now)
+                        .maybe_declared_after_seq(declared_after_seq)
+                        .proposal_id(&proposal.id)
+                        .build(),
                 ) {
                     Ok(record) => {
                         server_state.broadcast_live_worker_states().await;
-                        // Expiry is observed lazily and emits no event, and an
+                        // Expiry is observed lazily, and an
                         // idle worker fires no hooks, so push one more
                         // snapshot just after the deadline to clear the app's
                         // "Waiting" caption.

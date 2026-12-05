@@ -1473,6 +1473,12 @@ async fn serve_scoped(
 
     post_bind.mark("orphan_reap");
 
+    let _guardrail_reconcile = boss_engine_runtime::guardrail_reconcile::reconcile_on_startup(
+        &server_state.work_db,
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+    );
+    post_bind.mark("guardrail_reconcile");
+
     // Re-drive pane spawn for Live `running` executions whose lease was
     // just re-adopted but whose pane was never issued (the previous
     // process died between `run_started` and `spawn_requested`). Runs
@@ -1921,6 +1927,11 @@ async fn serve_scoped(
         .await;
     let _gatekeeper_timeout_handle =
         boss_engine_runtime::gatekeeper_timeout_sweep::spawn_loop(gatekeeper_timeout_sweep);
+
+    let _guardrail_reconcile_handle = boss_engine_runtime::guardrail_reconcile::spawn_loop(
+        server_state.work_db.clone(),
+        boss_engine_runtime::guardrail_reconcile::DEFAULT_INTERVAL,
+    );
 
     let _stale_worker_sweep_handle = boss_engine_runtime::stale_worker_sweep::spawn_loop(
         boss_engine_runtime::stale_worker_sweep::StaleWorkerSweepDeps {
