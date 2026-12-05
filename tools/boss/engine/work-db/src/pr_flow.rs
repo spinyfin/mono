@@ -2931,7 +2931,6 @@ impl WorkDb {
                 .work_item_id(&question.work_item_id)
                 .question(&question.question)
                 .proposal_id(&canonical_proposal_id)
-                .chosen(&answer)
                 .maybe_disposition(disposition)
                 .pr_checker(pr_checker)
                 .actor(actor)
