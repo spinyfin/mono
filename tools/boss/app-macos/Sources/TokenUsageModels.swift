@@ -590,11 +590,13 @@ struct UsageRequestState<Report: Equatable & Sendable>: Equatable, Sendable {
         return true
     }
 
-    mutating func failOnDisconnect() {
-        guard pendingRequestId != nil || loading else { return }
+    @discardableResult
+    mutating func failOnDisconnect() -> Bool {
+        guard pendingRequestId != nil || loading else { return false }
         loading = false
         error = "Connection lost while loading token usage."
         pendingRequestId = nil
+        return true
     }
 }
 
