@@ -267,6 +267,35 @@ impl Fx {
         ));
         id
     }
+
+    fn failed_work_run(
+        &self,
+        item: &str,
+        error: Option<&str>,
+        driver: Option<&str>,
+        model: Option<&str>,
+        age: i64,
+    ) -> String {
+        let id = self.work_execution(item, "failed", age);
+        let error_sql = error.map_or("NULL".to_owned(), |text| format!("'{text}'"));
+        let driver_sql = driver.map_or("NULL".to_owned(), |text| format!("'{text}'"));
+        let model_sql = model.map_or("NULL".to_owned(), |text| format!("'{text}'"));
+        self.sql(&format!(
+            "UPDATE work_executions SET last_error = {error_sql}, driver = {driver_sql}, model = {model_sql},
+                 started_at = created_at WHERE id = '{id}'"
+        ));
+        id
+    }
+
+    fn clear_errors(&self, item: &str) {
+        self.sql(&format!(
+            "UPDATE work_executions SET last_error = NULL WHERE work_item_id = '{item}'"
+        ));
+        self.sql(&format!(
+            "UPDATE work_runs SET error_text = NULL WHERE execution_id IN
+             (SELECT id FROM work_executions WHERE work_item_id = '{item}')"
+        ));
+    }
 }
 
 fn run(
@@ -571,9 +600,9 @@ fn two_infrastructure_failures_stop_the_nominations_and_file_the_question_with_t
     assert_eq!(two.asked[0].reason, LadderReason::InfrastructureFailure);
     let question = fx.open_question(&id).expect("question filed");
     for expected in [
-        "crashed or timed out twice",
-        "ended failed: the pane died",
-        "ended orphaned: the pane died",
+        "crashed twice",
+        "the pane died",
+        "Keep trying because the recorded failures are in Boss's machinery",
     ] {
         assert!(
             question.question.explanation.contains(expected),
@@ -801,7 +830,77 @@ fn two_progression_timeouts_still_file_the_infrastructure_question() {
     let pass = fx.pass();
     assert_eq!((pass.minted.len(), pass.asked.len()), (0, 1), "{pass:?}");
     assert_eq!(pass.asked[0].reason, LadderReason::InfrastructureFailure);
+    let explanation = fx.open_question(&id).unwrap().question.explanation;
+    assert!(explanation.contains("timed out twice"), "{explanation}");
+    assert!(explanation.contains("elapsed 1800s (limit 1800s)"), "{explanation}");
+    assert!(
+        explanation.contains("Keep trying because the recorded failures are in Boss's machinery"),
+        "{explanation}"
+    );
 }
+
+#[test]
+fn give_up_question_names_a_driver_refusal_on_the_last_work_run() {
+    let fx = fx();
+    let id = fx.chore("Quota stopped the worker");
+    fx.failed_work_run(
+        &id,
+        Some("claude quota exhausted: Individual quota reached. Resets in 52h"),
+        Some("claude"),
+        Some("claude-opus"),
+        4 * HOUR,
+    );
+    fx.fail(&id, "declared_blocked");
+    for ago in [3 * HOUR, 2 * HOUR] {
+        let run = fx.past_run(&id, "failed", None, ago, "fp", S7);
+        fx.set_error(&run, "progression: driver error: turn.failed: overloaded");
+    }
+    let pass = fx.pass();
+    assert_eq!((pass.minted.len(), pass.asked.len()), (0, 1), "{pass:?}");
+    assert_eq!(pass.asked[0].reason, LadderReason::InfrastructureFailure);
+    let explanation = fx.open_question(&id).unwrap().question.explanation;
+    for expected in [
+        "Last work run: quota/provider limit",
+        "claude / claude-opus",
+        "Individual quota reached",
+        "driver refusal",
+        "turn.failed: overloaded",
+        "Keep trying because the recorded failures are in Boss's machinery",
+    ] {
+        assert!(explanation.contains(expected), "{expected}: {explanation}");
+    }
+    assert!(
+        !explanation.contains(REASON_NOT_RECORDED),
+        "recorded failures must not fall back to the unrecorded sentence: {explanation}"
+    );
+    let context = explanation.split("Details:").next().unwrap();
+    assert!(
+        !context.contains("exec_"),
+        "Context must not leak execution ids: {context}"
+    );
+}
+
+#[test]
+fn give_up_question_says_reason_not_recorded_when_nothing_was_stored() {
+    let fx = fx();
+    let id = fx.chore("Failed with no diagnostic");
+    fx.failed_work_run(&id, None, None, None, 4 * HOUR);
+    fx.fail(&id, "declared_blocked");
+    fx.past_run(&id, "failed", None, 3 * HOUR, "fp", S7);
+    fx.past_run(&id, "failed", None, 2 * HOUR, "fp", S7);
+    fx.clear_errors(&id);
+    let pass = fx.pass();
+    assert_eq!((pass.minted.len(), pass.asked.len()), (0, 1), "{pass:?}");
+    let explanation = fx.open_question(&id).unwrap().question.explanation;
+    assert!(explanation.contains(REASON_NOT_RECORDED), "{explanation}");
+    assert!(
+        explanation.contains("Last work run: reason not recorded"),
+        "{explanation}"
+    );
+    assert!(explanation.contains("Progression:"), "{explanation}");
+}
+
+const REASON_NOT_RECORDED: &str = "reason not recorded";
 
 #[test]
 fn a_question_filed_for_enotfound_runs_is_withdrawn_and_the_item_runs_again() {

@@ -1420,8 +1420,10 @@ pub(crate) fn fail_progression_in_transaction(
         params![execution_id, summary, now],
     )?;
     tx.execute(
-        "UPDATE work_executions SET status = 'failed', finished_at = ?2 WHERE id = ?1",
-        params![execution_id, now],
+        "UPDATE work_executions
+         SET status = 'failed', finished_at = ?2, last_error = COALESCE(?3, last_error)
+         WHERE id = ?1",
+        params![execution_id, now, summary],
     )?;
     query_execution(tx, execution_id).require("execution", execution_id)
 }
