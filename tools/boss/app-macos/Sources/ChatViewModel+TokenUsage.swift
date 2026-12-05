@@ -75,12 +75,47 @@ extension ChatViewModel {
         }
         let requestId = engine.sendGetExperimentOutcomes(query)
         guard let generation = experimentOutcomes.beginRequest(requestId: requestId, clearingReport: true) else {
+            if let message = experimentOutcomes.error {
+                experimentRegistry.receiveFailure(message)
+            }
             return
         }
+        experimentRegistry.clearError()
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 45_000_000_000)
             guard let self else { return }
-            _ = self.experimentOutcomes.failOnTimeout(generation: generation)
+            if self.experimentOutcomes.failOnTimeout(generation: generation),
+               let message = self.experimentOutcomes.error
+            {
+                self.experimentRegistry.receiveFailure(message)
+            }
+        }
+    }
+
+    /// Picker options backed by the held engine registry roster rather than the
+    /// per-experiment outcomes slot, so refreshes and per-key failures do not
+    /// blank or disable the Experiments picker.
+    func experimentPickerOptions(observed: [UsageObservedExperiment]) -> [ExperimentPickerOption] {
+        ExperimentComparisonBuilder.pickerOptions(
+            registered: experimentRegistry.entries,
+            observed: observed
+        )
+    }
+
+    /// Dismiss inline comparison errors. If no experiment registry roster is
+    /// held and no request is in flight, re-requests the roster so the picker
+    /// does not stay stuck in a loading state with nothing pending.
+    func dismissExperimentComparisonError(sinceEpochS: Int64? = nil, untilEpochS: Int64? = nil) {
+        experimentUsage.error = nil
+        experimentOutcomes.error = nil
+        solComparison.error = nil
+        experimentRegistry.clearError()
+        if experimentRegistry.entries == nil, !experimentOutcomes.loading {
+            requestExperimentOutcomes(ExperimentOutcomesQuery(
+                experiment: nil,
+                sinceEpochS: sinceEpochS,
+                untilEpochS: untilEpochS
+            ))
         }
     }
 
@@ -197,7 +232,9 @@ extension ChatViewModel {
     }
 
     func receiveExperimentOutcomes(_ report: ExperimentOutcomesReport, requestId: String?) {
-        _ = experimentOutcomes.receive(report, requestId: requestId)
+        if experimentOutcomes.receive(report, requestId: requestId) {
+            experimentRegistry.receive(report)
+        }
     }
 
     func receiveSolComparison(_ report: SolComparisonReport, requestId: String?) {
@@ -208,20 +245,25 @@ extension ChatViewModel {
     /// engine's reason inline. Returns true only when this error's request id
     /// matches an in-flight usage or experiment request.
     func receiveTokenUsageError(message: String, requestId: String?) -> Bool {
-        tokenUsage.receiveError(message: message, requestId: requestId)
-            || tokenUsageSeries.receiveError(message: message, requestId: requestId)
-            || experimentUsage.receiveError(message: message, requestId: requestId)
-            || experimentOutcomes.receiveError(message: message, requestId: requestId)
-            || solComparison.receiveError(message: message, requestId: requestId)
-            || topRuns.receiveError(message: message, requestId: requestId)
-            || receiveWorkItemCostError(message: message, requestId: requestId)
+        if tokenUsage.receiveError(message: message, requestId: requestId) { return true }
+        if tokenUsageSeries.receiveError(message: message, requestId: requestId) { return true }
+        if experimentUsage.receiveError(message: message, requestId: requestId) { return true }
+        if experimentOutcomes.receiveError(message: message, requestId: requestId) {
+            experimentRegistry.receiveFailure(message)
+            return true
+        }
+        if solComparison.receiveError(message: message, requestId: requestId) { return true }
+        if topRuns.receiveError(message: message, requestId: requestId) { return true }
+        return receiveWorkItemCostError(message: message, requestId: requestId)
     }
 
     func failTokenUsageOnDisconnect() {
         tokenUsage.failOnDisconnect()
         tokenUsageSeries.failOnDisconnect()
         experimentUsage.failOnDisconnect()
-        experimentOutcomes.failOnDisconnect()
+        if experimentOutcomes.failOnDisconnect(), let message = experimentOutcomes.error {
+            experimentRegistry.receiveFailure(message)
+        }
         solComparison.failOnDisconnect()
         topRuns.failOnDisconnect()
         for key in Array(workItemCosts.keys) {

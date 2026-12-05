@@ -94,12 +94,17 @@ enum TokenUsageCapture {
                         ready = model.tokenUsageSeries.report != nil
                         failure = model.tokenUsageSeries.error
                     } else if captureScene == .experimentsRegistry {
-                        ready = model.experimentOutcomes.report?.outcomes.experiment == model.experimentOutcomes.report?.experiments.first?.key
+                        let expectedFirst = ExperimentComparisonBuilder.pickerOptions(
+                            registered: model.experimentRegistry.entries,
+                            observed: []
+                        ).first?.target.experimentKey
+                        ready = expectedFirst != nil
+                            && model.experimentOutcomes.report?.outcomes.experiment == expectedFirst
                             && model.experimentOutcomes.report != nil
-                        failure = model.experimentOutcomes.error
+                        failure = model.experimentRegistry.error ?? model.experimentOutcomes.error
                     } else if captureScene == .experimentsSol {
-                        ready = model.solComparison.report != nil && model.experimentOutcomes.report != nil
-                        failure = model.solComparison.error ?? model.experimentOutcomes.error
+                        ready = model.solComparison.report != nil && model.experimentRegistry.entries != nil
+                        failure = model.solComparison.error ?? model.experimentRegistry.error
                     } else if captureScene.isExperiments {
                         ready = model.experimentUsage.report != nil
                             && model.experimentOutcomes.report?.outcomes.experiment == "batched_search"

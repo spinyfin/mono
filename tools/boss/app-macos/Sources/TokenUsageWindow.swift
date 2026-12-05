@@ -363,10 +363,10 @@ struct TokenUsageWindow: View {
                 }
             }
         }
-        .onChange(of: chatModel.experimentOutcomes.report) { _, report in
-            guard tab == .experiments, selectedComparisonTarget == nil, let report else { return }
+        .onChange(of: chatModel.experimentRegistry.entries) { _, entries in
+            guard tab == .experiments, selectedComparisonTarget == nil, let entries else { return }
             let options = ExperimentComparisonBuilder.pickerOptions(
-                registered: report.experiments,
+                registered: entries,
                 observed: toolbarExperiments
             )
             if let first = options.first?.target {
@@ -449,9 +449,10 @@ struct TokenUsageWindow: View {
     private var experimentsContent: some View {
         if let message = experimentComparisonError {
             inlineBanner(message) {
-                chatModel.experimentUsage.error = nil
-                chatModel.experimentOutcomes.error = nil
-                chatModel.solComparison.error = nil
+                let rows = makeQuery()
+                let sinceOpt: Int64? = range == .all ? nil : rows.sinceEpochS
+                let untilOpt: Int64? = range == .all ? nil : rows.untilEpochS
+                chatModel.dismissExperimentComparisonError(sinceEpochS: sinceOpt, untilEpochS: untilOpt)
             }
         }
         TokenUsageExperimentsView(
@@ -632,11 +633,7 @@ struct TokenUsageWindow: View {
     }
 
     private var comparisonOptions: [ExperimentPickerOption] {
-        ExperimentComparisonBuilder.pickerOptions(
-            registered: chatModel.experimentOutcomes.report?.experiments,
-            error: chatModel.experimentOutcomes.error,
-            observed: toolbarExperiments
-        )
+        chatModel.experimentPickerOptions(observed: toolbarExperiments)
     }
 
     private var effectiveComparisonTarget: ExperimentComparisonTarget? {
@@ -657,7 +654,7 @@ struct TokenUsageWindow: View {
             )
         ) {
             if comparisonOptions.isEmpty {
-                Text(chatModel.experimentOutcomes.error == nil ? "Loading experiments…" : "Experiments unavailable")
+                Text(chatModel.experimentRegistry.error == nil ? "Loading experiments…" : "Experiments unavailable")
                     .tag(Optional<ExperimentComparisonTarget>.none)
             }
             ForEach(comparisonOptions) { option in
@@ -666,7 +663,7 @@ struct TokenUsageWindow: View {
         }
         .disabled(comparisonOptions.isEmpty)
         .frame(maxWidth: 320)
-        .help(chatModel.experimentOutcomes.error ?? "Select an experiment (or Sol vs Astra) to compare Treatment vs Control")
+        .help(chatModel.experimentRegistry.error ?? "Select an experiment (or Sol vs Astra) to compare Treatment vs Control")
     }
 
     private func primaryStageForTarget(_ target: ExperimentComparisonTarget?) -> String? {
@@ -676,7 +673,7 @@ struct TokenUsageWindow: View {
         {
             return stage
         }
-        return chatModel.experimentOutcomes.report?.experiments.first(where: { $0.key == key })?.primaryStage
+        return chatModel.experimentRegistry.entries?.first(where: { $0.key == key })?.primaryStage
     }
 
     private var activeExperimentPrimaryStage: String? {
@@ -690,7 +687,7 @@ struct TokenUsageWindow: View {
         {
             return label
         }
-        return chatModel.experimentOutcomes.report?.experiments.first(where: { $0.key == key })?.runPredicateLabel
+        return chatModel.experimentRegistry.entries?.first(where: { $0.key == key })?.runPredicateLabel
     }
 
     private var effectiveReachedStage: Bool {
@@ -699,7 +696,7 @@ struct TokenUsageWindow: View {
 
     private var availableExperimentDrivers: [String] {
         guard let key = effectiveComparisonTarget?.experimentKey else { return [] }
-        let entry = chatModel.experimentOutcomes.report?.experiments.first(where: { $0.key == key })
+        let entry = chatModel.experimentRegistry.entries?.first(where: { $0.key == key })
         let outcomes = chatModel.experimentOutcomes.report?.outcomes
         let matched = outcomes?.experiment == key ? outcomes : nil
         let treatmentDrivers = matched?.arms.first(where: { $0.arm == "treatment" })?.byDriver.map(\.driver) ?? []
@@ -1215,9 +1212,9 @@ struct TokenUsageWindow: View {
 
     private var experimentComparisonError: String? {
         if effectiveComparisonTarget == .sol {
-            return chatModel.solComparison.error ?? chatModel.experimentOutcomes.error
+            return chatModel.solComparison.error ?? chatModel.experimentRegistry.error
         }
-        return chatModel.experimentOutcomes.error ?? chatModel.experimentUsage.error
+        return chatModel.experimentOutcomes.error ?? chatModel.experimentUsage.error ?? chatModel.experimentRegistry.error
     }
 
     private var experimentComparisonSnapshot: ExperimentComparisonSnapshot? {
@@ -1230,11 +1227,16 @@ struct TokenUsageWindow: View {
             let matchingUsage = requestedExperimentUsageKey == key ? chatModel.experimentUsage.report : nil
             let outcomesReport = chatModel.experimentOutcomes.report
             let hasMatchingOutcomes = outcomesReport?.outcomes.experiment == key
-            guard outcomesReport != nil, matchingUsage != nil || hasMatchingOutcomes else { return nil }
+            let registryEntries = chatModel.experimentRegistry.entries
+            guard registryEntries != nil || outcomesReport != nil,
+                  matchingUsage != nil || hasMatchingOutcomes
+            else { return nil }
             return ExperimentComparisonBuilder.buildExperiment(
                 key: key,
                 usageReport: matchingUsage,
                 outcomesReport: outcomesReport,
+                registryEntries: registryEntries,
+                masterSwitchOn: chatModel.experimentRegistry.masterSwitchOn,
                 estimateUsd: estimateUsd,
                 driverFilter: selectedExperimentDriver
             )
@@ -1378,7 +1380,7 @@ struct TokenUsageWindow: View {
         switch effectiveComparisonTarget {
         case .sol:
             chatModel.requestSolComparison(since: sinceOpt, until: untilOpt)
-            if chatModel.experimentOutcomes.report == nil {
+            if chatModel.experimentRegistry.entries == nil {
                 chatModel.requestExperimentOutcomes(ExperimentOutcomesQuery(
                     experiment: nil,
                     sinceEpochS: sinceOpt,
