@@ -480,6 +480,11 @@ impl ChatService {
         self.ask(|reply| Command::IsIdle { reply }).await
     }
 
+    /// Highest context-token usage reported by ACP `usage_update` frames in this generation.
+    pub async fn peak_context_tokens(&self) -> Result<u64, ChatError> {
+        self.ask(|reply| Command::PeakContextTokens { reply }).await
+    }
+
     /// Withdraw/cancel only this intent, never a later turn in the same session.
     pub async fn cancel_engine_prompt(&self, intent_id: u64) -> Result<bool, ChatError> {
         self.ask(|reply| Command::CancelEngine { intent_id, reply }).await?

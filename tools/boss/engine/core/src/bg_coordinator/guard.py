@@ -83,7 +83,34 @@ def permitted(payload, root):
         return (len(rest) >= 2 and rest[1] in verbs.get(rest[0], set())
                 and not any(arg.startswith(("--socket", "--output", "--redeliver")) for arg in rest))
     if name == "bossctl":
-        return rest in (["health"], ["status"])
+        if any(arg.startswith(("--socket", "--force", "--state-root")) for arg in rest):
+            return False
+        if rest in (["health"], ["status"], ["health", "--json"], ["status", "--json"]):
+            return True
+        if rest and rest[0] == "probe":
+            allowed_flags = {"--urgent", "--no-interrupt", "--json", "--no-retry", "--help"}
+            flags = [arg for arg in rest[1:] if arg.startswith("-")]
+            positional = [arg for arg in rest[1:] if not arg.startswith("-")]
+            return all(flag in allowed_flags for flag in flags) and (len(positional) == 2 or "--help" in flags)
+        if rest[:2] == ["agents", "stop"]:
+            allowed_flags = {"--json", "--no-retry", "--help"}
+            flags = [arg for arg in rest[2:] if arg.startswith("-")]
+            positional = [arg for arg in rest[2:] if not arg.startswith("-")]
+            return all(flag in allowed_flags for flag in flags) and (len(positional) == 1 or "--help" in flags)
+        if rest[:2] == ["work", "start"]:
+            allowed_flags = {"--priority", "--preferred-workspace-id", "--host", "--json", "--no-retry", "--help"}
+            flags = [arg.split("=", 1)[0] for arg in rest[2:] if arg.startswith("-")]
+            return all(flag in allowed_flags for flag in flags) and len(rest) >= 3
+        if rest[:2] == ["work", "cancel"]:
+            allowed_flags = {"--json", "--no-retry", "--help"}
+            flags = [arg for arg in rest[2:] if arg.startswith("-")]
+            positional = [arg for arg in rest[2:] if not arg.startswith("-")]
+            return all(flag in allowed_flags for flag in flags) and (len(positional) == 1 or "--help" in flags)
+        if rest[:2] == ["executions", "cancel"]:
+            allowed_flags = {"--work-item", "--reason", "--json", "--no-retry", "--help"}
+            flags = [arg.split("=", 1)[0] for arg in rest[2:] if arg.startswith("-")]
+            return all(flag in allowed_flags for flag in flags) and len(rest) >= 3
+        return False
     if name == "cube":
         return rest in (["workspace", "summary"], ["workspace", "summary", "--json"])
     if name == "gh":

@@ -50,9 +50,9 @@ impl WorkDb {
         collect_rows(stmt.query_map([], map_gatekeeper_event)?)
     }
 
-    pub fn bg_coordinator_resolved_count(&self, spawn_token: &str) -> Result<u64> {
+    pub fn bg_coordinator_finished_count(&self, spawn_token: &str) -> Result<u64> {
         Ok(self.connect()?.query_row(
-            "SELECT COUNT(*) FROM gatekeeper_events WHERE coordinator_spawn_token = ?1 AND state = 'resolved'",
+            "SELECT COUNT(*) FROM gatekeeper_events WHERE coordinator_spawn_token = ?1 AND state IN ('resolved', 'passthrough')",
             [spawn_token],
             |row| row.get(0),
         )?)
@@ -95,7 +95,7 @@ mod tests {
         drop(db);
         let db = WorkDb::open(dir.path().join("state.db")).unwrap();
         let plan: String = db.connect().unwrap().query_row(
-            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM gatekeeper_events WHERE coordinator_spawn_token = 'generation' AND state = 'resolved'",
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM gatekeeper_events WHERE coordinator_spawn_token = 'generation' AND state IN ('resolved', 'passthrough')",
             [], |row| row.get(3)).unwrap();
         assert!(plan.contains("gatekeeper_events_by_generation_state"), "{plan}");
     }
@@ -119,7 +119,23 @@ mod tests {
             "interactive"
         );
         assert_eq!(db.bg_coordinator_peak_context("background").unwrap(), 0);
-        assert_eq!(db.bg_coordinator_resolved_count("background").unwrap(), 0);
+        assert_eq!(db.bg_coordinator_finished_count("background").unwrap(), 0);
+        let product = crate::test_support::create_product(&db);
+        for (idx, state) in ["evaluating", "resolved", "passthrough"].into_iter().enumerate() {
+            let task = crate::test_support::create_active_chore(&db, &product, &format!("item-{idx}"));
+            let exec = crate::test_support::create_execution_started_now(&db, &task);
+            db.connect()
+                .unwrap()
+                .execute(
+                    "INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, created_at,
+                     original_payload_json, state, task_description_sha256, task_snapshot_updated_at,
+                     trigger_kind, coordinator_spawn_token)
+                     VALUES (?1, ?2, ?3, ?4, '100', '{}', ?5, 'sha', '100', 'live_blocked', 'background')",
+                    params![format!("ev-{idx}"), task, product, exec, state],
+                )
+                .unwrap();
+        }
+        assert_eq!(db.bg_coordinator_finished_count("background").unwrap(), 2);
         for available in [false, true] {
             db.set_bg_coordinator_available(available).unwrap();
             assert_eq!(unavailable(&db.connect().unwrap()).unwrap(), !available);

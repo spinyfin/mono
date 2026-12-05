@@ -78,11 +78,13 @@ impl ServerState {
         if let Err(error) = host.register_survivor().await {
             tracing::warn!(?error, "background session registration needs supervisor recovery");
         }
-        let supervisor = boss_engine_runtime::bg_coordinator::spawn_bg_coordinator_supervisor(Supervisor {
-            host,
-            feature_flags: self.feature_flags.clone(),
-            publisher: self.publisher.clone(),
-        });
+        let supervisor = boss_engine_runtime::bg_coordinator::spawn_bg_coordinator_supervisor(
+            Supervisor::builder()
+                .host(host)
+                .feature_flags(self.feature_flags.clone())
+                .publisher(self.publisher.clone())
+                .build(),
+        );
         self.bg_coordinator
             .lock()
             .expect("background slot mutex poisoned")

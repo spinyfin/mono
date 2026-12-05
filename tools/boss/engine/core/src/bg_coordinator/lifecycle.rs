@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
-use boss_engine_coordinator_chat::{ChatService, CredentialRedactor, HostEndpoint, ServiceTuning};
-use boss_tmux::{DisplayField, NewSession, Tmux};
+use boss_engine_coordinator_chat::{ChatService, CredentialRedactor, HostEndpoint};
+use boss_tmux::{DisplayField, KillSessionError, NewSession, Tmux};
 use boss_work_db::bg_coordinator::BgCoordinatorRecord;
 
 use super::{BgCoordinatorObserver, environment};
@@ -68,12 +68,12 @@ impl Host {
         let Some(token) = self.tmux.show_environment(SESSION, "BOSS_SPAWN_TOKEN").await? else {
             return Ok(None);
         };
-        let pid = self.pid().await?;
-        self.observer.trust_root(Some(pid));
         ensure!(
             token == record.spawn_token,
             "background tmux generation does not match durable identity"
         );
+        let pid = self.pid().await?;
+        self.observer.trust_root(Some(pid));
         let events = self.db.active_bg_coordinator_events()?;
         let active = events.iter().find(|event| {
             event.state == boss_protocol::GatekeeperEventState::Evaluating
@@ -140,6 +140,11 @@ impl Host {
             environment.insert("BOSS_BIN".into(), format!("{bin}/boss"));
         }
         crate::tmux_session_options::prepare_server(&self.tmux).await?;
+        // A token-mismatched survivor cannot be adopted; tear it down verified
+        // before creating the replacement session with the same fixed name.
+        if let Some(stale) = self.tmux.show_environment(SESSION, "BOSS_SPAWN_TOKEN").await? {
+            self.tmux.kill_session_verified(SESSION, &stale).await?;
+        }
         self.tmux
             .new_session(&NewSession {
                 name: SESSION.into(),
@@ -173,10 +178,7 @@ impl Host {
         std::fs::write(generation.dir().join("setup-complete"), b"background\n")?;
         record.pane_id = Some(self.tmux.display_message(SESSION, DisplayField::PaneId).await?);
         self.db.save_bg_coordinator_record(&record)?;
-        let tuning = ServiceTuning {
-            deny_permissions: true,
-            ..self.chat.service_tuning.clone()
-        };
+        let tuning = self.context(&record.spawn_token).service_tuning;
         let service = chat_backend::start_and_wait_for_service(
             generation,
             endpoint,
@@ -208,15 +210,24 @@ impl Host {
     }
 
     pub async fn retire(&self, session: Option<Session>) -> Result<()> {
-        // Revoke RPC authority before cancelling or replacing the process.
+        // Revoke RPC authority and PID trust root before cancelling or
+        // replacing the process, even if teardown later errors.
         self.observer.bind(None);
+        self.observer.trust_root(None);
         if let Some(session) = session {
             session.service.shutdown().await;
         }
         if let Some(record) = self.db.bg_coordinator_record()? {
-            self.tmux.kill_session_verified(SESSION, &record.spawn_token).await?;
+            match self.tmux.kill_session_verified(SESSION, &record.spawn_token).await {
+                Ok(_) => {}
+                Err(KillSessionError::TokenMismatch { actual, .. }) => {
+                    self.tmux.kill_session_verified(SESSION, &actual).await?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else if let Some(actual) = self.tmux.show_environment(SESSION, "BOSS_SPAWN_TOKEN").await? {
+            self.tmux.kill_session_verified(SESSION, &actual).await?;
         }
-        self.observer.trust_root(None);
         Ok(())
     }
 

@@ -51,6 +51,9 @@ pub(super) enum Command {
     IsIdle {
         reply: oneshot::Sender<bool>,
     },
+    PeakContextTokens {
+        reply: oneshot::Sender<u64>,
+    },
     SendOperator {
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
         text: String,
@@ -130,6 +133,7 @@ struct PromptWatcher {
 }
 
 /// The conversation and what is needed to extend it.
+#[derive(bon::Builder)]
 struct Conversation {
     reducer: ConversationReducer,
     intent: IntentLog,
@@ -139,9 +143,14 @@ struct Conversation {
     /// Permission requests this service has already written an answer for
     /// whose echo has not yet cleared them from the reducer, tagged with the
     /// connection epoch that wrote the answer.
+    #[builder(default)]
     answered_permissions: HashMap<String, u64>,
     /// Tracked engine prompts awaiting wire dispatch and/or prompt response.
+    #[builder(default)]
     prompt_watchers: HashMap<u64, PromptWatcher>,
+    /// Highest `usage_update.used` observed in this generation.
+    #[builder(default)]
+    peak_context_tokens: u64,
 }
 
 /// How the conversation reaches the app.
@@ -241,13 +250,12 @@ impl Actor {
                 tuning: init.tuning,
                 commands: init.commands,
             },
-            convo: Conversation {
-                reducer: init.reducer,
-                intent: init.intent,
-                client_message_ids: init.client_message_ids,
-                answered_permissions: HashMap::new(),
-                prompt_watchers: HashMap::new(),
-            },
+            convo: Conversation::builder()
+                .peak_context_tokens(init.reducer.state().usage.as_ref().map_or(0, |u| u.used))
+                .reducer(init.reducer)
+                .intent(init.intent)
+                .client_message_ids(init.client_message_ids)
+                .build(),
             publish: Publishing {
                 pushes: init.pushes,
                 status: init.status,
@@ -341,6 +349,9 @@ impl Actor {
             Command::IsIdle { reply } => {
                 let queue = self.convo.reducer.queue();
                 let _ = reply.send(self.is_live_for_writes() && !queue.is_busy() && queue.queued_len() == 0);
+            }
+            Command::PeakContextTokens { reply } => {
+                let _ = reply.send(self.convo.peak_context_tokens);
             }
             Command::SendOperator {
                 attachments,
@@ -752,6 +763,9 @@ impl Actor {
                 continue;
             }
             let delta = self.convo.reducer.apply_record(&record);
+            if let Some(usage) = self.convo.reducer.state().usage.as_ref() {
+                self.convo.peak_context_tokens = self.convo.peak_context_tokens.max(usage.used);
+            }
             if let Some(intent_id) = delta.sent_intent_id
                 && let Some(watcher) = self.convo.prompt_watchers.get_mut(&intent_id)
                 && let Some(tx) = watcher.sent.take()

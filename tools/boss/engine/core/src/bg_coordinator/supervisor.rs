@@ -29,10 +29,13 @@ pub fn should_rotate(idle: bool, peak_context: u64, resolved: u64, idle_for: Dur
     idle && (peak_context >= ROTATION_CONTEXT_TOKENS || (resolved >= 20 && idle_for >= Duration::from_secs(300)))
 }
 
+#[derive(bon::Builder)]
 pub struct Supervisor {
     pub host: Host,
     pub feature_flags: Arc<FeatureFlagsStore>,
     pub publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>,
+    #[builder(default = POLL)]
+    pub poll_interval: Duration,
 }
 
 /// Dropping/sending shutdown detaches the service but leaves tmux alive for
@@ -73,19 +76,9 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
         sweep
             .run_startup_reconciliation(boss_engine_utils::epoch_time::now_epoch_secs())
             .await;
+        let poll = supervisor.poll_interval;
         // Timeout promotion runs independently even when an ACP setup stalls.
-        let timeout_sweep = sweep.clone();
-        let mut timeout_stop = stop.clone();
-        let timeout_task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = timeout_stop.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(15)) => {
-                        timeout_sweep.run_pass(boss_engine_utils::epoch_time::now_epoch_secs()).await;
-                    }
-                }
-            }
-        });
+        let timeout_task = crate::gatekeeper_timeout_sweep::spawn_loop(sweep.clone());
         loop {
             let enabled = supervisor.feature_flags.is_enabled("background_coordinator");
             if !enabled {
@@ -113,7 +106,7 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                         cancelled_at = None;
                         false
                     } else {
-                        since.elapsed() >= POLL
+                        since.elapsed() >= poll
                     }
                 } else {
                     false
@@ -169,12 +162,12 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                             Ok(false) => {}
                             Err(error) => {
                                 tracing::warn!(?error, "background timeout cancellation failed");
-                                cancelled_at = Some(Instant::now() - POLL);
+                                cancelled_at = Some(Instant::now() - poll);
                             }
                         }
                     }
                 }
-                _ = tokio::time::sleep(if retry_at > Instant::now() { POLL.min(retry_at.saturating_duration_since(Instant::now())) } else { POLL }) => {}
+                _ = tokio::time::sleep(if retry_at > Instant::now() { poll.min(retry_at.saturating_duration_since(Instant::now())) } else { poll }) => {}
             }
         }
         timeout_task.abort();
@@ -221,10 +214,15 @@ impl Supervisor {
             if !idle {
                 *last_active = Instant::now();
             }
+            let peak_context = self
+                .host
+                .db
+                .bg_coordinator_peak_context(&live.record.spawn_token)?
+                .max(live.service.peak_context_tokens().await?);
             if should_rotate(
                 idle,
-                self.host.db.bg_coordinator_peak_context(&live.record.spawn_token)?,
-                self.host.db.bg_coordinator_resolved_count(&live.record.spawn_token)?,
+                peak_context,
+                self.host.db.bg_coordinator_finished_count(&live.record.spawn_token)?,
                 last_active.elapsed(),
             ) {
                 self.host.retire(session.take()).await?;

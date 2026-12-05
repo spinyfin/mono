@@ -937,11 +937,33 @@ pub async fn initialize_acp_session(
         .pointer("/params/_meta/claudeCode/options/settings/effortLevel")
         .and_then(Value::as_str)
     {
-        let mut effort_req = build_set_model_request(5, &session_info.session_id, effort);
-        effort_req["params"]["configId"] = json!("effort");
-        send_setup_rpc(&mut connection, 5, &effort_req, deadline, &mut unauthenticated)
-            .await
-            .context("ACP session/set_config_option(effort)")?;
+        let advertised = new_res.get("configOptions").and_then(Value::as_array).map(|opts| {
+            opts.iter()
+                .any(|opt| opt.get("id").and_then(Value::as_str) == Some("effort"))
+        });
+        if advertised == Some(false) {
+            tracing::warn!(
+                effort,
+                "ACP session/new did not advertise config option `effort`; skipping session/set_config_option"
+            );
+        } else {
+            let mut effort_req = build_set_model_request(5, &session_info.session_id, effort);
+            effort_req["params"]["configId"] = json!("effort");
+            if let Err(error) = send_setup_rpc(&mut connection, 5, &effort_req, deadline, &mut unauthenticated).await {
+                if error
+                    .downcast_ref::<SetupRpcError>()
+                    .is_some_and(|rpc| matches!(rpc.code, Some(-32601) | Some(-32602)))
+                {
+                    tracing::warn!(
+                        effort,
+                        ?error,
+                        "ACP adapter rejected config option `effort`; continuing with settings effortLevel"
+                    );
+                } else {
+                    return Err(error).context("ACP session/set_config_option(effort)");
+                }
+            }
+        }
     }
 
     if unauthenticated {
@@ -1073,6 +1095,23 @@ pub fn failure_auth_state(error: &anyhow::Error) -> CoordinatorChatAuthState {
     }
 }
 
+#[derive(Debug)]
+struct SetupRpcError {
+    code: Option<i64>,
+    message: String,
+}
+
+impl std::fmt::Display for SetupRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.code {
+            Some(code) => write!(f, "JSON-RPC error {code}: {}", self.message),
+            None => write!(f, "JSON-RPC error: {}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for SetupRpcError {}
+
 fn format_rpc_error(error: &Value) -> anyhow::Error {
     let code = error.get("code").and_then(Value::as_i64);
     let message = error
@@ -1082,10 +1121,10 @@ fn format_rpc_error(error: &Value) -> anyhow::Error {
     if boss_engine_coordinator_chat::is_login_required_error(code, message) {
         return anyhow::Error::new(LoginRequired(message.to_owned()));
     }
-    match code {
-        Some(code) => anyhow!("JSON-RPC error {code}: {message}"),
-        None => anyhow!("JSON-RPC error: {message}"),
-    }
+    anyhow::Error::new(SetupRpcError {
+        code,
+        message: message.to_owned(),
+    })
 }
 
 /// Start [`ChatService`] for a generation and wait until it catches up and
