@@ -448,6 +448,172 @@ fn overlap_handles_zero_length_and_inverted_query_windows_and_unsupported() {
 }
 
 #[test]
+fn overlap_carries_sub_threshold_backward_wall_step_into_bounds_and_uncertainty() {
+    // 10s asleep with a -1,500ms wall step (below the 2,000ms discontinuity threshold).
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let s0 = clock.sample().unwrap();
+    clock.advance_asleep(Duration::from_secs(10));
+    clock.step_wall_clock_ms(-1_500);
+    let s1 = clock.sample().unwrap();
+
+    let BracketOutcome::Measured(bracket) = evaluate_bracket(&s0, &s1, &BracketConfig::default()) else {
+        panic!("expected measured bracket");
+    };
+    assert_eq!(bracket.epoch_discontinuity, None);
+    assert_eq!(bracket.wall_delta_ms(), 8_500);
+    assert_eq!(bracket.continuous_delta_ms(), 10_000);
+    assert_eq!(bracket.suspended_ms(), 10_000);
+    assert_eq!(bracket.epoch_skew_ms(), -1_500);
+    assert_eq!(bracket.epoch_skew_abs_ms(), 1_500);
+
+    // Querying the full 8,500ms wall interval must NOT silently drop 1,500ms or claim 0 uncertainty.
+    let overlap = bounded_suspension_overlap(
+        LOCAL_HOST_ID,
+        BASE_WALL_MS,
+        BASE_WALL_MS + 8_500,
+        std::slice::from_ref(&bracket),
+        DEFAULT_POINT_RESOLUTION_MS,
+    );
+    assert_eq!(overlap.coverage, OverlapCoverage::Full);
+    assert_eq!(overlap.covered_ms, 8_500);
+    assert_eq!(overlap.suspended_min_ms, 8_500);
+    assert_eq!(overlap.suspended_max_ms, 10_000);
+    assert_eq!(overlap.uncertainty_ms, 1_500);
+    assert_eq!(overlap.point_suspended_ms, None);
+    assert_eq!(overlap.sleep_overlap, SleepOverlapTruth::Confirmed);
+}
+
+#[test]
+fn overlap_backward_wall_step_prevents_false_confirmed_on_partial_query() {
+    // 100s continuous (90s asleep + 10s awake) with a -1,900ms wall step -> wall span 98.1s.
+    // All 90s of sleep could lie in the first 90s of physical time (outside the last 10s wall query).
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let s0 = clock.sample().unwrap();
+    clock.advance_asleep(Duration::from_secs(90));
+    clock.advance_awake(Duration::from_secs(10));
+    clock.step_wall_clock_ms(-1_900);
+    let s1 = clock.sample().unwrap();
+
+    let BracketOutcome::Measured(bracket) = evaluate_bracket(&s0, &s1, &BracketConfig::default()) else {
+        panic!("expected measured bracket");
+    };
+    assert_eq!(bracket.epoch_discontinuity, None);
+    assert_eq!(bracket.wall_delta_ms(), 98_100);
+    assert_eq!(bracket.epoch_skew_abs_ms(), 1_900);
+
+    // Query the last 10s of the wall span: L_in = 10,000, L_out = 88,100, K = 1,900 -> L_out + K = 90,000.
+    let overlap = bounded_suspension_overlap(
+        LOCAL_HOST_ID,
+        BASE_WALL_MS + 88_100,
+        BASE_WALL_MS + 98_100,
+        std::slice::from_ref(&bracket),
+        DEFAULT_POINT_RESOLUTION_MS,
+    );
+    assert_eq!(overlap.coverage, OverlapCoverage::Full);
+    assert_eq!(overlap.suspended_min_ms, 0);
+    assert_eq!(overlap.suspended_max_ms, 11_900);
+    assert_eq!(overlap.uncertainty_ms, 11_900);
+    assert_eq!(overlap.point_suspended_ms, None);
+    assert_eq!(overlap.sleep_overlap, SleepOverlapTruth::Unknown);
+}
+
+#[test]
+fn overlap_carries_sub_threshold_forward_wall_step_and_small_step_within_resolution() {
+    // 10s asleep with a +1,500ms forward wall step -> wall span 11,500ms, skew = 1,500ms.
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let s0 = clock.sample().unwrap();
+    clock.advance_asleep(Duration::from_secs(10));
+    clock.step_wall_clock_ms(1_500);
+    let s1 = clock.sample().unwrap();
+
+    let BracketOutcome::Measured(bracket) = evaluate_bracket(&s0, &s1, &BracketConfig::default()) else {
+        panic!("expected measured bracket");
+    };
+    assert_eq!(bracket.epoch_discontinuity, None);
+    assert_eq!(bracket.epoch_skew_ms(), 1_500);
+    assert_eq!(bracket.epoch_skew_abs_ms(), 1_500);
+
+    let overlap = bounded_suspension_overlap(
+        LOCAL_HOST_ID,
+        BASE_WALL_MS,
+        BASE_WALL_MS + 11_500,
+        std::slice::from_ref(&bracket),
+        DEFAULT_POINT_RESOLUTION_MS,
+    );
+    assert_eq!(overlap.coverage, OverlapCoverage::Full);
+    assert_eq!(overlap.suspended_min_ms, 8_500);
+    assert_eq!(overlap.suspended_max_ms, 10_000);
+    assert_eq!(overlap.uncertainty_ms, 1_500);
+    assert_eq!(overlap.point_suspended_ms, None);
+    assert_eq!(overlap.sleep_overlap, SleepOverlapTruth::Confirmed);
+
+    // Small -200ms step stays within 1,000ms resolution: emits conservative bounds AND midpoint estimate.
+    let small_clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let t0 = small_clock.sample().unwrap();
+    small_clock.advance_asleep(Duration::from_secs(10));
+    small_clock.step_wall_clock_ms(-200);
+    let t1 = small_clock.sample().unwrap();
+
+    let BracketOutcome::Measured(small_bracket) = evaluate_bracket(&t0, &t1, &BracketConfig::default()) else {
+        panic!("expected measured bracket");
+    };
+    let small_overlap = bounded_suspension_overlap(
+        LOCAL_HOST_ID,
+        BASE_WALL_MS,
+        BASE_WALL_MS + 9_800,
+        std::slice::from_ref(&small_bracket),
+        DEFAULT_POINT_RESOLUTION_MS,
+    );
+    assert_eq!(small_overlap.coverage, OverlapCoverage::Full);
+    assert_eq!(small_overlap.suspended_min_ms, 9_800);
+    assert_eq!(small_overlap.suspended_max_ms, 10_000);
+    assert_eq!(small_overlap.uncertainty_ms, 200);
+    assert_eq!(small_overlap.point_suspended_ms, Some(9_900));
+    assert_eq!(small_overlap.sleep_overlap, SleepOverlapTruth::Confirmed);
+}
+
+#[test]
+fn overlap_carries_long_bracket_crystal_drift_into_uncertainty() {
+    // 24h asleep with 50 ppm oscillator/NTP drift (+4,320ms) — tolerated by evaluate_bracket.
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let s0 = clock.sample().unwrap();
+    clock.advance_asleep(Duration::from_secs(24 * 3600));
+    clock.step_wall_clock_ms(4_320);
+    let s1 = clock.sample().unwrap();
+
+    let BracketOutcome::Measured(bracket) = evaluate_bracket(&s0, &s1, &BracketConfig::default()) else {
+        panic!("expected measured bracket");
+    };
+    assert_eq!(bracket.epoch_discontinuity, None);
+    assert_eq!(bracket.epoch_skew_abs_ms(), 4_320);
+
+    // At 1,000ms resolution, 4,320ms drift exceeds resolution -> no point estimate.
+    let tight = bounded_suspension_overlap(
+        LOCAL_HOST_ID,
+        BASE_WALL_MS,
+        BASE_WALL_MS + 86_404_320,
+        std::slice::from_ref(&bracket),
+        DEFAULT_POINT_RESOLUTION_MS,
+    );
+    assert_eq!(tight.coverage, OverlapCoverage::Full);
+    assert_eq!(tight.suspended_min_ms, 86_395_680);
+    assert_eq!(tight.suspended_max_ms, 86_400_000);
+    assert_eq!(tight.uncertainty_ms, 4_320);
+    assert_eq!(tight.point_suspended_ms, None);
+    assert_eq!(tight.sleep_overlap, SleepOverlapTruth::Confirmed);
+
+    // At 5,000ms resolution, 4,320ms uncertainty fits -> point estimate is emitted.
+    let coarse = bounded_suspension_overlap(
+        LOCAL_HOST_ID,
+        BASE_WALL_MS,
+        BASE_WALL_MS + 86_404_320,
+        std::slice::from_ref(&bracket),
+        5_000,
+    );
+    assert_eq!(coarse.point_suspended_ms, Some(86_397_840));
+}
+
+#[test]
 fn unsupported_host_clock_returns_unsupported_error_not_zero_sleep() {
     let clock = UnsupportedHostClock::new("windows");
     let err = clock.sample().unwrap_err();

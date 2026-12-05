@@ -34,6 +34,8 @@ use thiserror::Error;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(unix)]
+mod posix;
 
 /// Logical host id used by Boss for the engine's own host, matching
 /// `work_executions.host_id` and `hosts.id`.
@@ -407,6 +409,39 @@ impl SampleBracket {
     pub const fn has_epoch_discontinuity(&self) -> bool {
         self.epoch_discontinuity.is_some()
     }
+
+    /// Signed difference `wall_delta_ms - continuous_delta_ms` (ms).
+    ///
+    /// Non-zero values below the discontinuity threshold represent tolerated
+    /// sub-threshold wall-clock steps or oscillator/NTP drift that still
+    /// widen wall-anchored overlap uncertainty.
+    pub const fn epoch_skew_ms(&self) -> i64 {
+        let wall = self.wall_delta_ms() as i128;
+        let cont = (self.continuous_delta_ns / 1_000_000) as i128;
+        clamp_i128_to_i64(wall - cont)
+    }
+
+    /// Conservative magnitude (ms) of the discrepancy between the bracket's
+    /// wall-clock span and its monotonic continuous span.
+    ///
+    /// Returns `0` when `wall_delta_ms` lies within the `[floor, ceil]`
+    /// millisecond truncation interval of `continuous_delta_ns`, and otherwise
+    /// returns the distance outside that interval.
+    pub const fn epoch_skew_abs_ms(&self) -> u64 {
+        let wall_ms = self.wall_delta_ms();
+        let cont_floor = self.continuous_delta_ns / 1_000_000;
+        let cont_ceil = self.continuous_delta_ns.div_ceil(1_000_000);
+        if wall_ms < 0 {
+            wall_ms.unsigned_abs().saturating_add(cont_ceil)
+        } else {
+            let w = wall_ms as u64;
+            if w < cont_floor {
+                cont_floor - w
+            } else {
+                w.saturating_sub(cont_ceil)
+            }
+        }
+    }
 }
 
 /// Reasons two consecutive samples cannot be subtracted to measure suspension.
@@ -557,8 +592,14 @@ pub fn evaluate_bracket(prev: &HostClockSample, curr: &HostClockSample, config: 
     )
 }
 
-fn clamp_i128_to_i64(value: i128) -> i64 {
-    i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX })
+const fn clamp_i128_to_i64(value: i128) -> i64 {
+    if value < i64::MIN as i128 {
+        i64::MIN
+    } else if value > i64::MAX as i128 {
+        i64::MAX
+    } else {
+        value as i64
+    }
 }
 
 /// Coverage status of a query window against available host-clock brackets.
@@ -649,15 +690,22 @@ impl SuspensionOverlap {
     }
 }
 
-/// Compute tight pigeonhole suspension bounds for wall-epoch query window
-/// `[query_start_wall_unix_ms, query_end_wall_unix_ms]` on `host_id` from
-/// chronologically ordered, non-overlapping `brackets`.
+/// Compute conservative pigeonhole suspension bounds for wall-epoch query
+/// window `[query_start_wall_unix_ms, query_end_wall_unix_ms]` on `host_id`
+/// from chronologically ordered, non-overlapping `brackets`.
 ///
-/// For each valid bracket overlapping the query with in-window length `L_in`
-/// and out-of-window length `L_out`:
+/// For each valid bracket overlapping the query with wall-clock in-window
+/// length `L_in`, out-of-window length `L_out`, and tolerated wall-vs-continuous
+/// skew `K = bracket.epoch_skew_abs_ms()`:
 ///
-/// - `max_overlap = min(suspended_max_ms, L_in)`
-/// - `min_overlap = min(suspended_min_ms.saturating_sub(L_out), max_overlap)`
+/// - `max_overlap = min(suspended_max_ms, L_in + K)`
+/// - `min_overlap = min(suspended_min_ms.saturating_sub(L_out + K), max_overlap)`
+///
+/// Carrying `K` keeps the monotonic suspension quantity distinct from
+/// wall-epoch placement uncertainty: a sub-threshold wall step or long-bracket
+/// drift cannot silently drop monotonic sleep, fabricate a `Confirmed` overlap,
+/// or emit a zero-uncertainty point estimate. When `K == 0`, this reduces to
+/// exact pigeonhole bounds.
 ///
 /// A point estimate (`point_suspended_ms`) is emitted only when the entire
 /// query window is covered (`uncovered_ms == 0`), zero discontinuities touched
@@ -774,9 +822,10 @@ pub fn bounded_suspension_overlap(
 
         let s_min = bracket.suspended_min_ms();
         let s_max = bracket.suspended_max_ms();
+        let skew_ms = bracket.epoch_skew_abs_ms();
 
-        let max_ov = s_max.min(l_in);
-        let min_ov = s_min.saturating_sub(l_out).min(max_ov);
+        let max_ov = s_max.min(l_in.saturating_add(skew_ms));
+        let min_ov = s_min.saturating_sub(l_out.saturating_add(skew_ms)).min(max_ov);
 
         covered_ms = covered_ms.saturating_add(l_in);
         total_min_ms = total_min_ms.saturating_add(min_ov);
