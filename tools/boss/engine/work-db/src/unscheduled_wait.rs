@@ -24,6 +24,7 @@ use super::db_diagnostics::StatementCounter;
 use super::queued_wait::DispatchWait;
 use super::review_badge::{ReviewKey, review_family_cte};
 use super::*;
+use boss_engine_storage_values::attention_kinds::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AWAITING_DISPATCH, DISPATCH_WAIT_REASON_AWAITING_MERGE,
     DISPATCH_WAIT_REASON_AWAITING_PARENT_PR, DISPATCH_WAIT_REASON_AWAITING_REDISPATCH,
@@ -35,6 +36,7 @@ use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_REVIEW_COMPLETE, DISPATCH_WAIT_REASON_REVIEW_RESERVATION,
     DISPATCH_WAIT_REASON_REVISION_PENDING, DISPATCH_WAIT_REASON_RUN_ENDED, DISPATCH_WAIT_REASON_UNCLASSIFIED,
     DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED, ReviewHeadReview, review_head_wait_label,
+    review_reservation_wait_label,
 };
 
 /// An item to classify: its row and the status of its most recent execution.
@@ -565,6 +567,39 @@ fn abandoned_never_started_among(conn: &Connection, ids: &[&str]) -> Result<Hash
     Ok(found)
 }
 
+/// Title of the capacity-full admission-deferred attention item. Other
+/// deferral titles (focus, dispatch pause) must not claim the pool is full.
+const REVIEW_POOL_SLOT_ATTENTION_TITLE: &str = "Automated reviewer: waiting for a review-pool slot";
+
+/// Members of `ids` whose open admission-deferred attention records that the
+/// review-pool reservation capacity is full.
+fn review_pool_capacity_deferred_among(conn: &Connection, ids: &[&str]) -> Result<HashSet<String>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT item.value FROM json_each(?1) item
+         WHERE EXISTS(
+             SELECT 1 FROM work_attention_items a
+              WHERE a.work_item_id = item.value
+                AND a.status = 'open'
+                AND a.kind = ?2
+                AND (a.title = ?3 OR instr(a.body_markdown, 'review-pool reservation capacity is full') > 0)
+         )",
+    )?;
+    let found = stmt
+        .query_map(
+            params![
+                id_array(ids),
+                PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+                REVIEW_POOL_SLOT_ATTENTION_TITLE
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(found)
+}
+
 /// The members of `ids` with an open attention item of one of `kinds`.
 /// `kinds` are attention-kind constants, never caller data.
 fn open_attention_among(conn: &Connection, ids: &[&str], kinds: &[&str]) -> Result<HashSet<String>> {
@@ -1001,11 +1036,20 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
             .into_iter()
             .map(|candidate| candidate.task_id)
             .collect();
+    let reserved_ids: Vec<&str> = reserved.iter().map(String::as_str).collect();
+    let pool_full = review_pool_capacity_deferred_among(conn, &reserved_ids)?;
     let mut merging = Vec::new();
     for task in undecided {
         let state = task.review_required_state.as_deref();
         if reserved.contains(&task.id) {
-            name(waits, task, DISPATCH_WAIT_REASON_REVIEW_RESERVATION);
+            waits.insert(
+                task.id.clone(),
+                DispatchWait {
+                    reason: Some(DISPATCH_WAIT_REASON_REVIEW_RESERVATION.to_owned()),
+                    label: Some(review_reservation_wait_label(pool_full.contains(&task.id))),
+                    ..DispatchWait::default()
+                },
+            );
         } else if state == Some("approved") {
             name(waits, task, DISPATCH_WAIT_REASON_AWAITING_MERGE);
         } else if matches!(state, Some("required" | "review_required")) {

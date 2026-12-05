@@ -982,6 +982,61 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertFalse(merge.detail.contains("Review state unknown"), merge.detail)
     }
 
+    func testReviewReservationWaitWithoutCapacityKeepsGenericPhrase() {
+        var card = task()
+        card.aiReviewState = "not_reviewed"
+        card.reviewRequiredState = "unknown"
+        let runtime = WorkTaskRuntime(
+            workItemID: card.id,
+            executionStatus: "waiting_review",
+            runStatus: nil,
+            executionID: "exec_eligible",
+            dispatchRetryAt: nil,
+            dispatchWaitReason: "review_reservation",
+            dispatchWaitSince: nil,
+            dispatchWaitLabel: "waiting for a review reservation"
+        )
+        let liveLine = WorkCardLiveStatus.resolve(task: card, column: .review, runtime: runtime, liveState: nil)
+        XCTAssertEqual(liveLine, "Waiting — waiting for a review reservation")
+        XCTAssertFalse(liveLine?.contains("review pool full") ?? true)
+
+        let context = WorkCardSnapshotContext(column: .review, runtime: runtime, liveStatus: liveLine)
+        let ai = status(card, .aiReview, context: context)
+        XCTAssertEqual(ai.summary, "AI review: waiting for a review reservation")
+        XCTAssertFalse(ai.summary.contains("review pool full"))
+    }
+
+    func testWaitingMetadataBlockerTitleLineIncludesTitleAndState() {
+        let blocker = DispatchWaitBlocker(
+            workItemID: "task_dep",
+            productID: "fixture",
+            shortID: 259,
+            title: "Add parser support",
+            prURL: "https://github.com/brianduff/isse/pull/259",
+            prLabel: "isse#259",
+            stateLabel: "in review"
+        )
+        XCTAssertEqual(
+            WorkCardWaitingMetadata.blockerTitleLine(blocker),
+            "Add parser support (in review)"
+        )
+        let untitled = DispatchWaitBlocker(
+            workItemID: "task_dep",
+            productID: "fixture",
+            shortID: 259
+        )
+        XCTAssertNil(WorkCardWaitingMetadata.blockerTitleLine(untitled))
+    }
+
+    func testRevisionQueuedSummaryDoesNotSayReasonUnknown() {
+        var card = task()
+        card.hasInProgressRevision = true
+        card.inRevisionBlockedOnly = false
+        let rev = status(card, .revision)
+        XCTAssertEqual(rev.summary, "Revision: queued or running")
+        XCTAssertFalse(rev.summary.contains("reason unknown"))
+    }
+
     func testUnknownRevisionBlockReasonSaysReasonUnknownAndLogsDiagnostics() {
         let recorded = OSAllocatedUnfairLock(initialState: [RevisionPopoverDiagnostics.UnknownRevisionBlockRecord]())
         RevisionPopoverDiagnostics.resetForTesting()

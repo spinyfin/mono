@@ -1595,7 +1595,7 @@ fn attach_task_projections_with_merge_presentation(
     }
     let rev_runtime_index: std::collections::HashMap<&str, &TaskRuntime> =
         rev_runtimes.iter().map(|r| (r.work_item_id.as_str(), r)).collect();
-    if let Err(err) = super::status_reason::attach(conn, &mut tasks, &mut chores, &rev_runtime_index) {
+    if let Err(err) = super::status_reason::attach(conn, &mut tasks, &mut chores, &rev_runtime_index, Some(trace)) {
         tracing::warn!(
             ?err,
             task_id = %task.id,

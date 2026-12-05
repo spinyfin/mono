@@ -30,7 +30,15 @@ struct WorkBoardCardTitleRowSlice: Equatable {
         self.showsBlockedLock = snapshot.showsBlockedLock
         self.name = snapshot.name
         self.kind = snapshot.kind
-        if let blockedBy = snapshot.blockedBy, !blockedBy.isEmpty {
+        if snapshot.status == "blocked",
+           let summary = snapshot.blockedStatusSummary,
+           !summary.summary.isEmpty {
+            // Engine-owned sentence (title, PR, state). Prefer it over the
+            // app-composed `blockedBy` titles so cards do not reconstruct
+            // the reason from cached prerequisite names.
+            self.blockedBy = summary.summary
+            self.blockedByPrefix = nil
+        } else if let blockedBy = snapshot.blockedBy, !blockedBy.isEmpty {
             self.blockedBy = blockedBy
             self.blockedByPrefix = snapshot.status == "blocked"
                 ? "Blocked by" : "Waiting on:"
@@ -38,9 +46,6 @@ struct WorkBoardCardTitleRowSlice: Equatable {
             // The engine's blocked-PR diagnosis: rendered verbatim, the
             // engine already phrased it ("Needs you: …" / "CI retrying: …").
             self.blockedBy = reason
-            self.blockedByPrefix = nil
-        } else if snapshot.status == "blocked", let summary = snapshot.blockedStatusSummary, !summary.summary.isEmpty {
-            self.blockedBy = summary.summary
             self.blockedByPrefix = nil
         } else {
             self.blockedBy = nil

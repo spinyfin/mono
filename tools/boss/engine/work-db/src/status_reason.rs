@@ -9,14 +9,20 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 
+use boss_engine_storage_values::attention_kinds::WORKSPACE_POSITIONING_REFUSED;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AWAITING_DISPATCH, DISPATCH_WAIT_REASON_DISPATCH_PAUSED, DISPATCH_WAIT_REASON_DRIVER_QUOTA,
     DISPATCH_WAIT_REASON_FAILURE_BACKOFF, DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
     DISPATCH_WAIT_REASON_UNCLASSIFIED, DISPATCH_WAIT_REASON_WAITING_DEPENDENCY,
 };
+use boss_github::pr_url::repo_pr_label;
+use boss_metrics::population_timing::{PopulationTrace, elapsed_ms};
 use boss_protocol::{
-    DispatchWaitBlocker, ExecutionStatus, StatusReasonSummary, Task, TaskKind, TaskRuntime, TaskStatus, WaitBlockerRef,
+    BLOCKED_REASON_AWAITING_GATEKEEPER, BLOCKED_REASON_CI_FLAKY_RETRIGGERED, BLOCKED_REASON_EXECUTION_RECOVERY_FAILED,
+    BLOCKED_REASON_PR_BINDING_UNRESOLVED, DispatchWaitBlocker, ExecutionStatus, StatusReasonSummary, Task, TaskKind,
+    TaskRuntime, TaskStatus, WaitBlockerRef,
 };
 
 use super::*;
@@ -26,25 +32,6 @@ use super::*;
 const UNKNOWN_BLOCK_LOG_TTL_SECS: i64 = 3600;
 
 static UNKNOWN_BLOCK_REPORTED: LazyLock<Mutex<HashMap<String, (i64, i64)>>> = LazyLock::new(Mutex::default);
-
-/// Parse `https://github.com/<org>/<repo>/pull/<number>` (ignoring query,
-/// fragment, or trailing path segments) into `"<repo>#<number>"`.
-pub(crate) fn short_pr_label(pr_url: &str) -> Option<String> {
-    let trimmed = pr_url.trim();
-    let rest = trimmed
-        .strip_prefix("https://github.com/")
-        .or_else(|| trimmed.strip_prefix("http://github.com/"))?;
-    let path = rest.split(['?', '#']).next()?;
-    let mut segments = path.split('/').filter(|s| !s.is_empty());
-    let _org = segments.next()?;
-    let repo = segments.next()?;
-    let pull = segments.next()?;
-    let number = segments.next()?;
-    if pull != "pull" || !number.chars().all(|c| c.is_ascii_digit()) || number.is_empty() {
-        return None;
-    }
-    Some(format!("{repo}#{number}"))
-}
 
 /// Metadata loaded in bulk for blocking tasks or projects.
 #[derive(bon::Builder)]
@@ -94,7 +81,7 @@ impl BlockerRow {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let pr_label = pr_url.as_deref().and_then(short_pr_label);
+        let pr_label = pr_url.as_deref().and_then(repo_pr_label);
         WaitBlockerRef::builder()
             .work_item_id(&self.id)
             .product_id(&self.product_id)
@@ -115,7 +102,7 @@ impl BlockerRow {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let pr_label = pr_url.as_deref().and_then(short_pr_label);
+        let pr_label = pr_url.as_deref().and_then(repo_pr_label);
         DispatchWaitBlocker::builder()
             .work_item_id(&self.id)
             .product_id(&self.product_id)
@@ -246,10 +233,14 @@ fn known_blocked_reason(reason: &str) -> Option<(&'static str, &'static str)> {
         "merge_conflict" => Some(("attention", "merge conflict needs attention")),
         "ci_failure" => Some(("pending", "CI failure repair in progress")),
         "ci_failure_exhausted" => Some(("attention", "CI auto-fix exhausted")),
+        BLOCKED_REASON_CI_FLAKY_RETRIGGERED => Some(("pending", "CI re-run after flaky failure")),
         "deletion_signoff" => Some(("attention", "awaiting deletion sign-off")),
         "awaiting_operator_answer" => Some(("attention", "awaiting your answer")),
+        BLOCKED_REASON_AWAITING_GATEKEEPER => Some(("attention", "awaiting gatekeeper decision")),
         "worker_failed" => Some(("attention", "worker failed")),
-        "workspace_positioning_refused" => Some(("attention", "workspace positioning refused")),
+        WORKSPACE_POSITIONING_REFUSED => Some(("attention", "workspace positioning refused")),
+        BLOCKED_REASON_EXECUTION_RECOVERY_FAILED => Some(("attention", "execution recovery failed")),
+        BLOCKED_REASON_PR_BINDING_UNRESOLVED => Some(("attention", "pull request binding unresolved")),
         "spawning_attempt_retired_unsuccessfully" => Some(("attention", "fix attempt ended unsuccessfully")),
         "parent_pr_closed" => Some(("attention", "parent pull request closed")),
         "question_dismissed" => Some(("attention", "question dismissed; waiting for explicit start")),
@@ -273,6 +264,49 @@ fn is_machine_code(raw: &str) -> bool {
         && raw
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn capitalize_wait(text: String) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => text,
+    }
+}
+
+/// Shared waiting-dependency sentence used by blocked summaries and
+/// `waiting_dependency` runtime labels.
+fn waiting_dependency_phrase(pr_label: Option<&str>, title: &str, state: &str, in_review: bool) -> String {
+    if let Some(pr) = pr_label.filter(|s| !s.is_empty()) {
+        if in_review {
+            format!("waiting for {pr} to merge (dependency)")
+        } else {
+            format!("waiting for {pr} ({state}, dependency)")
+        }
+    } else {
+        format!("waiting for \"{title}\" ({state}, dependency)")
+    }
+}
+
+/// Runtime caption for a `waiting_dependency` wait behind `blocker`.
+pub(crate) fn waiting_dependency_wait_label(blocker: &DispatchWaitBlocker) -> Option<String> {
+    let title = blocker.title.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let pr_label = blocker.pr_label.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if title.is_none() && pr_label.is_none() {
+        return None;
+    }
+    let state = blocker
+        .state_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("waiting");
+    Some(waiting_dependency_phrase(
+        pr_label,
+        title.unwrap_or("dependency"),
+        state,
+        state == "in review",
+    ))
 }
 
 fn format_blocker_line(blocker: &WaitBlockerRef) -> String {
@@ -323,15 +357,12 @@ fn format_dependency_summary(
     let summary = if blockers.len() == 1 {
         let b = &blockers[0];
         let state = b.state_label.as_deref().unwrap_or(&b.status);
-        if let Some(pr) = b.pr_label.as_deref() {
-            if b.status == "in_review" {
-                format!("Waiting for {pr} to merge (dependency)")
-            } else {
-                format!("Waiting for {pr} ({state}, dependency)")
-            }
-        } else {
-            format!("Waiting for \"{}\" ({state}, dependency)", b.title)
-        }
+        capitalize_wait(waiting_dependency_phrase(
+            b.pr_label.as_deref(),
+            &b.title,
+            state,
+            b.status == "in_review",
+        ))
     } else {
         let first = &blockers[0];
         let first_name = first
@@ -670,13 +701,17 @@ fn summarize_open_revisions(
 /// `in_progress_revision_status` on every chain-root card with open revisions.
 ///
 /// Runs zero SQL statements when no card is blocked on a dependency or waiting
-/// on a blocker; otherwise resolves gating prerequisites and loads all blocker
-/// metadata in a single batched query.
+/// on a blocker. Otherwise each dependency-blocked (or waiting-dependency)
+/// item still resolves gating via `deps::gating_prereqs_for` (several point
+/// queries per item), then blocker metadata is loaded in one batched query.
+/// Statement counts are recorded on `assemble.status_reason` when `trace`
+/// is provided.
 pub(crate) fn attach(
     conn: &Connection,
     tasks: &mut [Task],
     chores: &mut [Task],
     runtimes: &HashMap<&str, &TaskRuntime>,
+    mut trace: Option<&mut PopulationTrace>,
 ) -> Result<()> {
     // 1. Build chain-root lookup for open revisions.
     let mut parent_lookup: HashMap<String, (TaskKind, Option<String>)> = HashMap::new();
@@ -728,16 +763,32 @@ pub(crate) fn attach(
     dep_item_ids.sort();
     dep_item_ids.dedup();
 
-    let mut gating_by_item: HashMap<String, Vec<String>> = HashMap::new();
-    for id in &dep_item_ids {
-        let prereqs = deps::gating_prereqs_for(conn, id)?;
-        blocker_ids.extend(prereqs.iter().cloned());
-        gating_by_item.insert(id.clone(), prereqs);
+    let started = Instant::now();
+    let needs_lookups = !dep_item_ids.is_empty() || !blocker_ids.is_empty();
+    let (gating_by_item, blocker_rows, query_count) = if needs_lookups {
+        let counter = super::db_diagnostics::StatementCounter::install(conn);
+        let mut gating_by_item: HashMap<String, Vec<String>> = HashMap::new();
+        for id in &dep_item_ids {
+            let prereqs = deps::gating_prereqs_for(conn, id)?;
+            blocker_ids.extend(prereqs.iter().cloned());
+            gating_by_item.insert(id.clone(), prereqs);
+        }
+        blocker_ids.sort();
+        blocker_ids.dedup();
+        let blocker_id_refs: Vec<&str> = blocker_ids.iter().map(String::as_str).collect();
+        let blocker_rows = load_blocker_rows(conn, &blocker_id_refs)?;
+        (gating_by_item, blocker_rows, counter.total())
+    } else {
+        (HashMap::new(), HashMap::new(), 0)
+    };
+    if needs_lookups && let Some(trace) = trace.as_mut() {
+        trace.record_nplus1(
+            "assemble.status_reason",
+            elapsed_ms(started),
+            dep_item_ids.len(),
+            query_count,
+        );
     }
-    blocker_ids.sort();
-    blocker_ids.dedup();
-    let blocker_id_refs: Vec<&str> = blocker_ids.iter().map(String::as_str).collect();
-    let blocker_rows = load_blocker_rows(conn, &blocker_id_refs)?;
 
     // 3. Compute `in_progress_revision_status` for chain roots before mutating
     //    `tasks` / `chores`.
@@ -811,17 +862,73 @@ mod tests {
         .unwrap()
     }
 
+    /// Codes `stuck_report` classifies by name (its `blocked_reason` match arms,
+    /// plus engine-written codes that would otherwise fall through as unknown).
+    const ENGINE_KNOWN_BLOCKED_REASONS: &[&str] = &[
+        "dependency",
+        "human",
+        "review_feedback",
+        "merge_conflict",
+        "ci_failure",
+        "ci_failure_exhausted",
+        BLOCKED_REASON_CI_FLAKY_RETRIGGERED,
+        "deletion_signoff",
+        "awaiting_operator_answer",
+        BLOCKED_REASON_AWAITING_GATEKEEPER,
+        "worker_failed",
+        WORKSPACE_POSITIONING_REFUSED,
+        BLOCKED_REASON_EXECUTION_RECOVERY_FAILED,
+        BLOCKED_REASON_PR_BINDING_UNRESOLVED,
+        "spawning_attempt_retired_unsuccessfully",
+        "parent_pr_closed",
+        "question_dismissed",
+        "dispatch_failed",
+    ];
+
     #[test]
-    fn parses_github_pr_urls_to_short_labels() {
-        assert_eq!(
-            short_pr_label("https://github.com/brianduff/isse/pull/259").as_deref(),
-            Some("isse#259")
-        );
-        assert_eq!(
-            short_pr_label("https://github.com/spinyfin/mono/pull/4215/files?w=1").as_deref(),
-            Some("mono#4215")
-        );
-        assert_eq!(short_pr_label("https://example.com/not-a-pr"), None);
+    fn every_engine_known_blocked_reason_maps_to_a_known_summary() {
+        for code in ENGINE_KNOWN_BLOCKED_REASONS {
+            let (tone, phrase) =
+                known_blocked_reason(code).unwrap_or_else(|| panic!("{code} must have a known phrase"));
+            assert!(!phrase.contains("unknown"), "{code}: {phrase}");
+            assert_ne!(tone, "");
+            let db = WorkDb::open_in_memory().unwrap();
+            let product = make_product(&db, "Known reasons");
+            let item = make_chore(&db, &product.id, code);
+            {
+                let conn = db.connect().unwrap();
+                conn.execute(
+                    "UPDATE tasks SET status = 'blocked', blocked_reason = ?2 WHERE id = ?1",
+                    params![&item.id, *code],
+                )
+                .unwrap();
+            }
+            let tree = db.get_work_tree(&product.id).unwrap();
+            let card = tree.chores.iter().find(|c| c.id == item.id).unwrap();
+            let summary = card
+                .blocked_status_summary
+                .as_ref()
+                .unwrap_or_else(|| panic!("{code} must project a blocked summary"));
+            assert!(
+                !summary.reason_unknown,
+                "{code} was reported as unknown: {}",
+                summary.summary
+            );
+            assert!(
+                !summary.summary.to_ascii_lowercase().contains("reason unknown"),
+                "{code}: {}",
+                summary.summary
+            );
+            assert!(
+                summary
+                    .summary
+                    .to_ascii_lowercase()
+                    .contains(&phrase.to_ascii_lowercase())
+                    || (*code == "dependency" && summary.summary.to_ascii_lowercase().contains("dependency")),
+                "{code}: summary={} phrase={phrase}",
+                summary.summary
+            );
+        }
     }
 
     #[test]
@@ -987,34 +1094,161 @@ mod tests {
     }
 
     #[test]
-    fn review_reservation_wait_surfaces_consistently_on_runtime_and_navigator() {
+    fn review_reservation_wait_surfaces_capacity_suffix_only_when_deferred() {
         let db = WorkDb::open_in_memory().unwrap();
         let product = make_product(&db, "Mono");
-        let item = make_chore(&db, &product.id, "Awaiting review pool");
+        let full = make_chore(&db, &product.id, "Awaiting review pool");
+        let eligible = make_chore(&db, &product.id, "Awaiting next admission pass");
         {
             let conn = db.connect().unwrap();
             conn.execute(
                 "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/901', pr_head_sha = 'head901', updated_at = '1' WHERE id = ?1",
-                [&item.id],
+                [&full.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/902', pr_head_sha = 'head902', updated_at = '1' WHERE id = ?1",
+                [&eligible.id],
             )
             .unwrap();
             conn.execute(
                 "INSERT INTO work_attention_items (id, work_item_id, kind, status, title, body_markdown, created_at)
                  VALUES ('att_res_901', ?1, 'pr_review_admission_deferred', 'open', 'Automated reviewer: waiting for a review-pool slot', 'the review-pool reservation capacity is full', '2026-12-04T00:00:00Z')",
-                [&item.id],
+                [&full.id],
+            )
+            .unwrap();
+            // Eligible is still an admission candidate (open deferred attention)
+            // but the deferral is not a capacity-full record.
+            conn.execute(
+                "INSERT INTO work_attention_items (id, work_item_id, kind, status, title, body_markdown, created_at)
+                 VALUES ('att_res_902', ?1, 'pr_review_admission_deferred', 'open', 'Automated reviewer: waiting for focus', 'held outside the dispatch focus set', '2026-12-04T00:00:00Z')",
+                [&eligible.id],
             )
             .unwrap();
         }
 
         let tree = db.get_work_tree(&product.id).unwrap();
-        let rt = tree.task_runtimes.iter().find(|r| r.work_item_id == item.id).unwrap();
-        assert_eq!(rt.dispatch_wait_reason.as_deref(), Some("review_reservation"));
+        let full_rt = tree.task_runtimes.iter().find(|r| r.work_item_id == full.id).unwrap();
+        assert_eq!(full_rt.dispatch_wait_reason.as_deref(), Some("review_reservation"));
         assert_eq!(
-            rt.dispatch_wait_label.as_deref(),
+            full_rt.dispatch_wait_label.as_deref(),
             Some("waiting for a review reservation (review pool full)")
         );
-        let card = tree.chores.iter().find(|c| c.id == item.id).unwrap();
-        let nav = card.navigator.as_ref().and_then(|n| n.root.as_ref()).unwrap();
-        assert_eq!(nav.reason_label, "Waiting for a review reservation (review pool full)");
+        let full_card = tree.chores.iter().find(|c| c.id == full.id).unwrap();
+        let full_nav = full_card.navigator.as_ref().and_then(|n| n.root.as_ref()).unwrap();
+        assert_eq!(
+            full_nav.reason_label,
+            "Waiting for a review reservation (review pool full)"
+        );
+
+        let eligible_rt = tree
+            .task_runtimes
+            .iter()
+            .find(|r| r.work_item_id == eligible.id)
+            .unwrap();
+        assert_eq!(eligible_rt.dispatch_wait_reason.as_deref(), Some("review_reservation"));
+        assert_eq!(
+            eligible_rt.dispatch_wait_label.as_deref(),
+            Some("waiting for a review reservation")
+        );
+        assert!(
+            !eligible_rt
+                .dispatch_wait_label
+                .as_deref()
+                .unwrap_or_default()
+                .contains("review pool full")
+        );
+        let eligible_card = tree.chores.iter().find(|c| c.id == eligible.id).unwrap();
+        let eligible_nav = eligible_card.navigator.as_ref().and_then(|n| n.root.as_ref()).unwrap();
+        assert_eq!(eligible_nav.reason_label, "Waiting for a review reservation");
+    }
+
+    #[test]
+    fn waiting_dependency_runtime_names_in_review_pr_title_and_state() {
+        let db = WorkDb::open_in_memory().unwrap();
+        let product = make_product(&db, "Isse");
+        let prereq = make_chore(&db, &product.id, "Add parser support");
+        let dependent = make_chore(&db, &product.id, "Needs parser");
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/brianduff/isse/pull/259' WHERE id = ?1",
+                [&prereq.id],
+            )
+            .unwrap();
+        }
+        db.add_dependency(AddDependencyInput {
+            dependent: dependent.id.clone(),
+            prerequisite: prereq.id.clone(),
+            relation: None,
+        })
+        .unwrap();
+        // `add_dependency` engine-blocks the dependent. Restore a startable
+        // card so this covers the waiting_dependency runtime path (not the
+        // blocked-card summary).
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'todo', blocked_reason = NULL, autostart = 1 WHERE id = ?1",
+                [&dependent.id],
+            )
+            .unwrap();
+        }
+        db.reconcile_product_executions(&product.id).unwrap();
+
+        let tree = db.get_work_tree(&product.id).unwrap();
+        let rt = tree
+            .task_runtimes
+            .iter()
+            .find(|r| r.work_item_id == dependent.id)
+            .unwrap();
+        assert_eq!(rt.dispatch_wait_reason.as_deref(), Some("waiting_dependency"));
+        assert_eq!(
+            rt.dispatch_wait_label.as_deref(),
+            Some("waiting for isse#259 to merge (dependency)")
+        );
+        let blocker = rt.dispatch_wait_blocker.as_ref().expect("blocker");
+        assert_eq!(blocker.title.as_deref(), Some("Add parser support"));
+        assert_eq!(blocker.pr_label.as_deref(), Some("isse#259"));
+        assert_eq!(blocker.state_label.as_deref(), Some("in review"));
+        let card = tree.chores.iter().find(|c| c.id == dependent.id).unwrap();
+        assert_ne!(card.status, TaskStatus::Blocked);
+    }
+
+    #[test]
+    fn blocked_prereq_state_label_uses_known_reason_phrase() {
+        let db = WorkDb::open_in_memory().unwrap();
+        let product = make_product(&db, "Gate");
+        let prereq = make_chore(&db, &product.id, "Needs a decision");
+        let dependent = make_chore(&db, &product.id, "Blocked on gatekeeper");
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = ?2 WHERE id = ?1",
+                params![&prereq.id, BLOCKED_REASON_AWAITING_GATEKEEPER],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency' WHERE id = ?1",
+                [&dependent.id],
+            )
+            .unwrap();
+        }
+        db.add_dependency(AddDependencyInput {
+            dependent: dependent.id.clone(),
+            prerequisite: prereq.id.clone(),
+            relation: Some("blocks".to_owned()),
+        })
+        .unwrap();
+
+        let tree = db.get_work_tree(&product.id).unwrap();
+        let card = tree.chores.iter().find(|c| c.id == dependent.id).unwrap();
+        let blocked = card.blocked_status_summary.as_ref().unwrap();
+        assert_eq!(blocked.blockers.len(), 1);
+        assert_eq!(
+            blocked.blockers[0].state_label.as_deref(),
+            Some("blocked: awaiting gatekeeper decision")
+        );
+        assert!(!blocked.blockers[0].state_label.as_deref().unwrap().contains("unknown"));
     }
 }
