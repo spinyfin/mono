@@ -5,6 +5,14 @@ import XCTest
 /// The formatter is the only code allowed to turn token fields into text;
 /// these tests are the review checklist for "unknown is never zero".
 final class TokenUsageFormatterTests: XCTestCase {
+    func testActiveTimeDisplaysIndependentCoverageIncludingUnknownAndZero() {
+        XCTAssertEqual(TokenUsageFormatter.activeTime(ms: 11_520_000, measuredRuns: 41, totalRuns: 50), "3h 12m (41/50 runs)")
+        XCTAssertEqual(TokenUsageFormatter.activeTime(ms: nil, measuredRuns: 0, totalRuns: 50), "— (0/50 runs)")
+        XCTAssertEqual(TokenUsageFormatter.activeTime(ms: 0, measuredRuns: 1, totalRuns: 1), "0s (1/1 runs)")
+        XCTAssertEqual(TokenUsageFormatter.activeTime(ms: nil, measuredRuns: 0, totalRuns: 1), "— (0/1 runs)")
+        XCTAssertEqual(TokenUsageFormatter.activeTime(ms: 1000, measuredRuns: nil, totalRuns: 50), "1s (coverage unknown)")
+    }
+
     func testUnmeasuredRunIsEmDashNeverZero() {
         let pre = TokenUsageFormatter.runTotal(
             tokens: nil,

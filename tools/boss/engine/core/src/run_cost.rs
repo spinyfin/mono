@@ -92,6 +92,10 @@ fn capture_error_from_custody(error: anyhow::Error) -> CaptureError {
     }
 }
 
+mod active_time;
+pub use active_time::TurnSettlement;
+#[cfg(test)]
+mod active_time_tests;
 mod native;
 mod tool_classes;
 
@@ -240,14 +244,13 @@ struct CostAccumulator {
     /// Distinct Codex model calls from `event_msg/token_count` rows carrying an
     /// `info` object, used when no `token_usage_record` rows are present.
     codex_token_count_calls: BTreeSet<(PathBuf, String)>,
-    duration_by_id: HashMap<String, i64>,
-    anonymous_duration_ms: i64,
-    saw_anonymous_duration: bool,
+    active_time: active_time::ActiveTime,
 }
 
 impl CostAccumulator {
     fn ingest(&mut self, transcript_path: &Path, value: &Value, capture_provider_usage: bool) {
         self.native.ingest(transcript_path, value);
+        self.active_time.ingest(value);
         self.ingest_context_shape(value);
         self.tool_calls.ingest(value);
         // Raw provider objects are only consumed by pr_review_guide_attempts.
@@ -276,16 +279,6 @@ impl CostAccumulator {
         }
         match value.get("type").and_then(Value::as_str) {
             Some("assistant") => self.ingest_assistant(value),
-            Some("system") if value.get("subtype").and_then(Value::as_str) == Some("turn_duration") => {
-                if let Some(ClaudeRecord::TurnDuration { key, duration_ms, .. }) = decode_claude_record(value) {
-                    if let Some(id) = key {
-                        self.duration_by_id.insert(format!("claude:{id}"), duration_ms);
-                    } else {
-                        self.anonymous_duration_ms = self.anonymous_duration_ms.saturating_add(duration_ms);
-                        self.saw_anonymous_duration = true;
-                    }
-                }
-            }
             Some("turn_context") => {
                 if let Some(model) = value
                     .pointer("/payload/model")
@@ -417,11 +410,7 @@ impl CostAccumulator {
                 let Some(turn_id) = value.pointer("/payload/turn_id").and_then(Value::as_str) else {
                     return;
                 };
-                if self.codex_turns.insert(turn_id.to_owned())
-                    && let Some(duration_ms) = value.pointer("/payload/duration_ms").and_then(nonnegative_i64)
-                {
-                    self.duration_by_id.insert(format!("codex:{turn_id}"), duration_ms);
-                }
+                self.codex_turns.insert(turn_id.to_owned());
             }
             _ => {}
         }
@@ -462,8 +451,7 @@ impl CostAccumulator {
             && self.codex_usage_record_calls.is_empty()
             && self.codex_token_count_calls.is_empty()
             && self.codex_usage_by_transcript.is_empty()
-            && self.duration_by_id.is_empty()
-            && !self.saw_anonymous_duration
+            && self.active_time.total().is_none()
         {
             return None;
         }
@@ -479,12 +467,6 @@ impl CostAccumulator {
             |f: fn(&MessageUsage) -> i64| usages.iter().fold(0_i64, |total, usage| total.saturating_add(f(usage)));
         let cache_creation_tokens = saw_usage.then(|| sum(|usage| usage.cache_creation_tokens));
         let ttl_split_known = usages.iter().all(|usage| usage.cache_creation_ttl_split_known);
-        let agent_active_ms = self
-            .duration_by_id
-            .values()
-            .fold(self.anonymous_duration_ms, |total, duration| {
-                total.saturating_add(*duration)
-            });
         let codex_calls = if !self.codex_usage_record_calls.is_empty() {
             self.codex_usage_record_calls.len()
         } else {
@@ -508,8 +490,7 @@ impl CostAccumulator {
                 .then(|| sum(|usage| usage.cache_creation_1h_tokens)),
             cache_creation_ttl_split_known: saw_usage.then_some(ttl_split_known),
             rounds: Some((self.messages.len() + codex_calls) as i64),
-            agent_active_ms: (!self.duration_by_id.is_empty() || self.saw_anonymous_duration)
-                .then_some(agent_active_ms),
+            agent_active_ms: self.active_time.total(),
             ..Default::default()
         })
     }
@@ -540,9 +521,7 @@ impl CostAccumulator {
             .extend(other.codex_usage_record_calls.iter().cloned());
         self.codex_token_count_calls
             .extend(other.codex_token_count_calls.iter().cloned());
-        self.duration_by_id.extend(other.duration_by_id.clone());
-        self.anonymous_duration_ms = self.anonymous_duration_ms.saturating_add(other.anonymous_duration_ms);
-        self.saw_anonymous_duration |= other.saw_anonymous_duration;
+        self.active_time.merge_from(&other.active_time);
     }
 }
 
@@ -1012,6 +991,29 @@ impl RunCostCapture {
             .lock()
             .expect("run cost capture mutex poisoned")
             .remove(execution_id);
+    }
+
+    /// Settlement state of the parent transcript's latest turn.
+    /// Teardown uses this after capture to decide whether to drain a pending
+    /// Claude native `turn_duration` row or interrupt a live open turn.
+    pub async fn turn_settlement(&self, execution_id: &str) -> TurnSettlement {
+        let state = self
+            .inner
+            .lock()
+            .expect("run cost capture mutex poisoned")
+            .get(execution_id)
+            .cloned();
+        let Some(state) = state else {
+            return TurnSettlement::Settled;
+        };
+        let state = state.lock().await;
+        state
+            .parent_path
+            .as_ref()
+            .and_then(|path| state.tails.get(path))
+            .map_or(TurnSettlement::Settled, |tail| {
+                tail.accumulator.active_time.settlement()
+            })
     }
 }
 

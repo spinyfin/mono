@@ -259,7 +259,7 @@ extension TokenUsageFormatter {
             remainingExecutions: max(0, report.byExecution.count - executions.count),
             runsDetail: runsDetail.isEmpty ? nil : runsDetail.joined(separator: " · "),
             revisions: revisionsSentence(report.revisionsIncluded),
-            activeTime: overall.runsMeasured == 0 ? "—" : duration(ms: overall.agentActiveMs),
+            activeTime: TokenUsageFormatter.activeTime(ms: overall.agentActiveMs, measuredRuns: overall.runsWithActiveTime, totalRuns: overall.runsTotal),
             usd: usd,
             usdNote: usdNote,
             executions: executions,

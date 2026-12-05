@@ -61,7 +61,8 @@ final class TokenUsageCostFormatterTests: XCTestCase {
             usageUnavailable: [],
             tokensPartial: partial,
             containsGross: containsGross,
-            agentActiveMs: 90_000,
+            agentActiveMs: measured > 0 ? 90_000 : nil,
+            runsWithActiveTime: measured,
             cacheCreationTokens: cacheWrite,
             cacheReadTokens: cacheRead,
             estimatedUsdPartial: usdPartial,
@@ -356,7 +357,7 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         XCTAssertEqual(summary.classes.map(\.figure.text), ["10", "20", "30", "40"])
         XCTAssertEqual(summary.runs, "2 of 2 runs measured")
         XCTAssertEqual(summary.revisions, "Includes 2 revisions")
-        XCTAssertEqual(summary.activeTime, "1m 30s")
+        XCTAssertEqual(summary.activeTime, "1m 30s (2/2 runs)")
         XCTAssertNil(summary.usd, "no USD row until the estimate toggle is on")
         XCTAssertNil(summary.usdNote)
         XCTAssertFalse(summary.total.display.contains("gross"))
@@ -387,7 +388,7 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         XCTAssertTrue(summary.total.isUnknown)
         XCTAssertFalse(summary.total.display.contains("0"))
         XCTAssertTrue(summary.classes.allSatisfy { $0.figure.isUnknown })
-        XCTAssertEqual(summary.activeTime, "—")
+        XCTAssertEqual(summary.activeTime, "— (0/2 runs)")
         XCTAssertEqual(summary.runsDetail, "2 with no recorded tokens (unknown, not zero)")
     }
 
