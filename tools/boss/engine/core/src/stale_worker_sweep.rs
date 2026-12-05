@@ -534,6 +534,16 @@ pub const STALE_GRACE_SECS: i64 = 60;
 /// worker slot hostage indefinitely.
 pub const DEFAULT_AUTO_REAP_THRESHOLD_SECS: i64 = 7_200;
 
+/// Outcome of physical teardown after a stale-reap transition.
+///
+/// Reported separately from the execution's `stale_reap` guardrail event so
+/// cleanup failures or retries never inflate stale-reap counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaleReapCleanupOutcome {
+    Cleaned,
+    Failed { detail: String },
+}
+
 /// Reaps a confirmed-stale worker's OS process tree and tears down its
 /// pane/slot — the exact teardown `bossctl agents stop` performs (the
 /// `release_worker_pane` path: app pane release → `reap_worker_process_tree`
@@ -548,16 +558,6 @@ pub const DEFAULT_AUTO_REAP_THRESHOLD_SECS: i64 = 7_200;
 /// workspace-sharing catastrophe; reaping first closes that gap (same
 /// requirement as the `bossctl agents stop` leak in #1006; this is
 /// another retire path that skipped teardown).
-/// Outcome of physical teardown after a stale-reap transition.
-///
-/// Reported separately from the execution's `stale_reap` guardrail event so
-/// cleanup failures or retries never inflate stale-reap counts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StaleReapCleanupOutcome {
-    Cleaned,
-    Failed { detail: String },
-}
-
 #[async_trait::async_trait]
 pub trait StaleWorkerReaper: Send + Sync {
     /// Kill the worker process tree for `execution_id` and release its
@@ -1631,7 +1631,7 @@ async fn execute_auto_reap(
                     crate::work::StaleReapPath::TmuxAutoReap,
                     crate::work::StaleReapCleanupStage::LeaseRelease,
                     now_epoch_secs,
-                    format!("lease kept: {reason:?}"),
+                    format!("lease kept: {}", reason.label()),
                 );
             }
             crate::workspace_lease_release::LeaseReleaseOutcome::CubeFailed { error } => {

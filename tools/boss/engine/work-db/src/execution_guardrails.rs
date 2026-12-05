@@ -585,6 +585,71 @@ pub(crate) fn insert_stale_reap_event_in_tx(
     Ok(inserted > 0)
 }
 
+pub(crate) fn record_declared_wait_in_tx(
+    tx: &Connection,
+    input: DeclareDurableWaitInput,
+) -> Result<RecordedDurableWait> {
+    anyhow::ensure!(input.granted_secs > 0, "declared wait granted_secs must be positive");
+    let max_gen: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(generation), 0)
+             FROM execution_declared_waits
+             WHERE execution_id = ?1",
+        params![input.execution_id],
+        |row| row.get(0),
+    )?;
+    let next_gen = u64::try_from(max_gen).unwrap_or(0).saturating_add(1);
+    let next_gen_i64 = i64::try_from(next_gen).context("wait generation overflow")?;
+
+    let existing_active = active_waits_for_execution_in_tx(tx, &input.execution_id)?;
+    let mut superseded_expired_wait_id = None;
+    for prior in existing_active {
+        if prior.expires_at > input.declared_at_epoch {
+            tx.execute(
+                "UPDATE execution_declared_waits
+                     SET state = 'renewed',
+                         superseded_by_generation = ?2,
+                         ended_at = ?3,
+                         end_reason = 'renewed'
+                     WHERE id = ?1
+                       AND state = 'active'",
+                params![prior.id, next_gen_i64, input.declared_at_epoch],
+            )?;
+        } else if expire_wait_row_in_tx(tx, &prior, input.declared_at_epoch)?.is_some() {
+            superseded_expired_wait_id = Some(prior.id);
+        }
+    }
+
+    let wait_id = next_id("wait");
+    let granted_i64 = i64::try_from(input.granted_secs).context("granted_secs overflow")?;
+    let declared_after_seq_i64 = input
+        .declared_after_seq
+        .map(|seq| i64::try_from(seq).context("declared_after_seq overflow"))
+        .transpose()?;
+    tx.execute(
+        "INSERT INTO execution_declared_waits (
+                id, execution_id, generation, proposal_id, reason, waiting_on,
+                declared_at, expires_at, granted_secs, declared_after_seq, state
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active')",
+        params![
+            wait_id,
+            input.execution_id,
+            next_gen_i64,
+            input.proposal_id,
+            input.reason,
+            input.waiting_on,
+            input.declared_at_epoch,
+            input.expires_at_epoch,
+            granted_i64,
+            declared_after_seq_i64,
+        ],
+    )?;
+    Ok(RecordedDurableWait {
+        wait_id,
+        generation: next_gen,
+        superseded_expired_wait_id,
+    })
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Unix epoch seconds when guardrail instrumentation was installed on this
@@ -613,68 +678,29 @@ impl WorkDb {
     ///   it transitions to `expired` and emits its `wait_expired` event with
     ///   `occurred_at = old.expires_at` and `observed_at = declared_at_epoch`.
     pub fn record_declared_wait(&self, input: DeclareDurableWaitInput) -> Result<RecordedDurableWait> {
-        anyhow::ensure!(input.granted_secs > 0, "declared wait granted_secs must be positive");
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let max_gen: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(generation), 0)
-             FROM execution_declared_waits
-             WHERE execution_id = ?1",
-            params![input.execution_id],
-            |row| row.get(0),
-        )?;
-        let next_gen = u64::try_from(max_gen).unwrap_or(0).saturating_add(1);
-        let next_gen_i64 = i64::try_from(next_gen).context("wait generation overflow")?;
-
-        let existing_active = active_waits_for_execution_in_tx(&tx, &input.execution_id)?;
-        let mut superseded_expired_wait_id = None;
-        for prior in existing_active {
-            if prior.expires_at > input.declared_at_epoch {
-                tx.execute(
-                    "UPDATE execution_declared_waits
-                     SET state = 'renewed',
-                         superseded_by_generation = ?2,
-                         ended_at = ?3,
-                         end_reason = 'renewed'
-                     WHERE id = ?1
-                       AND state = 'active'",
-                    params![prior.id, next_gen_i64, input.declared_at_epoch],
-                )?;
-            } else if expire_wait_row_in_tx(&tx, &prior, input.declared_at_epoch)?.is_some() {
-                superseded_expired_wait_id = Some(prior.id);
+        if let Some(proposal_id) = input.proposal_id.as_deref() {
+            let existing = tx
+                .query_row(
+                    "SELECT id, generation FROM execution_declared_waits WHERE execution_id = ?1 AND proposal_id = ?2",
+                    params![input.execution_id, proposal_id],
+                    |row| {
+                        Ok(RecordedDurableWait {
+                            wait_id: row.get(0)?,
+                            generation: row.get(1)?,
+                            superseded_expired_wait_id: None,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(existing) = existing {
+                return Ok(existing);
             }
         }
-
-        let wait_id = next_id("wait");
-        let granted_i64 = i64::try_from(input.granted_secs).context("granted_secs overflow")?;
-        let declared_after_seq_i64 = input
-            .declared_after_seq
-            .map(|seq| i64::try_from(seq).context("declared_after_seq overflow"))
-            .transpose()?;
-        tx.execute(
-            "INSERT INTO execution_declared_waits (
-                id, execution_id, generation, proposal_id, reason, waiting_on,
-                declared_at, expires_at, granted_secs, declared_after_seq, state
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active')",
-            params![
-                wait_id,
-                input.execution_id,
-                next_gen_i64,
-                input.proposal_id,
-                input.reason,
-                input.waiting_on,
-                input.declared_at_epoch,
-                input.expires_at_epoch,
-                granted_i64,
-                declared_after_seq_i64,
-            ],
-        )?;
+        let recorded = record_declared_wait_in_tx(&tx, input)?;
         tx.commit()?;
-        Ok(RecordedDurableWait {
-            wait_id,
-            generation: next_gen,
-            superseded_expired_wait_id,
-        })
+        Ok(recorded)
     }
 
     /// Atomically transition one durable wait from `active` to `expired` if its
