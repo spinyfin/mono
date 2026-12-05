@@ -489,7 +489,7 @@ impl KiroTestFixture {
     }
 }
 
-fn populate_ready_session_artifacts(run_id: &str, model: &str, effort: Option<&str>) -> String {
+pub(super) fn populate_ready_session_artifacts(run_id: &str, model: &str, effort: Option<&str>) -> String {
     let kiro_home = kiro_home_for_run(run_id).unwrap();
     let control_dir = control_dir_for_run(run_id).unwrap();
     let dump_dir = dump_dir_for_run(run_id).unwrap();

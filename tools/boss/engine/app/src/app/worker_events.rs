@@ -227,6 +227,9 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
 ) {
+    if server_state.reject_invalid_native_boundary(incoming).await {
+        return;
+    }
     let fanout_seq = server_state.next_fanout_seq();
     // Audit *before* the live-state fan-out
     // so an engine-side mismatch in the
@@ -414,39 +417,7 @@ mod pre_pass_delivered_a_probe_tests {
     }
 }
 
-/// Stamp `work_runs.turn_boundary_at` for the run whose driver just reported a
-/// turn boundary.
-///
-/// Keyed on [`boss_engine_runtime::events_socket::IncomingHookEvent::is_turn_boundary`] —
-/// the driver-resolved signal — not on the `Stop` variant, so a driver whose
-/// turn ends some other way records it too.
-///
-/// Best-effort by design: a failed write is logged and otherwise ignored.
-pub(super) fn record_turn_boundary_on_stop(
-    server_state: &Arc<ServerState>,
-    incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
-) {
-    if !incoming.is_turn_boundary() {
-        return;
-    }
-    let Some(run_id) = incoming.run_id.as_deref() else {
-        return;
-    };
-    let at = boss_engine_live_worker_state::iso8601_utc(boss_engine_utils::epoch_time::now_epoch_secs());
-    match server_state.work_db.record_run_turn_boundary_for_execution(run_id, &at) {
-        Ok(true) => tracing::debug!(run_id, at = %at, "recorded turn boundary on run"),
-        Ok(false) => tracing::debug!(
-            run_id,
-            "turn boundary observed before any run row existed; not recorded"
-        ),
-        Err(err) => tracing::warn!(
-            run_id,
-            ?err,
-            "failed to record turn boundary on run; a one-shot worker's clean exit \
-             will now be reaped as a death (fail-safe direction)",
-        ),
-    }
-}
+pub(super) use super::native_boundary::record_turn_boundary_on_stop;
 
 /// Stage an unobserved-tool signal: a Codex `command_execution` whose start
 /// record was observed but never completed before its turn boundary, or an
@@ -2869,60 +2840,7 @@ pub(super) fn extract_last_assistant_text(
     latest
 }
 
-/// On the driver's turn boundary, ask the completion handler whether
-/// the worker has produced a PR for its workspace branch. If so, the
-/// linked task/chore moves to `in_review`, the execution finalises,
-/// and the cube workspace is released. If not, an `awaiting_input`
-/// signal is published for the execution topic so the pane indicator
-/// can reflect that the worker is idle without losing the active
-/// kanban state.
-///
-/// This is the gate the whole completion subsystem hangs off — PR-URL
-/// capture, the Doing→Review transition, nudge/probe routing,
-/// effort-escalation parsing. It opens on
-/// [`boss_engine_runtime::events_socket::IncomingHookEvent::is_turn_boundary`], the
-/// signal the run's driver produced through
-/// [`boss_engine_driver::AgentDriver::turn_boundary`], rather than on the
-/// `WorkerEvent::Stop` variant that only exists because Claude Code fires
-/// a `Stop` hook. For Claude the two coincide exactly, so behaviour is
-/// unchanged; for a driver whose turn ends some other way, completion
-/// now follows the driver instead of needing a Claude-shaped event to
-/// impersonate.
-///
-/// Runs **before** `dispatch_probe_on_stop` in the event loop so that
-/// probes the completion handler queues (e.g. `PROBE_NO_PR`) are
-/// visible when probe dispatch fires on the same boundary — if
-/// completion ran after, those probes would stall until the next
-/// boundary (which never arrives for a worker that is already idle).
-pub(super) async fn dispatch_completion_on_stop(
-    server_state: &Arc<ServerState>,
-    incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
-    defer_finalization: bool,
-) {
-    if !incoming.is_turn_boundary() {
-        return;
-    }
-    let Some(run_id) = incoming.run_id.as_deref() else {
-        return;
-    };
-    if defer_finalization {
-        server_state.defer_completion_for_parked_probe(run_id);
-    }
-    let outcome = on_heap(|| {
-        server_state.completion_handler.on_stop_with_turn_end_deferrable(
-            run_id,
-            incoming.turn_boundary(),
-            defer_finalization,
-        )
-    })
-    .await;
-    // Info-level so non-success outcomes (DetectorFailed, AwaitingInput,
-    // StalePr, EmptyDiffPr) appear in the engine log without enabling
-    // debug. The 2026-05-13 three-concurrent-workers regression had
-    // zero log evidence because this was at debug — operators saw
-    // `activity=idle` workers but no record of what `on_stop` returned.
-    tracing::info!(run_id, ?outcome, "completion handler stop result");
-}
+pub(super) use super::native_boundary::dispatch_completion_on_stop;
 
 #[cfg(test)]
 mod editorial_gate_tests {

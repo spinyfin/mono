@@ -16,6 +16,7 @@ rust_library(
     compile_data = glob([
         "src/agy/testdata/**",
         "src/grok/testdata/**",
+        "src/kiro/testdata/**",
     ]) + [
         "//tools/boss/tmux:blocking_dialog_cases.json",
         "src/codex-tmux.conf",
@@ -82,6 +83,7 @@ rust_test(
     compile_data = glob([
         "src/agy/testdata/**",
         "src/grok/testdata/**",
+        "src/kiro/testdata/**",
     ]) + [
         "//tools/boss/tmux:blocking_dialog_cases.json",
         "src/codex-tmux.conf",

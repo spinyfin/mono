@@ -676,6 +676,7 @@ impl ServerState {
             }
             Ok(boss_engine_runtime::agent_jsonl_progress::ResumeOutcome::Reestablished) => {
                 tracing::info!(run_id, "readopt: file progress ingress re-established");
+                self.start_native_control_watch(run_id);
                 IngressReadoption::Reestablished
             }
             Err(err) => {

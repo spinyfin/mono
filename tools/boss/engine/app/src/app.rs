@@ -116,6 +116,7 @@ pub mod isolation;
 mod launch_environment;
 mod live_status;
 mod metrics;
+mod native_boundary;
 mod pane_delivery;
 mod pane_ops;
 mod pane_viewers;
@@ -447,6 +448,7 @@ impl boss_engine_runtime::spawn_flow::WorkerSpawner for ServerState {
 
     fn activate_progress_ingress(&self, run_id: &str) {
         self.agent_jsonl_progress_manager.activate_run(run_id);
+        self.start_native_control_watch(run_id);
     }
 
     fn stop_progress_ingress(&self, run_id: &str) {
@@ -2299,6 +2301,12 @@ impl ServerState {
         remote_proven_dead: bool,
         hold_unconfirmed_claim: bool,
     ) -> PaneReleaseOutcome {
+        let boundary_control = self.boundary_control_for_run(run_id);
+        if let Some(control) = &boundary_control
+            && let Err(error) = control.stop_delivery()
+        {
+            tracing::error!(run_id, %error, "could not close native prompt admission before teardown");
+        }
         // A spoke worker is stopped by its own host's supervisor; whether it is
         // gone is then decided by the same proof every remote worker needs.
         if !remote_proven_dead {
@@ -2346,7 +2354,11 @@ impl ServerState {
         // A file ingress is prepared before pane spawn, so stop it even when
         // no slot was ever mapped. Cancellation closes the source stream and
         // lets the generic reader flush/drain without blocking teardown.
-        self.agent_jsonl_progress_manager.stop_run(run_id);
+        if boundary_control.is_some() {
+            self.agent_jsonl_progress_manager.drain_run(run_id);
+        } else {
+            self.agent_jsonl_progress_manager.stop_run(run_id);
+        }
         // Settle any probe still waiting for a delivery boundary on this run.
         // The pane is going away, so the boundary the engine committed to when
         // it answered `ProbeQueued` is never going to arrive — leaving the

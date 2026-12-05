@@ -35,22 +35,29 @@ use boss_ssh_transport::shell_quote;
 
 use super::{
     AgentDriver, Capability, CapabilitySet, DriverDescriptor, DriverRuntimeState, EnvDirective, ExecutionWorkspaceKind,
-    HookWiringDestination, ModelMenu, PermissionArtifacts, PermissionInput, ProgressFidelity, ProgressIngress,
-    ProgressIngressKind, ProgressObservationConfig, ProgressObservationWiring, ProviderLimitSignal,
-    SettingsLogCheckSpec, SpawnPlan, SpawnRequest, ToolUseInterceptionConfig, ToolUseInterceptionWiring, TurnEnd,
-    WorkerErrorClass,
+    ModelMenu, PermissionArtifacts, PermissionInput, ProgressFidelity, ProgressIngress, ProgressIngressKind,
+    ProgressObservationConfig, ProviderLimitSignal, SettingsLogCheckSpec, SpawnPlan, SpawnRequest,
+    ToolUseInterceptionConfig, ToolUseInterceptionWiring, TurnEnd, WorkerErrorClass,
 };
 
+mod approval_watch;
 pub mod classify_error;
 pub mod environment;
 pub mod home;
 pub mod integrity;
+mod native_records;
 pub mod pane_command;
+mod pending_input;
 pub mod permissions;
 pub mod profile;
+mod progress;
+mod turn_boundary;
+mod turn_end_recovery;
 
 #[cfg(test)]
 mod permissions_tests;
+#[cfg(test)]
+mod progress_tests;
 #[cfg(test)]
 mod tests;
 
@@ -322,12 +329,16 @@ impl KiroDriver {
         }
 
         if let Some(resume_id) = resume_session_id {
-            let session_exists = fs::read_dir(kiro_home.join("sessions"))
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|ws| ws.path().join(resume_id).join("session.json").is_file());
+            let messages = match progress::KiroBinding(run_id.to_owned()).bound() {
+                Ok(Some((bound, path))) if bound.session_id == resume_id => path,
+                _ => {
+                    return refuse_kiro_plan(
+                        env,
+                        "kiro resume refused: explicit id differs from the persisted parent binding",
+                    );
+                }
+            };
+            let session_exists = messages.with_file_name("session.json").is_file();
             if !session_exists {
                 return refuse_kiro_plan(
                     env,
@@ -379,6 +390,12 @@ impl KiroDriver {
             }
         }
 
+        if resume_session_id.is_some()
+            && let Err(error) = turn_end_recovery::KiroControl(run_id.to_owned()).validate_resume()
+        {
+            return refuse_kiro_plan(env, &format!("kiro resume refused: {error:#}"));
+        }
+
         SpawnPlan {
             env,
             command: pane_command::build_kiro_pane_command(
@@ -405,6 +422,8 @@ impl AgentDriver for KiroDriver {
             Capability::ToolUseInterception,
             Capability::ModelAndEffortMenu,
             Capability::ControlVerbs,
+            Capability::ProgressObservation,
+            Capability::TurnBoundary,
             Capability::PromptComposition,
         ])
     }
@@ -453,7 +472,15 @@ impl AgentDriver for KiroDriver {
     }
 
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
-        self.build_spawn_plan(request, None)
+        let bound = request
+            .run_id
+            .map(|run_id| progress::KiroBinding(run_id.to_owned()).bound())
+            .transpose();
+        match bound {
+            Ok(Some(Some((bound, _)))) => self.build_spawn_plan(request, Some(&bound.session_id)),
+            Ok(_) => self.build_spawn_plan(request, None),
+            Err(error) => refuse_kiro_plan(Vec::new(), &format!("kiro resume binding invalid: {error:#}")),
+        }
     }
 
     async fn provision_workspace(
@@ -474,24 +501,29 @@ impl AgentDriver for KiroDriver {
         kind: ExecutionWorkspaceKind,
     ) -> anyhow::Result<Option<DriverRuntimeState>> {
         let (ws, prompt, run) = (workspace.to_path_buf(), prompt_text.to_owned(), run_id.to_owned());
-        let runtime =
-            tokio::task::spawn_blocking(move || home::provision_kiro_home_with_kind(&ws, &prompt, &run, kind, false))
-                .await
-                .context("kiro workspace provisioning task did not complete")?
-                .with_context(|| format!("provisioning Boss-owned Kiro HOME for run_id {run_id:?}"))?;
+        let runtime = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let runtime = home::provision_kiro_home_with_kind(&ws, &prompt, &run, kind, false)?;
+            pending_input::initialize(&runtime.control_dir, &prompt)?;
+            fs::create_dir_all(runtime.kiro_home.join("sessions"))?;
+            Ok(runtime)
+        })
+        .await
+        .context("kiro workspace provisioning task did not complete")?
+        .with_context(|| format!("provisioning Boss-owned Kiro HOME for run_id {run_id:?}"))?;
         Ok(Some(runtime.to_driver_runtime_state()))
     }
 
     async fn teardown_workspace(
         &self,
         _workspace: Option<&Path>,
-        _run_id: &str,
+        run_id: &str,
         runtime_state: Option<&DriverRuntimeState>,
     ) -> anyhow::Result<()> {
         let Some(state) = runtime_state else {
             return Ok(());
         };
         let runtime = KiroRuntimeState::from_driver_runtime_state(state)?;
+        crate::BoundaryControl::stop_delivery(&turn_end_recovery::KiroControl(run_id.to_owned()))?;
         home::reclaim_kiro_run(&runtime)
     }
 
@@ -509,21 +541,68 @@ impl AgentDriver for KiroDriver {
     }
 
     fn progress_fidelity(&self) -> ProgressFidelity {
-        ProgressFidelity::Coarse
+        ProgressFidelity::Rich
     }
 
-    fn progress_observation_wiring(&self, _config: &ProgressObservationConfig) -> ProgressIngress {
-        ProgressIngress::HookCallback(ProgressObservationWiring {
-            hooks: serde_json::Map::new(),
-            destination: HookWiringDestination::DriverOwned,
+    fn progress_observation_wiring(&self, config: &ProgressObservationConfig) -> ProgressIngress {
+        let directory = match home::kiro_home_for_run(&config.run_id) {
+            Ok(home) => home.join("sessions"),
+            Err(error) => {
+                tracing::error!(run_id = %config.run_id, %error, "Kiro progress observation refused");
+                return ProgressIngress::HookCallback(crate::ProgressObservationWiring {
+                    destination: crate::HookWiringDestination::DriverOwned,
+                    ..Default::default()
+                });
+            }
+        };
+        ProgressIngress::AgentJsonlFile(crate::AgentJsonlFileIngress {
+            directory,
+            filename_prefix: "messages".into(),
+            filename_suffix: ".jsonl".into(),
+            workspace_path: config.workspace_path.clone(),
         })
     }
 
     fn progress_ingress_kind(&self) -> ProgressIngressKind {
-        ProgressIngressKind::HookCallback
+        ProgressIngressKind::AgentJsonlFile
+    }
+
+    fn progress_file_binding(&self, run_id: &str) -> Option<std::sync::Arc<dyn crate::ProgressFileBinding>> {
+        Some(progress::binding(run_id))
+    }
+
+    fn progress_session(
+        &self,
+        config: &crate::ProgressSessionConfig,
+    ) -> Option<Box<dyn crate::ProgressSessionNormalizer>> {
+        Some(Box::new(progress::KiroProgress::new(config)))
+    }
+
+    fn probe(&self) -> crate::ProbeDelivery {
+        crate::ProbeDelivery::PaneText
+    }
+
+    fn interrupt(&self) -> crate::InterruptDelivery {
+        crate::InterruptDelivery::PaneEsc
+    }
+
+    fn interrupt_plan(&self) -> Option<crate::InterruptPlan> {
+        Some(turn_end_recovery::PLAN)
+    }
+
+    fn boundary_control(&self, run_id: &str) -> Option<Box<dyn crate::BoundaryControl>> {
+        Some(Box::new(turn_end_recovery::KiroControl(run_id.to_owned())))
     }
 
     fn normalize_progress_event(&self, raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
+        if matches!(
+            raw["hook_event_name"].as_str(),
+            Some("Stop" | "SessionEnd" | "SessionStart" | "UserPromptSubmit")
+        ) {
+            return Err(NormalizeError::UnknownEvent(
+                "Kiro lifecycle hooks require native turn correlation".into(),
+            ));
+        }
         normalize_kiro_progress_event(raw)
     }
 
