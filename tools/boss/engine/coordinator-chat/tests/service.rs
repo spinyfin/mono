@@ -441,6 +441,74 @@ async fn wait_live(service: &ChatService) {
     .await;
 }
 
+#[tokio::test]
+async fn unattended_permissions_are_denied_on_live_and_recovered_turns() {
+    for recover in [false, true] {
+        let mut script = session_setup();
+        script.extend([
+            expects(prompt_request(3, "evaluate")),
+            says(permission_request(0, "dangerous", "touch forbidden")),
+            expects(permission_cancelled(0)),
+            says(prompt_response(3, "end_turn")),
+            expects(prompt_request(4, "next event")),
+            says(prompt_response(4, "end_turn")),
+        ]);
+        let harness = Harness::start(&script, &[]).await;
+        harness.establish_session().await;
+        if recover {
+            let service = harness.start_service().await;
+            wait_live(&service).await;
+            service.queue_engine_prompt("evaluate".into()).await.unwrap();
+            wait_fetch(&service, "permission before restart", |f| {
+                pending_permission(f).is_some()
+            })
+            .await;
+            service.shutdown().await;
+        }
+        let service = ChatService::start(harness.config_with(
+            harness.host_pid(),
+            ServiceTuning {
+                deny_permissions: true,
+                ..tuning()
+            },
+        ))
+        .await
+        .unwrap();
+        wait_live(&service).await;
+        assert!(service.answer_permission("0", "allow-once").await.is_err());
+        if !recover {
+            service.queue_engine_prompt("evaluate".into()).await.unwrap();
+        }
+        let mut next = service.queue_engine_prompt_tracked("next event".into()).await.unwrap();
+        tokio::time::timeout(STEP_TIMEOUT, next.wait_sent())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(STEP_TIMEOUT, next.into_turn_end().wait())
+            .await
+            .unwrap();
+        assert!(service.is_idle().await.unwrap());
+        // No human callback or timer is involved: the reply is written from
+        // the same host-frame handler that receives/replays the request.
+        let records = boss_engine_coordinator_chat::read_wire_file_if_exists(&harness.generation.wire_path()).unwrap();
+        let request = records
+            .iter()
+            .find(|r| r.dir == Direction::FromAgent && r.line.contains("session/request_permission"))
+            .unwrap();
+        let response = records
+            .iter()
+            .find(|r| r.dir == Direction::ToAgent && r.line == permission_cancelled(0))
+            .unwrap();
+        if !recover {
+            assert!(
+                response.ts_ms - request.ts_ms < 50,
+                "permission denial must be immediate"
+            );
+        }
+        service.shutdown().await;
+    }
+}
+
 fn messages(
     fetched: &CoordinatorChatFetchOutcome,
     role: CoordinatorChatMessageRole,

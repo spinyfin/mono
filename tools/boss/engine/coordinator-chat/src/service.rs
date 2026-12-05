@@ -76,6 +76,9 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// shorten them.
 #[derive(Debug, Clone, bon::Builder)]
 pub struct ServiceTuning {
+    /// Unattended sessions cannot wait for or accept human permission grants.
+    #[builder(default)]
+    pub deny_permissions: bool,
     /// How long streamed text is held and merged before it is published.
     #[builder(default = DELTA_PUBLISH_INTERVAL)]
     pub delta_publish_interval: Duration,
@@ -470,6 +473,21 @@ impl ChatService {
     /// Stop: see [`CancelOutcome`].
     pub async fn cancel(&self) -> Result<CancelOutcome, ChatError> {
         self.ask(|reply| Command::Cancel { reply }).await?
+    }
+
+    /// Idle includes queued intents and writes awaiting their journal echo.
+    pub async fn is_idle(&self) -> Result<bool, ChatError> {
+        self.ask(|reply| Command::IsIdle { reply }).await
+    }
+
+    /// Highest context-token usage reported by ACP `usage_update` frames in this generation.
+    pub async fn peak_context_tokens(&self) -> Result<u64, ChatError> {
+        self.ask(|reply| Command::PeakContextTokens { reply }).await
+    }
+
+    /// Withdraw/cancel only this intent, never a later turn in the same session.
+    pub async fn cancel_engine_prompt(&self, intent_id: u64) -> Result<bool, ChatError> {
+        self.ask(|reply| Command::CancelEngine { intent_id, reply }).await?
     }
 
     /// Answers one of the agent's permission requests by the id the request

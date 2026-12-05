@@ -954,6 +954,7 @@ pub use launch_evidence::{
     LAUNCH_PROMPT_RETENTION_SECS, LaunchEvidenceInput, LaunchEvidenceSummary, LaunchPrompt, StoredLaunchEvidence,
     TreatmentApplication, TreatmentApplications,
 };
+pub mod bg_coordinator;
 mod execution_recovery_rearm;
 mod execution_retention;
 mod executions_runs;

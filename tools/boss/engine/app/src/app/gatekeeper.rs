@@ -5,7 +5,6 @@ use boss_work_db::gatekeeper_guard::GatekeeperError;
 
 impl ServerState {
     /// Internal dispatcher API. A socket caller cannot begin or select a turn.
-    #[cfg(test)]
     pub fn bind_gatekeeper_event(&self, binding: Option<boss_work_db::gatekeeper_guard::GatekeeperBinding>) {
         *self
             .bg_coordinator_event

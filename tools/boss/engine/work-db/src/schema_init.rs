@@ -1470,6 +1470,10 @@ mod floor_tests {
             super::super::review_batch_quota::MIGRATION_ID,
             Box::new(|c| super::super::review_batch_quota::migrate(c).unwrap()),
         ));
+        steps.push((
+            super::super::bg_coordinator::MIGRATION_ID,
+            Box::new(|c| super::super::bg_coordinator::migrate(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

@@ -2,9 +2,7 @@
 use super::*;
 
 impl ServerState {
-    /// Test registration until the engine session supervisor is implemented.
-    /// No RPC setter exists. Production leaves the root unset.
-    #[cfg(test)]
+    /// Internal supervisor registration. No RPC setter exists.
     pub fn set_bg_coordinator_pid(&self, pid: Option<libc::pid_t>) {
         *self.bg_coordinator_pid.lock().expect("background pid mutex poisoned") = pid;
         *self
