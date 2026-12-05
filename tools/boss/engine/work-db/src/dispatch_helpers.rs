@@ -1473,6 +1473,7 @@ pub fn reconcile_revision_execution(
                         "reconcile_revision: spawning conflict/CI attempt retired successfully; \
                          settled revision to in_review (halting re-dispatch loop)",
                     );
+                    cascade_dependents_after_prereq_status_change(pending, conn, &task.id, "in_review", &now)?;
                 } else {
                     tracing::info!(
                         task_id = %task.id,

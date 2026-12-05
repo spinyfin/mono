@@ -356,6 +356,124 @@ fn dead_same_chain_revision_writer(
     Ok(!crate::is_live_chain_writer(conn, prerequisite_id)?)
 }
 
+/// Whether `prerequisite_id` is a settled `revision` (`done`, `archived`, or
+/// `in_review` with no live/queued writer) on the same chain as revision
+/// `dependent_id` and is not part of a structural dependency cycle.
+///
+/// Dead-halted `blocked` prerequisites are intentionally NOT deleted here: they
+/// can be revived later (for example via a resume answer), so they remain
+/// non-gating via [`dead_same_chain_revision_writer`] in [`gating_prereqs_for`]
+/// without erasing FIFO ordering if revived.
+pub(crate) fn satisfied_same_chain_revision_edge(
+    conn: &Connection,
+    dependent_id: &str,
+    prerequisite_id: &str,
+) -> Result<bool> {
+    if lookup_work_item_kind(conn, dependent_id)?.as_deref() != Some("revision") {
+        return Ok(false);
+    }
+    let prereq: Option<(String, String)> = if prerequisite_id.starts_with("task_") {
+        conn.query_row(
+            "SELECT kind, status FROM tasks WHERE id = ?1",
+            [prerequisite_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let Some((prereq_kind, prereq_status)) = prereq else {
+        return Ok(false);
+    };
+    if prereq_kind != "revision" {
+        return Ok(false);
+    }
+    if !matches!(prereq_status.as_str(), "done" | "archived" | "in_review") {
+        return Ok(false);
+    }
+    if !same_revision_chain(conn, dependent_id, prerequisite_id)? {
+        return Ok(false);
+    }
+    if cycle::any_member(conn, &[dependent_id, prerequisite_id])? {
+        return Ok(false);
+    }
+    if crate::revision_sequencing::conflict_writer_gate(conn, dependent_id, prerequisite_id)? == Some(true) {
+        return Ok(false);
+    }
+    Ok(!crate::is_live_chain_writer(conn, prerequisite_id)?)
+}
+
+/// Delete satisfied same-chain revision-to-revision `blocks` edges whose
+/// prerequisite is `prereq_id`, returning each affected `dependent_id`.
+///
+/// Same-chain revision edges exist only to serialise active/queued PR writers.
+/// Once the prerequisite revision has settled (`in_review` with no pending/live
+/// writer, `done`, or `archived`), deleting the edge keeps `depend list`, board
+/// projections, and unblock sweeps free of stale prior-revision blockers while
+/// preserving dead-halted `blocked` edges (which stay non-gating via
+/// [`dead_same_chain_revision_writer`]) and all edges to external tasks,
+/// chores, or projects.
+pub(crate) fn clear_satisfied_same_chain_revision_edges_for_prereq(
+    conn: &Connection,
+    prereq_id: &str,
+) -> Result<Vec<String>> {
+    let mut cleared = Vec::new();
+    for edge in dependents_of(conn, prereq_id, Some(RELATION_BLOCKS))? {
+        if satisfied_same_chain_revision_edge(conn, &edge.dependent_id, prereq_id)?
+            && delete_edge(conn, &edge.dependent_id, prereq_id, RELATION_BLOCKS)?
+        {
+            cleared.push(edge.dependent_id);
+        }
+    }
+    Ok(cleared)
+}
+
+/// Delete satisfied same-chain revision-to-revision `blocks` edges whose
+/// dependent is `dependent_id`, returning the number of edges removed.
+pub(crate) fn clear_satisfied_same_chain_revision_edges_for_dependent(
+    conn: &Connection,
+    dependent_id: &str,
+) -> Result<usize> {
+    let mut removed = 0usize;
+    for edge in prerequisites_of(conn, dependent_id, Some(RELATION_BLOCKS))? {
+        if satisfied_same_chain_revision_edge(conn, dependent_id, &edge.prerequisite_id)?
+            && delete_edge(conn, dependent_id, &edge.prerequisite_id, RELATION_BLOCKS)?
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Find all persisted `blocks` edges between two revisions on the same chain
+/// whose prerequisite revision has settled (`done`, `archived`, or `in_review`
+/// with no live or queued writer).
+pub(crate) fn find_satisfied_same_chain_revision_edges(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT d.dependent_id, d.prerequisite_id
+         FROM work_item_dependencies d
+         JOIN tasks dep ON dep.id = d.dependent_id
+         JOIN tasks pre ON pre.id = d.prerequisite_id
+         WHERE d.relation = 'blocks'
+           AND dep.kind = 'revision'
+           AND dep.deleted_at IS NULL
+           AND pre.kind = 'revision'
+           AND pre.status IN ('done', 'archived', 'in_review')
+         ORDER BY d.created_at ASC, d.dependent_id ASC, d.prerequisite_id ASC",
+    )?;
+    let candidates: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+    let mut out = Vec::new();
+    for (dependent_id, prerequisite_id) in candidates {
+        if satisfied_same_chain_revision_edge(conn, &dependent_id, &prerequisite_id)? {
+            out.push((dependent_id, prerequisite_id));
+        }
+    }
+    Ok(out)
+}
+
 /// Return the prerequisite ids that currently *gate* `work_item_id`
 /// — `blocks` edges whose prereq has not reached a satisfied
 /// status. Used by both the dispatcher (to demote a gated dependent

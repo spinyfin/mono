@@ -1925,3 +1925,169 @@ async fn occupancy_refusal_excludes_workspace_on_retry() {
         "execution must land on the free workspace, not the occupied one"
     );
 }
+
+/// Two revision writers on the same PR never run concurrently even when the
+/// worker pool has spare capacity and both executions are `ready`; once the
+/// first writer pushes and reaches `in_review`, the second writer dispatches.
+#[tokio::test]
+async fn two_revision_writers_never_run_concurrently_on_one_pr_then_second_dispatches_after_first_in_review() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    seed_local_claude_driver(&db);
+
+    let pr_url = "https://github.com/spinyfin/mono/pull/6820";
+    let (_, root_id) = make_pr_review_fixture(&db, Some(pr_url));
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review' WHERE id = ?1",
+            rusqlite::params![root_id],
+        )
+        .unwrap();
+    }
+
+    let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);
+    let r1 = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(root_id.clone())
+                .description("First revision on PR")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    let r2 = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(root_id.clone())
+                .description("Second revision on PR")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+
+    let r1_exec = db.list_executions(Some(&r1.id)).unwrap().pop().unwrap();
+    let r2_exec = db.list_executions(Some(&r2.id)).unwrap().pop().unwrap();
+    assert_eq!(r1_exec.status, ExecutionStatus::Ready);
+    assert_eq!(r2_exec.status, ExecutionStatus::WaitingDependency);
+
+    // Also test the coordinator's chain-serialization guard under spare pool
+    // capacity (WorkerPool::new(2)) even if a second revision were already Ready:
+    // first verify r2 stays WaitingDependency while r1 starts, then force a
+    // third revision Ready while r1 is Running and confirm only 1 writer runs.
+    let r3 = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(root_id.clone())
+                .description("Concurrent ready candidate")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    let r3_exec = db.list_executions(Some(&r3.id)).unwrap().pop().unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute("DELETE FROM work_item_dependencies WHERE dependent_id = ?1", [&r3.id])
+            .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'todo', blocked_reason = NULL WHERE id = ?1",
+            [&r3.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'ready' WHERE id = ?1",
+            [&r3_exec.id],
+        )
+        .unwrap();
+    }
+
+    let cube = Arc::new(FakeCubeClient::default().with_workspace_id_queue([
+        "mono-agent-101",
+        "mono-agent-102",
+        "mono-agent-103",
+    ]));
+    let runner = Arc::new(FakeExecutionRunner {
+        pending: true,
+        ..FakeExecutionRunner::default()
+    });
+    let coordinator = Arc::new(
+        ExecutionCoordinator::new(db.clone(), WorkerPool::new(2), cube.clone(), runner.clone())
+            .with_pre_start_retry_delays(Vec::new()),
+    );
+
+    coordinator.kick();
+    wait_for_execution_status(db.as_ref(), &r1_exec.id, ExecutionStatus::Running).await;
+
+    // Give the drain loop a brief window to attempt any second slot.
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        db.get_execution(&r2_exec.id).unwrap().status,
+        ExecutionStatus::WaitingDependency,
+        "r2 must remain gated while r1 is running"
+    );
+    let r3_after = db.get_execution(&r3_exec.id).unwrap();
+    assert_eq!(
+        r3_after.status,
+        ExecutionStatus::Ready,
+        "r3 must be deferred by resolve_chain_hold while r1 is running, never started concurrently"
+    );
+    assert!(
+        r3_after
+            .dispatch_wait_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("revisions on the same PR run one at a time")),
+        "r3 must record chain serialization wait reason while r1 owns the PR, got {:?}",
+        r3_after.dispatch_wait_reason
+    );
+    assert_eq!(
+        r3_after.dispatch_wait_blocker_id.as_deref(),
+        Some(r1.id.as_str()),
+        "r3 must name r1 as the chain-serialization blocker"
+    );
+
+    // Park r3 so r2's normal push -> in_review -> dispatch sequence runs cleanly.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'cancelled' WHERE id = ?1",
+            [&r3_exec.id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'archived', deleted_at = '1' WHERE id = ?1",
+            [&r3.id],
+        )
+        .unwrap();
+
+    // Complete r1 to in_review and release its worker slot; r2 must auto-unblock
+    // to Ready and immediately dispatch onto the second workspace.
+    db.record_worker_pr_completion(
+        &r1_exec.id,
+        pr_url,
+        Some("head-after-r1"),
+        Some("Pushed r1"),
+        crate::work::WorkerPrCompletionTarget::InReview,
+        None,
+    )
+    .unwrap()
+    .expect("r1 completion");
+    let claimed_worker_id = coordinator
+        .worker_pool()
+        .claims()
+        .await
+        .into_iter()
+        .find(|claim| claim.execution_id == r1_exec.id)
+        .map(|claim| claim.worker_id)
+        .expect("r1 execution must hold a claimed worker slot");
+    assert_eq!(
+        db.get_execution(&r2_exec.id).unwrap().status,
+        ExecutionStatus::Ready,
+        "r2 must promote to Ready as soon as r1 settles in_review"
+    );
+    coordinator
+        .release_worker_and_kick(&claimed_worker_id, &r1_exec.id, None)
+        .await;
+    wait_for_execution_status(db.as_ref(), &r2_exec.id, ExecutionStatus::Running).await;
+}

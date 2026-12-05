@@ -829,3 +829,126 @@ async fn unparkable_worker_question_attention_archives_on_owner_action_and_not_f
         }
     }
 }
+
+#[tokio::test]
+async fn progression_resume_disposition_answer_restores_autostart_and_dispatches_revision() {
+    let (state, _dir, root_exec_id, root_id) = live_chore_execution();
+    let pr_url = "https://github.com/spinyfin/mono/pull/6825";
+    state
+        .work_db
+        .record_worker_pr_completion(
+            &root_exec_id,
+            pr_url,
+            Some("head-1"),
+            Some("Opened PR"),
+            boss_work_db::WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap();
+
+    let checker = boss_work_db::StaticPrStateChecker(boss_work_db::PrOpenState::Open);
+    let rev = state
+        .work_db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&root_id)
+                .description("Revision brief")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+
+    // Simulate an initial failed worker run that consumed autostart (`autostart = 0`).
+    let initial_exec = state.work_db.list_executions(Some(&rev.id)).unwrap().pop().unwrap();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+            [&initial_exec.id],
+        )
+        .unwrap();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'active', autostart = 0 WHERE id = ?1",
+            [&rev.id],
+        )
+        .unwrap();
+    state
+        .work_db
+        .record_worker_failure(&initial_exec.id, "checkleft binary failed")
+        .unwrap();
+    assert!(!question_task(&state, &rev.id).autostart);
+
+    // Progression runs on the failed revision and asks a Criterion 1 action card.
+    let prog_exec = state
+        .work_db
+        .create_execution(
+            boss_work_db::CreateExecutionInput::builder()
+                .work_item_id(&rev.id)
+                .kind(boss_protocol::ExecutionKind::Progression)
+                .status(boss_protocol::ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    state
+        .worker_registry
+        .register(std::process::id() as libc::pid_t, &prog_exec.id);
+    submitted(
+        call_with_peer(
+            &state,
+            Some(std::process::id() as libc::pid_t),
+            submit_request(
+                &prog_exec.id,
+                ProposalKind::RunDone,
+                json!({
+                    "outcome": "blocked",
+                    "summary": "Waiting for checkleft fix",
+                    "criterion": "1",
+                    "question": {
+                        "text": "Repair checkleft and resume?",
+                        "answer_type": {
+                            "kind": "multiple_choice",
+                            "choices": ["Resume after fixing checkleft", "Park this item"],
+                            "options": [
+                                {"label": "Resume after fixing checkleft", "disposition": "resume"},
+                                {"label": "Park this item", "disposition": "park"}
+                            ]
+                        },
+                        "explanation": "Context:\nCheckleft failed locally.\nRecommendation:\nResume after fixing checkleft."
+                    }
+                }),
+            ),
+        )
+        .await,
+    );
+    state.worker_registry.unregister(std::process::id() as libc::pid_t);
+    state.work_db.finish_progression_declared(&prog_exec.id).unwrap();
+
+    let question = question_task(&state, &rev.id).operator_question.unwrap();
+    let reply = choose(&state, &question.id, "Resume after fixing checkleft").await;
+    let FrontendEvent::WorkItemUpdated {
+        item: boss_work_db::WorkItem::Chore(updated) | boss_work_db::WorkItem::Task(updated),
+    } = reply
+    else {
+        panic!("expected WorkItemUpdated: {reply:?}");
+    };
+    assert!(updated.operator_question.is_none());
+    assert!(updated.blocked_reason.is_none());
+    assert!(updated.autostart, "answering resume must re-enable autostart");
+    assert!(updated.description.contains("Resume after fixing checkleft"));
+
+    let rev_execs = state.work_db.list_executions(Some(&rev.id)).unwrap();
+    assert!(
+        rev_execs.iter().any(|e| {
+            e.kind == boss_protocol::ExecutionKind::RevisionImplementation
+                && !e.status.is_terminal()
+                && e.id != initial_exec.id
+        }),
+        "answering resume via AnswerOperatorQuestion must mint a fresh non-terminal revision execution: {rev_execs:?}"
+    );
+}
