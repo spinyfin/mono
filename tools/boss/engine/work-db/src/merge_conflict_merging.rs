@@ -7,6 +7,16 @@ pub const RESOLVING_MERGE_CONFLICT: &str = "resolving_conflicts";
 /// Abandon reason for an attempt replaced by a fresh one; the merge request survives it.
 pub(crate) const SUPERSEDED_STALE_HEAD: &str = "superseded_stale_head";
 
+/// Reason passed to [`stop`] when conflict resolution hands off to a revision.
+pub(crate) const HANDED_OFF_TO_REVISION_REASON: &str = "Conflict resolution needs a revision";
+
+/// Reason passed to [`stop`] when repeated conflict attempts trip the churn cap.
+pub(crate) const CHURN_STOPPED_REASON: &str = "Conflict resolution stopped after repeated attempts — needs a human";
+
+/// Reason passed to [`stop`] when a completed mechanical repair hands back to
+/// its merge intent while required checks settle.
+pub(crate) const WAITING_FOR_REQUIRED_CHECKS_REASON: &str = "Waiting for required checks";
+
 /// Short human wording for the machine reason codes callers pass to [`stop`].
 /// Text that is already prose is shown as written.
 pub fn human_reason(reason: &str) -> String {
@@ -376,13 +386,17 @@ pub(crate) fn stop(conn: &Connection, id: &str, reason: &str) -> Result<bool> {
             params![id, DISARM_PENDING],
         )? > 0;
         trace_attempt_stopped(conn, id, reason, disarm_queued)?;
-    } else if reason != SUPERSEDED_STALE_HEAD && reason != "Waiting for required checks" {
+    } else if reason != SUPERSEDED_STALE_HEAD
+        && reason != WAITING_FOR_REQUIRED_CHECKS_REASON
+        && reason != HANDED_OFF_TO_REVISION_REASON
+    {
         // When a conflict attempt previously handed off to a revision, `stop`
         // already cleared `merge_queue_state` to NULL with "Merge paused:
-        // Conflict resolution needs a revision". Refresh that paused detail
-        // when remediation subsequently stops (`churn_threshold_exceeded`,
+        // Conflict resolution needs a revision". Refresh that specific paused
+        // detail when remediation subsequently stops (`churn_threshold_exceeded`,
         // `repeated_declared_blocker`, or a terminal failure) so the card never
         // keeps the stale "needs a revision" label after stopping.
+        let handed_off_paused = format!("Merge paused: {HANDED_OFF_TO_REVISION_REASON}");
         conn.execute(
             "UPDATE tasks
                 SET merge_queue_detail = ?3,
@@ -391,8 +405,9 @@ pub(crate) fn stop(conn: &Connection, id: &str, reason: &str) -> Result<bool> {
                 AND merge_queue_state IS NULL
                 AND CASE WHEN json_valid(merge_queue_detail)
                     THEN json_extract(merge_queue_detail, '$.source') = 'conflict_resolution'
+                         AND json_extract(merge_queue_detail, '$.paused_label') = ?4
                     ELSE 0 END",
-            params![id, human, detail],
+            params![id, human, detail, handed_off_paused],
         )?;
     }
     Ok(changed)

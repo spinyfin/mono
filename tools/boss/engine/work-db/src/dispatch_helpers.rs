@@ -2012,7 +2012,11 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
             );
         }
 
-        if explicit_start && actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN {
+        if explicit_start
+            && actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN
+            && let Some(task) = query_task(conn, &work_item_id)?
+            && crate::conflict_resume::is_conflict_work_item(&task)
+        {
             let _ = crate::conflict_resume::record_human_conflict_churn_reset_on(pending, conn, &work_item_id)?;
         }
 

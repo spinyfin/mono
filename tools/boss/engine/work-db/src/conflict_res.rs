@@ -209,7 +209,9 @@ impl WorkDb {
         // created for a transient reason (`revision_create_transient`): no fix was attempted, and
         // counting infrastructure retries would exhaust the budget before
         // the first real attempt.
-        let reset_rowid = crate::conflict_resume::human_conflict_churn_reset_rowid_on(&tx, &input.work_item_id)?;
+        let reset_watermark =
+            crate::conflict_resume::human_conflict_churn_reset_watermark_on(&tx, &input.work_item_id)?;
+        let (reset_created_at, reset_rowid) = reset_watermark.map_or((0, 0), |w| (w.created_at, w.rowid));
         let churn_tripped = if is_ci_merge_rebase {
             false
         } else {
@@ -217,7 +219,8 @@ impl WorkDb {
                 "SELECT COUNT(*) FROM conflict_resolutions
                   WHERE work_item_id = ?1
                     AND CAST(created_at AS INTEGER) >= ?2
-                    AND rowid > ?6
+                    AND (CAST(created_at AS INTEGER) > ?6
+                         OR (CAST(created_at AS INTEGER) = ?6 AND rowid > ?7))
                     AND event_source NOT IN ('speculative_predicted', ?3)
                     AND status != 'deferred'
                     AND deferral_end_reason IS NULL
@@ -230,6 +233,7 @@ impl WorkDb {
                     CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE,
                     CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION,
                     crate::REVISION_CREATE_TRANSIENT_REASON,
+                    reset_created_at,
                     reset_rowid,
                 ],
                 |row| row.get(0),
@@ -244,6 +248,7 @@ impl WorkDb {
                     recent_attempts = recent_count,
                     churn_guard_threshold = CHURN_GUARD_THRESHOLD,
                     churn_guard_window_secs = CHURN_GUARD_WINDOW_SECS,
+                    human_resume_reset_created_at = reset_created_at,
                     human_resume_reset_rowid = reset_rowid,
                     "conflict_resolutions: pre-abandoning conflict attempt because repeated-attempt churn limit (churn_threshold_exceeded) was reached",
                 );
@@ -316,7 +321,7 @@ impl WorkDb {
             crate::merge_conflict_merging::stop(
                 &tx,
                 &input.work_item_id,
-                "Conflict resolution stopped after repeated attempts — needs a human",
+                crate::merge_conflict_merging::CHURN_STOPPED_REASON,
             )?;
         } else {
             let merging: bool = tx
@@ -638,7 +643,7 @@ impl WorkDb {
                 crate::merge_conflict_merging::stop(
                     &tx,
                     &attempt.work_item_id,
-                    "Conflict resolution needs a revision",
+                    crate::merge_conflict_merging::HANDED_OFF_TO_REVISION_REASON,
                 )?;
             }
         }

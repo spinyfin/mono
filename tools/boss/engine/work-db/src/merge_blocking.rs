@@ -331,7 +331,7 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
            FROM conflict_resolutions cr
           WHERE cr.work_item_id IN ({placeholders})
             AND cr.event_source NOT IN ('speculative_predicted', 'ci_merge_rebase')
-            AND cr.status NOT IN ('deferred', 'superseded')
+            AND cr.status != 'deferred'
             AND cr.deferral_end_reason IS NULL
           ORDER BY CAST(cr.created_at AS INTEGER) DESC, cr.rowid DESC"
     );
@@ -360,7 +360,6 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
                     Some(
                         crate::merge_conflict_merging::SUPERSEDED_STALE_HEAD
                             | "superseded_by_newer_attempt"
-                            | "superseded_human_resume"
                             | "retry_abandoned_still_conflicting"
                     )
                 ));

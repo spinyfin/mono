@@ -586,3 +586,127 @@ async fn genuinely_dead_fourth_attempt_clears_in_progress_flag_and_surfaces_need
         .collect();
     assert!(open_after_reset.is_empty());
 }
+
+#[tokio::test]
+async fn conflict_watch_rearms_waived_failed_attempt_after_real_operator_answer() {
+    use crate::work::SubmitWorkerProposalInput;
+    use boss_protocol::{OperatorAnswer, ProposalKind};
+    use serde_json::json;
+
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/259";
+    let (product, chore) = make_in_review(&db, "C-waived-failed-rearm", pr);
+    db.mark_chore_blocked_merge_conflict(&chore, pr).unwrap();
+
+    // Latest attempt for the PR's current (base_sha="abc123", head_sha="head456") is `failed`,
+    // which holds the UNIQUE key and normally stops conflict_watch from re-arming at the same SHAs.
+    let failed_attempt = db
+        .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+            product_id: product.clone(),
+            work_item_id: chore.clone(),
+            pr_url: pr.into(),
+            pr_number: 259,
+            head_branch: "feature".into(),
+            base_branch: "main".into(),
+            base_sha_at_trigger: Some("abc123".into()),
+            head_sha_before: Some("head456".into()),
+        })
+        .unwrap()
+        .unwrap();
+    db.mark_conflict_resolution_failed(&failed_attempt.id, "push_hook_failed")
+        .unwrap();
+    assert!(
+        !db.is_conflict_attempt_waived_by_human_resume(&failed_attempt.id)
+            .unwrap()
+    );
+
+    // Progression files a real Resume/Park card on the blocked root, and the human answers Resume.
+    let prog = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore)
+                .kind(ExecutionKind::Progression)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    db.capture_progression_neighbourhood(&prog.id).unwrap();
+    db.record_progression_episode(&prog.id, "fp-waived-259", "S13_revision_chain")
+        .unwrap();
+    let payload = json!({
+        "outcome": "blocked",
+        "summary": "Push hook failed; waiting for repair before retrying conflict resolution",
+        "criterion": "1",
+        "question": {
+            "text": "The push hook failed on this host. Retry conflict resolution now?",
+            "answer_type": {
+                "kind": "multiple_choice",
+                "choices": ["Retry conflict resolution", "Park this item"],
+                "options": [
+                    {"label": "Retry conflict resolution", "disposition": "resume"},
+                    {"label": "Park this item", "disposition": "park"}
+                ]
+            },
+            "explanation": "Context:\nConflict resolution failed on the host push hook.\nRecommendation:\nRetry once repaired."
+        }
+    })
+    .to_string();
+    let submitted = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &prog.id,
+            work_item_id: &chore,
+            kind: ProposalKind::RunDone,
+            payload_json: &payload,
+            idempotency_key: "prog-waived-259",
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(submitted.proposal.state, boss_protocol::ProposalState::Applied);
+    db.finish_progression_declared(&prog.id).unwrap();
+
+    db.answer_operator_question(
+        &chore,
+        OperatorAnswer::MultipleChoice {
+            value: "Retry conflict resolution".into(),
+        },
+    )
+    .unwrap();
+    assert!(
+        db.is_conflict_attempt_waived_by_human_resume(&failed_attempt.id)
+            .unwrap(),
+        "real human Resume answer on a conflict-blocked root must waive the prior failed attempt"
+    );
+
+    // Put the root back in `blocked: merge_conflict` with the same failed attempt as latest so
+    // `on_conflict_detected` enters the blocked-parent re-arm path and hits the waived-terminal branch.
+    db.mark_chore_blocked_merge_conflict(&chore, pr).unwrap();
+
+    let pub_ = Arc::new(RecordingPublisher::default());
+    let rearmed = on_conflict_detected(
+        &db,
+        pub_.as_ref(),
+        None,
+        &open_checker(),
+        &candidate(&product, &chore, pr),
+        &probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only())),
+    )
+    .await;
+    assert!(
+        rearmed,
+        "conflict_watch must re-arm past a failed attempt waived by a real operator answer"
+    );
+
+    // The prior failed attempt retains its status/failure_reason history while its UNIQUE slot was released.
+    let prior_after = db.get_conflict_resolution(&failed_attempt.id).unwrap().unwrap();
+    assert_eq!(prior_after.status, "failed");
+    assert_eq!(prior_after.failure_reason.as_deref(), Some("push_hook_failed"));
+    assert!(prior_after.base_sha_at_trigger.is_none());
+
+    let fresh_active = db
+        .active_conflict_resolution_for_work_item(&chore)
+        .unwrap()
+        .expect("fresh attempt must be active at the same base/head SHAs");
+    assert_ne!(fresh_active.id, failed_attempt.id);
+    assert!(fresh_active.revision_task_id.is_some());
+}

@@ -3,59 +3,121 @@
 
 use boss_protocol::{
     CREATED_VIA_MERGE_CONFLICT_PREFIX, ChoiceDisposition, DispatchAdmissionEntryPoint, ExecutionKind, ExecutionStatus,
-    LAST_STATUS_ACTOR_HUMAN, OperatorAnswer, OperatorAnswerType, OperatorQuestionView, ProgressionQuestionCriterion,
+    LAST_STATUS_ACTOR_HUMAN, OperatorAnswerType, OperatorQuestionView, ProgressionQuestionCriterion,
     RequestExecutionInput, TaskKind, TaskStatus,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::*;
 
-const CONFLICT_CHURN_RESET_ROWID_PREFIX: &str = "conflict_churn_reset_rowid:";
+const CONFLICT_CHURN_RESET_WATERMARK_PREFIX: &str = "conflict_churn_reset_watermark:";
 
-fn churn_reset_metadata_key(work_item_id: &str) -> String {
-    format!("{CONFLICT_CHURN_RESET_ROWID_PREFIX}{work_item_id}")
+/// Composite watermark `(created_at, rowid)` recorded when a human explicitly
+/// resumes conflict work on a PR chain.
+///
+/// Comparing `created_at` first keeps the watermark durable across table-rebuild
+/// migrations that may renumber `rowid` on a `TEXT`-PK table, while `rowid`
+/// breaks ties for multiple attempts inserted within the same integer second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HumanChurnResetWatermark {
+    pub created_at: i64,
+    pub rowid: i64,
 }
 
-/// Highest `conflict_resolutions.rowid` waived by an explicit human resume for
-/// `work_item_id` (or `0` when no human resume has occurred).
+fn churn_reset_metadata_key(work_item_id: &str) -> String {
+    format!("{CONFLICT_CHURN_RESET_WATERMARK_PREFIX}{work_item_id}")
+}
+
+fn parse_churn_reset_watermark(raw: &str) -> Option<HumanChurnResetWatermark> {
+    let (ts, rowid) = raw.split_once(':')?;
+    Some(HumanChurnResetWatermark {
+        created_at: ts.parse::<i64>().ok()?,
+        rowid: rowid.parse::<i64>().ok()?,
+    })
+}
+
+/// Latest `(created_at, rowid)` watermark waived by an explicit human resume
+/// for `work_item_id` (or `None` when no human resume has occurred).
 ///
-/// Only attempts inserted *after* this `rowid` count toward
+/// Only attempts inserted *after* this watermark count toward
 /// [`CHURN_GUARD_THRESHOLD`], so a human explicitly choosing `resume` resets
 /// the repeated-attempts stop for that retry while preserving the cap if 3 new
 /// attempts fail again after the resume.
-pub(crate) fn human_conflict_churn_reset_rowid_on(conn: &Connection, work_item_id: &str) -> Result<i64> {
+pub(crate) fn human_conflict_churn_reset_watermark_on(
+    conn: &Connection,
+    work_item_id: &str,
+) -> Result<Option<HumanChurnResetWatermark>> {
     let key = churn_reset_metadata_key(work_item_id);
     let raw: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key = ?1", [&key], |row| row.get(0))
         .optional()?;
-    Ok(raw.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))
+    Ok(raw.as_deref().and_then(parse_churn_reset_watermark))
+}
+
+pub(crate) fn is_merge_conflict_revision(task: &Task) -> bool {
+    task.kind == TaskKind::Revision
+        && task
+            .created_via
+            .strip_prefix(CREATED_VIA_MERGE_CONFLICT_PREFIX)
+            .is_some_and(|id| !id.trim().is_empty())
+}
+
+/// True when `task` is either a `merge-conflict:` revision or a root item
+/// currently `blocked: merge_conflict`.
+pub(crate) fn is_conflict_work_item(task: &Task) -> bool {
+    is_merge_conflict_revision(task)
+        || (task.kind != TaskKind::Revision
+            && task.status == TaskStatus::Blocked
+            && task.blocked_reason.as_deref() == Some("merge_conflict"))
+}
+
+fn has_open_conflict_remediation_stopped_attention(conn: &Connection, work_item_id: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM work_attention_items
+              WHERE work_item_id = ?1
+                AND kind = ?2
+                AND status = 'open'
+         )",
+        params![work_item_id, CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
 }
 
 /// Record that a human explicitly chose to retry/resume conflict work on
 /// `work_item_id` (or one of its revision descendants).
 ///
-/// Advances `conflict_churn_reset_rowid:<root_id>` to the root's current
-/// `MAX(rowid)` in `conflict_resolutions`, releases any prior
+/// Advances `conflict_churn_reset_watermark:<root_id>` to the root's latest
+/// `(created_at, rowid)` in `conflict_resolutions`, releases any prior
 /// `churn_threshold_exceeded` row's `(work_item_id, base_sha_at_trigger,
-/// head_sha_before)` slot so a fresh re-arm is not blocked by the old stop
-/// record, and resolves `conflict_remediation_stopped` attention on the root.
+/// head_sha_before)` UNIQUE slot without altering its `status` or
+/// `failure_reason`, and resolves `conflict_remediation_stopped` attention on
+/// the root.
 pub(crate) fn record_human_conflict_churn_reset_on(
     pending: &mut PendingEvents,
     conn: &Connection,
     work_item_id: &str,
-) -> Result<Option<(String, i64)>> {
+) -> Result<Option<(String, HumanChurnResetWatermark)>> {
     let root_id = chain_root(conn, work_item_id).unwrap_or_else(|_| work_item_id.to_owned());
-    let max_rowid: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(rowid), 0) FROM conflict_resolutions WHERE work_item_id = ?1",
-        [&root_id],
-        |row| row.get(0),
-    )?;
-    if max_rowid == 0 {
+    let latest: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT CAST(created_at AS INTEGER), rowid
+               FROM conflict_resolutions
+              WHERE work_item_id = ?1
+              ORDER BY CAST(created_at AS INTEGER) DESC, rowid DESC
+              LIMIT 1",
+            [&root_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((created_at, rowid)) = latest else {
         return Ok(None);
-    }
+    };
+    let watermark = HumanChurnResetWatermark { created_at, rowid };
 
     let key = churn_reset_metadata_key(&root_id);
-    let val = max_rowid.to_string();
+    let val = format!("{created_at}:{rowid}");
     conn.execute(
         "INSERT INTO metadata (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -64,12 +126,11 @@ pub(crate) fn record_human_conflict_churn_reset_on(
 
     let released = conn.execute(
         "UPDATE conflict_resolutions
-            SET status              = 'superseded',
-                base_sha_at_trigger = NULL,
-                failure_reason      = 'superseded_human_resume'
+            SET base_sha_at_trigger = NULL
           WHERE work_item_id = ?1
             AND status = 'abandoned'
-            AND failure_reason = ?2",
+            AND failure_reason = ?2
+            AND base_sha_at_trigger IS NOT NULL",
         params![root_id, CHURN_GUARD_REASON],
     )?;
     resolve_attention_kind_in_tx(conn, &root_id, CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND)?;
@@ -80,31 +141,54 @@ pub(crate) fn record_human_conflict_churn_reset_on(
     tracing::info!(
         root_work_item_id = %root_id,
         resumed_work_item_id = %work_item_id,
-        reset_rowid = max_rowid,
+        reset_created_at = created_at,
+        reset_rowid = rowid,
         released_churn_rows = released,
         "conflict_resume: human resume reset conflict churn guard watermark",
     );
-    Ok(Some((root_id, max_rowid)))
+    Ok(Some((root_id, watermark)))
 }
 
-fn offers_non_resume_disposition(answer_type: &OperatorAnswerType) -> bool {
-    matches!(
-        answer_type,
-        OperatorAnswerType::MultipleChoice { options, .. }
-            if options.iter().any(|o| o.disposition != ChoiceDisposition::Resume)
-    )
+/// Whether `answer_type` is a multiple-choice card with exactly one
+/// `ChoiceDisposition::Resume` option and every other option being an
+/// item-local terminal/park disposition (`Park` or `Archive`).
+///
+/// Mirrors `answer_actions::has_single_resume_with_terminal_alternatives` from
+/// `spinyfin/mono#4274` so both resume paths agree on multi-`Resume` cards.
+fn has_single_resume_with_terminal_alternatives(answer_type: &OperatorAnswerType) -> bool {
+    let OperatorAnswerType::MultipleChoice { options, .. } = answer_type else {
+        return false;
+    };
+    let mut resume_count = 0usize;
+    let mut non_resume_count = 0usize;
+    for opt in options {
+        match opt.disposition {
+            ChoiceDisposition::Resume => resume_count += 1,
+            ChoiceDisposition::Archive | ChoiceDisposition::Park => non_resume_count += 1,
+            ChoiceDisposition::ForceMerge | ChoiceDisposition::RewriteOntoBase => return false,
+        }
+    }
+    resume_count == 1 && non_resume_count >= 1
 }
 
-/// Whether the owner's answer on `question` instructs the engine to resume and
-/// re-dispatch a blocked revision (rather than merely recording a policy note
-/// or leaving an unbound "keep waiting" option waiting).
-fn resume_answer_starts_revision(
+/// Whether choosing a `ChoiceDisposition::Resume` option on `question`
+/// authorizes directly resuming and re-dispatching the item rather than
+/// restoring the pre-question state (multi-`Resume` cards, cards with
+/// `--on-answer` actions, and Criterion-3 policy cards stay on the
+/// restore-to-progression path).
+///
+/// Mirrors `answer_actions::resume_disposition_starts_item` from
+/// `spinyfin/mono#4274`.
+fn resume_disposition_starts_item(
     conn: &Connection,
     proposal_id: &str,
     question: &OperatorQuestionView,
     disposition: Option<ChoiceDisposition>,
 ) -> Result<bool> {
     if disposition != Some(ChoiceDisposition::Resume) {
+        return Ok(false);
+    }
+    if !has_single_resume_with_terminal_alternatives(&question.answer_type) {
         return Ok(false);
     }
     if proposal_id.is_empty() {
@@ -130,11 +214,32 @@ fn resume_answer_starts_revision(
         // carries the decision without forcing a worker start.
         return Ok(false);
     }
-    let asks_for_an_action = matches!(
+    Ok(matches!(
         boss_protocol::run_done_question_criterion(&payload),
         Some(ProgressionQuestionCriterion::HumanOnlyAction | ProgressionQuestionCriterion::VerbsExhausted)
-    );
-    Ok(asks_for_an_action || offers_non_resume_disposition(&question.answer_type))
+    ))
+}
+
+fn inherit_prior_workspace(
+    conn: &Connection,
+    exec_id: &str,
+    existing_pref: Option<&str>,
+    prior_workspace: Option<&str>,
+    has_preserved: bool,
+) -> Result<()> {
+    if existing_pref.is_none()
+        && let Some(ws) = prior_workspace
+    {
+        conn.execute(
+            "UPDATE work_executions
+                SET preferred_workspace_id = ?2,
+                    allow_dirty            = CASE WHEN ?3 != 0 THEN 1 ELSE allow_dirty END,
+                    prefer_is_soft         = CASE WHEN ?3 != 0 THEN 1 ELSE prefer_is_soft END
+              WHERE id = ?1",
+            params![exec_id, ws, i64::from(has_preserved)],
+        )?;
+    }
+    Ok(())
 }
 
 fn prior_revision_workspace(conn: &Connection, rev_id: &str) -> Result<(Option<String>, bool)> {
@@ -245,7 +350,6 @@ pub(crate) struct PostAnswerResumeInput<'a> {
     pub work_item_id: &'a str,
     pub question: &'a OperatorQuestionView,
     pub proposal_id: &'a str,
-    pub chosen: &'a OperatorAnswer,
     pub disposition: Option<ChoiceDisposition>,
     pub pr_checker: &'a dyn PrStateChecker,
     pub actor: &'a str,
@@ -255,19 +359,20 @@ pub(crate) struct PostAnswerResumeInput<'a> {
     pub suppress_start: bool,
 }
 
-/// Complete revision resume and conflict churn-guard reset inside
+/// Complete conflict-revision resume and churn-guard reset inside
 /// [`WorkDb::answer_operator_question_from`].
 ///
-/// Ensures that:
-/// 1. Answering `resume` to a progression-diagnosed or worker-asked question on
-///    a failed/blocked revision transitions the revision back to `todo`
-///    (`autostart = true`), re-opens any retired spawning attempt, and mints a
-///    `Ready` (or `WaitingDependency`) `RevisionImplementation` execution
-///    inheriting the prior worker's warm workspace.
-/// 2. Any human `resume` on a conflict revision (or its parent PR item) resets
-///    the conflict churn-guard watermark on that PR's root so pre-resume
-///    attempts (such as host push-hook failures) cannot pre-abandon the retry
-///    with `churn_threshold_exceeded`.
+/// Runs only when `resume_disposition_starts_item` confirms the owner's answer
+/// actually authorizes resuming work (matching `spinyfin/mono#4274`'s
+/// single-`Resume`-plus-terminal-alternatives and non-Criterion-3 rules):
+/// 1. For a human answer on a `merge-conflict:` revision or a conflict-stopped
+///    root, advances the conflict churn-guard watermark so pre-resume attempts
+///    cannot pre-abandon the retry with `churn_threshold_exceeded`.
+/// 2. For a `merge-conflict:` revision, revives its spawning conflict attempt,
+///    carries over the prior worker's warm workspace, and (when no non-terminal
+///    execution was already minted by `question_restart`) transitions the
+///    revision to `todo` (`autostart = true`) and mints a `Ready` (or
+///    `WaitingDependency`) `RevisionImplementation` execution.
 pub(crate) fn apply_post_answer_resume_in_tx(
     pending: &mut PendingEvents,
     tx: &rusqlite::Transaction<'_>,
@@ -276,6 +381,12 @@ pub(crate) fn apply_post_answer_resume_in_tx(
 ) -> Result<()> {
     let ladder_question = crate::progression_ladder::is_ladder_question(tx, &input.question.id)?;
     let has_mismatch_attempt = crate::conflict_mismatch::attempt_for_question(tx, &input.question.id)?.is_some();
+    if ladder_question || has_mismatch_attempt {
+        return Ok(());
+    }
+    if !resume_disposition_starts_item(tx, input.proposal_id, input.question, input.disposition)? {
+        return Ok(());
+    }
 
     let mut candidate_ids: Vec<String> = vec![input.work_item_id.to_owned()];
     for linked_id in &effect.touched_work_item_ids {
@@ -284,46 +395,30 @@ pub(crate) fn apply_post_answer_resume_in_tx(
         }
     }
 
-    let is_human_affirmative_resume = input.actor == LAST_STATUS_ACTOR_HUMAN
-        && (input.disposition == Some(ChoiceDisposition::Resume)
-            || matches!(
-                (input.chosen, &input.question.answer_type),
-                (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo)
-            ));
-
-    if is_human_affirmative_resume {
-        for item_id in &candidate_ids {
-            if let Some((root_id, _)) = record_human_conflict_churn_reset_on(pending, tx, item_id)?
-                && root_id != input.work_item_id
-                && !effect.touched_work_item_ids.contains(&root_id)
-            {
-                effect.touched_work_item_ids.push(root_id);
-            }
-        }
-    }
-
-    if ladder_question || has_mismatch_attempt {
-        return Ok(());
-    }
-    if !resume_answer_starts_revision(tx, input.proposal_id, input.question, input.disposition)? {
-        return Ok(());
-    }
-    let _ = input.pr_checker;
-
     let basis = crate::task_status_audit::compose_basis("operator_question_revision_resume", input.provenance);
     for item_id in candidate_ids {
-        let Some(rev) = query_task(tx, &item_id)? else {
+        let Some(task) = query_task(tx, &item_id)? else {
             continue;
         };
-        if rev.kind != TaskKind::Revision
-            || rev.deleted_at.is_some()
-            || matches!(
-                rev.status,
-                TaskStatus::Done | TaskStatus::Archived | TaskStatus::InReview
-            )
-        {
+        if task.deleted_at.is_some() || matches!(task.status, TaskStatus::Done | TaskStatus::Archived) {
             continue;
         }
+
+        let is_conflict_item = is_conflict_work_item(&task)
+            || (task.kind != TaskKind::Revision && has_open_conflict_remediation_stopped_attention(tx, &task.id)?);
+        if input.actor == LAST_STATUS_ACTOR_HUMAN
+            && is_conflict_item
+            && let Some((root_id, _)) = record_human_conflict_churn_reset_on(pending, tx, &task.id)?
+            && root_id != input.work_item_id
+            && !effect.touched_work_item_ids.contains(&root_id)
+        {
+            effect.touched_work_item_ids.push(root_id);
+        }
+
+        if !is_merge_conflict_revision(&task) || task.status == TaskStatus::InReview {
+            continue;
+        }
+        let rev = task;
 
         let (prior_workspace, has_preserved) = prior_revision_workspace(tx, &rev.id)?;
         if !input.suppress_start
@@ -341,18 +436,13 @@ pub(crate) fn apply_post_answer_resume_in_tx(
             {
                 let _ = reopen_retired_spawning_attempt(tx, &rev)?;
             }
-            if existing_pref.is_none()
-                && let Some(ws) = prior_workspace.as_deref()
-            {
-                tx.execute(
-                    "UPDATE work_executions
-                        SET preferred_workspace_id = ?2,
-                            allow_dirty            = CASE WHEN ?3 != 0 THEN 1 ELSE allow_dirty END,
-                            prefer_is_soft         = CASE WHEN ?3 != 0 THEN 1 ELSE prefer_is_soft END
-                      WHERE id = ?1",
-                    params![exec_id, ws, i64::from(has_preserved)],
-                )?;
-            }
+            inherit_prior_workspace(
+                tx,
+                &exec_id,
+                existing_pref.as_deref(),
+                prior_workspace.as_deref(),
+                has_preserved,
+            )?;
             continue;
         }
 
@@ -399,17 +489,13 @@ pub(crate) fn apply_post_answer_resume_in_tx(
                 ExecutionKind::RevisionImplementation,
                 ExecutionStatus::WaitingDependency,
             )?;
-            if let Some((exec_id, existing_pref)) = non_terminal_revision_execution(tx, &rev.id)?
-                && existing_pref.is_none()
-                && let Some(ws) = prior_workspace.as_deref()
-            {
-                tx.execute(
-                    "UPDATE work_executions
-                        SET preferred_workspace_id = ?2,
-                            allow_dirty            = CASE WHEN ?3 != 0 THEN 1 ELSE allow_dirty END,
-                            prefer_is_soft         = CASE WHEN ?3 != 0 THEN 1 ELSE prefer_is_soft END
-                      WHERE id = ?1",
-                    params![exec_id, ws, i64::from(has_preserved)],
+            if let Some((exec_id, existing_pref)) = non_terminal_revision_execution(tx, &rev.id)? {
+                inherit_prior_workspace(
+                    tx,
+                    &exec_id,
+                    existing_pref.as_deref(),
+                    prior_workspace.as_deref(),
+                    has_preserved,
                 )?;
             }
             continue;
@@ -418,7 +504,7 @@ pub(crate) fn apply_post_answer_resume_in_tx(
         let mut started_explicitly = false;
         if !input.suppress_start {
             tx.execute_batch("SAVEPOINT conflict_resume_explicit_start")?;
-            let started = request_execution_in_tx_with_live_check(
+            let started = request_execution_in_tx_with_pr_checker(
                 pending,
                 tx,
                 RequestExecutionInput::builder()
@@ -431,6 +517,8 @@ pub(crate) fn apply_post_answer_resume_in_tx(
                     .maybe_audit_basis(input.provenance.map(str::to_owned))
                     .build(),
                 |_| true,
+                input.actor,
+                input.pr_checker,
             );
             match started {
                 Ok(exec) => {
@@ -462,17 +550,13 @@ pub(crate) fn apply_post_answer_resume_in_tx(
             && retired_spawning_attempt(tx, &fresh_rev)?.is_none()
         {
             reconcile_revision_execution(pending, tx, &mut ExecutionReconcileResult::default(), &fresh_rev)?;
-            if let Some((exec_id, existing_pref)) = non_terminal_revision_execution(tx, &rev.id)?
-                && existing_pref.is_none()
-                && let Some(ws) = prior_workspace.as_deref()
-            {
-                tx.execute(
-                    "UPDATE work_executions
-                        SET preferred_workspace_id = ?2,
-                            allow_dirty            = CASE WHEN ?3 != 0 THEN 1 ELSE allow_dirty END,
-                            prefer_is_soft         = CASE WHEN ?3 != 0 THEN 1 ELSE prefer_is_soft END
-                      WHERE id = ?1",
-                    params![exec_id, ws, i64::from(has_preserved)],
+            if let Some((exec_id, existing_pref)) = non_terminal_revision_execution(tx, &rev.id)? {
+                inherit_prior_workspace(
+                    tx,
+                    &exec_id,
+                    existing_pref.as_deref(),
+                    prior_workspace.as_deref(),
+                    has_preserved,
                 )?;
             }
         }
@@ -500,18 +584,20 @@ impl WorkDb {
     /// already authorized retrying past that terminal attempt.
     pub fn is_conflict_attempt_waived_by_human_resume(&self, attempt_id: &str) -> Result<bool> {
         let conn = self.connect()?;
-        let row: Option<(String, i64)> = conn
+        let row: Option<(String, i64, i64)> = conn
             .query_row(
-                "SELECT work_item_id, rowid FROM conflict_resolutions WHERE id = ?1",
+                "SELECT work_item_id, CAST(created_at AS INTEGER), rowid FROM conflict_resolutions WHERE id = ?1",
                 [attempt_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let Some((work_item_id, rowid)) = row else {
+        let Some((work_item_id, created_at, rowid)) = row else {
             return Ok(false);
         };
-        let reset_rowid = human_conflict_churn_reset_rowid_on(&conn, &work_item_id)?;
-        Ok(reset_rowid >= rowid)
+        let Some(watermark) = human_conflict_churn_reset_watermark_on(&conn, &work_item_id)? else {
+            return Ok(false);
+        };
+        Ok(created_at < watermark.created_at || (created_at == watermark.created_at && rowid <= watermark.rowid))
     }
 }
 
@@ -524,8 +610,9 @@ mod tests {
     use crate::test_support::{create_test_chore_manual, create_test_product_with_repo};
     use boss_metrics::population_timing::PopulationTrace;
     use boss_protocol::{
-        CreateExecutionInput, CreateRevisionInput, MERGE_BLOCKING_KIND_CONFLICT, ProposalKind, ProposalState,
-        ReviewSection,
+        AddDependencyInput, CreateExecutionInput, CreateRevisionInput, LAST_STATUS_ACTOR_ENGINE,
+        LAST_STATUS_ACTOR_PROGRESSION, MERGE_BLOCKING_KIND_CONFLICT, OperatorAnswer, ProposalKind, ProposalState,
+        RemoveDependencyInput, ReviewSection,
     };
     use serde_json::json;
 
@@ -1006,5 +1093,479 @@ mod tests {
         attach_in_progress_revision_flag(&mut tasks, chores);
         assert!(!parent.has_in_progress_revision);
         assert!(!parent.in_revision_blocked_only);
+    }
+
+    /// Seed a conflicting PR with 3 prior attempts and a 4th `churn_threshold_exceeded`
+    /// stop row (plus an open `conflict_remediation_stopped` attention on the root).
+    fn seed_churn_stopped_pr(db: &WorkDb, pr_url: &str, pr_number: i64) -> (String, String, ConflictResolution, Task) {
+        let (product_id, chore_id, _a1, rev) = seed_conflicting_pr_with_revision(db, pr_url);
+        for base in ["base-2", "base-3-extra"] {
+            let earlier = db
+                .insert_conflict_resolution(ConflictResolutionInsertInput {
+                    product_id: product_id.clone(),
+                    work_item_id: chore_id.clone(),
+                    pr_url: pr_url.into(),
+                    pr_number,
+                    head_branch: "feature".into(),
+                    base_branch: "main".into(),
+                    base_sha_at_trigger: Some(base.into()),
+                    head_sha_before: Some("head-255".into()),
+                })
+                .unwrap()
+                .unwrap();
+            db.mark_conflict_resolution_failed(&earlier.id, "push_hook_failed")
+                .unwrap();
+        }
+        let stopped = db
+            .insert_conflict_resolution(ConflictResolutionInsertInput {
+                product_id: product_id.clone(),
+                work_item_id: chore_id.clone(),
+                pr_url: pr_url.into(),
+                pr_number,
+                head_branch: "feature".into(),
+                base_branch: "main".into(),
+                base_sha_at_trigger: Some("base-4-stop".into()),
+                head_sha_before: Some("head-255".into()),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped.status, "abandoned");
+        assert_eq!(stopped.failure_reason.as_deref(), Some(CHURN_GUARD_REASON));
+        let open_att = db
+            .list_attention_items_for_work_item(&chore_id)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.kind == CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND && a.status == "open")
+            .count();
+        assert_eq!(open_att, 1, "seed must open conflict_remediation_stopped attention");
+        (product_id, chore_id, stopped, rev)
+    }
+
+    fn assert_churn_stop_intact(
+        db: &WorkDb,
+        product_id: &str,
+        chore_id: &str,
+        pr_url: &str,
+        pr_number: i64,
+        stopped_id: &str,
+        probe_base: &str,
+    ) {
+        let conn = db.connect().unwrap();
+        assert_eq!(
+            human_conflict_churn_reset_watermark_on(&conn, chore_id).unwrap(),
+            None,
+            "churn reset watermark must remain unset"
+        );
+        drop(conn);
+        let open_att = db
+            .list_attention_items_for_work_item(chore_id)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.kind == CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND && a.status == "open")
+            .count();
+        assert_eq!(open_att, 1, "conflict_remediation_stopped attention must remain open");
+        let stopped = db.get_conflict_resolution(stopped_id).unwrap().unwrap();
+        assert_eq!(stopped.status, "abandoned");
+        assert_eq!(stopped.failure_reason.as_deref(), Some(CHURN_GUARD_REASON));
+        assert!(stopped.base_sha_at_trigger.is_some());
+
+        let next = db
+            .insert_conflict_resolution(ConflictResolutionInsertInput {
+                product_id: product_id.to_owned(),
+                work_item_id: chore_id.to_owned(),
+                pr_url: pr_url.to_owned(),
+                pr_number,
+                head_branch: "feature".into(),
+                base_branch: "main".into(),
+                base_sha_at_trigger: Some(probe_base.to_owned()),
+                head_sha_before: Some("head-255".into()),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.status, "abandoned");
+        assert_eq!(next.failure_reason.as_deref(), Some(CHURN_GUARD_REASON));
+    }
+
+    fn fail_revision_worker(db: &WorkDb, rev_id: &str) {
+        let worker_exec = db.list_executions(Some(rev_id)).unwrap().pop().unwrap_or_else(|| {
+            db.create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(rev_id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap()
+        });
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+            [&worker_exec.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'active', autostart = 0 WHERE id = ?1",
+            [rev_id],
+        )
+        .unwrap();
+        drop(conn);
+        db.record_worker_failure(&worker_exec.id, "worker failed before push")
+            .unwrap();
+    }
+
+    fn submit_progression_question(db: &WorkDb, item_id: &str, payload: serde_json::Value, key: &str) {
+        let prog = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(item_id)
+                    .kind(ExecutionKind::Progression)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        db.capture_progression_neighbourhood(&prog.id).unwrap();
+        db.record_progression_episode(&prog.id, key, "S13_revision_chain")
+            .unwrap();
+        let submitted = db
+            .submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &prog.id,
+                work_item_id: item_id,
+                kind: ProposalKind::RunDone,
+                payload_json: &payload.to_string(),
+                idempotency_key: key,
+            })
+            .unwrap()
+            .expect("proposal accepted");
+        assert_eq!(
+            submitted.proposal.state,
+            ProposalState::Applied,
+            "decision_reason={:?}",
+            submitted.proposal.decision_reason
+        );
+        db.finish_progression_declared(&prog.id).unwrap();
+    }
+
+    #[test]
+    fn unbound_waiting_option_does_not_reset_churn_guard_or_resolve_stop_attention() {
+        let db = WorkDb::open(":memory:".into()).unwrap();
+        let pr_url = "https://github.com/foo/bar/pull/260";
+        let (product_id, chore_id, stopped, rev) = seed_churn_stopped_pr(&db, pr_url, 260);
+        let dep_chore = create_test_chore_manual(&db, product_id.clone(), "Build fix PR");
+        db.add_dependency(AddDependencyInput {
+            dependent: rev.id.clone(),
+            prerequisite: dep_chore.id.clone(),
+            relation: None,
+        })
+        .unwrap();
+        fail_revision_worker(&db, &rev.id);
+
+        let payload = json!({
+            "outcome": "blocked",
+            "summary": "Waiting on upstream build fix",
+            "criterion": "1",
+            "question": {
+                "text": "The build is broken upstream. How should we proceed?",
+                "answer_type": {
+                    "kind": "multiple_choice",
+                    "choices": ["Wait for the build fix", "Park this item"],
+                    "options": [
+                        {"label": "Wait for the build fix", "disposition": "resume"},
+                        {"label": "Park this item", "disposition": "park"}
+                    ]
+                },
+                "explanation": "Context:\nUpstream build is failing.\nRecommendation:\nWait for the build fix."
+            },
+            "answer_actions": [
+                {
+                    "answer": "Park this item",
+                    "action": { "kind": "start", "item": dep_chore.id }
+                }
+            ]
+        });
+        submit_progression_question(&db, &rev.id, payload, "unbound-wait-260");
+
+        let outcome = db
+            .answer_operator_question(
+                &rev.id,
+                OperatorAnswer::MultipleChoice {
+                    value: "Wait for the build fix".into(),
+                },
+            )
+            .unwrap();
+        assert!(
+            !outcome.minted_execution,
+            "unbound waiting option must not mint a continuation execution"
+        );
+        assert_churn_stop_intact(&db, &product_id, &chore_id, pr_url, 260, &stopped.id, "base-5-check");
+    }
+
+    #[test]
+    fn unrelated_yes_no_answer_does_not_reset_churn_guard_or_resolve_stop_attention() {
+        let db = WorkDb::open(":memory:".into()).unwrap();
+        let pr_url = "https://github.com/foo/bar/pull/261";
+        let (product_id, chore_id, stopped, rev) = seed_churn_stopped_pr(&db, pr_url, 261);
+        fail_revision_worker(&db, &rev.id);
+
+        let payload = json!({
+            "outcome": "blocked",
+            "summary": "Needs owner decision on unrelated policy",
+            "criterion": "3",
+            "question": {
+                "text": "Keep the existing feature flag default?",
+                "answer_type": { "kind": "yes_no" },
+                "explanation": "Context:\nFeature flag default is ambiguous.\nYes:\nKeep default.\nNo:\nFlip default.\nRecommendation:\nI recommend Yes."
+            }
+        });
+        submit_progression_question(&db, &rev.id, payload, "unrelated-yesno-261");
+
+        let outcome = db
+            .answer_operator_question(&rev.id, OperatorAnswer::YesNo { value: true })
+            .unwrap();
+        assert!(!outcome.minted_execution);
+        assert_churn_stop_intact(&db, &product_id, &chore_id, pr_url, 261, &stopped.id, "base-5-check");
+    }
+
+    #[test]
+    fn human_explicit_start_of_non_conflict_revision_does_not_reset_churn_guard_but_conflict_revision_does() {
+        let mut db = WorkDb::open(":memory:".into()).unwrap();
+        db.pr_state_checker = Arc::new(FakePrStateChecker::always(PrOpenState::Open));
+        let pr_url = "https://github.com/foo/bar/pull/262";
+        let (product_id, chore_id, stopped, conflict_rev) = seed_churn_stopped_pr(&db, pr_url, 262);
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        let review_rev = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&chore_id)
+                    .description("Address unrelated review comments")
+                    .created_via("review-findings:batch-1")
+                    .force_duplicate(true)
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        // Clear any auto-created queued execution and sibling revision-chain dep on review_rev
+        // so explicit start exercises request_execution_in_tx_body directly.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1",
+                [&review_rev.id],
+            )
+            .unwrap();
+        db.remove_dependency(RemoveDependencyInput {
+            dependent: review_rev.id.clone(),
+            prerequisite: conflict_rev.id.clone(),
+            relation: None,
+        })
+        .unwrap();
+
+        // 1. Human explicit_start of a non-conflict revision must NOT reset the churn guard.
+        db.request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&review_rev.id)
+                .explicit_start(true)
+                .audit_actor(LAST_STATUS_ACTOR_HUMAN)
+                .build(),
+        )
+        .unwrap();
+        assert_churn_stop_intact(
+            &db,
+            &product_id,
+            &chore_id,
+            pr_url,
+            262,
+            &stopped.id,
+            "base-5-nonconflict",
+        );
+
+        // 2. Engine / progression explicit_start of a merge-conflict revision must NOT reset the churn guard.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1",
+                [&conflict_rev.id],
+            )
+            .unwrap();
+        for non_human_actor in [LAST_STATUS_ACTOR_ENGINE, LAST_STATUS_ACTOR_PROGRESSION] {
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1",
+                    [&conflict_rev.id],
+                )
+                .unwrap();
+            db.request_execution(
+                RequestExecutionInput::builder()
+                    .work_item_id(&conflict_rev.id)
+                    .explicit_start(true)
+                    .audit_actor(non_human_actor)
+                    .build(),
+            )
+            .unwrap();
+            assert_churn_stop_intact(
+                &db,
+                &product_id,
+                &chore_id,
+                pr_url,
+                262,
+                &stopped.id,
+                &format!("base-5-{non_human_actor}"),
+            );
+        }
+
+        // 3. Human explicit_start of the merge-conflict revision DOES reset the watermark,
+        //    resolves conflict_remediation_stopped, frees the UNIQUE slot while keeping
+        //    status='abandoned' + failure_reason='churn_threshold_exceeded' intact, and
+        //    lets the next conflict attempt insert as pending.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1",
+                [&conflict_rev.id],
+            )
+            .unwrap();
+        db.request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&conflict_rev.id)
+                .explicit_start(true)
+                .audit_actor(LAST_STATUS_ACTOR_HUMAN)
+                .build(),
+        )
+        .unwrap();
+
+        let conn = db.connect().unwrap();
+        assert!(
+            human_conflict_churn_reset_watermark_on(&conn, &chore_id)
+                .unwrap()
+                .is_some(),
+            "human explicit_start of a merge-conflict revision must set the churn reset watermark"
+        );
+        drop(conn);
+        let open_att = db
+            .list_attention_items_for_work_item(&chore_id)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.kind == CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND && a.status == "open")
+            .count();
+        assert_eq!(open_att, 0, "conflict_remediation_stopped attention must be resolved");
+
+        // C3 invariant: stop row keeps its status/failure_reason history while releasing base_sha_at_trigger.
+        let stopped_after = db.get_conflict_resolution(&stopped.id).unwrap().unwrap();
+        assert_eq!(stopped_after.status, "abandoned");
+        assert_eq!(stopped_after.failure_reason.as_deref(), Some(CHURN_GUARD_REASON));
+        assert!(
+            stopped_after.base_sha_at_trigger.is_none(),
+            "churn stop row must release its UNIQUE key slot without erasing history"
+        );
+
+        let post_reset = db
+            .insert_conflict_resolution(ConflictResolutionInsertInput {
+                product_id,
+                work_item_id: chore_id,
+                pr_url: pr_url.into(),
+                pr_number: 262,
+                head_branch: "feature".into(),
+                base_branch: "main".into(),
+                base_sha_at_trigger: Some("base-6-post-reset".into()),
+                head_sha_before: Some("head-255".into()),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(post_reset.status, "pending");
+        assert!(post_reset.failure_reason.is_none());
+    }
+
+    #[test]
+    fn multi_resume_card_and_criterion_3_card_do_not_start_worker_or_reset_churn_guard() {
+        // (a) Multi-Resume card (two Resume options + Park) must stay on restore-to-progression
+        //     and must not mint an execution, flip autostart, or reset the churn guard.
+        {
+            let db = WorkDb::open(":memory:".into()).unwrap();
+            let pr_url = "https://github.com/foo/bar/pull/263";
+            let (product_id, chore_id, stopped, rev) = seed_churn_stopped_pr(&db, pr_url, 263);
+            fail_revision_worker(&db, &rev.id);
+
+            let payload = json!({
+                "outcome": "blocked",
+                "summary": "Multiple resume strategies available",
+                "criterion": "1",
+                "question": {
+                    "text": "How should we proceed?",
+                    "answer_type": {
+                        "kind": "multiple_choice",
+                        "choices": ["Keep waiting", "Try alternate path", "Park this item"],
+                        "options": [
+                            {"label": "Keep waiting", "disposition": "resume"},
+                            {"label": "Try alternate path", "disposition": "resume"},
+                            {"label": "Park this item", "disposition": "park"}
+                        ]
+                    },
+                    "explanation": "Context:\nTwo resume choices exist.\nRecommendation:\nKeep waiting."
+                }
+            });
+            submit_progression_question(&db, &rev.id, payload, "multi-resume-263");
+
+            let outcome = db
+                .answer_operator_question(
+                    &rev.id,
+                    OperatorAnswer::MultipleChoice {
+                        value: "Keep waiting".into(),
+                    },
+                )
+                .unwrap();
+            assert!(!outcome.minted_execution, "multi-Resume card must not start a worker");
+            let updated = match outcome.item {
+                WorkItem::Task(t) | WorkItem::Chore(t) => t,
+                other => panic!("expected task, got {other:?}"),
+            };
+            assert_eq!(updated.status, TaskStatus::Blocked);
+            assert!(!updated.autostart);
+            assert_churn_stop_intact(&db, &product_id, &chore_id, pr_url, 263, &stopped.id, "base-5-multi");
+        }
+
+        // (b) Criterion-3 (PolicyJudgment) card with Resume + Park must stay on restore-to-progression
+        //     and must not start a worker or reset the churn guard.
+        {
+            let db = WorkDb::open(":memory:".into()).unwrap();
+            let pr_url = "https://github.com/foo/bar/pull/264";
+            let (product_id, chore_id, stopped, rev) = seed_churn_stopped_pr(&db, pr_url, 264);
+            fail_revision_worker(&db, &rev.id);
+
+            let payload = json!({
+                "outcome": "blocked",
+                "summary": "Policy judgment required",
+                "criterion": "3",
+                "question": {
+                    "text": "Should we keep the legacy fallback behavior?",
+                    "answer_type": {
+                        "kind": "multiple_choice",
+                        "choices": ["Keep legacy fallback", "Park this item"],
+                        "options": [
+                            {"label": "Keep legacy fallback", "disposition": "resume"},
+                            {"label": "Park this item", "disposition": "park"}
+                        ]
+                    },
+                    "explanation": "Context:\nPolicy decision needed.\nRecommendation:\nKeep legacy fallback."
+                }
+            });
+            submit_progression_question(&db, &rev.id, payload, "criterion-3-264");
+
+            let outcome = db
+                .answer_operator_question(
+                    &rev.id,
+                    OperatorAnswer::MultipleChoice {
+                        value: "Keep legacy fallback".into(),
+                    },
+                )
+                .unwrap();
+            assert!(!outcome.minted_execution, "Criterion-3 card must not start a worker");
+            let updated = match outcome.item {
+                WorkItem::Task(t) | WorkItem::Chore(t) => t,
+                other => panic!("expected task, got {other:?}"),
+            };
+            assert_eq!(updated.status, TaskStatus::Blocked);
+            assert!(!updated.autostart);
+            assert_churn_stop_intact(&db, &product_id, &chore_id, pr_url, 264, &stopped.id, "base-5-c3");
+        }
     }
 }
