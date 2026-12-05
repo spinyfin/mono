@@ -1,0 +1,155 @@
+# Boss/mono Buildkite CI pipeline.
+#
+# Override queues when testing agents:
+#   BUILDKITE_ANY_QUEUE=agent-test
+#   BUILDKITE_MACOS_QUEUE=macos-test
+#
+# timeout_in_minutes on every remote-enabled step is the last resort on a
+# step that has stopped making progress, not a performance budget. The bound
+# on a hub that goes silent mid-step is the status watchdog in ci-env.sh
+# (tools/remote-execution/README.md, "What bounds a stuck action"). Bazel 9.1
+# puts no per-RPC deadline on a remote execution call, and keepalive was
+# measured not to end a wait against a stopped hub. On 2026-11-18 such steps
+# sat for 52 to 75 minutes, until the executor was restarted. The
+# verification-step values are about four times the slowest passing run of
+# each among 1,800 builds sampled between 2026-09-18 and 2026-11-18
+# (bazel-build-test 16 min, mac-app-build 15 min, checks 8 min), so a cold
+# cache does not reach them. boss-release is 90 min: by the time it builds,
+# the tag is pushed and the draft exists, and a run that is killed there
+# leaves the release waiting for a manual one, but an unbounded hang against
+# a frozen hub is worse.
+#
+# mac-app-build-decide executes nothing remotely. It runs two bazel queries
+# and three git commands, each with a limit of its own that ends in running
+# mac-app-build in full, and its 15 min is above the sum of those limits.
+
+steps:
+  - label: ":bazel: bazel-build-test"
+    key: "bazel-build-test"
+    command: ".buildkite/steps/bazel-build-test.sh"
+    # Retry infrastructure interruptions once; build/test exits 1 and 2 stay failed.
+    retry:
+      automatic:
+        - exit_status: -1 # agent lost
+          limit: 1
+        - exit_status: 143 # job killed / SIGTERM
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
+    timeout_in_minutes: 60
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+    notify:
+      - github_commit_status:
+          context: "buildkite/mono/bazel-build-test"
+
+  # mac-app-build needs an agent on the macos-arm64 queue for as long as its
+  # bazel actions take. The step is here, and so always runs, only in a build
+  # that can land or release code by itself: the default branch, a merge-queue
+  # branch, a release branch, a tag. In every other build mac-app-build-decide
+  # (the next step, whose `if` is the opposite of this one) uploads it when a
+  # changed file is an input of the macOS app or the installer, and otherwise
+  # uploads a step that reports the same check as skipped. See "Deciding
+  # whether mac-app-build runs" in README.md. A copy of this step without the
+  # `if`, under the key mac-app-build-branch, is in pipeline-mac-app-build.yml;
+  # change both together.
+  - label: ":apple: mac-app-build"
+    key: "mac-app-build"
+    if: build.branch == "main" || build.branch =~ /^gh-readonly-queue/ || build.branch =~ /^release/ || build.tag != null
+    command: ".buildkite/steps/mac-app-build.sh"
+    # Retry infrastructure interruptions once; build/test exits 1 and 2 stay failed.
+    retry:
+      automatic:
+        - exit_status: -1 # agent lost
+          limit: 1
+        - exit_status: 143 # job killed / SIGTERM
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
+    timeout_in_minutes: 60
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    agents:
+      queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
+    notify:
+      - github_commit_status:
+          context: "buildkite/mono/mac-app-build"
+
+  - label: ":mag: mac-app-build-decide"
+    key: "mac-app-build-decide"
+    if: build.branch != "main" && build.branch !~ /^gh-readonly-queue/ && build.branch !~ /^release/ && build.tag == null
+    command: ".buildkite/steps/mac-app-build-decide.sh"
+    # The script fails only when it could not give the build a mac-app-build
+    # step, and a retry that finds the step already uploaded does nothing, so
+    # every failure is retried.
+    retry:
+      automatic:
+        - exit_status: "*"
+          limit: 2
+        - signal_reason: agent_stop
+          limit: 2
+    timeout_in_minutes: 15
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+
+  - label: ":white_check_mark: checks"
+    key: "checks"
+    command: ".buildkite/steps/checks.sh"
+    # Retry infrastructure interruptions once; build/test exits 1 and 2 stay failed.
+    retry:
+      automatic:
+        - exit_status: -1 # agent lost
+          limit: 1
+        - exit_status: 143 # job killed / SIGTERM
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
+    timeout_in_minutes: 30
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+    notify:
+      - github_commit_status:
+          context: "buildkite/mono/checks"
+
+  # Builds the release configuration while verification runs. Bundle-dependent
+  # installer tests use this opt app instead of assembling a second debug app.
+  - label: ":apple: boss-release-warm"
+    key: "boss-release-warm"
+    if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api") && build.env("BOSS_SIGNING_PREFLIGHT") != "1"
+    command: ".buildkite/steps/boss-release-warm.sh"
+    timeout_in_minutes: 90
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    agents:
+      queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
+
+  - label: ":rocket: boss-release"
+    key: "boss-release"
+    # A build created only to check signing (BOSS_SIGNING_PREFLIGHT=1, below)
+    # never releases.
+    if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api") && build.env("BOSS_SIGNING_PREFLIGHT") != "1"
+    command: ".buildkite/steps/boss-release.sh"
+    timeout_in_minutes: 90
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    depends_on:
+      - "bazel-build-test"
+      - "mac-app-build"
+      - "checks"
+      - "boss-release-warm"
+    agents:
+      queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
+    # Serialize manual and scheduled release runs so a scheduled run never
+    # races a manual run's in-progress draft; the later run sees the
+    # published release and skips as a no-op.
+    concurrency: 1
+    concurrency_group: "mono-boss-release"
+    retry:
+      automatic: false
+    notify:
+      - github_commit_status:
+          context: "buildkite/mono/boss-release"

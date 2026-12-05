@@ -8,7 +8,8 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
 
 ```
 .buildkite/
-  pipeline.yml                        # Main CI pipeline: bazel-build-test, mac-app-build, mac-app-build-decide, checks, boss-release
+  pipeline.yml                        # Bootstrap: uploads pipeline-verify.yml directly or through boss-release-decide
+  pipeline-verify.yml                 # Verification and release: bazel-build-test, mac-app-build, mac-app-build-decide, checks, boss-release
   pipeline-mac-app-build.yml          # the mac-app-build step, uploaded by mac-app-build-decide into a build that needs it
   pipeline-mac-app-build-skipped.yml  # the step uploaded instead when no macOS app/installer target is affected
   pipeline-integrity.yml              # mono-integrity: periodic full-repo build/test health check
@@ -97,11 +98,16 @@ Cutover ordering, first-queue-entry verification, and rollback are in [`tools/bo
 
 ## Pipeline shape
 
+`pipeline.yml` first uploads `pipeline-verify.yml`. Ordinary branch, PR, merge-queue and signing-preflight builds run one serial `verification-upload` job before verification starts, with the same verification commands and GitHub status contexts. Both bootstrap upload jobs retry failures automatically up to twice. Main schedule/UI/API builds first run `boss-release-decide`: a confirmed already-published HEAD uploads nothing, avoiding all verification and warm jobs. Drafts, resume requests and uncertain release state still upload the full graph. The 15-minute schedule is configured in Buildkite pipeline schedule settings.
+
 ```
 ┬──► bazel-build-test (build then test, one agent) ──┐
 ├──► mac-app-build                                   ├──► boss-release (main only)
-└──► checks                                          ┘
+├──► checks                                          │
+└──► boss-release-warm (release builds only) ──────────┘
 ```
+
+On release builds, the warm job builds the opt app with the same shared flags, shake defines and Mac queue as the publishing job, and runs the two installer tests that require a complete bundle. `mac-app-build` keeps the Swift and other installer tests but omits debug assembly. Ordinary main webhook builds and integrity builds retain full debug assembly. The warm job never signs, tags or publishes.
 
 That is the shape of a build of `main`, of a merge-queue branch, of a release branch and of a tag. In every other build `mac-app-build` is not there from the start; `mac-app-build-decide` runs in its place and uploads it, or a step that reports it as skipped (see "Deciding whether mac-app-build runs" below):
 
@@ -113,7 +119,7 @@ That is the shape of a build of `main`, of a merge-queue branch, of a release br
 
 - `bazel-build-test`, `mac-app-build`, and `checks` all run in parallel with no barrier between them.
 - `bazel-build-test` runs `bazel build` then `bazel test` back to back on the same agent, so the test phase reuses the build phase's local bazel outputs instead of re-analyzing/rebuilding on a different `bazel-any` host.
-- `boss-release` (main branch only) explicitly `depends_on` all three so a release only happens once bazel, checks, and the mac app build have all gone green.
+- `boss-release` (main branch only) explicitly `depends_on` all three verification jobs and the warm job. It rechecks release state under its existing concurrency lock before signing preflight or tagging. After preparing the tag, it rebuilds stamp-dependent outputs and selects the zip from that successful build's BEP default output group, with an opt-path guard and the existing version checks. The private BEP is deleted and never uploaded because it contains credential defines.
 
 ## Step details
 
@@ -179,7 +185,7 @@ A test that fails and then passes is retried once (`--flaky_test_attempts=2`), a
 
 `mac-app-build` holds an agent on the `macos-arm64` queue for as long as its bazel actions take on the macOS workers, and a build whose changes are not inputs of the macOS app or the installer learns nothing from it. So in a build that cannot land or release code by itself, `mac-app-build-decide.sh` first decides, on any `bazel-any` agent and without building anything, whether the step is needed.
 
-**Which builds always run it.** `pipeline.yml` gives the `mac-app-build` step an `if` that keeps it, unchanged, in every build of `main`, of a GitHub native merge-queue branch (`gh-readonly-queue/...`), of a `release...` branch and of a tag. Those builds have no `mac-app-build-decide` step: its `if` is the opposite one. Under GitHub's native merge queue, a change therefore always passes the full step in the merge queue before it reaches `main`, whatever was decided for its branch builds. Trunk merge-queue construction branches (`trunk-merge/...`) do not currently match the static `if` and therefore route through `mac-app-build-decide` (which may report `buildkite/mono/mac-app-build` as a skipped pass when no macOS app/installer inputs changed) unless `pipeline.yml` is updated to include `trunk-merge/...` in the static step's `if` (and negate it on `mac-app-build-decide`).
+**Which builds always run it.** `pipeline-verify.yml` gives the `mac-app-build` step an `if` that keeps it, unchanged, in every build of `main`, of a GitHub native merge-queue branch (`gh-readonly-queue/...`), of a `release...` branch and of a tag. Those builds have no `mac-app-build-decide` step: its `if` is the opposite one. Under GitHub's native merge queue, a change therefore always passes the full step in the merge queue before it reaches `main`, whatever was decided for its branch builds. Trunk merge-queue construction branches (`trunk-merge/...`) do not currently match the static `if` and therefore route through `mac-app-build-decide` (which may report `buildkite/mono/mac-app-build` as a skipped pass when no macOS app/installer inputs changed) unless `pipeline-verify.yml` is updated to include `trunk-merge/...` in the static step's `if` (and negate it on `mac-app-build-decide`).
 
 **The rule.** `mac_app_build_decision.py` compares the files the build changes, relative to its merge base with `main` (fetched first; an agent's own copy of `main` can be days old), with what `mac-app-build.sh` builds, `//tools/boss/app-macos/...` and `//tools/boss/installer/...`. The step is skipped only if no changed file is any of:
 
@@ -193,9 +199,9 @@ That is `bazel query 'rdeps(<step targets>, set(<changed files>))'` being empty,
 
 **An engine change runs the step.** `//tools/boss/app-macos:Boss` bundles the engine and six other Rust binaries into the app, and `EngineReconnectIntegrationTests` runs the Swift client against an engine binary built from the same sources, so the Rust sources are inputs of the macOS targets and the rule treats them as such. Most pull requests change the engine, which is why the step still runs for most of them. Skipping it for engine-only changes would be a different rule, one that gives up running that test and the macOS build of those binaries before the merge queue; it is not what this step does.
 
-**What a skipped build looks like.** The build gets one step that reports `buildkite/mono/mac-app-build` either way. When the step is needed it is `pipeline-mac-app-build.yml`, the same step as in `pipeline.yml`. Otherwise it is `pipeline-mac-app-build-skipped.yml`: a step labelled `mac-app-build (skipped: no macOS app/installer targets affected)` that runs `echo` on a `bazel-any` agent and reports the same commit status, so the required check resolves to success within seconds. The `mac-app-build-decide` step's log lists the changed files and, when it runs the step, the files that are inputs.
+**What a skipped build looks like.** The build gets one step that reports `buildkite/mono/mac-app-build` either way. When the step is needed it is `pipeline-mac-app-build.yml`, the same step as in `pipeline-verify.yml`. Otherwise it is `pipeline-mac-app-build-skipped.yml`: a step labelled `mac-app-build (skipped: no macOS app/installer targets affected)` that runs `echo` on a `bazel-any` agent and reports the same commit status, so the required check resolves to success within seconds. The `mac-app-build-decide` step's log lists the changed files and, when it runs the step, the files that are inputs.
 
-Both uploaded steps have the key `mac-app-build-branch`, not `mac-app-build`. A step that its `if` excludes from a build still holds its key there, and Buildkite rejects an upload that uses the key again (`The key "mac-app-build" has already been used by another step in this build`). The key `mac-app-build` therefore always belongs to the step in `pipeline.yml`, which is the one merge-queue builds run and `boss-release` depends on; only the commit-status context is shared.
+Both uploaded steps have the key `mac-app-build-branch`, not `mac-app-build`. A step that its `if` excludes from a build still holds its key there, and Buildkite rejects an upload that uses the key again (`The key "mac-app-build" has already been used by another step in this build`). The key `mac-app-build` therefore always belongs to the step in `pipeline-verify.yml`, which is the one merge-queue builds run and `boss-release` depends on; only the commit-status context is shared.
 
 **Boss.app assembly is skipped in PR and merge-queue builds.** When `mac-app-build` runs, its last stage assembles the app bundle: `//tools/boss/app-macos:Boss`, `//tools/boss/installer:boss_pkg_payload`, `//tools/boss/installer:boss_pkg_unsigned`, `//tools/boss/installer:release`, and the two tests that consume the payload (`boss_pkg_payload_contains_engine_binary_test` and `sign_boss_app_plan_test`). If every earlier stage passes, assembly almost always passes too, so `mac-app-build.sh` leaves those six targets out when `BUILDKITE_BRANCH` is a `gh-readonly-queue/*` branch or the build is for a pull request (`BUILDKITE_PULL_REQUEST` is a number). Test invocations use `--build_tests_only` so wildcard selection cannot rebuild the omitted non-test targets. Everything else in the step (compiling every other app-macos and installer target, and all Swift tests) still runs, and the `buildkite/mono/mac-app-build` status is reported as usual. Builds of `main`, `release*` branches and tags assemble, as does `mono-integrity` (`integrity-bazel.sh` builds `//...`) and every release path (`boss-release.sh` builds the app itself). There is no flag: the choice comes only from the build's branch metadata, and a build that is not clearly a PR or queue build assembles. Nothing downstream consumes the bundle from `mac-app-build`: it uploads only `bazel-execlogs`, and `boss-release` depends on the step's success, not its outputs.
 
@@ -209,7 +215,7 @@ Runs the `CHECKS.yaml` checks via `checkleft` (or the equivalent runner). Scoped
 
 ## Agents and queue
 
-Most steps run on the `bazel-any` queue (`${BUILDKITE_ANY_QUEUE:-bazel-any}` in `pipeline.yml`), a heterogeneous fleet mixing personal Macs and Linux cloud agents — see "Pushing from CI" below for why that matters. `mac-app-build` and `boss-release` pin to `macos-arm64` (`${BUILDKITE_MACOS_QUEUE:-macos-arm64}`) since they need a real Mac toolchain; `mac-app-build-decide`, and the step it uploads when `mac-app-build` is skipped, run on `bazel-any`. Each step's `ci-env.sh` / inline setup handles hermetic Rust and Bazel provisioning; see [`gce-agent-runbook.md`](gce-agent-runbook.md) for the real Linux host requirements.
+Most steps run on the `bazel-any` queue (`${BUILDKITE_ANY_QUEUE:-bazel-any}` in `pipeline-verify.yml`), a heterogeneous fleet mixing personal Macs and Linux cloud agents — see "Pushing from CI" below for why that matters. `mac-app-build` and `boss-release` pin to `macos-arm64` (`${BUILDKITE_MACOS_QUEUE:-macos-arm64}`) since they need a real Mac toolchain; `mac-app-build-decide`, and the step it uploads when `mac-app-build` is skipped, run on `bazel-any`. Each step's `ci-env.sh` / inline setup handles hermetic Rust and Bazel provisioning; see [`gce-agent-runbook.md`](gce-agent-runbook.md) for the real Linux host requirements.
 
 For the Linux `bazel-any` hosts specifically — host inventory, the unprivileged-user-namespace requirement `linux-sandbox` depends on, the Bazel-server-restart procedure, and safe maintenance steps — see [`linux-agents-runbook.md`](linux-agents-runbook.md).
 
@@ -230,7 +236,7 @@ A step can also lose the executor after it has started. Three things bound that:
 
 - **The scheduler fails an action it cannot run or keep running** (no worker connected, a worker lost too often, too many retries) within minutes, and the step fails with that error. `ci-env.sh` recognises these errors in the log of a failed bazel command (`ci_remote_failure_reason` in `remote-execution.sh`) and adds an error annotation saying that the executor failed, not an action of the change. Retry such a step once the executor is healthy.
 - **The status watchdog in `ci-env.sh`** repeats the start-of-step status request every 15 s while the step runs, for every bazel client the step started — the `bazel()` wrapper and the clients repobin and checkleft launch with `Command::new("bazel")`. If the hub accepted a connection and then does not answer (curl exit 28) or answers 503, those clients are stopped and an error annotation names the executor's host, port and probe result. An unreachable hub is not treated as stuck. gRPC keepalive (`--grpc_keepalive_time=30s` on `ci-remote` / `ci-remote-linux`) is still set so the values live in the rc files; it was measured not to end a wait against a stopped hub (17 minutes with the 60s default).
-- **`timeout_in_minutes` on every remote-enabled step** (`bazel-build-test`, `mac-app-build`, `checks`, `boss-release` in `pipeline.yml`; `integrity-bazel` and `integrity-checkleft` in the integrity pipeline) is the last resort if the watchdog cannot run. A Buildkite SIGTERM then names the executor immediately and runs a short (3 s) status probe to amend the annotation, so a silent hub cannot use up the cancel grace period before the log line is written. The verification-step values are about four times the slowest passing run of each step, not a budget to tune builds against.
+- **`timeout_in_minutes` on every remote-enabled step** (`bazel-build-test`, `mac-app-build`, `checks`, `boss-release` in `pipeline-verify.yml`; `integrity-bazel` and `integrity-checkleft` in the integrity pipeline) is the last resort if the watchdog cannot run. A Buildkite SIGTERM then names the executor immediately and runs a short (3 s) status probe to amend the annotation, so a silent hub cannot use up the cancel grace period before the log line is written. The verification-step values are about four times the slowest passing run of each step, not a budget to tune builds against.
 
 The hub, its scheduler timeouts, its health check and what to do when it is unhealthy are in [`tools/remote-execution/README.md`](../tools/remote-execution/README.md).
 
@@ -310,7 +316,7 @@ Look for spawns whose `cache_hit` flipped from `true` to `false`, and compare th
 
 ## Required checks (branch protection and Trunk merge queue)
 
-Required checks are managed via GitHub branch protection rules on `main` (PR head) and the Trunk merge queue's required-status list (construction branches). The check names Buildkite reports are `buildkite/mono/<step-key>` — `buildkite/mono/bazel-build-test`, `buildkite/mono/mac-app-build`, and `buildkite/mono/checks`. Treat these as a public contract — renaming a step key in `pipeline.yml` requires updating [`REQUIRED_CHECKS.md`](REQUIRED_CHECKS.md), GitHub branch protection, and Trunk in lockstep. The same three contexts are last-writer-wins on a shared construction commit, so `flunge/mono` must exclude `trunk-temp/*` at the pipeline level before Trunk tests any mono PR (see "Trunk `trunk-temp/*` branch filter" above). See [`tools/boss/docs/runbooks/mono-trunk-cutover.md`](../tools/boss/docs/runbooks/mono-trunk-cutover.md) for the Trunk queue configuration and cutover steps.
+Required checks are managed via GitHub branch protection rules on `main` (PR head) and the Trunk merge queue's required-status list (construction branches). The check names Buildkite reports are `buildkite/mono/<step-key>` — `buildkite/mono/bazel-build-test`, `buildkite/mono/mac-app-build`, and `buildkite/mono/checks`. Treat these as a public contract — renaming a step key in `pipeline-verify.yml` requires updating [`REQUIRED_CHECKS.md`](REQUIRED_CHECKS.md), GitHub branch protection, and Trunk in lockstep. The same three contexts are last-writer-wins on a shared construction commit, so `flunge/mono` must exclude `trunk-temp/*` at the pipeline level before Trunk tests any mono PR (see "Trunk `trunk-temp/*` branch filter" above). See [`tools/boss/docs/runbooks/mono-trunk-cutover.md`](../tools/boss/docs/runbooks/mono-trunk-cutover.md) for the Trunk queue configuration and cutover steps.
 
 ## Status
 

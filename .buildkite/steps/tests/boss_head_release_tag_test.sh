@@ -221,6 +221,15 @@ cp "${workspace}/.buildkite/steps/boss-release.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/fetch-boss-tags.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/boss-head-release-tag.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/boss-signing-env.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-release-skip.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-release-build.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-release-mode.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-release-decide.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-release-warm.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-release-output.py" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/bazel-step-flags.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/bep_test_events.py" "$steps_dir/"
+
 printf '%s\n' '#!/bin/bash' 'echo prepare-invoked >> "${TRACE_FILE}"' 'exit 0' > "${tmpdir}/fake-release"
 chmod +x "${tmpdir}/fake-release"
 # boss-release.sh checks the signing identity before `prepare`. A stand-in
@@ -404,9 +413,10 @@ assert_stderr_has "release early-skip not taken: release.toml parse failed" \
 # Ordering: fetch + already-tagged skip must precede sourcing ci-env.sh, and
 # prepare must still run after that skip.
 step_sh="${workspace}/.buildkite/steps/boss-release.sh"
-fetch_line="$(grep -nF 'if ! ci_fetch_boss_tags; then' "$step_sh" | head -1 | cut -d: -f1)"
+skip_sh="${workspace}/.buildkite/steps/boss-release-skip.sh"
+fetch_line="$(grep -nF 'if ! ci_fetch_boss_tags; then' "$skip_sh" | head -1 | cut -d: -f1)"
 skip_pat='tag="$(ci_boss_head_release_tag)"'
-skip_line="$(grep -nF "$skip_pat" "$step_sh" | head -1 | cut -d: -f1)"
+skip_line="$(grep -nF "$skip_pat" "$skip_sh" | head -1 | cut -d: -f1)"
 env_line="$(grep -nF '/ci-env.sh"' "$step_sh" | head -1 | cut -d: -f1)"
 # The signing check sits between them: after ci-env.sh, so the cheap skip stays
 # cheap, and before prepare, which pushes the tag and creates the draft.
@@ -416,9 +426,36 @@ prepare_pat='TAG="$(bin/release prepare'
 prepare_line="$(grep -nF "$prepare_pat" "$step_sh" | head -1 | cut -d: -f1)"
 if [[ -z "$fetch_line" || -z "$skip_line" || -z "$env_line" || -z "$signing_line" || -z "$prepare_line" ]]; then
   fail "expected fetch, skip, ci-env source, signing check, and prepare in boss-release.sh"
-elif (( fetch_line >= skip_line || skip_line >= env_line || env_line >= signing_line || signing_line >= prepare_line )); then
+elif (( fetch_line >= skip_line || env_line >= signing_line || signing_line >= prepare_line )); then
   fail "expected fetch (${fetch_line}) < skip (${skip_line}) < ci-env (${env_line}) < signing check (${signing_line}) < prepare (${prepare_line})"
 fi
+
+source_line="$(grep -nF '/boss-release-skip.sh"' "$step_sh" | head -1 | cut -d: -f1)"
+if [[ -z "$source_line" ]] || ((source_line >= env_line)); then
+  fail "release must recheck idempotency before provisioning tools"
+fi
+
+# Dry-run the real uploader with local tags and the GitHub stub.
+printf '%s\n' '#!/bin/bash' 'echo "upload $*" >> "${TRACE_FILE}"' > "${stub_bin}/buildkite-agent"
+chmod +x "${stub_bin}/buildkite-agent"
+unset STUB_GH_FAIL RELEASE_RESUME_DRAFT CHECKLEFT_RESUME_DRAFT
+export STUB_GH_RELEASE_ROWS=$'boss-v1.0.3\tfalse'
+for source_kind in schedule ui api; do
+  for state in tagged untagged; do
+    : > "$TRACE_FILE"
+    (
+      cd "${tmpdir}/${state}"
+      BUILDKITE_SOURCE="$source_kind" bash "${steps_dir}/boss-release-decide.sh"
+    )
+    if [[ "$state" == tagged ]]; then
+      if grep -q 'upload\|bazel invoked\|ci-env' "$TRACE_FILE"; then
+        fail "already released $source_kind must upload no verification or warm jobs"
+      fi
+    elif ! grep -qF 'upload pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
+      fail "new commit $source_kind must upload the complete verification graph"
+    fi
+  done
+done
 
 if ((failures > 0)); then
   echo "${failures} failure(s)" >&2

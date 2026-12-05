@@ -2,7 +2,7 @@
 
 The rule is exercised on changed-file sets against a small repository on disk
 and a recorded dependency graph; git and bazel are replaced by a function. The
-last class checks that pipeline.yml, the two uploaded fragments,
+last class checks that pipeline-verify.yml, the two uploaded fragments,
 mac-app-build.sh and the rule in the script still describe the same thing.
 """
 import importlib.util
@@ -274,6 +274,7 @@ class DecisionTest(unittest.TestCase):
             ('.bazelversion', 'Bazel workspace configuration'),
             ('.bazelignore', 'Bazel workspace configuration'),
             ('.buildkite/pipeline.yml', 'CI configuration'),
+            ('.buildkite/pipeline-verify.yml', 'CI configuration'),
             ('.buildkite/steps/mac-app-build.sh', 'CI configuration'),
             ('platforms/BUILD.bazel', 'platform definitions'),
         ]:
@@ -511,7 +512,7 @@ def condition(lines):
 
 
 def evaluate(expression, branch, tag):
-    """Evaluate the few Buildkite conditional forms pipeline.yml uses for these steps."""
+    """Evaluate the few Buildkite conditional forms pipeline-verify.yml uses for these steps."""
     joiner = '||' if '||' in expression else '&&'
     assert not ('||' in expression and '&&' in expression), expression
     results = []
@@ -532,6 +533,30 @@ def evaluate(expression, branch, tag):
 class PipelineTest(unittest.TestCase):
     """The pipeline files and the script agree, and exactly one step reports the check."""
 
+    def test_release_upload_and_verification_gates(self):
+        bootstrap = steps('pipeline.yml')
+        self.assertEqual(len(bootstrap), 4)
+        ordinary = '\n'.join(step('pipeline.yml', 'verification-upload'))
+        self.assertIn('pipeline upload .buildkite/pipeline-verify.yml', ordinary)
+        decide = step('pipeline.yml', 'boss-release-decide')
+        for key in ['verification-upload', 'boss-release-decide']:
+            upload = '\n'.join(step('pipeline.yml', key))
+            self.assertIn('    retry:\n      automatic:\n        - exit_status: "*"\n          limit: 2\n        - signal_reason: agent_stop\n          limit: 2', upload)
+        release = step('pipeline-verify.yml', 'boss-release')
+        warm = step('pipeline-verify.yml', 'boss-release-warm')
+        self.assertEqual(condition(decide), condition(release))
+        self.assertEqual(condition(warm), condition(release))
+        self.assertIn('build.branch != "main"', ordinary)
+        self.assertIn('build.source != "schedule" && build.source != "ui" && build.source != "api"', ordinary)
+        self.assertIn('build.env("BOSS_SIGNING_PREFLIGHT") == "1"', ordinary)
+        release_text = '\n'.join(release)
+        for key in ['bazel-build-test', 'mac-app-build', 'checks', 'boss-release-warm']:
+            self.assertIn('      - "%s"' % key, release_text)
+        self.assertNotIn('allow_dependency_failure', release_text)
+        self.assertNotIn('depends_on:', '\n'.join(warm))
+        self.assertIn('queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"', '\n'.join(warm))
+        self.assertIn('queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"', release_text)
+
     BUILDS = [
         ('main', None, True),
         ('gh-readonly-queue/main/pr-4005-98cf2a4cff36a3f902f', None, True),
@@ -543,8 +568,8 @@ class PipelineTest(unittest.TestCase):
     ]
 
     def test_each_build_gets_the_static_step_or_the_decision_never_both(self):
-        static = condition(step('pipeline.yml', 'mac-app-build'))
-        decide = condition(step('pipeline.yml', 'mac-app-build-decide'))
+        static = condition(step('pipeline-verify.yml', 'mac-app-build'))
+        decide = condition(step('pipeline-verify.yml', 'mac-app-build-decide'))
         for branch, tag, always in self.BUILDS:
             with self.subTest(branch=branch, tag=tag):
                 self.assertEqual(evaluate(static, branch, tag), always)
@@ -554,14 +579,14 @@ class PipelineTest(unittest.TestCase):
 
     def test_uploaded_step_is_the_static_step_under_another_key(self):
         static = [line.replace('key: "mac-app-build"', 'key: "mac-app-build-branch"')
-                  for line in step('pipeline.yml', 'mac-app-build') if not line.startswith('    if: ')]
+                  for line in step('pipeline-verify.yml', 'mac-app-build') if not line.startswith('    if: ')]
         self.assertEqual(static, step('pipeline-mac-app-build.yml', 'mac-app-build-branch'))
         self.assertEqual(len(steps('pipeline-mac-app-build.yml')), 1)
 
     def test_uploaded_steps_do_not_reuse_a_key_of_pipeline_yml(self):
         # A step excluded by its `if` still holds its key, and Buildkite
         # rejects an upload that uses it again.
-        taken = {line.split('"')[1] for lines in steps('pipeline.yml') for line in lines
+        taken = {line.split('"')[1] for lines in steps('pipeline-verify.yml') for line in lines
                  if line.startswith('    key: ')}
         self.assertIn('mac-app-build', taken)
         for path in ['pipeline-mac-app-build.yml', 'pipeline-mac-app-build-skipped.yml']:
@@ -579,7 +604,7 @@ class PipelineTest(unittest.TestCase):
         self.assertNotIn('.sh', skipped)  # it runs no step script, so no bazel
 
     def test_only_mac_app_build_steps_report_the_required_check(self):
-        for path in ['pipeline.yml', 'pipeline-mac-app-build.yml', 'pipeline-mac-app-build-skipped.yml']:
+        for path in ['pipeline-verify.yml', 'pipeline-mac-app-build.yml', 'pipeline-mac-app-build-skipped.yml']:
             for lines in steps(path):
                 reports = any('context: "buildkite/mono/mac-app-build"' in line for line in lines)
                 expected = ('    key: "mac-app-build"' in lines
@@ -587,7 +612,7 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual(reports, expected, lines[0])
 
     def test_decision_runs_on_any_agent(self):
-        decide = '\n'.join(step('pipeline.yml', 'mac-app-build-decide'))
+        decide = '\n'.join(step('pipeline-verify.yml', 'mac-app-build-decide'))
         self.assertIn('queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"', decide)
         self.assertIn('command: ".buildkite/steps/mac-app-build-decide.sh"', decide)
 
@@ -615,6 +640,7 @@ class AssemblySelectionTest(unittest.TestCase):
             (root / 'upload-failed-test-logs.py').write_text('')
             shutil.copyfile(BUILDKITE / 'steps' / 'clippy-manual-targets.sh',
                             root / 'clippy-manual-targets.sh')
+            shutil.copyfile(BUILDKITE / 'steps' / 'boss-release-mode.sh', root / 'boss-release-mode.sh')
             (root / 'ci-env.sh').write_text(
                 'bazel_verify_only() { printf "%s\\t" "$@" >> "$COMMANDS"; '
                 'printf "\\n" >> "$COMMANDS"; }\n')
@@ -699,6 +725,13 @@ class AssemblySelectionTest(unittest.TestCase):
         ]:
             with self.subTest(metadata=metadata):
                 self.assert_selection(False, **metadata)
+
+    def test_release_skips_debug_bundle(self):
+        for source in ['schedule', 'ui', 'api']:
+            self.assert_selection(False, BUILDKITE_BRANCH='main', BUILDKITE_SOURCE=source)
+        self.assert_selection(True, BUILDKITE_BRANCH='main', BUILDKITE_SOURCE='webhook')
+        self.assert_selection(True, BUILDKITE_BRANCH='main', BUILDKITE_SOURCE='ui',
+                              BOSS_SIGNING_PREFLIGHT='1')
 
     def test_main_release_tags_and_unknown_metadata_assemble(self):
         for metadata in [

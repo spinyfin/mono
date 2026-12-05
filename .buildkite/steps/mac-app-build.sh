@@ -29,7 +29,8 @@ tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh
 # and the mono-integrity pipeline (integrity-bazel.sh builds //...), still
 # assemble. The decision is derived from the build's own branch metadata, so
 # there is nothing to remember to set; anything not clearly a PR or queue build
-# assembles.
+# assembles. Release builds instead exercise the opt bundle in boss-release-warm.
+source "$(dirname "${BASH_SOURCE[0]}")/boss-release-mode.sh"
 assemble_app=1
 if [[ -z "${BUILDKITE_TAG:-}" ]]; then
   case "${BUILDKITE_BRANCH:-}" in
@@ -43,11 +44,15 @@ if [[ -z "${BUILDKITE_TAG:-}" ]]; then
   esac
 fi
 
+if ci_boss_release_build; then
+  assemble_app=0
+fi
+
 if ((assemble_app)); then
   echo "[mac-app-build] assembling Boss.app and the installer payload"
   bazel_verify_only build //tools/boss/app-macos/... //tools/boss/installer/...
 else
-  echo "[mac-app-build] skipping Boss.app assembly (PR / merge-queue build); mono-integrity and release builds assemble it"
+  echo "[mac-app-build] skipping debug Boss.app assembly; release bundle tests run in boss-release-warm"
   bazel_verify_only build -- //tools/boss/app-macos/... //tools/boss/installer/... -//tools/boss/app-macos:Boss -//tools/boss/installer:boss_pkg_payload -//tools/boss/installer:boss_pkg_unsigned -//tools/boss/installer:release -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test -//tools/boss/installer:sign_boss_app_plan_test
 fi
 # Run every macOS Swift test target, not just BossTests, so the UpdateCore
