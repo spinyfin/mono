@@ -338,6 +338,7 @@ async fn kiro_cancel_never_settles_from_a_late_hook_or_silence_and_fails_bounded
     let error = state.interrupt_worker_pane(&run).await.unwrap_err();
     assert!(error.to_string().contains("did not settle"), "{error}");
     assert_eq!(runner.escape_presses(), 3);
+    assert!(state.work_db.get_execution(&run).unwrap().status.is_terminal());
     assert!(runner.stdin().is_empty());
 }
 
@@ -1884,4 +1885,137 @@ async fn interrupted_reply_read_cannot_resurrect_settled_snapshot() {
 fn probe_notices_avoid_internal_vocabulary() {
     boss_prose_vocabulary::assert_no_forbidden_prose("interrupt notice", INTERRUPT_NOTICE);
     boss_prose_vocabulary::assert_no_forbidden_prose("nudge notice", NUDGE_NOTICE);
+}
+
+struct FailFirstPaste {
+    recording: Arc<RecordingPaneRunner>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl CommandRunner for FailFirstPaste {
+    async fn run(&self, program: &Path, args: &[OsString], cwd: Option<&Path>) -> std::io::Result<CommandOutput> {
+        self.recording.run(program, args, cwd).await
+    }
+    async fn run_with_stdin(
+        &self,
+        program: &Path,
+        args: &[OsString],
+        cwd: Option<&Path>,
+        stdin: &[u8],
+    ) -> std::io::Result<CommandOutput> {
+        if self.fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("recorded load-buffer failure before write"));
+        }
+        self.recording.run_with_stdin(program, args, cwd, stdin).await
+    }
+}
+
+#[tokio::test]
+async fn kiro_transport_error_releases_only_its_permit_and_allows_retry() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let runner = tmux_hosted(&state, &run, 3);
+    let fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+    fixture.append("turn_end", "first", None);
+    let transport = Arc::new(FailFirstPaste {
+        recording: runner.clone(),
+        fail: true.into(),
+    });
+    *state.pane_delivery_tmux_override.write().unwrap() =
+        Some(Tmux::with_runner_and_socket("/usr/bin/tmux", transport, boss_tmux::TEST_SOCKET_PATH).unwrap());
+    let text = "first line\nsecond line";
+    let error = state.send_pane_text_checked(&run, 3, text).await.unwrap_err();
+    assert!(format!("{error:?}").contains("load-buffer"));
+    assert!(runner.stdin().is_empty());
+    assert!(state.boundary_control_for_run(&run).unwrap().input_ready().unwrap());
+    state.send_pane_text_checked(&run, 3, text).await.unwrap();
+    assert_eq!(runner.stdin(), vec![text.as_bytes().to_vec()]);
+    assert!(!state.boundary_control_for_run(&run).unwrap().input_ready().unwrap());
+}
+
+#[tokio::test]
+async fn kiro_cancelled_boundary_reaches_completion_while_interrupt_fence_is_closed() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let runner = tmux_hosted(&state, &run, 3);
+    let fixture = Arc::new(KiroNativeFixture::new(&run, dir.path(), 1));
+    let observer = {
+        let state = state.clone();
+        let run = run.clone();
+        let fixture = fixture.clone();
+        let runner = runner.clone();
+        tokio::spawn(async move {
+            while runner.escape_presses() == 0 {
+                tokio::task::yield_now().await;
+            }
+            fixture.append("turn_end", "first", None);
+            // The real JSONL reader may dispatch before finish_interrupt.
+            let control = state.boundary_control_for_run(&run).unwrap();
+            assert!(!control.input_ready().unwrap());
+            assert!(control.completion_ready().unwrap());
+            super::super::worker_events::dispatch_completion_on_stop(&state, &interrupted_stop(&run), false).await;
+            assert!(state.work_db.execution_stop_seen(&run).unwrap());
+        })
+    };
+    state.interrupt_worker_pane(&run).await.unwrap();
+    observer.await.unwrap();
+    assert!(runner.stdin().is_empty());
+}
+
+#[tokio::test]
+async fn kiro_native_permission_watch_fails_unresolved_and_late_approvals_after_readoption() {
+    for resolution in [None, Some(1), Some(46)] {
+        let (state, dir) = test_server_state();
+        let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+        let runner = tmux_hosted(&state, &run, 3);
+        let fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+        let row = |kind: &str, timestamp: &str| {
+            serde_json::json!({"id":format!("{kind}-{timestamp}"),
+            "timestamp":timestamp, "payload":{"type":kind, "turnId":"first", "executionId":"first",
+                "toolCallId":"read", "toolName":"read_file", "interactionType":"tool_approval"}})
+        };
+        use std::io::Write;
+        let mut native = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&fixture.messages)
+            .unwrap();
+        for value in [
+            row("tool_call", "2026-12-01T00:00:00Z"),
+            row("pending_interaction", "2026-12-01T00:00:00Z"),
+        ] {
+            writeln!(native, "{value}").unwrap();
+        }
+        if let Some(seconds) = resolution {
+            writeln!(
+                native,
+                "{}",
+                row("interaction_resolved", &format!("2026-12-01T00:00:{seconds:02}Z"))
+            )
+            .unwrap();
+        }
+        // Readoption starts the watch from durable records with no live hook
+        // event or in-memory approval mark from the previous engine.
+        state.start_native_control_watch(&run);
+        if resolution == Some(1) {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert!(!state.work_db.get_execution(&run).unwrap().status.is_terminal());
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !state.work_db.get_execution(&run).unwrap().status.is_terminal() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                state.work_db.get_execution(&run).unwrap().status,
+                boss_protocol::ExecutionStatus::Failed
+            );
+            let admission: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(fixture.control.join("input-admission.json")).unwrap()).unwrap();
+            assert_eq!(admission["stopped"], true);
+        }
+        assert!(runner.stdin().is_empty(), "failure teardown must never select allow");
+    }
 }

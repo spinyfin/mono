@@ -417,39 +417,7 @@ mod pre_pass_delivered_a_probe_tests {
     }
 }
 
-/// Stamp `work_runs.turn_boundary_at` for the run whose driver just reported a
-/// turn boundary.
-///
-/// Keyed on [`boss_engine_runtime::events_socket::IncomingHookEvent::is_turn_boundary`] —
-/// the driver-resolved signal — not on the `Stop` variant, so a driver whose
-/// turn ends some other way records it too.
-///
-/// Best-effort by design: a failed write is logged and otherwise ignored.
-pub(super) fn record_turn_boundary_on_stop(
-    server_state: &Arc<ServerState>,
-    incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
-) {
-    if !incoming.is_turn_boundary() {
-        return;
-    }
-    let Some(run_id) = incoming.run_id.as_deref() else {
-        return;
-    };
-    let at = boss_engine_live_worker_state::iso8601_utc(boss_engine_utils::epoch_time::now_epoch_secs());
-    match server_state.work_db.record_run_turn_boundary_for_execution(run_id, &at) {
-        Ok(true) => tracing::debug!(run_id, at = %at, "recorded turn boundary on run"),
-        Ok(false) => tracing::debug!(
-            run_id,
-            "turn boundary observed before any run row existed; not recorded"
-        ),
-        Err(err) => tracing::warn!(
-            run_id,
-            ?err,
-            "failed to record turn boundary on run; a one-shot worker's clean exit \
-             will now be reaped as a death (fail-safe direction)",
-        ),
-    }
-}
+pub(super) use super::native_boundary::record_turn_boundary_on_stop;
 
 /// Stage an unobserved-tool signal: a Codex `command_execution` whose start
 /// record was observed but never completed before its turn boundary, or an
@@ -2872,7 +2840,7 @@ pub(super) fn extract_last_assistant_text(
     latest
 }
 
-pub(super) use super::blocking_dialog::dispatch_completion_on_stop;
+pub(super) use super::native_boundary::dispatch_completion_on_stop;
 
 #[cfg(test)]
 mod editorial_gate_tests {

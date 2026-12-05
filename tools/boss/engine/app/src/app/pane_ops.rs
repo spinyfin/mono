@@ -514,6 +514,21 @@ impl ServerState {
         run_id: &str,
         control: &dyn boss_engine_driver::BoundaryControl,
     ) -> Result<(u8, u8), InterruptPaneError> {
+        let result = self.interrupt_native_generation(run_id, control).await;
+        if let Err(error) = &result
+            && self.worker_registry.slot_for_run(run_id).is_some()
+        {
+            self.fail_native_control(run_id, &format!("Kiro native interrupt failed: {error}"))
+                .await;
+        }
+        result
+    }
+
+    async fn interrupt_native_generation(
+        &self,
+        run_id: &str,
+        control: &dyn boss_engine_driver::BoundaryControl,
+    ) -> Result<(u8, u8), InterruptPaneError> {
         let slot = self
             .worker_registry
             .slot_for_run(run_id)
@@ -564,10 +579,11 @@ impl ServerState {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        Err(InterruptPaneError::Boundary(anyhow::anyhow!(
-            "Escape did not settle the active generation and pending admissions after {} attempts; input remains closed",
+        let detail = format!(
+            "Escape did not settle the active generation and pending admissions after {} attempts; run failed",
             plan.max_attempts
-        )))
+        );
+        Err(InterruptPaneError::Boundary(anyhow::anyhow!(detail)))
     }
 
     /// The driver-declared [`boss_engine_driver::InterruptPlan`] for `run_id`, or

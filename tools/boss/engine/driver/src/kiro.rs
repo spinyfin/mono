@@ -40,10 +40,12 @@ use super::{
     ToolUseInterceptionConfig, ToolUseInterceptionWiring, TurnEnd, WorkerErrorClass,
 };
 
+mod approval_watch;
 pub mod classify_error;
 pub mod environment;
 pub mod home;
 pub mod integrity;
+mod native_records;
 pub mod pane_command;
 mod pending_input;
 pub mod permissions;
@@ -388,15 +390,10 @@ impl KiroDriver {
             }
         }
 
-        if resume_session_id.is_some() {
-            let prompt = match fs::read_to_string(control_dir.join("initial-prompt.txt")) {
-                Ok(prompt) => prompt,
-                Err(error) => return refuse_kiro_plan(env, &format!("kiro resume prompt unavailable: {error}")),
-            };
-            let control = turn_end_recovery::KiroControl(run_id.to_owned());
-            if let Err(error) = control.prepare_resume(&prompt) {
-                return refuse_kiro_plan(env, &format!("kiro resume refused: {error:#}"));
-            }
+        if resume_session_id.is_some()
+            && let Err(error) = turn_end_recovery::KiroControl(run_id.to_owned()).validate_resume()
+        {
+            return refuse_kiro_plan(env, &format!("kiro resume refused: {error:#}"));
         }
 
         SpawnPlan {
@@ -548,10 +545,18 @@ impl AgentDriver for KiroDriver {
     }
 
     fn progress_observation_wiring(&self, config: &ProgressObservationConfig) -> ProgressIngress {
+        let directory = match home::kiro_home_for_run(&config.run_id) {
+            Ok(home) => home.join("sessions"),
+            Err(error) => {
+                tracing::error!(run_id = %config.run_id, %error, "Kiro progress observation refused");
+                return ProgressIngress::HookCallback(crate::ProgressObservationWiring {
+                    destination: crate::HookWiringDestination::DriverOwned,
+                    ..Default::default()
+                });
+            }
+        };
         ProgressIngress::AgentJsonlFile(crate::AgentJsonlFileIngress {
-            directory: home::kiro_home_for_run(&config.run_id)
-                .expect("validated run id")
-                .join("sessions"),
+            directory,
             filename_prefix: "messages".into(),
             filename_suffix: ".jsonl".into(),
             workspace_path: config.workspace_path.clone(),

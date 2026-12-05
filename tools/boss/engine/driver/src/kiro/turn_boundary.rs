@@ -11,15 +11,14 @@ pub(super) struct TurnLedger {
     pub turns: BTreeMap<String, u64>,
     pub ended: BTreeSet<String>,
     pub active: Option<String>,
-    pub stops: BTreeSet<String>,
 }
 
 impl TurnLedger {
     /// A generation is allocated only once for a native parent turn id. Hooks
-    /// never allocate or settle generations; their native records corroborate.
+    /// never allocate or settle generations.
     pub fn observe(&mut self, payload: &Value) -> anyhow::Result<bool> {
         let kind = payload["type"].as_str().unwrap_or_default();
-        if !matches!(kind, "turn_start" | "turn_end" | "ContextualHookInvoked") {
+        if !matches!(kind, "turn_start" | "turn_end") {
             return Ok(false);
         }
         let Some(turn) = payload["turnId"].as_str().filter(|id| !id.is_empty()) else {
@@ -47,14 +46,6 @@ impl TurnLedger {
                 self.ended.insert(turn.to_owned());
                 self.active = None;
                 Ok(true)
-            }
-            "ContextualHookInvoked" if matches!(payload["name"].as_str(), Some("Stop" | "boss-Stop")) => {
-                // A late Stop is linked only to the turn named in its native
-                // record. The session-only socket callback supplies no such link.
-                if self.turns.contains_key(turn) {
-                    self.stops.insert(turn.to_owned());
-                }
-                Ok(false)
             }
             _ => Ok(false),
         }

@@ -807,6 +807,11 @@ impl ServerState {
         let result = tmux
             .send_keys_with_submit_settle(&session_name, text, submit_settle)
             .await;
+        if result.is_err()
+            && let Some(control) = driver.boundary_control(run_id)
+        {
+            control.revoke_input(text).map_err(PaneSendFailure::Tmux)?;
+        }
         self.settle_pane_input_failure(run_id, &result).await;
         result.map_err(PaneSendFailure::Tmux)
     }

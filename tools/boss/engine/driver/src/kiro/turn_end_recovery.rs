@@ -1,15 +1,10 @@
 //! Escape confirmation from native generations and prompt admission, never quiet time.
 
 use std::time::Duration;
-use std::{collections::BTreeSet, fs};
 
-use super::{
-    home, pending_input,
-    progress::KiroBinding,
-    turn_boundary::{TurnLedger, is_parent_record, record_key},
-};
+use super::{home, native_records, pending_input, progress::KiroBinding};
 use crate::{BoundaryControl, InterruptGesture, InterruptPlan, TurnEndEvidence};
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 
 pub(super) const PLAN: InterruptPlan = InterruptPlan {
     gesture: InterruptGesture {
@@ -27,55 +22,23 @@ pub(super) const PLAN: InterruptPlan = InterruptPlan {
 pub(super) struct KiroControl(pub String);
 
 impl KiroControl {
-    /// Spawn planning reseals attestations; the launcher must establish fresh
-    /// observed model/effort and the held check line before this permit is used.
-    pub fn prepare_resume(&self, text: &str) -> anyhow::Result<()> {
-        pending_input::update(&home::control_dir_for_run(&self.0)?, |state| {
+    pub fn validate_resume(&self) -> anyhow::Result<()> {
+        pending_input::inspect(&home::control_dir_for_run(&self.0)?, |state| {
             ensure!(
-                !state.interrupting && self.settled(state.admitted)?,
+                !state.interrupting && state.permitted.is_none() && self.settled(state.admitted)?,
                 "Kiro resume requires all admitted turns to have recorded boundaries"
             );
-            state.stopped = false;
-            state.permitted = Some(pending_input::prompt_digest(text));
             Ok(())
         })
     }
-
-    fn records(&self) -> anyhow::Result<(TurnLedger, bool)> {
-        let binding = KiroBinding(self.0.clone());
-        let (bound, messages) = binding.bound()?.context("Kiro has no bound parent session")?;
-        let bytes = match fs::read(messages) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((TurnLedger::default(), true)),
-            Err(error) => return Err(error.into()),
-        };
-        if !bytes.ends_with(b"\n") {
-            return Ok((TurnLedger::default(), true));
-        }
-        let mut ledger = TurnLedger::default();
-        let mut seen = BTreeSet::new();
-        let mut pending_user = false;
-        for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
-            let row: serde_json::Value = serde_json::from_slice(line)?;
-            if !is_parent_record(&row, &bound.session_id) || !seen.insert(record_key(&row)) {
-                continue;
-            }
-            let payload = &row["payload"];
-            let new_boundary = ledger.observe(payload)?;
-            match payload["type"].as_str() {
-                Some("user") => pending_user = true,
-                Some("turn_start") if new_boundary => pending_user = false,
-                _ => {}
-            }
-        }
-        Ok((ledger, pending_user))
-    }
-
     fn settled(&self, admitted: u64) -> anyhow::Result<bool> {
-        let (ledger, pending_user) = self.records()?;
-        // A hook can already have admitted the next turn while turn_start is
-        // still flushing. Count admissions, not just currently visible turns.
-        Ok(ledger.settled() && ledger.turns.len() as u64 == admitted && !pending_user)
+        native_records::read(&self.0, |records, complete| {
+            // Count hook admissions even before their turn_start has flushed.
+            Ok(complete
+                && records.ledger.settled()
+                && records.ledger.turns.len() as u64 == admitted
+                && !records.pending_user)
+        })
     }
 }
 
@@ -86,7 +49,7 @@ impl BoundaryControl for KiroControl {
 
     fn input_ready(&self) -> anyhow::Result<bool> {
         let control = home::control_dir_for_run(&self.0)?;
-        pending_input::update(&control, |state| {
+        pending_input::inspect(&control, |state| {
             if state.stopped || state.interrupting || state.permitted.is_some() {
                 return Ok(false);
             }
@@ -99,6 +62,7 @@ impl BoundaryControl for KiroControl {
     }
 
     fn authorize_input(&self, text: &str) -> anyhow::Result<()> {
+        ensure!(!text.contains('\0'), "Kiro prompt contains a NUL byte");
         let control = home::control_dir_for_run(&self.0)?;
         pending_input::update(&control, |state| {
             ensure!(
@@ -110,8 +74,67 @@ impl BoundaryControl for KiroControl {
                 "Kiro input requires a recorded boundary and no pending admission"
             );
             KiroBinding(self.0.clone()).verify_boundary()?;
-            state.permitted = Some(pending_input::prompt_digest(text));
+            pending_input::reserve(state, text);
             Ok(())
+        })
+    }
+
+    fn revoke_input(&self, text: &str) -> anyhow::Result<()> {
+        pending_input::update(&home::control_dir_for_run(&self.0)?, |state| {
+            if state.permitted.as_deref() == Some(pending_input::prompt_digest(text).as_str()) {
+                state.permitted = None;
+                state.deadline_ms = None;
+                state.reserved_digest = None;
+                state.rejection = None;
+            }
+            Ok(())
+        })
+    }
+
+    fn check_health(&self) -> anyhow::Result<()> {
+        let turns = native_records::read(&self.0, |records, _| {
+            records
+                .approvals
+                .check(boss_engine_utils::epoch_time::now_epoch_ms() as i64)?;
+            Ok(records.ledger.turns.len() as u64)
+        })?;
+        let failure = pending_input::update(&home::control_dir_for_run(&self.0)?, |state| {
+            if state.stopped || state.interrupting {
+                return Ok(None);
+            }
+            if state.permitted.is_none() && turns >= state.admitted {
+                state.deadline_ms = None;
+                state.reserved_digest = None;
+                state.rejection = None;
+            }
+            if state.rejection.is_some()
+                || state
+                    .deadline_ms
+                    .is_some_and(|d| boss_engine_utils::epoch_time::now_epoch_ms() as i64 >= d)
+            {
+                let detail = format!(
+                    "Kiro prompt admission failed for digest {}: {}",
+                    state.reserved_digest.as_deref().unwrap_or("unknown"),
+                    state
+                        .rejection
+                        .as_deref()
+                        .unwrap_or("no native turn_start within 45 seconds")
+                );
+                state.stopped = true;
+                state.permitted = None;
+                return Ok(Some(detail));
+            }
+            Ok(None)
+        })?;
+        if let Some(failure) = failure {
+            anyhow::bail!(failure)
+        }
+        Ok(())
+    }
+
+    fn completion_ready(&self) -> anyhow::Result<bool> {
+        pending_input::inspect(&home::control_dir_for_run(&self.0)?, |state| {
+            Ok(!state.stopped && state.permitted.is_none() && self.settled(state.admitted)?)
         })
     }
 
@@ -125,7 +148,7 @@ impl BoundaryControl for KiroControl {
     }
 
     fn interrupt_settled(&self) -> anyhow::Result<bool> {
-        pending_input::update(&home::control_dir_for_run(&self.0)?, |state| {
+        pending_input::inspect(&home::control_dir_for_run(&self.0)?, |state| {
             ensure!(
                 state.interrupting && !state.stopped,
                 "Kiro interrupt is no longer active"
@@ -147,8 +170,14 @@ impl BoundaryControl for KiroControl {
     }
 
     fn interrupt_generation(&self) -> anyhow::Result<Option<u64>> {
-        let (ledger, _) = self.records()?;
-        Ok(ledger.active.as_ref().and_then(|turn| ledger.turns.get(turn)).copied())
+        native_records::read(&self.0, |records, _| {
+            Ok(records
+                .ledger
+                .active
+                .as_ref()
+                .and_then(|turn| records.ledger.turns.get(turn))
+                .copied())
+        })
     }
 
     fn stop_delivery(&self) -> anyhow::Result<()> {
@@ -156,6 +185,8 @@ impl BoundaryControl for KiroControl {
             state.stopped = true;
             state.permitted = None;
             Ok(())
-        })
+        })?;
+        native_records::forget(&self.0);
+        Ok(())
     }
 }

@@ -157,7 +157,6 @@ async fn restart_late_stop_replay_and_child_cannot_end_new_generation() {
     ] {
         assert!(reader.normalize_progress_events(&raw).unwrap().is_empty());
     }
-    assert_eq!(reader.resume_state().unwrap()["ledger"]["stops"], json!(["old"]));
     let events = reader.normalize_progress_events(&record("turn_end", "new")).unwrap();
     assert!(matches!(
         events.as_slice(),
@@ -375,6 +374,12 @@ mod control_tests {
         control.authorize_input("fresh").unwrap();
         assert_eq!(hook_session(&fx, "fresh", "child").status.code(), Some(2));
         assert_eq!(hook(&fx, "different prompt").status.code(), Some(2));
+        assert!(
+            pending_input::update(&fx.control, |s| Ok(s.rejection.clone()))
+                .unwrap()
+                .unwrap()
+                .contains("digest")
+        );
         let result = hook(&fx, "fresh");
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         assert_eq!(hook(&fx, "fresh").status.code(), Some(2));
@@ -382,6 +387,18 @@ mod control_tests {
         assert!(
             !control.input_ready().unwrap(),
             "hook admission precedes native turn_start"
+        );
+        pending_input::update(&fx.control, |s| {
+            s.deadline_ms = Some(0);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            control
+                .check_health()
+                .unwrap_err()
+                .to_string()
+                .contains(&pending_input::prompt_digest("fresh"))
         );
         control.stop_delivery().unwrap();
         assert!(control.authorize_input("after teardown").is_err());
@@ -431,7 +448,15 @@ mod control_tests {
                 .run_id(fx.run.as_str())
                 .build()
         };
+        let control = KiroControl(fx.run.clone());
+        control.stop_delivery().unwrap();
+        let admission_before = fs::read(fx.control.join(pending_input::INPUT_STATE)).unwrap();
         let plan = driver.spawn_invocation(request());
+        assert_eq!(
+            fs::read(fx.control.join(pending_input::INPUT_STATE)).unwrap(),
+            admission_before,
+            "planning cannot reopen admission"
+        );
         assert!(plan.command.contains("--resume-id"), "{}", plan.command);
         assert!(plan.command.contains(&fx.session));
         assert!(fx.control.join(integrity::BOUND_SESSION_FILENAME).exists());
@@ -448,4 +473,119 @@ mod control_tests {
                 .contains("differs from the persisted")
         );
     }
+}
+
+#[tokio::test]
+async fn measured_native_approval_deadline_survives_restart_and_respects_resolution() {
+    use super::{approval_watch::PermissionRelayFailure, native_records, turn_end_recovery::KiroControl};
+    use crate::BoundaryControl;
+    // Exact native projection from terminal-evidence.jsonl's missing-hook trial.
+    let rows: Vec<Value> = serde_json::from_str(r#"[{"case":"missing","source":"native","session":"identity-1","timestamp":"2026-12-03T17:31:13.188Z","type":"turn_start","boundarySource":"observed","turnId":"identity-3","executionId":"identity-3"},{"case":"missing","source":"native","session":"identity-1","timestamp":"2026-12-03T17:31:14.341Z","type":"tool_call","toolName":"read_file","status":"pending","turnId":"identity-3","executionId":"identity-3","toolCallId":"identity-4"},{"case":"missing","source":"native","session":"identity-1","timestamp":"2026-12-03T17:31:14.359Z","type":"pending_interaction","interactionType":"tool_approval","executionId":"identity-3","toolCallId":"identity-4"},{"case":"missing","source":"native","session":"identity-1","timestamp":"2026-12-03T17:31:20.390Z","type":"interaction_resolved","outcome":"selected","selectedOption":"accept","executionId":"identity-3","toolCallId":"identity-4"}]"#).unwrap();
+    let fx = NativeFixture::new("approval-native").await;
+    for (i, row) in rows.iter().take(3).enumerate() {
+        fx.append(&json!({"id":i.to_string(), "timestamp":row["timestamp"], "payload":row}));
+    }
+    let control = KiroControl(fx.run.clone());
+    let error = control.check_health().unwrap_err();
+    let failure = error.downcast_ref::<PermissionRelayFailure>().unwrap();
+    assert_eq!(failure.tool, "read_file");
+    assert_eq!(failure.capability, "fs_read");
+    assert_eq!(failure.turn, "identity-3");
+    assert_eq!(failure.call, "identity-4");
+    // A fresh control reconstructs the same deadline from durable native records.
+    drop(control);
+    native_records::forget(&fx.run);
+    assert!(
+        KiroControl(fx.run.clone())
+            .check_health()
+            .unwrap_err()
+            .is::<PermissionRelayFailure>()
+    );
+    let resolution = &rows[3];
+    fx.append(&json!({"id":"resolved", "timestamp":resolution["timestamp"], "payload":resolution}));
+    assert!(KiroControl(fx.run.clone()).check_health().is_ok());
+    native_records::read(&fx.run, |records, _| records.approvals.check(i64::MAX)).unwrap();
+}
+
+#[tokio::test]
+async fn native_approval_ignores_children_and_fails_even_if_resolution_arrives_late() {
+    use super::{approval_watch::PermissionRelayFailure, turn_end_recovery::KiroControl};
+    use crate::BoundaryControl;
+    let fx = NativeFixture::new("approval-late").await;
+    fx.append(&record("turn_start", "first"));
+    let native = |kind: &str, time: &str| {
+        json!({"id":format!("{kind}-{time}"), "timestamp":time,
+        "payload":{"type":kind,"executionId":"first","turnId":"first", "toolCallId":"call",
+            "toolName":"execute_bash", "interactionType":"tool_approval"}})
+    };
+    fx.append(&native("tool_call", "2026-12-01T00:00:00Z"));
+    let mut child = native("pending_interaction", "2026-12-01T00:00:00Z");
+    child["sessionId"] = json!("child");
+    fx.append(&child);
+    assert!(KiroControl(fx.run.clone()).check_health().is_ok());
+    fx.append(&native("pending_interaction", "2026-12-01T00:00:00Z"));
+    fx.append(&native("interaction_resolved", "2026-12-01T00:00:46Z"));
+    let failure = KiroControl(fx.run.clone()).check_health().unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<PermissionRelayFailure>().unwrap().capability,
+        "shell"
+    );
+}
+
+#[tokio::test]
+async fn admission_timeout_and_transport_revocation_are_durable_and_digest_specific() {
+    use super::turn_end_recovery::KiroControl;
+    use crate::BoundaryControl;
+    let fx = NativeFixture::new("admission-timeout").await;
+    fx.append(&record("turn_start", "first"));
+    fx.append(&record("turn_end", "first"));
+    let control = KiroControl(fx.run.clone());
+    assert!(control.authorize_input("invalid\0text").is_err());
+    assert!(control.input_ready().unwrap());
+    control.authorize_input("retry").unwrap();
+    control.revoke_input("other digest").unwrap();
+    assert!(!control.input_ready().unwrap());
+    control.revoke_input("retry").unwrap();
+    assert!(control.input_ready().unwrap());
+    control.authorize_input("accepted by transport").unwrap();
+    pending_input::update(&fx.control, |state| {
+        state.deadline_ms = Some(0);
+        Ok(())
+    })
+    .unwrap();
+    drop(control);
+    let error = KiroControl(fx.run.clone()).check_health().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&pending_input::prompt_digest("accepted by transport"))
+    );
+    assert!(pending_input::update(&fx.control, |state| Ok(state.stopped && state.permitted.is_none())).unwrap());
+}
+
+#[tokio::test]
+async fn progress_checkpoint_dedup_is_bounded_for_long_turns() {
+    let fx = NativeFixture::new("progress-bounded").await;
+    let mut reader = fx.reader();
+    reader
+        .normalize_progress_events(&record("turn_start", "first"))
+        .unwrap();
+    for i in 0..2000 {
+        reader
+            .normalize_progress_events(&json!({"id":format!("heartbeat-{i}"), "payload":{"type":"heartbeat"}}))
+            .unwrap();
+    }
+    assert_eq!(reader.resume_state().unwrap()["seen"].as_array().unwrap().len(), 512);
+}
+
+#[test]
+fn invalid_run_refuses_progress_observation_without_panicking() {
+    let ingress = KiroDriver::default().progress_observation_wiring(&crate::ProgressObservationConfig {
+        run_id: String::new(),
+        workspace_path: PathBuf::from("/tmp"),
+        events_socket_path: PathBuf::from("/tmp/events.sock"),
+        lease_id: "invalid-run".into(),
+        forwarder_binary: PathBuf::from("/tmp/boss-event"),
+    });
+    assert!(matches!(ingress, crate::ProgressIngress::HookCallback(ref wiring) if wiring.hooks.is_empty()));
 }

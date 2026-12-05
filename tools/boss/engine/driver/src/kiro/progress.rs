@@ -1,6 +1,6 @@
 //! Native messages are the authority; lifecycle hooks carry no turn identity.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -89,7 +89,7 @@ struct ProgressState {
     run_id: String,
     session_id: String,
     ledger: TurnLedger,
-    seen: BTreeSet<String>,
+    seen: VecDeque<String>,
     pending_prompt: String,
     tools: BTreeMap<String, Value>,
     started: bool,
@@ -99,12 +99,16 @@ struct ProgressState {
 pub(super) struct KiroProgress {
     config: ProgressSessionConfig,
     state: ProgressState,
+    bound: Option<integrity::BoundSessionRecord>,
+    manifest: Option<integrity::KiroIntegrityManifest>,
 }
 
 impl KiroProgress {
     pub fn new(config: &ProgressSessionConfig) -> Self {
         Self {
             config: config.clone(),
+            bound: None,
+            manifest: None,
             state: ProgressState {
                 run_id: config.run_id.clone().unwrap_or_default(),
                 ..Default::default()
@@ -118,18 +122,22 @@ impl KiroProgress {
         if self.config.source != ProgressStreamSource::AgentJsonlFile {
             return Ok(vec![]);
         }
-        let binding = KiroBinding(self.state.run_id.clone());
-        let (bound, path) = binding
-            .bound()?
-            .context("Kiro progress has no authenticated parent binding")?;
-        let canonical = fs::canonicalize(&path)?;
-        ensure!(
-            self.config
-                .transcript_path
-                .as_deref()
-                .is_none_or(|p| fs::canonicalize(p).ok().as_ref() == Some(&canonical)),
-            "Kiro progress file is not the parent"
-        );
+        if self.bound.is_none() || raw["payload"]["type"] == "turn_start" {
+            let binding = KiroBinding(self.state.run_id.clone());
+            let (bound, path) = binding
+                .bound()?
+                .context("Kiro progress has no authenticated parent binding")?;
+            let canonical = fs::canonicalize(&path)?;
+            ensure!(
+                self.config
+                    .transcript_path
+                    .as_deref()
+                    .is_none_or(|p| fs::canonicalize(p).ok().as_ref() == Some(&canonical)),
+                "Kiro progress file is not the parent"
+            );
+            self.bound = Some(bound);
+        }
+        let bound = self.bound.as_ref().context("Kiro parent binding unavailable")?;
         if !is_parent_record(raw, &bound.session_id) {
             return Ok(vec![]);
         }
@@ -137,10 +145,13 @@ impl KiroProgress {
             self.state.session_id.is_empty() || self.state.session_id == bound.session_id,
             "Kiro parent binding changed"
         );
-        self.state.session_id = bound.session_id;
-        let manifest = integrity::read_manifest(
-            &home::control_dir_for_run(&self.state.run_id)?.join(integrity::INTEGRITY_MANIFEST_FILENAME),
-        )?;
+        self.state.session_id = bound.session_id.clone();
+        if self.manifest.is_none() || raw["payload"]["type"] == "turn_start" {
+            self.manifest = Some(integrity::read_manifest(
+                &home::control_dir_for_run(&self.state.run_id)?.join(integrity::INTEGRITY_MANIFEST_FILENAME),
+            )?);
+        }
+        let manifest = self.manifest.as_ref().context("Kiro manifest unavailable")?;
         if self.state.baseline != manifest.baseline_turn_starts {
             self.state.baseline = manifest.baseline_turn_starts;
             self.state.started = false;
@@ -161,7 +172,10 @@ impl KiroProgress {
             return Ok(vec![]);
         }
         let new_boundary = self.state.ledger.observe(payload)?;
-        self.state.seen.insert(key);
+        self.state.seen.push_back(key);
+        if self.state.seen.len() > 512 {
+            self.state.seen.pop_front();
+        }
         if kind == "user" {
             self.state.pending_prompt = text(&payload["content"]);
         }
@@ -191,7 +205,7 @@ impl KiroProgress {
                         } else {
                             SessionStartSource::Startup
                         },
-                        model: Some(manifest.expected_model),
+                        model: Some(manifest.expected_model.clone()),
                     });
                     self.state.started = true;
                 }
@@ -201,6 +215,7 @@ impl KiroProgress {
                 });
             }
             "turn_end" if new_boundary => {
+                self.state.tools.clear();
                 events.push(WorkerEvent::Stop {
                     session_id,
                     stop_hook_active: false,

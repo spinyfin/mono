@@ -20,6 +20,9 @@ use boss_protocol::{
     WorkerEvent,
 };
 
+mod boundary_control;
+pub use boundary_control::BoundaryControl;
+
 mod bounded_command;
 pub mod discovery;
 pub mod git_store_guard;
@@ -1311,22 +1314,6 @@ pub struct AgentJsonlFileIngress {
 /// lines. Returning `None` means the launch handshake has not bound this file.
 pub trait ProgressFileBinding: Send + Sync + std::fmt::Debug {
     fn session_for_file(&self, path: &Path) -> anyhow::Result<Option<String>>;
-}
-
-/// Additional native evidence required before a persistent terminal accepts input.
-/// This is a control contract, not an activity reducer. Engines retain prompts in
-/// their existing queue and use the ordinary progress stream for live activity.
-pub trait BoundaryControl: Send + Sync {
-    fn verify_boundary(&self) -> anyhow::Result<()>;
-    fn input_ready(&self) -> anyhow::Result<bool>;
-    fn authorize_input(&self, text: &str) -> anyhow::Result<()>;
-    fn begin_interrupt(&self) -> anyhow::Result<()>;
-    fn interrupt_settled(&self) -> anyhow::Result<bool>;
-    /// The active native generation, so cancellation can follow an already
-    /// admitted queued turn without waiting for the previous attempt's deadline.
-    fn interrupt_generation(&self) -> anyhow::Result<Option<u64>>;
-    fn finish_interrupt(&self) -> anyhow::Result<()>;
-    fn stop_delivery(&self) -> anyhow::Result<()>;
 }
 
 /// The transport a driver's [`Capability::ProgressObservation`] event source

@@ -116,6 +116,7 @@ pub mod isolation;
 mod launch_environment;
 mod live_status;
 mod metrics;
+mod native_boundary;
 mod pane_delivery;
 mod pane_ops;
 mod pane_viewers;
@@ -447,6 +448,7 @@ impl boss_engine_runtime::spawn_flow::WorkerSpawner for ServerState {
 
     fn activate_progress_ingress(&self, run_id: &str) {
         self.agent_jsonl_progress_manager.activate_run(run_id);
+        self.start_native_control_watch(run_id);
     }
 
     fn stop_progress_ingress(&self, run_id: &str) {
