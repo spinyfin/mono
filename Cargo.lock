@@ -1578,7 +1578,6 @@ name = "boss-finding-decision"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bon",
  "boss-claude-client",
  "boss-engine-utility-model",
  "boss-protocol",

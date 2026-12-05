@@ -1193,6 +1193,7 @@ pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRe
                 .asked_at(row.get::<_, String>("created_at")?)
                 .execution_id(row.get::<_, Option<String>>("execution_id")?.unwrap_or_default())
                 .maybe_run_summary(row.get::<_, Option<String>>("run_summary")?)
+                .preparing(row.get::<_, i64>("preparing").unwrap_or(0) != 0)
                 .build(),
         )
         .work_item_id(row.get::<_, String>("work_item_id")?)
@@ -1221,7 +1222,8 @@ pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRe
 /// The one select `map_question` reads: every `operator_questions` column
 /// plus the declaring run's summary. Append a `WHERE` clause.
 pub(super) const OPERATOR_QUESTION_RECORD_SELECT: &str = "SELECT *, (SELECT json_extract(payload_json, '$.summary') \
-     FROM worker_proposals WHERE worker_proposals.id = operator_questions.proposal_id) AS run_summary \
+     FROM worker_proposals WHERE worker_proposals.id = operator_questions.proposal_id) AS run_summary, \
+     EXISTS(SELECT 1 FROM finding_decision_explanations d WHERE d.question_id = operator_questions.id AND COALESCE(d.finished, 0) = 0) AS preparing \
      FROM operator_questions";
 
 #[cfg(test)]

@@ -102,7 +102,7 @@ mod engine_meta;
 mod events_accept;
 mod executions;
 mod external_tracker;
-mod finding_decision;
+pub(super) mod finding_decision;
 mod frontend_event_kind;
 pub(crate) mod frontend_metrics;
 mod gatekeeper;
@@ -618,6 +618,8 @@ struct ServerStateOverrides {
     /// over spoke hosts without hub configuration. Injecting a database alone does not.
     #[builder(default)]
     skip_hub_installation: bool,
+    /// Fake utility-model provider. `None` uses `cfg.utility_model()`.
+    utility_model: Option<Arc<dyn boss_engine_utility_model::UtilityModel>>,
 }
 
 #[derive(bon::Builder)]
@@ -1469,6 +1471,7 @@ impl ServerState {
             coordinator_tmux: coordinator_tmux_override,
             coordinator_working_directory: coordinator_working_directory_override,
             skip_hub_installation,
+            utility_model: utility_model_override,
         } = overrides;
         // Constructed here (rather than left to `ServerState::builder`'s
         // default) so it can be injected into `work_db` via
@@ -1518,7 +1521,7 @@ impl ServerState {
         // attentions backstop, reached from the completion handler with only a
         // `&WorkDb`) reach the same one. `utility_model()` logs which provider
         // it picked and why, including the fall-back-to-default case.
-        let utility_model = cfg.utility_model();
+        let utility_model = utility_model_override.unwrap_or_else(|| cfg.utility_model());
         boss_engine_utility_model::install(utility_model.clone());
         // One-time startup signal so the missing-credential case is
         // immediately visible in engine stderr — the chore calls out

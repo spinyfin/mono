@@ -30,6 +30,28 @@ enum BossOperatorQuestionCapture {
     The old prioritize_conflict_revision function persisted dependency edges and changed executions to waiting_dependency; an existing linked conflict revision returns StillLive.
     """
 
+    static let confirmationChoices = ["Confirm: the rejections stand", "Overturn: fix the rejected findings"]
+    static let confirmationExample = """
+    What this question is asking:
+    A revision left review findings out of this PR and needs the owner to confirm or overturn that.
+
+    What the finding wants:
+    The reviewer wants those findings fixed on this PR, not deferred.
+
+    What the scope increase would be:
+    Resume the revision and land the rejected findings here.
+
+    What happens if you drop it:
+    The recorded rejections stand and the PR can proceed.
+
+    Recommendation:
+    Confirm: the rejections stand
+    The evidence justifies leaving those findings out of this PR.
+
+    Details:
+    Original evidence: old links expire when the conflict fix finishes.
+    """
+
     static func scopeExampleQuestion(after: Bool) -> OperatorQuestionPresentation {
         OperatorQuestionPresentation(
             questionID: after ? "scope-after" : "scope-before",
@@ -45,24 +67,146 @@ enum BossOperatorQuestionCapture {
         )
     }
 
+    static func confirmationExampleQuestion(after: Bool) -> OperatorQuestionPresentation {
+        OperatorQuestionPresentation(
+            questionID: after ? "confirm-after" : "confirm-before",
+            text: after ? "Accept leaving old queue links alone?" : "Accept leaving finding C2 (medium) out of this PR?",
+            explanation: after ? confirmationExample : """
+            Context:
+            The revision proposes leaving review findings out of this PR. Check the finding and evidence before deciding.
+            Confirm: accept the scope disposition: accept the recorded dispositions and allow the PR to proceed.
+            Reject: fix the finding in this PR: resume the revision to fix these findings in this PR.
+            Recommendation:
+            Confirm if the evidence justifies the scope; reject if the finding must be fixed here.
+            Details:
+            - C2 [medium] Missing empty-input coverage (scope_disposition, round 1)
+              Finding: Add a test for the empty-input branch in src/parser.rs.
+              Evidence: The parser changes are handled separately in mono#4200, src/parser.rs:42.
+            """,
+            askedAt: "2026-12-03T12:00:00Z", answerInFlight: false, errorMessage: nil,
+            runSummary: "A scope disposition needs confirmation.",
+            choices: after ? confirmationChoices : ["Confirm: accept the scope disposition", "Reject: fix the finding in this PR"]
+        )
+    }
+
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
-        let view = HStack(alignment: .top, spacing: 32) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Before — PR #4253").font(.title2.bold())
-                WorkBoardCardOperatorQuestion(slice: .init(presentation: scopeExampleQuestion(after: false)))
-                Text("Technical wording behind Details").font(.headline).padding(.top)
-                Text(scopeExampleQuestion(after: false).choiceItems[0].detail ?? "")
-                    .font(.callout).foregroundStyle(.secondary)
-            }.frame(width: 460)
-            VStack(alignment: .leading, spacing: 12) {
-                Text("After — PR #4253").font(.title2.bold())
-                WorkBoardCardOperatorQuestion(slice: .init(presentation: scopeExampleQuestion(after: true)))
-            }.frame(width: 460)
+        let question = OperatorQuestionPresentation(
+            questionID: "capture-question",
+            text: "Only resend actions that definitely never left the app?",
+            explanation: """
+            Context:
+            The app sometimes loses edits or board moves when its connection drops. Resending every failed message could make an action happen twice because the app cannot tell which messages arrived.
+            Yes:
+            Resend only messages that never left; show others as “may not have gone through” for you to check. Smaller change; avoids double actions.
+            No:
+            Keep work blocked until duplicate detection is authorized, so all failed messages can be resent safely. Bigger change.
+            Recommendation:
+            I recommend Yes because a double action is worse than asking you to check.
+            Details:
+            NWConnection contentProcessed does not acknowledge remote delivery.
+            https://developer.apple.com/videos/play/wwdc2018/715/
+            """,
+            askedAt: "2026-10-14T12:00:00Z", answerInFlight: false, errorMessage: nil,
+            runSummary: "Connection recovery needs a delivery decision."
+        )
+        let choiceQuestion = OperatorQuestionPresentation(
+            questionID: "capture-scope-question",
+            // Generated by finding_confirmation::regression_tests::scope_capture_fixture_is_generated_from_the_decision.
+            text: "Accept leaving finding C2 (medium) out of this PR?",
+            explanation: """
+            Context:
+            The revision proposes leaving review findings out of this PR. Check the finding and evidence before deciding.
+            Confirm: accept the scope disposition: accept the recorded dispositions and allow the PR to proceed.
+            Reject: fix the finding in this PR: resume the revision to fix these findings in this PR.
+            Recommendation:
+            Confirm if the evidence justifies the scope; reject if the finding must be fixed here.
+            Details:
+            - C2 [medium] Missing empty-input coverage (scope_disposition, round 1)
+              Finding: Add a test for the empty-input branch in src/parser.rs.
+              Evidence: The parser changes are handled separately in mono#4200, src/parser.rs:42.
+            """,
+            askedAt: "2026-12-03T12:00:00Z", answerInFlight: false, errorMessage: nil,
+            runSummary: "A scope disposition needs confirmation.",
+            choices: ["Confirm: accept the scope disposition", "Reject: fix the finding in this PR"]
+        )
+        // A split-vs-bypass question as it was asked before the engine named its
+        // options: stored without option names, so it keeps Yes / No.
+        let legacySplit = OperatorQuestionPresentation(
+            questionID: "capture-split-legacy",
+            text: "Split this 75-file change (limit 30) by landing 'Untangle the worker-launch code from the rest of the engine' first, or keep it in one PR?",
+            explanation: """
+            Context:
+            The change touches 75 files and the repository allows 30 per PR.
+            Yes:
+            Land the worker-launch cleanup as its own PR first, then finish the rest on top of it.
+            No:
+            Keep everything in one PR under a one-time file-count exception.
+            Recommendation:
+            I recommend No because the change only makes sense as one unit.
+            """,
+            askedAt: "2026-10-14T12:00:00Z", answerInFlight: false, errorMessage: nil,
+            runSummary: "The change is over the file-count limit."
+        )
+        // The same question with the options the engine now names.
+        let namedSplit = OperatorQuestionPresentation(
+            questionID: "capture-split-named",
+            text: "Split this 75-file change (limit 30) by landing 'Untangle the worker-launch code from the rest of the engine' first, or bypass the limit and keep it in one PR?",
+            explanation: """
+            Context:
+            The change touches 75 files and the repository allows 30 per PR.
+            Split:
+            Land the worker-launch cleanup as its own PR first, then finish the rest on top of it.
+            Bypass limit:
+            Keep everything in one PR under a one-time file-count exception.
+            Recommendation:
+            I recommend Bypass limit because the change only makes sense as one unit.
+            """,
+            askedAt: "2026-10-14T12:00:00Z", answerInFlight: false, errorMessage: nil,
+            runSummary: "The change is over the file-count limit.",
+            optionLabels: AnswerOptionLabels(yes: "Split", no: "Bypass limit")
+        )
+        let view = VStack(alignment: .leading, spacing: 28) {
+            HStack(alignment: .top, spacing: 32) {
+                VStack(alignment: .leading) {
+                    CollapsibleWorkBoardSection(
+                        sectionID: "doing-needs-attention", title: "Needs Attention",
+                        count: 4, defaultExpanded: true, countLabel: "4 decisions waiting"
+                    ) {
+                        WorkBoardCardOperatorQuestion(slice: .init(presentation: question))
+                        WorkBoardCardOperatorQuestion(slice: .init(presentation: choiceQuestion))
+                        WorkBoardCardOperatorQuestion(slice: .init(presentation: legacySplit))
+                        WorkBoardCardOperatorQuestion(slice: .init(presentation: namedSplit))
+                    }
+                }.frame(width: 300)
+                VStack(alignment: .leading) {
+                    Text("Why? — details collapsed initially").font(.headline)
+                    OperatorQuestionDetailPopover(question: question)
+                }
+                VStack(alignment: .leading) {
+                    Text("Why? — details expanded").font(.headline)
+                    OperatorQuestionDetailPopover(question: choiceQuestion, detailsExpanded: true)
+                }
+            }
+            HStack(alignment: .top, spacing: 32) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Before — PR #4253").font(.title2.bold())
+                    WorkBoardCardOperatorQuestion(slice: .init(presentation: scopeExampleQuestion(after: false)))
+                    Text("Technical wording behind Details").font(.headline).padding(.top)
+                    Text(scopeExampleQuestion(after: false).choiceItems[0].detail ?? "")
+                        .font(.callout).foregroundStyle(.secondary)
+                }.frame(width: 460)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("After — PR #4253").font(.title2.bold())
+                    WorkBoardCardOperatorQuestion(slice: .init(presentation: scopeExampleQuestion(after: true)))
+                    Text("Confirmation after").font(.title2.bold()).padding(.top)
+                    WorkBoardCardOperatorQuestion(slice: .init(presentation: confirmationExampleQuestion(after: true)))
+                }.frame(width: 460)
+            }
         }
         .padding(24)
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1040, height: 1150),
+            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 2400),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.title = "Boss [agent capture]"
