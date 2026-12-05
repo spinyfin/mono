@@ -1945,10 +1945,10 @@ fn action_followup_cross_product_from_merged_pr_dispatches_normally() {
     assert_eq!(exec.status, ExecutionStatus::Ready);
 }
 
-/// Follow-up from an item with no PR adds no dependency edge and dispatches
-/// normally (as a chore, independent of the source task's project ordinal).
+/// Follow-up from an item that has no PR yet but is not finished still waits
+/// for it: the origin's work is in flight, so the follow-up must not race it.
 #[test]
-fn action_followup_from_source_without_pr_adds_no_edge_and_dispatches_normally() {
+fn action_followup_from_unfinished_source_without_pr_waits_on_it() {
     let (db, product_id, _project_id, source_task_id) = fixture();
 
     let mut input = followup(&source_task_id, "no-pr source followup");
@@ -1963,6 +1963,37 @@ fn action_followup_from_source_without_pr_adds_no_edge_and_dispatches_normally()
     let followup_id = &actioned.produced_work_item_ids[0];
 
     let created = read_task(&db, followup_id);
+    assert_eq!(created.status, TaskStatus::Blocked);
+    let prereqs = prereqs_of(&db, followup_id);
+    assert_eq!(prereqs.len(), 1);
+    assert_eq!(prereqs[0].prerequisite_id, source_task_id);
+
+    db.reconcile_product_executions(&product_id).unwrap();
+    let exec = db
+        .latest_execution_for_work_item(followup_id)
+        .unwrap()
+        .expect("gated follow-up keeps a waiting execution");
+    assert_eq!(exec.status, ExecutionStatus::WaitingDependency);
+}
+
+/// Follow-up from a finished item that never had a PR adds no dependency edge
+/// and dispatches normally (as a chore, independent of the source's project).
+#[test]
+fn action_followup_from_done_source_without_pr_adds_no_edge_and_dispatches_normally() {
+    let (db, product_id, _project_id, source_task_id) = fixture();
+    set_task_status(&db, &source_task_id, "done");
+
+    let mut input = followup(&source_task_id, "no-pr source followup");
+    input.proposed_work_kind = Some("chore".to_owned());
+    let (a, _g) = db.create_attention(input).unwrap();
+    let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+    let actioned = db
+        .action_attention_group(&g.id, false, &Default::default(), &FailingPrStateChecker)
+        .unwrap();
+    let followup_id = &actioned.produced_work_item_ids[0];
+
+    let created = read_task(&db, followup_id);
     assert_eq!(created.status, TaskStatus::Todo);
     assert!(created.autostart);
     assert!(prereqs_of(&db, followup_id).is_empty());
@@ -1971,8 +2002,18 @@ fn action_followup_from_source_without_pr_adds_no_edge_and_dispatches_normally()
     let exec = db
         .latest_execution_for_work_item(followup_id)
         .unwrap()
-        .expect("follow-up from a source without a PR should dispatch");
+        .expect("follow-up from a finished source without a PR should dispatch");
     assert_eq!(exec.status, ExecutionStatus::Ready);
+}
+
+fn set_task_status(db: &WorkDb, task_id: &str, status: &str) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = ?2 WHERE id = ?1",
+            rusqlite::params![task_id, status],
+        )
+        .unwrap();
 }
 
 /// Cross-product follow-up with an empty proposed description still receives a

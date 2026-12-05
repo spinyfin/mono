@@ -1226,7 +1226,8 @@ struct UnmergedSourcePr {
     prerequisite_task_id: String,
     product_id: String,
     task_name: String,
-    pr_url: String,
+    /// `None` when the source item has no PR yet but is not finished either.
+    pr_url: Option<String>,
     can_block_same_product: bool,
 }
 
@@ -1236,8 +1237,8 @@ struct UnmergedSourcePr {
 /// yet merged.
 ///
 /// Returns `None` when:
-/// - the source item has no `pr_url`,
-/// - the source item is deleted or `done` (merged), or
+/// - the source item is deleted, `done` (merged), or `archived` without a
+///   `pr_url`, or
 /// - the live `pr_checker` confirms `PrOpenState::Merged`.
 ///
 /// An `archived` source still has its `pr_url` probed because archiving does
@@ -1266,7 +1267,20 @@ fn resolve_unmerged_source_pr(
         return Ok(None);
     }
     let Some(pr_url) = pr_owner.pr_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
+        // No PR recorded on the row, but the item is still in flight (not
+        // `done`): its work may be in review under a binding the row does not
+        // carry, so a follow-up must still wait for it to finish. An archived
+        // item with no PR was abandoned, not delivered, and gates nothing.
+        if pr_owner.status == TaskStatus::Archived {
+            return Ok(None);
+        }
+        return Ok(Some(UnmergedSourcePr {
+            can_block_same_product: true,
+            prerequisite_task_id: pr_owner.id,
+            product_id: pr_owner.product_id,
+            task_name: pr_owner.name,
+            pr_url: None,
+        }));
     };
     match pr_checker.check(pr_url) {
         Ok(PrOpenState::Merged) => return Ok(None),
@@ -1286,14 +1300,15 @@ fn resolve_unmerged_source_pr(
         prerequisite_task_id: pr_owner.id,
         product_id: pr_owner.product_id,
         task_name: pr_owner.name,
-        pr_url: pr_url.to_owned(),
+        pr_url: Some(pr_url.to_owned()),
     }))
 }
 
 /// Note appended to a cross-product follow-up's description when its source PR
 /// is unmerged. Cross-product `blocks` edges are rejected, so the follow-up is
 /// created with `autostart = false` and this explicit hold note.
-fn format_cross_product_wait_note(source_task_name: &str, pr_url: &str) -> String {
+fn format_cross_product_wait_note(source_task_name: &str, pr_url: Option<&str>) -> String {
+    let pr_url = pr_url.unwrap_or("its pull request");
     format!(
         "**Wait for source PR:** Autostart is disabled because this follow-up belongs \
          to a different product than its source work item (\"{source_task_name}\") and \
@@ -1423,7 +1438,7 @@ fn action_followup_group(
                 }
             } else {
                 autostart = false;
-                let note = format_cross_product_wait_note(&source_pr.task_name, &source_pr.pr_url);
+                let note = format_cross_product_wait_note(&source_pr.task_name, source_pr.pr_url.as_deref());
                 description = Some(append_description_note(description, &note));
             }
         }

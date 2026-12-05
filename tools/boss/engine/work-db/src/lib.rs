@@ -1037,6 +1037,7 @@ mod question_dedup;
 pub use pr_terminal_watch::{
     ORPHANED_REVISION_PR_CLOSED_UNMERGED_BASIS, ORPHANED_REVISION_PR_MERGED_BASIS, OrphanedRevisionChain, PrClose,
 };
+mod prerequisite_edge_resolution;
 mod prerequisite_link;
 mod prerequisite_question;
 mod products_design;
