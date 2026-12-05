@@ -638,7 +638,7 @@ mod tests {
     fn failing_check_names_skips_non_required_failures() {
         let detail = serde_json::json!([
             {
-                "name": "lint",
+                "name": "Trunk Merge Queue (main)",
                 "state": "failed",
                 "conclusion": "FAILURE",
                 "is_required": false

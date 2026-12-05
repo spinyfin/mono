@@ -2324,3 +2324,125 @@ fn open_remediation_state_batches_repair_stopped_for_every_ci_row() {
         assert!(ids.contains(&row.id));
     }
 }
+
+#[test]
+fn display_checks_preserve_review_and_trunk_without_marking_them_required() {
+    let leaves = vec![
+        serde_json::json!({"name": "Trunk Merge Queue (main)", "conclusion": "FAILURE", "status": "COMPLETED", "isRequired": true}),
+        serde_json::json!({"context": "Owner Approval", "state": "PENDING"}),
+        serde_json::json!({"name": "build", "conclusion": "FAILURE", "status": "COMPLETED", "isRequired": true}),
+    ];
+    let checks = crate::classify::head_checks_from_leaves(
+        &leaves,
+        crate::classify::review_signal_checks_for_owner("linkedin-eng"),
+    );
+    assert_eq!(checks.len(), 3);
+    assert_eq!(
+        checks
+            .iter()
+            .filter(|check| check.is_required)
+            .map(|check| check.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["build"]
+    );
+    let unconfigured = crate::classify::head_checks_from_leaves(&leaves, &[]);
+    assert!(
+        unconfigured
+            .iter()
+            .find(|check| check.name == "Owner Approval")
+            .unwrap()
+            .is_required
+    );
+}
+#[tokio::test]
+async fn full_sweep_cannot_overwrite_newer_click_with_older_failed_snapshot() {
+    let (_dir, db) = open_db_arc();
+    let pr = "https://github.com/example/full-sweep-race/pull/1";
+    let (product_id, chore) = make_chore_in_review(&db, "full-sweep-race", pr);
+    let candidate = PendingMergeCheck {
+        work_item_id: chore.clone(),
+        product_id,
+        pr_url: pr.to_owned(),
+    };
+
+    let mut failed = probe_ci_failing(pr, "old_failed");
+    failed.pr_checks = vec![boss_observation_contracts::PrHeadCheck {
+        name: "ci/test".into(),
+        state: "failed".into(),
+        status_label: "failed".into(),
+        conclusion: Some("FAILURE".into()),
+        target_url: None,
+        is_required: true,
+    }];
+    let mut green = probe_ci_clean(pr, "new_green");
+    green.pr_checks = vec![boss_observation_contracts::PrHeadCheck {
+        name: "ci/test".into(),
+        state: "passed".into(),
+        status_label: "passed".into(),
+        conclusion: None,
+        target_url: None,
+        is_required: true,
+    }];
+
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let old_probe = GatedProbe {
+        result: failed,
+        started: started.clone(),
+        release: release.clone(),
+    };
+    let new_probe = StubProbe::new();
+    new_probe.set_probe(pr, green);
+
+    let db_old = db.clone();
+    let candidate_old = candidate.clone();
+    let publisher_old = RecordingPublisher::default();
+    let old_join = tokio::spawn(async move {
+        crate::merge_queue::TEST_DEQUEUE_EVENTS
+            .scope(std::collections::HashMap::new(), async {
+                let urls = vec![candidate_old.pr_url.clone()];
+                let sequences = crate::pass::allocate_source_observation_sequences(&db_old, &urls);
+                let results = old_probe.probe_batch(&urls).await;
+                crate::sweep::sweep_one(
+                    &db_old,
+                    &results,
+                    &sequences,
+                    (&publisher_old, "full_sweep"),
+                    crate::sweep::SweepHandlers {
+                        cube_client: None,
+                        completion_handler: None,
+                        host: None,
+                        parked_ids: None,
+                    },
+                    &candidate_old,
+                    &mut crate::SweepOutcome::default(),
+                )
+                .await;
+            })
+            .await
+    });
+    started.notified().await;
+
+    let db_new = db.clone();
+    let publisher_new = RecordingPublisher::default();
+    let new_join = tokio::spawn(async move {
+        crate::merge_queue::TEST_DEQUEUE_EVENTS
+            .scope(std::collections::HashMap::new(), async {
+                crate::reconcile_pr_on_demand(&db_new, new_probe.as_ref(), &publisher_new, &candidate).await
+            })
+            .await
+    });
+    new_join.await.unwrap().unwrap();
+    release.notify_one();
+    old_join.await.unwrap();
+
+    let WorkItem::Chore(card) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(card.ci_required_state.as_deref(), Some("success"));
+    let snapshot = db.get_pr_status_snapshot(&chore).unwrap().unwrap();
+    assert_eq!(snapshot.head_sha.as_deref(), Some("new_green"));
+    let detail: serde_json::Value = serde_json::from_str(card.ci_required_detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail[0]["name"], "ci/test");
+    assert_eq!(detail[0]["state"], "passed");
+}

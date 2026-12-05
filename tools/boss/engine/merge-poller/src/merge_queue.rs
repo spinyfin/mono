@@ -835,3 +835,110 @@ pub(crate) async fn renumber_merge_queue(work_db: &WorkDb, publisher: &dyn Execu
 pub(crate) fn has_dequeue_events(events: &HashMap<String, Vec<MergeQueueDequeueEvent>>, url: &str) -> bool {
     events.get(url).is_some_and(|events| !events.is_empty())
 }
+
+/// Reap an active GitHub merge-queue remediation once the PR head advances
+/// beyond the head captured by the ordered dequeue timeline. This is
+/// deliberately independent of the current CI rollup: PR-head checks are a
+/// different surface and are normally green throughout a queue-side failure.
+///
+/// Do not compare the synthetic queue commit to the PR head through Git
+/// ancestry. GitHub's squash-mode queue commit has only the base commit as
+/// its parent, so the compare API reports `diverged` even when that exact PR
+/// head produced the failing merged result.
+///
+/// Returns the still-active merge-queue remediation after the reaper runs
+/// (or `None` when none was active / the reaper retired it), so
+/// [`update_pr_poll_state`] can reuse the row without a second sqlite
+/// connection on the same sweep pass.
+pub(crate) async fn reap_superseded_merge_queue_attempt(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    probe_result: &PrLifecycleProbe,
+) -> Option<CiRemediation> {
+    let active = match work_db.active_ci_remediation_for_work_item(&candidate.work_item_id) {
+        Ok(Some(active)) if active.failure_kind.as_deref() == Some("merge_queue_rebounce") => active,
+        Ok(_) => return None,
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                ?err,
+                "merge poller: failed to inspect active merge-queue remediation",
+            );
+            return None;
+        }
+    };
+    let Some(current_head_sha) = probe_result.head_ref_oid.as_deref() else {
+        ci_watch::record_declined_evaluation(candidate, &active, None, "merge_queue_reaper_missing_current_head");
+        return Some(active);
+    };
+    // Rows created before the queue detector began storing the PR head used
+    // the synthetic commit as both fields. There is no reliable way to
+    // reconstruct the tested PR head from such a squash commit. Fail closed
+    // while a linked revision is still live (do not re-mint mid-fix). A
+    // concluded linked revision is the only safe escape: a never-linked or
+    // unreadable row remains pinned and is retried on the next sweep.
+    if active.before_commit_sha.as_deref() == Some(active.head_sha_at_trigger.as_str()) {
+        if legacy_merge_queue_attempt_may_retire(work_db, &active) {
+            let retired = ci_watch::retire_superseded_merge_queue_attempt(
+                work_db,
+                publisher,
+                candidate,
+                &active,
+                ci_watch::MergeQueueAttemptRetirementReason::LegacyTriggerRevisionConcluded,
+            )
+            .await;
+            return if retired { None } else { Some(active) };
+        }
+        ci_watch::record_declined_evaluation(
+            candidate,
+            &active,
+            Some(current_head_sha),
+            "merge_queue_reaper_legacy_trigger_has_no_pr_head",
+        );
+        return Some(active);
+    }
+    if crate::work::merge_queue_rebounce_pr_head(&active.head_sha_at_trigger) == current_head_sha {
+        ci_watch::record_declined_evaluation(
+            candidate,
+            &active,
+            Some(current_head_sha),
+            "merge_queue_trigger_head_unchanged",
+        );
+        return Some(active);
+    }
+    let retired = ci_watch::retire_superseded_merge_queue_attempt(
+        work_db,
+        publisher,
+        candidate,
+        &active,
+        ci_watch::MergeQueueAttemptRetirementReason::PrHeadAdvanced { current_head_sha },
+    )
+    .await;
+    if retired { None } else { Some(active) }
+}
+
+/// Whether a pre-head-key merge-queue remediation may leave the fail-closed
+/// legacy branch once its linked fix revision concludes. Keeps a missing,
+/// unreadable, or still-live revision fail-closed so a legacy queue failure
+/// cannot be cleared without evidence that its remediation ran.
+fn legacy_merge_queue_attempt_may_retire(work_db: &WorkDb, active: &CiRemediation) -> bool {
+    let Some(revision_id) = active.revision_task_id.as_deref() else {
+        return false;
+    };
+    match work_db.get_work_item(revision_id) {
+        Ok(WorkItem::Task(task) | WorkItem::Chore(task)) => matches!(
+            task.status,
+            crate::work::TaskStatus::InReview | crate::work::TaskStatus::Done | crate::work::TaskStatus::Archived
+        ),
+        Ok(_) => false,
+        Err(err) => {
+            tracing::warn!(
+                revision_task_id = revision_id,
+                ?err,
+                "merge poller: failed to read legacy merge-queue fix revision; retaining attempt",
+            );
+            false
+        }
+    }
+}

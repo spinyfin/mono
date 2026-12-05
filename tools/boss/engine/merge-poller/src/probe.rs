@@ -1385,7 +1385,7 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
     // the partition is a no-op and the rollup is classified normally.
     let owner = owner_from_pr_url(url).unwrap_or("");
     let review_signal_names = review_signal_checks_for_owner(owner);
-    let pr_checks = head_checks_from_leaves(&rollup);
+    let pr_checks = head_checks_from_leaves(&rollup, review_signal_names);
     let (review_signal_leaves, ci_leaves): (Vec<serde_json::Value>, Vec<serde_json::Value>) = rollup
         .into_iter()
         .partition(|leaf| leaf_matches_check_name(leaf, review_signal_names));
