@@ -59,11 +59,19 @@ impl DispatchWait {
     /// short id.
     fn behind(code: &str, blocker: Option<DispatchWaitBlocker>) -> Self {
         let named = blocker.as_ref().and_then(blocker_short_label);
-        let label = match (code, named) {
-            (DISPATCH_WAIT_REASON_PROJECT_ORDER, Some(name)) => {
-                format!("waiting for {name}, an earlier task in its project")
+        let label = match (code, blocker.as_ref()) {
+            (DISPATCH_WAIT_REASON_WAITING_DEPENDENCY, Some(blocker)) => {
+                super::status_reason::waiting_dependency_wait_label(blocker)
+                    .or_else(|| named.as_ref().map(|name| format!("waiting for {name}")))
+                    .unwrap_or_else(|| dispatch_wait_phrase(code))
             }
-            (_, Some(name)) => format!("waiting for {name}"),
+            (DISPATCH_WAIT_REASON_PROJECT_ORDER, _) => match named {
+                Some(name) => format!("waiting for {name}, an earlier task in its project"),
+                None => dispatch_wait_phrase(code),
+            },
+            (_, Some(_)) => named
+                .map(|name| format!("waiting for {name}"))
+                .unwrap_or_else(|| dispatch_wait_phrase(code)),
             (_, None) => dispatch_wait_phrase(code),
         };
         Self {

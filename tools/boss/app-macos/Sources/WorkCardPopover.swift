@@ -326,13 +326,18 @@ struct WorkCardPopoverView: View {
                 ? "Reason unknown — \(waitLabel)"
                 : waitLabel
             metadataRow("Waiting", value: value)
-            if let blocker = runtime.dispatchWaitBlocker,
-               let prURL = blocker.prURL, !prURL.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Waiting on PR")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    PRURLLink(urlString: prURL, font: .body)
+            if let blocker = runtime.dispatchWaitBlocker {
+                if let titleLine = WorkCardWaitingMetadata.blockerTitleLine(blocker) {
+                    metadataRow("Waiting on", value: titleLine)
+                }
+                if let prURL = blocker.prURL, !prURL.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        let suffix = blocker.stateLabel.map { " (\($0))" } ?? ""
+                        Text("Waiting on PR\(suffix)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        PRURLLink(urlString: prURL, font: .body)
+                    }
                 }
             }
         }
@@ -716,6 +721,17 @@ struct WorkDependenciesSection: View {
                 }
             }
         }
+    }
+}
+
+enum WorkCardWaitingMetadata {
+    static func blockerTitleLine(_ blocker: DispatchWaitBlocker) -> String? {
+        let title = blocker.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !title.isEmpty else { return nil }
+        if let state = blocker.stateLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !state.isEmpty {
+            return "\(title) (\(state))"
+        }
+        return title
     }
 }
 

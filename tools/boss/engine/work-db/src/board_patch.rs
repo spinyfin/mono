@@ -134,7 +134,7 @@ pub(super) fn attach_board_derivations(
     // has at least one descendant revision that
     // `TaskStatus::can_still_change_pr`.
     attach_in_progress_revision_flag(&mut tasks, chores);
-    if let Err(err) = super::status_reason::attach(conn, &mut tasks, chores, runtimes) {
+    if let Err(err) = super::status_reason::attach(conn, &mut tasks, chores, runtimes, Some(trace)) {
         tracing::warn!(?err, "{caller}: failed to attach status_reason summaries; ignoring");
     }
     attach_conflict_deferral(conn, &mut tasks, chores, caller);

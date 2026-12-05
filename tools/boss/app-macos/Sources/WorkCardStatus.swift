@@ -216,9 +216,10 @@ struct WorkCardStatus: Equatable, Identifiable {
     }
 
     /// Engine wait codes that explain why an unreviewed or queued PR's AI review
-    /// has not started or finished yet. Rendered directly from the engine's
-    /// `dispatchWaitLabel` so card line, AI review popover, and Merge popover
-    /// carry the same specific reason.
+    /// has not started or finished yet. Must match
+    /// `REVIEW_SURFACE_WAIT_CODES` in `tools/boss/engine/storage-values/src/dispatch_wait.rs`.
+    /// Rendered from the engine's `dispatchWaitLabel` so card line, AI review
+    /// popover, and Merge popover carry the same specific reason.
     private static let reviewWaitReasons: Set<String> = [
         "review_reservation",
         "driver_quota",
@@ -652,20 +653,24 @@ struct WorkCardStatus: Equatable, Identifiable {
         let reasons = context.inReviewRevisions.compactMap(\.blockedReason)
         let actionable = ["human", "review_feedback", "merge_conflict", "ci_failure_exhausted", "deletion_signoff"]
         let needsHuman = reasons.contains { actionable.contains($0) }
-        let waiting: String
-        if blocked && !needsHuman {
-            if reasons.contains("dependency") {
-                waiting = "waiting for dependencies"
-            } else {
-                waiting = "blocked — reason unknown"
-                RevisionPopoverDiagnostics.reportUnknownRevisionBlock(task: task, pr: pr, hasEngineSummary: false)
-            }
+        let summary: String
+        if !blocked {
+            summary = active ? "Revision: queued or running" : "Revision: none in flight"
+        } else if needsHuman {
+            summary = "Revision: needs attention"
+        } else if reasons.contains("dependency") {
+            summary = "Revision: waiting for dependencies"
         } else {
-            waiting = "blocked — reason unknown"
+            RevisionPopoverDiagnostics.reportUnknownRevisionBlock(task: task, pr: pr, hasEngineSummary: false)
+            summary = "Revision: blocked — reason unknown"
         }
-        return Self(id: .revision, tone: blocked ? (needsHuman ? .attention : .pending) : active ? .progress : .neutral,
-                    symbol: "arrow.triangle.2.circlepath",
-                    summary: blocked ? "Revision: " + (needsHuman ? "needs attention" : waiting) : active ? "Revision: queued or running" : "Revision: none in flight",
-                    detail: reasons.joined(separator: "\n"), link: pr)
+        return Self(
+            id: .revision,
+            tone: blocked ? (needsHuman ? .attention : .pending) : active ? .progress : .neutral,
+            symbol: "arrow.triangle.2.circlepath",
+            summary: summary,
+            detail: reasons.joined(separator: "\n"),
+            link: pr
+        )
     }
 }
