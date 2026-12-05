@@ -239,18 +239,22 @@ pub(crate) fn link_confirmed_request_to_intent(conn: &Connection, request_id: &s
     Ok(())
 }
 
-/// The snapshot of the live request: the one the resolving card names, and
-/// only when it was taken for the PR the card is bound to.
+/// The snapshot of the live request: the one the resolving card names, or the
+/// one linked to the active standing merge request, and only when it was taken
+/// for the PR the card is bound to.
 fn confirmed_revision_ids(conn: &Connection, id: &str) -> Result<Option<Vec<String>>> {
     let stored: Option<String> = conn
         .query_row(
             "SELECT c.revision_ids FROM merge_confirmed_revisions c
              INNER JOIN tasks t ON t.id = c.work_item_id AND t.pr_url = c.pr_url
              WHERE c.work_item_id = ?1
-               AND t.merge_queue_state = 'resolving_conflicts'
-               AND CASE WHEN json_valid(t.merge_queue_detail)
-                   THEN json_extract(t.merge_queue_detail, '$.confirmation_request_id') = c.request_id
-                   ELSE 0 END",
+               AND ((t.merge_queue_state = 'resolving_conflicts'
+                     AND CASE WHEN json_valid(t.merge_queue_detail)
+                         THEN json_extract(t.merge_queue_detail, '$.confirmation_request_id') = c.request_id
+                         ELSE 0 END)
+                    OR EXISTS(SELECT 1 FROM merge_intents i
+                              WHERE i.id = c.intent_id AND i.work_item_id = c.work_item_id
+                                AND i.pr_url = c.pr_url AND i.status = 'active'))",
             [id],
             |row| row.get(0),
         )
@@ -369,6 +373,41 @@ pub(crate) fn stop(conn: &Connection, id: &str, reason: &str) -> Result<bool> {
             params![id, DISARM_PENDING],
         )? > 0;
         trace_attempt_stopped(conn, id, reason, disarm_queued)?;
+    }
+    Ok(changed)
+}
+
+/// Hand a completed or cleared conflict resolution back to its standing merge
+/// request while readiness gates (such as AI review or required checks) settle.
+/// Clears `resolving_conflicts` without writing a paused banner and links any
+/// attached revision-confirmation snapshot onto `intent` so re-arming preserves it.
+pub(crate) fn release_to_standing_intent(conn: &Connection, intent: &boss_protocol::MergeIntent) -> Result<bool> {
+    let standing_request: Option<String> = conn
+        .query_row(
+            "SELECT CASE WHEN json_valid(merge_queue_detail)
+                    THEN json_extract(merge_queue_detail, '$.confirmation_request_id') END
+             FROM tasks WHERE id = ?1 AND pr_url = ?2 AND merge_queue_state = 'resolving_conflicts'",
+            params![intent.work_item_id, intent.pr_url],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let changed = conn.execute(
+        "UPDATE tasks SET merge_queue_state = NULL, merge_queue_detail = NULL
+         WHERE id = ?1 AND pr_url = ?2 AND merge_queue_state = 'resolving_conflicts'",
+        params![intent.work_item_id, intent.pr_url],
+    )? > 0;
+    if changed {
+        if let Some(request) = standing_request {
+            link_confirmed_request_to_intent(conn, &request, &intent.id)?;
+        }
+        let disarm_queued = conn.execute(
+            "UPDATE github_merge_intents SET status = ?2 WHERE work_item_id = ?1 AND pr_url = ?3 AND status = 'active'",
+            params![intent.work_item_id, DISARM_PENDING, intent.pr_url],
+        )? > 0;
+        if disarm_queued {
+            trace_attempt_stopped(conn, &intent.work_item_id, "Waiting for readiness", true)?;
+        }
     }
     Ok(changed)
 }
@@ -499,20 +538,50 @@ fn resolving_revision_detail(existing: Option<&str>) -> String {
     detail.to_string()
 }
 
-/// A handed-off repair belongs to this active request even after success.
-/// Failed or abandoned attempts and attempts from earlier requests do not count.
+/// A handed-off repair belongs to this active request only while its conflict
+/// revision is queued or running and the conflict has not cleared.
+/// Succeeded, failed or abandoned attempts, finished or blocked revisions,
+/// and attempts from earlier requests do not count.
 fn has_handed_off_conflict_for_intent(conn: &Connection, task: &Task) -> bool {
     let Some(pr_url) = task.pr_url.as_deref() else {
         return false;
     };
+    let pr_mergeable = task.pr_mergeable_state.as_deref() == Some("mergeable");
+    let conflict_blocked = task.blocked_reason.as_deref() == Some("merge_conflict");
+    let has_github_conflict_eviction = conn
+        .query_row(
+            "SELECT COALESCE(github_dequeue_reason = 'merge_conflict', 0)
+             FROM tasks WHERE id = ?1 AND (github_dequeue_pr_url IS NULL OR github_dequeue_pr_url = ?2)",
+            params![task.id, pr_url],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(false);
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM conflict_resolutions a
          JOIN merge_intents i ON i.work_item_id = a.work_item_id AND i.pr_url = a.pr_url AND i.status = 'active'
+         JOIN tasks rt ON rt.id = a.revision_task_id
          WHERE a.work_item_id = ?1 AND a.pr_url = ?2
            AND a.revision_task_id IS NOT NULL AND a.revision_task_id != ''
-           AND a.status IN ('pending', 'running', 'succeeded')
+           AND a.status IN ('pending', 'running')
+           AND rt.deleted_at IS NULL AND rt.status IN ('todo', 'active')
+           AND (?3 = 0
+                OR ?4 != 0
+                OR a.event_source = 'trunk_queue_eviction'
+                OR EXISTS(SELECT 1 FROM trunk_merge_intents ti
+                          WHERE ti.work_item_id = a.work_item_id AND ti.pr_url = a.pr_url
+                            AND ti.status = 'active'
+                            AND ti.last_trunk_state = 'boss:superseded_by_conflict')
+                OR i.last_dequeue_reason = 'merge_conflict')
            AND CAST(a.created_at AS INTEGER) >= CAST(i.created_at AS INTEGER))",
-        params![task.id, pr_url],
+        params![
+            task.id,
+            pr_url,
+            i32::from(pr_mergeable && !conflict_blocked),
+            i32::from(has_github_conflict_eviction),
+        ],
         |row| row.get(0),
     )
     .unwrap_or_else(|err| {
@@ -523,10 +592,12 @@ fn has_handed_off_conflict_for_intent(conn: &Connection, task: &Task) -> bool {
 
 /// Keep resolver bookkeeping blocked internally while reporting the ongoing
 /// merge to board clients. Only this engine-owned request — or a live merge
-/// intent whose conflict-resolution attempt handed off to a revision — can
-/// present as Merging; human moves and other blocking reasons remain
-/// authoritative. The intent, not the revision's progress, decides how long
-/// the card stays: it leaves only when the intent ends or the attempt fails.
+/// intent whose conflict-resolution attempt has a queued or running revision
+/// on an unresolved conflict — can present as Merging; human moves and other
+/// blocking reasons remain authoritative. Once the conflict clears or the
+/// conflict revision comes to rest, the card leaves `resolving_conflicts` so
+/// the real readiness gate (such as AI review or required checks) is shown
+/// while the standing merge request remains active.
 pub(crate) fn project(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]) {
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         // A stopped-merge explanation only describes a card under review. A
@@ -2089,17 +2160,120 @@ mod tests {
         );
         for status in ["in_review", "done", "archived"] {
             set_revision_status(&db, &revision, status);
-            assert_merging(&db, &product, &id, true, &format!("retired attempt, revision {status}"));
+            assert_merging(
+                &db,
+                &product,
+                &id,
+                false,
+                &format!("retired attempt, revision {status}"),
+            );
+            let task = card(&db, &product, &id);
+            assert_eq!(task.merge_queue_state, None);
+            assert_eq!(task.merge_queue_detail, None);
+            assert_eq!(task.merge_blocking_state, None);
+            assert!(task.merge_intent.as_ref().is_some_and(|i| i.is_active()));
             let (WorkItem::Task(readiness) | WorkItem::Chore(readiness)) =
                 db.get_work_item_for_merge_readiness(&id).unwrap()
             else {
                 panic!("expected task")
             };
-            assert_eq!(readiness.merge_queue_state.as_deref(), Some(RESOLVING_MERGE_CONFLICT));
+            assert_eq!(readiness.merge_queue_state, None);
         }
 
         end_intent(&db, &intent.id);
         assert_merging(&db, &product, &id, false, "intent ended");
+    }
+
+    #[test]
+    fn conflict_cleared_then_head_advances_with_stale_review_leaves_resolving_conflicts() {
+        let (db, product, id, attempt) = fixture(true);
+        let intent = db.record_merge_intent(&id, PR, Some("d05ef9b000000")).unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE merge_intents SET created_at = '0' WHERE id = ?1", [&intent.id])
+            .unwrap();
+        let revision = hand_off_to_revision(&db, &id, &attempt);
+        assert_merging(&db, &product, &id, true, "while conflict revision is queued");
+
+        // Earlier head had a clean AI review.
+        let review_exec = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&id)
+                    .kind(boss_protocol::ExecutionKind::PrReview)
+                    .status(crate::ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                [&review_exec.id],
+            )
+            .unwrap();
+            WorkDb::insert_review_verdict_in_tx(
+                &conn,
+                &review_exec.id,
+                &id,
+                &crate::ReviewVerdictInput {
+                    head_sha: Some("fe5836f000000".to_owned()),
+                    findings_count: 0,
+                    revision_warranted: false,
+                    gate_outcome: crate::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+                },
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET last_reviewed_sha = 'fe5836f000000' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        }
+
+        // Conflict clears automatically and head advances to 0873dc471; review
+        // admission is deferred (review pool full).
+        db.clear_resolved_pr_signal(&id, PR, false).unwrap();
+        db.create_attention_item(boss_protocol::CreateAttentionItemInput {
+            work_item_id: Some(id.clone()),
+            kind: "pr_review_admission_deferred".to_owned(),
+            title: "Review deferred".to_owned(),
+            body_markdown: "Waiting for review pool slot.".to_owned(),
+            execution_id: None,
+            status: None,
+            resolved_at: None,
+        })
+        .unwrap();
+        db.update_task_pr_poll_state_with_raw_ci(
+            &id,
+            crate::PrPollStateInput {
+                caller: "test",
+                ci_required_state: "success",
+                review_required_state: "unknown",
+                ci_required_detail: None,
+                review_required_detail: None,
+                merge_queue_state: None,
+                merge_queue_detail: None,
+                preserve_merge_queue_state: false,
+                pr_mergeable_state: "mergeable",
+                pr_merge_state_status: Some("CLEAN"),
+                pr_head_sha: Some("0873dc4710000"),
+                pr_updated_at: None,
+            },
+            Some("success"),
+        )
+        .unwrap();
+        set_revision_status(&db, &revision, "archived");
+
+        assert_merging(&db, &product, &id, false, "conflict cleared and head advanced");
+        let task = card(&db, &product, &id);
+        assert_eq!(task.merge_queue_state, None);
+        assert_eq!(task.merge_queue_detail, None);
+        assert_eq!(task.merge_blocking_state, None);
+        assert_eq!(task.ai_review_state.as_deref(), Some("not_reviewed"));
+        assert_eq!(task.last_reviewed_sha.as_deref(), Some("fe5836f000000"));
+        assert_eq!(task.review_section, Some(ReviewSection::Pending));
+        assert!(task.merge_intent.as_ref().is_some_and(|i| i.is_active()));
     }
 
     #[test]

@@ -436,6 +436,7 @@ fn end_by_id_at(
     )? > 0;
     if ended && let Some((work_item_id, pr_url)) = identity {
         crate::merge_blocking::clear_github_queue_departure(conn, &work_item_id, &pr_url)?;
+        crate::merge_conflict_merging::forget_confirmed_for_intent(conn, intent_id)?;
     }
     Ok(ended)
 }
@@ -1007,10 +1008,14 @@ impl WorkDb {
         }
         let confirmation: Option<String> = tx
             .query_row(
-                "SELECT json_extract(merge_queue_detail, '$.confirmation_request_id')
-                 FROM tasks WHERE id = ?1 AND pr_url = ?2
-                   AND merge_queue_state = 'resolving_conflicts' AND json_valid(merge_queue_detail)",
-                params![intent.work_item_id, intent.pr_url],
+                "SELECT COALESCE(
+                    (SELECT json_extract(merge_queue_detail, '$.confirmation_request_id')
+                     FROM tasks WHERE id = ?1 AND pr_url = ?2
+                       AND merge_queue_state = 'resolving_conflicts' AND json_valid(merge_queue_detail)),
+                    (SELECT request_id FROM merge_confirmed_revisions
+                     WHERE intent_id = ?3 AND work_item_id = ?1 AND pr_url = ?2 LIMIT 1)
+                 )",
+                params![intent.work_item_id, intent.pr_url, intent.id],
                 |row| row.get(0),
             )
             .optional()?
