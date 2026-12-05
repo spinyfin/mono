@@ -163,6 +163,10 @@ struct GatekeeperDigestPopover: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
+                if let caption = summary24h.truncationCaption {
+                    Text(caption).font(.caption).foregroundStyle(.secondary)
+                }
+
                 GatekeeperFilterPillBar(
                     selection: $selectedFilter,
                     summary: summary24h

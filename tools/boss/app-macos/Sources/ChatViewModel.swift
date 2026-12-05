@@ -770,6 +770,13 @@ final class ChatViewModel: ObservableObject {
     @Published var gatekeeperDigestError: String? = nil
     @Published var gatekeeperEventLoadingIDs: Set<String> = []
     @Published var gatekeeperEventErrorsByID: [String: String] = [:]
+    @Published var gatekeeperWindowDigest: GatekeeperDigest = .empty
+    @Published var gatekeeperWindowError: String?
+    @Published var gatekeeperWindowRequestID: String?
+    var gatekeeperWindowProductID: String?
+    var gatekeeperWindowRequests: Set<String> = []
+    var gatekeeperDigestPollTask: Task<Void, Never>?
+    var gatekeeperDigestBurstStart: ContinuousClock.Instant?
     var gatekeeperDigestHasLoaded: Bool = false
     var isGatekeeperDigestWindowVisible: Bool = false
     var gatekeeperDigestPendingRequestID: String? = nil

@@ -149,6 +149,85 @@ final class GatekeeperDigestTests: XCTestCase {
         XCTAssertFalse(GatekeeperDigestChrome.isVisible(summary24h: summary24h, isUnhealthy: false))
     }
 
+    func testTruncatedWindowLabelsCountsAsPartial() {
+        let epoch = Int(referenceNow.timeIntervalSince1970)
+        let events = (0..<100).map {
+            makeDetail(id: "recent_\($0)", createdAt: epoch - $0 * 60, disposition: .answered)
+        }
+        for window in GatekeeperTimeWindow.allCases {
+            let summary = GatekeeperDigestSummary.compute(from: events, window: window, now: referenceNow)
+            XCTAssertTrue(summary.isTruncated)
+            XCTAssertEqual(summary.headline, "Recent activity (\(window.label)): 100 questions shown")
+            XCTAssertEqual(summary.truncationCaption, "Showing the most recent 100 events; older activity in this period is not included. Counts describe the events shown.")
+        }
+        XCTAssertNil(GatekeeperDigestSummary.compute(from: Array(events.prefix(99)), window: .days30, now: referenceNow).truncationCaption)
+        let spanningWindow = events + [makeDetail(id: "old", createdAt: epoch - 31 * 86400, disposition: .answered)]
+        XCTAssertFalse(GatekeeperDigestSummary.compute(from: spanningWindow, window: .days30, now: referenceNow, limit: 101).isTruncated)
+    }
+
+    func testProductWindowRequestPreservesGlobalDigestAndDropsOldProductReply() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-gk-product-\(UUID().uuidString).sock")
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        var sent: [[String: Any]] = []
+        model.outboundRecorder = { sent.append($0) }
+        model.gatekeeperDigest = GatekeeperDigest(events: [], notes: "global")
+        model.refreshGatekeeperWindow(productID: "prod_a")
+        let first = try XCTUnwrap(model.gatekeeperWindowRequestID)
+        XCTAssertEqual(sent.last?["product_id"] as? String, "prod_a")
+        XCTAssertEqual(sent.last?["limit"] as? Int, 100)
+        model.refreshGatekeeperWindow(productID: "prod_b")
+        let second = try XCTUnwrap(model.gatekeeperWindowRequestID)
+        model.applyGatekeeperDigest(GatekeeperDigest(events: [], notes: "product b"), requestId: second)
+        model.applyGatekeeperDigest(GatekeeperDigest(events: [], notes: "product a"), requestId: first)
+        XCTAssertEqual(model.gatekeeperWindowDigest.notes, "product b")
+        XCTAssertEqual(model.gatekeeperDigest.notes, "global")
+        model.refreshGatekeeperWindow(productID: nil)
+        XCTAssertNil(model.gatekeeperWindowRequestID)
+    }
+
+    func testPollRefreshesAcrossProductsWithoutInvalidationAndStopsOnDisconnect() async {
+        let model = ChatViewModel(socketPath: "/tmp/boss-gk-poll-\(UUID().uuidString).sock")
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        let clock = ManualRefetchClock(driving: model)
+        var sent: [[String: Any]] = []
+        model.outboundRecorder = { sent.append($0) }
+        model.applyEventForTest(.connected)
+        model.applyGatekeeperDigest(.empty, requestId: model.gatekeeperDigestPendingRequestID)
+        sent.removeAll()
+        await clock.advance(by: .seconds(45))
+        let reads = sent.filter { $0["type"] as? String == "get_gatekeeper_digest" }
+        XCTAssertEqual(reads.count, 1)
+        XCTAssertNil(reads.first?["product_id"])
+        model.handleGatekeeperDigestDisconnected()
+        sent.removeAll()
+        await clock.advance(by: .seconds(90))
+        XCTAssertTrue(sent.filter { $0["type"] as? String == "get_gatekeeper_digest" }.isEmpty)
+    }
+
+    func testDigestBurstFiresByMaxWaitAndIgnoresUnrelatedStructuralChanges() async {
+        let model = ChatViewModel(socketPath: "/tmp/boss-gk-cap-\(UUID().uuidString).sock")
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        model.gatekeeperDigestHasLoaded = true
+        model.refetchCoalescingPolicy = .init(window: .seconds(1), maxWait: .seconds(2))
+        let clock = ManualRefetchClock(driving: model)
+        var sent: [[String: Any]] = []
+        model.outboundRecorder = { sent.append($0) }
+        model.applyEventForTest(.workInvalidated(topic: "work.product.prod_a", productId: "prod_a", itemIds: [], invalidationClass: .structural, reason: "task_updated"))
+        XCTAssertNil(model.pendingGatekeeperDigestRefetchTask)
+        model.scheduleGatekeeperDigestRefresh()
+        for _ in 0..<3 {
+            await clock.advance(by: .milliseconds(600))
+            model.scheduleGatekeeperDigestRefresh()
+        }
+        XCTAssertTrue(sent.filter { $0["type"] as? String == "get_gatekeeper_digest" }.isEmpty)
+        await clock.advance(by: .milliseconds(200))
+        XCTAssertEqual(sent.filter { $0["type"] as? String == "get_gatekeeper_digest" }.count, 1)
+        XCTAssertNil(model.gatekeeperDigestBurstStart)
+    }
+
     // MARK: - Before / after payload parsing and action chips
 
     func testBeforeAfterParsingCoversAllTriggerAndActionShapes() {

@@ -39,18 +39,47 @@ extension ChatViewModel {
             || !gatekeeperDigest.events.isEmpty
     }
 
+    /// Keep product-filtered window reads separate from the toolbar snapshot.
+    func refreshGatekeeperWindow(productID: String?) {
+        if gatekeeperWindowProductID != productID {
+            gatekeeperWindowDigest = .empty
+        }
+        gatekeeperWindowProductID = productID
+        gatekeeperWindowRequestID = nil
+        gatekeeperWindowError = nil
+        guard let productID, isConnected else { return }
+        guard let id = engine.sendGetGatekeeperDigest(productId: productID, limit: Self.gatekeeperDigestDefaultLimit) else { return }
+        gatekeeperWindowRequests.insert(id)
+        gatekeeperWindowRequestID = id
+    }
+
+    func startGatekeeperDigestPolling() {
+        gatekeeperDigestPollTask?.cancel()
+        let clock = refetchClock
+        gatekeeperDigestPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await clock.sleep(.seconds(45)) } catch { return }
+                guard let self, !Task.isCancelled, self.isConnected else { return }
+                if self.gatekeeperDigestPendingRequestID == nil {
+                    self.refreshGatekeeperDigest()
+                }
+            }
+        }
+    }
+
     /// Fetch the latest gatekeeper digest from the engine.
-    /// `productId == nil` reads across all products (needed so the toolbar
-    /// button reflects the whole workspace and the full window's product
-    /// picker can filter locally or re-fetch).
+    /// Always reads across all products for the toolbar snapshot.
     func refreshGatekeeperDigest(
-        productId: String? = nil,
         limit: Int = ChatViewModel.gatekeeperDigestDefaultLimit
     ) {
         guard isConnected else { return }
         pendingGatekeeperDigestRefetchTask?.cancel()
         pendingGatekeeperDigestRefetchTask = nil
-        guard let requestId = engine.sendGetGatekeeperDigest(productId: productId, limit: limit) else {
+        gatekeeperDigestBurstStart = nil
+        if isGatekeeperDigestWindowVisible, let productID = gatekeeperWindowProductID {
+            refreshGatekeeperWindow(productID: productID)
+        }
+        guard let requestId = engine.sendGetGatekeeperDigest(productId: nil, limit: limit) else {
             return
         }
         gatekeeperDigestRequestGeneration &+= 1
@@ -66,7 +95,11 @@ extension ChatViewModel {
     func scheduleGatekeeperDigestRefresh() {
         guard isConnected else { return }
         let clock = refetchClock
-        let delay = refetchCoalescingPolicy.window
+        let now = clock.now()
+        let first = gatekeeperDigestBurstStart ?? now
+        gatekeeperDigestBurstStart = first
+        let remaining = max(Duration.zero, refetchCoalescingPolicy.maxWait - first.duration(to: now))
+        let delay = min(refetchCoalescingPolicy.window, remaining)
         pendingGatekeeperDigestRefetchTask?.cancel()
         pendingGatekeeperDigestRefetchTask = Task { @MainActor [weak self] in
             try? await clock.sleep(delay)
@@ -96,6 +129,16 @@ extension ChatViewModel {
     /// Apply a `gatekeeper_digest` reply. Drops stale replies that lost a race
     /// to a newer request generation (or were already superseded and pruned).
     func applyGatekeeperDigest(_ digest: GatekeeperDigest, requestId: String?) {
+        if let requestId, gatekeeperWindowRequests.remove(requestId) != nil {
+            guard requestId == gatekeeperWindowRequestID else { return }
+            gatekeeperWindowRequestID = nil
+            gatekeeperWindowError = nil
+            gatekeeperWindowDigest = digest
+            for detail in digest.events {
+                gatekeeperEventDetailsByID[detail.event.id] = detail
+            }
+            return
+        }
         if let requestId {
             guard let generation = gatekeeperDigestPendingGenerationByRequestID.removeValue(forKey: requestId) else {
                 if gatekeeperDigestPendingRequestID == requestId {
@@ -153,6 +196,13 @@ extension ChatViewModel {
     /// do not surface it on the generic `workErrorMessage` banner.
     @discardableResult
     func settleGatekeeperRequestError(message: String, requestId: String?, eventId: String? = nil) -> Bool {
+        if let requestId, gatekeeperWindowRequests.remove(requestId) != nil {
+            if requestId == gatekeeperWindowRequestID {
+                gatekeeperWindowRequestID = nil
+                gatekeeperWindowError = message
+            }
+            return true
+        }
         if let requestId, gatekeeperDigestPendingGenerationByRequestID.removeValue(forKey: requestId) != nil {
             if gatekeeperDigestPendingRequestID == requestId {
                 gatekeeperDigestPendingRequestID = nil
@@ -176,6 +226,11 @@ extension ChatViewModel {
     /// Clear in-flight state on socket disconnect while keeping the last known
     /// digest snapshot until reconnect replaces it.
     func handleGatekeeperDigestDisconnected() {
+        gatekeeperDigestPollTask?.cancel()
+        gatekeeperDigestPollTask = nil
+        gatekeeperDigestBurstStart = nil
+        gatekeeperWindowRequests.removeAll()
+        gatekeeperWindowRequestID = nil
         pendingGatekeeperDigestRefetchTask?.cancel()
         pendingGatekeeperDigestRefetchTask = nil
         gatekeeperDigestPendingRequestID = nil
@@ -186,7 +241,7 @@ extension ChatViewModel {
     }
 
     var hasInFlightGatekeeperRequest: Bool {
-        gatekeeperDigestPendingRequestID != nil || !gatekeeperEventPendingByRequestID.isEmpty
+        gatekeeperWindowRequestID != nil || gatekeeperDigestPendingRequestID != nil || !gatekeeperEventPendingByRequestID.isEmpty
     }
 
     /// Display label for a work item referenced in a digest row or action

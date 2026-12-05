@@ -73,58 +73,13 @@ enum BossGatekeeperDigestCapture {
                     )
                     .environmentObject(model)
                 )
-            case .popover:
-                rect = NSRect(x: 0, y: 0, width: 520, height: 560)
-                rootView = AnyView(
-                    VStack(alignment: .trailing, spacing: 14) {
-                        HStack {
-                            Text("Toolbar button (healthy)")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            GatekeeperDigestToolbarButton(model: model, now: now)
-                                .padding(8)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
-                        }
-                        GatekeeperDigestPopover(
-                            model: model,
-                            now: now,
-                            onOpenFullDigest: {},
-                            onRevealWorkItem: { _, _ in }
-                        )
-                        .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .windowBackgroundColor)))
-                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
-                    }
-                    .padding(20)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .background(Color(nsColor: .underPageBackgroundColor))
-                )
-            case .degraded:
-                rect = NSRect(x: 0, y: 0, width: 520, height: 580)
-                rootView = AnyView(
-                    VStack(alignment: .trailing, spacing: 14) {
-                        HStack {
-                            Text("Toolbar button (degraded passthrough)")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            GatekeeperDigestToolbarButton(model: model, now: now)
-                                .padding(8)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
-                        }
-                        GatekeeperDigestPopover(
-                            model: model,
-                            now: now,
-                            onOpenFullDigest: {},
-                            onRevealWorkItem: { _, _ in }
-                        )
-                        .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .windowBackgroundColor)))
-                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
-                    }
-                    .padding(20)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .background(Color(nsColor: .underPageBackgroundColor))
-                )
+            case .popover, .degraded:
+                rect = NSRect(x: 0, y: 0, width: 520, height: captureScene == .degraded ? 580 : 560)
+                rootView = AnyView(popoverScene(
+                    caption: captureScene == .degraded ? "Toolbar button (degraded passthrough)" : "Toolbar button (healthy)",
+                    model: model,
+                    now: now
+                ))
             }
 
             let captureWindow = NSWindow(
@@ -150,6 +105,31 @@ enum BossGatekeeperDigestCapture {
                 }
             }
         }
+    }
+
+    private static func popoverScene(caption: String, model: ChatViewModel, now: Date) -> some View {
+        VStack(alignment: .trailing, spacing: 14) {
+            HStack {
+                Text(caption)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                GatekeeperDigestToolbarButton(model: model, now: now)
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+            }
+            GatekeeperDigestPopover(
+                model: model,
+                now: now,
+                onOpenFullDigest: {},
+                onRevealWorkItem: { _, _ in }
+            )
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .windowBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color(nsColor: .underPageBackgroundColor))
     }
 
     static func makeFixtureModel(scene: Scene, now: Date) -> ChatViewModel {

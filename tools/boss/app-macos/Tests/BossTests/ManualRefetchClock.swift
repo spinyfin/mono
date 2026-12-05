@@ -45,6 +45,7 @@ final class ManualRefetchClock: @unchecked Sendable {
             guard let model else { return 0 }
             return model.pendingWorkTreeRefetchTasks.count
                 + (model.pendingResyncRefetchTask == nil ? 0 : 1)
+                + (model.gatekeeperDigestPollTask == nil ? 0 : 1)
                 + (model.pendingGatekeeperDigestRefetchTask == nil ? 0 : 1)
         })
         model.refetchClock = refetchClock

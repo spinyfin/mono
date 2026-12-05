@@ -414,6 +414,12 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
     let inFlight: Int
     let superseded: Int
 
+    var isTruncated: Bool = false
+
+    var truncationCaption: String? {
+        isTruncated ? "Showing the most recent 100 events; older activity in this period is not included. Counts describe the events shown." : nil
+    }
+
     var answeredBucketCount: Int { answered + reBriefed }
 
     func count(for filter: GatekeeperDigestFilter) -> Int {
@@ -429,6 +435,7 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
     /// Headline string rendered at the top of the popover and window, e.g.:
     /// `"12 questions (24h): 9 answered, 2 pushed back, 1 forwarded"`.
     var headline: String {
+        if isTruncated { return "Recent activity (\(window.label)): \(total) questions shown" }
         let noun = total == 1 ? "question" : "questions"
         var parts: [String] = []
         if answeredBucketCount > 0 { parts.append("\(answeredBucketCount) answered") }
@@ -447,7 +454,8 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
         from details: [GatekeeperEventDetail],
         window: GatekeeperTimeWindow,
         productID: String? = nil,
-        now: Date
+        now: Date,
+        limit: Int = 100
     ) -> GatekeeperDigestSummary {
         var total = 0
         var answered = 0
@@ -491,7 +499,8 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
             forwarded: forwarded,
             bypassed: bypassed,
             inFlight: inFlight,
-            superseded: superseded
+            superseded: superseded,
+            isTruncated: details.count == limit && (details.compactMap { $0.event.createdDate }.min().map { $0 > now.addingTimeInterval(-window.durationSeconds) } ?? true)
         )
     }
 }

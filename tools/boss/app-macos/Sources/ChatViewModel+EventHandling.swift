@@ -46,6 +46,7 @@ extension ChatViewModel {
             criticalPriorityRequests.removeAll { $0.id == id }
         case .connected:
             handleConnected()
+            startGatekeeperDigestPolling()
             if gatekeeperDigestPendingRequestID == nil {
                 refreshGatekeeperDigest()
             }
@@ -157,7 +158,7 @@ extension ChatViewModel {
                 engine.sendListProducts()
             }
             if (reason?.hasPrefix("gatekeeper") == true)
-                || (invalidationClass == .structural && (isGatekeeperDigestWindowVisible || gatekeeperDigestHasLoaded)) {
+                || (invalidationClass == .structural && (isGatekeeperDigestWindowVisible || gatekeeperDigest.events.contains { $0.event.state.isActive })) {
                 scheduleGatekeeperDigestRefresh()
             }
             // Nothing is fetched here: the push joins its product's pending

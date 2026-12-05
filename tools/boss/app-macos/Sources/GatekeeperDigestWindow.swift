@@ -52,9 +52,22 @@ struct GatekeeperDigestWindow: View {
         return list.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
+    private var digest: GatekeeperDigest {
+        selectedProductID == nil ? model.gatekeeperDigest : model.gatekeeperWindowDigest
+    }
+
+    private var isLoading: Bool {
+        selectedProductID == nil ? model.isGatekeeperDigestLoading : model.gatekeeperWindowRequestID != nil
+    }
+
+    private func refresh() {
+        model.refreshGatekeeperWindow(productID: selectedProductID)
+        if selectedProductID == nil { model.refreshGatekeeperDigest() }
+    }
+
     private var summary: GatekeeperDigestSummary {
         GatekeeperDigestSummary.compute(
-            from: model.gatekeeperDigest.events,
+            from: digest.events,
             window: selectedWindow,
             productID: selectedProductID,
             now: currentDate
@@ -63,7 +76,7 @@ struct GatekeeperDigestWindow: View {
 
     private var filteredDetails: [GatekeeperEventDetail] {
         GatekeeperDigestChrome.filteredEvents(
-            from: model.gatekeeperDigest.events,
+            from: digest.events,
             window: selectedWindow,
             productID: selectedProductID,
             filter: selectedFilter,
@@ -89,11 +102,15 @@ struct GatekeeperDigestWindow: View {
         .onAppear {
             isOpen = true
             model.isGatekeeperDigestWindowVisible = true
-            if !skipLifecycleFetch && model.isConnected {
-                model.refreshGatekeeperDigest()
+            if !skipLifecycleFetch {
+                refresh()
             }
         }
+        .onChange(of: selectedProductID) { _, _ in
+            if !skipLifecycleFetch { refresh() }
+        }
         .onDisappear {
+            model.refreshGatekeeperWindow(productID: nil)
             isOpen = false
             model.isGatekeeperDigestWindowVisible = false
         }
@@ -134,9 +151,9 @@ struct GatekeeperDigestWindow: View {
                 .frame(minWidth: 140, maxWidth: 220)
 
                 Button {
-                    model.refreshGatekeeperDigest()
+                    refresh()
                 } label: {
-                    if model.isGatekeeperDigestLoading {
+                    if isLoading {
                         ProgressView()
                             .controlSize(.small)
                     } else {
@@ -144,7 +161,7 @@ struct GatekeeperDigestWindow: View {
                             .labelStyle(.iconOnly)
                     }
                 }
-                .disabled(!model.isConnected || model.isGatekeeperDigestLoading)
+                .disabled(!model.isConnected || isLoading)
                 .help("Refresh gatekeeper digest")
             }
 
@@ -156,7 +173,7 @@ struct GatekeeperDigestWindow: View {
                 )
             }
 
-            if let error = model.gatekeeperDigestError {
+            if let error = selectedProductID == nil ? model.gatekeeperDigestError : model.gatekeeperWindowError {
                 HStack(spacing: 8) {
                     Label(error, systemImage: "exclamationmark.triangle")
                         .font(.caption)
@@ -164,11 +181,15 @@ struct GatekeeperDigestWindow: View {
                     Spacer(minLength: 0)
                     if model.isConnected {
                         Button("Retry") {
-                            model.refreshGatekeeperDigest()
+                            refresh()
                         }
                         .controlSize(.small)
                     }
                 }
+            }
+
+            if let caption = summary.truncationCaption {
+                Text(caption).font(.caption).foregroundStyle(.secondary)
             }
 
             GatekeeperFilterPillBar(selection: $selectedFilter, summary: summary)
@@ -179,7 +200,7 @@ struct GatekeeperDigestWindow: View {
 
     @ViewBuilder
     private var content: some View {
-        if model.isGatekeeperDigestLoading && model.gatekeeperDigest.events.isEmpty {
+        if isLoading && digest.events.isEmpty {
             VStack(spacing: 10) {
                 ProgressView()
                 Text("Loading gatekeeper activity…")
@@ -192,7 +213,7 @@ struct GatekeeperDigestWindow: View {
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    if !model.gatekeeperDigest.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if !digest.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         notesCard
                     }
                     ForEach(filteredDetails) { detail in
@@ -232,7 +253,7 @@ struct GatekeeperDigestWindow: View {
 
     private var notesCard: some View {
         DisclosureGroup(isExpanded: $notesExpanded) {
-            Text(model.gatekeeperDigest.notes)
+            Text(digest.notes)
                 .font(.callout)
                 .foregroundStyle(.primary)
                 .textSelection(.enabled)
