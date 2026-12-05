@@ -1424,14 +1424,18 @@ pub struct Task {
 
     /// Engine-derived block state for this work item itself when its status is
     /// `blocked` (covers standalone revisions, chores, project tasks, etc.).
-    /// `None` when the work item is not blocked.
+    /// `None` when the work item is not blocked. Boxed so the card stays small:
+    /// `Task` is held by value throughout the engine, and an inline
+    /// [`WorkItemBlockState`] (summary, details, and prerequisite list) is
+    /// copied on every clone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub block_state: Option<WorkItemBlockState>,
+    pub block_state: Option<Box<WorkItemBlockState>>,
 
     /// Engine-derived block state for a card's blocked in-progress revisions.
-    /// `None` when the card has no blocked in-progress revisions.
+    /// `None` when the card has no blocked in-progress revisions. Boxed for the
+    /// same reason as [`Self::block_state`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision_block_state: Option<WorkItemBlockState>,
+    pub revision_block_state: Option<Box<WorkItemBlockState>>,
 
     /// Resolved doc-link state for this work item, derived from the
     /// task's own `doc_*` columns. Independent of `kind`: any work item

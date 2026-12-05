@@ -48,39 +48,74 @@ struct ProjectPrereqSnapshot {
 /// Attach `blocked_prerequisites` to every blocked or dependency-gated card,
 /// `block_state` to every blocked card itself, and `revision_block_state` to
 /// every chain root whose in-progress revisions are all blocked.
+///
+/// In-slice cards are formatted from `&Task`. Cloning every card into a
+/// snapshot map overflowed Linux CI's test-thread stack once block-state
+/// fields landed on `Task`.
 pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task], caller: &str) {
-    let mut snapshots: HashMap<String, Option<PrereqSnapshot>> = HashMap::with_capacity(tasks.len() + chores.len());
-    for item in tasks.iter().chain(chores.iter()) {
-        snapshots.insert(item.id.clone(), Some(PrereqSnapshot::Task(Box::new(item.clone()))));
+    struct Pending {
+        id: String,
+        product_id: String,
+        prereq_ids: Vec<String>,
     }
 
-    for item in tasks.iter_mut().chain(chores.iter_mut()) {
+    let in_slice: HashSet<String> = tasks.iter().chain(chores.iter()).map(|item| item.id.clone()).collect();
+    let mut pending = Vec::new();
+    for item in tasks.iter().chain(chores.iter()) {
         if item.status != TaskStatus::Blocked && item.blocked_reason.as_deref() != Some("dependency") {
             continue;
         }
-        let prereq_ids = match crate::work_dependencies::gating_prereqs_for(conn, &item.id) {
-            Ok(ids) => ids,
+        match crate::work_dependencies::gating_prereqs_for(conn, &item.id) {
+            Ok(prereq_ids) => pending.push(Pending {
+                id: item.id.clone(),
+                product_id: item.product_id.clone(),
+                prereq_ids,
+            }),
             Err(err) => {
                 tracing::warn!(?err, task_id = %item.id, "{caller}: failed to load gating prereqs; ignoring");
+            }
+        }
+    }
+
+    let mut extra: HashMap<String, Option<PrereqSnapshot>> = HashMap::new();
+    for item in &pending {
+        for prereq_id in &item.prereq_ids {
+            if in_slice.contains(prereq_id) || extra.contains_key(prereq_id) {
                 continue;
             }
-        };
-        let mut formatted = Vec::with_capacity(prereq_ids.len());
-        for prereq_id in prereq_ids {
-            if !snapshots.contains_key(&prereq_id) {
-                let loaded = match load_prereq_snapshot(conn, &prereq_id) {
-                    Ok(snap) => snap,
-                    Err(err) => {
-                        tracing::warn!(?err, prereq_id = %prereq_id, "{caller}: failed to load prereq snapshot; using fallback");
-                        None
-                    }
-                };
-                snapshots.insert(prereq_id.clone(), loaded);
-            }
-            let snap = snapshots.get(&prereq_id).and_then(|s| s.as_ref());
-            formatted.push(format_prerequisite(&prereq_id, &item.product_id, snap));
+            let loaded = match load_prereq_snapshot(conn, prereq_id) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        prereq_id = %prereq_id,
+                        "{caller}: failed to load prereq snapshot; using fallback"
+                    );
+                    None
+                }
+            };
+            extra.insert(prereq_id.clone(), loaded);
         }
-        item.blocked_prerequisites = formatted;
+    }
+
+    let mut formatted_by_id: HashMap<String, Vec<BlockedPrerequisite>> = HashMap::with_capacity(pending.len());
+    for item in &pending {
+        let mut formatted = Vec::with_capacity(item.prereq_ids.len());
+        for prereq_id in &item.prereq_ids {
+            if let Some(task) = tasks.iter().chain(chores.iter()).find(|task| task.id == *prereq_id) {
+                formatted.push(format_task_prerequisite(task));
+            } else {
+                let snap = extra.get(prereq_id).and_then(|snap| snap.as_ref());
+                formatted.push(format_prerequisite(prereq_id, &item.product_id, snap));
+            }
+        }
+        formatted_by_id.insert(item.id.clone(), formatted);
+    }
+
+    for item in tasks.iter_mut().chain(chores.iter_mut()) {
+        if let Some(formatted) = formatted_by_id.remove(&item.id) {
+            item.blocked_prerequisites = formatted;
+        }
     }
 
     attach_item_block_states(tasks, chores);
@@ -365,7 +400,7 @@ fn attach_item_block_states(tasks: &mut [Task], chores: &mut [Task]) {
             continue;
         }
         let is_revision = item.kind == TaskKind::Revision;
-        item.block_state = Some(build_block_state(is_revision, std::iter::once(&*item)));
+        item.block_state = Some(Box::new(build_block_state(is_revision, std::iter::once(&*item))));
     }
 }
 
@@ -401,10 +436,10 @@ fn attach_revision_block_states(tasks: &mut [Task], chores: &mut [Task]) {
         return;
     }
 
-    let mut built_states: HashMap<String, WorkItemBlockState> = HashMap::new();
+    let mut built_states: HashMap<String, Box<WorkItemBlockState>> = HashMap::new();
     for (root_id, mut revisions) in blocked_by_root {
         revisions.sort_by_key(|r| r.revision_seq.unwrap_or(i64::MAX));
-        built_states.insert(root_id, build_block_state(true, revisions));
+        built_states.insert(root_id, Box::new(build_block_state(true, revisions)));
     }
 
     for item in tasks.iter_mut().chain(chores.iter_mut()) {
