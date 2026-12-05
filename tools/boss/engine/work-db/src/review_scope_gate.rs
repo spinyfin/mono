@@ -772,16 +772,17 @@ fn insert_scope_question(
     let preserved =
         crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(conn, work_item_id, Some(execution_id), &now)?;
     let question_id = next_id("oq");
+    let question_json = serde_json::to_string(question)?;
     conn.execute(
         "INSERT INTO operator_questions
-         (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'open', NULL, ?6, 'S8_operator_question')",
+         (id, work_item_id, execution_id, proposal_id, question_json, original_question_json, status, withdrawn_reason, created_at, stuck_classification)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'open', NULL, ?6, 'S8_operator_question')",
         params![
             question_id,
             work_item_id,
             execution_id,
             proposal_id,
-            serde_json::to_string(question)?,
+            question_json,
             now,
         ],
     )?;

@@ -340,9 +340,14 @@ fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
     );
 
     let preparing = db.list_operator_questions(&decision_id).unwrap();
-    assert_eq!(
-        preparing[0].question.explanation,
-        "Preparing a plain-language explanation and recommendation…"
+    assert!(preparing[0].question.preparing);
+    assert!(
+        preparing[0]
+            .question
+            .explanation
+            .starts_with("This finding was left out of the automatic revision."),
+        "{}",
+        preparing[0].question.explanation
     );
     let pending = db.prepare_finding_decisions().unwrap();
     assert_eq!(pending.len(), 1);

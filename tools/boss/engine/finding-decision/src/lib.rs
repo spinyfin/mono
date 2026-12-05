@@ -12,28 +12,32 @@ const PROMPT: &str = include_str!("prompt.txt");
 const TOOL: &str = "explain_finding_decision";
 const ATTEMPTS: usize = 3;
 
-#[derive(Deserialize, bon::Builder)]
-#[builder(on(String, into))]
-#[serde(deny_unknown_fields)]
+#[derive(Deserialize)]
 struct Explanation {
     id: String,
     title: String,
+    #[serde(flatten)]
+    sections: ExplanationSections,
+    choice: String,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+struct ExplanationSections {
     asking: String,
     wants: String,
     increase: String,
     drop: String,
-    choice: String,
-    reason: String,
 }
 
 impl Explanation {
     fn render(&self, details: &str) -> String {
         format!(
             "What this question is asking:\n{}\n\nWhat the finding wants:\n{}\n\nWhat the scope increase would be:\n{}\n\nWhat happens if you drop it:\n{}\n\nRecommendation:\n{}\n{}\n\nDetails:\n{}",
-            self.asking.trim(),
-            self.wants.trim(),
-            self.increase.trim(),
-            self.drop.trim(),
+            self.sections.asking.trim(),
+            self.sections.wants.trim(),
+            self.sections.increase.trim(),
+            self.sections.drop.trim(),
             self.choice,
             self.reason.trim(),
             details
@@ -56,10 +60,10 @@ fn apply(original: &OperatorQuestion, output: Value) -> Result<OperatorQuestion>
         ensure!(choices.contains(&entry.choice), "recommend exactly one offered option");
         for (name, text) in [
             ("title", &entry.title),
-            ("asking", &entry.asking),
-            ("wants", &entry.wants),
-            ("increase", &entry.increase),
-            ("drop", &entry.drop),
+            ("asking", &entry.sections.asking),
+            ("wants", &entry.sections.wants),
+            ("increase", &entry.sections.increase),
+            ("drop", &entry.sections.drop),
             ("reason", &entry.reason),
         ] {
             ensure!(!text.trim().is_empty(), "{name} must be non-empty");

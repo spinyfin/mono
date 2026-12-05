@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-bon = { workspace = true }
 anyhow = { workspace = true }
 boss-claude-client = { path = "../../claude_client" }
 boss-engine-utility-model = { path = "../utility-model" }

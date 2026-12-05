@@ -471,6 +471,155 @@ mod engine_health_report;
 mod engine_pool_config;
 mod experiment_eligibility;
 mod feature_flags;
+mod finding_decision_loop {
+    use super::*;
+    use boss_engine_utility_model::{UtilityCall, UtilityModel, UtilityModelError, UtilityTask};
+    use boss_protocol::{
+        CreateChoreInput, CreateExecutionInput, CreateProductInput, ExecutionKind, OperatorAnswerType,
+        OperatorChoiceOption, OperatorQuestion,
+    };
+    use rusqlite::params;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct FailingModel {
+        resolves: AtomicUsize,
+    }
+
+    impl FailingModel {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                resolves: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl UtilityModel for FailingModel {
+        fn provider_id(&self) -> &str {
+            "test"
+        }
+
+        fn resolve(&self, task: UtilityTask) -> Result<UtilityCall, UtilityModelError> {
+            self.resolves.fetch_add(1, Ordering::SeqCst);
+            Err(UtilityModelError::NoCredentials {
+                task,
+                provider: "test".into(),
+                tried: vec!["BOSS_UTILITY_MODEL_FINDING_DECISION".into()],
+            })
+        }
+    }
+
+    fn seed_confirmation(db: &WorkDb, with_pr_snapshot: bool) -> OperatorQuestion {
+        let product = db
+            .create_product(
+                CreateProductInput::builder()
+                    .name("Decisions")
+                    .repo_remote_url("https://github.com/example/repo")
+                    .build(),
+            )
+            .unwrap();
+        let task = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product.id)
+                    .name("Change queue ordering")
+                    .description("Finding: repair old links. Rationale: production data would change.")
+                    .build(),
+            )
+            .unwrap();
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&task.id)
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .build(),
+            )
+            .unwrap();
+        let question = OperatorQuestion {
+            text: "Accept leaving old queue links alone?".into(),
+            explanation: "Original evidence: old links expire when the conflict fix finishes.".into(),
+            answer_type: OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::resume(boss_work_db::CONFIRM_REJECTIONS),
+                OperatorChoiceOption::resume(boss_work_db::OVERTURN_REJECTIONS),
+            ]),
+        };
+        let conn = db.connect().unwrap();
+        if with_pr_snapshot {
+            conn.execute(
+                "UPDATE work_executions SET pr_title_before = 'First come, first served', pr_body_before = 'Stop new conflict fixes jumping the queue' WHERE id = ?1",
+                [&execution.id],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO operator_questions(id, work_item_id, execution_id, proposal_id, question_json, original_question_json, status, created_at) VALUES ('oq_example', ?1, ?2, 'example', ?3, ?3, 'open', '1')",
+            params![task.id, execution.id, serde_json::to_string(&question).unwrap()],
+        )
+        .unwrap();
+        question
+    }
+
+    fn stored_question(db: &WorkDb) -> OperatorQuestion {
+        let stored: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT question_json FROM operator_questions WHERE id = 'oq_example'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&stored).unwrap()
+    }
+
+    fn finished(db: &WorkDb) -> i64 {
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT finished FROM finding_decision_explanations WHERE question_id = 'oq_example'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn model_failure_restores_original_and_marks_finished() {
+        let model = FailingModel::new();
+        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+            utility_model: Some(model.clone()),
+            ..Default::default()
+        });
+        let original = seed_confirmation(&state.work_db, true);
+        super::super::finding_decision::prepare(&state).await.unwrap();
+        assert!(model.resolves.load(Ordering::SeqCst) >= 1);
+        assert_eq!(stored_question(&state.work_db), original);
+        assert_eq!(finished(&state.work_db), 1);
+        assert!(
+            !state.work_db.list_operator_questions("oq_example").unwrap()[0]
+                .question
+                .preparing
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_pr_snapshot_still_calls_the_model() {
+        let model = FailingModel::new();
+        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+            utility_model: Some(model.clone()),
+            ..Default::default()
+        });
+        let original = seed_confirmation(&state.work_db, false);
+        super::super::finding_decision::prepare(&state).await.unwrap();
+        assert!(
+            model.resolves.load(Ordering::SeqCst) >= 1,
+            "missing PR title/description must not skip the model"
+        );
+        assert_eq!(stored_question(&state.work_db), original);
+        assert_eq!(finished(&state.work_db), 1);
+    }
+}
 mod invalidation_routing;
 mod metadata_persistence;
 mod open_document;
