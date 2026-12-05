@@ -286,7 +286,20 @@ pub(crate) fn classify_ci(leaves: &[serde_json::Value], combined_state: Option<&
 pub(crate) struct CiClassification {
     pub status: OpenPrCiStatus,
     pub outstanding_names: Vec<String>,
-    pub checks: Vec<boss_observation_contracts::PrHeadCheck>,
+}
+
+fn leaf_is_required(leaf: &serde_json::Value) -> bool {
+    leaf.get("isRequired").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+fn leaf_is_newer_than(leaf: &serde_json::Value, old: &serde_json::Value) -> bool {
+    let new_time = leaf_timestamp(leaf);
+    let old_time = leaf_timestamp(old);
+    match (new_time.is_empty(), old_time.is_empty()) {
+        (true, false) => matches!(normalize_leaf(leaf), LeafVerdict::InFlight),
+        (false, true) => !matches!(normalize_leaf(old), LeafVerdict::InFlight),
+        _ => new_time >= old_time,
+    }
 }
 
 fn leaf_to_pr_head_check(name: String, leaf: &serde_json::Value) -> boss_observation_contracts::PrHeadCheck {
@@ -297,6 +310,7 @@ fn leaf_to_pr_head_check(name: String, leaf: &serde_json::Value) -> boss_observa
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let is_required = leaf_is_required(leaf);
     match normalize_leaf(leaf) {
         LeafVerdict::Pass => {
             let raw_conclusion = leaf
@@ -316,6 +330,7 @@ fn leaf_to_pr_head_check(name: String, leaf: &serde_json::Value) -> boss_observa
                 status_label,
                 conclusion: None,
                 target_url,
+                is_required,
             }
         }
         LeafVerdict::InFlight => {
@@ -338,6 +353,7 @@ fn leaf_to_pr_head_check(name: String, leaf: &serde_json::Value) -> boss_observa
                 status_label,
                 conclusion: None,
                 target_url,
+                is_required,
             }
         }
         LeafVerdict::Fail { conclusion } => {
@@ -357,9 +373,32 @@ fn leaf_to_pr_head_check(name: String, leaf: &serde_json::Value) -> boss_observa
                 status_label,
                 conclusion: Some(conclusion),
                 target_url,
+                is_required,
             }
         }
     }
+}
+
+/// Display list of every named check on the current head, independent of
+/// merge-gating classification. Review-signal checks and Trunk's merge-queue
+/// bookkeeping check stay in this list so the card popover can name them;
+/// [`classify_ci_full`] still excludes Trunk from the required-failure set
+/// and the parser still partitions review-signal leaves onto the review axis.
+pub(crate) fn head_checks_from_leaves(leaves: &[serde_json::Value]) -> Vec<boss_observation_contracts::PrHeadCheck> {
+    use std::collections::BTreeMap;
+    let mut by_name: BTreeMap<String, &serde_json::Value> = BTreeMap::new();
+    for leaf in leaves {
+        let Some(name) = leaf_check_name(leaf) else {
+            continue;
+        };
+        if by_name.get(name).is_none_or(|old| leaf_is_newer_than(leaf, old)) {
+            by_name.insert(name.to_owned(), leaf);
+        }
+    }
+    by_name
+        .into_iter()
+        .map(|(name, leaf)| leaf_to_pr_head_check(name, leaf))
+        .collect()
 }
 
 pub(crate) fn latest_check_leaves(
@@ -374,36 +413,20 @@ pub(crate) fn latest_check_leaves(
         let Some(name) = leaf_check_name(leaf) else {
             continue;
         };
-        if by_name.get(name).is_none_or(|old| {
-            let new_time = leaf_timestamp(leaf);
-            let old_time = leaf_timestamp(old);
-            match (new_time.is_empty(), old_time.is_empty()) {
-                (true, false) => matches!(normalize_leaf(leaf), LeafVerdict::InFlight),
-                (false, true) => !matches!(normalize_leaf(old), LeafVerdict::InFlight),
-                _ => new_time >= old_time,
-            }
-        }) {
+        if by_name.get(name).is_none_or(|old| leaf_is_newer_than(leaf, old)) {
             by_name.insert(name.to_owned(), leaf);
         }
     }
-
     by_name
 }
 
 pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Option<&str>) -> CiClassification {
     let latest = latest_check_leaves(leaves);
-    let checks: Vec<boss_observation_contracts::PrHeadCheck> = latest
-        .iter()
-        .filter(|(name, _)| !name.starts_with(TRUNK_QUEUE_CHECK_NAME_PREFIX))
-        .map(|(name, leaf)| leaf_to_pr_head_check(name.clone(), leaf))
-        .collect();
     let mut failures: Vec<RequiredCheckFailure> = Vec::new();
     let mut outstanding_names: Vec<String> = Vec::new();
     let mut any_in_flight = false;
     for (name, leaf) in latest {
-        if leaf.get("isRequired").and_then(|v| v.as_bool()) == Some(false)
-            || name.starts_with(TRUNK_QUEUE_CHECK_NAME_PREFIX)
-        {
+        if !leaf_is_required(leaf) || name.starts_with(TRUNK_QUEUE_CHECK_NAME_PREFIX) {
             continue;
         }
         match normalize_leaf(leaf) {
@@ -442,7 +465,6 @@ pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Opt
         return CiClassification {
             status: OpenPrCiStatus::Failing { failures },
             outstanding_names: Vec::new(),
-            checks,
         };
     }
     // Only InFlight when no terminal failure has occurred yet.
@@ -450,7 +472,6 @@ pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Opt
         return CiClassification {
             status: OpenPrCiStatus::InFlight,
             outstanding_names,
-            checks,
         };
     }
     // No check-run data in the rollup. Consult the legacy commit-status
@@ -465,7 +486,6 @@ pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Opt
                 return CiClassification {
                     status: OpenPrCiStatus::InFlight,
                     outstanding_names: Vec::new(),
-                    checks,
                 };
             }
             _ => {}
@@ -474,7 +494,6 @@ pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Opt
     CiClassification {
         status: OpenPrCiStatus::Clean,
         outstanding_names: Vec::new(),
-        checks,
     }
 }
 
@@ -804,6 +823,7 @@ pub(crate) fn pr_head_check_to_json(check: &boss_observation_contracts::PrHeadCh
     if let Some(target_url) = &check.target_url {
         obj.insert("target_url".to_owned(), serde_json::Value::String(target_url.clone()));
     }
+    obj.insert("is_required".to_owned(), serde_json::Value::Bool(check.is_required));
     serde_json::Value::Object(obj)
 }
 

@@ -408,6 +408,75 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(status(task, .merge).tone, .progress)
     }
 
+    func testCIPopoverListsPassedFailedAndPendingChecksAndSeparatesMergeConflict() {
+        var task = task()
+        task.ciRequiredState = "in_progress"
+        task.prMergeableState = "conflicting"
+        task.mergeBlockingState = .init(
+            kind: MergeBlockingKind.conflict,
+            badgeLabel: "Conflict",
+            statusLine: "Pull request has merge conflicts",
+            tooltip: "This pull request has merge conflicts with its base branch."
+        )
+        task.ciRequiredDetail = #"""
+        [
+            {"name":"buildkite/mono/checks","state":"passed","status_label":"passed","target_url":"https://buildkite.com/spinyfin/mono/builds/1"},
+            {"name":"buildkite/mono/bazel-build-test","state":"pending","status_label":"running","target_url":"https://buildkite.com/spinyfin/mono/builds/2"},
+            {"name":"buildkite/mono/mac-app-build","state":"failed","status_label":"failed","conclusion":"FAILURE","target_url":"https://buildkite.com/spinyfin/mono/builds/3"}
+        ]
+        """#
+        let ciStatus = status(task, .ci)
+        XCTAssertEqual(ciStatus.checks.count, 3)
+        XCTAssertEqual(ciStatus.checks[0].markerSymbol, "checkmark.circle.fill")
+        XCTAssertEqual(ciStatus.checks[0].markerColor, .green)
+        XCTAssertEqual(ciStatus.checks[0].statusLabel, "passed")
+        XCTAssertEqual(ciStatus.checks[1].markerSymbol, "clock")
+        XCTAssertEqual(ciStatus.checks[1].markerColor, .secondary)
+        XCTAssertEqual(ciStatus.checks[1].statusLabel, "running")
+        XCTAssertEqual(ciStatus.checks[2].markerSymbol, "xmark.circle.fill")
+        XCTAssertEqual(ciStatus.checks[2].markerColor, .red)
+        XCTAssertEqual(ciStatus.checks[2].statusLabel, "failed")
+        XCTAssertEqual(ciStatus.distinctBlocker?.text, "Merge conflict: pull request conflicts with base branch")
+        XCTAssertEqual(ciStatus.distinctBlocker?.tone, .attention)
+
+        let host = NSHostingView(rootView: WorkCardStatusPopoverContent(status: ciStatus))
+        XCTAssertGreaterThan(host.fittingSize.width, 0)
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+    }
+
+    func testSupersededRemediationNeverMarksAutomaticRepairStopped() {
+        var task = task()
+        task.ciRequiredState = "fail"
+        let prURL = task.prURL!
+        for reason in ["merge_queue_trigger_superseded", "new_head_sha_inflight", "superseded_by_resolved_ci"] {
+            let entry = EngineAttemptListEntry(
+                id: "cir_sup", productID: "product", createdAt: "100", extra: [:],
+                kind: "ci", prURL: prURL, status: "abandoned", failureReason: reason,
+                finishedAt: "101", startedAt: "100", workItemID: task.id
+            )
+            XCTAssertNil(ChatViewModel.effectiveCiRepairStatus(for: task, in: [entry]), reason)
+        }
+        let oldHeadEntry = EngineAttemptListEntry(
+            id: "cir_old", productID: "product", createdAt: "100",
+            extra: ["repair_stopped": "false"], kind: "ci", prURL: prURL,
+            status: "failed", failureReason: "worker_failed",
+            finishedAt: "101", startedAt: "100", workItemID: task.id
+        )
+        XCTAssertNil(ChatViewModel.effectiveCiRepairStatus(for: task, in: [oldHeadEntry]))
+        let missingFlagEntry = EngineAttemptListEntry(
+            id: "cir_missing", productID: "product", createdAt: "100", extra: [:],
+            kind: "ci", prURL: prURL, status: "failed", failureReason: "worker_failed",
+            finishedAt: "101", startedAt: "100", workItemID: task.id
+        )
+        XCTAssertNil(ChatViewModel.effectiveCiRepairStatus(for: task, in: [missingFlagEntry]))
+        let currentStoppedEntry = EngineAttemptListEntry(
+            id: "cir_cur", productID: "product", createdAt: "100",
+            extra: ["repair_stopped": "true"], kind: "ci", prURL: prURL,
+            status: "abandoned", failureReason: "triage_unfixable",
+            finishedAt: "101", startedAt: "100", workItemID: task.id
+        )
+        XCTAssertEqual(ChatViewModel.effectiveCiRepairStatus(for: task, in: [currentStoppedEntry]), "abandoned")
+    }
     func testBlockedMergePopoverPresentsReasonOnceAndRetainsMetadata() {
         let reason = "Review before merging: The approved and repaired patches are too large to compare automatically (198055 bytes)."
         for state in ["needs_review", "lapsed", "invalidated"] {
