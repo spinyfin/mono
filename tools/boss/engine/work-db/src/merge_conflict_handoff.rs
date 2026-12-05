@@ -50,6 +50,31 @@ pub fn start_resolution(
     start_resolution_inner(work_db, work_item_id, pr_url, evidence, false)
 }
 
+/// Start confirmed conflict resolution only when a standing merge request
+/// already exists for `pr_url`. Callers keep their own publication of the
+/// board change; this is the shared policy for the poller, conflict watcher,
+/// and queue-eviction paths.
+pub fn start_resolution_for_standing_request(
+    work_db: &WorkDb,
+    work_item_id: &str,
+    pr_url: &str,
+    base_branch: Option<&str>,
+) -> bool {
+    if !matches!(work_db.active_merge_intent(work_item_id, pr_url), Ok(Some(_))) {
+        return false;
+    }
+    start_resolution(
+        work_db,
+        work_item_id,
+        pr_url,
+        &ConflictEvidence {
+            confirmed: true,
+            base_branch,
+        },
+    )
+    .is_some()
+}
+
 /// Like [`start_resolution`], but also records (or replaces) the standing
 /// `merge_intents` row in the same database transaction. If either write fails,
 /// neither takes effect and `None` is returned.
@@ -120,4 +145,60 @@ fn start_resolution_inner(
         base_branch,
         resolution_already_running: work_db.has_live_conflict_revision_for_pr(pr_url).unwrap_or(false),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WorkItemPatch;
+
+    const PR: &str = "https://github.com/example/repo/pull/42";
+
+    fn in_review_chore() -> (WorkDb, String) {
+        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let product = crate::test_support::create_test_product_named(&db, "Handoff");
+        let task = crate::test_support::create_test_chore_manual(&db, product.id, "Standing request");
+        db.update_work_item(
+            &task.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(PR.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (db, task.id)
+    }
+
+    #[test]
+    fn standing_request_helper_projects_only_when_a_merge_request_exists() {
+        let (db, id) = in_review_chore();
+        assert!(
+            !start_resolution_for_standing_request(&db, &id, PR, Some("main")),
+            "no standing request: do not project resolving"
+        );
+        assert!(!db.merge_conflict_resolution_requested(&id, PR).unwrap());
+
+        db.record_merge_intent(&id, PR, Some("head")).unwrap();
+        assert!(start_resolution_for_standing_request(&db, &id, PR, Some("release")));
+        assert!(db.merge_conflict_resolution_requested(&id, PR).unwrap());
+        let crate::WorkItem::Chore(task) = db.get_work_item(&id).unwrap() else {
+            panic!("chore");
+        };
+        assert_eq!(task.merge_queue_state.as_deref(), Some("resolving_conflicts"));
+        let detail = task.merge_queue_detail.expect("status label");
+        assert!(detail.contains("Resolving conflicts with release"), "{detail}");
+    }
+
+    #[test]
+    fn standing_request_helper_does_not_reproject_an_already_resolving_card() {
+        let (db, id) = in_review_chore();
+        db.record_merge_intent(&id, PR, Some("head")).unwrap();
+        assert!(start_resolution_for_standing_request(&db, &id, PR, Some("main")));
+        assert!(
+            !start_resolution_for_standing_request(&db, &id, PR, Some("main")),
+            "already resolving: callers must not publish again"
+        );
+        assert!(db.merge_conflict_resolution_requested(&id, PR).unwrap());
+    }
 }

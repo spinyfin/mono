@@ -32,6 +32,7 @@ impl DirectMergeExecutor for Executor {
                 "RequiredChecksUnreadable" => MergeFailure::RequiredChecksUnreadable.into(),
                 "RequiredChecksUnconfirmed" => MergeFailure::RequiredChecksUnconfirmed.into(),
                 "waiting" => WaitingForChecks { head_sha: head.into() }.into(),
+                "unsettled" => MergeabilityUnsettled { head_sha: head.into() }.into(),
                 _ => anyhow::anyhow!(failure),
             });
         }
@@ -796,9 +797,11 @@ async fn unsettled_unknown_refusal_keeps_waiting_request_until_conflict_probe_ha
         ])),
     };
 
-    // Sweep 1: stale clean probe triggers executor -> MergeabilityUnsettled -> request stays standing.
+    // Stale clean probe triggers executor -> MergeabilityUnsettled -> request
+    // stays standing within the unsettled bound so a later CONFLICTING probe
+    // can hand off without a second press.
     let stale_clean = probe(&candidate, OpenPrStatus::clean());
-    for _ in 0..4 {
+    for _ in 0..UNSETTLED_SWEEP_LIMIT {
         assert!(!resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &stale_clean, &executor).await);
         assert!(request_stands(&db, &candidate));
     }
@@ -814,6 +817,43 @@ async fn unsettled_unknown_refusal_keeps_waiting_request_until_conflict_probe_ha
     assert!(resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &conflicting, &executor).await);
     assert!(resolving(&db, &candidate));
     assert!(request_stands(&db, &candidate));
+}
+
+/// GitHub can sit at `mergeable == UNKNOWN` for a long time after a refusal.
+/// Each sweep that still sees UNKNOWN must not re-issue `gh pr merge`
+/// forever: once the unsettled streak exceeds the same bound used for the
+/// pre-attempt wait, the request pauses with a plain-language reason.
+#[tokio::test]
+async fn persistent_unknown_after_refusal_pauses_once_unsettled_limit_is_exceeded() {
+    let (_dir, db, candidate, mut executor) = fixture();
+    executor.failure = Some("unsettled");
+    let observed = probe(&candidate, OpenPrStatus::clean());
+    for sweep in 1..=UNSETTLED_SWEEP_LIMIT {
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+        assert!(
+            request_stands(&db, &candidate),
+            "sweep {sweep} must keep the request standing"
+        );
+    }
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    assert!(
+        !request_stands(&db, &candidate),
+        "the request must pause after the unsettled bound"
+    );
+    assert_eq!(
+        executor.heads.lock().unwrap().len(),
+        (UNSETTLED_SWEEP_LIMIT + 1) as usize
+    );
+    let boss_protocol::WorkItem::Chore(task) = db.get_work_item(&candidate.work_item_id).unwrap() else {
+        panic!("chore");
+    };
+    let intent = task.merge_intent.unwrap();
+    assert_eq!(intent.status, MERGE_INTENT_NEEDS_REVIEW);
+    let detail = intent.detail.expect("paused request has a reason");
+    assert!(
+        detail.starts_with("Merge paused:") && detail.contains("has not finished checking mergeability"),
+        "{detail}"
+    );
 }
 
 /// When a clean cached probe triggers a typed Conflict refusal during

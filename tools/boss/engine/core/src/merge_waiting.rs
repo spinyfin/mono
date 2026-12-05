@@ -241,15 +241,19 @@ async fn resume(
             pause("Merge paused: GitHub still reports pending checks after they passed. Check the PR on GitHub, then merge again.".into())
         }
         // GitHub refused with an unclassified error and a fresh probe still
-        // read `mergeable == UNKNOWN`: keep the request standing across
-        // unsettled sweeps so a subsequent `CONFLICTING` probe can hand off to
-        // conflict resolution without losing the request.
+        // read `mergeable == UNKNOWN`: keep the request standing across a
+        // bounded number of unsettled sweeps so a subsequent `CONFLICTING`
+        // probe can hand off to conflict resolution without losing the
+        // request. The refusal budget still accumulates, so a mix of
+        // unclassified refusals and UNKNOWN re-probes still pauses.
         Err(err) if err.is::<MergeabilityUnsettled>() => {
             let unsettled = with_streaks(&intent.id, |s| {
                 s.unsettled += 1;
-                s.refusals = 0;
                 s.unsettled
             });
+            if unsettled > UNSETTLED_SWEEP_LIMIT {
+                return pause("Merge paused: GitHub has not finished checking mergeability.".into());
+            }
             tracing::info!(
                 work_item_id = %candidate.work_item_id,
                 pr_url = %candidate.pr_url,
