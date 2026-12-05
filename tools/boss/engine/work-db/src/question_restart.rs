@@ -134,19 +134,33 @@ pub(crate) fn restart_after_answer_from(
             return Ok(RestartAfterAnswer::none());
         }
     }
-    crate::task_status_audit::execute(
-        tx,
-        &basis,
-        actor,
-        "UPDATE tasks SET description = ?2, status = 'todo', blocked_reason = NULL,
-         blocked_detail = NULL, dispatch_failed_reason = NULL, dispatch_failed_error = NULL,
-         dispatch_failed_at = NULL, autostart = 1, last_status_actor = ?4, updated_at = ?3 WHERE id = ?1",
-        params![task.id, description, now, actor],
-    )?;
+    let clear_resume_halt = resume_by_disposition && !background_admission;
+    if clear_resume_halt {
+        crate::task_status_audit::execute(
+            tx,
+            &basis,
+            actor,
+            "UPDATE tasks SET description = ?2, status = 'todo', blocked_reason = NULL,
+             blocked_detail = NULL, dispatch_failed_reason = NULL, dispatch_failed_error = NULL,
+             dispatch_failed_at = NULL, autostart = 1, last_status_actor = ?4, updated_at = ?3 WHERE id = ?1",
+            params![task.id, description, now, actor],
+        )?;
+    } else {
+        crate::task_status_audit::execute(
+            tx,
+            &basis,
+            actor,
+            "UPDATE tasks SET description = ?2, status = 'todo', blocked_reason = NULL,
+             blocked_detail = NULL, autostart = 1, last_status_actor = ?4, updated_at = ?3 WHERE id = ?1",
+            params![task.id, description, now, actor],
+        )?;
+    }
     if !parking::upkeep_eligible(tx, &task.id)? {
         return Ok(RestartAfterAnswer::none());
     }
-    crate::dispatch_admission::resolve_deliberate_park_attention(tx, &task.id)?;
+    if clear_resume_halt {
+        crate::dispatch_admission::resolve_deliberate_park_attention(tx, &task.id)?;
+    }
     if !deps::gating_prereqs_for(tx, &task.id)?.is_empty() {
         maybe_engine_block_dependent(pending, tx, &task.id, now)?;
         let task = query_task(tx, &task.id).require("task", &task.id)?;

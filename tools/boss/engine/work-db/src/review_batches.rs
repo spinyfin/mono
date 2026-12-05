@@ -1828,20 +1828,20 @@ impl WorkDb {
         })
     }
 
-    /// Release the review hold on `work_item_id` and cascade to the items
-    /// waiting on it, in one transaction.
+    /// Release the review hold on `work_item_id` and cascade `in_review` to the
+    /// items waiting on it, in one transaction.
     ///
     /// With `verdict_source_id` the release requires that item's newest
-    /// reviewer run to have recorded a review result (see
-    /// [`Self::advance_pending_review_task_to_in_review_with_verdict_source`]);
-    /// without it the decision not to review is itself the justification
-    /// (see [`Self::advance_held_pending_review_task_to_in_review`]). Returns
+    /// reviewer run to have recorded a review result (via
+    /// [`Self::advance_pending_review_task_to_in_review_with_verdict_source_in_tx`]);
+    /// without it the decision not to review is itself the justification (via
+    /// [`Self::advance_held_pending_review_task_to_in_review_in_tx`]). Returns
     /// whether the item moved to `in_review`.
     ///
-    /// Those two move the row only; this also cascades to the revisions
-    /// queued behind the released one in the same transaction, so the next
-    /// revision is dispatchable immediately. Paths that release a hold outside
-    /// a batch's own decision use this.
+    /// Both [`Self::advance_held_pending_review_task_to_in_review`] and
+    /// [`Self::advance_pending_review_task_to_in_review_with_verdict_source`]
+    /// delegate here so every hold release atomically cascades to revisions
+    /// queued behind the released one.
     pub fn release_review_hold(&self, work_item_id: &str, verdict_source_id: Option<&str>) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

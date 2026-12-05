@@ -535,3 +535,35 @@ fn reconcile_same_chain_revision_edges_clears_stuck_prior_revision_without_touch
         Some("dependency")
     );
 }
+
+/// A dead-halted `blocked` prerequisite revision can still be revived later
+/// (for example via a resume answer), so `reconcile_same_chain_revision_edges`
+/// must NOT delete its persisted `blocks` edge; it remains non-gating via
+/// `dead_same_chain_revision_writer` in `gating_prereqs_for`.
+#[test]
+fn dead_halted_blocked_prerequisite_edge_is_not_deleted_by_reconciliation() {
+    let db = WorkDb::open(temp_db_path("dead-halted-edge-preserved")).unwrap();
+    let product_id = make_revision_product(&db, "dead-halted-edge-preserved");
+    let parent_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/6817");
+
+    let (first, second) = later_revision_blocked_on_live_writer(&db, &parent_id);
+    park_dead_writer(&db, &first.id, "worker_failed");
+
+    let (edges_cleared, _) = db.reconcile_same_chain_revision_edges().unwrap();
+    assert_eq!(
+        edges_cleared, 0,
+        "dead-halted blocked prerequisite edge must be preserved rather than deleted"
+    );
+    assert!(
+        db.gating_prereqs_for(&second.id).unwrap().is_empty(),
+        "dead_same_chain_revision_writer still relaxes gating for the later revision"
+    );
+    let deps_after = db
+        .list_dependencies(ListDependenciesInput {
+            work_item: second.id.clone(),
+            direction: Some(DependencyDirection::Prereqs),
+        })
+        .unwrap();
+    assert_eq!(deps_after.prerequisites.len(), 1);
+    assert_eq!(deps_after.prerequisites[0].prerequisite_id, first.id);
+}

@@ -1245,3 +1245,151 @@ fn answering_resume_disposition_on_progression_action_question_restores_autostar
         );
     }
 }
+
+#[test]
+fn choosing_wait_resume_option_on_multi_resume_card_does_not_launch_worker_or_enable_autostart() {
+    let fx = fx();
+    let root = fx.pr_item("Parent PR", "success");
+    let rev = fx
+        .db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&root)
+                .description("Address review feedback")
+                .build(),
+            &fx.checker,
+        )
+        .unwrap();
+    fx.sql(&format!(
+        "UPDATE work_executions SET status = 'failed' WHERE work_item_id = '{}';
+         UPDATE tasks SET status = 'blocked', blocked_reason = 'worker_failed', autostart = 0 WHERE id = '{}'",
+        rev.id, rev.id
+    ));
+
+    let prog = fx.run(&rev.id, FINGERPRINT, "S13_revision_chain");
+    let asked = done(
+        &fx,
+        &prog,
+        json!({
+            "outcome": "blocked",
+            "summary": "Waiting on upstream fix before retrying",
+            "criterion": "1",
+            "question": {
+                "text": "Upstream is still broken. What should happen next?",
+                "answer_type": {
+                    "kind": "multiple_choice",
+                    "choices": ["Resume now", "Wait for upstream", "Park this item"],
+                    "options": [
+                        {"label": "Resume now", "disposition": "resume"},
+                        {"label": "Wait for upstream", "disposition": "resume"},
+                        {"label": "Park this item", "disposition": "park"}
+                    ]
+                },
+                "explanation": "Context:\nThe revision hit an upstream failure.\nRecommendation:\nWait for upstream."
+            }
+        }),
+        "ask-multi-resume",
+    );
+    assert_eq!(
+        asked.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        asked.proposal.decision_reason
+    );
+    fx.db.finish_progression_declared(&prog).unwrap();
+
+    let outcome = answer(
+        &fx,
+        &rev.id,
+        OperatorAnswer::MultipleChoice {
+            value: "Wait for upstream".into(),
+        },
+    )
+    .expect("wait answer succeeds");
+
+    assert!(
+        !outcome.minted_execution,
+        "choosing a wait alternative on a multi-resume card must not mint an execution"
+    );
+    let updated = fx.task(&rev.id);
+    assert!(!updated.autostart, "autostart must remain unchanged (false)");
+    assert_eq!(updated.status, TaskStatus::Blocked);
+    assert_eq!(updated.blocked_reason.as_deref(), Some("worker_failed"));
+    assert!(
+        fx.db
+            .list_executions(Some(&rev.id))
+            .unwrap()
+            .into_iter()
+            .all(|e| e.kind != ExecutionKind::RevisionImplementation || e.status.is_terminal()),
+        "no new live revision execution may be minted"
+    );
+}
+
+#[test]
+fn criterion_3_policy_card_with_park_option_keeps_restore_to_progression_on_resume() {
+    let fx = fx();
+    let root = fx.pr_item("Parent PR", "success");
+    let rev = fx
+        .db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&root)
+                .description("Address review feedback")
+                .build(),
+            &fx.checker,
+        )
+        .unwrap();
+    fx.sql(&format!(
+        "UPDATE work_executions SET status = 'failed' WHERE work_item_id = '{}';
+         UPDATE tasks SET status = 'blocked', blocked_reason = 'worker_failed', autostart = 0 WHERE id = '{}'",
+        rev.id, rev.id
+    ));
+
+    let prog = fx.run(&rev.id, FINGERPRINT, "S13_revision_chain");
+    let asked = done(
+        &fx,
+        &prog,
+        json!({
+            "outcome": "blocked",
+            "summary": "Policy decision required",
+            "criterion": "3",
+            "question": {
+                "text": "Should we keep the strict check or park this item?",
+                "answer_type": {
+                    "kind": "multiple_choice",
+                    "choices": ["Keep the strict check", "Park this item"],
+                    "options": [
+                        {"label": "Keep the strict check", "disposition": "resume"},
+                        {"label": "Park this item", "disposition": "park"}
+                    ]
+                },
+                "explanation": "Context:\nPolicy choice.\nRecommendation:\nKeep the strict check."
+            }
+        }),
+        "ask-criterion-3",
+    );
+    assert_eq!(
+        asked.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        asked.proposal.decision_reason
+    );
+    fx.db.finish_progression_declared(&prog).unwrap();
+
+    let outcome = answer(
+        &fx,
+        &rev.id,
+        OperatorAnswer::MultipleChoice {
+            value: "Keep the strict check".into(),
+        },
+    )
+    .expect("policy answer succeeds");
+
+    assert!(
+        !outcome.minted_execution,
+        "Criterion 3 policy card must restore to progression rather than minting a worker"
+    );
+    let updated = fx.task(&rev.id);
+    assert!(!updated.autostart, "autostart must remain unchanged (false)");
+    assert_eq!(updated.status, TaskStatus::Blocked);
+}

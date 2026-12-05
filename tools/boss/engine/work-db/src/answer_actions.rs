@@ -406,19 +406,40 @@ fn offers_item_disposition(question: &OperatorQuestion) -> bool {
     offers_item_disposition_answer_type(&question.answer_type)
 }
 
+/// Whether `answer_type` is a multiple-choice card with exactly one
+/// `ChoiceDisposition::Resume` option and every other option being an
+/// item-local terminal/park disposition (`Park` or `Archive`).
+fn has_single_resume_with_terminal_alternatives(answer_type: &OperatorAnswerType) -> bool {
+    let OperatorAnswerType::MultipleChoice { options, .. } = answer_type else {
+        return false;
+    };
+    let mut resume_count = 0usize;
+    let mut non_resume_count = 0usize;
+    for opt in options {
+        match opt.disposition {
+            ChoiceDisposition::Resume => resume_count += 1,
+            ChoiceDisposition::Archive | ChoiceDisposition::Park => non_resume_count += 1,
+            ChoiceDisposition::ForceMerge | ChoiceDisposition::RewriteOntoBase => return false,
+        }
+    }
+    resume_count == 1 && non_resume_count >= 1
+}
+
 /// Whether choosing a `ChoiceDisposition::Resume` option on a progression
 /// question should directly resume and re-dispatch the item (setting
 /// `autostart = true` and minting a continuation execution) rather than merely
 /// restoring the pre-question stuck snapshot.
 ///
-/// Applies when the owner chose `ChoiceDisposition::Resume` on a card with no
-/// `--on-answer` board actions and the question is an action/disposition card
-/// (Criterion 1 `HumanOnlyAction`, Criterion 2 `VerbsExhausted`, an item-local
-/// `Park`/`Archive` disposition card, or a direct card without a `run_done`
-/// proposal). Policy-only Criterion 3 multiple-choice questions and unbound
-/// "keep waiting" alternatives on cards that bind `--on-answer` to another
-/// option continue to return the decision to progression without launching a
-/// worker.
+/// Applies only when:
+/// - the owner chose `ChoiceDisposition::Resume`,
+/// - the card has the unambiguous "resume now vs. park/archive" shape (exactly
+///   one `Resume` option and at least one `Park`/`Archive` alternative, so
+///   multi-`Resume` cards with "keep waiting" alternatives stay on the
+///   restore-to-progression path),
+/// - the card binds no `--on-answer` board actions, and
+/// - either the card has no `run_done` proposal or it is a Criterion 1
+///   (`HumanOnlyAction`) / Criterion 2 (`VerbsExhausted`) action card (never a
+///   Criterion 3 policy judgment card).
 pub(crate) fn resume_disposition_starts_item(
     conn: &Connection,
     proposal_id: &str,
@@ -426,6 +447,9 @@ pub(crate) fn resume_disposition_starts_item(
     disposition: Option<ChoiceDisposition>,
 ) -> Result<bool> {
     if disposition != Some(ChoiceDisposition::Resume) {
+        return Ok(false);
+    }
+    if !has_single_resume_with_terminal_alternatives(&question.answer_type) {
         return Ok(false);
     }
     let payload: Option<String> = conn
@@ -445,11 +469,10 @@ pub(crate) fn resume_disposition_starts_item(
     if !actions.is_empty() {
         return Ok(false);
     }
-    let asks_for_an_action = matches!(
+    Ok(matches!(
         boss_protocol::run_done_question_criterion(&payload),
         Some(ProgressionQuestionCriterion::HumanOnlyAction | ProgressionQuestionCriterion::VerbsExhausted)
-    );
-    Ok(asks_for_an_action || offers_item_disposition_answer_type(&question.answer_type))
+    ))
 }
 
 /// Whether any answer to `question` is one the engine carries out: a bound

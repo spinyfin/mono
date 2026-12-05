@@ -436,19 +436,20 @@ where
 pub fn compute_gated_work_item_ids(conn: &Connection) -> Result<HashSet<String>> {
     let mut ids: HashSet<String> = HashSet::new();
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT d.dependent_id
+        "SELECT DISTINCT d.dependent_id, dep.kind
          FROM work_item_dependencies d
          JOIN tasks t ON t.id = d.prerequisite_id
+         LEFT JOIN tasks dep ON dep.id = d.dependent_id
          WHERE d.relation = 'blocks'
            AND t.deleted_at IS NULL
            AND t.status NOT IN ('done', 'archived')",
     )?;
-    let task_candidates: Vec<String> = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
+    let task_candidates: Vec<(String, Option<String>)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     drop(stmt);
-    for dependent_id in task_candidates {
-        if dependent_id.starts_with("task_") {
+    for (dependent_id, dependent_kind) in task_candidates {
+        if dependent_kind.as_deref() == Some("revision") {
             if !deps::gating_prereqs_for(conn, &dependent_id)?.is_empty() {
                 ids.insert(dependent_id);
             }

@@ -1446,16 +1446,7 @@ impl WorkDb {
     /// guards as the verdict-gated variants — only the verdict `EXISTS`
     /// clause is dropped.
     pub fn advance_held_pending_review_task_to_in_review(&self, work_item_id: &str) -> Result<bool> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let now = now_string();
-        let advanced = Self::advance_held_pending_review_task_to_in_review_in_tx(&tx, work_item_id, &now)?;
-        let mut pending = PendingEvents::new();
-        if advanced {
-            cascade_dependents_after_prereq_status_change(&mut pending, &tx, work_item_id, "in_review", &now)?;
-        }
-        commit_and_publish(tx, pending, &self.event_bus)?;
-        Ok(advanced)
+        self.release_review_hold(work_item_id, None)
     }
 
     pub fn advance_held_pending_review_task_to_in_review_in_tx(
@@ -1492,21 +1483,7 @@ impl WorkDb {
         work_item_id: &str,
         verdict_source_id: &str,
     ) -> Result<bool> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let now = now_string();
-        let advanced = Self::advance_pending_review_task_to_in_review_with_verdict_source_in_tx(
-            &tx,
-            work_item_id,
-            verdict_source_id,
-            &now,
-        )?;
-        let mut pending = PendingEvents::new();
-        if advanced {
-            cascade_dependents_after_prereq_status_change(&mut pending, &tx, work_item_id, "in_review", &now)?;
-        }
-        commit_and_publish(tx, pending, &self.event_bus)?;
-        Ok(advanced)
+        self.release_review_hold(work_item_id, Some(verdict_source_id))
     }
 
     /// Transaction-scoped body of
