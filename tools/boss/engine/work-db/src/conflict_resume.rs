@@ -150,11 +150,12 @@ pub(crate) fn record_human_conflict_churn_reset_on(
 }
 
 /// Whether `answer_type` is a multiple-choice card with exactly one
-/// `ChoiceDisposition::Resume` option and every other option being an
-/// item-local terminal/park disposition (`Park` or `Archive`).
+/// `ChoiceDisposition::Resume` option and at least one item-local terminal/park
+/// alternative (`Park` or `Archive`), with no other dispositions.
 ///
-/// Mirrors `answer_actions::has_single_resume_with_terminal_alternatives` from
-/// `spinyfin/mono#4274` so both resume paths agree on multi-`Resume` cards.
+/// Multi-`Resume` cards (where two or more options resume the item with
+/// different strategies) stay on the restore-to-progression path instead of
+/// directly starting a worker.
 fn has_single_resume_with_terminal_alternatives(answer_type: &OperatorAnswerType) -> bool {
     let OperatorAnswerType::MultipleChoice { options, .. } = answer_type else {
         return false;
@@ -173,12 +174,13 @@ fn has_single_resume_with_terminal_alternatives(answer_type: &OperatorAnswerType
 
 /// Whether choosing a `ChoiceDisposition::Resume` option on `question`
 /// authorizes directly resuming and re-dispatching the item rather than
-/// restoring the pre-question state (multi-`Resume` cards, cards with
-/// `--on-answer` actions, and Criterion-3 policy cards stay on the
-/// restore-to-progression path).
+/// restoring the pre-question state.
 ///
-/// Mirrors `answer_actions::resume_disposition_starts_item` from
-/// `spinyfin/mono#4274`.
+/// Returns `true` only for Criterion 1 (`HumanOnlyAction`) or Criterion 2
+/// (`VerbsExhausted`) cards with exactly one `Resume` option plus at least one
+/// terminal `Park`/`Archive` alternative and no bound `--on-answer` actions
+/// (multi-`Resume` cards, cards with `--on-answer` actions, and Criterion-3
+/// policy cards stay on the restore-to-progression path).
 fn resume_disposition_starts_item(
     conn: &Connection,
     proposal_id: &str,
@@ -227,34 +229,48 @@ fn inherit_prior_workspace(
     prior_workspace: Option<&str>,
     has_preserved: bool,
 ) -> Result<()> {
-    if existing_pref.is_none()
-        && let Some(ws) = prior_workspace
-    {
-        conn.execute(
-            "UPDATE work_executions
-                SET preferred_workspace_id = ?2,
-                    allow_dirty            = CASE WHEN ?3 != 0 THEN 1 ELSE allow_dirty END,
-                    prefer_is_soft         = CASE WHEN ?3 != 0 THEN 1 ELSE prefer_is_soft END
-              WHERE id = ?1",
-            params![exec_id, ws, i64::from(has_preserved)],
-        )?;
+    let Some(ws) = prior_workspace else {
+        return Ok(());
+    };
+    match existing_pref {
+        None => {
+            conn.execute(
+                "UPDATE work_executions
+                    SET preferred_workspace_id = ?2,
+                        allow_dirty            = CASE WHEN ?3 != 0 THEN 1 ELSE allow_dirty END,
+                        prefer_is_soft         = CASE WHEN ?3 != 0 THEN 1 ELSE prefer_is_soft END
+                  WHERE id = ?1",
+                params![exec_id, ws, i64::from(has_preserved)],
+            )?;
+        }
+        Some(existing) if existing == ws && has_preserved => {
+            conn.execute(
+                "UPDATE work_executions
+                    SET allow_dirty    = 1,
+                        prefer_is_soft = 1
+                  WHERE id = ?1",
+                params![exec_id],
+            )?;
+        }
+        Some(_) => {}
     }
     Ok(())
 }
 
 fn prior_revision_workspace(conn: &Connection, rev_id: &str) -> Result<(Option<String>, bool)> {
+    let terminal = crate::recurring_read_indexes::terminal_execution_statuses_sql();
+    let sql = format!(
+        "SELECT COALESCE(NULLIF(cube_workspace_id, ''), NULLIF(preferred_workspace_id, '')),
+                COALESCE(preserved_commit_id IS NOT NULL AND preserved_commit_id != '', 0)
+           FROM work_executions
+          WHERE work_item_id = ?1
+            AND kind = 'revision_implementation'
+            AND status IN ({terminal})
+          ORDER BY CAST(created_at AS INTEGER) DESC, rowid DESC
+          LIMIT 1"
+    );
     let row: Option<(Option<String>, bool)> = conn
-        .query_row(
-            "SELECT COALESCE(NULLIF(cube_workspace_id, ''), NULLIF(preferred_workspace_id, '')),
-                    COALESCE(preserved_commit_id IS NOT NULL AND preserved_commit_id != '', 0)
-               FROM work_executions
-              WHERE work_item_id = ?1
-                AND kind = 'revision_implementation'
-              ORDER BY created_at DESC, id DESC
-              LIMIT 1",
-            [rev_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        .query_row(&sql, [rev_id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     Ok(row.unwrap_or((None, false)))
 }
@@ -363,8 +379,9 @@ pub(crate) struct PostAnswerResumeInput<'a> {
 /// [`WorkDb::answer_operator_question_from`].
 ///
 /// Runs only when `resume_disposition_starts_item` confirms the owner's answer
-/// actually authorizes resuming work (matching `spinyfin/mono#4274`'s
-/// single-`Resume`-plus-terminal-alternatives and non-Criterion-3 rules):
+/// actually authorizes resuming work (a Criterion 1/2 card with a single
+/// `Resume` option plus terminal `Park`/`Archive` alternatives and no bound
+/// `--on-answer` actions):
 /// 1. For a human answer on a `merge-conflict:` revision or a conflict-stopped
 ///    root, advances the conflict churn-guard watermark so pre-resume attempts
 ///    cannot pre-abandon the retry with `churn_threshold_exceeded`.
@@ -1449,7 +1466,8 @@ mod tests {
             .count();
         assert_eq!(open_att, 0, "conflict_remediation_stopped attention must be resolved");
 
-        // C3 invariant: stop row keeps its status/failure_reason history while releasing base_sha_at_trigger.
+        // The churn stop row keeps status='abandoned' and failure_reason='churn_threshold_exceeded'
+        // and only releases its base_sha_at_trigger UNIQUE slot.
         let stopped_after = db.get_conflict_resolution(&stopped.id).unwrap().unwrap();
         assert_eq!(stopped_after.status, "abandoned");
         assert_eq!(stopped_after.failure_reason.as_deref(), Some(CHURN_GUARD_REASON));
@@ -1566,6 +1584,237 @@ mod tests {
             assert_eq!(updated.status, TaskStatus::Blocked);
             assert!(!updated.autostart);
             assert_churn_stop_intact(&db, &product_id, &chore_id, pr_url, 264, &stopped.id, "base-5-c3");
+        }
+    }
+
+    #[test]
+    fn post_answer_resume_transfers_preserved_workspace_to_existing_continuation() {
+        // (a) Already-created Ready continuation with no workspace preference must inherit
+        //     the prior terminal execution's workspace and both recovery flags rather than
+        //     reading itself as the recovery source or minting a duplicate continuation.
+        {
+            let db = WorkDb::open(":memory:".into()).unwrap();
+            let pr_url = "https://github.com/foo/bar/pull/265";
+            let (_product_id, _chore_id, _attempt, rev) = seed_conflicting_pr_with_revision(&db, pr_url);
+
+            let failed_exec = db.list_executions(Some(&rev.id)).unwrap().pop().unwrap_or_else(|| {
+                db.create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&rev.id)
+                        .kind(ExecutionKind::RevisionImplementation)
+                        .status(ExecutionStatus::Running)
+                        .build(),
+                )
+                .unwrap()
+            });
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE work_executions
+                    SET status = 'running',
+                        preferred_workspace_id = 'ws-warm-265',
+                        cube_workspace_id = 'ws-warm-265',
+                        preserved_commit_id = 'deadbeef01'
+                  WHERE id = ?1",
+                [&failed_exec.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'active', autostart = 0 WHERE id = ?1",
+                [&rev.id],
+            )
+            .unwrap();
+            drop(conn);
+            db.record_worker_failure(&failed_exec.id, "push hook failed").unwrap();
+
+            ask_progression_resume_or_park(&db, &rev.id, "Resume pushing");
+
+            // Simulate a continuation already minted before apply_post_answer_resume_in_tx runs.
+            let existing = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&rev.id)
+                        .kind(ExecutionKind::RevisionImplementation)
+                        .status(ExecutionStatus::Ready)
+                        .build(),
+                )
+                .unwrap();
+
+            db.answer_operator_question(
+                &rev.id,
+                OperatorAnswer::MultipleChoice {
+                    value: "Resume pushing".into(),
+                },
+            )
+            .unwrap();
+
+            let live: Vec<_> = db
+                .list_executions(Some(&rev.id))
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == ExecutionKind::RevisionImplementation && !e.status.is_terminal())
+                .collect();
+            assert_eq!(live.len(), 1, "must keep exactly one non-terminal continuation");
+            assert_eq!(live[0].id, existing.id);
+            assert_eq!(live[0].preferred_workspace_id.as_deref(), Some("ws-warm-265"));
+            assert!(
+                live[0].allow_dirty,
+                "allow_dirty must be transferred from terminal predecessor"
+            );
+            assert!(
+                live[0].prefer_is_soft,
+                "prefer_is_soft must be transferred from terminal predecessor"
+            );
+        }
+
+        // (b) Already-created WaitingDependency continuation that already carries the same
+        //     workspace preference but lacks allow_dirty/prefer_is_soft must receive both flags.
+        {
+            let db = WorkDb::open(":memory:".into()).unwrap();
+            let pr_url = "https://github.com/foo/bar/pull/266";
+            let (_product_id, _chore_id, _attempt, rev) = seed_conflicting_pr_with_revision(&db, pr_url);
+
+            let failed_exec = db.list_executions(Some(&rev.id)).unwrap().pop().unwrap_or_else(|| {
+                db.create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&rev.id)
+                        .kind(ExecutionKind::RevisionImplementation)
+                        .status(ExecutionStatus::Running)
+                        .build(),
+                )
+                .unwrap()
+            });
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE work_executions
+                    SET status = 'running',
+                        preferred_workspace_id = 'ws-warm-266',
+                        cube_workspace_id = 'ws-warm-266',
+                        preserved_commit_id = 'deadbeef02'
+                  WHERE id = ?1",
+                [&failed_exec.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'active', autostart = 0 WHERE id = ?1",
+                [&rev.id],
+            )
+            .unwrap();
+            drop(conn);
+            db.record_worker_failure(&failed_exec.id, "push hook failed").unwrap();
+
+            ask_progression_resume_or_park(&db, &rev.id, "Resume pushing");
+
+            let existing = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&rev.id)
+                        .kind(ExecutionKind::RevisionImplementation)
+                        .status(ExecutionStatus::WaitingDependency)
+                        .preferred_workspace_id("ws-warm-266")
+                        .build(),
+                )
+                .unwrap();
+            assert!(!existing.allow_dirty);
+            assert!(!existing.prefer_is_soft);
+
+            db.answer_operator_question(
+                &rev.id,
+                OperatorAnswer::MultipleChoice {
+                    value: "Resume pushing".into(),
+                },
+            )
+            .unwrap();
+
+            let live: Vec<_> = db
+                .list_executions(Some(&rev.id))
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == ExecutionKind::RevisionImplementation && !e.status.is_terminal())
+                .collect();
+            assert_eq!(live.len(), 1, "must keep exactly one non-terminal continuation");
+            assert_eq!(live[0].id, existing.id);
+            assert_eq!(live[0].preferred_workspace_id.as_deref(), Some("ws-warm-266"));
+            assert!(
+                live[0].allow_dirty,
+                "allow_dirty must be applied when existing preference matches recovery workspace"
+            );
+            assert!(
+                live[0].prefer_is_soft,
+                "prefer_is_soft must be applied when existing preference matches recovery workspace"
+            );
+        }
+
+        // (c) Already-created Ready continuation with a conflicting workspace preference must
+        //     keep its preference and must not receive recovery flags for the other workspace.
+        {
+            let db = WorkDb::open(":memory:".into()).unwrap();
+            let pr_url = "https://github.com/foo/bar/pull/267";
+            let (_product_id, _chore_id, _attempt, rev) = seed_conflicting_pr_with_revision(&db, pr_url);
+
+            let failed_exec = db.list_executions(Some(&rev.id)).unwrap().pop().unwrap_or_else(|| {
+                db.create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&rev.id)
+                        .kind(ExecutionKind::RevisionImplementation)
+                        .status(ExecutionStatus::Running)
+                        .build(),
+                )
+                .unwrap()
+            });
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE work_executions
+                    SET status = 'running',
+                        preferred_workspace_id = 'ws-warm-267',
+                        cube_workspace_id = 'ws-warm-267',
+                        preserved_commit_id = 'deadbeef03'
+                  WHERE id = ?1",
+                [&failed_exec.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'active', autostart = 0 WHERE id = ?1",
+                [&rev.id],
+            )
+            .unwrap();
+            drop(conn);
+            db.record_worker_failure(&failed_exec.id, "push hook failed").unwrap();
+
+            ask_progression_resume_or_park(&db, &rev.id, "Resume pushing");
+
+            let existing = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&rev.id)
+                        .kind(ExecutionKind::RevisionImplementation)
+                        .status(ExecutionStatus::Ready)
+                        .preferred_workspace_id("ws-other-267")
+                        .build(),
+                )
+                .unwrap();
+
+            db.answer_operator_question(
+                &rev.id,
+                OperatorAnswer::MultipleChoice {
+                    value: "Resume pushing".into(),
+                },
+            )
+            .unwrap();
+
+            let live: Vec<_> = db
+                .list_executions(Some(&rev.id))
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == ExecutionKind::RevisionImplementation && !e.status.is_terminal())
+                .collect();
+            assert_eq!(live.len(), 1, "must keep exactly one non-terminal continuation");
+            assert_eq!(live[0].id, existing.id);
+            assert_eq!(live[0].preferred_workspace_id.as_deref(), Some("ws-other-267"));
+            assert!(!live[0].allow_dirty, "conflicting workspace must not get allow_dirty");
+            assert!(
+                !live[0].prefer_is_soft,
+                "conflicting workspace must not get prefer_is_soft"
+            );
         }
     }
 }
