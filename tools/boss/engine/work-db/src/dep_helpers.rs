@@ -697,6 +697,15 @@ pub(crate) fn insert_validated_dependency_edge(
     Ok(edge)
 }
 
+/// Actor attribution for the two status writes performed by
+/// [`apply_new_edge_effects`].
+pub(crate) struct EdgeEffectActors<'a> {
+    /// Actor recorded when resolving a matching open link-prerequisite question.
+    pub(crate) resolve: &'a str,
+    /// Actor recorded when auto-blocking the dependent on an unfinished prerequisite.
+    pub(crate) block: &'a str,
+}
+
 /// Apply the post-insert side effects of a new dependency edge in the required
 /// order: resolve any matching open link-prerequisite question before the
 /// engine auto-block (which skips an already-blocked dependent), then queue
@@ -709,7 +718,7 @@ pub(crate) fn apply_new_edge_effects(
     prerequisite_id: &str,
     relation: &str,
     now_epoch: &str,
-    actor: &str,
+    actors: EdgeEffectActors<'_>,
 ) -> Result<Option<WorkExecution>> {
     // A worker that asked "wait for <prerequisite>?" is answered by this edge.
     // Resolve it first: the auto-block below skips an already-blocked dependent.
@@ -719,14 +728,14 @@ pub(crate) fn apply_new_edge_effects(
             dependent_id,
             prerequisite_id,
             now_epoch,
-            actor,
+            actors.resolve,
         )?
     } else {
         None
     };
     // Auto-block (Q4): if the new edge introduces a gating prereq, flip
     // the dependent to `blocked` and (defect #2) reap any live worker.
-    let reaped = maybe_engine_block_dependent_as_actor(pending, conn, dependent_id, now_epoch, actor)?;
+    let reaped = maybe_engine_block_dependent_as_actor(pending, conn, dependent_id, now_epoch, actors.block)?;
     if let Some(question) = resolved_link_question {
         crate::prerequisite_edge_resolution::queue_after_edge(conn, dependent_id, &question)?;
         crate::prerequisite_question::stamp_answered_waiting(conn, dependent_id)?;
@@ -766,7 +775,18 @@ pub(crate) fn add_dependency_edge_in_tx_as_actor(
     actor: &str,
 ) -> Result<(WorkItemDependency, Option<WorkExecution>)> {
     let edge = insert_validated_dependency_edge(conn, dependent_id, prerequisite_id, relation, now_epoch)?;
-    let reaped = apply_new_edge_effects(pending, conn, dependent_id, prerequisite_id, relation, now_epoch, actor)?;
+    let reaped = apply_new_edge_effects(
+        pending,
+        conn,
+        dependent_id,
+        prerequisite_id,
+        relation,
+        now_epoch,
+        EdgeEffectActors {
+            resolve: actor,
+            block: actor,
+        },
+    )?;
     Ok((edge, reaped))
 }
 

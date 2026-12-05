@@ -2248,7 +2248,10 @@ impl WorkDb {
             prerequisite_id,
             relation,
             &now,
-            "engine",
+            EdgeEffectActors {
+                resolve: boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+                block: "engine",
+            },
         )?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok((edge, reaped))

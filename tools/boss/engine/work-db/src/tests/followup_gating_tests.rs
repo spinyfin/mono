@@ -763,3 +763,63 @@ fn edge_answers_linked_waiter_and_preserves_other_questions() {
         );
     }
 }
+
+#[test]
+fn cli_add_dependency_records_human_for_link_resolve_and_engine_for_auto_block() {
+    let db = WorkDb::open(temp_db_path("cli-add-dep-actors")).unwrap();
+    let product = create_test_product(&db);
+
+    // Case 1: unfinished prerequisite — link resolution is attributed to human,
+    // while the subsequent dependency auto-block is attributed to engine.
+    let gated_asking = origin_task(&db, &product.id, "Gated asking");
+    let open_prereq = origin_task(&db, &product.id, "Open prereq");
+    ask(&db, &gated_asking, &link_question(&open_prereq));
+    add_edge(&db, &gated_asking.id, &open_prereq.id);
+
+    let parked = task(&db, &gated_asking.id);
+    assert_eq!(parked.status, TaskStatus::Blocked);
+    assert_eq!(parked.last_status_actor, "engine");
+
+    let conn = db.connect().unwrap();
+    let resolve_actor: String = conn
+        .query_row(
+            "SELECT actor FROM task_status_audit
+             WHERE work_item_id = ?1 AND property = 'status' AND basis = 'resolve_matching_link_question'",
+            [&gated_asking.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(resolve_actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
+    let block_actor: String = conn
+        .query_row(
+            "SELECT actor FROM task_status_audit
+             WHERE work_item_id = ?1 AND property = 'status' AND basis = 'maybe_engine_block_dependent'",
+            [&gated_asking.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(block_actor, "engine");
+    drop(conn);
+
+    // Case 2: already-done prerequisite — no auto-block runs, so the restored
+    // todo task retains `human` as its `last_status_actor`.
+    let ready_asking = origin_task(&db, &product.id, "Ready asking");
+    let done_prereq = origin_task(&db, &product.id, "Done prereq");
+    ask(&db, &ready_asking, &link_question(&done_prereq));
+    set_state(&db, &done_prereq.id, "done", None);
+    add_edge(&db, &ready_asking.id, &done_prereq.id);
+
+    let resumed = task(&db, &ready_asking.id);
+    assert_eq!(resumed.status, TaskStatus::Todo);
+    assert_eq!(resumed.last_status_actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
+    let conn = db.connect().unwrap();
+    let ready_resolve_actor: String = conn
+        .query_row(
+            "SELECT actor FROM task_status_audit
+             WHERE work_item_id = ?1 AND property = 'status' AND basis = 'resolve_matching_link_question'",
+            [&ready_asking.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ready_resolve_actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
+}
