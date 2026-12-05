@@ -61,6 +61,28 @@ pub(crate) fn resolve_feedback_target_on(
     }
 }
 
+struct TaskLifecycle {
+    deleted_at: Option<String>,
+    status: String,
+    pr_url: Option<String>,
+}
+
+fn task_lifecycle_row(conn: &Connection, task_id: &str) -> Result<Option<TaskLifecycle>> {
+    conn.query_row(
+        "SELECT deleted_at, status, pr_url FROM tasks WHERE id = ?1",
+        [task_id],
+        |row| {
+            Ok(TaskLifecycle {
+                deleted_at: row.get(0)?,
+                status: row.get(1)?,
+                pr_url: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 fn resolve_guide_implementation_target(conn: &Connection, series_id: &str) -> Result<Option<FeedbackTarget>> {
     let Some((root_task_id, canonical_pr)) = conn
         .query_row(
@@ -72,15 +94,22 @@ fn resolve_guide_implementation_target(conn: &Connection, series_id: &str) -> Re
     else {
         return Ok(None);
     };
-    let Some(task) = query_task(conn, &root_task_id)? else {
+    let Some(owner) = task_lifecycle_row(conn, &root_task_id)? else {
         return Ok(None);
     };
-    if task.deleted_at.is_some() {
+    if owner.deleted_at.is_some() {
         return Ok(None);
     }
-    let chain_root_id = chain_root(conn, &task.id)?;
-    let root = query_task(conn, &chain_root_id)?.unwrap_or(task);
-    let pr_url = root.pr_url.clone().or_else(|| {
+    let chain_root_id = chain_root(conn, &root_task_id)?;
+    let (root_status, root_pr_url) = if chain_root_id == root_task_id {
+        (owner.status, owner.pr_url)
+    } else {
+        match task_lifecycle_row(conn, &chain_root_id)? {
+            Some(chain) => (chain.status, chain.pr_url),
+            None => (owner.status, owner.pr_url),
+        }
+    };
+    let pr_url = root_pr_url.or_else(|| {
         if canonical_pr.is_empty() {
             None
         } else {
@@ -89,7 +118,7 @@ fn resolve_guide_implementation_target(conn: &Connection, series_id: &str) -> Re
     });
     let pr_lifecycle = if pr_url.is_none() {
         DocOwnerPrLifecycle::NoPr
-    } else if root.status == TaskStatus::Done {
+    } else if root_status == TaskStatus::Done.as_str() {
         DocOwnerPrLifecycle::Merged
     } else {
         DocOwnerPrLifecycle::Open

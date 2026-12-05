@@ -299,10 +299,12 @@ async fn never_admitted_review_recovery_command_starts_both_reviewers() {
     }
 }
 
-/// A focus-held answer agent on an out-of-focus task's comment: the command
-/// `dispatch diagnose` prints, and the execution-id refusal, must start it.
-#[tokio::test]
-async fn held_answer_agent_diagnosed_launch_command_starts_it() {
+/// Sync fixture for [`held_answer_agent_diagnosed_launch_command_starts_it`].
+/// Runs the focus-scope check on a regular stack frame and returns only
+/// heap handles / ids so the async test future does not carry full
+/// `WorkComment` / `WorkExecution` values.
+#[inline(never)]
+fn held_answer_agent_fixture() -> (Arc<ServerState>, tempfile::TempDir, String, String) {
     let (state, dir) = focused_state(true);
     let (_, series) = boss_work_db::test_support::seed_published_guide(&state.work_db, 42);
     let comment = boss_work_db::test_support::add_guide_comment(&state.work_db, &series, "why?");
@@ -318,6 +320,34 @@ async fn held_answer_agent_diagnosed_launch_command_starts_it() {
             .unwrap(),
         vec![execution.id.clone()].into_iter().collect()
     );
+    (state, dir, comment.id, execution.id)
+}
+
+/// A focus-held answer agent on an out-of-focus task's comment: the command
+/// `dispatch diagnose` prints, and the execution-id refusal, must start it.
+///
+/// Runs on a dedicated 16 MiB stack. `app_test`'s generated futures plus a
+/// full work-item card overflowed the default thread during this focus-scope
+/// check (Linux CI and Darwin remote both aborted with no assertion).
+#[test]
+fn held_answer_agent_diagnosed_launch_command_starts_it() {
+    std::thread::Builder::new()
+        .name("held-answer-agent".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(held_answer_agent_diagnosed_launch_command_starts_it_body())
+        })
+        .expect("spawn held-answer-agent thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn held_answer_agent_diagnosed_launch_command_starts_it_body() {
+    let (state, dir, comment_id, execution_id) = held_answer_agent_fixture();
 
     let socket = dir.path().join("frontend.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -332,11 +362,11 @@ async fn held_answer_agent_diagnosed_launch_command_starts_it() {
             ));
         }
     });
-    let expected = format!("bossctl agents launch {}", comment.id);
+    let expected = format!("bossctl agents launch {comment_id}");
     let output = cli(&[
         "dispatch",
         "diagnose",
-        &execution.id,
+        &execution_id,
         "--state-root",
         dir.path().to_str().unwrap(),
     ])
@@ -354,7 +384,7 @@ async fn held_answer_agent_diagnosed_launch_command_starts_it() {
         socket.to_str().unwrap(),
         "agents",
         "launch",
-        &execution.id,
+        &execution_id,
     ])
     .await;
     assert!(!output.status.success());
@@ -364,7 +394,7 @@ async fn held_answer_agent_diagnosed_launch_command_starts_it() {
     args.extend(command.split_whitespace().skip(1));
     let output = cli(&args).await;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    wait_running(&state, &execution.id).await;
+    wait_running(&state, &execution_id).await;
     server.abort();
     let _ = server.await;
 }

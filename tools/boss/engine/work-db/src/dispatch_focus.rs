@@ -191,18 +191,34 @@ impl<'a> ScopeResolver<'a> {
     }
 
     fn task_in_scope(&mut self, task_id: &str, depth: usize) -> Result<bool> {
-        let Some(task) = query_task(self.conn, task_id)? else {
+        // Point-read the columns the scope rule uses. Mapping a full `Task`
+        // here puts a several-kilobyte card on every recursive frame, which
+        // overflowed Linux CI once derived projections grew.
+        let Some((product_id, project_id, kind, parent_task_id, origin_task_short_id, explicitly_launched)) = self
+            .conn
+            .query_row(
+                "SELECT product_id, project_id, kind, parent_task_id, origin_task_short_id,
+                        explicitly_launched
+                 FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, bool>(5)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
             return Ok(false);
         };
-        let explicitly_launched: bool = self.conn.query_row(
-            "SELECT explicitly_launched FROM tasks WHERE id = ?1",
-            [task_id],
-            |row| row.get(0),
-        )?;
         if explicitly_launched
-            || self.focus.product_ids.contains(&task.product_id)
-            || task
-                .project_id
+            || self.focus.product_ids.contains(&product_id)
+            || project_id
                 .as_deref()
                 .is_some_and(|project_id| self.focus.project_ids.contains(project_id))
         {
@@ -210,20 +226,20 @@ impl<'a> ScopeResolver<'a> {
         }
         // Walk each parent so an explicitly launched intermediate revision
         // also admits its descendants without admitting its unlaunched root.
-        if task.kind == TaskKind::Revision
-            && let Some(parent) = task.parent_task_id.as_deref()
+        if kind == TaskKind::Revision.as_str()
+            && let Some(parent) = parent_task_id.as_deref()
             && parent != task_id
             && self.resolve(parent, depth + 1)?
         {
             return Ok(true);
         }
-        if let Some(origin_short_id) = task.origin_task_short_id {
+        if let Some(origin_short_id) = origin_task_short_id {
             let origin: Option<String> = self
                 .conn
                 .query_row(
                     "SELECT id FROM tasks WHERE product_id = ?1 AND short_id = ?2
                      ORDER BY deleted_at IS NOT NULL, created_at LIMIT 1",
-                    params![task.product_id, origin_short_id],
+                    params![product_id, origin_short_id],
                     |row| row.get(0),
                 )
                 .optional()?;
