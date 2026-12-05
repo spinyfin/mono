@@ -209,6 +209,8 @@ pub struct LadderRun {
     pub summary: Option<String>,
     /// Why it died, for a run that ended `failed | orphaned | abandoned`.
     pub error: Option<String>,
+    /// Recorded engine abandonment cause.
+    pub abandon_reason: Option<String>,
     pub created_at: i64,
     /// When the run finished, for the question's "when". `None` when the
     /// finish time was never recorded; the question then uses `created_at`.
@@ -430,7 +432,8 @@ fn episode_floor(conn: &Connection, item_id: &str) -> Result<Floor> {
 /// started, are not attempts (the candidate view skips them the same way).
 fn runs_since(conn: &Connection, item_id: &str, since: Floor) -> Result<Vec<LadderRun>> {
     let launch_failed = crate::progression_candidates::launch_failed_sql("x");
-    let error_sql = crate::progression_candidates::execution_error_sql("x");
+    let error_sql = ladder_error_sql();
+    let abandon_sql = ladder_abandon_sql();
     let mut stmt = conn.prepare(&format!(
         "SELECT x.id, x.status, x.progression_disposition,
                 (SELECT value FROM metadata WHERE key = 'progression.fingerprint.' || x.id),
@@ -443,7 +446,8 @@ fn runs_since(conn: &Connection, item_id: &str, since: Floor) -> Result<Vec<Ladd
                 {launch_failed},
                 x.driver,
                 x.model,
-                CAST(x.finished_at AS INTEGER)
+                CAST(x.finished_at AS INTEGER),
+                {abandon_sql}
          FROM work_executions x
          WHERE x.work_item_id = ?1 AND x.kind = 'progression'
            AND x.status IN ('completed', 'failed', 'orphaned', 'abandoned')
@@ -473,27 +477,49 @@ fn runs_since(conn: &Connection, item_id: &str, since: Floor) -> Result<Vec<Ladd
             .maybe_driver(row.get::<_, Option<String>>(9)?)
             .maybe_model(row.get::<_, Option<String>>(10)?)
             .maybe_finished_at(row.get::<_, Option<i64>>(11)?)
+            .maybe_abandon_reason(row.get::<_, Option<String>>(12)?)
             .environment_failed(environment_failed)
             .build())
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The latest unsuccessful non-progression execution on the item or its chain.
+// Dispatch's ghost-active, closed-item, redundant-duplicate and stale-revision
+// paths all record execution_abandoned through task_status_audit::abandon.
+// Read that durable cause even when no worker started or wrote last_error.
+fn ladder_abandon_sql() -> &'static str {
+    "(SELECT a.reason_code FROM task_status_audit a
+      WHERE a.work_item_id = x.work_item_id AND a.execution_id = x.id
+        AND a.property = 'execution_abandoned'
+      ORDER BY a.id DESC LIMIT 1)"
+}
+
+fn ladder_error_sql() -> String {
+    let error = crate::progression_candidates::execution_error_sql("x");
+    let abandon = ladder_abandon_sql();
+    format!(
+        "COALESCE(CASE WHEN x.status = 'cancelled' THEN NULLIF(TRIM(x.cancel_reason), '') END,
+        NULLIF({error}, ''), CASE WHEN x.status = 'abandoned' THEN {abandon} END)"
+    )
+}
+
+/// The latest implementation on the chain, only if it failed.
+/// Cancellation is an intentional stop, not evidence of a worker failure.
 fn last_work_failure(conn: &Connection, item_id: &str) -> Result<Option<evidence::WorkFailure>> {
     let (_, family) = chain_family(conn, item_id)?;
     let placeholders = family.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-    let error_sql = crate::progression_candidates::execution_error_sql("x");
+    let error_sql = ladder_error_sql();
+    let abandon_sql = ladder_abandon_sql();
     let launch_failed = crate::progression_candidates::launch_failed_sql("x");
     let mut stmt = conn.prepare(&format!(
         "SELECT x.status, NULLIF({error_sql}, ''), x.driver, x.model,
                 CAST(COALESCE(x.finished_at, x.created_at) AS INTEGER),
-                {launch_failed}, x.started_at IS NOT NULL, x.run_done_outcome
+                {launch_failed}, x.started_at IS NOT NULL, x.run_done_outcome, {abandon_sql}
          FROM work_executions x
          WHERE x.work_item_id IN ({placeholders})
-           AND x.kind <> 'progression'
-           AND x.status IN ('failed', 'orphaned', 'abandoned', 'cancelled')
-         ORDER BY CAST(COALESCE(x.finished_at, x.created_at) AS INTEGER) DESC, x.id DESC
+           AND x.kind IN ('task_implementation', 'chore_implementation',
+                          'revision_implementation', 'investigation_implementation')
+         ORDER BY CAST(x.created_at AS INTEGER) DESC, x.rowid DESC
          LIMIT 1"
     ))?;
     let failure = stmt
@@ -507,10 +533,11 @@ fn last_work_failure(conn: &Connection, item_id: &str) -> Result<Option<evidence
                 launch_failed: row.get(5)?,
                 started: row.get(6)?,
                 run_done_outcome: row.get(7)?,
+                abandon_reason: row.get(8)?,
             })
         })
         .optional()?;
-    Ok(failure)
+    Ok(failure.filter(|run| matches!(run.status.as_str(), "failed" | "orphaned" | "abandoned")))
 }
 
 /// What the ladder counts for `item_id` now, for an item in `stuck_kind`.

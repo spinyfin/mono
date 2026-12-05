@@ -19,6 +19,7 @@ pub mod code {
     pub const COMPLETED_OTHER: &str = "completed:other";
 
     // ── failed ───────────────────────────────────────────────────────────
+    pub const FAILED_PANE_DEATH: &str = "failed:pane_death";
     pub const FAILED_DECLARED_BLOCKED: &str = "failed:declared_blocked";
     pub const FAILED_DELIVERED_WITHOUT_PR: &str = "failed:delivered_without_pr";
     pub const FAILED_NUDGE_BREAKER: &str = "failed:nudge_breaker";
@@ -222,6 +223,11 @@ fn classify_failed(
         }
     }
 
+    if error.is_some_and(|text| {
+        text.contains("pane died") || text.contains("pane-death") || text.contains("tmux pane dead")
+    }) {
+        return EndReason::new(code::FAILED_PANE_DEATH, "Failed: pane death");
+    }
     if outcome == Some("delivered") {
         return EndReason::new(code::FAILED_DELIVERED_WITHOUT_PR, "Failed: delivered without PR");
     }
@@ -260,7 +266,7 @@ fn classify_orphaned(error: Option<&str>) -> EndReason {
     if text.contains("dead-pid-reconcile:") {
         return EndReason::new(code::ORPHANED_DEAD_PID, "Orphaned: dead PID");
     }
-    if text.contains("pane-death reconcile:") {
+    if text.contains("pane-death reconcile:") || text.contains("pane died") {
         return EndReason::new(code::ORPHANED_PANE_DEATH, "Orphaned: pane death");
     }
     if text.contains("tmux pane dead in session ") {

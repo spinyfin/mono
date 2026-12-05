@@ -2,6 +2,7 @@
 //! cross-fingerprint `worker_failed` regression with distinct terminal
 //! execution ids, the three answers to the engine's question, and the report
 //! buckets that count it.
+use super::evidence::REASON_NOT_RECORDED;
 use super::*;
 use crate::test_support::{create_test_chore, create_test_chore_manual, create_test_product};
 use boss_protocol::{
@@ -899,8 +900,6 @@ fn give_up_question_says_reason_not_recorded_when_nothing_was_stored() {
     );
     assert!(explanation.contains("Progression:"), "{explanation}");
 }
-
-const REASON_NOT_RECORDED: &str = "reason not recorded";
 
 #[test]
 fn a_question_filed_for_enotfound_runs_is_withdrawn_and_the_item_runs_again() {
@@ -1803,4 +1802,68 @@ fn the_progression_failing_bucket_counts_both_a_question_filed_and_a_failure_not
     let question = fx.open_question(&asked).unwrap();
     fx.answer(&question, PARK_IT);
     assert_eq!(bucket(&asked), Some(StuckBucket::Parked));
+}
+
+#[test]
+fn latest_work_failure_ignores_reviewers_and_superseded_failures() {
+    let fx = fx();
+    let item = fx.chore("Implementation history");
+    let failed = fx.failed_work_run(&item, Some("agy quota exhausted"), None, None, 3 * HOUR);
+    let review = fx.work_execution(&item, "failed", 2 * HOUR);
+    fx.sql(&format!(
+        "UPDATE work_executions SET kind = 'pr_review', last_error = 'review error' WHERE id = '{review}'"
+    ));
+    let failure = last_work_failure(&fx.db.connect().unwrap(), &item).unwrap().unwrap();
+    assert_eq!(failure.error.as_deref(), Some("agy quota exhausted"));
+    for status in ["completed", "running", "cancelled"] {
+        let latest = fx.work_execution(&item, status, HOUR);
+        assert!(
+            last_work_failure(&fx.db.connect().unwrap(), &item).unwrap().is_none(),
+            "{status} supersedes {failed}"
+        );
+        fx.sql(&format!("DELETE FROM work_executions WHERE id = '{latest}'"));
+    }
+}
+
+#[test]
+fn ladder_loads_cancel_and_abandon_provenance() {
+    let fx = fx();
+    let item = fx.chore("Recorded engine reasons");
+    let cancelled = fx.work_execution(&item, "cancelled", HOUR);
+    fx.sql(&format!(
+        "UPDATE work_executions SET cancel_reason = 'explicit cancel', last_error = NULL WHERE id = '{cancelled}'"
+    ));
+    let error: String = fx
+        .db
+        .connect()
+        .unwrap()
+        .query_row(
+            &format!("SELECT {} FROM work_executions x WHERE x.id = ?1", ladder_error_sql()),
+            [&cancelled],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(error, "explicit cancel");
+
+    let work = fx.work_execution(&item, "ready", 0);
+    fx.db.mark_execution_redundant(&work).unwrap();
+    let failure = last_work_failure(&fx.db.connect().unwrap(), &item).unwrap().unwrap();
+    assert_eq!(failure.abandon_reason.as_deref(), Some("redundant_duplicate"));
+    assert_eq!(failure.error.as_deref(), Some("redundant_duplicate"));
+    assert!(!evidence::work_line(&failure, now()).contains(REASON_NOT_RECORDED));
+    // Dispatch abandonment records its cause in the audit, without last_error.
+    assert!(evidence::work_line(&failure, now()).contains("Abandoned: redundant duplicate"));
+
+    let attempt = fx.past_run(&item, "completed", Some("progressed"), 0, "fp", S5);
+    crate::task_status_audit::abandon(
+        &fx.db.connect().unwrap(),
+        crate::task_status_audit::abandon_cause::REDUNDANT_DUPLICATE,
+        "UPDATE work_executions SET status = 'abandoned' WHERE id = ?1",
+        [&attempt],
+    )
+    .unwrap();
+    let runs = runs_since(&fx.db.connect().unwrap(), &item, Floor::default()).unwrap();
+    let run = runs.iter().find(|run| run.execution_id == attempt).unwrap();
+    assert_eq!(run.abandon_reason.as_deref(), Some("redundant_duplicate"));
+    assert!(evidence::attempt_detail_line(run).contains("Abandoned: redundant duplicate"));
 }

@@ -13,12 +13,13 @@ pub(super) const REASON_NOT_RECORDED: &str = "reason not recorded";
 
 const EXCERPT_BYTES: usize = 140;
 
-/// Last non-progression execution that ended unsuccessfully on the item.
+/// Latest implementation execution, when it ended unsuccessfully on the item.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub(super) struct WorkFailure {
     pub status: String,
     pub error: Option<String>,
+    pub abandon_reason: Option<String>,
     pub driver: Option<String>,
     pub model: Option<String>,
     pub at: Option<i64>,
@@ -54,12 +55,14 @@ fn classify(
     outcome: Option<&str>,
     started: bool,
     launch_failed: bool,
+    abandon_reason: Option<&str>,
 ) -> FailureClass {
     let end = classify_end_reason(
         EndReasonInput::builder()
             .execution_status(status)
             .maybe_run_done_outcome(outcome)
             .maybe_error_text(error)
+            .maybe_abandon_reason(abandon_reason)
             .execution_started(started)
             .launch_failed(launch_failed)
             .build(),
@@ -77,7 +80,8 @@ fn classify(
         return FailureClass::Unknown;
     }
     match end.value {
-        end_reason_code::FAILED_DRIVER_ERROR
+        end_reason_code::FAILED_PANE_DEATH
+        | end_reason_code::FAILED_DRIVER_ERROR
         | end_reason_code::FAILED_PROGRESSION_TIMEOUT
         | end_reason_code::FAILED_PRE_START
         | end_reason_code::FAILED_SPAWN_CONFIRMATION
@@ -106,47 +110,30 @@ pub(super) fn owner_label(
     outcome: Option<&str>,
     started: bool,
     launch_failed: bool,
+    abandon_reason: Option<&str>,
 ) -> &'static str {
-    let lower = lower_error(error);
-    if lower.contains("quota") || lower.contains("rate limit") || lower.contains("provider limit") {
-        return "quota/provider limit";
-    }
-    if (lower.contains("refusing") && (lower.contains("driver") || lower.contains("spawn")))
-        || lower.contains("turn.failed")
-        || lower.contains("driver reported")
-        || lower.contains("driver error")
-    {
-        return "driver refusal";
-    }
-    if lower.contains("progression-run-timeout") || lower.contains("driver-start-timeout") {
-        return "timed out";
-    }
-    if lower.contains("pane-death")
-        || lower.contains("pane died")
-        || lower.contains("tmux pane dead")
-        || lower.contains("dead-pid")
-    {
-        return "crashed (pane died)";
-    }
-    if lower.contains("stale-worker") {
-        return "stale-worker reap";
-    }
-    if launch_failed || lower.contains("pre-start") || lower.contains("spawn") {
-        return "spawn failure";
-    }
     let end = classify_end_reason(
         EndReasonInput::builder()
             .execution_status(status)
             .maybe_run_done_outcome(outcome)
             .maybe_error_text(error)
+            .maybe_abandon_reason(abandon_reason)
             .execution_started(started)
             .launch_failed(launch_failed)
             .build(),
     );
     match end.value {
-        end_reason_code::FAILED_DRIVER_ERROR => "driver refusal",
+        end_reason_code::FAILED_DRIVER_ERROR => {
+            let lower = lower_error(error);
+            if lower.contains("quota") || lower.contains("rate limit") || lower.contains("provider limit") {
+                "quota/provider limit"
+            } else {
+                "driver refusal"
+            }
+        }
         end_reason_code::FAILED_PROGRESSION_TIMEOUT | end_reason_code::ORPHANED_DRIVER_START_TIMEOUT => "timed out",
-        end_reason_code::ORPHANED_PANE_DEATH
+        end_reason_code::FAILED_PANE_DEATH
+        | end_reason_code::ORPHANED_PANE_DEATH
         | end_reason_code::ORPHANED_TMUX_PANE_DEAD
         | end_reason_code::ORPHANED_DEAD_PID => "crashed (pane died)",
         end_reason_code::ORPHANED_STALE_WORKER_AUTO_REAP | end_reason_code::ORPHANED_STALE_WORKER_RECONCILE => {
@@ -211,6 +198,7 @@ pub(super) fn work_line(failure: &WorkFailure, now: i64) -> String {
         failure.run_done_outcome.as_deref(),
         failure.started,
         failure.launch_failed,
+        failure.abandon_reason.as_deref(),
     );
     let mut parts = Vec::new();
     if let Some(agent) = driver_model(failure.driver.as_deref(), failure.model.as_deref()) {
@@ -226,35 +214,22 @@ pub(super) fn work_line(failure: &WorkFailure, now: i64) -> String {
     )
 }
 
-fn attempt_started(run: &LadderRun) -> bool {
-    !run.launch_failed
-}
-
-fn attempt_label(run: &LadderRun) -> &'static str {
-    if run.completed_as_progressed_or_idle() {
+fn attempt_label(run: &LadderRun) -> String {
+    if run.status == "completed" {
         return match run.disposition {
-            Some(disposition) => match disposition {
-                boss_protocol::ProgressionDisposition::Progressed => "ended progressed",
-                boss_protocol::ProgressionDisposition::NoAction => "ended no_action",
-                boss_protocol::ProgressionDisposition::Asked => "ended asked",
-                boss_protocol::ProgressionDisposition::Withdrawn => "ended withdrawn",
-            },
-            None => "ended completed",
+            Some(disposition) => format!("ended {disposition}"),
+            None => "ended completed".into(),
         };
     }
     owner_label(
         &run.status,
         run.error.as_deref(),
         None,
-        attempt_started(run),
+        !run.launch_failed,
         run.launch_failed,
+        run.abandon_reason.as_deref(),
     )
-}
-
-impl LadderRun {
-    fn completed_as_progressed_or_idle(&self) -> bool {
-        self.status == "completed"
-    }
+    .into()
 }
 
 fn attempt_at(run: &LadderRun) -> Option<i64> {
@@ -274,7 +249,7 @@ fn attempt_context_clause(index: usize, run: &LadderRun, now: i64) -> String {
     format!(
         "{index} {label}{}{}",
         parenthetical(&parts),
-        reason_tail(label, run.error.as_deref(), run.summary.as_deref())
+        reason_tail(&label, run.error.as_deref(), run.summary.as_deref())
     )
 }
 
@@ -284,7 +259,7 @@ pub(super) fn attempt_detail_line(run: &LadderRun) -> String {
     format!(
         "- run {} {label}{}",
         run.execution_id,
-        reason_tail(label, run.error.as_deref(), run.summary.as_deref())
+        reason_tail(&label, run.error.as_deref(), run.summary.as_deref())
     )
 }
 
@@ -311,14 +286,15 @@ pub(super) fn infrastructure_opener(runs: &[LadderRun]) -> String {
 
 fn class_of_run(run: &LadderRun) -> FailureClass {
     if run.status == "completed" {
-        return FailureClass::Work;
+        return FailureClass::Unknown;
     }
     classify(
         &run.status,
         run.error.as_deref(),
         None,
-        attempt_started(run),
+        !run.launch_failed,
         run.launch_failed,
+        run.abandon_reason.as_deref(),
     )
 }
 
@@ -329,6 +305,7 @@ fn class_of_work(failure: &WorkFailure) -> FailureClass {
         failure.run_done_outcome.as_deref(),
         failure.started,
         failure.launch_failed,
+        failure.abandon_reason.as_deref(),
     )
 }
 
@@ -356,7 +333,7 @@ pub(super) fn context_evidence(work: Option<&WorkFailure>, show_work: bool, runs
     if show_work {
         match work {
             Some(failure) => lines.push(work_line(failure, now)),
-            None => lines.push(format!("Last work run: {REASON_NOT_RECORDED}")),
+            None => lines.push("Last work run: no current implementation failure recorded".into()),
         }
     }
     if !runs.is_empty() {
@@ -388,7 +365,7 @@ mod tests {
     #[test]
     fn driver_refusal_and_quota_labels() {
         assert_eq!(
-            owner_label("failed", Some("turn.failed: model refused"), None, true, false),
+            owner_label("failed", Some("turn.failed: model refused"), None, true, false, None),
             "driver refusal"
         );
         assert_eq!(
@@ -397,7 +374,8 @@ mod tests {
                 Some("agy quota exhausted: Individual quota reached. Resets in 52h"),
                 None,
                 true,
-                false
+                false,
+                None
             ),
             "quota/provider limit"
         );
@@ -411,13 +389,17 @@ mod tests {
                 Some("progression-run-timeout: elapsed 1800s (limit 1800s)"),
                 None,
                 true,
-                false
+                false,
+                None
             ),
             "timed out"
         );
-        assert_eq!(owner_label("failed", None, None, true, false), REASON_NOT_RECORDED);
         assert_eq!(
-            owner_label("orphaned", Some("the pane died"), None, true, false),
+            owner_label("failed", None, None, true, false, None),
+            REASON_NOT_RECORDED
+        );
+        assert_eq!(
+            owner_label("orphaned", Some("the pane died"), None, true, false, None),
             "crashed (pane died)"
         );
     }
@@ -426,6 +408,7 @@ mod tests {
     fn work_line_omits_execution_ids_and_names_the_agent() {
         let line = work_line(
             &WorkFailure {
+                abandon_reason: None,
                 status: "failed".into(),
                 error: Some("claude quota exhausted: Individual quota reached".into()),
                 driver: Some("claude".into()),
@@ -447,6 +430,7 @@ mod tests {
     #[test]
     fn unrecorded_work_and_attempts_say_so() {
         let work = WorkFailure {
+            abandon_reason: None,
             status: "failed".into(),
             error: None,
             driver: None,
@@ -481,6 +465,7 @@ mod tests {
     #[test]
     fn keep_trying_follows_infra_not_work() {
         let quota = WorkFailure {
+            abandon_reason: None,
             status: "failed".into(),
             error: Some("agy quota exhausted".into()),
             driver: Some("agy".into()),
@@ -491,6 +476,7 @@ mod tests {
             run_done_outcome: None,
         };
         let blocked = WorkFailure {
+            abandon_reason: None,
             status: "failed".into(),
             error: Some("worker declared it could not complete".into()),
             driver: None,
@@ -523,5 +509,39 @@ mod tests {
             None,
             &[progressed]
         ));
+    }
+    #[test]
+    fn completed_administrative_attempts_do_not_make_infra_work_hard() {
+        let quota = WorkFailure::builder()
+            .status("failed")
+            .error("agy quota exhausted")
+            .started(true)
+            .launch_failed(false)
+            .build();
+        for (reason, disposition, count) in [
+            (LadderReason::LadderExhausted, ProgressionDisposition::Progressed, 2),
+            (LadderReason::NoActionStreak, ProgressionDisposition::NoAction, 3),
+        ] {
+            let attempt = LadderRun::builder()
+                .execution_id("exec_admin")
+                .status("completed")
+                .disposition(disposition)
+                .created_at(1)
+                .build();
+            assert!(recommend_keep_trying(reason, Some(&quota), &vec![attempt; count]));
+        }
+    }
+
+    #[test]
+    fn declared_blocked_takes_precedence_over_infra_words() {
+        let error = Some("cannot spawn the service because its configuration needs a decision; quota mentioned");
+        assert_eq!(
+            owner_label("failed", error, Some("blocked"), true, false, None),
+            "declared it could not complete"
+        );
+        assert_eq!(
+            classify("failed", error, Some("blocked"), true, false, None),
+            FailureClass::Work
+        );
     }
 }
