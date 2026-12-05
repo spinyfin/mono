@@ -76,6 +76,7 @@ struct BossMacApp: App {
                 LogViewerCommand()
                 MetricsCommand()
                 TokenUsageCommand()
+                GatekeeperDigestCommand()
                 UIStallsCommand()
                 TerminalLoopCommand()
             }
@@ -200,6 +201,12 @@ struct BossMacApp: App {
         .environmentObject(chatModel)
         .defaultSize(width: 1180, height: 720)
 
+        Window("Gatekeeper Digest", id: "gatekeeper-digest") {
+            GatekeeperDigestWindow()
+        }
+        .environmentObject(chatModel)
+        .defaultSize(width: 960, height: 680)
+
         Window("UI Stalls", id: "ui-stalls") {
             UIStallsViewer()
         }
@@ -320,6 +327,25 @@ private struct TokenUsageCommand: View {
             }
         }
         .keyboardShortcut("o", modifiers: [.command, .shift])
+    }
+}
+
+private struct GatekeeperDigestCommand: View {
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
+    @AppStorage("boss.gatekeeperDigest.visible", store: BossDefaults.store) private var isOpen = false
+
+    var body: some View {
+        Button("Gatekeeper Digest") {
+            if isOpen {
+                isOpen = false
+                dismissWindow(id: "gatekeeper-digest")
+            } else {
+                isOpen = true
+                openWindow(id: "gatekeeper-digest")
+            }
+        }
+        .keyboardShortcut("d", modifiers: [.command, .shift])
     }
 }
 
@@ -564,6 +590,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 BossMetricsCapture.schedule(to: path, after: BossCaptureArgs.shared.captureAfter)
             } else if TokenUsageCapture.enabled {
                 TokenUsageCapture.schedule(to: path, after: BossCaptureArgs.shared.captureAfter)
+            } else if BossGatekeeperDigestCapture.enabled {
+                BossGatekeeperDigestCapture.schedule(to: path, after: BossCaptureArgs.shared.captureAfter)
             } else {
                 BossWindowCapture.scheduleCapture(
                     to: path,

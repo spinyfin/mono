@@ -340,6 +340,10 @@ struct ContentView: View {
             }
 
             ToolbarItem(placement: .primaryAction) {
+                GatekeeperDigestToolbarButton(model: model)
+            }
+
+            ToolbarItem(placement: .primaryAction) {
                 UpdateBadgeToolbarButton(updateModel: updateModel, quitRequest: updateQuitRequest)
             }
         }

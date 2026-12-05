@@ -855,11 +855,13 @@ final class EngineClient: @unchecked Sendable {
             if eventType == "work_invalidated" {
                 let productId = eventPayload["product_id"] as? String
                 let itemIds = eventPayload["item_ids"] as? [String] ?? []
+                let reason = eventPayload["reason"] as? String
                 emit(.workInvalidated(
                     topic: topic,
                     productId: productId,
                     itemIds: itemIds,
-                    invalidationClass: InvalidationClass(wire: eventPayload["class"] as? String)
+                    invalidationClass: InvalidationClass(wire: eventPayload["class"] as? String),
+                    reason: reason
                 ))
             } else if eventType == "resync_required" {
                 emit(.resyncRequired)
@@ -1900,6 +1902,27 @@ final class EngineClient: @unchecked Sendable {
         case "work_item_revealed":
             let id = payload["id"] as? String ?? ""
             emit(.workItemRevealed(id: id, requestId: envelopeRequestId))
+        case "gatekeeper_digest":
+            guard let digestPayload = payload["digest"] as? [String: Any],
+                  let digest = parseGatekeeperDigest(digestPayload)
+            else {
+                emit(.error(message: "received invalid gatekeeper_digest payload", requestId: envelopeRequestId))
+                break
+            }
+            emit(.gatekeeperDigest(digest: digest, requestId: envelopeRequestId))
+        case "gatekeeper_event":
+            guard let detailPayload = payload["detail"] as? [String: Any],
+                  let detail = parseGatekeeperEventDetail(detailPayload)
+            else {
+                emit(.error(message: "received invalid gatekeeper_event payload", requestId: envelopeRequestId))
+                break
+            }
+            emit(.gatekeeperEvent(detail: detail, requestId: envelopeRequestId))
+        case "gatekeeper_rejected":
+            let eventId = payload["event_id"] as? String
+            let reason = payload["reason"] as? String ?? "unknown"
+            let message = payload["message"] as? String ?? "Gatekeeper request rejected."
+            emit(.gatekeeperRejected(eventId: eventId, reason: reason, message: message, requestId: envelopeRequestId))
         default:
             return false
         }
