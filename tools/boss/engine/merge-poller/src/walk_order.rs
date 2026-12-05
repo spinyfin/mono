@@ -130,6 +130,15 @@ impl PassState {
         self.tiering().active_products = products.filter(|products| !products.is_empty());
     }
 
+    /// Unix epoch [`crate::probe_tier::probe_by_tier`] uses to decide dormancy.
+    /// Tests pin this so a fixture `updatedAt` cannot age out against the wall
+    /// clock. Production leaves it unset, and the pass reads `now_epoch_secs`
+    /// at plan time.
+    #[cfg(test)]
+    pub(crate) fn set_epoch_now(&self, epoch: i64) {
+        self.tiering().epoch_now = Some(epoch);
+    }
+
     /// The probe-tier memory. Never held across an await.
     pub(crate) fn tiering(&self) -> MutexGuard<'_, crate::probe_tier::TierState> {
         self.tiering.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
