@@ -62,6 +62,8 @@ pub struct WaitRecord {
     pub declared_after_seq: Option<u64>,
     /// Durable `execution_declared_waits.id` when backed by `WorkDb`.
     pub wait_id: Option<String>,
+    /// Generation stored in SQLite, distinct from the live park/resume identity.
+    pub durable_generation: Option<u64>,
     /// Monotonic per-execution wait generation.
     #[builder(default)]
     pub generation: u64,
@@ -71,6 +73,7 @@ pub struct WaitRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitDeclareError {
     DurationZero,
+    Persistence(String),
     DurationTooLong {
         requested: u64,
         max: u64,
@@ -86,6 +89,7 @@ pub enum WaitDeclareError {
 impl std::fmt::Display for WaitDeclareError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            WaitDeclareError::Persistence(error) => write!(f, "failed to persist wait: {error}"),
             WaitDeclareError::DurationZero => {
                 write!(f, "duration must be at least 1 second")
             }
@@ -125,6 +129,7 @@ pub struct WaitRegistry {
     inner: Mutex<HashMap<String, WaitState>>,
     submit_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     work_db: Option<Arc<WorkDb>>,
+    declaration_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl std::fmt::Debug for WaitRegistry {
@@ -148,6 +153,7 @@ impl WaitRegistry {
             inner: Mutex::new(HashMap::new()),
             submit_locks: Mutex::new(HashMap::new()),
             work_db: Some(work_db),
+            declaration_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -246,9 +252,18 @@ impl WaitRegistry {
             declared_after_seq,
             proposal_id,
         } = input;
-        let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
-        let state = guard.entry(execution_id.clone()).or_default();
-        Self::validate(duration_secs, state.total_granted_secs)?;
+        // Serialize direct callers too, without blocking reads or unrelated executions.
+        let declaration_lock = self
+            .declaration_locks
+            .lock()
+            .expect("WaitRegistry mutex poisoned")
+            .entry(execution_id.clone())
+            .or_default()
+            .clone();
+        let _declaration_guard = declaration_lock
+            .lock()
+            .expect("WaitRegistry declaration mutex poisoned");
+        self.check(&execution_id, duration_secs)?;
 
         let expires_at_epoch = now_epoch_secs.saturating_add(duration_secs as i64);
         let (wait_id, generation) = if let Some(work_db) = &self.work_db {
@@ -262,20 +277,17 @@ impl WaitRegistry {
                 .granted_secs(duration_secs)
                 .maybe_declared_after_seq(declared_after_seq)
                 .build();
-            match work_db.record_declared_wait(durable_input) {
-                Ok(recorded) => (Some(recorded.wait_id), recorded.generation),
-                Err(err) => {
-                    tracing::warn!(
-                        execution_id = %execution_id,
-                        ?err,
-                        "failed to persist durable wait declaration; tracking in memory only"
-                    );
-                    (None, state.generation.saturating_add(1))
-                }
-            }
+            let recorded = work_db
+                .record_declared_wait(durable_input)
+                .map_err(|err| WaitDeclareError::Persistence(err.to_string()))?;
+            (Some(recorded.wait_id), recorded.generation)
         } else {
-            (None, state.generation.saturating_add(1))
+            (None, 0)
         };
+        let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
+        let state = guard.entry(execution_id.clone()).or_default();
+        let durable_generation = wait_id.as_ref().map(|_| generation);
+        let generation = generation.max(state.generation.saturating_add(1));
 
         let record = WaitRecord::builder()
             .reason(reason)
@@ -285,6 +297,7 @@ impl WaitRegistry {
             .granted_secs(duration_secs)
             .maybe_declared_after_seq(declared_after_seq)
             .maybe_wait_id(wait_id)
+            .maybe_durable_generation(durable_generation)
             .generation(generation)
             .build();
         state.total_granted_secs = state.total_granted_secs.saturating_add(duration_secs);
@@ -296,6 +309,7 @@ impl WaitRegistry {
             execution_id = %execution_id,
             wait_id = record.wait_id.as_deref().unwrap_or("(in-memory)"),
             generation,
+            durable_generation = record.durable_generation,
             reason = %record.reason,
             waiting_on = record.waiting_on.as_deref().unwrap_or("(none)"),
             duration_secs,
@@ -684,6 +698,25 @@ mod tests {
         assert_eq!(waits[0].state, boss_work_db::DurableWaitState::Renewed);
         assert_eq!(waits[0].superseded_by_generation, Some(2));
         assert_eq!(waits[1].state, boss_work_db::DurableWaitState::Cancelled);
+    }
+
+    #[test]
+    fn installing_a_durable_identity_keeps_the_live_generation_monotonic() {
+        let (_dir, db, exec_id) = seed_db_execution();
+        let registry = WaitRegistry::with_work_db(db.clone());
+        let input = DeclareWaitInput::builder()
+            .execution_id(&exec_id)
+            .reason("compile")
+            .duration_secs(60)
+            .now_epoch_secs(1_000)
+            .proposal_id("same-proposal")
+            .build();
+        let first = registry.declare_with(input.clone()).unwrap();
+        let second = registry.declare_with(input).unwrap();
+        assert!(second.generation > first.generation);
+        assert_eq!(second.durable_generation, first.durable_generation);
+        assert_eq!(second.wait_id, first.wait_id);
+        assert_eq!(db.list_durable_waits_for_execution(&exec_id).unwrap().len(), 1);
     }
 
     #[test]

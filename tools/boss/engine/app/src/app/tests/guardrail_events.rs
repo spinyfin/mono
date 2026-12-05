@@ -226,3 +226,57 @@ async fn server_state_stale_reaper_reports_unconfirmed_pane_teardown_separately(
         }
     );
 }
+
+#[tokio::test]
+async fn failed_wait_insert_rolls_back_acceptance_and_retry_supersedes_before_expiry() {
+    let (state, _dir) = test_server_state();
+    let (exec_id, peer_pid) = seed_worker(&state, "retry wait persistence");
+    let conn = rusqlite::Connection::open(state.work_db.path()).unwrap();
+    for (key, duration, expected_count) in [("initial", 120, 1), ("renewal", 180, 2)] {
+        conn.execute_batch("CREATE TRIGGER reject_wait BEFORE INSERT ON execution_declared_waits BEGIN SELECT RAISE(ABORT, 'injected wait storage failure'); END;").unwrap();
+        let reply = call_handler(
+            &state,
+            Some(peer_pid),
+            FrontendRequest::SubmitProposal {
+                run_id: exec_id.clone(),
+                kind: ProposalKind::Wait,
+                payload: json!({"duration_secs": duration, "reason": "compile"}),
+                idempotency_key: Some(key.to_owned()),
+            },
+        )
+        .await;
+        assert!(!matches!(reply, FrontendEvent::ProposalSubmitted { .. }), "{reply:?}");
+        assert!(
+            state
+                .work_db
+                .find_worker_proposal_by_idempotency_key(&exec_id, key)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            state.work_db.list_durable_waits_for_execution(&exec_id).unwrap().len(),
+            expected_count - 1
+        );
+        conn.execute_batch("DROP TRIGGER reject_wait").unwrap();
+        let accepted = submit_wait_proposal(&state, peer_pid, &exec_id, duration, "compile", key).await;
+        let replay = submit_wait_proposal(&state, peer_pid, &exec_id, duration, "compile", key).await;
+        assert_eq!(accepted.id, replay.id);
+        assert_eq!(
+            state.work_db.list_durable_waits_for_execution(&exec_id).unwrap().len(),
+            expected_count
+        );
+    }
+    let waits = state.work_db.list_durable_waits_for_execution(&exec_id).unwrap();
+    assert_eq!(waits[0].state, DurableWaitState::Renewed);
+    assert_eq!(waits[0].superseded_by_generation, Some(2));
+    assert_eq!(state.wait_registry.total_granted_secs(&exec_id), 300);
+    // Startup reconciliation is independent of the in-memory registry.
+    let observed = waits[1].expires_at + 1;
+    assert_eq!(
+        state.work_db.reconcile_durable_waits(observed).unwrap().expired_waits,
+        1
+    );
+    let events = state.work_db.list_execution_guardrail_events(&exec_id).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].wait_generation, Some(2));
+}
