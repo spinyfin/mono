@@ -9,10 +9,11 @@ Boss measures host suspension time using paired monotonic OS clocks rather than 
 - **`tools/boss/engine/host-suspension` (`boss-host-suspension`)** — pure, synchronous leaf crate owning:
   - `HostIdentity` (`host_id`, optional physical `machine_id`, per-boot `boot_id`)
   - `HostClockSample` (bracketed wall-epoch anchor, continuous/awake nanosecond counters, explicit units, read-bracket uncertainty)
-  - `HostClock` trait, `FakeHostClock`, `UnsupportedHostClock`, and OS adapters (`macos::MacosHostClock`, `linux::LinuxHostClock`)
+  - `HostClock` trait, `FakeHostClock`, `UnsupportedHostClock`, shared Unix `clock_gettime` bracket reader (`posix`), and OS adapters (`macos::MacosHostClock`, `linux::LinuxHostClock`)
   - `evaluate_bracket` and `SampleBracket` / `BracketDiscontinuity` / `EpochDiscontinuity`
   - `bounded_suspension_overlap` and `SuspensionOverlap` / `SleepOverlapTruth`
   - `HostClockSampler` (pure state machine tracking consecutive brackets and diagnostics)
+- **`tools/boss/engine/spoke/src/main.rs` (`boss-spoke`)** — reuses `boss-host-suspension` via `platform_clock_for_host` for its boot identity and paired-clock `Stamp` readings.
 - **`tools/boss/engine/core/src/host_timing.rs` (`boss_engine_runtime::host_timing`)** — engine diagnostic caller wired into `tools/boss/engine/app/src/app/server.rs`:
   - Captures an initial sample synchronously on startup.
   - Runs a periodic diagnostic loop via `boss_task_scope::spawn` (default 15 s; optional `BOSS_HOST_TIMING_INTERVAL_SECONDS` override clamped to `1..=3600`, `MissedTickBehavior::Skip`).
@@ -63,10 +64,12 @@ Empirically on Apple Silicon macOS, single-sample `read_uncertainty_ns` is **0.3
 
 A `SampleBracket` measures the _total quantity_ of host suspension `S in [S_min, S_max]` inside `[start_wall_unix_ms, end_wall_unix_ms]`. It does **not** locate exact `[sleep_start, sleep_end)` edges inside the bracket.
 
-For any wall-epoch query window `[q_start, q_end]` overlapping a valid same-host bracket with in-window length `L_in` and out-of-window length `L_out = (b_end - b_start) - L_in`, `bounded_suspension_overlap` computes exact pigeonhole bounds:
+For any wall-epoch query window `[q_start, q_end]` overlapping a valid same-host bracket with wall-clock in-window length `L_in`, out-of-window length `L_out = (b_end - b_start) - L_in`, and tolerated wall-vs-continuous skew `K = bracket.epoch_skew_abs_ms()`, `bounded_suspension_overlap` computes conservative pigeonhole bounds:
 
-- `max_overlap = min(S_max, L_in)`
-- `min_overlap = min(max(0, S_min - L_out), max_overlap)`
+- `max_overlap = min(S_max, L_in + K)`
+- `min_overlap = min(max(0, S_min - (L_out + K)), max_overlap)`
+
+Carrying `K` keeps the monotonic suspension quantity distinct from wall-epoch alignment uncertainty: a sub-threshold wall-clock step or long-bracket oscillator/NTP drift cannot silently drop monotonic sleep, fabricate a `Confirmed` overlap, or emit a zero-uncertainty point estimate. When `K = 0`, these reduce to exact pigeonhole bounds.
 
 Across a sequence of non-overlapping brackets covering `[q_start, q_end]`:
 

@@ -19,11 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub use boss_host_suspension::{
-    BracketConfig, BracketDiscontinuity, BracketOutcome, ClockError, ClockPairKind, ClockUnits, EpochDiscontinuity,
-    FakeHostClock, HostClock, HostClockSample, HostClockSampler, HostIdentity, LOCAL_HOST_ID, OverlapCoverage,
-    SampleBracket, SampleStep, SamplerAvailability, SamplerDiagnostics, SleepOverlapTruth, SuspensionOverlap,
-    UnsupportedHostClock, bounded_suspension_overlap, evaluate_bracket, platform_clock,
+use boss_host_suspension::{
+    BracketConfig, BracketOutcome, ClockError, HostClock, HostClockSample, HostClockSampler, SampleStep,
+    SamplerAvailability, SamplerDiagnostics, platform_clock,
 };
 use tokio::task::JoinHandle;
 
@@ -328,6 +326,8 @@ pub fn spawn_with_clock(clock: Box<dyn HostClock>, config: HostTimingConfig) -> 
 
 #[cfg(test)]
 mod tests {
+    use boss_host_suspension::{FakeHostClock, LOCAL_HOST_ID, UnsupportedHostClock};
+
     use super::*;
 
     const BASE_WALL_MS: i64 = 1_796_400_000_000;
