@@ -132,6 +132,29 @@ pub struct PrLifecycleProbe {
     /// so Review-lane captions can name the outstanding checks.
     #[builder(default)]
     pub outstanding_required_checks: Vec<String>,
+    /// All checks observed on the PR's current head commit (passed, failed, and
+    /// queued/running), with status label and build URL. Includes review-signal
+    /// checks and Trunk's merge-queue bookkeeping check when they are present
+    /// on the head; merge-gating still classifies those leaves separately.
+    #[builder(default)]
+    pub pr_checks: Vec<PrHeadCheck>,
+}
+
+/// One status check or check run observed on the PR's current head commit.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct PrHeadCheck {
+    pub name: String,
+    /// `"passed"` | `"failed"` | `"pending"`
+    pub state: String,
+    /// Human-readable status (`"passed"`, `"skipped"`, `"failed"`, `"running"`, `"queued"`, …).
+    pub status_label: String,
+    pub conclusion: Option<String>,
+    pub target_url: Option<String>,
+    /// GitHub `isRequired`. Missing on a stored leaf is treated as required so
+    /// pre-flag `ci_required_detail` rows keep their original meaning.
+    #[builder(default = true)]
+    pub is_required: bool,
 }
 
 impl PrLifecycleProbe {

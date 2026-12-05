@@ -303,7 +303,9 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::ResolveGatekeeperEvent { .. } | R::WriteGatekeeperNotes { .. } => {
             ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
         }
-        R::RecheckWorkerLiveness { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::RecheckPrChecks { .. } | R::RecheckWorkerLiveness { .. } => {
+            ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+        }
         // Payload-dependent: the duplicate guard is off under `force_duplicate`.
         // Worker/progression do not follow that flag.
         // New work goes through followup-task proposals, including bulk creates

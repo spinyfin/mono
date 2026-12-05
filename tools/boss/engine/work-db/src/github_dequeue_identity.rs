@@ -65,6 +65,15 @@ fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
+fn normalize_trigger_pr_head(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("trunk:") {
+        return None;
+    }
+    let head = crate::merge_queue_rebounce_pr_head(trimmed).trim();
+    (!head.is_empty()).then_some(head)
+}
+
 fn sql_placeholders(count: usize) -> String {
     vec!["?"; count].join(",")
 }
@@ -81,7 +90,11 @@ pub(crate) fn persist_revision_ci_fix_target(
     created_via: &str,
     requested: &RevisionCiFixTarget,
 ) -> Result<()> {
-    let explicit_head = non_empty_trimmed(requested.target_head_sha.as_deref());
+    let explicit_head = requested
+        .target_head_sha
+        .as_deref()
+        .and_then(normalize_trigger_pr_head)
+        .map(str::to_owned);
     let target_attempt_id = non_empty_trimmed(requested.target_attempt_id.as_deref()).or_else(|| {
         created_via
             .strip_prefix(CREATED_VIA_CI_FIX_PREFIX)
@@ -107,7 +120,8 @@ pub(crate) fn persist_revision_ci_fix_target(
                 |row| row.get::<_, Option<String>>(0),
             )
             .optional()?
-            .flatten();
+            .flatten()
+            .and_then(|raw| normalize_trigger_pr_head(&raw).map(str::to_owned));
     }
     if target_head_sha.is_none() {
         let has_dequeue_head = table_has_column(conn, "tasks", "github_dequeue_head_sha")?;
@@ -193,20 +207,29 @@ pub(crate) fn revision_matches_current_ci_failure(
         attempt_head = attempt.head_sha_at_trigger.as_deref();
     }
 
-    if let (Some(explicit_head), Some(att_head)) = (rev_target.target_head_sha.as_deref(), attempt_head)
+    let attempt_is_trunk = attempt_head.is_some_and(|h| h.trim().starts_with("trunk:"));
+    let normalized_explicit_head = rev_target
+        .target_head_sha
+        .as_deref()
+        .and_then(normalize_trigger_pr_head);
+    let normalized_attempt_head = attempt_head.and_then(normalize_trigger_pr_head);
+    if let (Some(explicit_head), Some(att_head)) = (normalized_explicit_head, normalized_attempt_head)
         && explicit_head != att_head
     {
         return false;
     }
 
-    let target_head_sha = rev_target.target_head_sha.as_deref().or(attempt_head);
+    let target_head_sha = normalized_explicit_head.or(normalized_attempt_head);
     let current_head = root_heads
         .pr_head_sha
         .as_deref()
         .or(root_heads.github_dequeue_head_sha.as_deref());
 
     if let Some(cur) = current_head {
-        target_head_sha == Some(cur)
+        match target_head_sha {
+            Some(target) => target == cur,
+            None => attempt_is_trunk,
+        }
     } else {
         true
     }
@@ -450,21 +473,23 @@ fn resolve_matching_ci_fix_roots(
 
 impl crate::WorkDb {
     /// Enrich a previously stored event on replay without reviving a cleared
-    /// departure or attributing it to a later merge attempt.
+    /// departure or attributing it to a later merge attempt. Returns `true`
+    /// when the stored dequeue head moved so callers can invalidate board
+    /// state even when no standing merge request remains active.
     pub fn reconcile_github_dequeue_head(
         &self,
         work_item_id: &str,
         pr_url: &str,
         event_created_at: i64,
         head_sha: &str,
-    ) -> Result<()> {
-        self.connect()?.execute(
+    ) -> Result<bool> {
+        let changed = self.connect()?.execute(
             "UPDATE tasks SET github_dequeue_head_sha = ?4
              WHERE id = ?1 AND github_dequeue_pr_url = ?2 AND github_dequeue_at = ?3
                AND github_dequeue_head_sha IS NOT ?4",
             rusqlite::params![work_item_id, pr_url, event_created_at, head_sha],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 }
 
