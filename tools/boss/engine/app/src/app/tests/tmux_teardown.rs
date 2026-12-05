@@ -506,21 +506,21 @@ async fn pool_teardown_hook_recovers_from_refusal_and_failed_identity_clear() {
 /// `reap_tmux_worker_with` probes and fires an optional callback when
 /// `send-keys ... Escape` arrives so tests can simulate Grok emitting
 /// `turn_completed` in response to ACP `session/cancel`.
-struct ScriptedGrokTmuxLog {
+struct ScriptedTmuxLog {
     calls: Vec<Vec<String>>,
     escape_at: Option<std::time::Instant>,
     kill_at: Option<std::time::Instant>,
 }
 
-struct ScriptedGrokTmuxRunner {
+struct ScriptedTmuxRunner {
     token: String,
-    log: std::sync::Mutex<ScriptedGrokTmuxLog>,
+    log: std::sync::Mutex<ScriptedTmuxLog>,
     on_escape: Option<Box<dyn Fn() + Send + Sync>>,
     pane_dead: bool,
     session_missing: bool,
 }
 
-impl ScriptedGrokTmuxRunner {
+impl ScriptedTmuxRunner {
     fn new(token: impl Into<String>, on_escape: Option<Box<dyn Fn() + Send + Sync>>) -> Arc<Self> {
         Self::with_state(token, on_escape, false, false)
     }
@@ -541,7 +541,7 @@ impl ScriptedGrokTmuxRunner {
     ) -> Arc<Self> {
         Arc::new(Self {
             token: token.into(),
-            log: std::sync::Mutex::new(ScriptedGrokTmuxLog {
+            log: std::sync::Mutex::new(ScriptedTmuxLog {
                 calls: Vec::new(),
                 escape_at: None,
                 kill_at: None,
@@ -566,7 +566,7 @@ impl ScriptedGrokTmuxRunner {
 }
 
 #[async_trait::async_trait]
-impl boss_tmux::CommandRunner for ScriptedGrokTmuxRunner {
+impl boss_tmux::CommandRunner for ScriptedTmuxRunner {
     async fn run(
         &self,
         _program: &std::path::Path,
@@ -783,7 +783,7 @@ async fn grok_propose_done_mid_turn_cancels_open_turn_captures_usage_and_reaps_p
 
     let updates_for_cb = updates_path.clone();
     let events_for_cb = events_path.clone();
-    let runner = ScriptedGrokTmuxRunner::new(
+    let runner = ScriptedTmuxRunner::new(
         token,
         Some(Box::new(move || {
             let updates = updates_for_cb.clone();
@@ -972,7 +972,7 @@ async fn grok_missing_turn_completed_reaps_after_bound_with_specific_reason() {
     assert_eq!(pool.claim_worker(&execution_id, None).await.unwrap(), "worker-1");
     state.worker_registry.register_run_slot(&execution_id, 1);
 
-    let runner = ScriptedGrokTmuxRunner::new(token, None);
+    let runner = ScriptedTmuxRunner::new(token, None);
     let tmux =
         boss_tmux::Tmux::with_runner_and_socket("/opt/homebrew/bin/tmux", runner.clone(), boss_tmux::TEST_SOCKET_PATH)
             .unwrap();
@@ -1098,7 +1098,7 @@ async fn grok_already_completed_turn_captures_usage_without_escape() {
     db.set_run_transcript_path_if_unset(&execution_id, updates_path.to_str().unwrap())
         .unwrap();
 
-    let runner = ScriptedGrokTmuxRunner::new(token, None);
+    let runner = ScriptedTmuxRunner::new(token, None);
     let tmux =
         boss_tmux::Tmux::with_runner_and_socket("/opt/homebrew/bin/tmux", runner.clone(), boss_tmux::TEST_SOCKET_PATH)
             .unwrap();
@@ -1226,7 +1226,7 @@ fn expected_completed_grok_usage() -> RunUsageFields {
 async fn grok_dead_pane_captures_usage_without_escape() {
     let (state, dir) = test_server_state();
     let execution_id = seed_completed_grok_run(&state, &dir, "boss-1-grok-dead", "tok-grok-dead");
-    let runner = ScriptedGrokTmuxRunner::dead_pane("tok-grok-dead");
+    let runner = ScriptedTmuxRunner::dead_pane("tok-grok-dead");
     let tmux =
         boss_tmux::Tmux::with_runner_and_socket("/opt/homebrew/bin/tmux", runner.clone(), boss_tmux::TEST_SOCKET_PATH)
             .unwrap();
@@ -1259,7 +1259,7 @@ async fn grok_dead_pane_captures_usage_without_escape() {
 async fn grok_dead_pane_without_turn_completed_does_not_claim_ingest_failed() {
     let (state, dir) = test_server_state();
     let execution_id = seed_open_grok_run(&state, &dir, "boss-1-grok-dead-open", "tok-grok-dead-open");
-    let runner = ScriptedGrokTmuxRunner::dead_pane("tok-grok-dead-open");
+    let runner = ScriptedTmuxRunner::dead_pane("tok-grok-dead-open");
     let tmux =
         boss_tmux::Tmux::with_runner_and_socket("/opt/homebrew/bin/tmux", runner.clone(), boss_tmux::TEST_SOCKET_PATH)
             .unwrap();
@@ -1293,7 +1293,7 @@ async fn grok_dead_pane_without_turn_completed_does_not_claim_ingest_failed() {
 async fn grok_missing_session_captures_usage_without_escape() {
     let (state, dir) = test_server_state();
     let execution_id = seed_completed_grok_run(&state, &dir, "boss-1-grok-gone", "tok-grok-gone");
-    let runner = ScriptedGrokTmuxRunner::missing_session("tok-grok-gone");
+    let runner = ScriptedTmuxRunner::missing_session("tok-grok-gone");
     let tmux =
         boss_tmux::Tmux::with_runner_and_socket("/opt/homebrew/bin/tmux", runner.clone(), boss_tmux::TEST_SOCKET_PATH)
             .unwrap();
@@ -1408,7 +1408,7 @@ async fn grok_teardown_stalled_db_does_not_hold_back_kill() {
         let _ = conn.execute_batch("ROLLBACK;");
         let _ = unlocked_tx.send(());
     });
-    let runner = ScriptedGrokTmuxRunner::new(
+    let runner = ScriptedTmuxRunner::new(
         "tok-stalled",
         Some(Box::new(move || {
             // Signal without waiting: a blocking handshake here would stall
@@ -1535,7 +1535,7 @@ async fn assert_completed_ingest_outlives_settle(
     kind: &str,
     session_name: &str,
     token: &str,
-    runner: Arc<ScriptedGrokTmuxRunner>,
+    runner: Arc<ScriptedTmuxRunner>,
 ) {
     use std::time::{Duration, Instant};
 
@@ -1591,21 +1591,21 @@ async fn grok_completed_ingest_outliving_settle_still_persists_usage() {
         "live",
         "boss-1-grok-late-live",
         "tok-late-live",
-        ScriptedGrokTmuxRunner::new("tok-late-live", None),
+        ScriptedTmuxRunner::new("tok-late-live", None),
     )
     .await;
     assert_completed_ingest_outlives_settle(
         "dead pane",
         "boss-1-grok-late-dead",
         "tok-late-dead",
-        ScriptedGrokTmuxRunner::dead_pane("tok-late-dead"),
+        ScriptedTmuxRunner::dead_pane("tok-late-dead"),
     )
     .await;
     assert_completed_ingest_outlives_settle(
         "missing session",
         "boss-1-grok-late-gone",
         "tok-late-gone",
-        ScriptedGrokTmuxRunner::missing_session("tok-late-gone"),
+        ScriptedTmuxRunner::missing_session("tok-late-gone"),
     )
     .await;
 }
@@ -1622,7 +1622,7 @@ async fn grok_failed_ingest_usage_unavailable_write_does_not_hold_back_kill() {
     state.run_cost_capture.set_persist_blocked_for_test(true);
     let execution_id = seed_completed_grok_run(&state, &dir, "boss-1-grok-fail-ingest", "tok-fail-ingest");
     let stall = arm_grok_ingest_db_stall(&state);
-    let runner = ScriptedGrokTmuxRunner::new("tok-fail-ingest", None);
+    let runner = ScriptedTmuxRunner::new("tok-fail-ingest", None);
     let tmux =
         boss_tmux::Tmux::with_runner_and_socket("/opt/homebrew/bin/tmux", runner.clone(), boss_tmux::TEST_SOCKET_PATH)
             .unwrap();

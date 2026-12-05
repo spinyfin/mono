@@ -93,6 +93,7 @@ fn capture_error_from_custody(error: anyhow::Error) -> CaptureError {
 }
 
 mod active_time;
+pub use active_time::TurnSettlement;
 #[cfg(test)]
 mod active_time_tests;
 mod native;
@@ -992,22 +993,27 @@ impl RunCostCapture {
             .remove(execution_id);
     }
 
-    /// Whether the parent transcript has an emitted start without an end.
-    /// Teardown uses this after capture to let the driver flush a turn boundary.
-    pub async fn has_open_turn(&self, execution_id: &str) -> bool {
+    /// Settlement state of the parent transcript's latest turn.
+    /// Teardown uses this after capture to decide whether to drain a pending
+    /// Claude native `turn_duration` row or interrupt a live open turn.
+    pub async fn turn_settlement(&self, execution_id: &str) -> TurnSettlement {
         let state = self
             .inner
             .lock()
             .expect("run cost capture mutex poisoned")
             .get(execution_id)
             .cloned();
-        let Some(state) = state else { return false };
+        let Some(state) = state else {
+            return TurnSettlement::Settled;
+        };
         let state = state.lock().await;
         state
             .parent_path
             .as_ref()
             .and_then(|path| state.tails.get(path))
-            .is_some_and(|tail| tail.accumulator.active_time.has_open_turn())
+            .map_or(TurnSettlement::Settled, |tail| {
+                tail.accumulator.active_time.settlement()
+            })
     }
 }
 

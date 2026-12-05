@@ -53,11 +53,61 @@ fn current_codex_complete_and_interrupted_turns_both_capture_native_time() {
 #[test]
 fn native_duration_supersedes_claude_boundary_time_without_double_counting() {
     let mut accumulator = capture(include_str!("testdata/claude_2_1_336_timing.jsonl"));
+    assert_eq!(
+        accumulator.active_time.settlement(),
+        TurnSettlement::AwaitingClaudeNative
+    );
     let native = json!({"type":"system","subtype":"turn_duration","uuid":"duration","durationMs":54});
     for _ in 0..2 {
         accumulator.ingest(Path::new("timing.jsonl"), &native, false);
     }
     assert_eq!(accumulator.snapshot().unwrap().agent_active_ms, Some(54));
+    assert_eq!(accumulator.active_time.settlement(), TurnSettlement::Settled);
+}
+
+#[test]
+fn distinct_claude_turn_duration_records_after_one_user_prompt_accumulate_and_replay_idempotently() {
+    let mut timing = active_time::ActiveTime::default();
+    timing.ingest(&json!({
+        "type": "user",
+        "uuid": "prompt-1",
+        "timestamp": "2026-12-04T10:00:00.000Z",
+        "message": {"role": "user", "content": "start work"}
+    }));
+    timing.ingest(&json!({
+        "type": "assistant",
+        "timestamp": "2026-12-04T10:00:00.100Z",
+        "message": {"id": "msg-1", "role": "assistant", "stop_reason": "end_turn"}
+    }));
+    assert_eq!(timing.total(), Some(100));
+    assert_eq!(timing.settlement(), TurnSettlement::AwaitingClaudeNative);
+
+    let first_native = json!({
+        "type": "system",
+        "subtype": "turn_duration",
+        "uuid": "dur-1",
+        "durationMs": 120,
+        "timestamp": "2026-12-04T10:00:00.120Z"
+    });
+    let second_native = json!({
+        "type": "system",
+        "subtype": "turn_duration",
+        "uuid": "dur-2",
+        "durationMs": 350,
+        "timestamp": "2026-12-04T10:00:05.000Z"
+    });
+
+    timing.ingest(&first_native);
+    assert_eq!(timing.total(), Some(120));
+    assert_eq!(timing.settlement(), TurnSettlement::Settled);
+
+    timing.ingest(&second_native);
+    assert_eq!(timing.total(), Some(470));
+
+    // Replaying either or both records must stay idempotent.
+    timing.ingest(&first_native);
+    timing.ingest(&second_native);
+    assert_eq!(timing.total(), Some(470));
 }
 
 #[test]

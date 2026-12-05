@@ -6,9 +6,16 @@
 //! the progress tailer may already have stopped when the execution completed.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use boss_engine_runtime::run_cost::TurnSettlement;
 
 use super::*;
+
+const INTERRUPT_SETTLE_TIMEOUT: Duration = Duration::from_secs(8);
+const NATIVE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const STALE_OPEN_TURN_AGE_MS: i64 = 5 * 60 * 1_000;
 
 struct TeardownInterrupt<'a> {
     tmux: &'a Tmux,
@@ -48,30 +55,78 @@ impl ServerState {
             let Some((driver, path, root)) = resolved else {
                 return Ok::<(), anyhow::Error>(());
             };
-            if !self.capture_turn_snapshot(execution_id, &path, root.as_deref()).await? {
+            if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
                 return Ok(());
             }
+            let settlement = self.capture_turn_snapshot(execution_id, &path, root.as_deref()).await?;
             let Some((tmux, session)) = transport else {
                 return Ok(());
             };
+            match settlement {
+                TurnSettlement::Settled => return Ok(()),
+                TurnSettlement::AwaitingClaudeNative => {
+                    return self.drain_claude_native(execution_id, &path, root.as_deref()).await;
+                }
+                TurnSettlement::Open { last_timestamp_ms } => {
+                    if let Some(last_ms) = last_timestamp_ms
+                        && now_epoch_ms().saturating_sub(last_ms) > STALE_OPEN_TURN_AGE_MS
+                    {
+                        tracing::debug!(execution_id, last_ms, "skipping teardown interrupt for stale open turn");
+                        return Ok(());
+                    }
+                }
+            }
             let Some(plan) = driver.interrupt_plan() else {
                 return Ok(());
             };
             boss_engine_driver::send_interrupt_gesture(Some(&plan), &mut TeardownInterrupt { tmux, session }).await?;
             loop {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if !self.capture_turn_snapshot(execution_id, &path, root.as_deref()).await? {
-                    return Ok(());
+                tokio::time::sleep(POLL_INTERVAL).await;
+                match self.capture_turn_snapshot(execution_id, &path, root.as_deref()).await? {
+                    TurnSettlement::Settled => return Ok(()),
+                    TurnSettlement::AwaitingClaudeNative => {
+                        return self.drain_claude_native(execution_id, &path, root.as_deref()).await;
+                    }
+                    TurnSettlement::Open { .. } => {}
                 }
             }
         };
-        match tokio::time::timeout(Duration::from_secs(8), capture).await {
+        match tokio::time::timeout(INTERRUPT_SETTLE_TIMEOUT, capture).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(execution_id, %error, "final turn timing capture failed"),
             Err(_) => tracing::warn!(
                 execution_id,
                 "driver did not flush turn timing before teardown deadline"
             ),
+        }
+    }
+
+    async fn drain_claude_native(
+        &self,
+        execution_id: &str,
+        path: &std::path::Path,
+        root: Option<&std::path::Path>,
+    ) -> anyhow::Result<()> {
+        let drain = async {
+            loop {
+                tokio::time::sleep(POLL_INTERVAL).await;
+                if !matches!(
+                    self.capture_turn_snapshot(execution_id, path, root).await?,
+                    TurnSettlement::AwaitingClaudeNative
+                ) {
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
+        };
+        match tokio::time::timeout(NATIVE_DRAIN_TIMEOUT, drain).await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::debug!(
+                    execution_id,
+                    "claude native turn_duration did not arrive before drain deadline; keeping timestamp fallback"
+                );
+                Ok(())
+            }
         }
     }
 
@@ -83,7 +138,7 @@ impl ServerState {
         execution_id: &str,
         path: &std::path::Path,
         root: Option<&std::path::Path>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<TurnSettlement> {
         let capture = self.run_cost_capture.clone();
         let db = self.work_db.clone();
         let id = execution_id.to_owned();
@@ -93,9 +148,17 @@ impl ServerState {
         tokio::task::spawn_blocking(move || {
             runtime.block_on(async {
                 capture.capture_and_persist(&db, &id, &path, root.as_deref()).await?;
-                Ok(capture.has_open_turn(&id).await)
+                Ok(capture.turn_settlement(&id).await)
             })
         })
         .await?
     }
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
