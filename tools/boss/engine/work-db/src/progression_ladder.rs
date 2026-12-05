@@ -87,6 +87,9 @@ use boss_protocol::{OperatorAnswerType, OperatorQuestion, ProgressionDisposition
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[path = "progression_ladder_evidence.rs"]
+mod evidence;
+
 pub(super) const MIGRATION_ID: &str = "20261110_1800_progression_ladder";
 
 /// The choices of the question the engine files, in the order the card shows them.
@@ -177,17 +180,16 @@ impl LadderReason {
         }
     }
 
-    fn recommendation(self) -> &'static str {
-        match self {
-            Self::LadderExhausted | Self::WorkerFailedCap | Self::NoActionStreak | Self::InfrastructureFailure => {
-                "I recommend Park it because Boss's own attempts have not moved this item, so whether it is still \
-                 wanted is yours to say."
-            }
-            Self::NetworkRetryBudget => {
-                "I recommend Keep trying because every check found the service answering, so the failures point at \
-                 an unsteady connection rather than at this item; choose it once the connection has settled."
-            }
+    fn recommendation(self, keep_trying: bool) -> &'static str {
+        if self == Self::NetworkRetryBudget {
+            return "I recommend Keep trying because every check found the service answering, so the failures point at \
+                    an unsteady connection rather than at this item; choose it once the connection has settled.";
         }
+        if keep_trying {
+            return "I recommend Keep trying because the recorded failures are in Boss's machinery, not in this item.";
+        }
+        "I recommend Park it because Boss's own attempts have not moved this item, so whether it is still \
+         wanted is yours to say."
     }
 }
 
@@ -207,7 +209,16 @@ pub struct LadderRun {
     pub summary: Option<String>,
     /// Why it died, for a run that ended `failed | orphaned | abandoned`.
     pub error: Option<String>,
+    /// Recorded engine abandonment cause.
+    pub abandon_reason: Option<String>,
     pub created_at: i64,
+    /// When the run finished, for the question's "when". `None` when the
+    /// finish time was never recorded; the question then uses `created_at`.
+    pub finished_at: Option<i64>,
+    /// Driver that launched the run, when recorded.
+    pub driver: Option<String>,
+    /// Model the driver received, when recorded.
+    pub model: Option<String>,
     /// The run's agent never started: the engine failed to launch it. Not an
     /// attempt on the item, so the infrastructure-failure rung does not count it.
     #[builder(default)]
@@ -222,10 +233,6 @@ impl LadderRun {
     /// True when this run is not evidence about the item.
     fn skipped_as_item_failure(&self) -> bool {
         self.launch_failed || self.environment_failed
-    }
-
-    fn infrastructure_failure(&self) -> bool {
-        matches!(self.status.as_str(), "failed" | "orphaned" | "abandoned")
     }
 
     fn completed_as(&self, disposition: ProgressionDisposition) -> bool {
@@ -425,7 +432,8 @@ fn episode_floor(conn: &Connection, item_id: &str) -> Result<Floor> {
 /// started, are not attempts (the candidate view skips them the same way).
 fn runs_since(conn: &Connection, item_id: &str, since: Floor) -> Result<Vec<LadderRun>> {
     let launch_failed = crate::progression_candidates::launch_failed_sql("x");
-    let error_sql = crate::progression_candidates::execution_error_sql("x");
+    let error_sql = ladder_error_sql();
+    let abandon_sql = ladder_abandon_sql();
     let mut stmt = conn.prepare(&format!(
         "SELECT x.id, x.status, x.progression_disposition,
                 (SELECT value FROM metadata WHERE key = 'progression.fingerprint.' || x.id),
@@ -435,7 +443,11 @@ fn runs_since(conn: &Connection, item_id: &str, since: Floor) -> Result<Vec<Ladd
                  ORDER BY p.created_at DESC, p.id DESC LIMIT 1),
                 NULLIF({error_sql}, ''),
                 CAST(x.created_at AS INTEGER),
-                {launch_failed}
+                {launch_failed},
+                x.driver,
+                x.model,
+                CAST(x.finished_at AS INTEGER),
+                {abandon_sql}
          FROM work_executions x
          WHERE x.work_item_id = ?1 AND x.kind = 'progression'
            AND x.status IN ('completed', 'failed', 'orphaned', 'abandoned')
@@ -462,10 +474,70 @@ fn runs_since(conn: &Connection, item_id: &str, since: Floor) -> Result<Vec<Ladd
             .maybe_error(error)
             .created_at(row.get(7)?)
             .launch_failed(row.get(8)?)
+            .maybe_driver(row.get::<_, Option<String>>(9)?)
+            .maybe_model(row.get::<_, Option<String>>(10)?)
+            .maybe_finished_at(row.get::<_, Option<i64>>(11)?)
+            .maybe_abandon_reason(row.get::<_, Option<String>>(12)?)
             .environment_failed(environment_failed)
             .build())
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+// Dispatch's ghost-active, closed-item, redundant-duplicate and stale-revision
+// paths all record execution_abandoned through task_status_audit::abandon.
+// Read that durable cause even when no worker started or wrote last_error.
+fn ladder_abandon_sql() -> &'static str {
+    "(SELECT a.reason_code FROM task_status_audit a
+      WHERE a.work_item_id = x.work_item_id AND a.execution_id = x.id
+        AND a.property = 'execution_abandoned'
+      ORDER BY a.id DESC LIMIT 1)"
+}
+
+fn ladder_error_sql() -> String {
+    let error = crate::progression_candidates::execution_error_sql("x");
+    let abandon = ladder_abandon_sql();
+    format!(
+        "COALESCE(CASE WHEN x.status = 'cancelled' THEN NULLIF(TRIM(x.cancel_reason), '') END,
+        NULLIF({error}, ''), CASE WHEN x.status = 'abandoned' THEN {abandon} END)"
+    )
+}
+
+/// The latest implementation on the chain, only if it failed.
+/// Cancellation is an intentional stop, not evidence of a worker failure.
+fn last_work_failure(conn: &Connection, item_id: &str) -> Result<Option<evidence::WorkFailure>> {
+    let (_, family) = chain_family(conn, item_id)?;
+    let placeholders = family.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+    let error_sql = ladder_error_sql();
+    let abandon_sql = ladder_abandon_sql();
+    let launch_failed = crate::progression_candidates::launch_failed_sql("x");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT x.status, NULLIF({error_sql}, ''), x.driver, x.model,
+                CAST(COALESCE(x.finished_at, x.created_at) AS INTEGER),
+                {launch_failed}, x.started_at IS NOT NULL, x.run_done_outcome, {abandon_sql}
+         FROM work_executions x
+         WHERE x.work_item_id IN ({placeholders})
+           AND x.kind IN ('task_implementation', 'chore_implementation',
+                          'revision_implementation', 'investigation_implementation')
+         ORDER BY CAST(x.created_at AS INTEGER) DESC, x.rowid DESC
+         LIMIT 1"
+    ))?;
+    let failure = stmt
+        .query_row(rusqlite::params_from_iter(family.iter()), |row| {
+            Ok(evidence::WorkFailure {
+                status: row.get(0)?,
+                error: row.get(1)?,
+                driver: row.get(2)?,
+                model: row.get(3)?,
+                at: row.get(4)?,
+                launch_failed: row.get(5)?,
+                started: row.get(6)?,
+                run_done_outcome: row.get(7)?,
+                abandon_reason: row.get(8)?,
+            })
+        })
+        .optional()?;
+    Ok(failure.filter(|run| matches!(run.status.as_str(), "failed" | "orphaned" | "abandoned")))
 }
 
 /// What the ladder counts for `item_id` now, for an item in `stuck_kind`.
@@ -803,24 +875,27 @@ fn run_lines(runs: &[LadderRun]) -> String {
         lines.push(format!("- ({skipped} earlier runs not shown)"));
     }
     for run in runs.iter().skip(skipped) {
-        let how = match (&run.disposition, run.infrastructure_failure()) {
-            (_, true) => format!("ended {}", run.status),
-            (Some(disposition), false) => format!("ended {disposition}"),
-            (None, false) => format!("ended {}", run.status),
-        };
-        let said = run
-            .summary
-            .as_deref()
-            .or(run.error.as_deref())
-            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|text| !text.is_empty())
-            .map_or_else(String::new, |text| format!(": {text}"));
-        lines.push(format!("- run {} {how}{said}", run.execution_id));
+        lines.push(evidence::attempt_detail_line(run));
     }
     lines.join("\n")
 }
 
-fn explanation(reason: LadderReason, task: &Task, runs: &[LadderRun], details: Option<&str>) -> String {
+fn explanation(
+    reason: LadderReason,
+    task: &Task,
+    runs: &[LadderRun],
+    work: Option<&evidence::WorkFailure>,
+    details: Option<&str>,
+) -> String {
+    let show_work = task.blocked_reason.as_deref() == Some("worker_failed") || work.is_some();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let evidence_text = evidence::context_evidence(work, show_work, runs, now);
+    let opener = if reason == LadderReason::InfrastructureFailure {
+        evidence::infrastructure_opener(runs)
+    } else {
+        reason.context().to_owned()
+    };
+    let keep_trying = evidence::recommend_keep_trying(reason, work, runs);
     let counted = if reason == LadderReason::InfrastructureFailure {
         "The two runs that failed"
     } else {
@@ -828,17 +903,22 @@ fn explanation(reason: LadderReason, task: &Task, runs: &[LadderRun], details: O
     };
     let details = match details {
         Some(details) => details.to_owned(),
-        None => format!("{counted}:\n{}", run_lines(runs)),
+        None if evidence_text.is_empty() => format!("{counted}:\n{}", run_lines(runs)),
+        None => format!("{evidence_text}\n{counted}:\n{}", run_lines(runs)),
+    };
+    let evidence_block = if evidence_text.is_empty() {
+        String::new()
+    } else {
+        format!("\n{evidence_text}")
     };
     format!(
-        "Context:\n{context} The item is `{name}`, stuck as `{state}`.\n\
+        "Context:\n{opener} The item is `{name}`, stuck as `{state}`.{evidence_block}\n\
          Park it: hides the item from the board and stops all automatic upkeep for it until you un-park it, when Boss \
          re-checks it before any work resumes. Archive it: closes the item for good. Keep trying: Boss's progression \
          agents get a fresh set of attempts, and nothing is asked of you again unless they run out again.\n\
          Recommendation:\n{recommendation}\n\
          Details:\n{details}",
-        context = reason.context(),
-        recommendation = reason.recommendation(),
+        recommendation = reason.recommendation(keep_trying),
         name = task.name,
         state = task
             .blocked_reason
@@ -902,6 +982,7 @@ pub(crate) fn file_question_with_details(
         )
         .optional()?
         .with_context(|| format!("{item_id} has no progression run to hang a question on"))?;
+    let work = last_work_failure(conn, item_id)?;
     let question = OperatorQuestion {
         text: QUESTION_TEXT.to_owned(),
         answer_type: OperatorAnswerType::multiple_choice(vec![
@@ -909,7 +990,7 @@ pub(crate) fn file_question_with_details(
             boss_protocol::OperatorChoiceOption::archive(ARCHIVE_IT),
             boss_protocol::OperatorChoiceOption::resume(KEEP_TRYING),
         ]),
-        explanation: explanation(reason, &task, &runs, details),
+        explanation: explanation(reason, &task, &runs, work.as_ref(), details),
     };
     question
         .answer_type

@@ -1734,7 +1734,12 @@ fn torn_down_driver_failures_count_toward_the_cap_without_launch_backoff() {
                 f.db.claim_run_progress_session_identity(&execution, session).unwrap();
             }
             f.db.clear_run_progress_session_identity(&execution).unwrap();
-            f.db.fail_progression_execution(&execution, error).unwrap().unwrap();
+            let failed = f.db.fail_progression_execution(&execution, error).unwrap().unwrap();
+            assert_eq!(
+                failed.last_error.as_deref(),
+                Some(error),
+                "driver/timeout failure must record last_error"
+            );
             assert!(f.db.progression_launch_backoff().unwrap().is_none());
         }
         assert!(f.clauses(&id).infrastructure_failing);
