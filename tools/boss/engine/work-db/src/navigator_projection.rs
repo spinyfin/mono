@@ -390,8 +390,9 @@ fn project(
             _ => None,
         };
         let reason = wire_reason(&projection.placement.reason);
-        let label =
-            question_reason_label(family, &projection.actions, &reason).unwrap_or_else(|| reason_label(&reason));
+        let label = question_reason_label(family, &projection.actions, &reason)
+            .or_else(|| specific_wait_reason_label(family, runtimes, &reason))
+            .unwrap_or_else(|| reason_label(&reason));
         projections.insert(
             root_id.clone(),
             NavigatorProjection {
@@ -1158,6 +1159,74 @@ fn question_reason_label(
     })
 }
 
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn is_dependency_status_summary(summary: &boss_protocol::StatusReasonSummary) -> bool {
+    !summary.blockers.is_empty() || summary.summary.to_ascii_lowercase().contains("dependency")
+}
+
+/// Prefer the engine's concrete wait/block sentence over a coarse Navigator
+/// wait bucket label so Navigator rows and review popovers agree with kanban
+/// cards (for example `"Waiting for a review reservation"` or
+/// `"Waiting for isse#259 to merge (dependency)"`).
+fn specific_wait_reason_label(
+    family: &FamilyCards<'_>,
+    runtimes: &HashMap<&str, &TaskRuntime>,
+    reason: &boss_protocol::NavigatorReason,
+) -> Option<String> {
+    let boss_protocol::NavigatorReason::Waiting { wait } = reason else {
+        return None;
+    };
+    let root_rt = runtimes.get(family.root.id.as_str()).copied();
+    match wait {
+        boss_protocol::NavigatorWait::ReviewQueued => {
+            if let Some(rt) = root_rt
+                && rt.dispatch_wait_reason.as_deref() == Some(DISPATCH_WAIT_REASON_REVIEW_RESERVATION)
+                && let Some(label) = rt
+                    .dispatch_wait_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return Some(capitalize_first(label));
+            }
+            None
+        }
+        boss_protocol::NavigatorWait::WaitingDependency => {
+            if let Some(summary) = family.root.blocked_status_summary.as_ref() {
+                return Some(summary.summary.clone());
+            }
+            if let Some(summary) = family.root.in_progress_revision_status.as_ref()
+                && is_dependency_status_summary(summary)
+            {
+                return Some(summary.summary.clone());
+            }
+            if let Some(label) = root_rt
+                .and_then(|rt| rt.dispatch_wait_label.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(capitalize_first(label));
+            }
+            None
+        }
+        boss_protocol::NavigatorWait::Quota
+        | boss_protocol::NavigatorWait::FocusHeld
+        | boss_protocol::NavigatorWait::ChainHold => root_rt
+            .and_then(|rt| rt.dispatch_wait_label.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(capitalize_first),
+        _ => None,
+    }
+}
+
 fn reason_label(reason: &boss_protocol::NavigatorReason) -> String {
     match reason {
         boss_protocol::NavigatorReason::Merged { .. } => "Merged".to_owned(),
@@ -1210,6 +1279,39 @@ fn encode_sort_key(key: &nav::SortKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dependency_status_summary_requires_blockers_or_dependency_wording() {
+        let running = boss_protocol::StatusReasonSummary::builder()
+            .tone("progress")
+            .summary("queued or running")
+            .build();
+        assert!(!is_dependency_status_summary(&running));
+        let queued = boss_protocol::StatusReasonSummary::builder()
+            .tone("progress")
+            .summary("ready for the dispatcher's next pass")
+            .build();
+        assert!(!is_dependency_status_summary(&queued));
+        let by_wording = boss_protocol::StatusReasonSummary::builder()
+            .tone("pending")
+            .summary("Waiting for isse#259 to merge (dependency)")
+            .build();
+        assert!(is_dependency_status_summary(&by_wording));
+        let by_blockers = boss_protocol::StatusReasonSummary::builder()
+            .tone("pending")
+            .summary("Waiting for parser")
+            .blockers(vec![
+                boss_protocol::WaitBlockerRef::builder()
+                    .work_item_id("task_dep")
+                    .product_id("prod")
+                    .kind("task")
+                    .title("Add parser support")
+                    .status("in_review")
+                    .build(),
+            ])
+            .build();
+        assert!(is_dependency_status_summary(&by_blockers));
+    }
 
     #[test]
     fn plain_required_review_is_not_an_intervention_during_admission() {

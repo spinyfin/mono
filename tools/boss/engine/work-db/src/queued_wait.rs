@@ -59,11 +59,19 @@ impl DispatchWait {
     /// short id.
     fn behind(code: &str, blocker: Option<DispatchWaitBlocker>) -> Self {
         let named = blocker.as_ref().and_then(blocker_short_label);
-        let label = match (code, named) {
-            (DISPATCH_WAIT_REASON_PROJECT_ORDER, Some(name)) => {
-                format!("waiting for {name}, an earlier task in its project")
+        let label = match (code, blocker.as_ref()) {
+            (DISPATCH_WAIT_REASON_WAITING_DEPENDENCY, Some(blocker)) => {
+                super::status_reason::waiting_dependency_wait_label(blocker)
+                    .or_else(|| named.as_ref().map(|name| format!("waiting for {name}")))
+                    .unwrap_or_else(|| dispatch_wait_phrase(code))
             }
-            (_, Some(name)) => format!("waiting for {name}"),
+            (DISPATCH_WAIT_REASON_PROJECT_ORDER, _) => match named {
+                Some(name) => format!("waiting for {name}, an earlier task in its project"),
+                None => dispatch_wait_phrase(code),
+            },
+            (_, Some(_)) => named
+                .map(|name| format!("waiting for {name}"))
+                .unwrap_or_else(|| dispatch_wait_phrase(code)),
             (_, None) => dispatch_wait_phrase(code),
         };
         Self {
@@ -612,20 +620,7 @@ fn blocker_is_live(conn: &Connection, work_item_id: &str) -> Result<bool> {
 }
 
 fn blocker_for(conn: &Connection, id: &str) -> Result<Option<DispatchWaitBlocker>> {
-    if let Some(task) = query_task(conn, id)? {
-        return Ok(Some(DispatchWaitBlocker {
-            work_item_id: task.id,
-            product_id: task.product_id,
-            short_id: task.short_id,
-            kind: "task".into(),
-        }));
-    }
-    Ok(query_project(conn, id)?.map(|project| DispatchWaitBlocker {
-        work_item_id: project.id,
-        product_id: project.product_id,
-        short_id: project.short_id,
-        kind: "project".into(),
-    }))
+    super::status_reason::dispatch_blocker_for(conn, id)
 }
 
 /// Persisted dispatch hold, read together from the execution row.

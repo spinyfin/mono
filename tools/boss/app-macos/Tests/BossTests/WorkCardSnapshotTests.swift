@@ -64,6 +64,8 @@ final class WorkCardSnapshotTests: XCTestCase {
         "createdVia",
         "hasInProgressRevision",
         "inRevisionBlockedOnly",
+        "inProgressRevisionStatus",
+        "blockedStatusSummary",
         "hasInProgressCiFixRevision",
         "hasAttachments",
         "sourceAutomationId",
@@ -616,6 +618,42 @@ final class WorkCardSnapshotTests: XCTestCase {
                 },
                 mutate: {
                     var t = $0; t.inRevisionBlockedOnly = true; return t
+                }
+            ),
+            Case(
+                name: "inProgressRevisionStatus",
+                context: review,
+                base: {
+                    var t = Self.makeTask(id: "task_1", status: "in_review")
+                    t.prURL = "https://github.com/brianduff/isse/pull/260"
+                    t.hasInProgressRevision = true
+                    t.inProgressRevisionStatus = nil
+                    return t
+                },
+                mutate: {
+                    var t = $0
+                    t.inProgressRevisionStatus = StatusReasonSummary(
+                        tone: "pending",
+                        summary: "Waiting for isse#259 to merge (dependency)"
+                    )
+                    return t
+                }
+            ),
+            Case(
+                name: "blockedStatusSummary",
+                context: backlog,
+                base: {
+                    var t = Self.makeTask(id: "task_1", status: "blocked")
+                    t.blockedStatusSummary = nil
+                    return t
+                },
+                mutate: {
+                    var t = $0
+                    t.blockedStatusSummary = StatusReasonSummary(
+                        tone: "pending",
+                        summary: "Waiting for isse#259 to merge (dependency)"
+                    )
+                    return t
                 }
             ),
             Case(
@@ -2246,6 +2284,40 @@ final class WorkCardSnapshotTests: XCTestCase {
         let retrying = slice(reason: "CI retrying: HTTP 504 in checks (1/2)")
         XCTAssertNil(retrying.blockedByPrefix)
         XCTAssertEqual(retrying.blockedBy, "CI retrying: HTTP 504 in checks (1/2)")
+    }
+
+    /// Engine `blockedStatusSummary` is the card sentence when both it and the
+    /// app-composed `blockedBy` titles are present.
+    func testTitleSlicePrefersEngineBlockedSummaryOverAppBlockedBy() {
+        var task = Self.makeTask(id: "task_engine_block", name: "Needs parser", status: "blocked")
+        task.blockedStatusSummary = StatusReasonSummary(
+            tone: "pending",
+            summary: "Waiting for isse#259 to merge (dependency)",
+            blockers: [
+                WaitBlockerRef(
+                    workItemID: "task_dep",
+                    productID: "prod_test",
+                    shortID: 259,
+                    title: "Add parser support",
+                    status: "in_review",
+                    prURL: "https://github.com/brianduff/isse/pull/259",
+                    prLabel: "isse#259",
+                    stateLabel: "in review"
+                ),
+            ]
+        )
+        let slice = WorkBoardCardTitleRowSlice(
+            snapshot: WorkCardSnapshot.build(
+                task: task,
+                context: WorkCardSnapshotContext(
+                    column: .doing,
+                    blockedBy: "Add parser support"
+                )
+            )
+        )
+        XCTAssertNil(slice.blockedByPrefix)
+        XCTAssertEqual(slice.blockedBy, "Waiting for isse#259 to merge (dependency)")
+        XCTAssertFalse(slice.blockedBy?.hasPrefix("Blocked by") ?? false)
     }
 
     // MARK: - WorkCardLiveStatus (entry 6 observation detach)

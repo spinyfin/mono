@@ -102,6 +102,16 @@ pub fn compact_pr_label(pr_url: &str) -> Option<String> {
     Some(format!("{repo}#{number}"))
 }
 
+/// `repo#n` from a canonical or decorated github.com pull-request URL.
+///
+/// Same host/owner/repo/`pull` validation as [`compact_pr_label`], but omits
+/// the owner so cards can show a short local label such as `isse#259`.
+pub fn repo_pr_label(pr_url: &str) -> Option<String> {
+    let (_, repo, _) = split_pr_url(pr_url)?;
+    let number = pr_number_from_url(pr_url)?;
+    Some(format!("{repo}#{number}"))
+}
+
 /// Normalize a decorated GitHub PR URL to a case-folded identity.
 pub fn canonical_pr_url(pr_url: &str) -> Option<String> {
     let slug = repo_from_pr_url_lenient(pr_url)?;
@@ -477,6 +487,20 @@ mod tests {
         );
         assert_eq!(compact_pr_label("https://example.com/acme/widget/pull/9"), None);
         assert_eq!(compact_pr_label("not-a-url"), None);
+    }
+
+    #[test]
+    fn repo_pr_label_formats_repo_number() {
+        assert_eq!(
+            repo_pr_label("https://github.com/brianduff/isse/pull/259").as_deref(),
+            Some("isse#259"),
+        );
+        assert_eq!(
+            repo_pr_label("https://github.com/spinyfin/mono/pull/4215/files?w=1").as_deref(),
+            Some("mono#4215"),
+        );
+        assert_eq!(repo_pr_label("https://example.com/not-a-pr"), None);
+        assert_eq!(repo_pr_label("http://github.com/brianduff/isse/pull/259"), None);
     }
 
     #[test]

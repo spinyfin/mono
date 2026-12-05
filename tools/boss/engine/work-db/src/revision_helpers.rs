@@ -1572,6 +1572,36 @@ fn attach_task_projections_with_merge_presentation(
     trace.set_items(tasks.len() + chores.len());
     tasks = attach_revision_projections(tasks, &chores);
     attach_in_progress_revision_flag(&mut tasks, &mut chores);
+    let open_rev_ids: Vec<String> = tasks
+        .iter()
+        .filter(|t| t.kind == TaskKind::Revision && t.status.can_still_change_pr() && t.status != TaskStatus::Blocked)
+        .map(|t| t.id.clone())
+        .collect();
+    let mut rev_runtimes = Vec::with_capacity(open_rev_ids.len());
+    if !open_rev_ids.is_empty() {
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let mut queries = 0u64;
+        for rev_id in &open_rev_ids {
+            if let Ok(computed) = super::dispatch_helpers::compute_task_runtime(
+                conn,
+                rev_id,
+                &mut queries,
+                now,
+                super::queued_wait::ReviewNaming::Inline,
+            ) {
+                rev_runtimes.push(computed.runtime);
+            }
+        }
+    }
+    let rev_runtime_index: std::collections::HashMap<&str, &TaskRuntime> =
+        rev_runtimes.iter().map(|r| (r.work_item_id.as_str(), r)).collect();
+    if let Err(err) = super::status_reason::attach(conn, &mut tasks, &mut chores, &rev_runtime_index, Some(trace)) {
+        tracing::warn!(
+            ?err,
+            task_id = %task.id,
+            "attach_task_derived_projections: status_reason failed; ignoring"
+        );
+    }
     super::board_patch::attach_conflict_deferral(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     crate::merge_blocking::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag(
@@ -1645,6 +1675,8 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.revision_parent_pr_url = src.revision_parent_pr_url.clone();
     dst.has_in_progress_revision = src.has_in_progress_revision;
     dst.in_revision_blocked_only = src.in_revision_blocked_only;
+    dst.in_progress_revision_status = src.in_progress_revision_status.clone();
+    dst.blocked_status_summary = src.blocked_status_summary.clone();
     dst.has_in_progress_ci_fix_revision = src.has_in_progress_ci_fix_revision;
     dst.has_attachments = src.has_attachments;
     dst.conflict_resolution_deferred = src.conflict_resolution_deferred;

@@ -38,6 +38,13 @@ pub const MERGE_BLOCKING_KIND_QUEUE_REJECTED: &str = "queue_rejected";
 /// `invalidated`). Informational: does not move the card out of Ready.
 pub const MERGE_BLOCKING_KIND_MERGE_BLOCKED: &str = "merge_blocked";
 
+/// `tasks.blocked_reason` stamped when worker recovery gave up and parked the
+/// item for a person.
+pub const BLOCKED_REASON_EXECUTION_RECOVERY_FAILED: &str = "execution_recovery_failed";
+/// `tasks.blocked_reason` stamped when the engine cannot bind the item to an
+/// open pull request.
+pub const BLOCKED_REASON_PR_BINDING_UNRESOLVED: &str = "pr_binding_unresolved";
+
 /// Engine-derived merge-blocking state for a PR card (conflicts, merge-queue
 /// rejection/eviction, or blocked merge intent). Clients render this directly
 /// without re-deriving from raw queue or intent states.
@@ -742,6 +749,21 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "is_false")]
     #[builder(default)]
     pub in_revision_blocked_only: bool,
+
+    /// Engine-authored status/reason summary for open descendant revisions on a
+    /// chain-root task (`has_in_progress_revision == true`). Names the concrete
+    /// wait/block reason (including gating dependency title, PR link, and PR
+    /// state) or explicitly reports `"reason unknown"` when unrecorded. Derived
+    /// projection, not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_progress_revision_status: Option<StatusReasonSummary>,
+
+    /// Engine-authored concrete explanation for a `status == "blocked"` item
+    /// (naming gating dependencies with title/PR/state, known block causes, or
+    /// explicitly reporting `"reason unknown"` when unrecorded). Derived
+    /// projection, not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_status_summary: Option<StatusReasonSummary>,
 
     /// `true` when at least one non-blocked (`todo` or `active`) descendant
     /// revision in the chain has structured CI-fix intent (an engine-triggered
@@ -1662,13 +1684,73 @@ pub struct QueuedDisplay {
 }
 
 /// A prerequisite selected by the same gating rules used for dispatch.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct DispatchWaitBlocker {
     pub work_item_id: String,
     pub product_id: String,
     pub short_id: Option<i64>,
     /// `"task"` or `"project"`, so clients render `T<n>` vs `P<n>` correctly.
     pub kind: String,
+    /// Human-readable title of the blocking item when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Pull request URL of the blocking item when it has an open PR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    /// Short display label for `pr_url` (e.g. `"isse#259"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_label: Option<String>,
+    /// Concise state of the blocking item or its PR (e.g. `"in review"`,
+    /// `"in merge queue, position 2"`, `"CI running"`, `"in progress"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_label: Option<String>,
+}
+
+/// A concrete work item or pull request being waited on by a blocked or waiting
+/// item (for example a gating dependency or same-PR writer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct WaitBlockerRef {
+    pub work_item_id: String,
+    pub product_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_id: Option<i64>,
+    /// `"task"` or `"project"`.
+    pub kind: String,
+    pub title: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_label: Option<String>,
+}
+
+/// Engine-owned structured reason summary for a blocked or waiting card or
+/// revision surface. Clients render `summary`, `detail`, and `blockers`
+/// directly without reconstructing prose from raw status fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct StatusReasonSummary {
+    /// Visual tone matching card status icons: `"progress"`, `"pending"`,
+    /// `"attention"`, or `"neutral"`.
+    pub tone: String,
+    /// Concrete single-line summary owned by the engine.
+    pub summary: String,
+    /// Optional multi-line supporting details (dependency title/state,
+    /// `blocked_detail`, multiple revisions, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Concrete blocking items/PRs so popovers can render clickable links.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub blockers: Vec<WaitBlockerRef>,
+    /// `true` when the underlying block reason was missing or unrecognized.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[builder(default)]
+    pub reason_unknown: bool,
 }
 
 /// Input to the `SetTaskDocPointer` RPC: point a work item at its

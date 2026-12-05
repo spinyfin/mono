@@ -58,6 +58,62 @@ enum MergePopoverDiagnostics {
     }
 }
 
+/// Logs PR cards whose Revision status popover encounters a blocked revision
+/// with no engine-reported block reason.
+enum RevisionPopoverDiagnostics {
+    private static let log = Logger(subsystem: "dev.spinyfin.bossmacapp", category: "revision-popover")
+
+    struct UnknownRevisionBlockRecord: Equatable, Sendable {
+        let taskID: String
+        let prURL: String?
+        let status: String
+        let inRevisionBlockedOnly: Bool
+        let hasEngineSummary: Bool
+    }
+
+    private struct Key: Hashable, Sendable {
+        let taskID: String
+        let prURL: String
+    }
+
+    private static let reportedKeys = OSAllocatedUnfairLock(initialState: Set<Key>())
+    private static let observer = OSAllocatedUnfairLock<(@Sendable (UnknownRevisionBlockRecord) -> Void)?>(initialState: nil)
+
+    static func setObserverForTesting(_ handler: (@Sendable (UnknownRevisionBlockRecord) -> Void)?) {
+        observer.withLock { $0 = handler }
+    }
+
+    static func resetForTesting() {
+        reportedKeys.withLock { $0.removeAll() }
+    }
+
+    static func reportUnknownRevisionBlock(task: WorkTask, pr: URL?, hasEngineSummary: Bool) {
+        let key = Key(taskID: task.id, prURL: pr?.absoluteString ?? "")
+        let isFirstReport = reportedKeys.withLock { keys in
+            if keys.count >= 2048 { keys.removeAll() }
+            return keys.insert(key).inserted
+        }
+        guard isFirstReport else { return }
+        let record = UnknownRevisionBlockRecord(
+            taskID: task.id,
+            prURL: pr?.absoluteString,
+            status: task.status,
+            inRevisionBlockedOnly: task.inRevisionBlockedOnly,
+            hasEngineSummary: hasEngineSummary
+        )
+        observer.withLock { $0 }?(record)
+        log.notice(
+            """
+            Revision popover block reason unknown: \
+            id=\(task.id, privacy: .public) \
+            pr=\(pr?.absoluteString ?? "nil", privacy: .public) \
+            status=\(task.status, privacy: .public) \
+            has_engine_summary=\(hasEngineSummary, privacy: .public)
+            """
+        )
+    }
+}
+
 /// The five positions never move. Unknown/missing evidence is neutral, not success.
 struct WorkCardStatus: Equatable, Identifiable {
     enum Kind: String, CaseIterable { case ci, aiReview, merge, worker, revision }
@@ -77,6 +133,8 @@ struct WorkCardStatus: Equatable, Identifiable {
     var link: URL? = nil
     struct BuildLink: Equatable { let name: String; let url: URL }
     var builds: [BuildLink] = []
+    /// Concrete blocking PR links (e.g. a dependency PR a revision waits on).
+    var blockerLinks: [BuildLink] = []
     var linkTitle: String = "Open pull request"
     var workerPersona: String? = nil
 
@@ -155,14 +213,52 @@ struct WorkCardStatus: Equatable, Identifiable {
         return finished.map { $0.revisionSeq.map { "R\($0)" } ?? "revision" }.joined(separator: ", ")
     }
 
+    /// Engine wait codes that explain why an unreviewed or queued PR's AI review
+    /// has not started or finished yet. Must match
+    /// `REVIEW_SURFACE_WAIT_CODES` in `tools/boss/engine/storage-values/src/dispatch_wait.rs`.
+    /// Rendered from the engine's `dispatchWaitLabel` so card line, AI review
+    /// popover, and Merge popover carry the same specific reason.
+    private static let reviewWaitReasons: Set<String> = [
+        "review_reservation",
+        "driver_quota",
+        "provider_rate_limit",
+        "focus_mode",
+        "dispatch_paused",
+        "review_batch",
+        "unclassified",
+    ]
+
+    private static func reviewWaitStatus(
+        runtime: WorkTaskRuntime?,
+        lastReviewedShort: String?
+    ) -> (tone: Tone, symbol: String, summary: String, extraDetail: [String])? {
+        guard let reason = runtime?.dispatchWaitReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+              reviewWaitReasons.contains(reason),
+              let label = runtime?.dispatchWaitLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !label.isEmpty
+        else { return nil }
+        var extra: [String] = []
+        if let sha = lastReviewedShort {
+            extra.append("Last reviewed older head \(sha); current head not reviewed.")
+        }
+        if reason == "unclassified" {
+            extra.insert(label, at: 0)
+            return (.pending, "exclamationmark.shield", "AI review: reason unknown", extra)
+        }
+        let tone: Tone = ["review_reservation", "review_batch"].contains(reason) ? .progress : .pending
+        return (tone, "clock", "AI review: \(label)", extra)
+    }
+
     private static func resolveReview(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> ResolvedReview {
         var result = Self(id: .aiReview, tone: .neutral, symbol: "checkmark.shield", summary: "AI review: not started")
         var hasSignal = false
+        var waitDetailLines: [String] = []
         let lastReviewedShort = task.lastReviewedSha.flatMap { raw -> String? in
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : String(trimmed.prefix(7))
         }
         let finishedRevisions = finishedRevisionSummary(task: task, context: context)
+        let waitOverride = reviewWaitStatus(runtime: context.runtime, lastReviewedShort: lastReviewedShort)
         if pr != nil {
             switch task.aiReviewState {
             case "reviewed_all_clear", "reviewed_clean_pending":
@@ -186,12 +282,22 @@ struct WorkCardStatus: Equatable, Identifiable {
                 result = Self(id: .aiReview, tone: .progress, symbol: "brain", summary: "AI review: running")
             case "review_queued":
                 hasSignal = true
-                result = Self(id: .aiReview, tone: .progress, symbol: "clock", summary: "AI review: queued")
+                if let wait = waitOverride {
+                    result = Self(id: .aiReview, tone: wait.tone, symbol: wait.symbol, summary: wait.summary)
+                    waitDetailLines = wait.extraDetail
+                } else {
+                    result = Self(id: .aiReview, tone: .progress, symbol: "clock", summary: "AI review: queued")
+                }
             case "stale":
                 hasSignal = true
-                result.summary = lastReviewedShort
-                    .map { "AI review: stale (older head \($0), current head not reviewed)" }
-                    ?? "AI review: stale (older head, current head not reviewed)"
+                if let wait = waitOverride {
+                    result = Self(id: .aiReview, tone: wait.tone, symbol: wait.symbol, summary: wait.summary)
+                    waitDetailLines = wait.extraDetail
+                } else {
+                    result.summary = lastReviewedShort
+                        .map { "AI review: stale (older head \($0), current head not reviewed)" }
+                        ?? "AI review: stale (older head, current head not reviewed)"
+                }
             case "review_not_required":
                 hasSignal = true
                 if !task.hasInProgressRevision, task.aiReviewBadge?.label == "Findings addressed" {
@@ -212,7 +318,10 @@ struct WorkCardStatus: Equatable, Identifiable {
                     result = Self(id: .aiReview, tone: .progress, symbol: "clock",
                                   summary: "AI review: replacement pending")
                 default:
-                    if !task.hasInProgressRevision, task.aiReviewBadge?.label == "Findings addressed" {
+                    if let wait = waitOverride {
+                        result = Self(id: .aiReview, tone: wait.tone, symbol: wait.symbol, summary: wait.summary)
+                        waitDetailLines = wait.extraDetail
+                    } else if !task.hasInProgressRevision, task.aiReviewBadge?.label == "Findings addressed" {
                         result.summary = finishedRevisions.map { "AI review: findings addressed by \($0)" }
                             ?? "AI review: findings addressed"
                     } else if let sha = lastReviewedShort {
@@ -235,6 +344,10 @@ struct WorkCardStatus: Equatable, Identifiable {
                     if task.aiReviewing {
                         hasSignal = true
                         result = Self(id: .aiReview, tone: .progress, symbol: "brain", summary: "AI review: running")
+                    } else if let wait = waitOverride {
+                        hasSignal = true
+                        result = Self(id: .aiReview, tone: wait.tone, symbol: wait.symbol, summary: wait.summary)
+                        waitDetailLines = wait.extraDetail
                     } else if let sha = lastReviewedShort, task.aiReviewState == nil {
                         hasSignal = true
                         result.summary = "AI review: stale (older head \(sha), current head not reviewed)"
@@ -244,8 +357,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         }
         // The wire carries prose on `aiReviewBadge`, not a numeric finding-count field;
         // tone and freshness come strictly from `aiReviewState` and `lastReviewedSha`.
-        var detailLines = [task.reviewBlockedReason, task.aiReviewBadge?.tooltip]
-            .compactMap { $0 }
+        var detailLines = (waitDetailLines + [task.reviewBlockedReason, task.aiReviewBadge?.tooltip].compactMap { $0 })
             .filter { !$0.isEmpty && $0 != result.summary }
         if task.aiReviewState == "reviewed_with_findings" {
             detailLines.append("Finding count is not supplied by the engine.")
@@ -390,16 +502,71 @@ struct WorkCardStatus: Equatable, Identifiable {
         return result
     }
 
+    private static func toneFromEngine(_ raw: String) -> Tone {
+        switch raw {
+        case "good": return .good
+        case "progress": return .progress
+        case "pending": return .pending
+        case "attention": return .attention
+        default: return .neutral
+        }
+    }
+
+    private static func blockerLinks(from blockers: [WaitBlockerRef]) -> [BuildLink] {
+        blockers.compactMap { blocker in
+            guard let raw = blocker.prURL, let url = URL(string: raw),
+                  ["https", "http"].contains(url.scheme)
+            else { return nil }
+            let target = blocker.prLabel ?? blocker.title
+            let suffix = blocker.stateLabel.map { " (\($0))" } ?? ""
+            return BuildLink(name: "Open \(target)\(suffix)", url: url)
+        }
+    }
+
     private static func revision(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> Self {
         let active = pr != nil && task.hasInProgressRevision
+        if active, let engineStatus = task.inProgressRevisionStatus {
+            if engineStatus.reasonUnknown {
+                RevisionPopoverDiagnostics.reportUnknownRevisionBlock(task: task, pr: pr, hasEngineSummary: true)
+            }
+            let summary = "Revision: \(engineStatus.summary)"
+            let detailLines = (engineStatus.detail ?? "")
+                .split(separator: "\n")
+                .map(String.init)
+                .filter { !$0.isEmpty && $0 != summary && $0 != engineStatus.summary }
+            var result = Self(
+                id: .revision,
+                tone: toneFromEngine(engineStatus.tone),
+                symbol: "arrow.triangle.2.circlepath",
+                summary: summary,
+                detail: detailLines.joined(separator: "\n"),
+                link: pr
+            )
+            result.blockerLinks = blockerLinks(from: engineStatus.blockers)
+            return result
+        }
         let blocked = active && task.inRevisionBlockedOnly
         let reasons = context.inReviewRevisions.compactMap(\.blockedReason)
         let actionable = ["human", "review_feedback", "merge_conflict", "ci_failure_exhausted", "deletion_signoff"]
         let needsHuman = reasons.contains { actionable.contains($0) }
-        let waiting = reasons.contains("dependency") ? "waiting for dependencies" : "blocked; reason not reported as requiring human action"
-        return Self(id: .revision, tone: blocked ? (needsHuman ? .attention : .pending) : active ? .progress : .neutral,
-                    symbol: "arrow.triangle.2.circlepath",
-                    summary: blocked ? "Revision: " + (needsHuman ? "needs attention" : waiting) : active ? "Revision: queued or running" : "Revision: none in flight",
-                    detail: reasons.joined(separator: "\n"), link: pr)
+        let summary: String
+        if !blocked {
+            summary = active ? "Revision: queued or running" : "Revision: none in flight"
+        } else if needsHuman {
+            summary = "Revision: needs attention"
+        } else if reasons.contains("dependency") {
+            summary = "Revision: waiting for dependencies"
+        } else {
+            RevisionPopoverDiagnostics.reportUnknownRevisionBlock(task: task, pr: pr, hasEngineSummary: false)
+            summary = "Revision: blocked — reason unknown"
+        }
+        return Self(
+            id: .revision,
+            tone: blocked ? (needsHuman ? .attention : .pending) : active ? .progress : .neutral,
+            symbol: "arrow.triangle.2.circlepath",
+            summary: summary,
+            detail: reasons.joined(separator: "\n"),
+            link: pr
+        )
     }
 }

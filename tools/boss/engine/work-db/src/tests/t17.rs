@@ -99,7 +99,7 @@ fn queued_wait_payload_names_the_actual_revision_prerequisite() {
     assert_eq!(json["dispatch_wait_reason"], "waiting_dependency");
     assert_eq!(
         json["queued_display"]["text"],
-        format!("Queued — waiting for T{}", first.short_id.unwrap())
+        format!("Queued — waiting for \"{}\" (queued, dependency)", first.name)
     );
     assert_eq!(json["dispatch_wait_blocker"]["work_item_id"], first.id);
     assert_eq!(json["dispatch_wait_blocker"]["product_id"], product_id);
