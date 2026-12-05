@@ -593,6 +593,9 @@ fn print_batch(batch: &ReviewBatch, members: &[ReviewBatchMember], verdict: &Bat
         "  verdict:     {}",
         batch.final_verdict_proposal_id.as_deref().unwrap_or("(none staged)")
     );
+    if let Some(reason) = batch.quota_parked_reason.as_deref() {
+        println!("  parked:      {reason}");
+    }
     print_verdict(verdict);
     println!("  members:");
     for member in members {
@@ -639,6 +642,8 @@ fn batch_json(batch: &ReviewBatch, members: &[ReviewBatchMember], verdict: &Batc
         "updated_at": batch.updated_at,
         "completed_at": batch.completed_at,
         "final_verdict_proposal_id": batch.final_verdict_proposal_id,
+        "quota_parked_reason": batch.quota_parked_reason,
+        "quota_parked_until": batch.quota_parked_until,
         "verdict": batch_verdict_json(verdict),
         "members": members.iter().map(member_json).collect::<Vec<_>>(),
     })

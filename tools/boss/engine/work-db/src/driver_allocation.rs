@@ -595,11 +595,16 @@ pub(crate) fn decide_execution_driver_for_probe(
         && let Some(member) = crate::review_batches::member_for_execution_in(conn, execution_id)?
     {
         let requested = member.requested_driver;
-        let exhausted = super::driver_exhaustion::available_drivers(conn, &[requested.as_str()], probe)?.exhausted;
+        let exhausted =
+            super::driver_exhaustion::available_drivers_for_review_pool(conn, &[requested.as_str()], probe)?.exhausted;
         return Ok(ProbeDriverRouting::new(DriverDecision::pool(requested), exhausted));
     }
     if let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind) {
-        let available = super::driver_exhaustion::available_drivers(conn, &[pool_driver], probe)?;
+        let available = if matches!(kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide) {
+            super::driver_exhaustion::available_drivers_for_review_pool(conn, &[pool_driver], probe)?
+        } else {
+            super::driver_exhaustion::available_drivers(conn, &[pool_driver], probe)?
+        };
         return Ok(ProbeDriverRouting::new(
             DriverDecision::pool(pool_driver),
             available.exhausted,

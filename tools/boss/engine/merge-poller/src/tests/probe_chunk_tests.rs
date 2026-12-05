@@ -63,11 +63,18 @@ fn answer(query: &str, node: impl Fn(u64) -> serde_json::Value) -> serde_json::V
 }
 
 /// An open PR with a populated CI rollup, which needs no REST status call.
+///
+/// `updatedAt` is wall-clock now so the node stays inside the 14-day dormant
+/// threshold. A hardcoded date ages out: after the first observation, later
+/// passes drop the PR to the shallow tier, and the incident-shaped pass then
+/// full-probes only the blocked rows.
 fn open_node(number: u64) -> serde_json::Value {
     serde_json::json!({
         "state": "OPEN",
         "headRefOid": format!("head-{number}"),
-        "updatedAt": "2026-11-21T00:00:00Z",
+        "updatedAt": boss_engine_utils::iso8601::format_epoch_iso8601(
+            boss_engine_utils::epoch_time::now_epoch_secs(),
+        ),
         "commits": {"nodes": [{"commit": {
             "oid": format!("head-{number}"),
             "statusCheckRollup": {"contexts": {"nodes": [

@@ -1238,3 +1238,620 @@ fn launch_deferral_clears_quota_wait_when_the_driver_returns() {
         .unwrap();
     assert_eq!(source, None);
 }
+
+fn driver_quota_snapshot(driver: &str, observed: i64, reset: Option<i64>) -> boss_protocol::DriverQuotaSnapshot {
+    let limit = boss_protocol::DriverQuotaLimit::builder()
+        .id("weekly-all-models")
+        .label("Current week (all models)")
+        .applies_to_dispatch(true)
+        .used_percent(100.0)
+        .window(boss_protocol::DriverQuotaWindow::Weekly)
+        .maybe_resets_at_epoch_s(reset)
+        .source("fixture")
+        .build();
+    boss_protocol::DriverQuotaSnapshot {
+        entries: vec![boss_protocol::DriverQuotaEntry {
+            driver: driver.into(),
+            observed_at_epoch_s: observed,
+            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                vec![limit],
+                0,
+            )),
+        }],
+        generated_at_epoch_s: Some(observed),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn quota_notice_allows_pinned_claude_review_members_while_steering_unpinned_allocation() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    let ninety_eight_hours = observed + 98 * 3600;
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 34, 33, 33))
+        .unwrap();
+    assert!(
+        db.record_quota_snapshot(
+            &driver_quota_snapshot("claude", observed, Some(ninety_eight_hours)),
+            observed
+        )
+        .unwrap()
+    );
+
+    let product = create_test_product(&db);
+    // General unpinned allocation must still steer away from Claude.
+    for i in 0..4 {
+        let task = create_test_chore(&db, &product.id, format!("general chore {i}"));
+        let exec = create_ready_chore_execution(&db, &task.id);
+        let decision = db.get_execution_driver_decision(&exec.id).unwrap().unwrap();
+        assert_ne!(
+            decision.driver.as_deref(),
+            Some("claude"),
+            "general unpinned allocation must still avoid weekly-exhausted Claude"
+        );
+    }
+
+    // Pre-merge collecting batch: pinned claude_reviewer stays on claude and dispatches.
+    let root = create_test_chore_manual(&db, &product.id, "pre-merge review under quota notice");
+    let ReviewBatchDispatch::Created { batch, .. } = db
+        .create_pre_merge_review_batch(review_batch_input(&root.id), "https://github.com/example/repo")
+        .unwrap()
+    else {
+        panic!("expected new pre-merge batch");
+    };
+    let members = db.review_batch_members(&batch.id).unwrap();
+    let claude_leaf = members
+        .iter()
+        .find(|m| m.role == boss_protocol::ReviewBatchMemberRole::ClaudeReviewer)
+        .unwrap();
+    let claude_leaf_exec = claude_leaf.execution_id.as_deref().unwrap();
+    assert_eq!(
+        db.get_execution_driver_decision(claude_leaf_exec)
+            .unwrap()
+            .unwrap()
+            .driver
+            .as_deref(),
+        Some("claude"),
+        "claude_reviewer must stay pinned to claude and never be re-routed"
+    );
+    assert_eq!(
+        db.claim_execution_for_dispatch(claude_leaf_exec).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+    db.check_provider_before_launch(claude_leaf_exec, "claude")
+        .expect("QuotaRead must not block claude_reviewer at launch");
+
+    // Advance leaves to reported so supervisor spawns pinned to claude.
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE pr_review_batch_members SET status = 'reported', terminal_at = '2026-12-04T00:00:00Z'
+             WHERE batch_id = ?1",
+            [&batch.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'completed'
+             WHERE id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1)",
+            [&batch.id],
+        )
+        .unwrap();
+    }
+    let quorum = db.try_advance_review_batch_quorum(&batch.id).unwrap();
+    assert_eq!(
+        quorum,
+        ReviewBatchQuorumOutcome::SupervisorDispatched,
+        "expected supervisor dispatch, got {quorum:?}"
+    );
+    let supervisor = db
+        .review_batch_members(&batch.id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.role == boss_protocol::ReviewBatchMemberRole::Supervisor)
+        .unwrap();
+    let supervisor_exec = supervisor.execution_id.as_deref().unwrap();
+    assert_eq!(supervisor.requested_driver, "claude");
+    assert_eq!(
+        db.get_execution_driver_decision(supervisor_exec)
+            .unwrap()
+            .unwrap()
+            .driver
+            .as_deref(),
+        Some("claude")
+    );
+    assert_eq!(
+        db.claim_execution_for_dispatch(supervisor_exec).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+    db.check_provider_before_launch(supervisor_exec, "claude")
+        .expect("QuotaRead must not block supervisor at launch");
+
+    // Post-merge review batch pinned to claude also dispatches.
+    let post_root = create_test_chore_manual(&db, &product.id, "post-merge review under quota notice");
+    let mut post_input = review_batch_input(&post_root.id);
+    post_input.phase = boss_protocol::ReviewBatchPhase::PostMerge;
+    post_input.merge_sha = Some("head-sha".into());
+    post_input.pr_number = 43;
+    post_input.pr_url = "https://github.com/example/repo/pull/43".into();
+    let ReviewBatchDispatch::Created { batch: post_batch, .. } = db
+        .create_post_merge_review_batch(post_input, "https://github.com/example/repo")
+        .unwrap()
+    else {
+        panic!("expected post-merge batch");
+    };
+    let post_member = &db.review_batch_members(&post_batch.id).unwrap()[0];
+    let post_exec = post_member.execution_id.as_deref().unwrap();
+    assert_eq!(post_member.requested_driver, "claude");
+    assert_eq!(
+        db.claim_execution_for_dispatch(post_exec).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+    db.check_provider_before_launch(post_exec, "claude")
+        .expect("QuotaRead must not block post_merge_reviewer at launch");
+
+    // pr_review_guide is also a review-pool member and must not be gated by QuotaRead.
+    assert!(
+        db.record_quota_snapshot(
+            &driver_quota_snapshot("codex", observed, Some(ninety_eight_hours)),
+            observed
+        )
+        .unwrap()
+    );
+    let guide_exec = db
+        .create_pr_review_guide_execution("comparison_quota_notice", "https://github.com/example/repo")
+        .unwrap();
+    assert_eq!(
+        db.claim_execution_for_dispatch(&guide_exec.id).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+    db.check_provider_before_launch(&guide_exec.id, "codex")
+        .expect("QuotaRead must not block pr_review_guide at launch");
+}
+
+#[test]
+fn already_live_batches_stalled_on_quota_notice_unblock_on_next_sweep() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    let ninety_eight_hours = observed + 98 * 3600;
+    let product = create_test_product(&db);
+
+    // 1. Live collecting pre-merge batch with claude_reviewer stalled on driver_quota.
+    let collecting_root = create_test_chore_manual(&db, &product.id, "stalled collecting batch");
+    let ReviewBatchDispatch::Created {
+        batch: collecting_batch,
+        ..
+    } = db
+        .create_pre_merge_review_batch(
+            review_batch_input(&collecting_root.id),
+            "https://github.com/example/repo",
+        )
+        .unwrap()
+    else {
+        panic!("expected collecting batch");
+    };
+    let collecting_claude = db
+        .review_batch_members(&collecting_batch.id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.role == boss_protocol::ReviewBatchMemberRole::ClaudeReviewer)
+        .unwrap()
+        .execution_id
+        .unwrap();
+
+    // 2. Live supervising batch with supervisor stalled on driver_quota.
+    let supervising_root = create_test_chore_manual(&db, &product.id, "stalled supervising batch");
+    let mut sup_input = review_batch_input(&supervising_root.id);
+    sup_input.pr_number = 44;
+    sup_input.pr_url = "https://github.com/example/repo/pull/44".into();
+    let ReviewBatchDispatch::Created {
+        batch: supervising_batch,
+        ..
+    } = db
+        .create_pre_merge_review_batch(sup_input, "https://github.com/example/repo")
+        .unwrap()
+    else {
+        panic!("expected supervising batch");
+    };
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE pr_review_batch_members SET status = 'reported', terminal_at = '2026-12-04T00:00:00Z'
+             WHERE batch_id = ?1",
+            [&supervising_batch.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'completed'
+             WHERE id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1)",
+            [&supervising_batch.id],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        db.try_advance_review_batch_quorum(&supervising_batch.id).unwrap(),
+        ReviewBatchQuorumOutcome::SupervisorDispatched
+    );
+    let supervisor_exec = db
+        .review_batch_members(&supervising_batch.id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.role == boss_protocol::ReviewBatchMemberRole::Supervisor)
+        .unwrap()
+        .execution_id
+        .unwrap();
+
+    // 3. Live post-merge batch stalled on driver_quota.
+    let post_root = create_test_chore_manual(&db, &product.id, "stalled post-merge batch");
+    let mut post_input = review_batch_input(&post_root.id);
+    post_input.phase = boss_protocol::ReviewBatchPhase::PostMerge;
+    post_input.merge_sha = Some("head-sha".into());
+    post_input.pr_number = 45;
+    post_input.pr_url = "https://github.com/example/repo/pull/45".into();
+    let ReviewBatchDispatch::Created { batch: post_batch, .. } = db
+        .create_post_merge_review_batch(post_input, "https://github.com/example/repo")
+        .unwrap()
+    else {
+        panic!("expected post-merge batch");
+    };
+    let post_exec = db.review_batch_members(&post_batch.id).unwrap()[0]
+        .execution_id
+        .clone()
+        .unwrap();
+
+    // 4. Stalled pr_review_guide execution.
+    let guide_exec = db
+        .create_pr_review_guide_execution("comparison_stalled_sweep", "https://github.com/example/repo")
+        .unwrap();
+
+    // Seed pre-upgrade state: weekly QuotaRead active on claude + codex AND
+    // all four review executions stamped with stale `driver_quota` holds.
+    assert!(
+        db.record_quota_snapshot(
+            &driver_quota_snapshot("claude", observed, Some(ninety_eight_hours)),
+            observed
+        )
+        .unwrap()
+    );
+    assert!(
+        db.record_quota_snapshot(
+            &driver_quota_snapshot("codex", observed, Some(ninety_eight_hours)),
+            observed
+        )
+        .unwrap()
+    );
+    {
+        let conn = db.connect().unwrap();
+        let until_str = ninety_eight_hours.to_string();
+        for exec_id in [&collecting_claude, &supervisor_exec, &post_exec, &guide_exec.id] {
+            conn.execute(
+                "UPDATE work_executions
+                 SET dispatch_not_before = ?2,
+                     dispatch_not_before_source = 'driver_quota',
+                     dispatch_wait_reason = 'waiting for driver quota (claude)'
+                 WHERE id = ?1",
+                rusqlite::params![exec_id, until_str],
+            )
+            .unwrap();
+        }
+    }
+
+    // Before sweep, stale holds block list_ready_executions.
+    let ready_before: Vec<String> = db.list_ready_executions().unwrap().into_iter().map(|e| e.id).collect();
+    for exec_id in [&collecting_claude, &supervisor_exec, &post_exec, &guide_exec.id] {
+        assert!(
+            !ready_before.contains(exec_id),
+            "expected {exec_id} to be held before sweep"
+        );
+    }
+
+    let outcome = db.reconcile_review_batches_for_quota().unwrap();
+    assert_eq!(outcome.unblocked, 4);
+    assert_eq!(outcome.parked, 0);
+    assert!(outcome.should_kick_scheduler());
+
+    for exec_id in [&collecting_claude, &supervisor_exec, &post_exec, &guide_exec.id] {
+        let exec = db.get_execution(exec_id).unwrap();
+        assert_eq!(exec.dispatch_not_before, None, "{exec_id} hold must be cleared");
+        assert_eq!(exec.dispatch_wait_reason, None, "{exec_id} wait reason must be cleared");
+        assert_eq!(
+            db.claim_execution_for_dispatch(exec_id).unwrap(),
+            DispatchClaimOutcome::Won,
+            "{exec_id} must be claimable immediately after sweep"
+        );
+    }
+    for (batch_id, role) in [
+        (
+            &collecting_batch.id,
+            boss_protocol::ReviewBatchMemberRole::ClaudeReviewer,
+        ),
+        (&supervising_batch.id, boss_protocol::ReviewBatchMemberRole::Supervisor),
+        (&post_batch.id, boss_protocol::ReviewBatchMemberRole::PostMergeReviewer),
+    ] {
+        let member = db
+            .review_batch_members(batch_id)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.role == role)
+            .unwrap();
+        assert_eq!(member.requested_driver, "claude", "pin must remain intact");
+    }
+}
+
+#[test]
+fn hard_driver_refusal_parks_batch_releases_reservation_and_readmits_on_recovery() {
+    let (_dir, db) = open_db();
+    let db = db.with_review_pool_size(4);
+    let observed = now();
+    let ninety_eight_hours = observed + 98 * 3600;
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 34, 33, 33))
+        .unwrap();
+    // Active weekly QuotaRead on claude must not block reviews, and must be
+    // preserved for general allocation after review refusal recovers.
+    assert!(
+        db.record_quota_snapshot(
+            &driver_quota_snapshot("claude", observed, Some(ninety_eight_hours)),
+            observed
+        )
+        .unwrap()
+    );
+
+    let product = create_test_product(&db);
+    let root1 = create_test_chore_manual(&db, &product.id, "batch 1 hits hard refusal");
+    let root2 = create_test_chore_manual(&db, &product.id, "batch 2 waits on pool capacity");
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/example/repo/pull/42', pr_head_sha = 'head-sha'
+             WHERE id = ?1",
+            [&root1.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/example/repo/pull/46', pr_head_sha = 'head-sha'
+             WHERE id = ?1",
+            [&root2.id],
+        )
+        .unwrap();
+    }
+    let ReviewBatchDispatch::Created { batch: batch1, .. } = db
+        .create_pre_merge_review_batch_for_pool(review_batch_input(&root1.id), "https://github.com/example/repo", 4)
+        .unwrap()
+    else {
+        panic!("expected batch 1 admission");
+    };
+    assert_eq!(db.review_pool_reserved_units().unwrap(), (4, 0));
+
+    let mut input2 = review_batch_input(&root2.id);
+    input2.pr_number = 46;
+    input2.pr_url = "https://github.com/example/repo/pull/46".into();
+    assert!(
+        matches!(
+            db.create_pre_merge_review_batch_for_pool(input2.clone(), "https://github.com/example/repo", 4)
+                .unwrap(),
+            ReviewBatchDispatch::AdmissionDeferred
+        ),
+        "batch 2 must be deferred while batch 1 holds all 4 pool reservation units"
+    );
+
+    // Mark codex and agy leaves reported so only claude_reviewer remains.
+    let members1 = db.review_batch_members(&batch1.id).unwrap();
+    let claude_exec_id = members1
+        .iter()
+        .find(|m| m.role == boss_protocol::ReviewBatchMemberRole::ClaudeReviewer)
+        .unwrap()
+        .execution_id
+        .clone()
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE pr_review_batch_members SET status = 'reported', terminal_at = '2026-12-04T00:00:00Z'
+             WHERE batch_id = ?1 AND role != 'claude_reviewer'",
+            [&batch1.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'completed'
+             WHERE id IN (
+                 SELECT execution_id FROM pr_review_batch_members
+                 WHERE batch_id = ?1 AND role != 'claude_reviewer'
+             )",
+            [&batch1.id],
+        )
+        .unwrap();
+    }
+
+    // Ordinary non-refusal error must not park the batch.
+    assert_eq!(
+        db.park_review_batch_if_hard_driver_refusal(&claude_exec_id, "claude", "transient EOF", observed)
+            .unwrap(),
+        None
+    );
+
+    // Hard refusal (credits exhausted) parks batch 1 and releases its reservation.
+    let outcome = db
+        .park_review_batch_if_hard_driver_refusal(
+            &claude_exec_id,
+            "claude",
+            "API Error: 402 billing_error: Your credit balance is too low",
+            observed,
+        )
+        .unwrap()
+        .expect("credits exhaustion must park batch");
+    assert_eq!(outcome.parked, 1);
+
+    let parked_batch1 = db.review_batch(&batch1.id).unwrap().unwrap();
+    let park_reason = parked_batch1
+        .quota_parked_reason
+        .as_deref()
+        .expect("parked batch must carry visible reason");
+    assert!(
+        park_reason.starts_with("waiting for reviewer driver: claude:"),
+        "unexpected park reason: {park_reason}"
+    );
+    assert!(
+        park_reason.to_ascii_lowercase().contains("credit balance"),
+        "park reason must preserve driver refusal detail: {park_reason}"
+    );
+    let parked_until = parked_batch1.quota_parked_until.expect("parked_until must be set");
+    assert!(
+        parked_until < ninety_eight_hours,
+        "hard refusal reprobe window ({parked_until}) must not be stretched to the 98h QuotaRead window ({ninety_eight_hours})"
+    );
+
+    // Reservation released, execution blocked from claiming/listing, batch not reaped.
+    assert_eq!(db.review_pool_reserved_units().unwrap(), (0, 0));
+    assert!(
+        !db.list_ready_executions()
+            .unwrap()
+            .iter()
+            .any(|e| e.id == claude_exec_id),
+        "parked batch member must not appear in list_ready_executions"
+    );
+    assert_eq!(
+        db.claim_execution_for_dispatch(&claude_exec_id).unwrap(),
+        DispatchClaimOutcome::Rejected,
+        "parked batch member must not be claimable"
+    );
+    assert!(
+        db.reap_inert_review_batches(0).unwrap().is_empty(),
+        "parked batch must not be reaped as inert"
+    );
+
+    // Runtime wait surfaces the parked reason cleanly on the PR card.
+    let runtime1 = db.get_task_runtime(&root1.id).unwrap();
+    assert_eq!(runtime1.dispatch_wait_reason.as_deref(), Some("driver_quota"));
+    assert_eq!(runtime1.dispatch_wait_label.as_deref(), Some(park_reason));
+
+    // Because batch 1 released its reservation, batch 2 can now be admitted!
+    let ReviewBatchDispatch::Created { batch: batch2, .. } = db
+        .create_pre_merge_review_batch_for_pool(input2, "https://github.com/example/repo", 4)
+        .unwrap()
+    else {
+        panic!("batch 2 must admit once batch 1 released its reservation");
+    };
+    assert_eq!(db.review_pool_reserved_units().unwrap(), (4, 0));
+
+    // Even if claude recovers while batch 2 fills the pool, batch 1 stays parked
+    // until reservation capacity is free.
+    assert!(db.clear_driver_refusal("claude").unwrap());
+    let blocked_by_cap = db.reconcile_review_batches_for_quota().unwrap();
+    assert_eq!(blocked_by_cap.readmitted, 0);
+    assert!(
+        db.review_batch(&batch1.id)
+            .unwrap()
+            .unwrap()
+            .quota_parked_reason
+            .is_some()
+    );
+
+    // Complete batch 2 to free pool capacity; batch 1 re-admits immediately.
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE pr_review_batches SET status = 'completed' WHERE id = ?1",
+            [&batch2.id],
+        )
+        .unwrap();
+    }
+    let readmit = db.reconcile_review_batches_for_quota().unwrap();
+    assert_eq!(readmit.readmitted, 1);
+    assert!(readmit.should_kick_scheduler());
+
+    let resumed_batch1 = db.review_batch(&batch1.id).unwrap().unwrap();
+    assert_eq!(resumed_batch1.quota_parked_reason, None);
+    assert_eq!(resumed_batch1.quota_parked_until, None);
+    assert_eq!(db.review_pool_reserved_units().unwrap(), (4, 0));
+    assert_eq!(
+        db.claim_execution_for_dispatch(&claude_exec_id).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+
+    // Weekly QuotaRead must still steer general unpinned allocation away from claude.
+    let general_task = create_test_chore(&db, &product.id, "general chore after refusal recovery");
+    let general_exec = create_ready_chore_execution(&db, &general_task.id);
+    assert_ne!(
+        db.get_execution_driver_decision(&general_exec.id)
+            .unwrap()
+            .unwrap()
+            .driver
+            .as_deref(),
+        Some("claude"),
+        "clearing review refusal must keep weekly QuotaRead active for general allocation"
+    );
+}
+
+#[test]
+fn hard_auth_refusal_reprobes_after_expiry_without_clearing_weekly_quota_notice() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    let ninety_eight_hours = observed + 98 * 3600;
+    assert!(
+        db.record_quota_snapshot(
+            &driver_quota_snapshot("claude", observed, Some(ninety_eight_hours)),
+            observed
+        )
+        .unwrap()
+    );
+    let product = create_test_product(&db);
+    let post_root = create_test_chore_manual(&db, &product.id, "post-merge auth refusal");
+    let mut post_input = review_batch_input(&post_root.id);
+    post_input.phase = boss_protocol::ReviewBatchPhase::PostMerge;
+    post_input.merge_sha = Some("head-sha".into());
+    post_input.pr_number = 47;
+    post_input.pr_url = "https://github.com/example/repo/pull/47".into();
+    let ReviewBatchDispatch::Created { batch, .. } = db
+        .create_post_merge_review_batch(post_input, "https://github.com/example/repo")
+        .unwrap()
+    else {
+        panic!("expected post-merge batch");
+    };
+    let exec_id = db.review_batch_members(&batch.id).unwrap()[0]
+        .execution_id
+        .clone()
+        .unwrap();
+
+    let parked = db
+        .park_review_batch_if_hard_driver_refusal(
+            &exec_id,
+            "claude",
+            "authentication_error: invalid x-api-key (401 Unauthorized)",
+            observed,
+        )
+        .unwrap()
+        .expect("auth failure must park post-merge batch");
+    assert_eq!(parked.parked, 1);
+    assert!(
+        db.review_batch(&batch.id)
+            .unwrap()
+            .unwrap()
+            .quota_parked_reason
+            .unwrap()
+            .starts_with("waiting for reviewer driver: claude:")
+    );
+
+    // Expire only the refusal reprobe window while the 98h QuotaRead stays active.
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE metadata SET value = json_set(value, '$.claude.refusal_until_epoch_s', ?1)
+             WHERE key = 'driver_exhaustion'",
+            [observed - 1],
+        )
+        .unwrap();
+    }
+
+    let readmit = db.reconcile_review_batches_for_quota().unwrap();
+    assert_eq!(readmit.readmitted, 1);
+    assert_eq!(
+        db.claim_execution_for_dispatch(&exec_id).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+    // Refusal probe is reserved, and weekly QuotaRead is untouched.
+    let exhaustion = db.list_driver_exhaustion().unwrap();
+    assert_eq!(
+        exhaustion["claude"].refusal_probe_execution_id.as_deref(),
+        Some(exec_id.as_str())
+    );
+    assert_eq!(exhaustion["claude"].until_epoch_s, ninety_eight_hours);
+}

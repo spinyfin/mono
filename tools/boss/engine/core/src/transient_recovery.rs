@@ -593,6 +593,50 @@ async fn process_state(
         return;
     }
 
+    if execution.kind == boss_protocol::ExecutionKind::PrReview
+        && let Some(driver) = inspection.driver.as_deref()
+        && let Some(refusal) =
+            crate::driver::classify_hard_driver_refusal(driver.descriptor().name, &error_text, now_epoch_secs)
+    {
+        let driver_name = driver.descriptor().name;
+        if work_db
+            .review_batch_member_for_execution(&execution_id)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            let pane_outcome = release_slot(reaper, &execution_id).await;
+            if pane_outcome != PaneReleaseOutcome::Reaped {
+                tracing::info!(
+                    execution_id,
+                    ?pane_outcome,
+                    "hard-refused review worker was not parked this tick: pane release did not reap"
+                );
+                return;
+            }
+            release_predecessor_lease(work_db, cube_client, host_adapters, &execution, occupancy).await;
+            match work_db.record_review_driver_refusal_and_park(&execution_id, driver_name, &refusal, now_epoch_secs) {
+                Ok(reconciled) => {
+                    tracing::warn!(
+                        execution_id,
+                        driver = driver_name,
+                        parked = reconciled.parked,
+                        reason = %refusal.reason,
+                        "transient-recovery: review member hit a hard driver refusal; parked batch and released pool reservation",
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        execution_id,
+                        ?err,
+                        "could not park review batch after hard driver refusal"
+                    );
+                }
+            }
+            return;
+        }
+    }
+
     let decision = policy.decide(class, prior_attempts);
     let clipped = clip(&error_text, ERROR_CLIP_BYTES);
     let work_item_id = state

@@ -65,6 +65,7 @@ pub(super) fn reserved_batch_count_in_tx(tx: &Transaction<'_>, phase: ReviewBatc
          JOIN tasks t ON t.id = b.cycle_root_id
          WHERE b.phase = ?1
            AND b.status NOT IN ('completed', 'failed')
+           AND b.quota_parked_reason IS NULL
            AND t.deleted_at IS NULL
            AND t.status NOT IN ('done', 'archived')",
         params![phase.as_str()],
@@ -95,6 +96,7 @@ pub(super) fn reserved_pre_merge_units_in_tx(tx: &Transaction<'_>) -> Result<i64
          JOIN tasks t ON t.id = b.cycle_root_id
          WHERE b.phase = 'pre_merge'
            AND b.status NOT IN ('completed', 'failed')
+           AND b.quota_parked_reason IS NULL
            AND t.deleted_at IS NULL
            AND t.status NOT IN ('done', 'archived')",
         params![

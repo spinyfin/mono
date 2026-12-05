@@ -162,6 +162,12 @@ impl ExecutionCoordinator {
             loop {
                 coordinator.note_heartbeat_beat();
                 coordinator.spawn_in_doubt_reconcile();
+                if let Err(err) = coordinator.work_db.reconcile_review_batches_for_quota() {
+                    tracing::warn!(
+                        ?err,
+                        "scheduler heartbeat: failed to reconcile review batches for driver availability"
+                    );
+                }
                 // A deadline can pass without a DB write (including while dispatch
                 // is paused). Publish changed engine projections, never ask clients
                 // to guess the next hold or run their own countdown timers.

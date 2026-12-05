@@ -29,6 +29,40 @@ pub struct DriverExhaustion {
     /// before this field existed read as unreported.
     #[serde(default)]
     pub reset_reported: bool,
+    /// Independent hold for actual spawn/run-time hard driver refusals (hard
+    /// rate limit, auth failure, or credits exhausted). Review-pool members
+    /// ignore `QuotaRead` notices and gate only on this hold (or legacy
+    /// `FailedRun` rows written before this field existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_until_epoch_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_probe_execution_id: Option<String>,
+}
+
+impl DriverExhaustion {
+    /// Deadline of an active spawn/run-time hard refusal, or `None` when this
+    /// entry came only from a weekly-plan `QuotaRead` notice.
+    pub(crate) fn active_refusal_until(&self) -> Option<i64> {
+        self.refusal_until_epoch_s
+            .or_else(|| matches!(self.source, DriverExhaustionSource::FailedRun { .. }).then_some(self.until_epoch_s))
+    }
+
+    pub(crate) fn effective_refusal_message(&self) -> &str {
+        self.refusal_message
+            .as_deref()
+            .filter(|msg| !msg.trim().is_empty())
+            .unwrap_or(self.provider_message.as_str())
+    }
+
+    pub(crate) fn effective_refusal_probe(&self) -> Option<&str> {
+        self.refusal_probe_execution_id.as_deref().or_else(|| {
+            (self.refusal_until_epoch_s.is_none() && matches!(self.source, DriverExhaustionSource::FailedRun { .. }))
+                .then_some(self.probe_execution_id.as_deref())
+                .flatten()
+        })
+    }
 }
 
 /// One driver currently withheld from allocated work, matching
@@ -109,14 +143,14 @@ pub(crate) fn record_exhaustion(
         return clear_own_probe(conn, driver, execution_id);
     }
     let mut entries = load_exhaustion(conn)?;
-    let until = signal
+    let refusal_until = signal
         .reset_epoch_s
         .unwrap_or_else(|| now.saturating_add(DRIVER_REPROBE_SECS))
         .max(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
-    let longer = entries.get(driver).filter(|old| old.until_epoch_s > until);
+    let longer = entries.get(driver).filter(|old| old.until_epoch_s > refusal_until);
     let reset_reported = longer.map_or(signal.reset_epoch_s.is_some(), |old| old.reset_reported);
     let window_label = longer.and_then(|old| old.window_label.clone());
-    let until = longer.map_or(until, |old| old.until_epoch_s);
+    let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
     entries.insert(
         driver.to_owned(),
         DriverExhaustion::builder()
@@ -127,9 +161,49 @@ pub(crate) fn record_exhaustion(
             })
             .reset_reported(reset_reported)
             .maybe_window_label(window_label)
+            .refusal_until_epoch_s(refusal_until)
+            .refusal_message(signal.provider_message.clone())
             .build(),
     );
     store(conn, &entries)
+}
+
+/// Record a hard spawn/run-time driver refusal (hard rate limit, auth failure,
+/// or credits exhausted) reported directly by `driver`. Preserves any longer
+/// `QuotaRead` weekly window for general allocation while bounding review-pool
+/// re-probing to the refusal's own reset or [`DRIVER_REPROBE_SECS`].
+pub(crate) fn record_hard_driver_refusal_in(
+    conn: &Connection,
+    driver: &str,
+    execution_id: &str,
+    refusal: &boss_engine_driver::HardDriverRefusal,
+    now: i64,
+) -> Result<i64> {
+    let mut entries = load_exhaustion(conn)?;
+    let refusal_until = refusal
+        .reset_epoch_s
+        .unwrap_or_else(|| now.saturating_add(DRIVER_REPROBE_SECS))
+        .max(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
+    let longer = entries.get(driver).filter(|old| old.until_epoch_s > refusal_until);
+    let reset_reported = longer.map_or(refusal.reset_epoch_s.is_some(), |old| old.reset_reported);
+    let window_label = longer.and_then(|old| old.window_label.clone());
+    let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
+    entries.insert(
+        driver.to_owned(),
+        DriverExhaustion::builder()
+            .provider_message(refusal.reason.clone())
+            .until_epoch_s(until)
+            .source(DriverExhaustionSource::FailedRun {
+                execution_id: execution_id.to_owned(),
+            })
+            .reset_reported(reset_reported)
+            .maybe_window_label(window_label)
+            .refusal_until_epoch_s(refusal_until)
+            .refusal_message(refusal.reason.clone())
+            .build(),
+    );
+    store(conn, &entries)?;
+    Ok(refusal_until)
 }
 enum ProbeOwnerState {
     Preparing,
@@ -164,6 +238,32 @@ fn reconcile_view(conn: &Connection) -> Result<(BTreeMap<String, DriverExhaustio
     let mut changed = false;
     let mut clear = Vec::new();
     for (driver, entry) in entries.iter_mut() {
+        if let Some(refusal_until) = entry.refusal_until_epoch_s
+            && refusal_until <= now
+            && let Some(probe_id) = entry.refusal_probe_execution_id.clone()
+        {
+            match probe_owner_state(conn, &probe_id)? {
+                ProbeOwnerState::Preparing => {
+                    entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
+                    changed = true;
+                }
+                ProbeOwnerState::Launched => {
+                    entry.refusal_until_epoch_s = None;
+                    entry.refusal_message = None;
+                    entry.refusal_probe_execution_id = None;
+                    if entry.until_epoch_s > now && entry.window_label.is_some() {
+                        entry.source = DriverExhaustionSource::QuotaRead;
+                    } else if entry.until_epoch_s <= now {
+                        clear.push(driver.clone());
+                    }
+                    changed = true;
+                }
+                ProbeOwnerState::Abandoned => {
+                    entry.refusal_probe_execution_id = None;
+                    changed = true;
+                }
+            }
+        }
         if entry.until_epoch_s > now {
             continue;
         }
@@ -236,6 +336,104 @@ pub(crate) fn available_drivers<'a>(
     }
     Ok(AvailableDrivers { available, exhausted })
 }
+/// Review-pool availability check: ignores weekly-plan `QuotaRead` notices and
+/// gates only on actual spawn/run-time hard driver refusals (`FailedRun` /
+/// `refusal_until_epoch_s`).
+pub(crate) fn available_drivers_for_review_pool<'a>(
+    conn: &Connection,
+    drivers: &[&'a str],
+    probe: Option<&str>,
+) -> Result<AvailableDrivers<'a>> {
+    let entries = load_and_reconcile_exhaustion(conn)?;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
+        entries.get(*driver).is_none_or(|entry| {
+            let Some(refusal_until) = entry.active_refusal_until() else {
+                return true;
+            };
+            probe.is_some_and(|id| entry.effective_refusal_probe() == Some(id)) || refusal_until <= now
+        })
+    });
+    let exhausted = exhausted.into_iter().map(str::to_owned).collect();
+    if available.is_empty() && !drivers.is_empty() {
+        return Err(DriverAllocationWait {
+            drivers: drivers.iter().map(|s| (*s).to_owned()).collect(),
+            split: None,
+            until_epoch_s: drivers
+                .iter()
+                .filter_map(|d| entries.get(*d).and_then(DriverExhaustion::active_refusal_until))
+                .min()
+                .unwrap_or(now),
+        }
+        .into());
+    }
+    Ok(AvailableDrivers { available, exhausted })
+}
+
+/// Serialize the first post-refusal review-pool probe while it tests whether
+/// the refused driver accepts work again.
+pub(crate) fn reserve_review_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
+    let mut entries = load_and_reconcile_exhaustion(conn)?;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let Some(entry) = entries.get_mut(driver) else {
+        return Ok(false);
+    };
+    let Some(refusal_until) = entry.active_refusal_until() else {
+        return Ok(false);
+    };
+    if refusal_until > now {
+        return Ok(false);
+    }
+    let owner = entry.effective_refusal_probe().map(str::to_owned);
+    match owner.as_deref() {
+        Some(owner) if owner == execution_id => match probe_owner_state(conn, execution_id)? {
+            ProbeOwnerState::Launched => {
+                clear_entry_refusal(&mut entries, driver, now);
+            }
+            _ => {
+                entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
+                entry.refusal_probe_execution_id = Some(execution_id.to_owned());
+            }
+        },
+        Some(owner) => match probe_owner_state(conn, owner)? {
+            ProbeOwnerState::Preparing => {
+                entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
+            }
+            ProbeOwnerState::Launched => {
+                clear_entry_refusal(&mut entries, driver, now);
+            }
+            ProbeOwnerState::Abandoned => {
+                entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
+                entry.refusal_probe_execution_id = Some(execution_id.to_owned());
+            }
+        },
+        None => {
+            entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
+            entry.refusal_probe_execution_id = Some(execution_id.to_owned());
+        }
+    }
+    store(conn, &entries)?;
+    Ok(true)
+}
+
+fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver: &str, now: i64) -> bool {
+    let Some(entry) = entries.get_mut(driver) else {
+        return false;
+    };
+    if entry.active_refusal_until().is_none() {
+        return false;
+    }
+    entry.refusal_until_epoch_s = None;
+    entry.refusal_message = None;
+    entry.refusal_probe_execution_id = None;
+    if entry.until_epoch_s > now && entry.window_label.is_some() {
+        entry.source = DriverExhaustionSource::QuotaRead;
+    } else {
+        entries.remove(driver);
+    }
+    true
+}
+
 /// Returns whether the stored availability changed (a probe was reserved or
 /// extended), so callers can notify availability subscribers after commit.
 pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
@@ -278,11 +476,21 @@ pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str)
 }
 pub(crate) fn clear_own_probe(conn: &Connection, driver: &str, execution_id: &str) -> Result<()> {
     let mut entries = load_exhaustion(conn)?;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let mut changed = false;
     if entries
         .get(driver)
         .is_some_and(|e| e.probe_execution_id.as_deref() == Some(execution_id))
     {
         entries.remove(driver);
+        changed = true;
+    } else if entries
+        .get(driver)
+        .is_some_and(|e| e.refusal_probe_execution_id.as_deref() == Some(execution_id))
+    {
+        changed = clear_entry_refusal(&mut entries, driver, now);
+    }
+    if changed {
         store(conn, &entries)?;
     }
     Ok(())
@@ -511,6 +719,11 @@ impl WorkDb {
         if changed {
             store(&tx, &entries)?;
             refresh_quota_waiters(&tx, &mut pending)?;
+            super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(
+                &tx,
+                self.review_pool_size,
+                &mut pending,
+            )?;
         }
         tx.execute(
             "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -536,12 +749,25 @@ impl WorkDb {
         driver_availability(&conn)
     }
     /// Final resolved driver gate, including synthetic work without a task row.
+    /// Review-pool executions (`PrReview`, `PrReviewGuide`) ignore weekly-plan
+    /// `QuotaRead` notices and gate only on actual spawn/run-time refusals.
     pub fn check_provider_before_launch(&self, execution_id: &str, driver: &str) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match available_drivers(&tx, &[driver], Some(execution_id)) {
+        let is_review_pool = query_execution(&tx, execution_id)?
+            .is_some_and(|e| matches!(e.kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide));
+        let availability = if is_review_pool {
+            available_drivers_for_review_pool(&tx, &[driver], Some(execution_id))
+        } else {
+            available_drivers(&tx, &[driver], Some(execution_id))
+        };
+        match availability {
             Ok(_) => {
-                let reserved = reserve_probe(&tx, execution_id, driver)?;
+                let reserved = if is_review_pool {
+                    reserve_review_probe(&tx, execution_id, driver)?
+                } else {
+                    reserve_probe(&tx, execution_id, driver)?
+                };
                 let execution = if reserved {
                     query_execution(&tx, execution_id)?
                 } else {
@@ -569,6 +795,30 @@ impl WorkDb {
         }
     }
 
+    /// Clear an active spawn/run-time hard refusal on `driver` (for example
+    /// once a probe or healthy run proves the driver accepts work again) while
+    /// preserving any active weekly-plan `QuotaRead` notice for general
+    /// allocation, then re-admit any parked review batches that can now run.
+    pub fn clear_driver_refusal(&self, driver: &str) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut entries = load_exhaustion(&tx)?;
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let cleared = clear_entry_refusal(&mut entries, driver, now);
+        let mut pending = PendingEvents::new();
+        if cleared {
+            store(&tx, &entries)?;
+            refresh_quota_waiters(&tx, &mut pending)?;
+            super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(
+                &tx,
+                self.review_pool_size,
+                &mut pending,
+            )?;
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(cleared)
+    }
+
     /// Record that `driver` is quota-exhausted without creating a successor.
     /// Short rate limits are not exhaustion: they clear this execution's
     /// probe hold, if any, and leave the engine-wide record unchanged.
@@ -582,7 +832,9 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         record_exhaustion(&tx, driver, execution_id, signal, now)?;
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
     }
 
@@ -617,8 +869,17 @@ impl WorkDb {
 /// explicit pins, pool drivers, capability gates and the split remain authoritative.
 fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEvents) -> Result<()> {
     let ids = {
-        let mut stmt =
-            conn.prepare("SELECT id FROM work_executions WHERE status='ready' AND dispatch_not_before_source=?1")?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM work_executions
+             WHERE status='ready'
+               AND dispatch_not_before_source=?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM pr_review_batch_members m
+                   JOIN pr_review_batches b ON b.id = m.batch_id
+                   WHERE m.execution_id = work_executions.id
+                     AND b.quota_parked_reason IS NOT NULL
+               )",
+        )?;
         stmt.query_map([DISPATCH_WAIT_REASON_DRIVER_QUOTA], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };

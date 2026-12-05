@@ -29,12 +29,12 @@ use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AWAITING_PARENT_PR, DISPATCH_WAIT_REASON_AWAITING_REDISPATCH,
     DISPATCH_WAIT_REASON_AWAITING_REVIEW, DISPATCH_WAIT_REASON_CONFLICT_DEFERRED, DISPATCH_WAIT_REASON_DEFERRED,
     DISPATCH_WAIT_REASON_DELIBERATE_PARK, DISPATCH_WAIT_REASON_DISPATCH_FAILED, DISPATCH_WAIT_REASON_DISPATCH_PAUSED,
-    DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HUMAN_DRIVEN, DISPATCH_WAIT_REASON_HUMAN_REVIEW,
-    DISPATCH_WAIT_REASON_PARKED, DISPATCH_WAIT_REASON_PR_OPEN, DISPATCH_WAIT_REASON_RECOVERY_ATTENTION,
-    DISPATCH_WAIT_REASON_REPO_UNRESOLVED, DISPATCH_WAIT_REASON_REVIEW_BATCH, DISPATCH_WAIT_REASON_REVIEW_COMPLETE,
-    DISPATCH_WAIT_REASON_REVIEW_RESERVATION, DISPATCH_WAIT_REASON_REVISION_PENDING, DISPATCH_WAIT_REASON_RUN_ENDED,
-    DISPATCH_WAIT_REASON_UNCLASSIFIED, DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED, ReviewHeadReview,
-    review_head_wait_label,
+    DISPATCH_WAIT_REASON_DRIVER_QUOTA, DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HUMAN_DRIVEN,
+    DISPATCH_WAIT_REASON_HUMAN_REVIEW, DISPATCH_WAIT_REASON_PARKED, DISPATCH_WAIT_REASON_PR_OPEN,
+    DISPATCH_WAIT_REASON_RECOVERY_ATTENTION, DISPATCH_WAIT_REASON_REPO_UNRESOLVED, DISPATCH_WAIT_REASON_REVIEW_BATCH,
+    DISPATCH_WAIT_REASON_REVIEW_COMPLETE, DISPATCH_WAIT_REASON_REVIEW_RESERVATION,
+    DISPATCH_WAIT_REASON_REVISION_PENDING, DISPATCH_WAIT_REASON_RUN_ENDED, DISPATCH_WAIT_REASON_UNCLASSIFIED,
+    DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED, ReviewHeadReview, review_head_wait_label,
 };
 
 /// An item to classify: its row and the status of its most recent execution.
@@ -872,6 +872,12 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
         let Some(live) = live_reviews.get(&roots[&task.id]) else {
             return true;
         };
+        if let Some(reason) = live.quota_parked_reason.as_deref()
+            && live.status == "ready"
+        {
+            name_composed(waits, task, DISPATCH_WAIT_REASON_DRIVER_QUOTA, reason.to_owned(), true);
+            return false;
+        }
         let ci = owner_ci
             .get(&roots[&task.id])
             .cloned()
@@ -897,25 +903,29 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
 
     let batched = live_current_head_batch_holds_among(conn, &ids_of(&rest), &roots)?;
     rest.retain(|task| {
-        let batched = batched.contains(&task.id);
-        if batched {
-            let ci = owner_ci
-                .get(&roots[&task.id])
-                .cloned()
-                .unwrap_or_else(|| ci_names_if_outstanding(task));
-            if let Some(ci) = ci {
-                name_composed(
-                    waits,
-                    task,
-                    DISPATCH_WAIT_REASON_REVIEW_BATCH,
-                    review_head_wait_label(Some(&ci), ReviewHeadReview::Live),
-                    true,
-                );
-            } else {
-                name(waits, task, DISPATCH_WAIT_REASON_REVIEW_BATCH);
-            }
+        let Some(parked_reason) = batched.get(&task.id) else {
+            return true;
+        };
+        if let Some(reason) = parked_reason.as_deref() {
+            name_composed(waits, task, DISPATCH_WAIT_REASON_DRIVER_QUOTA, reason.to_owned(), true);
+            return false;
         }
-        !batched
+        let ci = owner_ci
+            .get(&roots[&task.id])
+            .cloned()
+            .unwrap_or_else(|| ci_names_if_outstanding(task));
+        if let Some(ci) = ci {
+            name_composed(
+                waits,
+                task,
+                DISPATCH_WAIT_REASON_REVIEW_BATCH,
+                review_head_wait_label(Some(&ci), ReviewHeadReview::Live),
+                true,
+            );
+        } else {
+            name(waits, task, DISPATCH_WAIT_REASON_REVIEW_BATCH);
+        }
+        false
     });
     if rest.is_empty() {
         return Ok(());
@@ -1052,6 +1062,7 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
 struct LiveFamilyReview {
     status: String,
     wait_reason: Option<String>,
+    quota_parked_reason: Option<String>,
 }
 
 impl LiveFamilyReview {
@@ -1073,12 +1084,17 @@ fn live_family_reviews_among(conn: &Connection, owners: &[&str]) -> Result<HashM
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
         ))
     })?;
     let mut live = HashMap::new();
     for row in rows {
-        let (owner, status, wait_reason) = row?;
-        let candidate = LiveFamilyReview { status, wait_reason };
+        let (owner, status, wait_reason, quota_parked_reason) = row?;
+        let candidate = LiveFamilyReview {
+            status,
+            wait_reason,
+            quota_parked_reason,
+        };
         match live.get(&owner) {
             Some(existing) if rank_live_review(existing) >= rank_live_review(&candidate) => {}
             _ => {
@@ -1091,8 +1107,10 @@ fn live_family_reviews_among(conn: &Connection, owners: &[&str]) -> Result<HashM
 
 fn rank_live_review(live: &LiveFamilyReview) -> u8 {
     if live.focus_held() {
-        2
+        3
     } else if matches!(live.status.as_str(), "running" | "claimed") {
+        2
+    } else if live.quota_parked_reason.is_some() {
         1
     } else {
         0
@@ -1128,7 +1146,12 @@ fn owner_ci_among(conn: &Connection, owners: &[&str]) -> Result<HashMap<String, 
 pub(crate) fn live_family_reviews_sql() -> String {
     format!(
         "{family}
-         SELECT f.root, e.status, e.dispatch_wait_reason
+         SELECT f.root, e.status, e.dispatch_wait_reason,
+                (SELECT b.quota_parked_reason
+                 FROM pr_review_batch_members m
+                 JOIN pr_review_batches b ON b.id = m.batch_id
+                 WHERE m.execution_id = e.id
+                 LIMIT 1)
          FROM family f CROSS JOIN tasks t ON t.id = f.id
          CROSS JOIN work_executions e ON e.work_item_id = t.id
          CROSS JOIN tasks owner ON owner.id = f.root
@@ -1243,21 +1266,37 @@ pub(super) fn review_targets_earlier_pre_merge_head(conn: &Connection, execution
 }
 
 /// Members of `ids` whose chain root has a live pre-merge batch at the
-/// owner's current `pr_head_sha`.
+/// owner's current `pr_head_sha`, paired with that batch's `quota_parked_reason`
+/// when parked on a hard reviewer-driver refusal.
 fn live_current_head_batch_holds_among(
     conn: &Connection,
     ids: &[&str],
     roots: &HashMap<String, String>,
-) -> Result<HashSet<String>> {
+) -> Result<HashMap<String, Option<String>>> {
     if ids.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(HashMap::new());
     }
     let pairs: Vec<[&str; 2]> = ids
         .iter()
         .map(|id| [*id, roots.get(*id).map_or(*id, String::as_str)])
         .collect();
     let mut stmt = conn.prepare(
-        r#"SELECT pair.value ->> 0 FROM json_each(?1) pair
+        r#"SELECT pair.value ->> 0,
+                  (SELECT b.quota_parked_reason
+                   FROM pr_review_batches b
+                   CROSS JOIN tasks owner ON owner.id = pair.value ->> 1
+                   WHERE b.cycle_root_id = pair.value ->> 1 AND b.phase = 'pre_merge'
+                     AND b.status NOT IN ('completed', 'failed')
+                     AND (
+                         owner.pr_head_sha IS NULL OR TRIM(owner.pr_head_sha) = ''
+                         OR (
+                             b.target_sha IS NOT NULL AND TRIM(b.target_sha) != ''
+                             AND b.target_sha = owner.pr_head_sha
+                         )
+                     )
+                   ORDER BY b.created_at DESC, b.id DESC
+                   LIMIT 1)
+           FROM json_each(?1) pair
            WHERE EXISTS (
                SELECT 1 FROM pr_review_batches b
                CROSS JOIN tasks owner ON owner.id = pair.value ->> 1
@@ -1273,7 +1312,9 @@ fn live_current_head_batch_holds_among(
            )"#,
     )?;
     let held = stmt
-        .query_map([serde_json::to_string(&pairs)?], |row| row.get::<_, String>(0))?
+        .query_map([serde_json::to_string(&pairs)?], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(held)
 }

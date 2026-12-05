@@ -634,7 +634,13 @@ impl WorkDb {
             if super::review_batches::member_for_execution_in(&tx, dead_execution_id)?.is_some()
                 || super::review_batches::has_live_pre_merge_review_batch_in(&tx, &cycle_root)?
             {
-                tx.commit()?;
+                let mut pending = PendingEvents::new();
+                super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(
+                    &tx,
+                    self.review_pool_size,
+                    &mut pending,
+                )?;
+                commit_and_publish(tx, pending, self.event_bus())?;
                 return Ok(if dead.status == ExecutionStatus::Orphaned {
                     ProviderLimitRequeue::AlreadySettled
                 } else {
@@ -955,6 +961,11 @@ impl WorkDb {
              WHERE we.status = 'ready' \
                AND (we.dispatch_not_before IS NULL \
                     OR CAST(we.dispatch_not_before AS INTEGER) <= CAST(strftime('%s', 'now') AS INTEGER)) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM pr_review_batch_members m \
+                   JOIN pr_review_batches b ON b.id = m.batch_id \
+                   WHERE m.execution_id = we.id AND b.quota_parked_reason IS NOT NULL \
+               ) \
              ORDER BY CASE WHEN t.priority = '{critical}' AND we.kind <> 'progression' THEN 0 ELSE 1 END ASC, \
                       CASE WHEN t.priority = '{critical}' AND we.kind <> 'progression' THEN we.created_at END ASC, \
                       {class_case} ASC, we.priority DESC, we.created_at ASC, we.id ASC",

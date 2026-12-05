@@ -614,6 +614,49 @@ impl WorkerCompletionHandler {
             if recovered.signal.is_some() {
                 return on_heap(|| self.finalize_provider_limited(&execution, &recovered)).await;
             }
+            if execution.kind == ExecutionKind::PrReview
+                && let Some(driver) = recovered.driver_name.as_deref()
+                && let Ok(Some(reconciled)) = self.work_db.park_review_batch_if_hard_driver_refusal(
+                    &execution.id,
+                    driver,
+                    &recovered.raw,
+                    recovered.now_epoch_s,
+                )
+            {
+                let detail = recovered.detail.clone();
+                tracing::warn!(
+                    execution_id,
+                    driver,
+                    parked = reconciled.parked,
+                    detail,
+                    "stop event: review member hit a hard driver refusal; parked batch and released pool reservation",
+                );
+                let teardown = self.begin_teardown(&execution.id);
+                self.staged_pr_urls.forget(&execution.id);
+                self.nudge_breaker.forget(&execution.id);
+                self.build_wait_tracker.forget(&execution.id);
+                self.background_children_tracker.forget(&execution.id);
+                self.hold_registry.release(&execution.id);
+                crate::structured_output::clear_all(&self.structured_output_dir, &execution.id);
+                self.finish_worker_teardown(
+                    &execution.id,
+                    &execution.work_item_id,
+                    execution.cube_lease_id.as_deref(),
+                    execution.workspace_path.as_deref().map(std::path::Path::new),
+                    "review_driver_refusal_parked",
+                    teardown,
+                )
+                .await;
+                self.publisher
+                    .publish(
+                        &execution.id,
+                        &execution.work_item_id,
+                        "ready",
+                        "review_driver_refusal_parked",
+                    )
+                    .await;
+                return StopOutcome::ProviderLimitRequeued { detail };
+            }
             let detail = recovered.detail.clone();
             tracing::error!(
                 execution_id,
