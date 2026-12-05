@@ -106,8 +106,8 @@ printf '%s\n' 'CFBundleShortVersionString=1.0.7' 'CFBundleVersion=1.0.7' 'BossFu
 printf '%s\n' '#!/bin/bash' 'echo "boss 1.0.7"' > "${built_app}/Contents/Resources/bin/boss"
 printf '%s\n' '#!/bin/bash' 'echo "bossctl 1.0.7"' > "${built_app}/Contents/Resources/bin/bossctl"
 chmod +x "${built_app}/Contents/Resources/bin/boss" "${built_app}/Contents/Resources/bin/bossctl"
-mkdir -p "${tmpdir}/bazel-out"
-built_zip="${tmpdir}/bazel-out/Boss.zip"
+mkdir -p "${tmpdir}/bazel-out/darwin_arm64-opt/bin/tools/boss/app-macos"
+built_zip="${tmpdir}/bazel-out/darwin_arm64-opt/bin/tools/boss/app-macos/Boss.zip"
 printf '%s\n' "${trees}/built" > "$built_zip"
 
 # ---------------------------------------------------------------------------
@@ -124,8 +124,19 @@ printf '%s\n' \
   '  if env | grep -q "^${name}="; then echo "leak bazel ${name}" >> "${TRACE_FILE}"; fi' \
   'done' \
   'case "$1" in' \
-  '  build) exit 0 ;;' \
-  '  cquery) printf "%s\n" "bazel-out/Boss.app" "${STUB_BAZEL_ZIP}" ;;' \
+  '  build|test)' \
+  '    printf "flags" >> "${TRACE_FILE}"' \
+  '    for arg in "${@:2}"; do' \
+  '      case "$arg" in --build_event_json_file=*|--nobuild_event_json_file_path_conversion) continue ;; esac' \
+  '      printf " %q" "$arg" >> "${TRACE_FILE}"' \
+  '    done' \
+  '    printf "\n" >> "${TRACE_FILE}"' \
+  '    for arg in "$@"; do' \
+  '      case "$arg" in' \
+  '        --build_event_json_file=*)' \
+  '          printf "%s\n" "{\"id\":{\"namedSet\":{\"id\":\"zip\"}},\"namedSetOfFiles\":{\"files\":[{\"name\":\"Boss.zip\",\"uri\":\"file://${STUB_BAZEL_ZIP}\"}]}}" "{\"id\":{\"targetCompleted\":{\"label\":\"//tools/boss/app-macos:Boss\"}},\"completed\":{\"success\":true,\"outputGroup\":[{\"name\":\"default\",\"fileSets\":[{\"id\":\"zip\"}]}]}}" "{\"finished\":{\"exitCode\":{\"code\":0}}}" > "${arg#*=}" ;;' \
+  '      esac' \
+  '    done ;;' \
   '  *) exit 97 ;;' \
   'esac' \
   > "${stub_bin}/bazel"
@@ -233,6 +244,15 @@ cp "$step_sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/fetch-boss-tags.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/boss-head-release-tag.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/boss-signing-env.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-release-skip.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-release-build.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-release-mode.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-release-decide.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-release-warm.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-release-output.py" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/bazel-step-flags.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/bep_test_events.py" "$steps_dir/"
+
 cp "${workspace}/.buildkite/steps/boss-signing-preflight.sh" "$steps_dir/"
 # ci-env.sh installs the tools the step uses from the checkout and provides
 # the step-level exit handler the step registers its scratch cleanup with.
@@ -258,7 +278,7 @@ export STUB_SETTING_NAMES="$SETTING_NAMES"
 export STUB_SECRET_STORE="${tmpdir}/secret-store"
 export BOSS_SHAKE_APP_ID=test
 export BOSS_SHAKE_INSTALLATION_ID=test
-export BOSS_SHAKE_PRIVATE_KEY_PEM=test
+export BOSS_SHAKE_PRIVATE_KEY_PEM=$'dummy key with spaces\nand a second line'
 
 # begin <name>: a fresh case with every knob and signing setting cleared, and
 # the identity where the pipeline keeps it: in the Buildkite secrets store.
@@ -351,6 +371,7 @@ expect_nothing_published() {
 
 begin "release"
 run_step
+release_flags="$(grep '^flags ' "$TRACE_FILE" | head -1)"
 if [[ "$step_rc" -ne 0 ]]; then
   fail "the step should succeed, exited ${step_rc}: $(cat "$OUTPUT_FILE")"
 fi
@@ -385,6 +406,25 @@ fi
 # 2. No usable signing identity: the step fails before `prepare`, so no tag is
 #    pushed, no draft is created, nothing is built and nothing is published.
 # ---------------------------------------------------------------------------
+
+begin "warm release build"
+run_step boss-release-warm.sh
+if [[ "$step_rc" -ne 0 ]]; then
+  fail "warm step failed: $(cat "$OUTPUT_FILE")"
+fi
+warm_flags="$(grep '^flags ' "$TRACE_FILE" | head -1)"
+if [[ "$warm_flags" != "$release_flags" ]]; then
+  fail "warm and release build flags differ"
+fi
+expect_trace "bazel test"
+expect_trace "flags --config=release -c opt"
+refute_trace "sign "
+refute_trace "release "
+refute_trace "bazel cquery"
+if ! grep -qF '//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test' "$TRACE_FILE" ||
+   ! grep -qF '//tools/boss/installer:sign_boss_app_plan_test' "$TRACE_FILE"; then
+  fail "warm step must run both bundle-dependent installer tests"
+fi
 
 begin "no signing identity"
 export STUB_PREFLIGHT_RC=1

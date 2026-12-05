@@ -97,11 +97,16 @@ Cutover ordering, first-queue-entry verification, and rollback are in [`tools/bo
 
 ## Pipeline shape
 
+`pipeline.yml` first uploads `pipeline-verify.yml`. Ordinary branch, PR, merge-queue and signing-preflight builds upload it immediately, with the same verification commands and GitHub status contexts as before. Main schedule/UI/API builds first run `boss-release-decide`: a confirmed already-published HEAD uploads nothing, avoiding all verification and warm jobs. Drafts, resume requests and uncertain release state still upload the full graph. The existing 15-minute schedule is unchanged.
+
 ```
 ┬──► bazel-build-test (build then test, one agent) ──┐
 ├──► mac-app-build                                   ├──► boss-release (main only)
-└──► checks                                          ┘
+├──► checks                                          │
+└──► boss-release-warm (release builds only) ──────────┘
 ```
+
+On release builds, the warm job builds the opt app with the same shared flags, shake defines and Mac queue as the publishing job, and runs the two installer tests that require a complete bundle. `mac-app-build` keeps the Swift and other installer tests but omits debug assembly. Ordinary main webhook builds and integrity builds retain full debug assembly. The warm job never signs, tags or publishes.
 
 That is the shape of a build of `main`, of a merge-queue branch, of a release branch and of a tag. In every other build `mac-app-build` is not there from the start; `mac-app-build-decide` runs in its place and uploads it, or a step that reports it as skipped (see "Deciding whether mac-app-build runs" below):
 
@@ -113,7 +118,7 @@ That is the shape of a build of `main`, of a merge-queue branch, of a release br
 
 - `bazel-build-test`, `mac-app-build`, and `checks` all run in parallel with no barrier between them.
 - `bazel-build-test` runs `bazel build` then `bazel test` back to back on the same agent, so the test phase reuses the build phase's local bazel outputs instead of re-analyzing/rebuilding on a different `bazel-any` host.
-- `boss-release` (main branch only) explicitly `depends_on` all three so a release only happens once bazel, checks, and the mac app build have all gone green.
+- `boss-release` (main branch only) explicitly `depends_on` all three verification jobs and the warm job. It rechecks release state under its existing concurrency lock before signing preflight or tagging. After preparing the tag, it rebuilds stamp-dependent outputs and selects the zip from that successful build's BEP default output group, with an opt-path guard and the existing version checks. The private BEP is deleted and never uploaded because it contains credential defines.
 
 ## Step details
 

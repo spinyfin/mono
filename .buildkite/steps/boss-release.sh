@@ -30,50 +30,9 @@
 # tools/boss/docs/boss-app-signing.md.
 set -euo pipefail
 
-# Cheap already-tagged skip. ci-env.sh installs bin/release via repobin, which
-# builds //tools/release before `prepare` can see that HEAD is already the
-# latest published boss-v* commit. On a no-op check that build is most of the
-# step. Fetch tags first (Buildkite checkouts do not). Skip here only when:
-#   1. resume-draft (RELEASE_RESUME_DRAFT / CHECKLEFT_RESUME_DRAFT) is not 1,
-#   2. tools/boss/release.toml parses cleanly,
-#   3. HEAD carries a version-family tag, and
-#   4. that tag is also the highest published family GitHub Release (drafts
-#      excluded; other families such as checkleft ignored). Matches
-#      `should_skip` AlreadyReleased: head_sha == last_published_sha.
-# A HEAD pinned to an older published family tag, a draft, a missing release,
-# a gh error, a config parse error, resume-draft, and an untagged HEAD all
-# fall through to `bin/release prepare`. When a family tag is on HEAD (or
-# release.toml fails to parse) and the skip is not taken, one stderr line
-# names the reason.
-# shellcheck source=fetch-boss-tags.sh
-source "$(dirname "${BASH_SOURCE[0]}")/fetch-boss-tags.sh"
-# shellcheck source=boss-head-release-tag.sh
-source "$(dirname "${BASH_SOURCE[0]}")/boss-head-release-tag.sh"
-if ! ci_fetch_boss_tags; then
-  echo "ERROR: failed to fetch boss-v* tags from origin. Refusing to decide a release from stale tags." >&2
-  exit 1
-fi
-if ! ci_boss_load_release_config "tools/boss/release.toml"; then
-  ci_boss_early_skip_not_taken "release.toml parse failed"
-elif tag="$(ci_boss_head_release_tag)"; then
-  if ci_boss_resume_draft_enabled; then
-    ci_boss_early_skip_not_taken "resume-draft set"
-  elif ! ci_boss_github_family_release_rows "${CI_BOSS_RELEASE_REPO}"; then
-    ci_boss_early_skip_not_taken "gh error: ${CI_BOSS_GH_STDERR}"
-  else
-    latest="$(printf '%s\n' "$CI_BOSS_RELEASE_ROWS" | ci_boss_select_latest_published_family_tag || true)"
-    if [[ -n "$latest" && "$latest" == "$tag" ]]; then
-      echo "$(ci_boss_already_released_skip_message "$tag")"
-      exit 0
-    fi
-    head_draft="$(printf '%s\n' "$CI_BOSS_RELEASE_ROWS" | ci_boss_row_draft_for_tag "$tag")"
-    if [[ "$head_draft" == "false" ]]; then
-      ci_boss_early_skip_not_taken "newer published release exists"
-    else
-      ci_boss_early_skip_not_taken "release is a draft"
-    fi
-  fi
-fi
+# Recheck under the release concurrency lock: another build may have published
+# since the decision step admitted this one.
+source "$(dirname "${BASH_SOURCE[0]}")/boss-release-skip.sh"
 
 # This step may execute its bazel actions on the remote macOS workers; ci-env.sh
 # decides whether it does (see remote-execution.sh). For this step, opting in is
@@ -104,27 +63,9 @@ echo "[boss-release] agent: $(uname -a)"
 
 # ── read secrets ──────────────────────────────────────────────────────────────
 
-# _read_secret, load_signing_settings and with_signing_env.
-# shellcheck source=boss-signing-env.sh
-source "$(dirname "${BASH_SOURCE[0]}")/boss-signing-env.sh"
-
-BOSS_SHAKE_APP_ID=$(_read_secret BOSS_SHAKE_APP_ID)
-BOSS_SHAKE_INSTALLATION_ID=$(_read_secret BOSS_SHAKE_INSTALLATION_ID)
-BOSS_SHAKE_PRIVATE_KEY_PEM=$(_read_secret BOSS_SHAKE_PRIVATE_KEY_PEM)
-export BOSS_SHAKE_APP_ID BOSS_SHAKE_INSTALLATION_ID BOSS_SHAKE_PRIVATE_KEY_PEM
-
-missing=()
-[[ -z "${BOSS_SHAKE_APP_ID:-}" ]]           && missing+=("BOSS_SHAKE_APP_ID")
-[[ -z "${BOSS_SHAKE_INSTALLATION_ID:-}" ]]  && missing+=("BOSS_SHAKE_INSTALLATION_ID")
-[[ -z "${BOSS_SHAKE_PRIVATE_KEY_PEM:-}" ]]  && missing+=("BOSS_SHAKE_PRIVATE_KEY_PEM")
-
-if (( ${#missing[@]} > 0 )); then
-  die "Missing Buildkite secrets: ${missing[*]}
-Set these in the Buildkite secrets store or in Pipeline Settings → Environment Variables.
-See tools/boss/docs/buildkite-shake-secrets-setup.md for step-by-step instructions."
-fi
-
-echo "[boss-release] credentials loaded (APP_ID=[REDACTED])"
+# Also provides load_signing_settings and with_signing_env for publishing.
+source "$(dirname "${BASH_SOURCE[0]}")/boss-release-build.sh"
+ci_boss_release_build_setup
 
 # ── signing identity and notary credentials ──────────────────────────────────
 # tools/boss/docs/boss-app-signing.md says what each setting is. They come
@@ -169,58 +110,18 @@ echo "[boss-release] release tag: ${TAG}"
 # the full rationale). Materialize a parse-only stub if it's absent.
 tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh
 
-# ── build Boss.app (optimised, credentials embedded) ─────────────────────────
-# Credentials are passed via --define so rules_rust includes them in the rustc
-# compile action's cache key + env (option_env! reads them at compile time);
-# --action_env alone does not affect the rustc action.
-#
-# CRITICAL: the build flags below (especially -c opt and --config=release)
-# change the output directory bazel-out is configured into. The path-discovery
-# cquery MUST use the IDENTICAL flag set, otherwise it resolves a different
-# configuration's output dir — specifically the credential-free `fastbuild`
-# Boss.zip left behind by the mac-app-build step (`bazel build
-# //tools/boss/app-macos/...`, no -c opt, no creds, no --stamp) — and the
-# smoke test ends up verifying the wrong binary.
-# That mismatch is exactly what made every prior fix attempt "pass locally" but
-# fail in CI: the credentials were embedded correctly in the opt artifact, but
-# the smoke test extracted the fastbuild one. Keep BUILD_FLAGS the single
-# source of truth shared by both invocations.
-#
-# --remote_local_fallback only matters when the step executes remotely, where
-# it overrides ci-remote's --noremote_local_fallback: if the workers stop
-# answering part-way through, the remaining actions run on this agent instead
-# of failing the step. A verification step would rather fail, but by this point
-# `prepare` has pushed the tag and created the draft, and a scheduled run does
-# not resume a draft, so a failed build here needs a manual run to finish the
-# release. It does not cover an action that runs and fails.
-#
-# This is plain `bazel build`, not bazel_verify_only: the zip is signed on
-# this agent and uploaded below, so it has to be downloaded to the agent.
-# The workspace default is --remote_download_outputs=minimal.
-BUILD_FLAGS=(
-  --config=release
-  -c opt
-  --define=BOSS_SHAKE_APP_ID="$BOSS_SHAKE_APP_ID"
-  --define=BOSS_SHAKE_INSTALLATION_ID="$BOSS_SHAKE_INSTALLATION_ID"
-  --define=BOSS_SHAKE_PRIVATE_KEY_PEM="$BOSS_SHAKE_PRIVATE_KEY_PEM"
-  --remote_local_fallback
-  --remote_download_outputs=toplevel
-)
-
+# BEP comes from this exact opt/release invocation, never the bazel-bin
+# symlink (which may still point at mac-app-build's fastbuild configuration).
+# It contains command options, including defines: keep it private and remove it;
+# do not upload it as an artifact or print its contents.
+BUILD_REPORT="$(mktemp -d "${TMPDIR:-/tmp}/boss-release-build.XXXXXX")"
+ci_set_exit_trap "rm -rf -- $(printf '%q' "${BUILD_REPORT}")"
 log "[boss-release] building //tools/boss/app-macos:Boss (opt)"
-bazel build "${BUILD_FLAGS[@]}" //tools/boss/app-macos:Boss
-
-# Discover the actual zip output path via cquery, using the SAME BUILD_FLAGS so
-# the resolved path matches the configuration we just built (see note above).
-log "[boss-release] discovering Boss.zip output path"
-ZIP_PATH=$(bazel cquery "${BUILD_FLAGS[@]}" --output=files //tools/boss/app-macos:Boss 2>/dev/null | grep -E '\.zip$' | head -1)
-
-if [[ -z "${ZIP_PATH}" ]]; then
-  die "Unable to discover Boss.zip path via cquery. Contents of bazel-bin/tools/boss/app-macos/:
-$(ls -la bazel-bin/tools/boss/app-macos/ 2>/dev/null || echo '(directory not found)')"
-fi
-
-[[ -f "${ZIP_PATH}" ]] || die "Boss.zip not found at discovered path: ${ZIP_PATH}"
+bazel build "${BUILD_FLAGS[@]}" --build_event_json_file="${BUILD_REPORT}/events.json" \
+  --nobuild_event_json_file_path_conversion //tools/boss/app-macos:Boss
+ZIP_PATH=$(python3 "$(dirname "${BASH_SOURCE[0]}")/boss-release-output.py" "${BUILD_REPORT}/events.json")
+rm -rf "${BUILD_REPORT}"
+[[ -f "${ZIP_PATH}" ]] || die "Boss.zip not found at build output path: ${ZIP_PATH}"
 echo "[boss-release] Boss.zip: ${ZIP_PATH}"
 
 # ── verify stamped version in Boss.zip ───────────────────────────────────────

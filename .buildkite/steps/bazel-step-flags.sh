@@ -46,3 +46,17 @@ ci_resolve_bazel_step_flags() {
   fi
   printf '%s\n' "--compilation_mode=fastbuild"
 }
+
+# Both Mac release steps use exactly this configuration. Never print this
+# array: it contains the shake credentials already embedded in the shipped app.
+ci_boss_release_build_flags() {
+  BUILD_FLAGS=(
+    --config=release
+    -c opt
+    --define=BOSS_SHAKE_APP_ID="$BOSS_SHAKE_APP_ID"
+    --define=BOSS_SHAKE_INSTALLATION_ID="$BOSS_SHAKE_INSTALLATION_ID"
+    --define=BOSS_SHAKE_PRIVATE_KEY_PEM="$BOSS_SHAKE_PRIVATE_KEY_PEM"
+    --remote_local_fallback
+    --remote_download_outputs=toplevel
+  )
+}

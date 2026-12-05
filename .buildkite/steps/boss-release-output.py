@@ -1,0 +1,57 @@
+"""Find the opt Boss.zip in the successful build's default BEP output group."""
+
+import json
+from pathlib import Path
+import re
+import sys
+
+from bep_test_events import local_output_path
+
+
+def release_zip(report):
+    sets = {}
+    roots = []
+    completed = False
+    finished = False
+    with Path(report).open() as stream:
+        for line in stream:
+            event = json.loads(line)
+            if 'namedSetOfFiles' in event:
+                sets[event['id']['namedSet']['id']] = event['namedSetOfFiles']
+            target = event.get('id', {}).get('targetCompleted', {})
+            if target.get('label') == '//tools/boss/app-macos:Boss':
+                result = event.get('completed', {})
+                completed = result.get('success', False)
+                for group in result.get('outputGroup', []):
+                    if group['name'] == 'default':
+                        roots.extend(item['id'] for item in group.get('fileSets', []))
+            if 'finished' in event:
+                finished = event['finished'].get('exitCode', {}).get('code') == 0
+    if not completed or not finished:
+        raise ValueError('Boss release build did not finish successfully')
+    paths = set()
+    seen = set()
+    while roots:
+        key = roots.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        output = sets[key]
+        roots.extend(item['id'] for item in output.get('fileSets', []))
+        for item in output.get('files', []):
+            if item.get('name', '').endswith('Boss.zip'):
+                path = local_output_path(item.get('uri', ''))
+                if not re.search(r'/bazel-out/[^/]+-opt(?:-[^/]+)?/bin/tools/boss/app-macos/Boss\.zip$', str(path)):
+                    raise ValueError('Boss.zip is not an opt build output')
+                paths.add(path)
+    if len(paths) != 1:
+        raise ValueError('Expected exactly one Boss.zip in the build output')
+    return paths.pop()
+
+
+if __name__ == '__main__':
+    try:
+        print(release_zip(sys.argv[1]))
+    except (ValueError, KeyError, OSError) as error:
+        # Do not dump the BEP: its command-line event contains credentials.
+        sys.exit(f'Unable to locate release Boss.zip ({type(error).__name__})')
