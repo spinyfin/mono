@@ -210,8 +210,9 @@ impl ServerState {
 
         let state = Arc::clone(self);
         let forward_service = service.clone();
+        let pushes = service.subscribe();
         let handle = boss_task_scope::spawn(async move {
-            forward_chat_service_events(state, forward_service).await;
+            forward_chat_service_events(state, forward_service, pushes).await;
         });
         let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
         if slot
@@ -320,9 +321,12 @@ impl ServerState {
     }
 }
 
-async fn forward_chat_service_events(server_state: Arc<ServerState>, service: ChatService) {
+async fn forward_chat_service_events(
+    server_state: Arc<ServerState>,
+    service: ChatService,
+    mut pushes: tokio::sync::broadcast::Receiver<boss_engine_coordinator_chat::ChatPush>,
+) {
     let generation_id = service.generation_id().to_owned();
-    let mut pushes = service.subscribe();
     let mut status_rx = service.status();
 
     // Publish the current connection state once so any already-subscribed app

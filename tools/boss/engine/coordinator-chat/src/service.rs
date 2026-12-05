@@ -240,6 +240,68 @@ impl Default for ServiceTuning {
     }
 }
 
+/// Point-in-time snapshot of coordinator chat activity for idle detection and
+/// upgrade checks.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ChatActivitySnapshot {
+    /// True when the service is connected to `boss-agent-host` and caught up
+    /// (`ConnectionStatus::Live`).
+    pub is_live: bool,
+    /// Current reduced ACP connection phase.
+    pub phase: boss_protocol::CoordinatorChatConnectionPhase,
+    /// True when an ACP `session_id` has been established.
+    pub has_session: bool,
+    /// True when a coordinator turn is currently in flight.
+    pub has_active_turn: bool,
+    /// Number of prompts currently waiting in the turn queue (queued or
+    /// dispatched awaiting wire echo).
+    pub queued_prompts: usize,
+    /// Number of running coordinator subagents (native `Agent` items with
+    /// `Running` status plus legacy `pending_background_launches`).
+    pub running_subagents: usize,
+    /// Version reported by the ACP adapter in `initialize.agentInfo.version`.
+    pub agent_version: Option<String>,
+    /// Monotonic wire-journal sequence number last applied by the reducer.
+    /// Advances on every ACP frame (prompt, update, tool call, response), so
+    /// polling idle trackers detect short turns that start and finish between
+    /// samples.
+    #[builder(default)]
+    pub last_wire_seq: u64,
+    /// Monotonic intent-log sequence number last applied by the reducer.
+    #[builder(default)]
+    pub last_intent_seq: u64,
+}
+
+impl ChatActivitySnapshot {
+    /// Returns `None` when the chat service is live, idle, has an established
+    /// session, and has no active turn, queued prompts, or running subagents;
+    /// otherwise returns a short static reason label for diagnostics and audit.
+    pub fn busy_reason(&self) -> Option<&'static str> {
+        if !self.is_live {
+            Some("chat_not_live")
+        } else if !self.has_session {
+            Some("no_chat_session")
+        } else if self.has_active_turn {
+            Some("active_turn")
+        } else if self.queued_prompts > 0 {
+            Some("queued_prompts")
+        } else if self.running_subagents > 0 {
+            Some("running_subagents")
+        } else if self.phase != boss_protocol::CoordinatorChatConnectionPhase::Idle {
+            Some("chat_not_idle")
+        } else {
+            None
+        }
+    }
+
+    /// True when the chat service is live, idle, has an established session,
+    /// and has no active turn, queued prompts, or running subagents.
+    pub fn is_quiescent(&self) -> bool {
+        self.busy_reason().is_none()
+    }
+}
+
 /// What a service needs to start.
 pub struct ServiceConfig {
     /// The generation's directory, created by
@@ -488,6 +550,45 @@ impl ChatService {
     /// streamed. Always answers, even while the host is away.
     pub async fn fetch(&self, after_seq: u64) -> Result<Box<CoordinatorChatFetchOutcome>, ChatError> {
         self.ask(|reply| Command::Fetch { after_seq, reply }).await
+    }
+
+    /// Snapshot of current connection liveness, phase, session presence, active
+    /// turn, queued prompts, running coordinator subagents, and ACP adapter
+    /// version.
+    pub async fn activity_snapshot(&self) -> Result<ChatActivitySnapshot, ChatError> {
+        self.ask(|reply| Command::ActivitySnapshot { reply }).await
+    }
+
+    /// Atomically checks that the chat actor is quiescent and, if so, freezes
+    /// new prompt acceptance/dispatch so an imminent idle upgrade teardown
+    /// cannot race an operator or engine send. Returns `Ok(Ok(()))` when frozen
+    /// or `Ok(Err(snapshot))` when busy (leaving the actor running normally).
+    pub async fn freeze_if_quiescent(&self) -> Result<Result<(), ChatActivitySnapshot>, ChatError> {
+        self.ask(|reply| Command::FreezeIfQuiescent { reply }).await
+    }
+
+    /// Reverses [`Self::freeze_if_quiescent`] if an upgrade aborts before
+    /// tearing down this service. Safe no-op if the service has already stopped.
+    pub async fn unfreeze(&self) {
+        let (reply, done) = oneshot::channel();
+        if self.commands.send(Command::Unfreeze { reply }).await.is_ok() {
+            let _ = done.await;
+        }
+    }
+
+    /// Appends a durable system notice to `intent.jsonl`, projects it into the
+    /// conversation, and publishes it to subscribers.
+    pub async fn append_notice(
+        &self,
+        notice_kind: boss_protocol::CoordinatorChatNoticeKind,
+        text: impl Into<String>,
+    ) -> Result<boss_protocol::CoordinatorChatItem, ChatError> {
+        self.ask(|reply| Command::AppendNotice {
+            notice_kind,
+            text: text.into(),
+            reply,
+        })
+        .await?
     }
 
     /// Publishes what is waiting, writes a last snapshot and stops. Returns

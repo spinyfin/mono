@@ -85,6 +85,7 @@ mod comments;
 mod conflict_resolution;
 mod conflict_rules;
 mod context;
+mod coordinator_auto_upgrade;
 mod coordinator_chat;
 mod coordinator_guidance;
 mod coordinator_handoff;
@@ -537,12 +538,15 @@ struct DeliveryWaiter {
 /// The last installed-version probe and successfully advertised update state
 /// for a coordinator spawn token. See
 /// `ServerState::coordinator_installed_version_cache`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, bon::Builder)]
+#[builder(on(String, into))]
 struct CoordinatorInstalledVersionCacheEntry {
     spawn_token: String,
     installed_version: Option<String>,
+    installed_adapter_version: Option<String>,
     probed_at: Instant,
     advertised_update_available_version: Option<String>,
+    advertised_adapter_update_available_version: Option<String>,
 }
 
 type CoordinatorInstalledVersionCache = Arc<StdMutex<Option<CoordinatorInstalledVersionCacheEntry>>>;
@@ -864,6 +868,15 @@ struct ServerState {
     /// so registration immediately observes an upgrade.
     #[builder(default)]
     coordinator_installed_version_cache: CoordinatorInstalledVersionCache,
+    /// Latest composer draft state reported by the registered app session
+    /// (`ReportCoordinatorDraftState`). `None` when unreported or when no app
+    /// session is connected.
+    #[builder(default)]
+    coordinator_has_draft: Arc<StdMutex<Option<bool>>>,
+    /// Continuous-idle tracker and per-window attempt guard for automatic
+    /// coordinator upgrades.
+    #[builder(default)]
+    coordinator_idle_tracker: Arc<StdMutex<coordinator_auto_upgrade::CoordinatorIdleTracker>>,
     /// Per-slot trigger fan-in for the live-status summarizer. Started
     /// when `spawn_flow` calls `start_live_status_slot`; torn down
     /// in `release_worker_pane`.

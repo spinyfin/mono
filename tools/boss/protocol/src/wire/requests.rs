@@ -2150,6 +2150,16 @@ pub enum FrontendRequest {
         moved_task_id: Option<String>,
     },
 
+    /// App-only: report whether the coordinator chat composer currently has an
+    /// unsent draft (`true`) or is empty (`false`). The engine holds this in
+    /// memory for the lifetime of the registered app session and clears it to
+    /// `None` when the app disconnects or re-registers; idle auto-upgrade only
+    /// treats the coordinator as idle when `Some(false)` was explicitly
+    /// reported. Fire-and-forget.
+    ReportCoordinatorDraftState {
+        has_draft: bool,
+    },
+
     /// App reports which product its chooser is now set to, so the
     /// engine — not the app, and not a coordinator-side cache — is the
     /// system of record for the current selection. `product_id` is
