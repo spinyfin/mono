@@ -11,7 +11,7 @@
 use super::*;
 use boss_engine_coordinator_chat::ChatActivitySnapshot;
 use boss_engine_runtime::settings::COORDINATOR_AUTO_UPGRADE_WHEN_IDLE_SETTING;
-use boss_protocol::{CoordinatorBackend, CoordinatorChatConnectionPhase};
+use boss_protocol::CoordinatorBackend;
 
 /// How long the coordinator must remain continuously idle before an automatic
 /// upgrade is triggered.
@@ -59,7 +59,7 @@ impl PendingCoordinatorUpgrade {
 }
 
 /// Snapshot of every input consulted by [`CoordinatorIdleTracker::evaluate`].
-#[derive(bon::Builder)]
+#[derive(Clone, bon::Builder)]
 pub(super) struct IdleInputs<'a> {
     pub(super) spawn_token: &'a str,
     pub(super) setting_enabled: bool,
@@ -77,6 +77,10 @@ pub(super) struct CoordinatorIdleTracker {
     spawn_token: Option<String>,
     idle_since: Option<Instant>,
     attempted_in_window: Option<(Option<String>, Option<String>)>,
+    /// Monotonic `(last_wire_seq, last_intent_seq)` observed while idle, so
+    /// turns that start and finish entirely between 10-second supervisor polls
+    /// still reset the continuous idle window.
+    last_activity_marker: Option<(u64, u64)>,
 }
 
 impl CoordinatorIdleTracker {
@@ -86,6 +90,7 @@ impl CoordinatorIdleTracker {
     pub(super) fn note_activity(&mut self) {
         self.idle_since = None;
         self.attempted_in_window = None;
+        self.last_activity_marker = None;
     }
 
     /// Evaluates whether an automatic idle upgrade should fire now.
@@ -94,6 +99,7 @@ impl CoordinatorIdleTracker {
             self.spawn_token = Some(inputs.spawn_token.to_owned());
             self.idle_since = None;
             self.attempted_in_window = None;
+            self.last_activity_marker = None;
         }
         // Do not clear `attempted_in_window` while a reset is already in
         // flight, so an in-progress auto-upgrade cannot reset its own
@@ -101,23 +107,33 @@ impl CoordinatorIdleTracker {
         if inputs.reset_in_flight {
             return false;
         }
-        let is_idle = inputs.pending.is_pending()
+        let idle_snap = if inputs.pending.is_pending()
             && inputs.setting_enabled
             && inputs.backend == CoordinatorBackend::Chat
             && inputs.has_draft == Some(false)
-            && inputs.activity.is_some_and(|snap| {
-                snap.is_live
-                    && snap.phase == CoordinatorChatConnectionPhase::Idle
-                    && snap.has_session
-                    && !snap.has_active_turn
-                    && snap.queued_prompts == 0
-                    && snap.running_subagents == 0
-            });
-        if !is_idle {
+        {
+            inputs.activity.filter(|snap| snap.is_quiescent())
+        } else {
+            None
+        };
+        let Some(snap) = idle_snap else {
             self.idle_since = None;
+            self.attempted_in_window = None;
+            self.last_activity_marker = None;
+            return false;
+        };
+        let marker = (snap.last_wire_seq, snap.last_intent_seq);
+        if let Some(prev) = self.last_activity_marker
+            && prev != marker
+        {
+            // Activity occurred and finished between two idle samples: start a
+            // fresh continuous idle window from `now`.
+            self.last_activity_marker = Some(marker);
+            self.idle_since = Some(now);
             self.attempted_in_window = None;
             return false;
         }
+        self.last_activity_marker = Some(marker);
         let since = *self.idle_since.get_or_insert(now);
         if now.saturating_duration_since(since) < threshold {
             return false;
@@ -209,15 +225,15 @@ pub(super) async fn evaluate_idle_auto_upgrade_at(
         .lock()
         .expect("coordinator idle tracker mutex poisoned")
         .evaluate(
-            &IdleInputs {
-                spawn_token: &record.spawn_token,
-                setting_enabled,
-                backend: record.backend,
-                pending,
-                activity: activity.as_ref(),
-                has_draft,
-                reset_in_flight,
-            },
+            &IdleInputs::builder()
+                .spawn_token(&record.spawn_token)
+                .setting_enabled(setting_enabled)
+                .backend(record.backend)
+                .pending(pending)
+                .maybe_activity(activity.as_ref())
+                .maybe_has_draft(has_draft)
+                .reset_in_flight(reset_in_flight)
+                .build(),
             now,
             threshold,
         )
@@ -297,17 +313,20 @@ pub(super) async fn run_idle_auto_upgrade_if_due(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_protocol::CoordinatorChatConnectionPhase;
 
     fn idle_activity() -> ChatActivitySnapshot {
-        ChatActivitySnapshot {
-            is_live: true,
-            phase: CoordinatorChatConnectionPhase::Idle,
-            has_session: true,
-            has_active_turn: false,
-            queued_prompts: 0,
-            running_subagents: 0,
-            agent_version: Some("0.110.0-boss.1".to_owned()),
-        }
+        ChatActivitySnapshot::builder()
+            .is_live(true)
+            .phase(CoordinatorChatConnectionPhase::Idle)
+            .has_session(true)
+            .has_active_turn(false)
+            .queued_prompts(0)
+            .running_subagents(0)
+            .agent_version("0.110.0-boss.1")
+            .last_wire_seq(10)
+            .last_intent_seq(2)
+            .build()
     }
 
     fn claude_upgrade() -> PendingCoordinatorUpgrade {
@@ -328,15 +347,15 @@ mod tests {
         let t0 = Instant::now();
         let pending = claude_upgrade();
         let activity = idle_activity();
-        let inputs = IdleInputs {
-            spawn_token: "tok-1",
-            setting_enabled: true,
-            backend: CoordinatorBackend::Chat,
-            pending: &pending,
-            activity: Some(&activity),
-            has_draft: Some(false),
-            reset_in_flight: false,
-        };
+        let inputs = IdleInputs::builder()
+            .spawn_token("tok-1")
+            .setting_enabled(true)
+            .backend(CoordinatorBackend::Chat)
+            .pending(&pending)
+            .activity(&activity)
+            .has_draft(false)
+            .reset_in_flight(false)
+            .build();
 
         assert!(!tracker.evaluate(&inputs, t0, COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD));
         assert!(!tracker.evaluate(
@@ -358,11 +377,84 @@ mod tests {
     }
 
     #[test]
+    fn turn_completing_between_samples_resets_idle_window() {
+        let mut tracker = CoordinatorIdleTracker::default();
+        let t0 = Instant::now();
+        let pending = claude_upgrade();
+        let before = idle_activity();
+        let inputs_before = IdleInputs::builder()
+            .spawn_token("tok-1")
+            .setting_enabled(true)
+            .backend(CoordinatorBackend::Chat)
+            .pending(&pending)
+            .activity(&before)
+            .has_draft(false)
+            .reset_in_flight(false)
+            .build();
+
+        assert!(!tracker.evaluate(&inputs_before, t0, COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD));
+
+        // A short turn starts and finishes entirely between polls: instantaneous
+        // state is Idle again, but the wire/intent sequence marker advanced.
+        let mut after = before.clone();
+        after.last_wire_seq += 4;
+        after.last_intent_seq += 1;
+        let inputs_after = IdleInputs::builder()
+            .spawn_token("tok-1")
+            .setting_enabled(true)
+            .backend(CoordinatorBackend::Chat)
+            .pending(&pending)
+            .activity(&after)
+            .has_draft(false)
+            .reset_in_flight(false)
+            .build();
+
+        let t_mid = t0 + Duration::from_secs(14 * 60);
+        assert!(
+            !tracker.evaluate(&inputs_after, t_mid, COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD),
+            "activity between samples must reset idle_since"
+        );
+        // The original t0 + 15m deadline must NOT fire.
+        assert!(
+            !tracker.evaluate(
+                &inputs_after,
+                t0 + COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD,
+                COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD,
+            ),
+            "must wait a full fresh window after unseen turn"
+        );
+        // Just before the fresh window expires -> still false.
+        assert!(!tracker.evaluate(
+            &inputs_after,
+            t_mid + COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD - Duration::from_secs(1),
+            COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD,
+        ));
+        // Full 15 minutes of continuous idle after t_mid -> fires.
+        assert!(tracker.evaluate(
+            &inputs_after,
+            t_mid + COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD,
+            COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD,
+        ));
+    }
+
+    #[test]
     fn gates_on_every_idle_precondition() {
         let t0 = Instant::now();
         let t_due = t0 + COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD;
         let pending = claude_upgrade();
         let base_activity = idle_activity();
+        let mut not_live = base_activity.clone();
+        not_live.is_live = false;
+        let mut working = base_activity.clone();
+        working.phase = CoordinatorChatConnectionPhase::Working;
+        let mut no_session = base_activity.clone();
+        no_session.has_session = false;
+        let mut active_turn = base_activity.clone();
+        active_turn.has_active_turn = true;
+        let mut queued = base_activity.clone();
+        queued.queued_prompts = 1;
+        let mut subagent = base_activity.clone();
+        subagent.running_subagents = 1;
 
         let cases = [
             (
@@ -418,10 +510,7 @@ mod tests {
                 true,
                 CoordinatorBackend::Chat,
                 pending.clone(),
-                Some(ChatActivitySnapshot {
-                    is_live: false,
-                    ..base_activity.clone()
-                }),
+                Some(not_live),
                 Some(false),
             ),
             (
@@ -429,10 +518,7 @@ mod tests {
                 true,
                 CoordinatorBackend::Chat,
                 pending.clone(),
-                Some(ChatActivitySnapshot {
-                    phase: CoordinatorChatConnectionPhase::Working,
-                    ..base_activity.clone()
-                }),
+                Some(working),
                 Some(false),
             ),
             (
@@ -440,10 +526,7 @@ mod tests {
                 true,
                 CoordinatorBackend::Chat,
                 pending.clone(),
-                Some(ChatActivitySnapshot {
-                    has_session: false,
-                    ..base_activity.clone()
-                }),
+                Some(no_session),
                 Some(false),
             ),
             (
@@ -451,10 +534,7 @@ mod tests {
                 true,
                 CoordinatorBackend::Chat,
                 pending.clone(),
-                Some(ChatActivitySnapshot {
-                    has_active_turn: true,
-                    ..base_activity.clone()
-                }),
+                Some(active_turn),
                 Some(false),
             ),
             (
@@ -462,10 +542,7 @@ mod tests {
                 true,
                 CoordinatorBackend::Chat,
                 pending.clone(),
-                Some(ChatActivitySnapshot {
-                    queued_prompts: 1,
-                    ..base_activity.clone()
-                }),
+                Some(queued),
                 Some(false),
             ),
             (
@@ -473,25 +550,22 @@ mod tests {
                 true,
                 CoordinatorBackend::Chat,
                 pending.clone(),
-                Some(ChatActivitySnapshot {
-                    running_subagents: 1,
-                    ..base_activity.clone()
-                }),
+                Some(subagent),
                 Some(false),
             ),
         ];
 
         for (label, setting_enabled, backend, pending, activity, has_draft) in cases {
             let mut tracker = CoordinatorIdleTracker::default();
-            let inputs = IdleInputs {
-                spawn_token: "tok-1",
-                setting_enabled,
-                backend,
-                pending: &pending,
-                activity: activity.as_ref(),
-                has_draft,
-                reset_in_flight: false,
-            };
+            let inputs = IdleInputs::builder()
+                .spawn_token("tok-1")
+                .setting_enabled(setting_enabled)
+                .backend(backend)
+                .pending(&pending)
+                .maybe_activity(activity.as_ref())
+                .maybe_has_draft(has_draft)
+                .reset_in_flight(false)
+                .build();
             assert!(
                 !tracker.evaluate(&inputs, t0, COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD),
                 "case {label} should not start idle"
@@ -509,15 +583,15 @@ mod tests {
         let t0 = Instant::now();
         let pending_v1 = claude_upgrade();
         let activity = idle_activity();
-        let idle_v1 = IdleInputs {
-            spawn_token: "tok-1",
-            setting_enabled: true,
-            backend: CoordinatorBackend::Chat,
-            pending: &pending_v1,
-            activity: Some(&activity),
-            has_draft: Some(false),
-            reset_in_flight: false,
-        };
+        let idle_v1 = IdleInputs::builder()
+            .spawn_token("tok-1")
+            .setting_enabled(true)
+            .backend(CoordinatorBackend::Chat)
+            .pending(&pending_v1)
+            .activity(&activity)
+            .has_draft(false)
+            .reset_in_flight(false)
+            .build();
 
         assert!(!tracker.evaluate(&idle_v1, t0, COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD));
         assert!(tracker.evaluate(
@@ -526,10 +600,8 @@ mod tests {
             COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD,
         ));
         // Concurrent reset_in_flight tick must NOT clear the per-window attempt guard.
-        let in_flight = IdleInputs {
-            reset_in_flight: true,
-            ..idle_v1
-        };
+        let mut in_flight = idle_v1.clone();
+        in_flight.reset_in_flight = true;
         assert!(!tracker.evaluate(
             &in_flight,
             t0 + COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD + Duration::from_secs(5),
@@ -546,10 +618,8 @@ mod tests {
             claude: Some(("2.1.300".to_owned(), "2.1.338".to_owned())),
             adapter: None,
         };
-        let idle_v2 = IdleInputs {
-            pending: &pending_v2,
-            ..idle_v1
-        };
+        let mut idle_v2 = idle_v1.clone();
+        idle_v2.pending = &pending_v2;
         assert!(tracker.evaluate(
             &idle_v2,
             t0 + COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD + Duration::from_secs(20),
@@ -558,10 +628,8 @@ mod tests {
 
         // Activity ends the window; a fresh full idle window allows retrying v2.
         let busy_t = t0 + COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD + Duration::from_secs(30);
-        let with_draft = IdleInputs {
-            has_draft: Some(true),
-            ..idle_v2
-        };
+        let mut with_draft = idle_v2.clone();
+        with_draft.has_draft = Some(true);
         assert!(!tracker.evaluate(&with_draft, busy_t, COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD));
 
         let next_start = busy_t + Duration::from_secs(5);

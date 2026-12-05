@@ -859,6 +859,9 @@ async fn chat_idle_auto_upgrade_replaces_coordinator_with_fresh_handoff_and_appe
         FrontendEvent::CoordinatorHandoffSet { .. }
     ));
 
+    // Finish the handoff prompt's turn so the session is quiescent before replacement.
+    f.host.finish_prompt(prompts[0].0);
+
     // App receives AttachCoordinatorPane for the upgraded session.
     let (request_id, attach) = loop {
         let (_, event) = next_event(&f.sink).await;
@@ -1098,6 +1101,324 @@ async fn chat_idle_auto_upgrade_blocked_by_draft_disconnect_or_active_turn() {
             COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD
         )
         .await
+    );
+
+    f.state.clear_coordinator_chat_service().await;
+}
+
+#[tokio::test]
+async fn chat_idle_auto_upgrade_aborts_when_handoff_turn_stays_open_after_write() {
+    use crate::app::coordinator_auto_upgrade::{
+        COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD, PendingCoordinatorUpgrade, handle_report_coordinator_draft_state,
+        run_idle_auto_upgrade_if_due,
+    };
+
+    let f = chat_fixture(Duration::from_millis(200), Duration::from_secs(5), false).await;
+
+    let mut app_ctx = dispatch(&f.state, &f.sink, "draft-app");
+    app_ctx.session_id = "session-app".to_owned();
+    handle_report_coordinator_draft_state(
+        app_ctx,
+        FrontendRequest::ReportCoordinatorDraftState { has_draft: false },
+    )
+    .await;
+
+    let record = f.state.work_db.coordinator_tmux_record().unwrap().unwrap();
+    let tmux = f.state.tmux_from_program("/nonexistent/tmux".into()).unwrap();
+    let pending = PendingCoordinatorUpgrade {
+        claude: Some(("2.1.300".to_owned(), "2.1.337".to_owned())),
+        adapter: None,
+    };
+    let t0 = std::time::Instant::now();
+    assert!(
+        !run_idle_auto_upgrade_if_due(
+            &f.state,
+            &tmux,
+            &record,
+            &pending,
+            t0,
+            COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD
+        )
+        .await
+    );
+
+    let state_clone = f.state.clone();
+    let tmux_clone = tmux.clone();
+    let record_clone = record.clone();
+    let pending_clone = pending.clone();
+    let upgrade_task = tokio::spawn(async move {
+        run_idle_auto_upgrade_if_due(
+            &state_clone,
+            &tmux_clone,
+            &record_clone,
+            &pending_clone,
+            t0 + COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD,
+            COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD,
+        )
+        .await
+    });
+
+    let prompts = f.host.wait_for_prompt_count(1).await;
+    assert!(prompts[0].1.starts_with(RESET_REQUEST_MARKER_PREFIX), "{prompts:?}");
+
+    // Coordinator writes a fresh handoff, but holds its turn open past grace.
+    let write_sink = make_session_sink();
+    f.state.set_boss_pid(std::process::id() as libc::pid_t);
+    let mut write_dispatch = dispatch(&f.state, &write_sink, "write-open-turn");
+    write_dispatch.peer_pid = Some(std::process::id() as libc::pid_t);
+    let auth = f.state.work_db.coordinator_handoff_authorization().unwrap().unwrap();
+    coordinator_handoff::handle_set_coordinator_handoff(
+        write_dispatch,
+        FrontendRequest::SetCoordinatorHandoff {
+            body: "- handoff written while turn stays active".to_owned(),
+            authorization: auth,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&write_sink).await.1,
+        FrontendEvent::CoordinatorHandoffSet { .. }
+    ));
+
+    // Must abort rather than killing the active handoff turn.
+    assert!(
+        !upgrade_task.await.unwrap(),
+        "auto-upgrade must abort when the handoff turn stays open"
+    );
+    assert!(f.runner.position("if-shell").is_none());
+    assert!(f.runner.position("new-session").is_none());
+    assert_eq!(
+        f.state.work_db.coordinator_tmux_record().unwrap().unwrap().spawn_token,
+        TOKEN,
+        "running generation must remain untouched"
+    );
+    assert_eq!(
+        f.state
+            .live_coordinator_chat_service()
+            .expect("original chat service must remain installed")
+            .generation_id(),
+        f.generation.id(),
+    );
+
+    f.host.finish_prompt(prompts[0].0);
+    f.state.clear_coordinator_chat_service().await;
+}
+
+#[tokio::test]
+async fn chat_idle_auto_upgrade_aborts_without_losing_operator_message_sent_during_handoff() {
+    use crate::app::coordinator_auto_upgrade::{
+        COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD, PendingCoordinatorUpgrade, handle_report_coordinator_draft_state,
+        run_idle_auto_upgrade_if_due,
+    };
+
+    let f = chat_fixture(Duration::from_secs(30), Duration::from_secs(5), false).await;
+
+    let mut app_ctx = dispatch(&f.state, &f.sink, "draft-app");
+    app_ctx.session_id = "session-app".to_owned();
+    handle_report_coordinator_draft_state(
+        app_ctx,
+        FrontendRequest::ReportCoordinatorDraftState { has_draft: false },
+    )
+    .await;
+
+    let record = f.state.work_db.coordinator_tmux_record().unwrap().unwrap();
+    let tmux = f.state.tmux_from_program("/nonexistent/tmux".into()).unwrap();
+    let pending = PendingCoordinatorUpgrade {
+        claude: Some(("2.1.300".to_owned(), "2.1.337".to_owned())),
+        adapter: None,
+    };
+    let t0 = std::time::Instant::now();
+    assert!(
+        !run_idle_auto_upgrade_if_due(
+            &f.state,
+            &tmux,
+            &record,
+            &pending,
+            t0,
+            COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD
+        )
+        .await
+    );
+
+    let state_clone = f.state.clone();
+    let tmux_clone = tmux.clone();
+    let record_clone = record.clone();
+    let pending_clone = pending.clone();
+    let upgrade_task = tokio::spawn(async move {
+        run_idle_auto_upgrade_if_due(
+            &state_clone,
+            &tmux_clone,
+            &record_clone,
+            &pending_clone,
+            t0 + COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD,
+            COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD,
+        )
+        .await
+    });
+
+    let prompts = f.host.wait_for_prompt_count(1).await;
+    assert!(prompts[0].1.starts_with(RESET_REQUEST_MARKER_PREFIX), "{prompts:?}");
+
+    // Operator sends a message while the handoff prompt is in flight.
+    let mut chat_ctx = dispatch(&f.state, &f.sink, "send-during-handoff");
+    chat_ctx.session_id = "session-app".to_owned();
+    crate::app::coordinator_chat::handle_coordinator_chat(
+        chat_ctx,
+        FrontendRequest::CoordinatorChat {
+            operation: CoordinatorChatOperation::Send {
+                text: "please check prod before upgrading".to_owned(),
+                client_message_id: "op-during-handoff-1".to_owned(),
+                attachments: vec![],
+            },
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&f.sink).await.1,
+        FrontendEvent::CoordinatorChatResult { .. }
+    ));
+
+    // Coordinator writes the handoff and finishes the handoff turn.
+    let write_sink = make_session_sink();
+    f.state.set_boss_pid(std::process::id() as libc::pid_t);
+    let mut write_dispatch = dispatch(&f.state, &write_sink, "write-during-op");
+    write_dispatch.peer_pid = Some(std::process::id() as libc::pid_t);
+    let auth = f.state.work_db.coordinator_handoff_authorization().unwrap().unwrap();
+    coordinator_handoff::handle_set_coordinator_handoff(
+        write_dispatch,
+        FrontendRequest::SetCoordinatorHandoff {
+            body: "- handoff written while operator queued a message".to_owned(),
+            authorization: auth,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&write_sink).await.1,
+        FrontendEvent::CoordinatorHandoffSet { .. }
+    ));
+    f.host.finish_prompt(prompts[0].0);
+
+    // Auto-upgrade must see the operator's queued/active turn and abort cleanly.
+    assert!(
+        !upgrade_task.await.unwrap(),
+        "auto-upgrade must abort when an operator message arrived during handoff"
+    );
+    assert!(f.runner.position("if-shell").is_none());
+    assert!(f.runner.position("new-session").is_none());
+    assert_eq!(
+        f.state.work_db.coordinator_tmux_record().unwrap().unwrap().spawn_token,
+        TOKEN,
+        "running generation must remain untouched"
+    );
+    assert_eq!(
+        f.state
+            .live_coordinator_chat_service()
+            .expect("original chat service must remain installed")
+            .generation_id(),
+        f.generation.id(),
+    );
+
+    // The operator message must be delivered intact to the existing generation.
+    let all_prompts = f.host.wait_for_prompt_count(2).await;
+    assert_eq!(all_prompts[1].1, "please check prod before upgrading");
+    f.host.finish_prompt(all_prompts[1].0);
+    f.state.clear_coordinator_chat_service().await;
+}
+
+#[tokio::test]
+async fn chat_idle_auto_upgrade_aborts_when_desired_backend_switches_to_terminal() {
+    use crate::app::coordinator_auto_upgrade::{
+        COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD, PendingCoordinatorUpgrade, handle_report_coordinator_draft_state,
+        run_idle_auto_upgrade_if_due,
+    };
+
+    let f = chat_fixture(Duration::from_secs(30), Duration::from_secs(5), false).await;
+
+    let mut app_ctx = dispatch(&f.state, &f.sink, "draft-app");
+    app_ctx.session_id = "session-app".to_owned();
+    handle_report_coordinator_draft_state(
+        app_ctx,
+        FrontendRequest::ReportCoordinatorDraftState { has_draft: false },
+    )
+    .await;
+
+    let record = f.state.work_db.coordinator_tmux_record().unwrap().unwrap();
+    let tmux = f.state.tmux_from_program("/nonexistent/tmux".into()).unwrap();
+    let pending = PendingCoordinatorUpgrade {
+        claude: Some(("2.1.300".to_owned(), "2.1.337".to_owned())),
+        adapter: None,
+    };
+    let t0 = std::time::Instant::now();
+    assert!(
+        !run_idle_auto_upgrade_if_due(
+            &f.state,
+            &tmux,
+            &record,
+            &pending,
+            t0,
+            COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD
+        )
+        .await
+    );
+
+    let state_clone = f.state.clone();
+    let tmux_clone = tmux.clone();
+    let record_clone = record.clone();
+    let pending_clone = pending.clone();
+    let upgrade_task = tokio::spawn(async move {
+        run_idle_auto_upgrade_if_due(
+            &state_clone,
+            &tmux_clone,
+            &record_clone,
+            &pending_clone,
+            t0 + COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD,
+            COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD,
+        )
+        .await
+    });
+
+    let prompts = f.host.wait_for_prompt_count(1).await;
+    assert!(prompts[0].1.starts_with(RESET_REQUEST_MARKER_PREFIX), "{prompts:?}");
+
+    // Flip the native-chat feature flag off while the handoff is in flight.
+    f.state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG, false)
+        .unwrap();
+
+    let write_sink = make_session_sink();
+    f.state.set_boss_pid(std::process::id() as libc::pid_t);
+    let mut write_dispatch = dispatch(&f.state, &write_sink, "write-backend-flip");
+    write_dispatch.peer_pid = Some(std::process::id() as libc::pid_t);
+    let auth = f.state.work_db.coordinator_handoff_authorization().unwrap().unwrap();
+    coordinator_handoff::handle_set_coordinator_handoff(
+        write_dispatch,
+        FrontendRequest::SetCoordinatorHandoff {
+            body: "- handoff before backend flip".to_owned(),
+            authorization: auth,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&write_sink).await.1,
+        FrontendEvent::CoordinatorHandoffSet { .. }
+    ));
+    f.host.finish_prompt(prompts[0].0);
+
+    // Must abort instead of silently migrating the coordinator to Terminal.
+    assert!(
+        !upgrade_task.await.unwrap(),
+        "auto-upgrade must abort when desired backend changed away from Chat"
+    );
+    assert!(f.runner.position("if-shell").is_none());
+    assert!(f.runner.position("new-session").is_none());
+    assert_eq!(
+        f.state.work_db.coordinator_tmux_record().unwrap().unwrap().spawn_token,
+        TOKEN,
+    );
+    assert_eq!(
+        f.state.work_db.coordinator_tmux_record().unwrap().unwrap().backend,
+        CoordinatorBackend::Chat,
     );
 
     f.state.clear_coordinator_chat_service().await;

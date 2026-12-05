@@ -361,15 +361,14 @@ pub(super) async fn request_coordinator_attachment(
             *server_state
                 .coordinator_installed_version_cache
                 .lock()
-                .expect("coordinator installed-version cache mutex poisoned") =
-                Some(CoordinatorInstalledVersionCacheEntry {
-                    spawn_token: record.spawn_token.clone(),
-                    installed_version: probed_claude.clone(),
-                    installed_adapter_version: probed_adapter.clone(),
-                    probed_at: Instant::now(),
-                    advertised_update_available_version: None,
-                    advertised_adapter_update_available_version: None,
-                });
+                .expect("coordinator installed-version cache mutex poisoned") = Some(
+                CoordinatorInstalledVersionCacheEntry::builder()
+                    .spawn_token(record.spawn_token.clone())
+                    .maybe_installed_version(probed_claude.clone())
+                    .maybe_installed_adapter_version(probed_adapter.clone())
+                    .probed_at(Instant::now())
+                    .build(),
+            );
             (probed_claude, probed_adapter)
         }
     };
@@ -506,17 +505,22 @@ pub(super) async fn refresh_coordinator_update_available(
     *server_state
         .coordinator_installed_version_cache
         .lock()
-        .expect("coordinator installed-version cache mutex poisoned") = Some(CoordinatorInstalledVersionCacheEntry {
-        spawn_token: record.spawn_token.clone(),
-        installed_version: decision.installed_version,
-        installed_adapter_version: decision.installed_adapter_version,
-        probed_at,
-        advertised_update_available_version: existing_entry
-            .as_ref()
-            .and_then(|entry| entry.advertised_update_available_version.clone()),
-        advertised_adapter_update_available_version: existing_entry
-            .and_then(|entry| entry.advertised_adapter_update_available_version),
-    });
+        .expect("coordinator installed-version cache mutex poisoned") = Some(
+        CoordinatorInstalledVersionCacheEntry::builder()
+            .spawn_token(record.spawn_token.clone())
+            .maybe_installed_version(decision.installed_version)
+            .maybe_installed_adapter_version(decision.installed_adapter_version)
+            .probed_at(probed_at)
+            .maybe_advertised_update_available_version(
+                existing_entry
+                    .as_ref()
+                    .and_then(|entry| entry.advertised_update_available_version.clone()),
+            )
+            .maybe_advertised_adapter_update_available_version(
+                existing_entry.and_then(|entry| entry.advertised_adapter_update_available_version),
+            )
+            .build(),
+    );
 
     let pending = super::coordinator_auto_upgrade::PendingCoordinatorUpgrade {
         claude: record
@@ -620,14 +624,12 @@ mod update_available_tests {
         assert_eq!(decision.update_available_version.as_deref(), Some("2.1.238"));
         assert!(decision.should_push, "the changed value is pushed to show the banner");
 
-        let advertised_shown = CoordinatorInstalledVersionCacheEntry {
-            spawn_token: "token".to_owned(),
-            installed_version: Some("2.1.238".to_owned()),
-            installed_adapter_version: None,
-            probed_at: Instant::now(),
-            advertised_update_available_version: shown.clone(),
-            advertised_adapter_update_available_version: None,
-        };
+        let advertised_shown = CoordinatorInstalledVersionCacheEntry::builder()
+            .spawn_token("token")
+            .installed_version("2.1.238")
+            .probed_at(Instant::now())
+            .maybe_advertised_update_available_version(shown.clone())
+            .build();
         // A downgrade back to the launched version clears the banner and must
         // still push, since the advertised value changes from Some to None.
         let clearing = refresh_decision(
@@ -641,11 +643,9 @@ mod update_available_tests {
         assert_eq!(clearing.update_available_version, None);
         assert!(clearing.should_push, "the clear is another push-worthy transition");
 
-        let advertised_cleared = CoordinatorInstalledVersionCacheEntry {
-            advertised_update_available_version: None,
-            installed_version: Some("2.1.237".to_owned()),
-            ..advertised_shown
-        };
+        let mut advertised_cleared = advertised_shown.clone();
+        advertised_cleared.advertised_update_available_version = None;
+        advertised_cleared.installed_version = Some("2.1.237".to_owned());
         // Repeating an unchanged clear on a later pass emits no redundant push.
         let repeat_clear = refresh_decision(
             Some(&advertised_cleared),
@@ -680,14 +680,11 @@ mod update_available_tests {
         // The app never acked the previous push: `advertised_update_available_version`
         // is still `None` even though the installed version already reflects the
         // upgrade from a prior probe.
-        let unacked = CoordinatorInstalledVersionCacheEntry {
-            spawn_token: "token".to_owned(),
-            installed_version: Some("2.1.238".to_owned()),
-            installed_adapter_version: None,
-            probed_at: Instant::now(),
-            advertised_update_available_version: None,
-            advertised_adapter_update_available_version: None,
-        };
+        let unacked = CoordinatorInstalledVersionCacheEntry::builder()
+            .spawn_token("token")
+            .installed_version("2.1.238")
+            .probed_at(Instant::now())
+            .build();
         // No fresh probe this pass (not due yet) — the comparison must still
         // recompute from the cached installed version and push again.
         let decision = refresh_decision(Some(&unacked), &older, None, None, None);
@@ -714,33 +711,26 @@ mod update_available_tests {
             "the probe must fire well within a typical app uptime, or the banner only appears after a UI restart",
         );
 
-        let recent = CoordinatorInstalledVersionCacheEntry {
-            spawn_token: "token".to_owned(),
-            installed_version: Some("2.1.237".to_owned()),
-            installed_adapter_version: None,
-            probed_at: Instant::now(),
-            advertised_update_available_version: None,
-            advertised_adapter_update_available_version: None,
-        };
+        let recent = CoordinatorInstalledVersionCacheEntry::builder()
+            .spawn_token("token")
+            .installed_version("2.1.237")
+            .probed_at(Instant::now())
+            .build();
         assert!(
             !coordinator_update_probe_due(Some(&recent), "token"),
             "a healthy supervisor pass (10s cadence) reuses the recent result instead of \
              spawning a subprocess every pass"
         );
 
-        let halfway = CoordinatorInstalledVersionCacheEntry {
-            probed_at: Instant::now() - COORDINATOR_UPDATE_CHECK_INTERVAL / 2,
-            ..recent
-        };
+        let mut halfway = recent.clone();
+        halfway.probed_at = Instant::now() - COORDINATOR_UPDATE_CHECK_INTERVAL / 2;
         assert!(
             !coordinator_update_probe_due(Some(&halfway), "token"),
             "the probe is not yet due at half the interval"
         );
 
-        let old = CoordinatorInstalledVersionCacheEntry {
-            probed_at: Instant::now() - COORDINATOR_UPDATE_CHECK_INTERVAL,
-            ..halfway
-        };
+        let mut old = halfway.clone();
+        old.probed_at = Instant::now() - COORDINATOR_UPDATE_CHECK_INTERVAL;
         assert!(
             coordinator_update_probe_due(Some(&old), "token"),
             "once the configured interval has elapsed, the probe is due again"
@@ -949,6 +939,94 @@ impl CoordinatorReset {
         }
     }
 
+    fn record_auto_upgrade_abort(spawn_token: &str, reason: &str) {
+        boss_engine_runtime::audit::record_event(
+            "coordinator_auto_upgrade_aborted",
+            &serde_json::json!({
+                "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
+                "spawn_token": spawn_token,
+                "reason": reason,
+            }),
+        );
+        tracing::warn!(
+            spawn_token = %spawn_token,
+            reason,
+            "coordinator auto-upgrade aborted; leaving running session untouched"
+        );
+    }
+
+    /// Checks non-actor auto-upgrade preconditions: registered app session,
+    /// explicit `has_draft == Some(false)`, unchanged token, and chat backend
+    /// on both the running record and desired configuration.
+    async fn check_auto_upgrade_app_and_backend(
+        server_state: &ServerState,
+        expected_spawn_token: &str,
+    ) -> Result<(), &'static str> {
+        if server_state.app_session.lock().await.is_none() {
+            return Err("app_disconnected");
+        }
+        match server_state.coordinator_has_draft() {
+            Some(false) => {}
+            Some(true) => return Err("draft_present"),
+            None => return Err("draft_unknown"),
+        }
+        let Some(record) = server_state.work_db.coordinator_tmux_record().ok().flatten() else {
+            return Err("no_live_session");
+        };
+        if record.spawn_token != expected_spawn_token {
+            return Err("session_changed");
+        }
+        if record.backend != boss_protocol::CoordinatorBackend::Chat
+            || server_state.coordinator_desired_backend() != boss_protocol::CoordinatorBackend::Chat
+        {
+            return Err("backend_changed");
+        }
+        Ok(())
+    }
+
+    /// Pre-lock quiescence gate for `require_fresh_handoff` resets.
+    async fn check_auto_upgrade_quiescent_pre_lock(
+        server_state: &ServerState,
+        expected_spawn_token: &str,
+    ) -> Result<(), &'static str> {
+        Self::check_auto_upgrade_app_and_backend(server_state, expected_spawn_token).await?;
+        let Some(service) = server_state.live_coordinator_chat_service() else {
+            return Err("chat_service_missing");
+        };
+        let snap = service.activity_snapshot().await.map_err(|_| "chat_service_stopped")?;
+        if let Some(reason) = snap.busy_reason() {
+            return Err(reason);
+        }
+        Ok(())
+    }
+
+    /// Post-lock quiescence gate for `require_fresh_handoff` resets. Atomically
+    /// checks and freezes the live chat actor so no new operator/engine prompt
+    /// can be accepted or dispatched into the outgoing generation while
+    /// replacement starts. Returns the frozen service handle so callers can
+    /// unfreeze it if replacement aborts before teardown.
+    async fn freeze_auto_upgrade_quiescent_locked(
+        server_state: &ServerState,
+        expected_spawn_token: &str,
+    ) -> Result<boss_engine_coordinator_chat::ChatService, &'static str> {
+        Self::check_auto_upgrade_app_and_backend(server_state, expected_spawn_token).await?;
+        let Some(service) = server_state.live_coordinator_chat_service() else {
+            return Err("chat_service_missing");
+        };
+        match service.freeze_if_quiescent().await {
+            Ok(Ok(())) => {}
+            Ok(Err(snap)) => return Err(snap.busy_reason().unwrap_or("coordinator_busy")),
+            Err(_) => return Err("chat_service_stopped"),
+        }
+        // Re-verify app connection, draft state, and backend once frozen in
+        // case one flipped concurrently with `freeze_if_quiescent`.
+        if let Err(reason) = Self::check_auto_upgrade_app_and_backend(server_state, expected_spawn_token).await {
+            service.unfreeze().await;
+            return Err(reason);
+        }
+        Ok(service)
+    }
+
     async fn run(self) -> bool {
         let Self {
             server_state,
@@ -970,7 +1048,7 @@ impl CoordinatorReset {
             let active_tmux =
                 boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref()).await;
             let delivery = super::coordinator_handoff::ServerHandoffDelivery::new(server_state.clone());
-            let fresh_handoff = match boss_engine_runtime::coordinator_tmux::reset_handoff::request_and_wait(
+            let handoff_outcome = match boss_engine_runtime::coordinator_tmux::reset_handoff::request_and_wait(
                 boss_engine_runtime::coordinator_tmux::reset_handoff::HandoffRequest::builder()
                     .work_db(server_state.work_db.as_ref())
                     .tmux(active_tmux)
@@ -980,11 +1058,12 @@ impl CoordinatorReset {
                     .force(force_without_handoff)
                     .timeout(server_state.coordinator_handoff_timeout)
                     .delivery(&delivery)
+                    .require_fresh(require_fresh_handoff)
                     .build(),
             )
             .await
             {
-                Ok(fresh) => fresh,
+                Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(
                         spawn_token = %expected_spawn_token,
@@ -996,21 +1075,31 @@ impl CoordinatorReset {
                     return false;
                 }
             };
-            if require_fresh_handoff && !fresh_handoff {
-                boss_engine_runtime::audit::record_event(
-                    "coordinator_auto_upgrade_aborted",
-                    &serde_json::json!({
-                        "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
-                        "spawn_token": expected_spawn_token,
-                        "reason": "no_fresh_handoff",
-                    }),
-                );
-                tracing::warn!(
-                    spawn_token = %expected_spawn_token,
-                    "coordinator auto-upgrade aborted: no fresh handoff was written; leaving running session untouched"
-                );
-                return false;
+            use boss_engine_runtime::coordinator_tmux::reset_handoff::HandoffWaitOutcome;
+            if require_fresh_handoff {
+                match handoff_outcome {
+                    HandoffWaitOutcome::Written => {}
+                    HandoffWaitOutcome::NoWrite => {
+                        Self::record_auto_upgrade_abort(&expected_spawn_token, "no_fresh_handoff");
+                        return false;
+                    }
+                    HandoffWaitOutcome::NoSession => {
+                        Self::record_auto_upgrade_abort(&expected_spawn_token, "no_live_session");
+                        return false;
+                    }
+                    HandoffWaitOutcome::TurnStillActive => {
+                        Self::record_auto_upgrade_abort(&expected_spawn_token, "handoff_turn_still_active");
+                        return false;
+                    }
+                }
+                if let Err(abort_reason) =
+                    Self::check_auto_upgrade_quiescent_pre_lock(&server_state, &expected_spawn_token).await
+                {
+                    Self::record_auto_upgrade_abort(&expected_spawn_token, abort_reason);
+                    return false;
+                }
             }
+            let fresh_handoff = !matches!(handoff_outcome, HandoffWaitOutcome::NoWrite);
             // Take the recreation lock before sending the missing-handoff warning:
             // a restart that is then refused as busy must never have been announced.
             let _guard = match boss_engine_runtime::coordinator_tmux::reset_handoff::acquire_lifecycle_lock(
@@ -1025,6 +1114,17 @@ impl CoordinatorReset {
                     Self::send_error(reply.as_ref(), format!("recreate_coordinator: {error:#}"));
                     return false;
                 }
+            };
+            let frozen_service = if require_fresh_handoff {
+                match Self::freeze_auto_upgrade_quiescent_locked(&server_state, &expected_spawn_token).await {
+                    Ok(service) => Some(service),
+                    Err(abort_reason) => {
+                        Self::record_auto_upgrade_abort(&expected_spawn_token, abort_reason);
+                        return false;
+                    }
+                }
+            } else {
+                None
             };
             if !fresh_handoff && !force_without_handoff {
                 Self::send_error(
@@ -1041,7 +1141,11 @@ impl CoordinatorReset {
             let active_tmux =
                 boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref()).await;
             let experiment_arms = coordinator_experiment_arms(&server_state.feature_flags);
-            let desired_backend = server_state.coordinator_desired_backend();
+            let desired_backend = if reason == boss_protocol::CoordinatorRecreateReason::AutoUpgrade {
+                boss_protocol::CoordinatorBackend::Chat
+            } else {
+                server_state.coordinator_desired_backend()
+            };
             let chat_ctx = server_state.coordinator_chat_launch_context(&_guard);
             let result = boss_engine_runtime::coordinator_tmux::recreate_after_confirmation_with_chat(
                 &boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
@@ -1062,6 +1166,11 @@ impl CoordinatorReset {
                 !fresh_handoff,
             )
             .await;
+            if result.is_err()
+                && let Some(service) = frozen_service
+            {
+                service.unfreeze().await;
+            }
             if let Ok(outcome) = &result {
                 match outcome.chat_service.clone() {
                     Some(service) => {

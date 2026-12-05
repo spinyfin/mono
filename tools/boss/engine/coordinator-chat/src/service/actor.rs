@@ -82,6 +82,12 @@ pub(super) enum Command {
     ActivitySnapshot {
         reply: oneshot::Sender<ChatActivitySnapshot>,
     },
+    FreezeIfQuiescent {
+        reply: oneshot::Sender<Result<(), ChatActivitySnapshot>>,
+    },
+    Unfreeze {
+        reply: oneshot::Sender<()>,
+    },
     AppendNotice {
         notice_kind: boss_protocol::CoordinatorChatNoticeKind,
         text: String,
@@ -154,7 +160,7 @@ struct Publishing {
     published_state: CoordinatorChatConnectionState,
 }
 
-/// Bookkeeping for snapshots and shutdown.
+/// Bookkeeping for snapshots, shutdown, and upgrade quiescence freeze.
 struct Upkeep {
     records_since_snapshot: u64,
     /// The periodic snapshot being written, if one is. Logs its own failure.
@@ -162,6 +168,9 @@ struct Upkeep {
     /// Told once the task has published what it held and written its last
     /// snapshot.
     shutdown_reply: Option<oneshot::Sender<()>>,
+    /// True once an idle auto-upgrade has verified quiescence and frozen new
+    /// prompt acceptance/dispatch right before teardown.
+    frozen_for_upgrade: bool,
 }
 
 /// Catch-up against the current host connection.
@@ -268,6 +277,7 @@ impl Actor {
                 records_since_snapshot: 0,
                 snapshot_task: None,
                 shutdown_reply: None,
+                frozen_for_upgrade: false,
             },
         }
     }
@@ -375,6 +385,19 @@ impl Actor {
             Command::ActivitySnapshot { reply } => {
                 let _ = reply.send(self.activity_snapshot());
             }
+            Command::FreezeIfQuiescent { reply } => {
+                let snap = self.activity_snapshot();
+                if snap.is_quiescent() {
+                    self.upkeep.frozen_for_upgrade = true;
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let _ = reply.send(Err(snap));
+                }
+            }
+            Command::Unfreeze { reply } => {
+                self.upkeep.frozen_for_upgrade = false;
+                let _ = reply.send(());
+            }
             Command::AppendNotice {
                 notice_kind,
                 text,
@@ -401,6 +424,11 @@ impl Actor {
         client_message_id: String,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
     ) -> Result<(), ChatError> {
+        if self.upkeep.frozen_for_upgrade {
+            return Err(ChatError::Rejected(
+                "the coordinator is upgrading; please retry in a moment".to_owned(),
+            ));
+        }
         if client_message_id.trim().is_empty() {
             return Err(ChatError::Rejected("a message needs a client message id".to_owned()));
         }
@@ -440,6 +468,11 @@ impl Actor {
     }
 
     async fn queue_engine(&mut self, text: String) -> Result<u64, ChatError> {
+        if self.upkeep.frozen_for_upgrade {
+            return Err(ChatError::Rejected(
+                "the coordinator is upgrading; please retry in a moment".to_owned(),
+            ));
+        }
         let record = self
             .convo
             .intent
@@ -452,6 +485,11 @@ impl Actor {
     }
 
     fn queue_engine_tracked(&mut self, text: String) -> Result<EnginePromptDelivery, ChatError> {
+        if self.upkeep.frozen_for_upgrade {
+            return Err(ChatError::Rejected(
+                "the coordinator is upgrading; please retry in a moment".to_owned(),
+            ));
+        }
         if let CoordinatorChatConnectionPhase::Failed { reason } = &self.convo.reducer.state().phase {
             return Err(ChatError::NotRunning(reason.clone()));
         }
@@ -722,15 +760,17 @@ impl Actor {
     fn activity_snapshot(&self) -> ChatActivitySnapshot {
         let state = self.convo.reducer.state();
         let queue = self.convo.reducer.queue();
-        ChatActivitySnapshot {
-            is_live: self.is_live_for_writes(),
-            phase: state.phase.clone(),
-            has_session: state.session_id.is_some(),
-            has_active_turn: self.convo.reducer.has_active_turn_now(),
-            queued_prompts: queue.queued().len() + queue.dispatched_awaiting_wire().len(),
-            running_subagents: self.convo.reducer.running_subagent_count(),
-            agent_version: state.agent_version.clone(),
-        }
+        ChatActivitySnapshot::builder()
+            .is_live(self.is_live_for_writes())
+            .phase(state.phase.clone())
+            .has_session(state.session_id.is_some())
+            .has_active_turn(self.convo.reducer.has_active_turn_now())
+            .queued_prompts(queue.queued().len() + queue.dispatched_awaiting_wire().len())
+            .running_subagents(self.convo.reducer.running_subagent_count())
+            .maybe_agent_version(state.agent_version.clone())
+            .last_wire_seq(self.convo.reducer.last_wire_seq())
+            .last_intent_seq(self.convo.reducer.last_intent_seq())
+            .build()
     }
 
     fn append_notice(
@@ -894,6 +934,9 @@ impl Actor {
     /// Sends the next queued prompt, if the agent is idle and the session is
     /// ready for one.
     async fn dispatch(&mut self) {
+        if self.upkeep.frozen_for_upgrade {
+            return;
+        }
         let ready = matches!(self.link_state.link, Link::Up(_))
             && self.link_state.catch_up.caught_up
             && !matches!(
