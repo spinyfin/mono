@@ -325,57 +325,20 @@ mod commands {
 }
 mod host {
     use anyhow::{Result, ensure};
+    use boss_host_suspension::HostClock;
     use boss_protocol_spoke::v1::Stamp;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[cfg(target_os = "linux")]
-    pub fn boot_id() -> Result<String> {
-        Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-            .trim()
-            .into())
+    pub fn boot_id(clock: &dyn HostClock) -> Result<String> {
+        Ok(clock.sample()?.identity.boot_id)
     }
 
-    #[cfg(target_os = "macos")]
-    pub fn boot_id() -> Result<String> {
-        let mut bytes = [0u8; 128];
-        let mut length = bytes.len();
-        // SAFETY: sysctl receives a writable buffer of the advertised size.
-        let status = unsafe {
-            libc::sysctlbyname(
-                c"kern.bootsessionuuid".as_ptr(),
-                bytes.as_mut_ptr().cast(),
-                &mut length,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        ensure!(status == 0, "boot identity: {}", std::io::Error::last_os_error());
-        Ok(std::str::from_utf8(&bytes[..length])?.trim_end_matches('\0').into())
-    }
-
-    fn counter(clock: libc::clockid_t) -> Result<u64> {
-        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: time points to an initialized timespec.
-        ensure!(
-            unsafe { libc::clock_gettime(clock, &mut time) } == 0,
-            "host clock: {}",
-            std::io::Error::last_os_error()
-        );
-        Ok((time.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(time.tv_nsec as u64))
-    }
-
-    pub fn stamp(boot: &str) -> Result<Stamp> {
-        #[cfg(target_os = "macos")]
-        let clocks = (libc::CLOCK_UPTIME_RAW, libc::CLOCK_MONOTONIC_RAW);
-        #[cfg(target_os = "linux")]
-        let clocks = (libc::CLOCK_MONOTONIC, libc::CLOCK_BOOTTIME);
+    pub fn stamp(clock: &dyn HostClock) -> Result<Stamp> {
+        let sample = clock.sample()?;
         Ok(Stamp {
-            boot_id: boot.into(),
-            wall_unix_ms: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis().try_into()?,
-            awake_ns: counter(clocks.0)?,
-            elapsed_ns: counter(clocks.1)?,
+            boot_id: sample.identity.boot_id,
+            wall_unix_ms: sample.wall_unix_ms,
+            awake_ns: sample.awake_ns,
+            elapsed_ns: sample.continuous_ns,
         })
     }
 
@@ -555,8 +518,9 @@ async fn serve(args: Args, homes_root: PathBuf) -> Result<()> {
     let endpoint = Endpoint::from_shared(args.hub)?
         .connect_timeout(Duration::from_secs(10))
         .tls_config(tls)?;
-    let boot = host::boot_id()?;
-    let stamp = || host::stamp(&boot);
+    let host_clock = boss_host_suspension::platform_clock_for_host(&args.host_id);
+    let boot = host::boot_id(host_clock.as_ref())?;
+    let stamp = || host::stamp(host_clock.as_ref());
     let cube = boss_host_execution::cube::LocalCube {
         command: args.cube_bin,
         args: Vec::new(),
@@ -634,7 +598,7 @@ async fn serve(args: Args, homes_root: PathBuf) -> Result<()> {
         result = boss_spoke_outbound::run_with_observer(Arc::clone(&journal), endpoint, stamp, true, health.as_ref()) => result,
         result = commands::run(Arc::clone(&journal), executor, supervisor, Arc::clone(&captures), stamp, &gateway, &health.execution) => result,
         result = capture_loop(Arc::clone(&journal), Arc::clone(&captures), panes, stamp) => result,
-        result = produce(&journal, &args.state_dir, &boot, tmux_ready, preflights, first_report, health.as_ref()) => result,
+        result = produce(&journal, &args.state_dir, host_clock.as_ref(), tmux_ready, preflights, first_report, health.as_ref()) => result,
         result = preflight_loop(readiness, failures, first_report_sent) => result,
         result = commands::heartbeat(cube, executions) => result,
         result = boss_spoke_ingress::hooks::serve(hooks, Arc::clone(&journal), stamp) => result,
@@ -749,7 +713,7 @@ fn reported_release(config: &Path, status: &Path) -> Inventory {
 async fn produce(
     journal: &SharedJournal,
     root: &std::path::Path,
-    boot: &str,
+    host_clock: &dyn boss_host_suspension::HostClock,
     tmux_ready: bool,
     preflights: watch::Receiver<Vec<String>>,
     first_report: tokio::sync::oneshot::Sender<()>,
@@ -760,7 +724,7 @@ async fn produce(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        let observed = host::stamp(boot)?;
+        let observed = host::stamp(host_clock)?;
         let mut journal = journal
             .lock()
             .map_err(|_| anyhow::Error::from(boss_spoke_journal::Fault::LockPoisoned))?;
