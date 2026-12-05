@@ -137,25 +137,43 @@ fn followups_from_a_merged_origin_are_not_gated() {
 }
 
 #[test]
-fn review_findings_followup_helper_gates_only_unfinished_origins() {
+fn unfinished_origin_dependency_walks_to_chain_root_and_gates_only_unfinished() {
     let db = WorkDb::open(temp_db_path("followup-gating-origin-helper")).unwrap();
     let product = create_test_product(&db);
     let open = origin_task(&db, &product.id, "Open origin");
     let done = origin_task(&db, &product.id, "Merged origin");
-    set_state(&db, &open.id, "in_review", None);
+    set_state(
+        &db,
+        &open.id,
+        "in_review",
+        Some("https://github.com/spinyfin/mono/pull/76"),
+    );
     set_state(&db, &done.id, "done", None);
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(open.id.clone())
+                .description("follow-up revision on open root")
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
     let conn = db.connect().unwrap();
     assert_eq!(
-        review_findings_followup::unfinished_origin_dependency(&conn, &open.id).unwrap(),
+        dep_helpers::unfinished_origin_dependency(&conn, &open.id).unwrap(),
+        vec![open.id.clone()]
+    );
+    assert_eq!(
+        dep_helpers::unfinished_origin_dependency(&conn, &revision.id).unwrap(),
         vec![open.id.clone()]
     );
     assert!(
-        review_findings_followup::unfinished_origin_dependency(&conn, &done.id)
+        dep_helpers::unfinished_origin_dependency(&conn, &done.id)
             .unwrap()
             .is_empty()
     );
     assert!(
-        review_findings_followup::unfinished_origin_dependency(&conn, "task_missing")
+        dep_helpers::unfinished_origin_dependency(&conn, "task_missing")
             .unwrap()
             .is_empty()
     );
@@ -598,6 +616,36 @@ fn scope_gate_followup_from_merged_root_is_not_gated() {
         db.latest_execution_for_work_item(&followup.id).unwrap().unwrap().status,
         ExecutionStatus::Ready
     );
+}
+
+#[test]
+fn scope_gate_in_scope_revision_from_in_review_root_is_not_gated() {
+    let db = WorkDb::open(temp_db_path("scope-gate-in-scope-revision")).unwrap();
+    let product = create_test_product(&db);
+    let root = origin_task(&db, &product.id, "Open PR root");
+    let pr_url = "https://github.com/spinyfin/mono/pull/86";
+    set_state(&db, &root.id, "in_review", Some(pr_url));
+    let root = task(&db, &root.id);
+
+    let proposal_id = "prop_scope_in_scope";
+    let decision = db
+        .test_raise_review_scope_gate_decision(&root, &root.id, proposal_id, 86, pr_url, &[scope_expanding_finding()])
+        .unwrap();
+    db.answer_operator_question_with(
+        &decision.id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C1".to_owned(), CHOICE_IN_SCOPE.to_owned())]),
+        },
+        &FakePrStateChecker::always(PrOpenState::Open),
+    )
+    .unwrap();
+
+    db.reconcile_product_executions(&product.id).unwrap();
+    let revision = find_task_by_created_via(&db, &format!("{CREATED_VIA_ACCEPTED_PREFIX}{proposal_id}"));
+    assert_eq!(revision.kind, TaskKind::Revision);
+    assert!(prerequisite_ids(&db, &revision.id).is_empty());
+    assert_ne!(revision.status, TaskStatus::Blocked);
+    assert_ne!(revision.blocked_reason.as_deref(), Some("dependency"));
 }
 
 #[test]

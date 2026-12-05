@@ -697,7 +697,12 @@ pub(crate) fn insert_validated_dependency_edge(
     Ok(edge)
 }
 
-pub(crate) fn add_dependency_edge_in_tx_as_actor(
+/// Apply the post-insert side effects of a new dependency edge in the required
+/// order: resolve any matching open link-prerequisite question before the
+/// engine auto-block (which skips an already-blocked dependent), then queue
+/// the continuation and stamp the answered-waiting marker after any live
+/// worker is reaped.
+pub(crate) fn apply_new_edge_effects(
     pending: &mut PendingEvents,
     conn: &Connection,
     dependent_id: &str,
@@ -705,8 +710,7 @@ pub(crate) fn add_dependency_edge_in_tx_as_actor(
     relation: &str,
     now_epoch: &str,
     actor: &str,
-) -> Result<(WorkItemDependency, Option<WorkExecution>)> {
-    let edge = insert_validated_dependency_edge(conn, dependent_id, prerequisite_id, relation, now_epoch)?;
+) -> Result<Option<WorkExecution>> {
     // A worker that asked "wait for <prerequisite>?" is answered by this edge.
     // Resolve it first: the auto-block below skips an already-blocked dependent.
     let resolved_link_question = if relation == RELATION_BLOCKS {
@@ -727,6 +731,42 @@ pub(crate) fn add_dependency_edge_in_tx_as_actor(
         crate::prerequisite_edge_resolution::queue_after_edge(conn, dependent_id, &question)?;
         crate::prerequisite_question::stamp_answered_waiting(conn, dependent_id)?;
     }
+    Ok(reaped)
+}
+
+/// Return the unfinished chain-root id a follow-up must wait for, or an empty
+/// list when the originating work item (walking up to its chain root if
+/// `origin_id` is a revision) is already satisfied (`done`, `archived`,
+/// deleted, or missing).
+///
+/// Unlike `attentions::resolve_unfinished_source`, this helper checks only
+/// local DB status and does not probe live GitHub PR state: its callers
+/// (`create_task_from_deferred_scope_attention` and
+/// `materialize_held_scope_findings`) run inside a DB transaction without a
+/// `PrStateChecker`, and the engine's normal `done` transition will unblock
+/// the follow-up once the origin merges. Attention-group approval probes live
+/// PR state because an attention item can sit open after the PR merges on
+/// GitHub before the local row flips to `done` (or while an `archived` origin
+/// still has an open PR that needs a cross-product hold note).
+pub(crate) fn unfinished_origin_dependency(conn: &Connection, origin_id: &str) -> Result<Vec<String>> {
+    let root_id = chain_root(conn, origin_id)?;
+    Ok(query_task(conn, &root_id)?
+        .filter(|root| root.deleted_at.is_none() && !matches!(root.status, TaskStatus::Done | TaskStatus::Archived))
+        .map(|root| vec![root.id])
+        .unwrap_or_default())
+}
+
+pub(crate) fn add_dependency_edge_in_tx_as_actor(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    dependent_id: &str,
+    prerequisite_id: &str,
+    relation: &str,
+    now_epoch: &str,
+    actor: &str,
+) -> Result<(WorkItemDependency, Option<WorkExecution>)> {
+    let edge = insert_validated_dependency_edge(conn, dependent_id, prerequisite_id, relation, now_epoch)?;
+    let reaped = apply_new_edge_effects(pending, conn, dependent_id, prerequisite_id, relation, now_epoch, actor)?;
     Ok((edge, reaped))
 }
 
