@@ -307,11 +307,21 @@ class BriefDropped(RuntimeError):
 # reported within seconds; later output is the turn itself.
 POST_SUBMIT_WATCH = 30
 
-# After the brief is delivered, drain at most this many extra already-queued
-# output chunks before forwarding typed keys. A menu sitting in the PTY must
-# still reach the screen view first; a TUI that keeps emitting (idle redraw,
-# spinner) must not hold those keys indefinitely.
-POST_DELIVERY_DRAIN_LIMIT = 4
+
+def queued_output_bytes(master):
+    """Snapshot readable child output without chasing subsequent redraws."""
+    if hasattr(select, "kqueue"):
+        # macOS FIONREAD on a PTY master reports the slave's input queue,
+        # whereas the read filter reports output available at the master.
+        queue = select.kqueue()
+        try:
+            event = select.kevent(master, filter=select.KQ_FILTER_READ,
+                                  flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT)
+            ready = queue.control([event], 1, 0)
+            return max(0, ready[0].data) if ready else 0
+        finally:
+            queue.close()
+    return struct.unpack("I", fcntl.ioctl(master, termios.FIONREAD, struct.pack("I", 0)))[0]
 
 
 def _squash(text):
@@ -887,7 +897,7 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
     submit_rows = set()
     guard_enabled = True
     payload_squashed = _squash(prompt)
-    post_delivery_drains = 0
+    post_delivery_bytes = None
     try:
         if outer_tty:
             tty.setraw(0, termios.TCSANOW)
@@ -941,7 +951,9 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
             readable, writable, _ = select.select(reads, [master] if pending else [], [], 0.05)
             if master in readable:
                 try:
-                    output = os.read(master, 65536)
+                    output = os.read(master, min(65536, post_delivery_bytes) if post_delivery_bytes else 65536)
+                    if post_delivery_bytes is not None:
+                        post_delivery_bytes = max(0, post_delivery_bytes - len(output))
                 except OSError as error:
                     if error.errno != errno.EIO:
                         raise
@@ -1037,24 +1049,26 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
                 else:
                     stdin_open = False
             if master in writable:
-                # Drain already available output before checking the current screen.
-                # A dialog may have appeared after readiness or during the paste.
-                # After delivery drain a bounded burst so a menu already queued
-                # on the master reaches the screen view before user bytes are
-                # forwarded, without letting a chatty idle TUI starve those keys.
-                queued = select.select([master], [], [], 0)[0]
-                starve = (not delivered or has_user_bytes(pending)) and queued
-                if starve and (not delivered or post_delivery_drains < POST_DELIVERY_DRAIN_LIMIT):
-                    if delivered:
-                        post_delivery_drains += 1
-                    continue
-                post_delivery_drains = 0
+                # Before delivery keep draining until quiet. Afterwards snapshot
+                # the bytes already queued when user input is admitted, then
+                # inspect that entire finite prefix before forwarding any keys.
+                # Read boundaries do not delimit menus, and later spinner output
+                # must not extend the snapshot and starve input indefinitely.
+                if not delivered:
+                    if select.select([master], [], [], 0)[0]:
+                        continue
+                elif has_user_bytes(pending):
+                    if post_delivery_bytes is None:
+                        post_delivery_bytes = queued_output_bytes(master)
+                    if post_delivery_bytes:
+                        continue
                 if not delivered:
                     check_blocking_dialog(view, blocking_dialog_markers, prompt if paste_started else b"")
                 elif guard_enabled:
                     check_relay_input(view, blocking_dialog_markers, pending)
                 count = os.write(master, pending[:4096])
                 pending = pending[count:]
+                post_delivery_bytes = None
                 if not pending and submitting and not delivered:
                     delivered = True
                     stage = "delivered"
