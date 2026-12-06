@@ -37,13 +37,25 @@ impl ServerState {
         let Ok(working_directory) = self.resolved_coordinator_session_directory() else {
             return;
         };
+        let bg_working_directory = self.bg_coordinator_working_directory();
         let db = self.work_db.clone();
-        let live_record =
-            boss_work_db::db_diagnostics::spawn_blocking(move || db.coordinator_tmux_record().ok().flatten())
-                .await
+        let live_records = boss_work_db::db_diagnostics::spawn_blocking(move || {
+            let interactive = db.coordinator_tmux_record().ok().flatten();
+            let background = db
+                .bg_coordinator_record()
                 .ok()
-                .flatten();
-        if live_record.is_none() && !working_directory.is_dir() {
+                .flatten()
+                .map(bg_coordinator_live_record);
+            (interactive, background)
+        })
+        .await
+        .ok();
+        let (live_record, bg_live_record) = live_records.unwrap_or((None, None));
+        if live_record.is_none()
+            && !working_directory.is_dir()
+            && bg_live_record.is_none()
+            && bg_working_directory.as_ref().is_none_or(|path| !path.is_dir())
+        {
             return;
         }
         // Arms come from the live tmux record written at spawn. A transcript
@@ -51,6 +63,8 @@ impl ServerState {
         let context = boss_engine_runtime::coordinator_usage::CoordinatorUsageContext::builder()
             .working_directory(working_directory)
             .maybe_live_record(live_record)
+            .maybe_bg_working_directory(bg_working_directory)
+            .maybe_bg_live_record(bg_live_record)
             .now_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
             .build();
         let outcome = match min_interval {
@@ -72,6 +86,32 @@ impl ServerState {
             );
         }
     }
+
+    fn bg_coordinator_working_directory(&self) -> Option<std::path::PathBuf> {
+        let isolation = self
+            .coordinator_fixture
+            .as_ref()
+            .map(|fixture| isolation::IsolationPaths::derive(&fixture.socket_path.to_string_lossy()));
+        let root = isolation
+            .as_ref()
+            .and_then(|paths| paths.state_root.as_deref())
+            .or_else(|| self.work_db.path().parent())?;
+        Some(boss_engine_runtime::bg_coordinator::environment::Paths::under(root).directory)
+    }
+}
+
+fn bg_coordinator_live_record(
+    record: boss_work_db::bg_coordinator::BgCoordinatorRecord,
+) -> boss_work_db::CoordinatorTmuxRecord {
+    boss_work_db::CoordinatorTmuxRecord::builder()
+        .session_name(boss_engine_runtime::bg_coordinator::lifecycle::SESSION)
+        .spawn_token(record.spawn_token)
+        .spawn_state("created")
+        .model(record.model)
+        .spawned_at(record.started_at)
+        .maybe_pane_id(record.pane_id)
+        .chat_generation_id(record.generation_id)
+        .build()
 }
 
 pub(super) async fn handle_stuck_report(ctx: Dispatch, req: FrontendRequest) {

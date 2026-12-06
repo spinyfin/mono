@@ -443,8 +443,11 @@ fn recurring_reads() -> Vec<Read> {
             "10 s",
             READ_BUDGET_PAGES,
             |db| {
-                db.mark_inactive_coordinator_sessions_completed(&["coord_sess_live"])
-                    .unwrap();
+                db.mark_inactive_coordinator_sessions_completed(
+                    boss_protocol::COORDINATOR_USAGE_KIND,
+                    &["coord_sess_live"],
+                )
+                .unwrap();
             },
         ),
         (
@@ -456,7 +459,8 @@ fn recurring_reads() -> Vec<Read> {
             },
         ),
         ("coordinator sync: prune stale facts", "10 s", READ_BUDGET_PAGES, |db| {
-            db.prune_stale_coordinator_usage_facts(&["coord_sess_live"]).unwrap();
+            db.prune_stale_coordinator_usage_facts(boss_protocol::COORDINATOR_USAGE_KIND, &["coord_sess_live"])
+                .unwrap();
         }),
     ]
 }

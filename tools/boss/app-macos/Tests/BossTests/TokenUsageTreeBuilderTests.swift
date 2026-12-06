@@ -1180,6 +1180,73 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         XCTAssertEqual(nodes[2].children?.map(\.name), ["answer_agent"])
     }
 
+    func testBackgroundCoordinatorSessionsRenderAsADistinctTopLevelRow() throws {
+        var coordExec = sampleExecution(
+            id: "coord_sess_abcd1234-5678-90ab-cdef-1234567890ab",
+            driver: "claude",
+            total: 120_000,
+            kind: TokenUsageTree.coordinatorKind
+        )
+        coordExec.spendClass = .overhead
+        coordExec.displayLabel = "Coordinator session abcd1234"
+        var bgExec = sampleExecution(
+            id: "bg_coord_sess_bbbbbbbb-5678-90ab-cdef-1234567890ab",
+            driver: "claude",
+            total: 48,
+            kind: TokenUsageTree.bgCoordinatorKind
+        )
+        bgExec.spendClass = .overhead
+        bgExec.displayLabel = "Background coordinator session bbbbbbbb"
+        var bgSlice = sampleRun(
+            id: "bg_coord_run_1",
+            coverage: .measured,
+            total: 48,
+            convention: .net,
+            model: "claude-opus-5-5"
+        )
+        bgSlice.inboundTurns = 3
+        bgExec.runs = [bgSlice]
+        bgExec.coordinatorContext = CoordinatorContextSummary(
+            peakContextTokens: 40,
+            compactions: 1,
+            inboundTurns: 3,
+            sessions: 1
+        )
+        var report = sampleReport(
+            tasks: [sampleChainRoot()],
+            taskless: [coordExec, bgExec, sampleTasklessExecution()]
+        )
+        report.coordinatorMeasurement = measurement(measured: 1, totalTokens: 120_000)
+        report.bgCoordinatorMeasurement = measurement(measured: 1, totalTokens: 48)
+        report.bgCoordinatorContext = CoordinatorContextSummary(
+            peakContextTokens: 40,
+            compactions: 1,
+            inboundTurns: 3,
+            sessions: 1
+        )
+
+        let nodes = TokenUsageTree.build(report)
+        XCTAssertEqual(nodes.map(\.kind), [.coordinator, .coordinator, .task, .tasklessHeader])
+        XCTAssertEqual(nodes[0].name, "Coordinator")
+        let bgNode = nodes[1]
+        XCTAssertEqual(bgNode.name, "Background Coordinator")
+        XCTAssertEqual(bgNode.kindLabel, TokenUsageTree.bgCoordinatorKind)
+        XCTAssertEqual(bgNode.totalTokens, 48)
+        XCTAssertEqual(bgNode.coordinatorContext?.inboundTurns, 3)
+        XCTAssertEqual(bgNode.coordinatorContext?.usageKind, TokenUsageTree.bgCoordinatorKind)
+        XCTAssertEqual(bgNode.children?.first?.name, "Background coordinator session bbbbbbbb")
+        XCTAssertEqual(
+            TokenUsageFormatter.inboundTurnsInspectorLabel(
+                usageKind: bgNode.coordinatorContext?.usageKind ?? ""
+            ),
+            "Resolved questions"
+        )
+        let bgRun = try XCTUnwrap(bgNode.children?.first?.children?.first)
+        XCTAssertEqual(bgRun.coordinatorContext?.inboundTurns, 3)
+        XCTAssertEqual(bgRun.coordinatorContext?.usageKind, TokenUsageTree.bgCoordinatorKind)
+        XCTAssertEqual(nodes[3].children?.map(\.name), ["answer_agent"])
+    }
+
     func testCoordinatorRowsCarryTheEnginesContextFiguresWithoutReducingThem() throws {
         var coordExec = sampleExecution(
             id: "coord_sess_abcd1234-5678-90ab-cdef-1234567890ab",
@@ -1272,6 +1339,16 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         let decoded = try decoder.decode([String: CoordinatorContextSummary].self, from: Data(withContext.utf8))
         XCTAssertEqual(decoded["coordinator_context"]?.compactions, 1)
         XCTAssertEqual(decoded["coordinator_context"]?.sessions, 2)
+
+        let withBgContext = """
+        {"bg_coordinator_context": {"peak_context_tokens": 40, "compactions": 0, "inbound_turns": 3, "sessions": 1}}
+        """
+        let decodedBg = try decoder.decode(
+            [String: CoordinatorContextSummary].self,
+            from: Data(withBgContext.utf8)
+        )
+        XCTAssertEqual(decodedBg["bg_coordinator_context"]?.inboundTurns, 3)
+        XCTAssertEqual(decodedBg["bg_coordinator_context"]?.sessions, 1)
 
         let day = try decoder.decode(
             CoordinatorDayUsage.self,

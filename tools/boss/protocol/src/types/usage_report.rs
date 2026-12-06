@@ -39,25 +39,69 @@ use super::{CostBucket, CostMeasurement, default_true};
 /// `work_executions` rows, so this lives here rather than on `ExecutionKind`.
 pub const COORDINATOR_USAGE_KIND: &str = "coordinator";
 
+/// Machine execution-kind value for the unattended background coordinator
+/// (`boss-bg-coordinator`). Distinct from [`COORDINATOR_USAGE_KIND`] so its
+/// hourly slices, peak context, and resolved-question count stay on their
+/// own row. Also `SpendClass::Overhead`.
+pub const BG_COORDINATOR_USAGE_KIND: &str = "bg_coordinator";
+
 /// Prefix of the synthetic `execution_id` projected from a coordinator session.
 pub const COORDINATOR_EXECUTION_ID_PREFIX: &str = "coord_sess_";
+
+/// Prefix of the synthetic `execution_id` projected from a background
+/// coordinator session.
+pub const BG_COORDINATOR_EXECUTION_ID_PREFIX: &str = "bg_coord_sess_";
 
 /// Prefix of the placeholder `session_id` recorded for a live coordinator
 /// launch whose transcript could not be located or read yet.
 pub const COORDINATOR_UNREADABLE_SPAWN_PREFIX: &str = "spawn:";
 
+/// Whether `kind` is an interactive or background coordinator usage row.
+pub fn is_coordinator_usage_kind(kind: &str) -> bool {
+    kind == COORDINATOR_USAGE_KIND || kind == BG_COORDINATOR_USAGE_KIND
+}
+
+/// Display label for a coordinator usage kind. Unknown values fall back to
+/// "Coordinator" so an older client still names a row.
+pub fn coordinator_usage_kind_label(kind: &str) -> &'static str {
+    if kind == BG_COORDINATOR_USAGE_KIND {
+        "Background Coordinator"
+    } else {
+        "Coordinator"
+    }
+}
+
+fn short_coordinator_session_id(id: &str) -> String {
+    let id = id.strip_prefix(BG_COORDINATOR_EXECUTION_ID_PREFIX).unwrap_or(id);
+    let id = id.strip_prefix(COORDINATOR_EXECUTION_ID_PREFIX).unwrap_or(id);
+    let id = id.strip_prefix(COORDINATOR_UNREADABLE_SPAWN_PREFIX).unwrap_or(id);
+    if id.len() > 24 {
+        id.chars().take(8).collect()
+    } else {
+        id.to_owned()
+    }
+}
+
 /// The one human-readable name for a coordinator session, derived from its
 /// session id, synthetic execution id, or placeholder id. The engine sends
 /// this as the label so the CLI and app never re-derive it.
 pub fn coordinator_session_label(id: &str) -> String {
-    let id = id.strip_prefix(COORDINATOR_EXECUTION_ID_PREFIX).unwrap_or(id);
-    let id = id.strip_prefix(COORDINATOR_UNREADABLE_SPAWN_PREFIX).unwrap_or(id);
-    let short: String = if id.len() > 24 {
-        id.chars().take(8).collect()
+    format!("Coordinator session {}", short_coordinator_session_id(id))
+}
+
+/// Human-readable name for a background coordinator session.
+pub fn bg_coordinator_session_label(id: &str) -> String {
+    format!("Background coordinator session {}", short_coordinator_session_id(id))
+}
+
+/// Session label for `kind`, using the background wording when `kind` is
+/// [`BG_COORDINATOR_USAGE_KIND`].
+pub fn coordinator_session_label_for(kind: &str, id: &str) -> String {
+    if kind == BG_COORDINATOR_USAGE_KIND {
+        bg_coordinator_session_label(id)
     } else {
-        id.to_owned()
-    };
-    format!("Coordinator session {short}")
+        coordinator_session_label(id)
+    }
 }
 
 /// A way to slice usage: filter by it, group by it, or list its observed values.
@@ -882,6 +926,15 @@ pub struct UsageGroup {
     /// coordinator runs as `coordinator_measurement`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator_context: Option<CoordinatorContextSummary>,
+    /// Direct sum of background coordinator runs in this group when present.
+    /// Always included in `measurement`; carried so clients can render a
+    /// Background Coordinator row without summing executions themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_coordinator_measurement: Option<CostMeasurement>,
+    /// Peak context, compactions and resolved-question counts over the same
+    /// background coordinator runs as `bg_coordinator_measurement`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_coordinator_context: Option<CoordinatorContextSummary>,
 }
 
 /// One observed value of a dimension and how many runs carry it.
@@ -1016,6 +1069,15 @@ pub struct TokenUsageRowsReport {
     /// coordinator runs as `coordinator_measurement`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator_context: Option<CoordinatorContextSummary>,
+    /// Direct sum of background coordinator runs in this reply when present.
+    /// Always included in `overall`; carried so clients can render a
+    /// Background Coordinator row without summing executions themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_coordinator_measurement: Option<CostMeasurement>,
+    /// Peak context, compactions and resolved-question counts over the same
+    /// background coordinator runs as `bg_coordinator_measurement`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_coordinator_context: Option<CoordinatorContextSummary>,
 }
 
 // ── Bucketed usage series (`GetTokenUsageSeries`) ─────────────────────────

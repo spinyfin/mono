@@ -18,14 +18,16 @@ use boss_protocol::{
     COORDINATOR_USAGE_KIND, CallStats, CostBucket, CostMeasurement, ExecutionUsageNode, ModelUsage, RunCoverage,
     RunUsageRow, SpendClass, TaskUsageNode, TokenUsageRowsReport, ToolCallStats, UsageCaveatCount, UsageCoverage,
     UsageDimension, UsageDimensionValue, UsageDimensionValues, UsageFilter, UsageGroup, UsageGroupKey, UsageNote,
-    coordinator_session_label,
+    coordinator_session_label_for, is_coordinator_usage_kind,
 };
 
 use crate::classify::{
     ClassifyContext, RunFacts, UsdEstimator, classify, dimension_value, finalize_kept, mark_overlapping_executions,
 };
 use crate::classify::{known_total, model_label, token_classes};
-use crate::coordinator_context::{coordinator_context, coordinator_days};
+use crate::coordinator_context::{
+    bg_coordinator_context, coordinator_context, coordinator_context_for, coordinator_days,
+};
 use crate::fold::{CallFold, RunFold, ToolCallFold, UsdOutcome};
 use crate::record::{UsageRunRecord, UsageTaskRecord, UsageWindowRecords};
 
@@ -182,6 +184,8 @@ pub fn build_usage_rows_report(
     let overall_tool_calls = tool_call_stats(&kept);
     let coordinator_measurement = coordinator_measure(&kept);
     let coordinator_context = coordinator_context(&kept);
+    let bg_coordinator_measurement = measure_kind(&kept, boss_protocol::BG_COORDINATOR_USAGE_KIND);
+    let bg_coordinator_context = bg_coordinator_context(&kept);
     let gaps = pricing_gaps(&kept);
     let mut coverage = coverage(query, &kept, &gaps, want_usd);
     if truncated
@@ -232,6 +236,8 @@ pub fn build_usage_rows_report(
         .tasks(task_nodes)
         .maybe_coordinator_measurement(coordinator_measurement)
         .maybe_coordinator_context(coordinator_context)
+        .maybe_bg_coordinator_measurement(bg_coordinator_measurement)
+        .maybe_bg_coordinator_context(bg_coordinator_context)
         .build()
 }
 
@@ -265,12 +271,16 @@ fn tool_call_stats(runs: &[&RunFacts<'_>]) -> ToolCallStats {
 }
 
 fn coordinator_measure(runs: &[&RunFacts<'_>]) -> Option<CostMeasurement> {
-    let coord: Vec<&RunFacts<'_>> = runs
+    measure_kind(runs, COORDINATOR_USAGE_KIND)
+}
+
+fn measure_kind(runs: &[&RunFacts<'_>], kind: &str) -> Option<CostMeasurement> {
+    let matching: Vec<&RunFacts<'_>> = runs
         .iter()
         .copied()
-        .filter(|facts| facts.rec.execution_kind == COORDINATOR_USAGE_KIND)
+        .filter(|facts| facts.rec.execution_kind == kind)
         .collect();
-    (!coord.is_empty()).then(|| measure(&coord))
+    (!matching.is_empty()).then(|| measure(&matching))
 }
 
 fn spend_class_buckets(runs: &[&RunFacts<'_>]) -> Vec<CostBucket> {
@@ -490,6 +500,8 @@ fn build_groups(
             let tool_calls = tool_call_stats(&members);
             let coordinator_measurement = coordinator_measure(&members);
             let coordinator_context = coordinator_context(&members);
+            let bg_coordinator_measurement = measure_kind(&members, boss_protocol::BG_COORDINATOR_USAGE_KIND);
+            let bg_coordinator_context = bg_coordinator_context(&members);
             if dims.len() > 1 {
                 UsageGroup::builder()
                     .key(key.clone())
@@ -499,6 +511,8 @@ fn build_groups(
                     .subgroups(build_groups(ctx, &members, &dims[1..], &key))
                     .maybe_coordinator_measurement(coordinator_measurement)
                     .maybe_coordinator_context(coordinator_context)
+                    .maybe_bg_coordinator_measurement(bg_coordinator_measurement)
+                    .maybe_bg_coordinator_context(bg_coordinator_context)
                     .build()
             } else {
                 let (tasks, taskless) = build_tree(ctx, &members);
@@ -511,6 +525,8 @@ fn build_groups(
                     .taskless(taskless)
                     .maybe_coordinator_measurement(coordinator_measurement)
                     .maybe_coordinator_context(coordinator_context)
+                    .maybe_bg_coordinator_measurement(bg_coordinator_measurement)
+                    .maybe_bg_coordinator_context(bg_coordinator_context)
                     .build()
             }
         })
@@ -647,18 +663,18 @@ fn execution_nodes(runs: &[&RunFacts<'_>]) -> Vec<ExecutionUsageNode> {
                 .status(&rec.execution_status)
                 .runs(members.iter().map(|facts| run_row(facts)).collect())
                 .maybe_display_label(
-                    (rec.execution_kind == COORDINATOR_USAGE_KIND)
-                        .then(|| coordinator_session_label(&rec.execution_id)),
+                    is_coordinator_usage_kind(&rec.execution_kind)
+                        .then(|| coordinator_session_label_for(&rec.execution_kind, &rec.execution_id)),
                 )
                 .maybe_experiment_arms(rec.experiment_arms.clone())
-                .coordinator_days(if rec.execution_kind == COORDINATOR_USAGE_KIND {
+                .coordinator_days(if is_coordinator_usage_kind(&rec.execution_kind) {
                     coordinator_days(&members)
                 } else {
                     Vec::new()
                 })
                 .maybe_coordinator_context(
-                    (rec.execution_kind == COORDINATOR_USAGE_KIND)
-                        .then(|| coordinator_context(&members))
+                    is_coordinator_usage_kind(&rec.execution_kind)
+                        .then(|| coordinator_context_for(&members, &rec.execution_kind))
                         .flatten(),
                 )
                 .maybe_driver(first.driver.map(str::to_owned))
@@ -713,7 +729,7 @@ fn run_row(facts: &RunFacts<'_>) -> RunUsageRow {
         .maybe_peak_context_tokens(rec.peak_context_tokens.filter(|&peak| {
             // A coordinator slice made only of subagent calls stores a peak of
             // zero: it carries no coordinator prompt, so it shows no figure.
-            rec.execution_kind != COORDINATOR_USAGE_KIND || peak > 0
+            !is_coordinator_usage_kind(&rec.execution_kind) || peak > 0
         }))
         .maybe_inbound_turns(rec.inbound_turns)
         .maybe_model_observed(rec.run_model.clone())

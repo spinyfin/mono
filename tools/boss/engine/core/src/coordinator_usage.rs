@@ -43,6 +43,7 @@ use crate::work::{
     COORDINATOR_UNREADABLE_SPAWN_PREFIX, CoordinatorSessionSnapshot, CoordinatorTmuxRecord, CoordinatorUsageSlice,
     WorkDb,
 };
+use boss_protocol::{BG_COORDINATOR_USAGE_KIND, COORDINATOR_USAGE_KIND};
 
 /// Source identifier persisted on slices captured from Claude Code transcripts.
 pub const CLAUDE_TRANSCRIPT_SOURCE: &str = "claude_transcript";
@@ -64,6 +65,13 @@ pub struct CoordinatorUsageContext {
     /// launch-time `experiment_arms`; a transcript with no matching launch
     /// stays unrecorded.
     pub live_record: Option<CoordinatorTmuxRecord>,
+    /// Background coordinator working directory (`<state_root>/bg-coordinator`).
+    /// When set, the same transcript pass also captures that directory as
+    /// `"bg_coordinator"`.
+    pub bg_working_directory: Option<PathBuf>,
+    /// Durable background coordinator record, mapped into the same live-session
+    /// shape the interactive capture uses.
+    pub bg_live_record: Option<CoordinatorTmuxRecord>,
     /// Current wall-clock time (epoch seconds).
     pub now_epoch_s: i64,
 }
@@ -97,6 +105,47 @@ pub struct CoordinatorUsageCollection {
     /// directory listing succeeded. `None` when the source does not list a
     /// directory or the listing failed, so stale-fact pruning is skipped.
     pub listed_session_ids: Option<Vec<String>>,
+    /// Per-kind listing and active sets. Empty means a single interactive
+    /// coordinator lane built from the top-level fields (custom sources).
+    pub lanes: Vec<CoordinatorUsageLane>,
+}
+
+/// One captured coordinator directory: interactive or background.
+#[derive(Debug, Clone)]
+pub struct CoordinatorUsageLane {
+    pub kind: String,
+    pub active_session_ids: Vec<String>,
+    pub covered_spawn_tokens: Vec<String>,
+    pub listed_session_ids: Option<Vec<String>>,
+}
+
+fn recorder_lanes(collection: &CoordinatorUsageCollection) -> Vec<CoordinatorUsageLane> {
+    if collection.lanes.is_empty() {
+        vec![CoordinatorUsageLane {
+            kind: COORDINATOR_USAGE_KIND.to_owned(),
+            active_session_ids: collection.active_session_ids.clone(),
+            covered_spawn_tokens: collection.covered_spawn_tokens.clone(),
+            listed_session_ids: collection.listed_session_ids.clone(),
+        }]
+    } else {
+        collection.lanes.clone()
+    }
+}
+
+struct PreparedLane {
+    kind: String,
+    active_sorted: Vec<String>,
+    listed_sorted: Option<Vec<String>>,
+    covered_spawn_tokens: Vec<String>,
+}
+
+#[derive(Clone)]
+struct LaneAction {
+    kind: String,
+    active_sorted: Vec<String>,
+    listed_sorted: Option<Vec<String>>,
+    mark_inactive: bool,
+    prune: bool,
 }
 
 /// Small source interface for coordinator token usage.
@@ -119,9 +168,9 @@ pub trait CoordinatorUsageSource: Send + Sync {
 
 #[derive(Default)]
 struct RecorderBookkeeping {
-    last_active_sessions: Option<Vec<String>>,
+    last_active_sessions: HashMap<String, Vec<String>>,
     cleared_spawn_tokens: HashSet<String>,
-    last_pruned_listed_sessions: Option<Vec<String>>,
+    last_pruned_listed_sessions: HashMap<String, Option<Vec<String>>>,
 }
 
 /// Coordinates polling a [`CoordinatorUsageSource`] (or accepting pushed
@@ -161,17 +210,29 @@ impl CoordinatorUsageRecorder {
 
     async fn sync_locked(&self, work_db: &WorkDb, context: &CoordinatorUsageContext) -> Result<usize> {
         let collection = self.source.collect(context).await;
+        let lanes = recorder_lanes(&collection);
 
-        let mut active_sorted = collection.active_session_ids.clone();
-        active_sorted.sort();
-        active_sorted.dedup();
-        let listed_sorted = collection.listed_session_ids.clone().map(|mut ids| {
-            ids.sort();
-            ids.dedup();
-            ids
-        });
+        let prepared: Vec<PreparedLane> = lanes
+            .into_iter()
+            .map(|lane| {
+                let mut active_sorted = lane.active_session_ids;
+                active_sorted.sort();
+                active_sorted.dedup();
+                let listed_sorted = lane.listed_session_ids.map(|mut ids| {
+                    ids.sort();
+                    ids.dedup();
+                    ids
+                });
+                PreparedLane {
+                    kind: lane.kind,
+                    active_sorted,
+                    listed_sorted,
+                    covered_spawn_tokens: lane.covered_spawn_tokens,
+                }
+            })
+            .collect();
 
-        let (tokens_to_clear, run_mark_inactive, run_prune) = {
+        let (tokens_to_clear, lane_actions) = {
             let mut guard = self.bookkeeping.lock().expect("recorder bookkeeping poisoned");
             // A transient listing failure can recreate a previously cleared
             // placeholder; allow the next covered pass to clear it again.
@@ -180,22 +241,35 @@ impl CoordinatorUsageRecorder {
                     guard.cleared_spawn_tokens.remove(token);
                 }
             }
-            let tokens: Vec<String> = collection
-                .covered_spawn_tokens
+            let mut tokens = Vec::new();
+            for lane in &prepared {
+                tokens.extend(
+                    lane.covered_spawn_tokens
+                        .iter()
+                        .filter(|t| !guard.cleared_spawn_tokens.contains(*t))
+                        .cloned(),
+                );
+            }
+            tokens.sort();
+            tokens.dedup();
+            let actions: Vec<LaneAction> = prepared
                 .iter()
-                .filter(|t| !guard.cleared_spawn_tokens.contains(*t))
-                .cloned()
+                .map(|lane| LaneAction {
+                    kind: lane.kind.clone(),
+                    active_sorted: lane.active_sorted.clone(),
+                    listed_sorted: lane.listed_sorted.clone(),
+                    mark_inactive: guard.last_active_sessions.get(&lane.kind) != Some(&lane.active_sorted),
+                    prune: lane.listed_sorted.is_some()
+                        && guard.last_pruned_listed_sessions.get(&lane.kind) != Some(&lane.listed_sorted),
+                })
                 .collect();
-            let mark_inactive = guard.last_active_sessions.as_ref() != Some(&active_sorted);
-            let prune = listed_sorted.is_some() && guard.last_pruned_listed_sessions != listed_sorted;
-            (tokens, mark_inactive, prune)
+            (tokens, actions)
         };
 
         let db = work_db.clone();
         let snapshots = collection.snapshots;
-        let active_for_db = active_sorted.clone();
-        let listed_for_db = listed_sorted.clone();
         let tokens_for_db = tokens_to_clear.clone();
+        let actions_for_db = lane_actions.clone();
         let outcome = crate::work::db_diagnostics::spawn_blocking(move || {
             let mut slices_written = 0usize;
             let mut persisted = Vec::with_capacity(snapshots.len());
@@ -226,16 +300,20 @@ impl CoordinatorUsageRecorder {
                     return (persisted, Err(error));
                 }
             }
-            if run_mark_inactive {
-                let active_refs: Vec<&str> = active_for_db.iter().map(String::as_str).collect();
-                if let Err(error) = db.mark_inactive_coordinator_sessions_completed(&active_refs) {
-                    return (persisted, Err(error));
+            for action in &actions_for_db {
+                if action.mark_inactive {
+                    let active_refs: Vec<&str> = action.active_sorted.iter().map(String::as_str).collect();
+                    if let Err(error) = db.mark_inactive_coordinator_sessions_completed(&action.kind, &active_refs) {
+                        return (persisted, Err(error));
+                    }
                 }
-            }
-            if run_prune && let Some(listed) = listed_for_db.as_ref() {
-                let listed_refs: Vec<&str> = listed.iter().map(String::as_str).collect();
-                if let Err(error) = db.prune_stale_coordinator_usage_facts(&listed_refs) {
-                    return (persisted, Err(error));
+                if action.prune
+                    && let Some(listed) = action.listed_sorted.as_ref()
+                {
+                    let listed_refs: Vec<&str> = listed.iter().map(String::as_str).collect();
+                    if let Err(error) = db.prune_stale_coordinator_usage_facts(&action.kind, &listed_refs) {
+                        return (persisted, Err(error));
+                    }
                 }
             }
             (persisted, Ok(slices_written))
@@ -250,11 +328,17 @@ impl CoordinatorUsageRecorder {
             for token in tokens_to_clear {
                 guard.cleared_spawn_tokens.insert(token);
             }
-            if run_mark_inactive {
-                guard.last_active_sessions = Some(active_sorted);
-            }
-            if run_prune {
-                guard.last_pruned_listed_sessions = listed_sorted;
+            for action in lane_actions {
+                if action.mark_inactive {
+                    guard
+                        .last_active_sessions
+                        .insert(action.kind.clone(), action.active_sorted);
+                }
+                if action.prune {
+                    guard
+                        .last_pruned_listed_sessions
+                        .insert(action.kind, action.listed_sorted);
+                }
             }
         }
         if let Ok(mut last) = self.last_sync.lock() {
@@ -497,7 +581,7 @@ struct SourceState {
     sessions: HashMap<String, SessionCapture>,
     /// Keys of the snapshots handed out by the latest `collect`, moved to the
     /// session's `acknowledged` key once the write commits.
-    pending: HashMap<String, EmitKey>,
+    pending: HashMap<String, (String, EmitKey)>,
 }
 
 /// Reads coordinator session usage from Claude Code's project transcript
@@ -523,8 +607,8 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
     async fn acknowledge(&self, persisted_session_ids: &[String]) {
         let mut state = self.state.lock().await;
         for session_id in persisted_session_ids {
-            if let Some(key) = state.pending.remove(session_id)
-                && let Some(capture) = state.sessions.get_mut(session_id)
+            if let Some((kind, key)) = state.pending.remove(session_id)
+                && let Some(capture) = state.sessions.get_mut(&session_capture_key(&kind, session_id))
             {
                 capture.acknowledged = Some(key);
                 capture.dirty.clear();
@@ -534,8 +618,50 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
     }
 
     async fn collect(&self, context: &CoordinatorUsageContext) -> CoordinatorUsageCollection {
+        {
+            let mut state = self.state.lock().await;
+            state.pending.clear();
+        }
+        let mut collection = self
+            .collect_lane(
+                COORDINATOR_USAGE_KIND,
+                &context.working_directory,
+                context.live_record.as_ref(),
+                context,
+            )
+            .await;
+        let mut lanes = vec![lane_from(&collection, COORDINATOR_USAGE_KIND)];
+        if let Some(bg_dir) = &context.bg_working_directory {
+            let bg = self
+                .collect_lane(
+                    BG_COORDINATOR_USAGE_KIND,
+                    bg_dir,
+                    context.bg_live_record.as_ref(),
+                    context,
+                )
+                .await;
+            lanes.push(lane_from(&bg, BG_COORDINATOR_USAGE_KIND));
+            collection.snapshots.extend(bg.snapshots);
+            collection.active_session_ids.extend(bg.active_session_ids);
+            collection.covered_spawn_tokens.extend(bg.covered_spawn_tokens);
+            // Keep top-level `listed_session_ids` as the interactive listing only;
+            // the recorder prunes from `lanes` so a failed listing cannot complete
+            // or delete the other kind.
+        }
+        collection.lanes = lanes;
+        collection
+    }
+}
+
+impl ClaudeTranscriptCoordinatorUsageSource {
+    async fn collect_lane(
+        &self,
+        kind: &str,
+        working_directory: &Path,
+        live_record: Option<&CoordinatorTmuxRecord>,
+        context: &CoordinatorUsageContext,
+    ) -> CoordinatorUsageCollection {
         let mut collection = CoordinatorUsageCollection::default();
-        let live_record = context.live_record.as_ref();
         let launched_model = live_record
             .map(|r| r.model.trim())
             .filter(|m| !m.is_empty())
@@ -546,6 +672,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                 emit_unmeasured_spawn_placeholder(
                     &mut collection,
                     rec,
+                    kind,
                     launched_model.as_deref(),
                     context.now_epoch_s,
                     "Claude config directory is unavailable".to_owned(),
@@ -554,7 +681,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
             return collection;
         };
 
-        let projects_dir = transcript_projects_dir_in_config(&config_dir, &context.working_directory);
+        let projects_dir = transcript_projects_dir_in_config(&config_dir, working_directory);
         let session_files = match list_session_transcripts(&projects_dir).await {
             Ok(files) => files,
             Err(ListSessionsError::NotFound) => {
@@ -562,6 +689,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                     emit_unmeasured_spawn_placeholder(
                         &mut collection,
                         rec,
+                        kind,
                         launched_model.as_deref(),
                         context.now_epoch_s,
                         format!(
@@ -577,6 +705,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                     emit_unmeasured_spawn_placeholder(
                         &mut collection,
                         rec,
+                        kind,
                         launched_model.as_deref(),
                         context.now_epoch_s,
                         reason,
@@ -604,13 +733,16 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
         });
 
         let mut state = self.state.lock().await;
-        state.pending.clear();
         let present: HashSet<String> = session_files
             .iter()
             .filter_map(|entry| entry.path.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
             .collect();
         collection.listed_session_ids = Some(present.iter().cloned().collect());
-        state.sessions.retain(|session_id, _| present.contains(session_id));
+        let kind_prefix = format!("{kind}:");
+        state.sessions.retain(|key, _| {
+            key.strip_prefix(&kind_prefix)
+                .is_none_or(|session_id| present.contains(session_id))
+        });
         let mut live_covered = false;
 
         for entry in &session_files {
@@ -622,6 +754,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
             else {
                 continue;
             };
+            let capture_key = session_capture_key(kind, session_id);
             let is_active = active_transcript_path.as_deref() == Some(entry.path.as_path());
             let status = if is_active { "active" } else { "completed" }.to_owned();
             let spawn_token = is_active.then(|| live_record.map(|r| r.spawn_token.clone())).flatten();
@@ -642,7 +775,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
 
             let mut capture = state
                 .sessions
-                .remove(session_id)
+                .remove(&capture_key)
                 .unwrap_or_else(|| SessionCapture::new(&entry.path));
             if matches!(capture.poll(&subagent_paths, fallback_ts).await, PollOutcome::Rebuild) {
                 capture = SessionCapture::new(&entry.path);
@@ -661,6 +794,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                 let facts_complete = capture.acknowledged.is_none();
                 let snapshot = build_snapshot(
                     SnapshotInput::builder()
+                        .kind(kind)
                         .session_id(session_id)
                         .status(&status)
                         .maybe_spawn_token(spawn_token.as_deref())
@@ -678,9 +812,9 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                     &capture.dirty,
                 );
                 collection.snapshots.push(snapshot);
-                state.pending.insert(session_id.to_owned(), key);
+                state.pending.insert(session_id.to_owned(), (kind.to_owned(), key));
             }
-            state.sessions.insert(session_id.to_owned(), capture);
+            state.sessions.insert(capture_key, capture);
         }
 
         if let Some(rec) = live_record
@@ -689,6 +823,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
             emit_unmeasured_spawn_placeholder(
                 &mut collection,
                 rec,
+                kind,
                 launched_model.as_deref(),
                 context.now_epoch_s,
                 format!("Coordinator transcript not found in {}", projects_dir.display()),
@@ -699,9 +834,23 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
     }
 }
 
+fn session_capture_key(kind: &str, session_id: &str) -> String {
+    format!("{kind}:{session_id}")
+}
+
+fn lane_from(collection: &CoordinatorUsageCollection, kind: &str) -> CoordinatorUsageLane {
+    CoordinatorUsageLane {
+        kind: kind.to_owned(),
+        active_session_ids: collection.active_session_ids.clone(),
+        covered_spawn_tokens: collection.covered_spawn_tokens.clone(),
+        listed_session_ids: collection.listed_session_ids.clone(),
+    }
+}
+
 fn emit_unmeasured_spawn_placeholder(
     collection: &mut CoordinatorUsageCollection,
     rec: &CoordinatorTmuxRecord,
+    kind: &str,
     launched_model: Option<&str>,
     now_epoch_s: i64,
     reason: String,
@@ -712,10 +861,12 @@ fn emit_unmeasured_spawn_placeholder(
     collection.snapshots.push(
         CoordinatorSessionSnapshot::builder()
             .session_id(session_id.clone())
+            .kind(kind)
             .spawn_token(rec.spawn_token.clone())
             .maybe_experiment_arms(rec.experiment_arms.clone())
             .slices(vec![
                 CoordinatorUsageSlice::builder()
+                    .kind(kind)
                     .session_id(session_id)
                     .spawn_token(rec.spawn_token.clone())
                     .source(CLAUDE_TRANSCRIPT_SOURCE)
@@ -805,6 +956,7 @@ fn hour_bucket(ts: i64) -> i64 {
 
 #[derive(bon::Builder)]
 struct SnapshotInput<'a> {
+    kind: &'a str,
     session_id: &'a str,
     status: &'a str,
     spawn_token: Option<&'a str>,
@@ -1038,6 +1190,7 @@ fn record_timestamp(value: &Value) -> Option<i64> {
 /// An unmeasured stand-in slice for a session whose read produced no usage.
 fn unmeasured_slice(input: &SnapshotInput<'_>, reason: String) -> CoordinatorUsageSlice {
     CoordinatorUsageSlice::builder()
+        .kind(input.kind)
         .session_id(input.session_id)
         .maybe_spawn_token(input.spawn_token.map(str::to_owned))
         .source(CLAUDE_TRANSCRIPT_SOURCE)
@@ -1075,6 +1228,7 @@ fn message_fact_slice(input: &SnapshotInput<'_>, msg: &MessageUsageRecord) -> Co
         CallObservation::Observed(None) | CallObservation::Reserved => (None, true),
     };
     CoordinatorUsageSlice::builder()
+        .kind(input.kind)
         .session_id(input.session_id)
         .maybe_spawn_token(input.spawn_token.map(str::to_owned))
         .source(CLAUDE_TRANSCRIPT_SOURCE)
@@ -1111,6 +1265,7 @@ fn duration_fact_slice(input: &SnapshotInput<'_>, dur: &DurationRecord) -> Coord
     let bucket_start = hour_bucket(dur.timestamp_epoch_s);
     CoordinatorUsageSlice::builder()
         .maybe_assistant_message_id(dur.assistant_message_id.clone())
+        .kind(input.kind)
         .session_id(input.session_id)
         .maybe_spawn_token(input.spawn_token.map(str::to_owned))
         .source(CLAUDE_TRANSCRIPT_SOURCE)
@@ -1133,6 +1288,7 @@ fn event_fact_slice(input: &SnapshotInput<'_>, event: &EventRecord) -> Coordinat
         EventKind::InboundTurn => (0, 1),
     };
     CoordinatorUsageSlice::builder()
+        .kind(input.kind)
         .session_id(input.session_id)
         .maybe_spawn_token(input.spawn_token.map(str::to_owned))
         .source(CLAUDE_TRANSCRIPT_SOURCE)
@@ -1195,6 +1351,7 @@ fn build_snapshot(
 
     CoordinatorSessionSnapshot::builder()
         .session_id(input.session_id)
+        .kind(input.kind)
         .maybe_spawn_token(input.spawn_token.map(str::to_owned))
         .maybe_launched_model(input.launched_model.map(str::to_owned))
         .status(input.status)
@@ -1318,6 +1475,74 @@ mod tests {
         assert_eq!(hour2.len(), 1);
         assert_eq!(hour2[0].input_tokens, Some(200));
         assert_eq!(hour2[0].model.as_deref(), Some("claude-opus-4-6"));
+    }
+
+    #[tokio::test]
+    async fn captures_background_coordinator_transcripts_as_a_distinct_kind() {
+        let (_db_dir, db) = crate::test_support::open_db();
+        let dir = TempDir::new().unwrap();
+        let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
+        let bg_working_dir = dir.path().join("bg-coordinator");
+        let bg_projects_dir = transcript_projects_dir_in_config(&claude_config, &bg_working_dir);
+        std::fs::create_dir_all(&bg_working_dir).unwrap();
+        std::fs::create_dir_all(&bg_projects_dir).unwrap();
+
+        std::fs::write(
+            projects_dir.join("sess-interactive.jsonl"),
+            concat!(
+                r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"m-int","model":"claude-opus-4-6","usage":{"input_tokens":10,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            bg_projects_dir.join("sess-bg.jsonl"),
+            concat!(
+                r#"{"type":"user","uuid":"peer-bg","timestamp":"2026-11-25T10:04:00Z","origin":{"kind":"peer"},"message":{"role":"user","content":[{"type":"text","text":"resolve this"}]}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"m-bg","model":"claude-opus-4-6","usage":{"input_tokens":40,"output_tokens":8,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let recorder = CoordinatorUsageRecorder::for_claude_transcripts();
+        let ctx = CoordinatorUsageContext::builder()
+            .working_directory(working_dir)
+            .claude_config_dir(claude_config)
+            .live_record(live_record("tok-int", "opus", 1_795_514_000))
+            .bg_working_directory(bg_working_dir)
+            .bg_live_record(live_record("tok-bg", "opus", 1_795_514_000))
+            .now_epoch_s(1_795_520_000)
+            .build();
+        recorder.sync(&db, &ctx).await.unwrap();
+
+        let records = db.cost_records_for_window(0, i64::MAX).unwrap();
+        let interactive = records
+            .iter()
+            .find(|r| r.execution_kind == COORDINATOR_USAGE_KIND)
+            .expect("interactive coordinator slice");
+        let background = records
+            .iter()
+            .find(|r| r.execution_kind == BG_COORDINATOR_USAGE_KIND)
+            .expect("background coordinator slice");
+        assert_eq!(interactive.input_tokens, Some(10));
+        assert_eq!(background.input_tokens, Some(40));
+        assert_ne!(interactive.execution_id, background.execution_id);
+
+        // The peer delivery is its own event fact, often in an event-only
+        // slice (no model yet). Cost rows skip those; usage rows keep them.
+        let usage = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let inbound = |kind: &str| {
+            usage
+                .runs
+                .iter()
+                .filter(|r| r.execution_kind == kind)
+                .filter_map(|r| r.inbound_turns)
+                .sum::<i64>()
+        };
+        assert_eq!(inbound(BG_COORDINATOR_USAGE_KIND), 1);
+        assert_eq!(inbound(COORDINATOR_USAGE_KIND), 0);
     }
 
     #[tokio::test]
@@ -1697,6 +1922,7 @@ mod tests {
                 active_session_ids: vec!["acp-sess-1".to_owned()],
                 covered_spawn_tokens: Vec::new(),
                 listed_session_ids: None,
+                lanes: Vec::new(),
             }
         }
     }

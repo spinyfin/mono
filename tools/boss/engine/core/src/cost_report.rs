@@ -353,7 +353,7 @@ const NO_MODEL_GAP_LABEL: &str = "(no model recorded)";
 /// A coordinator hour with a recorded event but no model calls, token
 /// classes, or capture gap is not a token-measurement unit.
 fn is_event_only_coordinator_record(record: &CostRunRecord) -> bool {
-    record.execution_kind == boss_protocol::COORDINATOR_USAGE_KIND
+    boss_protocol::is_coordinator_usage_kind(&record.execution_kind)
         && record.rounds.is_none()
         && !run_tokens(record).is_measured()
         && record.usage_unavailable.is_none()
@@ -671,7 +671,7 @@ pub fn build_top_cost_report(
             continue;
         }
         excluded_unmeasured_count += 1;
-        if record.execution_kind == boss_protocol::COORDINATOR_USAGE_KIND
+        if boss_protocol::is_coordinator_usage_kind(&record.execution_kind)
             && !measured_sessions.contains(record.execution_id.as_str())
         {
             // An unreadable coordinator is unknown, not absent: list its
@@ -681,7 +681,10 @@ pub fn build_top_cost_report(
                 .or_insert_with(|| {
                     CostUnmeasuredCoordinatorRow::builder()
                         .execution_id(record.execution_id.clone())
-                        .label(boss_protocol::coordinator_session_label(&record.execution_id))
+                        .label(boss_protocol::coordinator_session_label_for(
+                            &record.execution_kind,
+                            &record.execution_id,
+                        ))
                         .status(record.run_status.clone())
                         .maybe_reason(record.usage_unavailable.clone())
                         .build()

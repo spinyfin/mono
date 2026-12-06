@@ -1883,6 +1883,81 @@ fn coordinator_runs_are_included_in_totals_grouped_as_coordinator_and_omit_subag
     assert_eq!(filtered.taskless.len(), 1);
 }
 
+#[test]
+fn background_coordinator_runs_are_measured_apart_from_the_interactive_row() {
+    let mut interactive = with_model(
+        tokens(
+            run("coord_run_1", "coord_sess_a", "coordinator:a", BASE_EPOCH_S + 10),
+            500,
+            100,
+            50,
+            1_000,
+        ),
+        "claude-opus",
+    );
+    interactive.execution_kind = boss_protocol::COORDINATOR_USAGE_KIND.into();
+    let mut background = with_model(
+        tokens(
+            run(
+                "bg_coord_run_1",
+                "bg_coord_sess_b",
+                "bg_coordinator:b",
+                BASE_EPOCH_S + 20,
+            ),
+            40,
+            8,
+            0,
+            0,
+        ),
+        "claude-opus",
+    );
+    background.execution_kind = boss_protocol::BG_COORDINATOR_USAGE_KIND.into();
+    background.inbound_turns = Some(3);
+
+    let report = build(&window(), &records(vec![interactive, background], vec![]));
+    let coord_m = report
+        .coordinator_measurement
+        .as_ref()
+        .expect("interactive coordinator measurement");
+    let bg_m = report
+        .bg_coordinator_measurement
+        .as_ref()
+        .expect("background coordinator measurement");
+    assert_eq!(coord_m.runs_total, 1);
+    assert_eq!(coord_m.total_tokens, 1_650);
+    assert_eq!(bg_m.runs_total, 1);
+    assert_eq!(bg_m.total_tokens, 48);
+    assert_eq!(
+        report
+            .bg_coordinator_context
+            .as_ref()
+            .expect("background coordinator context")
+            .inbound_turns,
+        Some(3)
+    );
+    let bg_exec = report
+        .taskless
+        .iter()
+        .find(|e| e.kind == boss_protocol::BG_COORDINATOR_USAGE_KIND)
+        .expect("background coordinator session in taskless");
+    assert_eq!(bg_exec.spend_class, SpendClass::Overhead);
+    assert_eq!(
+        bg_exec.display_label.as_deref(),
+        Some("Background coordinator session b")
+    );
+    let kind_values = report
+        .dimension_values
+        .iter()
+        .find(|d| d.dimension == UsageDimension::ExecutionKind)
+        .expect("execution_kind values");
+    assert!(
+        kind_values
+            .values
+            .iter()
+            .any(|v| v.value == boss_protocol::BG_COORDINATOR_USAGE_KIND && v.label == "Background Coordinator")
+    );
+}
+
 // ── Review guide attribution ──────────────────────────────────────────────
 
 /// A review guide run: bound to a source comparison, owned by the task `owner`.

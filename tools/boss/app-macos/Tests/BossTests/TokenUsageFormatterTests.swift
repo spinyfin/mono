@@ -664,5 +664,17 @@ final class TokenUsageFormatterTests: XCTestCase {
             TokenUsageFormatter.coordinatorDayLine(day),
             "2026-11-24 · peak Unknown · compactions 2 · inbound turns 5"
         )
+        XCTAssertEqual(
+            TokenUsageFormatter.coordinatorDayLine(day, usageKind: TokenUsageTree.bgCoordinatorKind),
+            "2026-11-24 · peak Unknown · compactions 2 · questions 5"
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.inboundTurnsInspectorLabel(usageKind: TokenUsageTree.coordinatorKind),
+            "Inbound-message turns"
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.inboundTurnsInspectorLabel(usageKind: TokenUsageTree.bgCoordinatorKind),
+            "Resolved questions"
+        )
     }
 }

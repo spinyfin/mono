@@ -1408,6 +1408,10 @@ mod floor_tests {
             Box::new(|c| super::super::coordinator_usage::migrate_context_events(c).unwrap()),
         ));
         steps.push((
+            super::super::coordinator_usage::KIND_MIGRATION_ID,
+            Box::new(|c| super::super::coordinator_usage::migrate_kind(c).unwrap()),
+        ));
+        steps.push((
             review_verdicts::HELD_BACK_FINDING_IDS_MIGRATION_ID,
             Box::new(|c| review_verdicts::migrate_held_back_finding_ids(c).unwrap()),
         ));
