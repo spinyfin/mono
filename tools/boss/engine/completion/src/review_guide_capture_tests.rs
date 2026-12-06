@@ -651,7 +651,13 @@ async fn auto_run(kind: &str, via_revision: bool) -> (bool, usize) {
     };
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert!(live.is_empty(), "capture alone does not start a guide");
-    assert!(enqueue_review_guide_when_ready(&db, &default_flags(), &root, url, "head"));
+    assert!(enqueue_review_guide_when_ready(
+        &db,
+        &default_flags(),
+        &root,
+        url,
+        "head"
+    ));
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     for attempt in &live {
         let execution = db
@@ -1156,7 +1162,13 @@ async fn completion_capture_at_a_confirmed_new_head_starts_exactly_one_attempt()
         .expect("confirmed live head must persist");
     assert_eq!(capture.packet.head_sha, "new-head");
     assert_eq!(capture.trigger, "completion");
-    assert!(enqueue_review_guide_when_ready(&db, &default_flags(), &root, url, "new-head"));
+    assert!(enqueue_review_guide_when_ready(
+        &db,
+        &default_flags(),
+        &root,
+        url,
+        "new-head"
+    ));
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].comparison_id, capture.comparison_id);
@@ -1225,7 +1237,13 @@ async fn force_push_before_completion_defers_stale_rest_and_poller_starts_one_at
         .expect("poller must capture the confirmed new head");
     assert_eq!(capture.packet.head_sha, "new-head");
     assert_eq!(capture.trigger, "poller");
-    assert!(enqueue_review_guide_when_ready(&db, &default_flags(), &root, url, "new-head"));
+    assert!(enqueue_review_guide_when_ready(
+        &db,
+        &default_flags(),
+        &root,
+        url,
+        "new-head"
+    ));
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].comparison_id, capture.comparison_id);
@@ -1269,8 +1287,20 @@ async fn unchanged_head_never_starts_a_second_attempt() {
     run_completion(db.clone(), &root, url, collector).await;
     let capture = db.get_latest_pr_review_guide_source_capture(&root).unwrap().unwrap();
     assert_eq!(capture.packet.head_sha, "head");
-    assert!(enqueue_review_guide_when_ready(&db, &default_flags(), &root, url, "head"));
-    assert!(!enqueue_review_guide_when_ready(&db, &default_flags(), &root, url, "head"));
+    assert!(enqueue_review_guide_when_ready(
+        &db,
+        &default_flags(),
+        &root,
+        url,
+        "head"
+    ));
+    assert!(!enqueue_review_guide_when_ready(
+        &db,
+        &default_flags(),
+        &root,
+        url,
+        "head"
+    ));
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(attempt_count(&db, &capture.series_id), 1);
