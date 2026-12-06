@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 /// Full-size handoff plus product guidance, a table, and a session's replies.
@@ -53,9 +54,18 @@ enum CoordinatorChatPerformanceFixture {
 
 /// `--capture-reveal-state=coordinator-chat-performance` exercises the real
 /// panel in an offscreen window, without sending input to the user's desktop.
-/// Samples and per-edit layout latencies are saved beside the PNG.
+/// Samples, idle RSS, and per-edit layout latencies are saved beside the PNG.
 @MainActor
 enum BossCoordinatorChatPerformanceCapture {
+    struct MainThreadSampleCounts: Equatable {
+        var total: Int
+        var idle: Int
+        var busyPercent: Double {
+            guard total > 0 else { return 0 }
+            return (1000.0 * Double(total - idle) / Double(total)).rounded() / 10.0
+        }
+    }
+
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let model = CoordinatorChatPerformanceFixture.model()
@@ -91,7 +101,17 @@ enum BossCoordinatorChatPerformanceCapture {
                         try await Task.sleep(for: .milliseconds(10))
                     }
                 }
-                try await Task.sleep(for: .milliseconds(500))
+                // After the scroll sequence, wait one second with no input,
+                // then sample idle main-thread CPU and RSS.
+                try await Task.sleep(for: .seconds(1))
+                let rssBeforeIdle = residentBytes()
+                let idleSampling = try sample(path: path + ".idle.sample.txt", seconds: 5)
+                try await Task.sleep(for: .seconds(5))
+                try await finish(idleSampling)
+                let rssAfterIdle = residentBytes()
+                guard let idleBusy = mainThreadSample(fromFile: path + ".idle.sample.txt") else {
+                    throw NSError(domain: "CoordinatorChatPerformanceCapture", code: 3)
+                }
                 let typing = try sample(path: path + ".typing.sample.txt")
                 var latencies: [Double] = []
                 let messagesBefore = probe.messageEvaluations
@@ -107,14 +127,30 @@ enum BossCoordinatorChatPerformanceCapture {
                     try await Task.sleep(for: .milliseconds(200))
                 }
                 try await finish(typing)
-                let result: [String: Any] = [
+                var result: [String: Any] = [
                     "briefBytes": CoordinatorChatPerformanceFixture.brief.utf8.count,
                     "keystrokes": latencies.count, "latencyMilliseconds": latencies,
                     "messageEvaluationsDuringTyping": probe.messageEvaluations - messagesBefore,
                     "panelEvaluationsDuringTyping": probe.panelEvaluations - panelsBefore,
                     "draftCharacters": model.draft.count,
                     "typeAtHandoff": typeAtHandoff,
+                    "idleSeconds": 5,
+                    "idleMainThreadBusyPercent": idleBusy.busyPercent,
+                    "idleMainThreadSamples": idleBusy.total,
+                    "idleMainThreadIdleSamples": idleBusy.idle,
+                    "residentBytesBeforeIdle": rssBeforeIdle,
+                    "residentBytesAfterIdle": rssAfterIdle,
                 ]
+                if let scrollBusy = mainThreadSample(fromFile: path + ".scroll.sample.txt") {
+                    result["scrollMainThreadBusyPercent"] = scrollBusy.busyPercent
+                    result["scrollMainThreadSamples"] = scrollBusy.total
+                    result["scrollMainThreadIdleSamples"] = scrollBusy.idle
+                }
+                if let typingBusy = mainThreadSample(fromFile: path + ".typing.sample.txt") {
+                    result["typingMainThreadBusyPercent"] = typingBusy.busyPercent
+                    result["typingMainThreadSamples"] = typingBusy.total
+                    result["typingMainThreadIdleSamples"] = typingBusy.idle
+                }
                 try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
                     .write(to: URL(fileURLWithPath: path + ".json"))
                 NSApp.terminate(nil)
@@ -125,10 +161,12 @@ enum BossCoordinatorChatPerformanceCapture {
         }
     }
 
-    private static func sample(path: String) throws -> Process {
+    private static func sample(path: String, seconds: Int = 10) throws -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
-        process.arguments = [String(ProcessInfo.processInfo.processIdentifier), "10", "1", "-file", path]
+        process.arguments = [
+            String(ProcessInfo.processInfo.processIdentifier), String(seconds), "1", "-file", path,
+        ]
         try process.run()
         return process
     }
@@ -138,5 +176,71 @@ enum BossCoordinatorChatPerformanceCapture {
         guard process.terminationStatus == 0 else {
             throw NSError(domain: "CoordinatorChatPerformanceSample", code: Int(process.terminationStatus))
         }
+    }
+
+    private static func residentBytes() -> Int {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size
+        )
+        let kr = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return 0 }
+        return Int(info.resident_size)
+    }
+
+    static func mainThreadSample(fromFile path: String) -> MainThreadSampleCounts? {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        return mainThreadSample(from: text)
+    }
+
+    /// Busy samples are main-thread hits outside `__CFRunLoopServiceMachPort`.
+    static func mainThreadSample(from text: String) -> MainThreadSampleCounts? {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        var index = 0
+        while index < lines.count {
+            let line = String(lines[index])
+            if isMainThreadHeader(line), let total = leadingCount(line) {
+                var idle = 0
+                index += 1
+                while index < lines.count {
+                    let child = String(lines[index])
+                    if isThreadHeader(child) { break }
+                    if child.contains("__CFRunLoopServiceMachPort"),
+                       let count = leadingCount(child) {
+                        idle = max(idle, count)
+                    }
+                    index += 1
+                }
+                return MainThreadSampleCounts(total: total, idle: min(idle, total))
+            }
+            index += 1
+        }
+        return nil
+    }
+
+    private static let treeChars = Set(" +!|:")
+
+    private static func strippedSampleLine(_ line: String) -> String {
+        String(line.drop(while: { treeChars.contains($0) }))
+    }
+
+    private static func isThreadHeader(_ line: String) -> Bool {
+        let stripped = strippedSampleLine(line)
+        guard let first = stripped.first, first.isNumber else { return false }
+        let rest = stripped.drop(while: { $0.isNumber }).drop(while: { $0 == " " })
+        return rest.hasPrefix("Thread_")
+    }
+
+    private static func isMainThreadHeader(_ line: String) -> Bool {
+        isThreadHeader(line)
+            && (line.contains("com.apple.main-thread") || line.contains(": Main Thread"))
+    }
+
+    private static func leadingCount(_ line: String) -> Int? {
+        Int(strippedSampleLine(line).prefix(while: { $0.isNumber }))
     }
 }

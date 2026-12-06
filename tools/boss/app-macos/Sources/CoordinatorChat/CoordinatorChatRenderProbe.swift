@@ -6,6 +6,14 @@ final class CoordinatorChatRenderProbe {
     var messageEvaluations = 0
     var panelEvaluations = 0
     var scrollPhase: ScrollPhase = .idle
+    /// Count of phase callbacks that were not `.idle`. Settle helpers wait
+    /// for a non-idle observation before treating the gesture as finished.
+    var nonIdleScrollPhases = 0
+
+    func noteScrollPhase(_ phase: ScrollPhase) {
+        scrollPhase = phase
+        if phase != .idle { nonIdleScrollPhases += 1 }
+    }
 }
 
 private struct CoordinatorChatRenderProbeKey: EnvironmentKey {

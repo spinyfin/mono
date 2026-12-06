@@ -138,7 +138,7 @@ struct CoordinatorChatPanel: View {
                     }
                 }
                 .onScrollPhaseChange { _, phase, context in
-                    renderProbe?.scrollPhase = phase
+                    renderProbe?.noteScrollPhase(phase)
                     let geometry = CoordinatorChatScrollGeometry(context.geometry)
                     follow.phaseChanged(phase, geometry: geometry)
                     // Content may have grown while a gesture paused following.

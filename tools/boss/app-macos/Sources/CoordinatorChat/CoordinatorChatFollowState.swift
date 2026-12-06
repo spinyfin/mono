@@ -8,10 +8,9 @@ import SwiftUI
 final class CoordinatorChatFollowState {
     private(set) var isFollowing = true
     private(set) var isUserScrolling = false
-    // Pixel offsets and lazy height estimates are input to the intent state
-    // machine, not view state. Publishing each measurement from the panel's
-    // @State used to invalidate its entire markdown environment on every
-    // layout pass, feeding new measurements back into another render.
+    // Pixel offsets and lazy height estimates only feed the intent state
+    // machine. They are not observed, so a layout pass does not invalidate
+    // views that read isFollowing or isUserScrolling.
     @ObservationIgnored private var geometry: CoordinatorChatScrollGeometry?
 
     var shouldFollowLayout: Bool { isFollowing && !isUserScrolling }

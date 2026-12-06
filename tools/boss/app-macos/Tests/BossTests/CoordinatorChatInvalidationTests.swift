@@ -53,13 +53,73 @@ final class CoordinatorChatInvalidationTests: XCTestCase {
     private func settleScroll(_ host: NSView, probe: CoordinatorChatRenderProbe) {
         // Native wheel gestures finish asynchronously. Their final idle phase
         // legitimately changes follow intent; finish it before measuring edits.
+        // The probe starts at `.idle`, so wait for a non-idle callback first
+        // or a vacuous pass would treat "never started" as "already settled".
         settle(host)
         let deadline = Date().addingTimeInterval(2)
+        while probe.nonIdleScrollPhases == 0, Date() < deadline {
+            settle(host, delay: 0.01)
+        }
+        XCTAssertGreaterThan(probe.nonIdleScrollPhases, 0, "wheel gesture never left idle")
         while probe.scrollPhase != .idle, Date() < deadline {
             settle(host, delay: 0.01)
         }
         XCTAssertEqual(probe.scrollPhase, .idle)
+        var previousOffset: CGFloat?
+        var previousHeight: CGFloat?
+        var stableTurns = 0
+        let scroll = CoordinatorChatFollowFixture.findScroll(in: host)
+        while stableTurns < 3, Date() < deadline {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            let offset = scroll?.documentVisibleRect.minY ?? 0
+            let height = scroll?.documentView?.frame.height ?? 0
+            if let previousOffset, let previousHeight,
+               abs(previousOffset - offset) < 0.5, abs(previousHeight - height) < 0.5 {
+                stableTurns += 1
+            } else {
+                stableTurns = 0
+                previousOffset = offset
+                previousHeight = height
+            }
+        }
         host.layoutSubtreeIfNeeded()
+    }
+
+    func testMainThreadSampleCountsTreatRunLoopWaitAsIdle() throws {
+        let dump = """
+        Call graph:
+            100 Thread_1   DispatchQueue_1: com.apple.main-thread  (serial)
+              90 start
+                90 __CFRunLoopRun
+                  85 __CFRunLoopServiceMachPort
+                  5  someBusyFrame
+            12 Thread_2
+              12 worker
+                12 __CFRunLoopServiceMachPort
+        """
+        let counts = try XCTUnwrap(BossCoordinatorChatPerformanceCapture.mainThreadSample(from: dump))
+        XCTAssertEqual(counts.total, 100)
+        XCTAssertEqual(counts.idle, 85)
+        XCTAssertEqual(counts.busyPercent, 15.0)
+        XCTAssertNil(BossCoordinatorChatPerformanceCapture.mainThreadSample(from: "no graph"))
+    }
+
+    func testMainThreadSampleCountsReadSampleTreeAndMainThreadLabel() throws {
+        let dump = """
+        Call graph:
+            6466 Thread_1: Main Thread   DispatchQueue_<multiple>
+            + 6309 start
+            + ! 6300 _CFRunLoopRunSpecificWithOptions
+            + !                             : | 6074 __CFRunLoopServiceMachPort
+            + !                             : 200 __CFRunLoopRun
+            6466 Thread_2: com.apple.NSEventThread
+            + 6466 __CFRunLoopServiceMachPort
+        """
+        let counts = try XCTUnwrap(BossCoordinatorChatPerformanceCapture.mainThreadSample(from: dump))
+        XCTAssertEqual(counts.total, 6466)
+        XCTAssertEqual(counts.idle, 6074)
+        XCTAssertEqual(counts.busyPercent, 6.1)
     }
 
     private func settle(_ host: NSView, delay: TimeInterval = 0.2) {
