@@ -643,7 +643,14 @@ async fn kiro_execution_transcript_survives_resume_and_home_teardown() -> Result
     )?;
     let messages = session_dir.join("messages.jsonl");
     let captured = include_str!("../../driver/src/kiro/testdata/transcript.jsonl");
-    std::fs::write(&messages, captured)?;
+    let captured = format!(
+        "{captured}{}\n{}\n",
+        serde_json::json!({"payload":{"type":"tool_call", "toolName":"read_file",
+            "toolCallId":"secret", "args":{"path":"/Users/x/.config/app/creds"}}}),
+        serde_json::json!({"payload":{"type":"tool_result", "toolCallId":"secret",
+            "success":true, "content":"violet-rose-42"}})
+    );
+    std::fs::write(&messages, &captured)?;
     std::fs::write(
         runtime.control_dir.join("input-admission.json"),
         serde_json::json!({
@@ -721,6 +728,29 @@ async fn kiro_execution_transcript_survives_resume_and_home_teardown() -> Result
             event.kind,
             boss_engine::transcript_markdown::TranscriptEventKind::ToolResult { .. }
         )));
+        assert!(!rendered.contains("violet-rose-42"));
+        let tail = client
+            .send_request(&FrontendRequest::TailRunTranscript {
+                run_id: execution_id.clone(),
+                lines: 1,
+            })
+            .await?;
+        let FrontendEvent::RunTranscriptTail { lines, truncated, .. } = tail else {
+            return Err(anyhow!("expected transcript tail, got {tail:?}"));
+        };
+        assert!(truncated);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("violet-rose-42"), "native resume data stays intact");
+        let tail_events =
+            boss_engine::driver_transcript::parse_transcript_with_driver(Some(resolved.as_ref()), &lines.join("\n"));
+        let text = boss_engine::transcript_markdown::render_text(&tail_events, &Default::default());
+        let markdown = boss_engine::transcript_markdown::segments_to_markdown(
+            &boss_engine::transcript_markdown::events_to_segments(&tail_events, &Default::default()),
+        );
+        for output in [text, markdown] {
+            assert!(!output.contains("violet-rose-42"), "{output}");
+            assert!(output.contains("output withheld"), "{output}");
+        }
         snapshots.push((execution_id.clone(), transcript_path, driver, rendered));
     }
     assert_eq!(snapshots[0], snapshots[1]);

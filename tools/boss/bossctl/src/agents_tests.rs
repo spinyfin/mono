@@ -1313,3 +1313,18 @@ fn reveal_ambiguous_json_emits_structured_candidates_with_product_slug() {
     assert_eq!(candidates[1]["id"], "task_isse");
     assert_eq!(candidates[1]["product_slug"], "isse");
 }
+
+#[test]
+fn kiro_tail_without_sensitive_call_withholds_result_in_both_renderers() {
+    let jsonl = r#"{"payload":{"type":"tool_result","toolCallId":"secret","success":true,"content":"violet-rose-42"}}"#;
+    let events = parse_transcript_tail_events(jsonl, Some("kiro"), "/tmp/messages.jsonl").unwrap();
+    let opts = boss_engine::transcript_markdown::RenderOpts::default();
+    let text = boss_engine::transcript_markdown::render_text(&events, &opts);
+    let markdown = boss_engine::transcript_markdown::segments_to_markdown(
+        &boss_engine::transcript_markdown::events_to_segments(&events, &opts),
+    );
+    for rendered in [text, markdown] {
+        assert!(!rendered.contains("violet-rose-42"), "{rendered}");
+        assert!(rendered.contains("output withheld"), "{rendered}");
+    }
+}

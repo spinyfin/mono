@@ -123,6 +123,7 @@ fn credential_key(key: &str) -> bool {
     KEY.get_or_init(|| Regex::new(r"(?i)^(?:[a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|cookie)|pwd|authorization|aws_[a-z_]*key[a-z_]*)$").unwrap()).is_match(key)
 }
 
+/// Shared credential patterns for transcript and summarizer redaction.
 fn credential_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
@@ -366,9 +367,9 @@ fn bash_command_is_sensitive(cmd: &str) -> bool {
     false
 }
 
-/// Lazily-compiled secret patterns. Layered conservatively per Q8 of
-/// the design doc — broad patterns first (specific prefixes) then a
-/// long-hex / long-base64 catch-all that intentionally over-redacts.
+/// Summarizer-only email, hex, blob, and path patterns that intentionally
+/// over-redact. Add credential patterns to `credential_patterns` so transcript
+/// redaction also uses them.
 fn secret_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {

@@ -1705,6 +1705,16 @@ mod tests {
             buffer[0].get("tool_name").is_none(),
             "stale call correlation survived truncation"
         );
+        assert!(!serde_json::to_string(&buffer).unwrap().contains("violet-rose-42"));
+        let events = crate::transcript_markdown::parse_transcript_values(buffer);
+        let text = crate::transcript_markdown::render_text(&events, &Default::default());
+        let markdown = crate::transcript_markdown::segments_to_markdown(
+            &crate::transcript_markdown::events_to_segments(&events, &Default::default()),
+        );
+        for rendered in [text, markdown] {
+            assert!(!rendered.contains("violet-rose-42"), "{rendered}");
+            assert!(rendered.contains("output withheld"), "{rendered}");
+        }
     }
 
     #[derive(Default)]

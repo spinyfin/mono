@@ -139,24 +139,29 @@ fn isolated_normalize_still_surfaces_assistant_text() {
 
 #[test]
 fn already_canonical_rows_pass_through() {
-    let raw = json!({"type": "user", "text": "hello"});
-    assert_eq!(normalize_native_record(raw.clone()), raw);
+    for raw in [
+        json!({"type": "user", "text": "hello"}),
+        json!({"type": "assistant", "message": {"content": [{"type":"text", "text":"retained text"}]}}),
+    ] {
+        assert_eq!(normalize_native_record(raw.clone()), raw);
+    }
 }
 
 #[test]
-fn unmatched_tool_result_keeps_body_without_inventing_a_call() {
+fn unmatched_tool_result_withholds_body_without_inventing_a_call() {
     let raw = json!({
         "id": "orphan",
         "payload": {
             "type": "tool_result",
             "toolCallId": "missing",
             "success": false,
-            "content": "no matching call"
+            "content": "violet-rose-42"
         }
     });
     let out = normalize_native_record(raw);
     assert_eq!(out["type"], "tool_result");
-    assert_eq!(out["content"], "no matching call");
+    assert_eq!(out["content"], "[output withheld: tool call unavailable]");
+    assert!(!out.to_string().contains("violet-rose-42"));
     assert_eq!(out["is_error"], true);
     assert!(out.get("tool_name").is_none());
 }
@@ -462,6 +467,22 @@ async fn captured_records_survive_partial_line_replay_and_truncation_through_the
     assert!(
         tool_results(&collected).is_empty(),
         "truncation must reset correlation state; got {collected:?}"
+    );
+    // A replacement stream can begin with a result whose sensitive call was
+    // in the previous generation; no unprefixed file content may survive.
+    let sensitive_call = json!({"payload":{"type":"tool_call", "toolCallId":"secret",
+        "toolName":"read_file", "args":{"path":"/Users/x/.config/app/creds"}}});
+    session.normalize(sensitive_call);
+    let orphan = json!({"payload":{"type":"tool_result", "toolCallId":"secret",
+        "success":true, "content":"violet-rose-42"}});
+    fs::write(&fx.messages, format!("{orphan}\n")).unwrap();
+    let previous_generation = generation;
+    ingest_tail(&mut tail, &mut session, &mut collected, &mut generation).await;
+    assert_ne!(generation, previous_generation);
+    assert!(!serde_json::to_string(&collected).unwrap().contains("violet-rose-42"));
+    assert_eq!(
+        tool_results(&collected)[0]["content"],
+        "[output withheld: tool call unavailable]"
     );
 }
 

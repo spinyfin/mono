@@ -204,7 +204,12 @@ fn parse_native_payload(raw: &Value) -> NativePayload {
         match payload.get("type").and_then(Value::as_str) {
             Some("user") if payload.get("text").is_some() => return NativePayload::Canonical,
             Some("assistant" | "tool_result" | "system")
-                if payload.get("content").is_some() || payload.get("tool_name").is_some() =>
+                if payload.get("content").is_some()
+                    || payload.get("tool_name").is_some()
+                    || payload
+                        .get("message")
+                        .and_then(|message| message.get("content"))
+                        .is_some() =>
             {
                 return NativePayload::Canonical;
             }
@@ -391,10 +396,12 @@ impl KiroTranscriptSession {
                     "tool_input": call.tool_input,
                 }),
                 None => {
+                    // A tail window or reset can hide a sensitive read call.
+                    // Without its input, the result cannot be safely classified.
                     tracing::debug!(call_id, "kiro messages.jsonl: unmatched tool_result");
                     json!({
                         "type": "tool_result",
-                        "content": content,
+                        "content": "[output withheld: tool call unavailable]",
                         "is_error": is_error,
                     })
                 }
