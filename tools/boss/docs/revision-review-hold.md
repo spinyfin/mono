@@ -25,6 +25,8 @@ Both completion paths record the head the run finished at before they take the h
 
 `work_executions.pr_head_after` is written by the same completion on both paths.
 
+Publication evidence is also written before the mergeability gate can refuse delivery. A refusal preserves the observed head and names the failing gate; it does not erase the push or reopen answered finding decisions. A later completion attempt must identify its head from its own mergeability probe or direct read, or from a confirmed Stop stamp; stored publication evidence alone cannot identify the current delivery head because the worker may have pushed again. When those sources are unavailable, delivery fails with the unreadable-head diagnostic. The mergeability gate still has to pass independently.
+
 A delivery whose head cannot be read does not complete, at either boundary: a declared delivery when both of its reads fail, a Stop-boundary completion when its read fails, GitHub's mergeability answer carried no head and the Stop boundary stamped none. The run fails as a delivery the engine could not confirm: the task goes to `blocked` with `blocked_reason = worker_failed` and a `blocked_detail` that names the unreadable head, the status ledger records the basis `delivered_without_pr`, and a `run_done_audit_flagged` attention item is filed on the run. `bossctl dispatch stuck` lists the row as a worker failure with that basis. Start the revision again once the pull request can be read.
 
 ## What releases it

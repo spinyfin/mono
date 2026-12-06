@@ -87,7 +87,7 @@ impl WorkerCompletionHandler {
             return Some(head);
         }
         let budget = super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET;
-        match tokio::time::timeout(budget, self.fetch_pr_head_after(execution, pr_url)).await {
+        let fresh = match tokio::time::timeout(budget, self.fetch_pr_head_after(execution, pr_url)).await {
             Ok(Some(head)) => Some(head),
             Ok(None) => None,
             Err(_) => {
@@ -99,7 +99,10 @@ impl WorkerCompletionHandler {
                 );
                 None
             }
-        }
+        };
+        // A stored publication head may precede another push by this worker.
+        // Only this delivery's observations can identify its review hold.
+        fresh
     }
 
     /// Fail a revision's delivery whose pull-request head cannot be read,

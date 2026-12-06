@@ -69,9 +69,26 @@ impl WorkerCompletionHandler {
             conflict_stop_gate::verify_conflict_cleared(&probe, pr_url, self.conflict_unknown_backoff),
         )
         .await;
+        let observed_head = probe.head.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Preserve publication evidence even if mergeability is unavailable
+        // or still conflicting. A gate failure must name that gate, not erase
+        // the push and turn the next run into another scope decision.
+        let delivered_head = if is_no_op {
+            observed_head.clone()
+        } else {
+            self.delivered_revision_head(execution, pr_url, observed_head.clone())
+                .await
+        };
+        if !is_no_op
+            && let Some(head) = delivered_head.as_deref()
+            && let Err(err) = self.work_db.record_execution_pr_head_after(&execution.id, head)
+        {
+            tracing::error!(execution_id = %execution.id, ?err, "could not record revision delivery head");
+            return ConflictDeliveryDecision::Failed(StopOutcome::DbError);
+        }
         let reason = match result {
             Ok(ConflictClearance::Cleared) => {
-                let verified_head = probe.head.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let verified_head = observed_head;
                 let current_base = probe.base.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(attempt) = self.queue_eviction_attempt_for_revision(&execution.work_item_id)
                     && let Some(reconciliation_error) = queue_eviction_reconciliation_error(
@@ -83,7 +100,9 @@ impl WorkerCompletionHandler {
                 {
                     reconciliation_error
                 } else {
-                    return ConflictDeliveryDecision::Proceed { verified_head };
+                    return ConflictDeliveryDecision::Proceed {
+                        verified_head: delivered_head,
+                    };
                 }
             }
             Ok(ConflictClearance::Merged) => return ConflictDeliveryDecision::Merged,

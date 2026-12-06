@@ -105,8 +105,8 @@ fn map_finding_disposition(row: &Row<'_>) -> rusqlite::Result<FindingDisposition
 /// description (`parse_revision_findings`). A `scope_disposition` is accepted
 /// only for a finding whose description lists that `Required resolution`, and
 /// only when the evidence cites the PR, commit, or `file:line` named in the
-/// finding's `Resolution rationale`; it is stored as a resolution and never
-/// reaches the owner gate. Unrelated checkable evidence is refused so a real
+/// finding's `Resolution rationale`; it is stored as a resolution requiring
+/// owner confirmation. Unrelated checkable evidence is refused so a real
 /// disagreement stays on the rejection path. When the finding id is absent or
 /// the disposition is not allowed, returns `ApplyDecision::Rejected(...)`,
 /// which `submit_worker_proposal` converts into a synchronous refusal without
@@ -171,13 +171,6 @@ pub(super) fn apply_finding_disposition(
         }
     }
 
-    if super::finding_confirmation::overturned_finding_ids(tx, &task.id)?.contains(&payload.finding_id) {
-        return Ok(ApplyDecision::Rejected(format!(
-            "the repo owner overturned your rejection of finding `{}`; fix it instead of rejecting it again",
-            payload.finding_id
-        )));
-    }
-
     let root_id = chain_helpers::chain_root(tx, &task.id)?;
     let root_task = if root_id == task.id {
         None
@@ -203,6 +196,31 @@ pub(super) fn apply_finding_disposition(
             .flatten()
         });
     let review_round = root_task.as_ref().map(|t| t.review_cycle).unwrap_or(task.review_cycle);
+    let finding_snapshot = super::finding_identity::snapshot(matched)?;
+    let prior =
+        super::finding_identity::prior_decision(tx, pr_url.as_deref(), &matched.id, &finding_snapshot, &task.id)?;
+    if let Some(prior_id) = prior.as_deref() {
+        let (answer, disposition): (Option<String>, String) = tx.query_row(
+            "SELECT owner_answer, disposition FROM pr_review_finding_dispositions WHERE id = ?1",
+            [prior_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if answer.as_deref() == Some(super::finding_confirmation::ANSWER_OVERTURNED) {
+            return Ok(ApplyDecision::Rejected(format!(
+                "the repo owner overturned the disposition of finding `{}` on this PR; fix it instead of asking again",
+                payload.finding_id
+            )));
+        }
+        if disposition != payload.disposition.as_str() {
+            return Ok(ApplyDecision::Rejected(format!(
+                "finding `{}` already has an owner decision or pending question for `{disposition}`; a different disposition `{}` cannot reuse that decision",
+                payload.finding_id,
+                payload.disposition.as_str()
+            )));
+        }
+        tracing::info!(finding_id = %payload.finding_id, prior_id,
+            "reusing the earlier finding disposition, evidence and owner decision");
+    }
 
     let id = next_id("fdp");
     let now = now_string();
@@ -212,8 +230,8 @@ pub(super) fn apply_finding_disposition(
         "INSERT INTO pr_review_finding_dispositions
              (id, proposal_id, work_item_id, pr_url, review_round, finding_id,
               severity, reviewer_sources_json, disposition, evidence,
-              triggered_confirmation, owner_answer, owner_answered_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, NULL, NULL, ?11, ?11)",
+              triggered_confirmation, owner_answer, owner_answered_at, created_at, updated_at, finding_snapshot)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, NULL, NULL, ?11, ?11, ?12)",
         params![
             id,
             proposal_id,
@@ -226,10 +244,20 @@ pub(super) fn apply_finding_disposition(
             payload.disposition.as_str(),
             &payload.evidence,
             now,
+            finding_snapshot,
         ],
     )?;
 
-    if payload.disposition.is_rejection() {
+    if let Some(prior_id) = prior {
+        tx.execute(
+            "UPDATE pr_review_finding_dispositions
+             SET (disposition, evidence, triggered_confirmation, confirmation_question_id, owner_answer, owner_answered_at) =
+                 (SELECT disposition, evidence, triggered_confirmation, confirmation_question_id, owner_answer, owner_answered_at
+                  FROM pr_review_finding_dispositions WHERE id = ?2)
+             WHERE id = ?1",
+            params![id, prior_id],
+        )?;
+    } else if payload.disposition.is_rejection() {
         super::finding_confirmation::evaluate_trigger(tx, &task.id, parsed_findings.len(), &matched.severity)?;
     } else {
         tx.execute(

@@ -4,6 +4,202 @@ use crate::finding_dispositions::tests::fixture_for_review;
 use boss_pr_review::ReviewFindingResolution;
 use boss_protocol::OperatorAnswer;
 
+fn resume_execution(db: &WorkDb, task: &str) -> String {
+    let id = next_id("exec");
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [task])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+         VALUES (?1, ?2, 'revision_implementation', 'running', 'https://github.com/org/repo', ?3)",
+        params![id, task, now_string()],
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn upgrade_recovers_answers_for_legacy_duplicate_proposals_without_crossing_prs() {
+    let review = medium_findings(1);
+    let (db, task, execution, _) = fixture_for_review("upgrade-answers", &review);
+    dispose(&db, &task, &execution, "f_1", FindingDisposition::AlreadyHandled).unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE pr_review_finding_dispositions SET owner_answer = 'confirmed', owner_answered_at = '100', confirmation_question_id = 'original-question'", []).unwrap();
+    for (id, pr) in [
+        ("duplicate", "https://github.com/org/repo/pull/42"),
+        ("other_pr", "https://github.com/org/repo/pull/43"),
+    ] {
+        conn.execute("INSERT INTO pr_review_finding_dispositions (id, proposal_id, work_item_id, pr_url, review_round, finding_id, severity, disposition, evidence, triggered_confirmation, created_at, updated_at)
+            SELECT ?1, ?1, work_item_id, ?2, review_round, finding_id, severity, disposition, evidence, 1, created_at, updated_at FROM pr_review_finding_dispositions WHERE proposal_id != 'duplicate' AND proposal_id != 'other_pr'", params![id, pr]).unwrap();
+    }
+    // Reconstruct the pre-migration schema, then exercise the real migration.
+    conn.execute("INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
+        VALUES ('duplicate-question', ?1, ?2, 'duplicate-proposal', '{}', 'open', '101')", params![task, execution]).unwrap();
+    conn.execute("UPDATE pr_review_finding_dispositions SET confirmation_question_id = 'duplicate-question' WHERE id = 'duplicate'", []).unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', autostart = 0 WHERE id = ?1",
+        [&task],
+    )
+    .unwrap();
+    conn.execute_batch("DROP INDEX pr_review_finding_identity_idx; ALTER TABLE pr_review_finding_dispositions DROP COLUMN finding_snapshot;").unwrap();
+    crate::finding_identity::migrate(&conn).unwrap();
+    crate::finding_identity::migrate(&conn).unwrap();
+    let answer = |id: &str| {
+        conn.query_row(
+            "SELECT owner_answer FROM pr_review_finding_dispositions WHERE id = ?1",
+            [id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(answer("duplicate").as_deref(), Some(ANSWER_CONFIRMED));
+    assert_eq!(answer("other_pr"), None);
+    let question_status: String = conn
+        .query_row(
+            "SELECT status FROM operator_questions WHERE id = 'duplicate-question'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        question_status, "withdrawn",
+        "retire duplicate questions without fabricating an answer"
+    );
+    assert_eq!(query_task(&conn, &task).unwrap().unwrap().status, TaskStatus::Todo);
+    let identity: String = conn
+        .query_row(
+            "SELECT finding_snapshot FROM pr_review_finding_dispositions WHERE id = 'duplicate'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute("UPDATE tasks SET description = replace(description, 'Detail.', 'New evidence: different behavior') WHERE id = ?1", [&task]).unwrap();
+    crate::finding_identity::migrate(&conn).unwrap();
+    let retained: String = conn
+        .query_row(
+            "SELECT finding_snapshot FROM pr_review_finding_dispositions WHERE id = 'duplicate'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        identity, retained,
+        "an upgrade must never rebind an existing answer to changed content"
+    );
+}
+
+#[test]
+fn answered_scope_and_mixed_findings_survive_redispatch_and_repeated_proposals() {
+    // One scope finding, and the two-scope/four-rejection review shape.
+    for count in [1, 6] {
+        let mut review = medium_findings(count);
+        for finding in review.findings.iter_mut().take(if count == 1 { 1 } else { 2 }) {
+            finding.required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
+            finding.resolution_rationale = Some("Cite mono#3780 and src/lib.rs:42.".into());
+        }
+        let (db, task, execution, pr) = fixture_for_review("redispatch", &review);
+        for finding in &review.findings {
+            dispose(
+                &db,
+                &task,
+                &execution,
+                finding.id.as_deref().unwrap(),
+                if finding.required_resolution.is_some() {
+                    FindingDisposition::ScopeDisposition
+                } else {
+                    FindingDisposition::AlreadyHandled
+                },
+            )
+            .unwrap();
+        }
+        let conn = db.connect().unwrap();
+        let (owed, titles) = owed_rejections(&conn, &task).unwrap();
+        let question = build_decision_question(&owed, &titles);
+        drop(conn);
+        run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
+        db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
+            .unwrap();
+        let question_id = db.list_operator_questions(&task).unwrap()[0].question.id.clone();
+        db.answer_operator_question(
+            &question_id,
+            OperatorAnswer::MultipleChoice {
+                value: if count == 1 { CONFIRM_SCOPE } else { CONFIRM_MIXED }.into(),
+            },
+        )
+        .unwrap();
+        let resumed = resume_execution(&db, &task);
+        for finding in &review.findings {
+            dispose(
+                &db,
+                &task,
+                &resumed,
+                finding.id.as_deref().unwrap(),
+                if finding.required_resolution.is_some() {
+                    FindingDisposition::ScopeDisposition
+                } else {
+                    FindingDisposition::AlreadyHandled
+                },
+            )
+            .unwrap();
+        }
+        let rows = db.list_finding_dispositions_for_work_item(&task).unwrap();
+        assert_eq!(rows.len(), count * 2);
+        assert!(rows.iter().all(|row| row.pr_url.as_deref() == Some(&pr)
+            && row.owner_answer.as_deref() == Some(ANSWER_CONFIRMED)
+            && row.confirmation_question_id.as_deref() == Some(&question_id)));
+        let conn = db.connect().unwrap();
+        for outcome in [RunDoneOutcome::Delivered, RunDoneOutcome::NoChangesNeeded] {
+            assert_eq!(refuse_unconfirmed_finish(&conn, &resumed, outcome, None).unwrap(), None);
+        }
+        let refusal = refuse_unconfirmed_finish(&conn, &resumed, RunDoneOutcome::Blocked, Some(&question))
+            .unwrap()
+            .expect("a duplicate confirmation must be refused explicitly");
+        assert!(refusal.contains("No finding confirmation is owed"));
+        drop(conn);
+        db.record_worker_failure_with_basis(
+            &resumed,
+            "GitHub mergeability unavailable",
+            boss_protocol::WorkerFailureBasis::DeliveredWithoutPr,
+        )
+        .unwrap();
+        db.reconcile_stale_attention_signals().unwrap();
+        assert_eq!(db.list_operator_questions(&task).unwrap().len(), 1);
+
+        // A later review of unchanged content also inherits the decision.
+        let conn = db.connect().unwrap();
+        conn.execute("INSERT INTO tasks (id, product_id, kind, name, description, status, parent_task_id, created_at, updated_at)
+            SELECT 'next_revision', product_id, kind, name, description, 'active', id, created_at, updated_at FROM tasks WHERE id = ?1", [&task]).unwrap();
+        drop(conn);
+        let next = resume_execution(&db, "next_revision");
+        dispose(&db, "next_revision", &next, "f_1", FindingDisposition::ScopeDisposition).unwrap();
+        assert_eq!(
+            db.list_finding_dispositions_for_work_item("next_revision").unwrap()[0]
+                .owner_answer
+                .as_deref(),
+            Some(ANSWER_CONFIRMED)
+        );
+
+        // New evidence changes the finding identity and requires a fresh answer.
+        let conn = db.connect().unwrap();
+        conn.execute("UPDATE tasks SET description = replace(description, 'Detail.', 'New evidence: changed implementation at src/lib.rs:42.') WHERE id = 'next_revision'", []).unwrap();
+        drop(conn);
+        let changed = resume_execution(&db, "next_revision");
+        dispose(
+            &db,
+            "next_revision",
+            &changed,
+            "f_1",
+            FindingDisposition::ScopeDisposition,
+        )
+        .unwrap();
+        assert!(
+            refuse_unconfirmed_finish(&db.connect().unwrap(), &changed, RunDoneOutcome::Delivered, None)
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
 #[test]
 fn pending_scope_does_not_trigger_a_below_majority_rejection_in_either_order() {
     for scope_first in [true, false] {
@@ -210,4 +406,94 @@ fn one_bad_recovery_does_not_stop_cleanup_or_other_families() {
     );
     db.reconcile_stale_attention_signals().unwrap();
     assert_eq!(db.list_operator_questions("good_revision").unwrap().len(), 1);
+}
+
+#[test]
+fn owner_decisions_refuse_overturned_and_different_dispositions_on_retry() {
+    for missing_pr in [false, true] {
+        for overturn in [false, true] {
+            let (db, task, execution, _) = fixture_for_review("decision-refusal", &medium_findings(1));
+            if missing_pr {
+                db.connect()
+                    .unwrap()
+                    .execute("UPDATE tasks SET pr_url = NULL", [])
+                    .unwrap();
+            }
+            dispose(&db, &task, &execution, "f_1", FindingDisposition::AlreadyHandled).unwrap();
+            let conn = db.connect().unwrap();
+            let (owed, titles) = owed_rejections(&conn, &task).unwrap();
+            let question = build_decision_question(&owed, &titles);
+            drop(conn);
+            run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
+            db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
+                .unwrap();
+            let question_id = db.list_operator_questions(&task).unwrap()[0].question.id.clone();
+            db.answer_operator_question(
+                &question_id,
+                OperatorAnswer::MultipleChoice {
+                    value: if overturn {
+                        OVERTURN_REJECTIONS
+                    } else {
+                        CONFIRM_REJECTIONS
+                    }
+                    .into(),
+                },
+            )
+            .unwrap();
+            let resumed = resume_execution(&db, &task);
+            let proposed = if overturn {
+                FindingDisposition::AlreadyHandled
+            } else {
+                FindingDisposition::NotReproducible
+            };
+            let err = dispose(&db, &task, &resumed, "f_1", proposed).unwrap_err();
+            let expected = if overturn {
+                "overturned the disposition"
+            } else {
+                "different disposition `not_reproducible`"
+            };
+            assert!(err.contains(expected), "{err}");
+            assert_eq!(db.list_finding_dispositions_for_work_item(&task).unwrap().len(), 1);
+            assert!(owed_rejections(&db.connect().unwrap(), &task).unwrap().0.is_empty());
+            if !missing_pr {
+                db.connect().unwrap().execute("INSERT INTO tasks (id, product_id, kind, name, description, status, parent_task_id, created_at, updated_at)
+                    SELECT 'later_revision', product_id, kind, name, description, 'active', id, created_at, updated_at FROM tasks WHERE id = ?1", [&task]).unwrap();
+                let later = resume_execution(&db, "later_revision");
+                let err = dispose(&db, "later_revision", &later, "f_1", proposed).unwrap_err();
+                assert!(err.contains(expected), "{err}");
+                assert!(
+                    db.list_finding_dispositions_for_work_item("later_revision")
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(
+                    owed_rejections(&db.connect().unwrap(), "later_revision")
+                        .unwrap()
+                        .0
+                        .is_empty()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn upgrade_does_not_bind_an_ambiguous_legacy_finding() {
+    let (db, task, execution, _) = fixture_for_review("ambiguous-upgrade", &medium_findings(1));
+    dispose(&db, &task, &execution, "f_1", FindingDisposition::AlreadyHandled).unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET description = description || char(10) || description WHERE id = ?1",
+        [&task],
+    )
+    .unwrap();
+    conn.execute("UPDATE pr_review_finding_dispositions SET finding_snapshot = NULL", [])
+        .unwrap();
+    crate::finding_identity::migrate(&conn).unwrap();
+    let snapshot: Option<String> = conn
+        .query_row("SELECT finding_snapshot FROM pr_review_finding_dispositions", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(snapshot, None, "ambiguous content cannot identify the owner's finding");
 }

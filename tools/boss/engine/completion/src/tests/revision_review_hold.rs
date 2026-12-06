@@ -22,6 +22,61 @@ const PUSHED: &str = "pushed-head";
 /// A head someone else pushed after this revision's worker.
 const LATER: &str = "later-head";
 
+#[tokio::test]
+async fn delivery_retry_requires_a_current_head_after_another_push() {
+    for read in [Err("GitHub unavailable"), Ok(LATER)] {
+        let workspace = tempdir().unwrap();
+        let scene = scene(workspace.path());
+        scene
+            .db
+            .record_execution_pr_head_after(&scene.execution_id, PUSHED)
+            .unwrap();
+        let handler = scene.handler(read, HeadProbe(None), Arc::new(MetadataUnreadable));
+        let outcome = handler
+            .finalize_declared_run_done(&scene.execution_id, boss_protocol::RunDoneOutcome::Delivered)
+            .await;
+        if read.is_err() {
+            assert!(
+                matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { ref detail }
+                if detail.contains("head commit could not be read")),
+                "{outcome:?}"
+            );
+            assert_eq!(scene.run().status, ExecutionStatus::Failed);
+            assert_eq!(
+                scene.awaited_head(),
+                None,
+                "a prior gate's head cannot own the hold after another push"
+            );
+        } else {
+            assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+            assert_eq!(scene.run().status, ExecutionStatus::Completed);
+            assert_eq!(scene.run().pr_head_after.as_deref(), Some(LATER));
+            assert_eq!(scene.awaited_head().as_deref(), Some(LATER));
+        }
+    }
+}
+
+#[tokio::test]
+async fn refused_mergeability_keeps_the_published_head_and_names_the_failing_gate() {
+    let workspace = tempdir().unwrap();
+    let scene = scene(workspace.path());
+    let handler = scene
+        .handler(Ok(PUSHED), HeadProbe(None), Arc::new(MetadataUnreadable))
+        .with_merge_probe(Arc::new(FixedMergeabilityProbe {
+            mergeability: OpenPrMergeability::Unknown,
+        }))
+        .with_conflict_unknown_backoff(std::time::Duration::ZERO);
+    let outcome = handler
+        .finalize_declared_run_done(&scene.execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(
+        matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { ref detail } if detail.contains("mergeability remained UNKNOWN")),
+        "{outcome:?}"
+    );
+    assert_eq!(scene.run().pr_head_after.as_deref(), Some(PUSHED));
+    assert_eq!(scene.run().status, ExecutionStatus::Failed);
+}
+
 /// A mergeable open PR whose answer carries `head` as its head commit.
 struct HeadProbe(Option<&'static str>);
 
@@ -706,6 +761,12 @@ async fn a_stop_completion_proceeds_on_the_head_the_stop_boundary_stamped() {
         .db
         .set_revision_stop_contributed_head(&scene.execution_id, PUSHED)
         .unwrap();
+    assert_eq!(scene.run().status, ExecutionStatus::Running);
+    assert_eq!(
+        scene.run().pr_head_after,
+        None,
+        "a live Stop stamp is not completion evidence"
+    );
     let handler = scene.handler(Err("gh api: 502 Bad Gateway"), HeadProbe(None), AdmitAtHead::at(PUSHED));
 
     let outcome = handler

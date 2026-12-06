@@ -21,6 +21,14 @@ For such a finding the worker records `boss propose finding-disposition --findin
 
 ## The owner's decision
 
+Owner answers bind to the PR URL, finding id and a stored snapshot of the finding's contents. Repeating a proposal in another run or review round preserves the original evidence, question and answer. A changed finding (including new evidence or a changed resolution rationale) needs a new decision; unrelated commits and reviewer ordering do not invalidate an answer. Existing dispositions receive snapshots during upgrade only when their finding id parses uniquely in the stored task description, and duplicate unanswered rows inherit an already recorded answer for the same PR and finding.
+
+Legacy rows have no historical description: the upgrade uses the description present at upgrade time, which may differ from what the owner saw. Unparseable or ambiguous legacy findings keep a NULL snapshot and are excluded from automatic decision reuse and duplicate recovery.
+
+Without a PR URL, decisions are reused only within the same work item. A different proposed disposition is refused; repeated proposals with the same disposition retain the evidence the owner saw and log that reuse.
+
+Repeated proposals for the same PR and finding retain the original answer, so a restarted worker never re-raises a decided question. Submitting a confirmation question when no decision is owed is refused explicitly. A later delivery failure, such as unverifiable mergeability, does not reopen the finding decision.
+
 Every scope disposition requires a decision, regardless of severity or count: “Confirm: accept the scope disposition” or “Reject: fix the finding in this PR”. A pending scope decision does not lower the rejection thresholds below. When both kinds require confirmation, the card names scope dispositions and rejected findings separately, and its choices explicitly accept or reject both sets. Scope decisions are excluded from the rejection confirmation and overturn-rate statistics.
 
 The engine refuses completion until the required question is raised. A recovery sweep raises missing questions for the latest revision only, skips families with any live execution, and leaves historical rounds untouched. Confirm on a recovered delivered revision restores it to review without another worker run; Reject resumes it to fix the findings. Each recovery runs in its own transaction, and a failed recovery does not prevent stale-attention cleanup or recovery of other revisions.
