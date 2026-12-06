@@ -295,11 +295,14 @@ struct WorkCardStatus: Equatable, Identifiable {
             case "reviewed_with_findings":
                 hasSignal = true
                 let summary: String
+                let base = task.aiReviewBadge.flatMap { $0.label.isEmpty ? nil : $0.label } ?? "AI review: findings"
                 if let finishedRevisions {
-                    let base = task.aiReviewBadge.flatMap { $0.label.isEmpty ? nil : $0.label } ?? "AI review: findings"
                     summary = "\(base), addressed by \(finishedRevisions)"
+                } else if let revTitle = task.aiReviewBadge?.findingsRevisionTitle {
+                    let statusText = task.aiReviewBadge?.findingsRevisionStatus.map { " (\($0))" } ?? ""
+                    summary = "\(base), addressed by \(revTitle)\(statusText)"
                 } else {
-                    summary = "AI review: findings, automatic revision flow"
+                    summary = base
                 }
                 result = Self(id: .aiReview, tone: .pending, symbol: "exclamationmark.shield.fill", summary: summary)
             case "reviewing":
@@ -504,23 +507,28 @@ struct WorkCardStatus: Equatable, Identifiable {
         } else if PrMergeability.isConflicting(task.prMergeableState)
                     || blocking.map({ MergeBlockingKind.conveysConflict($0.kind) }) == true {
             result = Self(id: .merge, tone: .attention, symbol: "exclamationmark.triangle.fill", summary: "Merge: conflict needs attention")
-        } else if blocking?.kind == MergeBlockingKind.queueRejected || blocking?.kind == MergeBlockingKind.mergeBlocked {
+        } else if blocking?.kind == MergeBlockingKind.queueRejected
+                    || blocking?.kind == MergeBlockingKind.mergeBlocked
+                    || blocking?.kind == MergeBlockingKind.mergePaused {
             let rawReason = blocking?.statusLine ?? "request rejected"
             let isMergeBlocked = blocking?.kind == MergeBlockingKind.mergeBlocked
+            let isMergePaused = blocking?.kind == MergeBlockingKind.mergePaused
+            let isBossActing = isMergePaused || blocking?.isBossNextActor == true
             // Review-gate headline follows the blocking text, not merely a
             // coexisting needs_review intent: a queue error can sit next to
             // a distinct ended finding.
-            let isReviewGate = rawReason.hasPrefix("Review before merging")
-                || (isMergeBlocked && task.mergeIntent?.status == "needs_review")
-            let defaultHeadline = isMergeBlocked ? "Merge blocked" : "Merge: \(blocking?.badgeLabel ?? "request rejected")"
+            let isReviewGate = !isBossActing && (rawReason.hasPrefix("Review before merging")
+                || (isMergeBlocked && task.mergeIntent?.status == "needs_review"))
+            let defaultHeadline = blocking?.popoverTitle
+                ?? (isMergePaused ? "Merge paused" : (isMergeBlocked ? "Merge blocked" : "Merge: \(blocking?.badgeLabel ?? "request rejected")"))
             let presentation = MergeGateFindingPresentation.parse(
                 rawText: rawReason,
                 isReviewGate: isReviewGate,
                 defaultHeadline: defaultHeadline
             )
             let shortTooltip = presentation.summary.map { "\(presentation.headline) — \($0)" } ?? presentation.headline
-            result = Self(id: .merge, tone: task.mergeIntent?.isActive == true ? .progress : .attention,
-                          symbol: "nosign", summary: shortTooltip,
+            result = Self(id: .merge, tone: (isBossActing || task.mergeIntent?.isActive == true) ? .progress : .attention,
+                          symbol: isBossActing ? "clock" : "nosign", summary: shortTooltip,
                           popoverTitle: presentation.headline,
                           findingSummary: presentation.summary,
                           findingDetails: presentation.details)
@@ -579,8 +587,14 @@ struct WorkCardStatus: Equatable, Identifiable {
             ? task.mergeIntent?.popoverDetailLinesWithoutShaComparison.joined(separator: "\n")
             : task.mergeIntent?.popoverTextWithoutShaComparison
         var detailLines: [String] = unrequested ? ["Merge has not been requested yet."] : []
+        let nextStepLine = blocking?.nextStep.flatMap { step -> String? in
+            let trimmed = step.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != blockDetail else { return nil }
+            return trimmed
+        }
         detailLines.append(contentsOf: [
             queue?.disarmError,
+            nextStepLine,
             blockDetail,
             queue?.statusLabel,
             presentsQueueState ? nil : queueStateLabel,

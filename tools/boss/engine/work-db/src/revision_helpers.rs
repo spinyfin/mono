@@ -1720,7 +1720,6 @@ fn attach_task_projections_with_merge_presentation(
         );
     }
     super::board_patch::attach_conflict_deferral(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
-    crate::merge_blocking::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag(
         conn,
         &mut tasks,
@@ -1729,7 +1728,6 @@ fn attach_task_projections_with_merge_presentation(
     );
     super::auto_stop_notice::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     super::ci_failure_classifications::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
-    attach_ready_for_review_flag(&mut tasks, &mut chores);
     if let Err(err) = attach_ai_reviewing_flag(conn, &mut tasks, &mut chores) {
         tracing::warn!(
             ?err,
@@ -1753,6 +1751,8 @@ fn attach_task_projections_with_merge_presentation(
             tracing::warn!(?err, task_id = %task.id, "attach_task_derived_projections: ai_review_state failed; ignoring");
         }
     }
+    crate::merge_blocking::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
+    attach_ready_for_review_flag(&mut tasks, &mut chores);
     // review_section is classified from the projected status and queue state.
     if present_merging {
         crate::merge_conflict_merging::project(conn, &mut tasks, &mut chores);

@@ -9,10 +9,13 @@
 use std::collections::{HashMap, HashSet};
 
 use boss_protocol::{
-    MERGE_BLOCKING_KIND_CONFLICT, MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_BLOCKING_KIND_QUEUE_REJECTED,
-    MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI, MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT,
-    MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, MERGE_INTENT_ACTIVE, MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED,
-    MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MergeBlockingState, Task, TaskKind,
+    MERGE_BLOCKING_KIND_CONFLICT, MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_BLOCKING_KIND_MERGE_PAUSED,
+    MERGE_BLOCKING_KIND_QUEUE_REJECTED, MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI,
+    MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, MERGE_INTENT_ACTIVE,
+    MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_BLOCKED,
+    MERGE_INTENT_REASON_CHANGES_REQUESTED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED,
+    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MERGE_NEXT_ACTOR_BOSS, MERGE_NEXT_ACTOR_HUMAN, MergeBlockingState,
+    Task, TaskKind, TaskStatus,
 };
 use rusqlite::{Connection, params_from_iter};
 
@@ -194,16 +197,27 @@ pub(crate) struct TrunkIntentSummary {
     pub last_trunk_state: Option<String>,
 }
 
+/// Active (queued or running) revision summary for a chain root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveRevisionSummary {
+    pub title: String,
+    pub status: String,
+}
+
 /// Per-task signals loaded from side tables in batch.
 #[derive(Debug, Default, bon::Builder)]
 #[builder(on(String, into))]
 pub(crate) struct MergeBlockingSignals {
     pub trunk_intent: Option<TrunkIntentSummary>,
+    #[builder(default)]
     pub has_active_conflict_resolution: bool,
     pub stopped_conflict_reason: Option<String>,
+    #[builder(default)]
     pub has_github_ci_eviction: bool,
+    #[builder(default)]
     pub has_github_conflict_eviction: bool,
     pub pr_head_sha: Option<String>,
+    pub active_revision: Option<ActiveRevisionSummary>,
 }
 
 /// Attach `merge_blocking_state` to every non-revision, non-terminal PR-bearing
@@ -220,13 +234,15 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
         return;
     }
 
-    let signals = match load_signals(conn, &candidates) {
+    let mut signals = match load_signals(conn, &candidates) {
         Ok(signals) => signals,
         Err(err) => {
             tracing::warn!(?err, "{caller}: failed to attach merge_blocking_state; ignoring");
             return;
         }
     };
+
+    attach_active_revisions(tasks, &mut signals);
 
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         if task.kind == TaskKind::Revision || task.status.is_terminal() || task.pr_url.is_none() {
@@ -236,6 +252,49 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
         let sig = signals.get(&task.id);
         task.merge_blocking_state = resolve(task, sig);
         apply_stale_head_on_intent(task, sig);
+    }
+}
+
+fn attach_active_revisions(tasks: &[Task], signals: &mut HashMap<String, MergeBlockingSignals>) {
+    let mut parent_lookup: HashMap<&str, (&TaskKind, Option<&str>)> = HashMap::new();
+    for t in tasks {
+        parent_lookup.insert(t.id.as_str(), (&t.kind, t.parent_task_id.as_deref()));
+    }
+    let walk_to_root = |start: &str| -> Option<String> {
+        let mut cur = start;
+        for _ in 0..20 {
+            let (kind, parent_id) = parent_lookup.get(cur)?;
+            if **kind != TaskKind::Revision {
+                return Some(cur.to_owned());
+            }
+            cur = (*parent_id)?;
+        }
+        None
+    };
+
+    for rev in tasks {
+        if rev.kind != TaskKind::Revision || !rev.status.can_still_change_pr() || rev.status == TaskStatus::Blocked {
+            continue;
+        }
+        let Some(root_id) = walk_to_root(&rev.id) else {
+            continue;
+        };
+        let status_label = match rev.status {
+            TaskStatus::Todo => "queued",
+            TaskStatus::Active => "running",
+            _ => "pending",
+        };
+        let entry = signals.entry(root_id).or_default();
+        let replace = entry
+            .active_revision
+            .as_ref()
+            .is_none_or(|existing| existing.status == "queued" && status_label == "running");
+        if replace {
+            entry.active_revision = Some(ActiveRevisionSummary {
+                title: rev.name.clone(),
+                status: status_label.to_owned(),
+            });
+        }
     }
 }
 
@@ -520,6 +579,7 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
                     return Some(queue_rejected(
                         "Merge queue submission failed",
                         "Submitting this pull request to the merge queue failed.",
+                        "Your action: check the merge queue submission failure and merge again.",
                     ));
                 }
                 _ => {}
@@ -528,11 +588,13 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
             return Some(queue_rejected(
                 "Merge queue rejected: pull request targets the wrong branch",
                 "The merge queue rejected this pull request because its base branch does not match the queue target.",
+                "Your action: retarget the pull request to the queue's base branch, then merge again.",
             ));
         } else if trunk.status == "exhausted" {
             return Some(queue_rejected(
                 "Merge queue rejected; automatic retries exhausted",
                 "The merge queue rejected this pull request and automatic retries are exhausted.",
+                "Your action: check why the merge queue rejected this pull request, then merge again.",
             ));
         }
     }
@@ -563,6 +625,10 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     // covers the current head, stop gating/alarming on the stale head.
     // Otherwise, when the head moved without a covering check yet, say which
     // older head the warning applies to.
+    // When Boss is actively working on the next step (e.g. a findings
+    // revision or re-review is queued/running), project `merge_paused` with
+    // `next_actor = "boss"`; otherwise project `merge_blocked` with
+    // `next_actor = "human"`.
     if let Some(intent) = task.merge_intent.as_ref()
         && matches!(
             intent.status.as_str(),
@@ -591,27 +657,15 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
         let suppress_stale_intent =
             matches!((decided_head, current_head), (Some(d), Some(c)) if !same_head_sha(d, c)) && older_head.is_none();
         if !suppress_stale_intent {
-            let base_detail = if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE) {
-                intent
-                    .detail
-                    .clone()
-                    .unwrap_or_else(|| "Removed from the merge queue".to_owned())
-            } else {
-                intent
-                    .detail
-                    .clone()
-                    .unwrap_or_else(|| "Merge request needs attention".to_owned())
-            };
-            let detail = match older_head {
-                Some((decided, current)) => annotate_older_head_detail(&base_detail, decided, current),
-                None => base_detail,
-            };
-            return Some(MergeBlockingState {
-                kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
-                badge_label: "Merge blocked".to_owned(),
-                status_line: detail.clone(),
-                tooltip: detail,
-            });
+            let mut state = resolve_ended_merge_intent(task, intent, signals.and_then(|s| s.active_revision.as_ref()));
+            if let Some((decided, current)) = older_head {
+                state.status_line = annotate_older_head_detail(&state.status_line, decided, current);
+                state.tooltip = match state.next_step.as_deref() {
+                    Some(next_step) => format!("{}\n{next_step}", state.status_line),
+                    None => state.status_line.clone(),
+                };
+            }
+            return Some(state);
         }
     }
 
@@ -629,6 +683,167 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     None
 }
 
+fn resolve_ended_merge_intent(
+    task: &Task,
+    intent: &boss_protocol::MergeIntent,
+    active_rev: Option<&ActiveRevisionSummary>,
+) -> MergeBlockingState {
+    if intent.status != MERGE_INTENT_NEEDS_REVIEW {
+        let has_active_revision = task.has_in_progress_revision && !task.in_revision_blocked_only;
+        let is_findings_revision = has_active_revision
+            && (task.ai_review_state.as_deref() == Some("reviewed_with_findings")
+                || task
+                    .ai_review_badge
+                    .as_ref()
+                    .and_then(|b| b.findings_revision_title.as_ref())
+                    .is_some());
+        let is_rereview_pending = task.ai_reviewing
+            || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"))
+            || task.review_blocked_category.as_deref() == Some("review_readmission_pending");
+
+        if is_findings_revision {
+            let badge = task.ai_review_badge.as_ref();
+            let rev_title = badge
+                .and_then(|b| b.findings_revision_title.as_deref())
+                .or_else(|| active_rev.map(|r| r.title.as_str()))
+                .unwrap_or("the findings revision");
+            let rev_status = badge
+                .and_then(|b| b.findings_revision_status.as_deref())
+                .or_else(|| active_rev.map(|r| r.status.as_str()))
+                .unwrap_or("running");
+            let findings_phrase = match badge.and_then(|b| b.finding_count) {
+                Some(1) => "1 finding".to_owned(),
+                Some(n) => format!("{n} findings"),
+                None => "review findings".to_owned(),
+            };
+            let status_line =
+                "Merge request paused: the automatic review asked for changes after the merge was requested."
+                    .to_owned();
+            let next_step = format!(
+                "Nothing for you to do yet: {rev_title} is fixing {findings_phrase} ({rev_status}); it will be re-reviewed, then request the merge again."
+            );
+            return MergeBlockingState {
+                kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned(),
+                badge_label: "Merge paused".to_owned(),
+                tooltip: format!("{status_line}\n{next_step}"),
+                status_line,
+                next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
+                next_step: Some(next_step),
+                popover_title: Some("Merge paused: fixing review findings".to_owned()),
+            };
+        }
+
+        if is_rereview_pending && !has_active_revision {
+            let state_word = if task.ai_reviewing || task.ai_review_state.as_deref() == Some("reviewing") {
+                "running"
+            } else {
+                "queued"
+            };
+            let status_line = "Merge request paused: waiting for AI re-review on the updated pull request.".to_owned();
+            let next_step = format!(
+                "Nothing for you to do yet: AI review is {state_word}; wait for it to finish, then request the merge again."
+            );
+            return MergeBlockingState {
+                kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned(),
+                badge_label: "Merge paused".to_owned(),
+                tooltip: format!("{status_line}\n{next_step}"),
+                status_line,
+                next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
+                next_step: Some(next_step),
+                popover_title: Some("Merge paused: re-review pending".to_owned()),
+            };
+        }
+
+        if has_active_revision {
+            let rev_title = active_rev.map(|r| r.title.as_str()).unwrap_or("A revision");
+            let rev_status = active_rev.map(|r| r.status.as_str()).unwrap_or("running");
+            let status_line = "Merge request paused: a revision started after the merge was requested.".to_owned();
+            let next_step = format!(
+                "Nothing for you to do yet: {rev_title} is {rev_status}; it will be re-reviewed, then request the merge again."
+            );
+            return MergeBlockingState {
+                kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned(),
+                badge_label: "Merge paused".to_owned(),
+                tooltip: format!("{status_line}\n{next_step}"),
+                status_line,
+                next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
+                next_step: Some(next_step),
+                popover_title: Some("Merge paused: revision in progress".to_owned()),
+            };
+        }
+    }
+
+    let (popover_title, status_line, next_step) = if intent.status == MERGE_INTENT_NEEDS_REVIEW {
+        (
+            "Merge blocked: review needed",
+            intent
+                .detail
+                .clone()
+                .unwrap_or_else(|| "Review before merging".to_owned()),
+            "Your action: review the changes above, then merge again.".to_owned(),
+        )
+    } else {
+        match intent.reason.as_deref() {
+            Some(MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE) => (
+                "Merge blocked",
+                intent
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "Removed from the merge queue.".to_owned()),
+                "Your action: check why it was removed from the merge queue, then merge again.".to_owned(),
+            ),
+            Some(MERGE_INTENT_REASON_PARKED) => (
+                "Merge blocked",
+                "Merge request ended: this item was parked.".to_owned(),
+                "Your action: unpark this item and merge again when it is ready.".to_owned(),
+            ),
+            Some(MERGE_INTENT_REASON_CHANGES_REQUESTED) => (
+                "Merge blocked",
+                "Merge request ended: a reviewer requested changes.".to_owned(),
+                "Your action: address the requested changes, then merge again.".to_owned(),
+            ),
+            Some(MERGE_INTENT_REASON_BLOCKED) => (
+                "Merge blocked",
+                "Merge request ended: this item became blocked on something an automatic fix does not handle."
+                    .to_owned(),
+                "Your action: unblock this item, then merge again.".to_owned(),
+            ),
+            Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION) => {
+                let summary = if task.ai_review_state.as_deref() == Some("reviewed_with_findings")
+                    || intent.detail.as_deref().is_some_and(|d| d.contains("automatic review"))
+                {
+                    "Merge request ended: the automatic review asked for changes after the merge was requested."
+                } else {
+                    "Merge request ended: a revision ran after the merge was requested."
+                };
+                (
+                    "Merge blocked",
+                    summary.to_owned(),
+                    "Your action: review the result, then merge again.".to_owned(),
+                )
+            }
+            _ => (
+                "Merge blocked",
+                intent
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "Merge request needs attention.".to_owned()),
+                "Your action: review the pull request and merge again.".to_owned(),
+            ),
+        }
+    };
+
+    MergeBlockingState {
+        kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
+        badge_label: "Merge blocked".to_owned(),
+        tooltip: format!("{status_line}\n{next_step}"),
+        status_line,
+        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_step: Some(next_step),
+        popover_title: Some(popover_title.to_owned()),
+    }
+}
+
 fn stopped_conflict(task: &Task) -> MergeBlockingState {
     let tooltip = task
         .blocked_detail
@@ -644,6 +859,9 @@ fn stopped_conflict(task: &Task) -> MergeBlockingState {
         badge_label: "Conflict — needs a human".to_owned(),
         status_line: "Automatic conflict resolution stopped — needs a human".to_owned(),
         tooltip,
+        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_step: Some("Your action: resolve the merge conflict manually, then merge again.".to_owned()),
+        popover_title: None,
     }
 }
 
@@ -731,6 +949,9 @@ fn resolving_conflict() -> MergeBlockingState {
         badge_label: "Resolving conflict".to_owned(),
         status_line: "Resolving merge conflict".to_owned(),
         tooltip: "Boss is resolving a merge conflict on this pull request.".to_owned(),
+        next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
+        next_step: Some("Nothing for you to do yet: Boss is resolving the merge conflict.".to_owned()),
+        popover_title: None,
     }
 }
 
@@ -740,6 +961,9 @@ fn conflict() -> MergeBlockingState {
         badge_label: "Conflict".to_owned(),
         status_line: "Pull request has merge conflicts".to_owned(),
         tooltip: "This pull request has merge conflicts with its base branch.".to_owned(),
+        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_step: Some("Your action: resolve the merge conflict, then merge again.".to_owned()),
+        popover_title: None,
     }
 }
 
@@ -751,15 +975,21 @@ fn deferred_conflict() -> MergeBlockingState {
         tooltip:
             "This pull request has merge conflicts with its base branch. Resolution waits until someone asks to merge."
                 .to_owned(),
+        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_step: Some("Your action: request a merge when you are ready for Boss to resolve conflicts.".to_owned()),
+        popover_title: None,
     }
 }
 
-fn queue_rejected(status_line: &str, tooltip: &str) -> MergeBlockingState {
+fn queue_rejected(status_line: &str, tooltip: &str, next_step: &str) -> MergeBlockingState {
     MergeBlockingState {
         kind: MERGE_BLOCKING_KIND_QUEUE_REJECTED.to_owned(),
         badge_label: "Queue rejected".to_owned(),
         status_line: status_line.to_owned(),
         tooltip: tooltip.to_owned(),
+        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_step: Some(next_step.to_owned()),
+        popover_title: None,
     }
 }
 
@@ -769,6 +999,9 @@ fn queue_rejected_conflict() -> MergeBlockingState {
         badge_label: "Queue rejected: conflict".to_owned(),
         status_line: "Merge queue rejected due to a merge conflict".to_owned(),
         tooltip: "The merge queue rejected this pull request because of a merge conflict.".to_owned(),
+        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_step: Some("Your action: resolve the merge conflict, then merge again.".to_owned()),
+        popover_title: None,
     }
 }
 
@@ -778,6 +1011,9 @@ fn queue_rejected_ci() -> MergeBlockingState {
         badge_label: "Queue rejected: CI".to_owned(),
         status_line: "Merge queue rejected due to failing checks".to_owned(),
         tooltip: "The merge queue evicted this pull request because required checks failed.".to_owned(),
+        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_step: Some("Your action: fix the failing checks and merge again.".to_owned()),
+        popover_title: None,
     }
 }
 
@@ -1753,5 +1989,120 @@ mod tests {
             same_head_blocking.status_line, "Review before merging: The AFTER patch dropped tests.",
             "missing decided head is not rewritten as an older-head warning"
         );
+    }
+
+    #[test]
+    fn ended_merge_intent_with_running_findings_revision_projects_merge_paused() {
+        let mut t = base_task();
+        t.merge_intent = Some(ended_intent(
+            MERGE_INTENT_INVALIDATED,
+            Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
+            Some(
+                "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again.",
+            ),
+        ));
+        t.has_in_progress_revision = true;
+        t.ai_review_state = Some("reviewed_with_findings".to_owned());
+        t.ai_review_badge = Some(boss_protocol::AiReviewBadge {
+            label: "AI review: 4 findings".to_owned(),
+            system_image: "exclamationmark.circle.fill".to_owned(),
+            tooltip: String::new(),
+            findings_markdown: None,
+            finding_count: Some(4),
+            findings_revision_title: Some("Fix review findings".to_owned()),
+            findings_revision_status: Some("running".to_owned()),
+        });
+
+        let state = resolve(&t, None).expect("merge_paused state");
+        assert_eq!(state.kind, MERGE_BLOCKING_KIND_MERGE_PAUSED);
+        assert!(!state.blocks_review_progress());
+        assert_eq!(state.badge_label, "Merge paused");
+        assert_eq!(state.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_BOSS));
+        assert_eq!(
+            state.popover_title.as_deref(),
+            Some("Merge paused: fixing review findings")
+        );
+        assert_eq!(
+            state.next_step.as_deref(),
+            Some(
+                "Nothing for you to do yet: Fix review findings is fixing 4 findings (running); it will be re-reviewed, then request the merge again."
+            )
+        );
+        assert!(!state.status_line.contains("Review the result, then merge again."));
+    }
+
+    #[test]
+    fn ended_merge_intent_with_rereview_pending_projects_merge_paused() {
+        let mut t = base_task();
+        t.merge_intent = Some(ended_intent(
+            MERGE_INTENT_INVALIDATED,
+            Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
+            Some(
+                "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again.",
+            ),
+        ));
+        t.ai_reviewing = true;
+        t.ai_review_state = Some("reviewing".to_owned());
+
+        let state = resolve(&t, None).expect("merge_paused state");
+        assert_eq!(state.kind, MERGE_BLOCKING_KIND_MERGE_PAUSED);
+        assert_eq!(state.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_BOSS));
+        assert_eq!(state.popover_title.as_deref(), Some("Merge paused: re-review pending"));
+        assert_eq!(
+            state.next_step.as_deref(),
+            Some(
+                "Nothing for you to do yet: AI review is running; wait for it to finish, then request the merge again."
+            )
+        );
+    }
+
+    #[test]
+    fn ended_merge_intent_human_reasons_state_your_action() {
+        let mut t = base_task();
+        t.merge_intent = Some(ended_intent(
+            MERGE_INTENT_INVALIDATED,
+            Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
+            Some(
+                "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again.",
+            ),
+        ));
+        // Revision is blocked on human -> human acts next.
+        t.has_in_progress_revision = true;
+        t.in_revision_blocked_only = true;
+        let state = resolve(&t, None).expect("merge_blocked state");
+        assert_eq!(state.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+        assert_eq!(state.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+        assert_eq!(
+            state.next_step.as_deref(),
+            Some("Your action: review the result, then merge again.")
+        );
+
+        // Parked -> human acts next.
+        t.has_in_progress_revision = false;
+        t.in_revision_blocked_only = false;
+        t.merge_intent = Some(ended_intent(
+            MERGE_INTENT_INVALIDATED,
+            Some(MERGE_INTENT_REASON_PARKED),
+            None,
+        ));
+        let parked = resolve(&t, None).unwrap();
+        assert_eq!(parked.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+        assert_eq!(parked.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+        assert!(parked.next_step.as_deref().unwrap().starts_with("Your action: "));
+
+        // Needs review -> human acts next.
+        t.merge_intent = Some(ended_intent(
+            MERGE_INTENT_NEEDS_REVIEW,
+            None,
+            Some("Review before merging: check diff"),
+        ));
+        let needs_review = resolve(&t, None).unwrap();
+        assert_eq!(needs_review.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+        assert_eq!(needs_review.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+        assert_eq!(
+            needs_review.popover_title.as_deref(),
+            Some("Merge blocked: review needed")
+        );
+        assert!(needs_review.next_step.as_deref().unwrap().starts_with("Your action: "));
     }
 }

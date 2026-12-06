@@ -408,6 +408,17 @@ impl ReviewBadgeHistory {
     }
 }
 
+fn live_revision_status_label(status: &str) -> &'static str {
+    match status {
+        "todo" => "queued",
+        "active" => "running",
+        "in_review" => "in review",
+        "done" => "done",
+        "blocked" => "blocked",
+        _ => "pending",
+    }
+}
+
 fn badge_presentation(
     state: &str,
     stage: Option<&str>,
@@ -481,11 +492,23 @@ fn badge_presentation(
             "The current PR head has no completed AI review, or its head is not yet known.".into(),
         ),
     };
+    let finding_count = if state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS {
+        findings.and_then(|n| u32::try_from(n).ok())
+    } else {
+        None
+    };
+    let (findings_revision_title, findings_revision_status) = history
+        .and_then(|h| h.revision.as_ref())
+        .map(|(name, status, _)| (Some(name.clone()), Some(live_revision_status_label(status).to_owned())))
+        .unwrap_or((None, None));
     let mut badge = AiReviewBadge {
         label,
         system_image: icon.into(),
         tooltip: explanation.clone(),
         findings_markdown: None,
+        finding_count,
+        findings_revision_title,
+        findings_revision_status,
     };
     let Some(history) = history else { return badge };
     let short = |sha: &str| sha.chars().take(7).collect::<String>();

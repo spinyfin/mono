@@ -756,10 +756,21 @@ async fn needs_review_uses_all_authored_changes_despite_model_file_selection() {
         after: source::parse_diff(&after, "repaired").unwrap(),
     };
     for selection in ["src/unchanged.rs", "Cargo.lock", "src/first.rs"] {
-        let model = reviewer("needs_review", "Behavior changed", &[selection]);
+        let model = reviewer_with_differences(
+            "needs_review",
+            "Behavior changed",
+            vec![Difference {
+                kind: DifferenceKind::BehaviorChange,
+                detail: "Changed approved behavior.".into(),
+            }],
+            "Authored files differ from the approved patch.",
+            &[selection],
+        );
         assert_eq!(
             assess_comparison(&comparison, &model).await.unwrap(),
-            Decision::NeedsReview("Behavior changed (src/first.rs, src/second.rs)".into())
+            Decision::NeedsReview(
+                "Behavior changed\n\nDifferences:\n- Behavior change: Changed approved behavior.\n\nPrimary concern:\nAuthored files differ from the approved patch.\n\nFiles:\n- `src/first.rs`\n- `src/second.rs`".into()
+            )
         );
     }
 }

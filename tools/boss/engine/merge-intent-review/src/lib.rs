@@ -392,17 +392,15 @@ fn parse_decision(reply: &Reply, comparison: &RangeDiff) -> Result<Decision, Str
     {
         return Err("Repair review needs_review must name a difference or primary concern.".into());
     }
-    let detail = format_explanation(reply);
+    let changed_files = authored_file_changes(comparison);
+    let detail = format_explanation(reply, &changed_files);
     Ok(match reply.decision {
         Verdict::Equivalent => Decision::Equivalent(detail),
-        Verdict::NeedsReview => Decision::NeedsReview(with_changed_files(
-            summary.to_owned(),
-            &authored_file_changes(comparison),
-        )),
+        Verdict::NeedsReview => Decision::NeedsReview(detail),
     })
 }
 
-fn format_explanation(reply: &Reply) -> String {
+fn format_explanation(reply: &Reply, authored_files: &[String]) -> String {
     let verdict = reply.verdict.trim();
     match reply.decision {
         Verdict::Equivalent => format!("{verdict} ({})", reply.files.join(", ")),
@@ -421,10 +419,15 @@ fn format_explanation(reply: &Reply) -> String {
                 lines.push("Primary concern:".into());
                 lines.push(concern.to_owned());
             }
-            if !reply.files.is_empty() {
+            let files: &[String] = if authored_files.is_empty() {
+                &reply.files
+            } else {
+                authored_files
+            };
+            if !files.is_empty() {
                 lines.push(String::new());
                 lines.push("Files:".into());
-                for path in &reply.files {
+                for path in files {
                     lines.push(format!("- `{path}`"));
                 }
             }

@@ -2008,4 +2008,77 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertTrue(sentenceCapped.hasSuffix("…"))
         XCTAssertLessThanOrEqual(sentenceCapped.count, cap)
     }
+    func testMergePausedByFindingsRevisionUsesInProgressAccentAndNextActorCopy() {
+        var paused = task()
+        paused.mergeIntent = .init(
+            status: "invalidated",
+            reason: "non_remediation_revision",
+            detail: "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again."
+        )
+        paused.hasInProgressRevision = true
+        paused.aiReviewState = "reviewed_with_findings"
+        paused.aiReviewBadge = AIReviewBadgePresentation(
+            label: "AI review: 4 findings",
+            systemImage: "exclamationmark.circle.fill",
+            tooltip: "AI review found issues on the current PR head.",
+            findingCount: 4,
+            findingsRevisionTitle: "Fix review findings",
+            findingsRevisionStatus: "running"
+        )
+        paused.mergeBlockingState = .init(
+            kind: MergeBlockingKind.mergePaused,
+            badgeLabel: "Merge paused",
+            statusLine: "Merge request paused: the automatic review asked for changes after the merge was requested.",
+            tooltip: "Merge request paused: the automatic review asked for changes after the merge was requested.\nNothing for you to do yet: Fix review findings is fixing 4 findings (running); it will be re-reviewed, then request the merge again.",
+            nextActor: "boss",
+            nextStep: "Nothing for you to do yet: Fix review findings is fixing 4 findings (running); it will be re-reviewed, then request the merge again.",
+            popoverTitle: "Merge paused: fixing review findings"
+        )
+
+        let context = WorkCardSnapshotContext(column: .review, showsConflictClearedBadge: true)
+        let merge = status(paused, .merge, context: context)
+        XCTAssertEqual(merge.tone, .progress)
+        XCTAssertEqual(merge.symbol, "clock")
+        XCTAssertEqual(merge.popoverTitle, "Merge paused: fixing review findings")
+        XCTAssertEqual(
+            merge.findingSummary,
+            "Merge request paused: the automatic review asked for changes after the merge was requested."
+        )
+        XCTAssertTrue(merge.findingDetails.isEmpty)
+        XCTAssertEqual(
+            merge.detail,
+            "Nothing for you to do yet: Fix review findings is fixing 4 findings (running); it will be re-reviewed, then request the merge again.\nConflict cleared automatically.\nAI review: 4 findings, addressed by Fix review findings (running)"
+        )
+        XCTAssertFalse(merge.detail.contains("automatic revision flow"))
+        XCTAssertFalse(merge.detail.contains("Review the result, then merge again."))
+        assertNoBodyLineRepeatsTitle(merge)
+    }
+
+    func testMergeBlockedHumanActorKeepsRedGlyphAndYourActionLine() {
+        var blocked = task()
+        blocked.mergeIntent = .init(
+            status: "invalidated",
+            reason: "parked",
+            detail: "Merge request ended: this item was parked. Merge again when it is ready."
+        )
+        blocked.aiReviewState = "reviewed_all_clear"
+        blocked.mergeBlockingState = .init(
+            kind: MergeBlockingKind.mergeBlocked,
+            badgeLabel: "Merge blocked",
+            statusLine: "Merge request ended: this item was parked.",
+            tooltip: "Merge request ended: this item was parked.\nYour action: unpark this item and merge again when it is ready.",
+            nextActor: "human",
+            nextStep: "Your action: unpark this item and merge again when it is ready.",
+            popoverTitle: "Merge blocked"
+        )
+
+        let merge = status(blocked, .merge)
+        XCTAssertEqual(merge.tone, .attention)
+        XCTAssertEqual(merge.symbol, "nosign")
+        XCTAssertEqual(merge.popoverTitle, "Merge blocked")
+        XCTAssertEqual(merge.findingSummary, "Merge request ended: this item was parked.")
+        XCTAssertTrue(merge.detail.hasPrefix("Your action: unpark this item and merge again when it is ready."))
+        assertNoBodyLineRepeatsTitle(merge)
+    }
+
 }

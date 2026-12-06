@@ -386,6 +386,9 @@ mod tests {
             badge_label: "Merge blocked".to_owned(),
             status_line: "Review the change, then merge again.".to_owned(),
             tooltip: "Review the change, then merge again.".to_owned(),
+            next_actor: None,
+            next_step: None,
+            popover_title: None,
         });
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
     }
@@ -397,6 +400,9 @@ mod tests {
             badge_label: "Queue rejected: conflict".to_owned(),
             status_line: "Merge queue rejected due to a merge conflict".to_owned(),
             tooltip: "The merge queue rejected this pull request because of a merge conflict.".to_owned(),
+            next_actor: None,
+            next_step: None,
+            popover_title: None,
         }
     }
 
@@ -444,6 +450,9 @@ mod tests {
             badge_label: "Merge blocked".to_owned(),
             status_line: "Merge again when ready: the PR was removed from the merge queue (manual_removal).".to_owned(),
             tooltip: "Merge again when ready: the PR was removed from the merge queue (manual_removal).".to_owned(),
+            next_actor: None,
+            next_step: None,
+            popover_title: None,
         });
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
         assert!(t.ready_for_review);
@@ -461,6 +470,9 @@ mod tests {
             badge_label: "Conflict".to_owned(),
             status_line: "Pull request has merge conflicts; resolution waits for a merge request".to_owned(),
             tooltip: "This pull request has merge conflicts. Resolution waits until someone asks to merge.".to_owned(),
+            next_actor: None,
+            next_step: None,
+            popover_title: None,
         });
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
     }

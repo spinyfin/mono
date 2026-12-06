@@ -989,6 +989,7 @@ enum MergeBlockingKind {
     static let queueRejectedCi = "queue_rejected_ci"
     static let queueRejected = "queue_rejected"
     static let mergeBlocked = "merge_blocked"
+    static let mergePaused = "merge_paused"
 
     static func conveysConflict(_ kind: String) -> Bool {
         kind == resolvingConflict || kind == conflict || kind == queueRejectedConflict
@@ -1001,6 +1002,11 @@ struct WorkMergeBlockingState: Hashable {
     var badgeLabel: String
     var statusLine: String
     var tooltip: String
+    var nextActor: String? = nil
+    var nextStep: String? = nil
+    var popoverTitle: String? = nil
+
+    var isBossNextActor: Bool { nextActor == "boss" }
 
     static func parse(_ payload: Any?) -> WorkMergeBlockingState? {
         guard let object = payload as? [String: Any],
@@ -1015,7 +1021,10 @@ struct WorkMergeBlockingState: Hashable {
             kind: kind,
             badgeLabel: badgeLabel,
             statusLine: statusLine,
-            tooltip: tooltip
+            tooltip: tooltip,
+            nextActor: object["next_actor"] as? String,
+            nextStep: object["next_step"] as? String,
+            popoverTitle: object["popover_title"] as? String
         )
     }
 }

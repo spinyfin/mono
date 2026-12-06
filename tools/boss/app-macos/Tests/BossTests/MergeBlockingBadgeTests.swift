@@ -68,6 +68,7 @@ final class MergeBlockingBadgeTests: XCTestCase {
             (MergeBlockingKind.queueRejectedCi, "Queue rejected: CI", false, "exclamationmark.triangle.fill", .red),
             (MergeBlockingKind.queueRejected, "Queue rejected", false, "exclamationmark.triangle.fill", .red),
             (MergeBlockingKind.mergeBlocked, "Merge blocked", false, "exclamationmark.triangle.fill", .red),
+            (MergeBlockingKind.mergePaused, "Merge paused", false, "clock", .accentColor),
         ]
 
         for entry in cases {
