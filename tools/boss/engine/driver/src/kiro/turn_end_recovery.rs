@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::{home, native_records, pending_input, progress::KiroBinding};
+use super::{approval_watch, home, native_records, pending_input, progress::KiroBinding};
 use crate::{BoundaryControl, InterruptGesture, InterruptPlan, TurnEndEvidence};
 use anyhow::ensure;
 
@@ -92,13 +92,17 @@ impl BoundaryControl for KiroControl {
     }
 
     fn check_health(&self) -> anyhow::Result<()> {
+        let control = home::control_dir_for_run(&self.0)?;
+        if let Some(failure) = approval_watch::load_recorded_failure(&control, &self.0)? {
+            return Err(failure.into());
+        }
         let turns = native_records::read(&self.0, |records, _| {
             records
                 .approvals
                 .check(boss_engine_utils::epoch_time::now_epoch_ms() as i64)?;
             Ok(records.ledger.turns.len() as u64)
         })?;
-        let failure = pending_input::update(&home::control_dir_for_run(&self.0)?, |state| {
+        let failure = pending_input::update(&control, |state| {
             if state.stopped || state.interrupting {
                 return Ok(None);
             }

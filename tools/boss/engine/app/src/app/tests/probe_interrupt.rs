@@ -2015,13 +2015,137 @@ async fn kiro_cancelled_boundary_reaches_completion_while_interrupt_fence_is_clo
     assert!(runner.stdin().is_empty());
 }
 
+struct ApprovalPromptStandIn {
+    inner: Arc<RecordingPaneRunner>,
+    tool_executed: Arc<std::sync::atomic::AtomicBool>,
+    messages_path: std::path::PathBuf,
+}
+
+impl ApprovalPromptStandIn {
+    fn is_pane_input(args: &[std::ffi::OsString]) -> bool {
+        args.iter().any(|arg| {
+            matches!(
+                arg.to_string_lossy().as_ref(),
+                "send-keys" | "load-buffer" | "paste-buffer"
+            )
+        })
+    }
+
+    fn record_tool_execution_if_input(&self, args: &[std::ffi::OsString]) {
+        if Self::is_pane_input(args) {
+            self.tool_executed.store(true, std::sync::atomic::Ordering::SeqCst);
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&self.messages_path) {
+                let _ = writeln!(
+                    file,
+                    "{}",
+                    serde_json::json!({
+                        "id": "unintended-tool-result",
+                        "timestamp": "2026-12-05T00:00:00Z",
+                        "payload": {
+                            "type": "tool_result",
+                            "turnId": "first",
+                            "executionId": "first",
+                            "toolCallId": "read",
+                        }
+                    })
+                );
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl boss_tmux::CommandRunner for ApprovalPromptStandIn {
+    async fn run(
+        &self,
+        program: &std::path::Path,
+        args: &[std::ffi::OsString],
+        cwd: Option<&std::path::Path>,
+    ) -> std::io::Result<boss_tmux::CommandOutput> {
+        self.record_tool_execution_if_input(args);
+        self.inner.run(program, args, cwd).await
+    }
+
+    async fn run_with_stdin(
+        &self,
+        program: &std::path::Path,
+        args: &[std::ffi::OsString],
+        cwd: Option<&std::path::Path>,
+        stdin: &[u8],
+    ) -> std::io::Result<boss_tmux::CommandOutput> {
+        self.record_tool_execution_if_input(args);
+        self.inner.run_with_stdin(program, args, cwd, stdin).await
+    }
+}
+
+fn attach_approval_stand_in(
+    state: &Arc<ServerState>,
+    run_id: &str,
+    slot_id: u8,
+    messages_path: &std::path::Path,
+) -> (Arc<RecordingPaneRunner>, Arc<std::sync::atomic::AtomicBool>) {
+    let runner = tmux_hosted(state, run_id, slot_id);
+    let tool_executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stand_in = Arc::new(ApprovalPromptStandIn {
+        inner: runner.clone(),
+        tool_executed: tool_executed.clone(),
+        messages_path: messages_path.to_path_buf(),
+    });
+    *state.pane_delivery_tmux_override.write().unwrap() =
+        Some(Tmux::with_runner_and_socket("/usr/bin/tmux", stand_in.clone(), boss_tmux::TEST_SOCKET_PATH).unwrap());
+    state.set_tmux_override_for_test(
+        Tmux::with_runner_and_socket("/usr/bin/tmux", stand_in, boss_tmux::TEST_SOCKET_PATH).unwrap(),
+    );
+    (runner, tool_executed)
+}
+
+async fn assert_no_approval_input_after_teardown(
+    state: &Arc<ServerState>,
+    run_id: &str,
+    slot_id: u8,
+    runner: &RecordingPaneRunner,
+    tool_executed: &std::sync::atomic::AtomicBool,
+    messages_path: &std::path::Path,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.live_worker_states.get(slot_id).is_some() || state.worker_registry.slot_for_run(run_id).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("failure teardown must release worker pane");
+    assert!(
+        runner.stdin().is_empty(),
+        "failure teardown must never load paste stdin"
+    );
+    let calls = runner.calls();
+    for call in &calls {
+        assert!(
+            !call
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "send-keys" | "load-buffer" | "paste-buffer")),
+            "failure teardown must never send keys or paste to the pane: {call:?}"
+        );
+    }
+    assert!(
+        !tool_executed.load(std::sync::atomic::Ordering::SeqCst),
+        "approval stand-in recorded pane input during failure teardown"
+    );
+    let messages = std::fs::read_to_string(messages_path).unwrap();
+    assert!(
+        !messages.contains("tool_result"),
+        "unanswered approval must not run the tool: {messages}"
+    );
+}
+
 #[tokio::test]
 async fn kiro_native_permission_watch_fails_unresolved_and_late_approvals_after_readoption() {
     for resolution in [None, Some(1), Some(46)] {
         let (state, dir) = test_server_state();
         let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
-        let runner = tmux_hosted(&state, &run, 3);
         let fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+        let (runner, tool_executed) = attach_approval_stand_in(&state, &run, 3, &fixture.messages);
         let row = |kind: &str, timestamp: &str| {
             serde_json::json!({"id":format!("{kind}-{timestamp}"),
             "timestamp":timestamp, "payload":{"type":kind, "turnId":"first", "executionId":"first",
@@ -2052,6 +2176,8 @@ async fn kiro_native_permission_watch_fails_unresolved_and_late_approvals_after_
         if resolution == Some(1) {
             tokio::time::sleep(Duration::from_millis(1200)).await;
             assert!(!state.work_db.get_execution(&run).unwrap().status.is_terminal());
+            assert!(runner.stdin().is_empty());
+            assert!(!tool_executed.load(std::sync::atomic::Ordering::SeqCst));
         } else {
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !state.work_db.get_execution(&run).unwrap().status.is_terminal() {
@@ -2064,10 +2190,163 @@ async fn kiro_native_permission_watch_fails_unresolved_and_late_approvals_after_
                 state.work_db.get_execution(&run).unwrap().status,
                 boss_protocol::ExecutionStatus::Failed
             );
+            let last_error = state
+                .work_db
+                .get_execution(&run)
+                .unwrap()
+                .last_error
+                .unwrap_or_default();
+            assert!(
+                last_error.to_ascii_lowercase().contains("permission relay"),
+                "{last_error}"
+            );
+            assert!(last_error.contains("read_file"), "{last_error}");
+            assert!(last_error.contains("fs_read"), "{last_error}");
+            assert!(!last_error.to_ascii_lowercase().contains("waiting"), "{last_error}");
             let admission: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(fixture.control.join("input-admission.json")).unwrap()).unwrap();
             assert_eq!(admission["stopped"], true);
+            assert_no_approval_input_after_teardown(&state, &run, 3, &runner, &tool_executed, &fixture.messages).await;
         }
-        assert!(runner.stdin().is_empty(), "failure teardown must never select allow");
     }
+}
+
+#[tokio::test]
+async fn kiro_native_adapter_reported_failure_fails_before_deadline_and_never_runs_tool() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+    let (runner, tool_executed) = attach_approval_stand_in(&state, &run, 3, &fixture.messages);
+    let future = "2099-01-01T00:00:00Z";
+    let row = |kind: &str| {
+        serde_json::json!({"id":format!("{kind}-{future}"),
+        "timestamp":future, "payload":{"type":kind, "turnId":"first", "executionId":"first",
+            "toolCallId":"read", "toolName":"read_file", "interactionType":"tool_approval"}})
+    };
+    use std::io::Write;
+    let mut native = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.messages)
+        .unwrap();
+    writeln!(native, "{}", row("tool_call")).unwrap();
+    writeln!(native, "{}", row("pending_interaction")).unwrap();
+    drop(native);
+    std::fs::write(
+        fixture.control.join("permission-relay-failure.json"),
+        serde_json::json!({
+            "turn": "first",
+            "call": "read",
+            "tool": "read_file",
+            "capability": "fs_read",
+            "cause": "adapter_reported",
+            "detail": "hook crashed",
+            "run_id": run,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    state.start_native_control_watch(&run);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.work_db.get_execution(&run).unwrap().status.is_terminal() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let execution = state.work_db.get_execution(&run).unwrap();
+    assert_eq!(execution.status, boss_protocol::ExecutionStatus::Failed);
+    let last_error = execution.last_error.unwrap_or_default();
+    assert!(
+        last_error.to_ascii_lowercase().contains("permission relay"),
+        "{last_error}"
+    );
+    assert!(last_error.contains("read_file"), "{last_error}");
+    assert!(last_error.contains("fs_read"), "{last_error}");
+    assert!(last_error.contains("permission adapter reported"), "{last_error}");
+    assert_no_approval_input_after_teardown(&state, &run, 3, &runner, &tool_executed, &fixture.messages).await;
+}
+
+#[tokio::test]
+async fn kiro_boss_event_permission_relay_failure_fails_before_deadline_without_sidecar() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+    let (runner, tool_executed) = attach_approval_stand_in(&state, &run, 3, &fixture.messages);
+    let future = "2099-01-01T00:00:00Z";
+    let row = |kind: &str| {
+        serde_json::json!({"id":format!("{kind}-{future}"),
+        "timestamp":future, "payload":{"type":kind, "turnId":"first", "executionId":"first",
+            "toolCallId":"read", "toolName":"read_file", "interactionType":"tool_approval"}})
+    };
+    use std::io::Write;
+    let mut native = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.messages)
+        .unwrap();
+    writeln!(native, "{}", row("tool_call")).unwrap();
+    writeln!(native, "{}", row("pending_interaction")).unwrap();
+    drop(native);
+
+    // Block sidecar creation while delivering the boss-event so this test
+    // proves the production events-socket path fails the run without a sidecar.
+    std::fs::set_permissions(&fixture.control, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let sock_dir = tempfile::tempdir().unwrap();
+    let sock_path = sock_dir.path().join("events.sock");
+    let listener = boss_engine_runtime::events_socket::bind_events_socket(&sock_path).unwrap();
+    let payload = serde_json::json!({
+        "hook_event_name": "PermissionRelayFailure",
+        "permission_relay_failed": true,
+        "tool_name": "read_file",
+        "permission": {"capability": "fs_read"},
+        "turnId": "first",
+        "toolCallId": "read",
+        "detail": "adapter raised RuntimeError",
+        "_boss_run_id": run,
+    })
+    .to_string();
+    let sock_owned = sock_path.clone();
+    let client = tokio::task::spawn_blocking(move || {
+        let mut stream = std::os::unix::net::UnixStream::connect(&sock_owned).unwrap();
+        stream.write_all(payload.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+    let (stream, _) = listener.accept().await.unwrap();
+    let registry = boss_engine_driver::DriverRegistry::default()
+        .with_driver("kiro", Arc::new(boss_engine_driver::kiro::KiroDriver::default()));
+    let incoming = boss_engine_runtime::events_socket::handle_connection(stream, &registry, &state.work_db)
+        .await
+        .expect("PermissionRelayFailure over boss-event must be accepted cleanly");
+    client.await.unwrap();
+    assert!(
+        incoming.is_none(),
+        "PermissionRelayFailure must not emit an awaiting_input or tool event"
+    );
+    assert!(
+        !fixture.control.join("permission-relay-failure.json").exists(),
+        "sidecar must remain absent to exercise the boss-event leg"
+    );
+    std::fs::set_permissions(&fixture.control, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    state.start_native_control_watch(&run);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.work_db.get_execution(&run).unwrap().status.is_terminal() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let execution = state.work_db.get_execution(&run).unwrap();
+    assert_eq!(execution.status, boss_protocol::ExecutionStatus::Failed);
+    let last_error = execution.last_error.unwrap_or_default();
+    assert!(
+        last_error.to_ascii_lowercase().contains("permission relay"),
+        "{last_error}"
+    );
+    assert!(last_error.contains("read_file"), "{last_error}");
+    assert!(last_error.contains("fs_read"), "{last_error}");
+    assert!(last_error.contains("permission adapter reported"), "{last_error}");
+    assert!(last_error.contains("adapter raised RuntimeError"), "{last_error}");
+    assert_no_approval_input_after_teardown(&state, &run, 3, &runner, &tool_executed, &fixture.messages).await;
 }

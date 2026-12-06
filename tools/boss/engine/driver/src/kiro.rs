@@ -60,6 +60,8 @@ mod turn_boundary;
 mod turn_end_recovery;
 
 #[cfg(test)]
+mod approval_watch_tests;
+#[cfg(test)]
 mod permissions_tests;
 #[cfg(test)]
 mod progress_tests;
@@ -720,6 +722,11 @@ impl AgentDriver for KiroDriver {
 }
 
 fn normalize_kiro_progress_event(raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
+    if approval_watch::adapter_reported_failure(raw) {
+        return Err(NormalizeError::Malformed(
+            "Kiro PermissionRelayFailure requires the run-bound progress session".into(),
+        ));
+    }
     let Some(obj) = raw.as_object() else {
         return boss_protocol::normalize_hook_event(raw);
     };

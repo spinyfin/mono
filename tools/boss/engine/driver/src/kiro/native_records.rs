@@ -1,7 +1,7 @@
 //! Incremental parent-session control ledger; cache entries are bounded and disposable.
 
 use super::{
-    approval_watch::ApprovalWatch,
+    approval_watch::{ApprovalWatch, PermissionRelayFailure},
     progress::KiroBinding,
     turn_boundary::{TurnLedger, is_parent_record, record_key},
 };
@@ -38,10 +38,14 @@ impl NativeRecords {
         let metadata = file.metadata()?;
         let identity = (metadata.dev(), metadata.ino());
         if self.identity != Some(identity) || metadata.len() < self.offset {
+            let prior_failure = self.approvals.failed().cloned();
             *self = Self {
                 identity: Some(identity),
                 ..Default::default()
             };
+            if let Some(failure) = prior_failure {
+                self.approvals.record_failure(failure);
+            }
         }
         file.seek(SeekFrom::Start(self.offset))?;
         let mut reader = BufReader::new(file);
@@ -109,6 +113,18 @@ pub(super) fn read<T>(run: &str, inspect: impl FnOnce(&NativeRecords, bool) -> a
     let records = cache.entry(run.to_owned()).or_default();
     let complete = records.refresh(&KiroBinding(run.into()))?;
     inspect(records, complete)
+}
+
+pub(super) fn observe_hook(run: &str, payload: &serde_json::Value) -> anyhow::Result<Option<PermissionRelayFailure>> {
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Kiro ledger cache poisoned"))?;
+    if cache.len() >= 128 && !cache.contains_key(run) {
+        cache.pop_first();
+    }
+    let records = cache.entry(run.to_owned()).or_default();
+    Ok(records.approvals.observe_hook(payload))
 }
 
 #[cfg(test)]

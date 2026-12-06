@@ -12,9 +12,13 @@ shared Boss PreToolUse guard chain, and prints an explicit Kiro decision JSON:
 Every non-authorized outcome (policy denial, guard block, evaluation error,
 unknown tool, uninspectable operand, forwarder failure, or unsupported input
 rewrite) emits an explicit deny with a message. Silent stdout is never emitted
-in PermissionRequest mode. When invoked with `--pre-tool-use-deny-only`, this
-adapter never emits allow: it exits 2 on deny and exits 0 with empty stdout
-otherwise so Kiro still consults native ask + PermissionRequest.
+in PermissionRequest mode. An unexpected adapter exception forwards a minimal
+`PermissionRelayFailure` event through `boss-event` (with a durable
+`permission-relay-failure.json` sidecar fallback) so Boss fails the run
+immediately, and still emits an explicit deny so the tool never runs. When
+invoked with `--pre-tool-use-deny-only`, this adapter never emits allow: it
+exits 2 on deny and exits 0 with empty stdout otherwise so Kiro still consults
+native ask + PermissionRequest.
 """
 
 import fnmatch
@@ -33,6 +37,7 @@ import threading
 
 PRE_TOOL_USE_DENY_ONLY = "--pre-tool-use-deny-only" in sys.argv[1:]
 PROBE_MODE = "--probe" in sys.argv[1:]
+RELAY_FAILURE_FILENAME = "permission-relay-failure.json"
 
 # Exact qualified tools on Kiro CLI 3.8.1 / KAS 0.66.145 -> (capability, canonical Boss tool name),
 # rendered from `profile::QUALIFIED_KIRO_TOOL_SPECS` so Rust and Python share one table.
@@ -75,6 +80,142 @@ def emit_deny(reason):
 
 def fail_closed(reason):
     emit_deny("Blocked (fail-closed): %s" % (reason,))
+
+
+def _nonempty_str(*candidates):
+    for value in candidates:
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+RELAY_DETAIL_MAX_LEN = 240
+_RELAY_SECRET_PATTERNS = (
+    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+"), r"\1 [REDACTED]"),
+    (
+        re.compile(
+            r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|A[KS]IA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,})\b"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"""(?i)\b([a-z0-9_-]*(?:password|passwd|pwd|secret|token|api[_-]?key|cookie))(["']?\s*[:=]\s*)(["']?)([^\s,;"'}\]]+)(["']?)"""
+        ),
+        r"\1\2\3[REDACTED]\5",
+    ),
+    (
+        re.compile(
+            r"""(?i)\b(authorization)(["']?\s*[:=]\s*)(["']?)([^"'\r\n,;{}]+)(["']?)"""
+        ),
+        r"\1\2\3[REDACTED]\5",
+    ),
+)
+
+
+def sanitize_relay_detail(reason, max_len=RELAY_DETAIL_MAX_LEN):
+    text = re.sub(r"\s+", " ", str(reason or "permission adapter reported failure")).strip()
+    if not text:
+        text = "permission adapter reported failure"
+    for pattern, repl in _RELAY_SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    if len(text) > max_len:
+        text = text[: max_len - 3].rstrip() + "..."
+    return text
+
+
+def report_relay_failure(reason, payload=None, policy=None):
+    """Record a sanitized permission-relay failure and emit an explicit deny.
+
+    Forwards a minimal `PermissionRelayFailure` event through `boss-event`
+    (with a durable control-dir sidecar fallback) so the engine fails the run
+    immediately, then emits an explicit deny so the tool cannot execute.
+    """
+    msg = sanitize_relay_detail(reason)
+    sys.stderr.write("boss-kiro-permission-adapter: RELAY FAILURE: %s\n" % (msg,))
+    sys.stderr.flush()
+    payload = payload if isinstance(payload, dict) else {}
+    policy = policy if isinstance(policy, dict) else {}
+    permission = payload.get("permission") if isinstance(payload.get("permission"), dict) else {}
+    tool = _nonempty_str(payload.get("tool_name")) or "unknown tool"
+    capability = _nonempty_str(permission.get("capability")) or "unknown capability"
+    turn = (
+        _nonempty_str(
+            payload.get("turnId"),
+            payload.get("turn_id"),
+            payload.get("executionId"),
+            payload.get("session_id"),
+        )
+        or "unknown turn"
+    )
+    call = _nonempty_str(payload.get("toolCallId"), payload.get("tool_call_id")) or "unknown call"
+    run_id = _nonempty_str(policy.get("run_id"), os.environ.get("BOSS_RUN_ID"))
+    session_id = _nonempty_str(payload.get("session_id"))
+    failure = {
+        "turn": turn,
+        "call": call,
+        "tool": tool,
+        "capability": capability,
+        "cause": "adapter_reported",
+        "detail": msg,
+    }
+    if run_id:
+        failure["run_id"] = run_id
+    control_dir = policy.get("control_dir")
+    if isinstance(control_dir, str) and os.path.isdir(control_dir):
+        path = os.path.join(control_dir, RELAY_FAILURE_FILENAME)
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(prefix=".permission-relay-failure.", dir=control_dir)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(failure, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+            tmp = None
+        except Exception:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+    event = {
+        "hook_event_name": "PermissionRelayFailure",
+        "permission_relay_failed": True,
+        "tool_name": tool,
+        "permission": {"capability": capability},
+        "turnId": turn,
+        "toolCallId": call,
+        "detail": msg,
+    }
+    if session_id:
+        event["session_id"] = session_id
+    if run_id:
+        event["run_id"] = run_id
+    if policy.get("forwarder"):
+        try:
+            forward_event_best_effort(event, policy)
+        except Exception:
+            pass
+    emit_deny("Permission relay failure: %s" % (msg,))
+
+
+def forward_event_best_effort(event_payload, policy):
+    forwarder = policy.get("forwarder")
+    if not isinstance(forwarder, str) or not os.path.isfile(forwarder) or not os.access(forwarder, os.X_OK):
+        return
+    try:
+        run_bounded(
+            [forwarder],
+            new_session=not PROBE_MODE,
+            env=os.environ.copy(),
+            input=json.dumps(event_payload),
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        pass
 
 
 def emit_allow():
@@ -955,6 +1096,15 @@ def main():
     if not isinstance(payload, dict):
         fail_closed("PermissionRequest stdin was not a JSON object")
 
+    try:
+        authorize(payload, policy)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        report_relay_failure("unexpected adapter error (%s)" % (type(exc).__name__,), payload, policy)
+
+
+def authorize(payload, policy):
     verify_binding_and_session(policy, payload)
     native_tool, cap, effective_paths, canonical, forward_record = canonicalise_permission_request(payload, policy)
 
@@ -988,4 +1138,4 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception as exc:
-        fail_closed("unexpected adapter error: %s" % (exc,))
+        report_relay_failure("unexpected adapter error (%s)" % (type(exc).__name__,))

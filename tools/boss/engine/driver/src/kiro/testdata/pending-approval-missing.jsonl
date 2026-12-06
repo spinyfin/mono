@@ -1,0 +1,6 @@
+{"case": "missing", "source": "screen", "launch": "terminal", "text": "Read File requires approval"}
+{"case": "missing", "source": "screen", "launch": "terminal", "text": "❯ Allow once"}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:13.188Z", "type": "turn_start", "boundarySource": "observed", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:14.341Z", "type": "tool_call", "toolName": "read_file", "status": "pending", "turnId": "identity-3", "executionId": "identity-3", "toolCallId": "identity-4"}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:14.358Z", "type": "ContextualHookInvoked", "status": "completed", "name": "approval", "turnId": "identity-3", "executionId": "identity-3"}
+{"case": "missing", "source": "native", "session": "identity-1", "timestamp": "2026-12-03T17:31:14.359Z", "type": "pending_interaction", "interactionType": "tool_approval", "executionId": "identity-3", "toolCallId": "identity-4"}

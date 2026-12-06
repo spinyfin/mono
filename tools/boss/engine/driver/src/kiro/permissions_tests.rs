@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use boss_engine_codex_hook_trust::sha256_hex_prefixed;
 use boss_engine_structured_output::StructuredOutputKind;
-use boss_protocol::WorkerEvent;
+use boss_protocol::{NormalizeError, WorkerEvent};
 use serde_json::{Value, json};
 
 use super::KiroDriver;
+use super::approval_watch::{PermissionRelayCause, PermissionRelayFailure, RELAY_FAILURE_FILENAME};
 use super::home::{KiroRuntimeState, control_dir_for_run, kiro_home_for_run, kiro_homes_root};
 use super::integrity::{
     AUTH_POLICY_FILENAME, BOUND_SESSION_FILENAME, INTEGRITY_MANIFEST_FILENAME, PERMISSION_ADAPTER_FILENAME,
@@ -28,7 +29,10 @@ use super::profile::{
     parse_and_validate_agent_profile_with_permission, render_mediated_agent_profile,
 };
 use super::tests::KiroTestFixture;
-use crate::{AgentDriver, Capability, PermissionInput, WorkerKind, initial_prompt};
+use super::turn_end_recovery::KiroControl;
+use crate::{
+    AgentDriver, BoundaryControl, Capability, PermissionInput, ProgressSessionConfig, WorkerKind, initial_prompt,
+};
 
 fn invoke_adapter(control_dir: &Path, stdin_raw: &str, extra_env: &[(&str, &str)]) -> (Option<i32>, String, String) {
     let policy: Value = serde_json::from_slice(&fs::read(policy_path_for_control(control_dir)).unwrap()).unwrap();
@@ -1218,4 +1222,227 @@ async fn restricted_worker_kinds_stay_deny_by_default_and_enforce_shared_grants(
     }
 
     let _ = PERMISSION_ADAPTER_FILENAME;
+}
+
+#[tokio::test]
+async fn adapter_reported_failure_writes_sanitized_sidecar_forwards_minimal_event_and_denies() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let run_id = "run-relay-failure";
+    let state = driver
+        .provision_workspace(&fx.workspace, "brief", run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+    let adapter = runtime.control_dir.join(PERMISSION_ADAPTER_FILENAME);
+    let policy_path = policy_path_for_control(&runtime.control_dir);
+    let event_log = fx._temp.path().join("relay-failure-events.jsonl");
+    let script_path = fx._temp.path().join("relay-failure.py");
+    // Linux caps a single argv string at 128 KiB (MAX_ARG_STRLEN). The generated
+    // policy is larger than that, so the script must read it from disk.
+    fs::write(
+        &script_path,
+        format!(
+            r#"
+import importlib.util, json
+spec = importlib.util.spec_from_file_location("adapter", {adapter:?})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+payload = {{
+    "tool_name": "read_file",
+    "toolCallId": "identity-4",
+    "session_id": "identity-3",
+    "permission": {{"capability": "fs_read"}},
+    "tool_input": {{"path": "/tmp/secret-file.txt", "content": "SENSITIVE_FILE_BODY"}},
+}}
+policy = json.loads(open({policy_path:?}).read())
+long_exc = "forced adapter crash token=super_secret_token_value Bearer secret_jwt_123 " + ("x" * 400)
+mod.report_relay_failure(long_exc, payload, policy)
+"#
+        ),
+    )
+    .unwrap();
+    let out = Command::new("python3")
+        .arg(&script_path)
+        .env("BOSS_TEST_EVENT_LOG", &event_log)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let decision: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        decision["hookSpecificOutput"]["decision"]["behavior"], "deny",
+        "adapter crash must emit explicit deny: {decision}"
+    );
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(runtime.control_dir.join(RELAY_FAILURE_FILENAME)).unwrap()).unwrap();
+    assert_eq!(sidecar["cause"], "adapter_reported");
+    assert_eq!(sidecar["tool"], "read_file");
+    assert_eq!(sidecar["capability"], "fs_read");
+    assert_eq!(sidecar["run_id"], run_id);
+    let detail = sidecar["detail"].as_str().unwrap();
+    assert!(detail.contains("forced adapter crash"), "{detail}");
+    assert!(
+        !detail.contains("super_secret_token_value"),
+        "must redact token: {detail}"
+    );
+    assert!(!detail.contains("secret_jwt_123"), "must redact bearer: {detail}");
+    assert!(
+        detail.len() <= 240,
+        "detail must be length-capped: len={}",
+        detail.len()
+    );
+
+    let logged = fs::read_to_string(&event_log).unwrap();
+    let forwarded: Value = serde_json::from_str(logged.lines().next().unwrap()).unwrap();
+    assert_eq!(forwarded["hook_event_name"], "PermissionRelayFailure");
+    assert_eq!(forwarded["tool_name"], "read_file");
+    assert_eq!(forwarded["permission"]["capability"], "fs_read");
+    assert!(
+        forwarded.get("tool_input").is_none(),
+        "must not forward raw tool_input: {forwarded}"
+    );
+    assert!(
+        !logged.contains("SENSITIVE_FILE_BODY"),
+        "must not leak tool_input body: {logged}"
+    );
+    assert!(
+        !logged.contains("super_secret_token_value"),
+        "must not leak token: {logged}"
+    );
+    let stateless_err = driver
+        .normalize_progress_event(&forwarded)
+        .expect_err("stateless normalizer must not turn PermissionRelayFailure into a plain Notification");
+    assert!(
+        matches!(stateless_err, NormalizeError::Malformed(ref msg) if msg.contains("run-bound progress session")),
+        "expected explicit run-bound progress session error, got {stateless_err:?}"
+    );
+
+    // Exercise the production KiroProgress hook-ingestion path without the sidecar.
+    fs::remove_file(runtime.control_dir.join(RELAY_FAILURE_FILENAME)).unwrap();
+    let mut progress = driver
+        .progress_session(&ProgressSessionConfig {
+            run_id: Some(run_id.to_owned()),
+            ..ProgressSessionConfig::default()
+        })
+        .expect("KiroDriver must provide a run-bound progress session");
+    let emitted = progress.normalize_progress_events(&forwarded).unwrap();
+    assert!(
+        emitted.is_empty(),
+        "PermissionRelayFailure must not emit Notification or AwaitingInput: {emitted:?}"
+    );
+    let _ = fs::remove_file(runtime.control_dir.join(RELAY_FAILURE_FILENAME));
+
+    let error = KiroControl(run_id.to_owned()).check_health().unwrap_err();
+    let failure = error.downcast_ref::<PermissionRelayFailure>().unwrap();
+    assert_eq!(failure.cause, PermissionRelayCause::AdapterReported);
+    assert_eq!(failure.tool, "read_file");
+    assert_eq!(failure.capability, "fs_read");
+    assert!(failure.to_string().contains("never answered"));
+}
+
+#[tokio::test]
+async fn sanitize_relay_detail_redacts_quoted_and_compound_credentials_and_main_omits_exc_text() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let run_id = "run-relay-redact";
+    let state = driver
+        .provision_workspace(&fx.workspace, "brief", run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+    let adapter = runtime.control_dir.join(PERMISSION_ADAPTER_FILENAME);
+    let policy_path = policy_path_for_control(&runtime.control_dir);
+    let event_log = fx._temp.path().join("relay-redact-events.jsonl");
+    let script_path = fx._temp.path().join("relay-redact.py");
+    fs::write(
+        &script_path,
+        format!(
+            r#"
+import importlib.util, io, json, sys
+spec = importlib.util.spec_from_file_location("adapter", {adapter:?})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cases = [
+    ('{{"token":"super_secret_value"}}', ["super_secret_value"]),
+    ('password="super_secret_value"', ["super_secret_value"]),
+    ("refresh_token=abcdef123 id_token: zzzzzzzz session_cookie=cookie_secret_9", ["abcdef123", "zzzzzzzz", "cookie_secret_9"]),
+    ('invalid_grant {{"refresh_token":"abcdef12345","api_key":"qwertyuiop"}}', ["abcdef12345", "qwertyuiop"]),
+    ('{{"authorization": "Basic dXNlcjpwYXNz"}}', ["dXNlcjpwYXNz"]),
+]
+for raw, secrets in cases:
+    out = mod.sanitize_relay_detail(raw)
+    for secret in secrets:
+        assert secret not in out, (raw, out)
+    assert "[REDACTED]" in out, (raw, out)
+
+kept = '{{"max_tokens": 8192, "input_tokens": 12345}}'
+assert mod.sanitize_relay_detail(kept) == kept, mod.sanitize_relay_detail(kept)
+
+def boom(_payload, _policy):
+    raise RuntimeError('{{"token":"raw_exc_secret_123"}}')
+
+mod.authorize = boom
+sys.stdin = io.StringIO(json.dumps({{
+    "tool_name": "read_file",
+    "toolCallId": "call-redact",
+    "session_id": "sess-redact",
+    "permission": {{"capability": "fs_read"}},
+}}))
+mod.main()
+"#
+        ),
+    )
+    .unwrap();
+    let out = Command::new("python3")
+        .arg(&script_path)
+        .env("BOSS_KIRO_POLICY", &policy_path)
+        .env("BOSS_RUN_ID", run_id)
+        .env("BOSS_TEST_EVENT_LOG", &event_log)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let decision: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(decision["hookSpecificOutput"]["decision"]["behavior"], "deny");
+
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(runtime.control_dir.join(RELAY_FAILURE_FILENAME)).unwrap()).unwrap();
+    let detail = sidecar["detail"].as_str().unwrap();
+    assert_eq!(detail, "unexpected adapter error (RuntimeError)");
+    assert!(!detail.contains("raw_exc_secret_123"), "{detail}");
+
+    let logged = fs::read_to_string(&event_log).unwrap();
+    assert!(!logged.contains("raw_exc_secret_123"), "{logged}");
+    let forwarded: Value = serde_json::from_str(logged.lines().next().unwrap()).unwrap();
+    assert_eq!(forwarded["detail"], "unexpected adapter error (RuntimeError)");
 }
