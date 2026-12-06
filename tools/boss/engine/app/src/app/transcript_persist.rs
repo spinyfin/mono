@@ -199,28 +199,6 @@ pub(super) async fn persist_transcript_and_capture_cost(
     }
 }
 
-#[cfg(test)]
-mod cost_boundary_tests {
-    use super::*;
-    use boss_protocol::WorkerEvent;
-
-    #[test]
-    fn grok_stop_failure_and_cancelled_notifications_are_cost_boundaries() {
-        assert!(grok_failed_or_cancelled_notification(&WorkerEvent::Notification {
-            session_id: "s".into(),
-            message: "grok StopFailure: rate_limit".into(),
-        }));
-        assert!(grok_failed_or_cancelled_notification(&WorkerEvent::Notification {
-            session_id: "s".into(),
-            message: "grok StopCancelled: user_interrupt".into(),
-        }));
-        assert!(!grok_failed_or_cancelled_notification(&WorkerEvent::Notification {
-            session_id: "s".into(),
-            message: "permission needed".into(),
-        }));
-    }
-}
-
 /// Returns the run's recorded transcript path and its current readable size,
 /// used as the lower bound for the next reply-extraction read. For a hub-held
 /// spoke copy the size is clamped to the committed custody prefix. Returns
@@ -259,4 +237,26 @@ pub(super) async fn transcript_offset_for_run(server_state: &ServerState, run_id
         }
     };
     (Some(path_str), limit.map_or(offset, |limit| offset.min(limit)))
+}
+
+#[cfg(test)]
+mod cost_boundary_tests {
+    use super::*;
+    use boss_protocol::WorkerEvent;
+
+    #[test]
+    fn grok_stop_failure_and_cancelled_notifications_are_cost_boundaries() {
+        assert!(grok_failed_or_cancelled_notification(&WorkerEvent::Notification {
+            session_id: "s".into(),
+            message: "grok StopFailure: rate_limit".into(),
+        }));
+        assert!(grok_failed_or_cancelled_notification(&WorkerEvent::Notification {
+            session_id: "s".into(),
+            message: "grok StopCancelled: user_interrupt".into(),
+        }));
+        assert!(!grok_failed_or_cancelled_notification(&WorkerEvent::Notification {
+            session_id: "s".into(),
+            message: "permission needed".into(),
+        }));
+    }
 }

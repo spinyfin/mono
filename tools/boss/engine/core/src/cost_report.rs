@@ -415,11 +415,11 @@ fn fold_record(fold: &mut RunFold, record: &CostRunRecord, want_usd: bool, gaps:
     });
 }
 
-fn record_model<'a>(record: &'a CostRunRecord) -> Option<&'a str> {
+fn record_model(record: &CostRunRecord) -> Option<&str> {
     effective_run_model(record.model.as_deref(), record.execution_model.as_deref())
 }
 
-fn record_priceable_model<'a>(record: &'a CostRunRecord) -> Option<&'a str> {
+fn record_priceable_model(record: &CostRunRecord) -> Option<&str> {
     priceable_run_model(record.model.as_deref(), record.execution_model.as_deref())
 }
 
