@@ -2,15 +2,28 @@ use super::helpers::*;
 
 #[tokio::test]
 async fn credential_failure_waits_without_charging_or_parking_the_item() {
+    credential_failure_waits_for_driver("claude", "claude").await;
+    credential_failure_waits_for_driver("agy-3p", "agy").await;
+}
+
+async fn credential_failure_waits_for_driver(driver: &str, owner: &'static str) {
     let dir = tempdir().unwrap();
     let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
-    seed_local_claude_driver(&db);
+    crate::test_support::insert_host_capability(&db, "local", &format!("driver={driver}"), "auto");
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Credential recovery");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET driver=?1 WHERE id=?2",
+            rusqlite::params![driver, chore.id],
+        )
+        .unwrap();
     db.reconcile_product_executions(&product.id).unwrap();
     let cube = Arc::new(FakeCubeClient::default().with_real_workspace(dir.path()));
     let runner = Arc::new(FakeExecutionRunner {
         fail_credentials: true,
+        credential_driver: owner,
         ..Default::default()
     });
     let recording = Arc::new(crate::dispatch_events::RecordingDispatchEventSink::new());
@@ -68,8 +81,8 @@ async fn credential_failure_waits_without_charging_or_parking_the_item() {
         boss_work_db::DispatchClaimOutcome::Rejected
     );
 
-    let generation = db.driver_credential_failures().unwrap()["claude"].generation.clone();
-    db.clear_driver_credential_failure("claude", &generation).unwrap();
+    let generation = db.driver_credential_failures().unwrap()[owner].generation.clone();
+    db.clear_driver_credential_failure(owner, &generation).unwrap();
     assert!(
         db.list_attention_items(&id)
             .unwrap()

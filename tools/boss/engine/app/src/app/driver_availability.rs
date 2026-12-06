@@ -348,13 +348,14 @@ mod credential_tests {
         )
         .unwrap();
         assert!(!recover_credential_holds(&db, &quota).await.unwrap());
-        assert!(
-            db.driver_availability()
-                .unwrap()
-                .blocked
-                .iter()
-                .any(|block| block.credentials)
-        );
+        let held = db.driver_availability().unwrap();
+        for driver in ["agy", "agy-3p"] {
+            assert!(
+                held.blocked
+                    .iter()
+                    .any(|block| block.driver == driver && block.credentials)
+            );
+        }
         probe.0.store(true, Ordering::SeqCst);
         assert!(recover_credential_holds(&db, &quota).await.unwrap());
         assert!(db.driver_credential_failures().unwrap().is_empty());

@@ -828,13 +828,9 @@ pub(super) fn probe_agy_models(environment: &AgyProcessEnvironment) -> anyhow::R
     let mut command = Command::new(environment.agy_binary());
     command.args(environment.launch_args()).arg("models");
     environment.apply_to_command(&mut command);
+    // A timeout is a per-item probe failure, not evidence of invalid credentials.
     let output = super::environment::run_agy_bounded(&mut command, super::environment::AGY_MODELS_TIMEOUT)
-        .with_context(|| {
-            format!(
-                "{}: agy models authentication check did not complete",
-                super::credentials::ERROR_PREFIX
-            )
-        })?;
+        .context("agy models authentication check did not complete")?;
     super::probe_capture::write_output(
         environment.log_file().parent().context("models evidence directory")?,
         "models",

@@ -410,18 +410,21 @@ pub(crate) fn available_drivers<'a>(
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let credentials = super::driver_credentials::active(conn)?;
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
-        !credentials.contains_key(*driver) && driver_blocking_until(&entries, driver, probe, now).is_none()
+        !credentials.contains_key(super::driver_credentials::credential_owner(driver))
+            && driver_blocking_until(&entries, driver, probe, now).is_none()
     });
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
         return Err(DriverAllocationWait {
             drivers: drivers.iter().map(|s| (*s).to_owned()).collect(),
             split: None,
-            credentials: drivers.iter().any(|driver| credentials.contains_key(*driver)),
+            credentials: drivers
+                .iter()
+                .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
             until_epoch_s: drivers
                 .iter()
                 .filter_map(|d| {
-                    if credentials.contains_key(*d) {
+                    if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
                         Some(now + 60)
                     } else {
                         driver_blocking_until(&entries, d, probe, now)
@@ -448,18 +451,21 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let credentials = super::driver_credentials::active(conn)?;
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
-        !credentials.contains_key(*driver) && driver_refusal_blocking_until(&entries, driver, probe, now).is_none()
+        !credentials.contains_key(super::driver_credentials::credential_owner(driver))
+            && driver_refusal_blocking_until(&entries, driver, probe, now).is_none()
     });
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
         return Err(DriverAllocationWait {
             drivers: drivers.iter().map(|s| (*s).to_owned()).collect(),
             split: None,
-            credentials: drivers.iter().any(|driver| credentials.contains_key(*driver)),
+            credentials: drivers
+                .iter()
+                .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
             until_epoch_s: drivers
                 .iter()
                 .filter_map(|d| {
-                    if credentials.contains_key(*d) {
+                    if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
                         Some(now + 60)
                     } else {
                         driver_refusal_blocking_until(&entries, d, probe, now)
@@ -679,7 +685,16 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         if let Some(entry) = entries.get(driver)
             && entry.until_epoch_s > now
         {
-            blocked.push(ActiveDriverBlock::builder().driver(driver).provider_message(entry.provider_message.clone()).until_epoch_s(entry.until_epoch_s).probing(entry.probe_execution_id.is_some()).credentials(false).reset_reported(entry.reset_reported).build());
+            blocked.push(
+                ActiveDriverBlock::builder()
+                    .driver(driver)
+                    .provider_message(entry.provider_message.clone())
+                    .until_epoch_s(entry.until_epoch_s)
+                    .probing(entry.probe_execution_id.is_some())
+                    .credentials(false)
+                    .reset_reported(entry.reset_reported)
+                    .build(),
+            );
         }
         let Some(block) = binding_blocking_allowance(&entries, driver, None, now) else {
             available.push(driver);
@@ -705,14 +720,18 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
             )
         });
     }
-    for (driver, failure) in super::driver_credentials::active(conn)? {
+    let credentials = super::driver_credentials::active(conn)?;
+    for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+        let Some(failure) = credentials.get(super::driver_credentials::credential_owner(driver)) else {
+            continue;
+        };
         available.retain(|candidate| *candidate != driver);
         blocked.retain(|block| block.driver != driver);
         exclusions.push(format!("{driver} excluded: credentials missing; sign in on the host"));
         blocked.push(
             ActiveDriverBlock::builder()
                 .driver(driver)
-                .provider_message(failure.reason)
+                .provider_message(failure.reason.clone())
                 .until_epoch_s(now + 60)
                 .probing(false)
                 .credentials(true)

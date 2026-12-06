@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use crate::scoped_home::LOGIN_KEYCHAIN_LEAF;
 
 pub(super) const AUTHENTICATED: &str = "ChainedAuth: authenticated via";
+#[cfg(test)]
 pub(super) const ERROR_PREFIX: &str = "agy credentials missing or invalid";
 pub(super) const FILE_TOKEN_STORAGE: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 pub(super) const TOKEN_LEAF: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
@@ -40,9 +41,13 @@ const OWNER_LOCK: i32 = 8;
 pub(super) fn validate_private_token(home: &Path) -> anyhow::Result<()> {
     let path = home.join(TOKEN_LEAF);
     super::home::check_private_entry(&path)?;
-    let metadata = fs::metadata(&path).with_context(|| format!("{ERROR_PREFIX}: private token seed is missing"))?;
+    let metadata = fs::metadata(&path)
+        .with_context(|| DriverCredentialsUnavailable::new("agy", "private token seed is missing"))?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.mode() & 0o777 != 0o600 {
-        bail!("{ERROR_PREFIX}: private token must be a nonempty mode-0600 regular file");
+        bail!(DriverCredentialsUnavailable::new(
+            "agy",
+            "private token must be a nonempty mode-0600 regular file"
+        ));
     }
     Ok(())
 }
@@ -63,7 +68,7 @@ pub(super) fn seed(home: &Path, source: Option<&Path>, binary: &Path) -> anyhow:
     // the vendor when the stored token is still far from expiry.
     let output = super::environment::run_agy_bounded(&mut command, std::time::Duration::from_secs(180))?;
     if !output.status.success() {
-        bail!("{}", owner_failure(output.status));
+        bail!(owner_failure(output.status));
     }
     validate_private_token(home)
 }
@@ -77,7 +82,7 @@ fn owner_command(home: &Path, source: &Path, binary: &Path) -> anyhow::Result<st
     Ok(command)
 }
 
-fn owner_failure(status: std::process::ExitStatus) -> String {
+fn owner_failure(status: std::process::ExitStatus) -> DriverCredentialsUnavailable {
     let detail = match status.code() {
         Some(OWNER_VENDOR) => "vendor refresh failed or timed out",
         Some(OWNER_KEYCHAIN_ITEM) => "host keychain item absent or unreadable",
@@ -87,7 +92,7 @@ fn owner_failure(status: std::process::ExitStatus) -> String {
         Some(OWNER_LOCK) => "host credential lock failed or timed out",
         _ => "credential owner could not refresh or seed private token",
     };
-    format!("{ERROR_PREFIX}: {detail} ({status})")
+    DriverCredentialsUnavailable::new("agy", format!("{detail} ({status})"))
 }
 
 /// Inspect only the bridge, never the contents or items in the keychain.

@@ -596,6 +596,7 @@ pub(super) struct FakeExecutionRunner {
     /// can downcast it the same way a real pane-spawn refusal does.
     pub(super) fail_blocking_dialog: bool,
     pub(super) fail_credentials: bool,
+    pub(super) credential_driver: &'static str,
     /// Fail this many `run_execution` calls (with `fail_message`), then
     /// behave as otherwise configured. Unlike the all-or-nothing `fail`, this lets one
     /// runner model a spawn path that is broken and then recovers — the
@@ -659,6 +660,7 @@ impl Default for FakeExecutionRunner {
             fail_source: None,
             fail_blocking_dialog: false,
             fail_credentials: false,
+            credential_driver: "claude",
             fail_remaining: std::sync::atomic::AtomicUsize::new(0),
             slot_busy: false,
             viewer_abort_failed: false,
@@ -739,7 +741,7 @@ impl ExecutionRunner for FakeExecutionRunner {
         }
         if self.fail_credentials {
             return Err(anyhow::Error::new(crate::driver::DriverCredentialsUnavailable::new(
-                "claude",
+                self.credential_driver,
                 "CLI requested sign-in",
             ))
             .context("provisioning worker home"));

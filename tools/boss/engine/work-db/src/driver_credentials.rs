@@ -15,6 +15,14 @@ pub struct DriverCredentialFailure {
     pub executions: Vec<String>,
 }
 
+/// Driver slugs that share a host login must share its durable hold and probe.
+pub(crate) fn credential_owner(driver: &str) -> &str {
+    match driver {
+        boss_protocol::DRIVER_SLUG_AGY_3P => boss_protocol::DRIVER_SLUG_AGY,
+        _ => driver,
+    }
+}
+
 pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
         .query_row(
@@ -80,18 +88,33 @@ impl WorkDb {
     pub fn set_driver_credential_availability(&self, enabled: bool) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let was_enabled = self::enabled(&tx)?;
         tx.execute(
             "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![DRIVER_CREDENTIAL_AVAILABILITY_FLAG, enabled.to_string()],
         )?;
-        if enabled {
+        if enabled && !was_enabled {
             for (driver, failure) in load(&tx)? {
                 for execution_id in &failure.executions {
-                    if !row_exists(
+                    let Some(execution) = query_execution(&tx, execution_id)? else {
+                        continue;
+                    };
+                    if execution.status != ExecutionStatus::Ready {
+                        continue;
+                    }
+                    let decision = crate::driver_allocation::decide_execution_driver_for_probe(
                         &tx,
-                        "SELECT EXISTS(SELECT 1 FROM work_executions WHERE id = ?1)",
-                        &[&execution_id.as_str()],
-                    )? {
+                        &execution.work_item_id,
+                        execution.kind,
+                        Some(execution_id),
+                    );
+                    let waiting = decision
+                        .as_ref()
+                        .err()
+                        .and_then(|err| err.downcast_ref::<DriverAllocationWait>());
+                    if !waiting.is_some_and(|wait| {
+                        wait.credentials && wait.drivers.iter().any(|slug| credential_owner(slug) == driver)
+                    }) {
                         continue;
                     }
                     crate::attention_filing::upsert_execution_attention_in_tx(
@@ -106,7 +129,7 @@ impl WorkDb {
                     )?;
                 }
             }
-        } else {
+        } else if !enabled {
             tx.execute(
                 "UPDATE work_attention_items SET status='resolved', resolved_at=?1 WHERE kind=?2 AND status='open'",
                 params![now_string(), DRIVER_CREDENTIAL_ATTENTION_KIND],

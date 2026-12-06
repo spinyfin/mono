@@ -82,7 +82,7 @@ fn owner_exit_codes_name_the_failure_stage_without_secrets() {
         (8, "host credential lock failed or timed out"),
         (1, "credential owner could not refresh or seed private token"),
     ] {
-        let error = owner_failure(std::process::ExitStatus::from_raw(code << 8));
+        let error = owner_failure(std::process::ExitStatus::from_raw(code << 8)).to_string();
         assert!(error.starts_with(ERROR_PREFIX), "{error}");
         assert!(error.contains(needle), "{error}");
         assert!(!error.contains("secret sentinel"), "{error}");
