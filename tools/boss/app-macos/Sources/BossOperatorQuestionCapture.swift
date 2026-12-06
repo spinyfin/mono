@@ -6,6 +6,89 @@ import SwiftUI
 enum BossOperatorQuestionCapture {
     private static var window: NSWindow?
 
+    static let scopeChoices = ["In scope: add to a revision", "Out of scope: drop", "Separate work: propose a follow-up"]
+    static let scopeExample = """
+    What this question is asking:
+    PR #4253 changes the order revisions run in when a PR has both a merge-conflict fix and a review-findings fix waiting.
+    • Old behaviour: a new conflict fix jumped ahead of an already-waiting review-findings fix, using saved “wait for” links.
+    • New behaviour: first come, first served. The PR stops creating those links.
+
+    What the finding wants:
+    The reviewer wants to remove links the old code already wrote, so fixes queued before an upgrade also use the new order.
+
+    What the scope increase would be:
+    A one-time cleanup on upgrade to remove old links from not-yet-started revisions and restore the normal order, plus an upgrade test. This is a small migration, but it rewrites existing production data.
+
+    What happens if you drop it:
+    Only PRs caught mid-queue during upgrade keep the old order. Their conflict fix still runs first, which works. Once it finishes, the link no longer holds anything back. New revisions use the new order. The difference is temporary, heals itself, and nothing gets stuck.
+
+    Recommendation:
+    Out of scope: drop
+    A short-lived ordering difference for a handful of PRs does not justify a migration that rewrites live data.
+
+    Details:
+    The old prioritize_conflict_revision function persisted dependency edges and changed executions to waiting_dependency; an existing linked conflict revision returns StillLive.
+    """
+
+    static let confirmationChoices = ["Leave the code as it is", "Make the requested changes in this PR"]
+    static let confirmationExample = """
+    What this question is asking:
+    A revision left review findings out of this PR and needs the owner to confirm or overturn that.
+
+    What the finding wants:
+    The reviewer wants those findings fixed on this PR, not deferred.
+
+    What the scope increase would be:
+    Resume the revision and land the rejected findings here.
+
+    What happens if you drop it:
+    The recorded rejections stand and the PR can proceed.
+
+    Recommendation:
+    Leave the code as it is
+    The evidence justifies leaving those findings out of this PR.
+
+    Details:
+    Original evidence: old links expire when the conflict fix finishes.
+    """
+
+    static func scopeExampleQuestion(after: Bool) -> OperatorQuestionPresentation {
+        OperatorQuestionPresentation(
+            questionID: after ? "scope-after" : "scope-before",
+            text: "A review finding goes beyond what PR #4253 set out to do. What should happen to it?",
+            explanation: "Add it to a revision of this PR, drop it, or propose it as separate work.",
+            askedAt: "2026-12-04T12:00:00Z", answerInFlight: false, errorMessage: nil,
+            choices: scopeChoices,
+            choiceItems: [OperatorChoiceItem(
+                id: "old-links", label: after ? "Clean up the old revision order?" : "Priority-bump edges already persisted by the old code are not reconciled on upgrade",
+                file: after ? nil : "tools/boss/engine/work-db/src/revision_helpers.rs",
+                detail: after ? scopeExample : "The new FIFO rule applies only at revision creation. The removed prioritize_conflict_revision persisted blocks edges from older queued findings revisions to the newer conflict revision and demoted their executions to waiting_dependency. Nothing in this PR repairs those edges, and an existing live linked conflict revision makes conflict detection return StillLive without absorption."
+            )]
+        )
+    }
+
+    static func confirmationExampleQuestion(after: Bool) -> OperatorQuestionPresentation {
+        OperatorQuestionPresentation(
+            questionID: after ? "confirm-after" : "confirm-before",
+            text: after ? "Accept leaving old queue links alone?" : "Ship this PR without: Missing empty-input coverage?",
+            explanation: after ? confirmationExample : """
+            Context:
+            The revision proposes leaving review findings out of this PR. Check the finding and evidence before deciding.
+            Leave it out of this PR: allow the PR to proceed without the test.
+            Do it in this PR now: resume the revision to fix these findings in this PR.
+            Recommendation:
+            Confirm if the evidence justifies the scope; reject if the finding must be fixed here.
+            Details:
+            - C2 [medium] Missing empty-input coverage (scope_disposition, round 1)
+              Finding: Add a test for the empty-input branch in src/parser.rs.
+              Evidence: The parser changes are handled separately in mono#4200, src/parser.rs:42.
+            """,
+            askedAt: "2026-12-03T12:00:00Z", answerInFlight: false, errorMessage: nil,
+            runSummary: "Decide whether the empty-input test belongs in this PR.",
+            choices: after ? confirmationChoices : ["Leave it out of this PR", "Do it in this PR now"]
+        )
+    }
+
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         var question = OperatorQuestionPresentation(
@@ -29,13 +112,13 @@ enum BossOperatorQuestionCapture {
         )
         let legacyChoiceQuestion = OperatorQuestionPresentation(
             questionID: "capture-scope-question",
-            // Generated by finding_confirmation::regression_tests::scope_capture_fixture_is_generated_from_the_decision.
-            text: "Accept leaving finding C2 (medium) out of this PR?",
+            // Action-phrase variant of the empty-input review confirmation fixture.
+            text: "Ship this PR without: Missing empty-input coverage?",
             explanation: """
             Context:
             The revision proposes leaving review findings out of this PR. Check the finding and evidence before deciding.
-            Confirm: accept the scope disposition: accept the recorded dispositions and allow the PR to proceed.
-            Reject: fix the finding in this PR: resume the revision to fix these findings in this PR.
+            Leave it out of this PR: allow the PR to proceed without the test.
+            Do it in this PR now: resume the revision to fix these findings in this PR.
             Recommendation:
             Confirm if the evidence justifies the scope; reject if the finding must be fixed here.
             Details:
@@ -44,8 +127,8 @@ enum BossOperatorQuestionCapture {
               Evidence: The parser changes are handled separately in mono#4200, src/parser.rs:42.
             """,
             askedAt: "2026-12-03T12:00:00Z", answerInFlight: false, errorMessage: nil,
-            runSummary: "A scope disposition needs confirmation.",
-            choices: ["Confirm: accept the scope disposition", "Reject: fix the finding in this PR"]
+            runSummary: "Decide whether the empty-input test belongs in this PR.",
+            choices: ["Leave it out of this PR", "Do it in this PR now"]
         )
         // A split-vs-bypass question as it was asked before the engine named its
         // options: stored without option names, so it keeps Yes / No.
@@ -95,9 +178,9 @@ enum BossOperatorQuestionCapture {
             explanation: """
             Context:
             One review finding needs an empty-input test. Choose whether it belongs in this PR.
-            Confirm: accept the scope disposition:
+            Leave it out of this PR:
             Allow the PR to proceed with the test handled separately.
-            Reject: fix the finding in this PR:
+            Do it in this PR now:
             Resume work to add the test before this PR proceeds.
             Recommendation:
             Fix the test here unless the separate parser change already covers it.
@@ -110,7 +193,7 @@ enum BossOperatorQuestionCapture {
         choiceQuestion.provenance = OperatorQuestionProvenance(
             gatekeeperEventID: "capture-choice", origin: .rewritten,
             decisionSummary: "The review scope needs confirmation.",
-            originalQuestion: .init(text: "Accept the scope disposition?", explanation: "The parser test is separate.")
+            originalQuestion: .init(text: "Ship this PR without the empty-input test?", explanation: "The parser test is separate.")
         )
         let raised = OperatorQuestionPresentation(
             questionID: "capture-unrun-chore", text: "Has the build-host token been renewed?",
@@ -123,31 +206,48 @@ enum BossOperatorQuestionCapture {
         )
         var passthrough = legacySplit
         passthrough.provenance = OperatorQuestionProvenance(gatekeeperEventID: "capture-timeout", origin: .passthroughTimeout)
-        let view = HStack(alignment: .top, spacing: 32) {
-            VStack(alignment: .leading) {
-                CollapsibleWorkBoardSection(
-                    sectionID: "doing-needs-attention", title: "Needs Attention",
-                    count: 5, defaultExpanded: true, countLabel: "5 decisions waiting"
-                ) {
-                    WorkBoardCardOperatorQuestion(slice: .init(presentation: question))
-                    WorkBoardCardOperatorQuestion(slice: .init(presentation: choiceQuestion))
-                    WorkBoardCardOperatorQuestion(slice: .init(presentation: passthrough))
-                    WorkBoardCardOperatorQuestion(slice: .init(presentation: namedSplit))
-                    WorkBoardCardOperatorQuestion(slice: .init(presentation: raised))
+        let view = VStack(alignment: .leading, spacing: 28) {
+            HStack(alignment: .top, spacing: 32) {
+                VStack(alignment: .leading) {
+                    CollapsibleWorkBoardSection(
+                        sectionID: "doing-needs-attention", title: "Needs Attention",
+                        count: 5, defaultExpanded: true, countLabel: "5 decisions waiting"
+                    ) {
+                        WorkBoardCardOperatorQuestion(slice: .init(presentation: question))
+                        WorkBoardCardOperatorQuestion(slice: .init(presentation: choiceQuestion))
+                        WorkBoardCardOperatorQuestion(slice: .init(presentation: passthrough))
+                        WorkBoardCardOperatorQuestion(slice: .init(presentation: namedSplit))
+                        WorkBoardCardOperatorQuestion(slice: .init(presentation: raised))
+                    }
+                }.frame(width: 300)
+                VStack(alignment: .leading) {
+                    Text("Why? — details collapsed initially").font(.headline)
+                    OperatorQuestionDetailPopover(question: question)
                 }
-            }.frame(width: 300)
-            VStack(alignment: .leading) {
-                Text("Why? — details collapsed initially").font(.headline)
-                OperatorQuestionDetailPopover(question: question)
+                VStack(alignment: .leading) {
+                    Text("Why? — details expanded").font(.headline)
+                    OperatorQuestionDetailPopover(question: choiceQuestion, detailsExpanded: true, originalExpanded: true)
+                }
             }
-            VStack(alignment: .leading) {
-                Text("Why? — details expanded").font(.headline)
-                OperatorQuestionDetailPopover(question: choiceQuestion, detailsExpanded: true, originalExpanded: true)
+            HStack(alignment: .top, spacing: 32) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Before — PR #4253").font(.title2.bold())
+                    WorkBoardCardOperatorQuestion(slice: .init(presentation: scopeExampleQuestion(after: false)))
+                    Text("Technical wording behind Details").font(.headline).padding(.top)
+                    Text(scopeExampleQuestion(after: false).choiceItems[0].detail ?? "")
+                        .font(.callout).foregroundStyle(.secondary)
+                }.frame(width: 460)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("After — PR #4253").font(.title2.bold())
+                    WorkBoardCardOperatorQuestion(slice: .init(presentation: scopeExampleQuestion(after: true)))
+                    Text("Confirmation after").font(.title2.bold()).padding(.top)
+                    WorkBoardCardOperatorQuestion(slice: .init(presentation: confirmationExampleQuestion(after: true)))
+                }.frame(width: 460)
             }
         }
         .padding(24)
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 1500),
+            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 2400),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.title = "Boss [agent capture]"

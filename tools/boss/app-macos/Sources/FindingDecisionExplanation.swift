@@ -1,0 +1,88 @@
+import SwiftUI
+
+/// Five owner-facing sections, with an exact option label and reason. Legacy
+/// text is left visible if it does not satisfy the complete presentation shape.
+struct FindingDecisionExplanation: Equatable {
+    static let headings = [
+        "What this question is asking", "What the finding wants",
+        "What the scope increase would be", "What happens if you drop it", "Recommendation"
+    ]
+    let parts: [String]
+    let choice: String
+    let reason: String
+    let details: String?
+
+    init?(_ text: String, choices: [String]) {
+        let labels = Self.headings.map { "\($0):" } + ["Details:"]
+        var parts: [String] = []
+        var lines: [String] = []
+        var next = 0
+        for line in text.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if next < labels.count, trimmed == labels[next] {
+                if next == 0 {
+                    guard lines.allSatisfy({ $0.trimmingCharacters(in: .whitespaces).isEmpty }) else { return nil }
+                } else {
+                    parts.append(lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                next += 1
+                lines = []
+            } else {
+                if next < labels.count, labels.contains(trimmed) { return nil }
+                lines.append(line)
+            }
+        }
+        parts.append(lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
+        guard next >= 5, parts.prefix(5).allSatisfy({ !$0.isEmpty }) else { return nil }
+        let recommendation = parts[4].split(separator: "\n", maxSplits: 1).map(String.init)
+        guard recommendation.count == 2, choices.contains(recommendation[0]),
+              !recommendation[1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        self.parts = Array(parts.prefix(4))
+        choice = recommendation[0]
+        reason = recommendation[1]
+        details = parts.count > 5 ? parts[5] : nil
+    }
+}
+
+struct FindingDecisionContent: View {
+    let explanation: FindingDecisionExplanation
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(explanation.parts.enumerated()), id: \.offset) { index, text in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(FindingDecisionExplanation.headings[index]).bold()
+                    Text(text)
+                }
+            }
+            Text("Recommendation: \(explanation.choice)").bold()
+            Text(explanation.reason)
+            if let details = explanation.details, !details.isEmpty {
+                DisclosureGroup("Technical details") {
+                    Text(details).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .font(.callout)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct FindingRecommendationLabel: View {
+    let choice: String
+    let recommendation: FindingDecisionExplanation?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(choice)
+            if recommendation?.choice == choice, let recommendation {
+                Label("Recommended", systemImage: "star.fill")
+                    .font(.caption.bold()).foregroundStyle(Color.accentColor)
+                Text(recommendation.reason).font(.caption)
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
