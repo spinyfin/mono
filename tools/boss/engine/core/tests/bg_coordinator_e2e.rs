@@ -34,10 +34,10 @@ use boss_engine_coordinator_chat_mock_host::MockHost;
 use boss_protocol::{
     AddDependencyInput, BG_COORDINATOR_USAGE_KIND, BLOCKED_REASON_AWAITING_GATEKEEPER, CreateChoreInput,
     CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, FrontendEvent, FrontendEventEnvelope,
-    FrontendRequest, FrontendRequestEnvelope, GatekeeperDisposition, GatekeeperRefusal, GatekeeperResolution,
-    OperatorAnswer, OperatorAnswerType, OperatorQuestion, OperatorQuestionProvenanceOrigin, OperatorQuestionStatus,
-    ProposalKind, RunDoneOutcome, RunDoneProposalPayload, Task, TaskStatus, TokenUsageRowsRequest, WorkItem,
-    WorkItemPatch, WorkerTierDenialReason,
+    FrontendRequest, FrontendRequestEnvelope, GatekeeperDisposition, GatekeeperEventState, GatekeeperRefusal,
+    GatekeeperResolution, OperatorAnswer, OperatorAnswerType, OperatorQuestion, OperatorQuestionProvenanceOrigin,
+    OperatorQuestionStatus, ProposalKind, RunDoneOutcome, RunDoneProposalPayload, Task, TaskStatus,
+    TokenUsageRowsRequest, WorkItem, WorkItemPatch, WorkerTierDenialReason,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -263,8 +263,15 @@ impl FakeTmux {
     /// clears the tmux session token so `show-environment` reports the session
     /// missing and drops the in-process `MockHost`.
     fn kill_session(&self) {
+        self.clear_session();
+    }
+
+    fn clear_session(&self) {
         self.token.lock().unwrap().take();
-        self.host.lock().unwrap().take();
+        let socket = self.host.lock().unwrap().take().map(|host| host.socket_path.clone());
+        if let Some(path) = socket {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -305,6 +312,7 @@ impl boss_tmux::CommandRunner for FakeTmux {
                 let generation = GenerationStore::new(paths.generations.clone())
                     .open(&record.generation_id)
                     .expect("open generation");
+                let _ = std::fs::remove_file(&paths.host_socket);
                 let mock = Arc::new(MockHost::start(
                     paths.host_socket.parent().expect("host_socket parent"),
                     generation.wire_path(),
@@ -318,8 +326,7 @@ impl boss_tmux::CommandRunner for FakeTmux {
                 String::new()
             }
             Some("if-shell") => {
-                self.host.lock().unwrap().take();
-                self.token.lock().unwrap().take();
+                self.clear_session();
                 String::new()
             }
             _ => String::new(),
@@ -723,7 +730,7 @@ async fn enabling_the_flag_without_acp_fails_open_unavailable() -> Result<()> {
 }
 
 #[tokio::test]
-async fn killing_running_coordinator_mid_turn_fails_open_unavailable() -> Result<()> {
+async fn killing_running_coordinator_mid_turn_redelivers_and_resolves() -> Result<()> {
     let stack = FullStackEngine::spawn(BgCoordinatorOverrides {
         poll_interval: Some(Duration::from_millis(50)),
         sweep_interval: Some(Duration::from_millis(50)),
@@ -733,7 +740,7 @@ async fn killing_running_coordinator_mid_turn_fails_open_unavailable() -> Result
     let mut human = connect_human(&stack.engine).await?;
     stack.enable_flag(&mut human).await?;
     let product_id = create_product(&mut human).await?;
-    let chore = create_chore(&mut human, &product_id, "Mid-turn crash fail-open").await?;
+    let chore = create_chore(&mut human, &product_id, "Mid-turn crash redelivery").await?;
     let db = reopen_db(&stack.engine)?;
     let exec_id = start_running(&db, &chore.id)?;
     let question = sample_question("Should we proceed after coordinator crash?");
@@ -741,20 +748,57 @@ async fn killing_running_coordinator_mid_turn_fails_open_unavailable() -> Result
 
     // Wait for the running background coordinator to claim the event and start
     // evaluating the ACP turn, then kill the `boss-bg-coordinator` session.
-    let (_host, _req_id, _event_id) = stack.wait_for_turn(1).await?;
+    // `kill_session` drops FakeTmux's MockHost, so the next wait is for the
+    // replacement generation's first prompt, not a second prompt on the
+    // killed host.
+    let (_, _, event_id) = stack.wait_for_turn(1).await?;
+    let claimed = db.get_gatekeeper_event(&event_id)?.expect("claimed event");
+    assert_eq!(claimed.state, GatekeeperEventState::Evaluating);
+    assert_eq!(claimed.evaluation_attempts, 0);
     stack.tmux.kill_session();
 
-    let after = human
-        .wait_task(&chore.id, |task| {
-            task.blocked_reason.as_deref() == Some("awaiting_operator_answer") && task.operator_question.is_some()
+    let (host, req_id, redelivered_id) = stack.wait_for_turn(1).await?;
+    assert_eq!(redelivered_id, event_id);
+    let redelivered = db.get_gatekeeper_event(&event_id)?.expect("redelivered event");
+    assert_eq!(redelivered.state, GatekeeperEventState::Evaluating);
+    assert_eq!(redelivered.evaluation_attempts, 1);
+    assert_eq!(db.gatekeeper_digest(None, 20)?.evaluation_requeues, 1);
+
+    let parked = human.fetch_task(&chore.id).await?;
+    assert_eq!(
+        parked.blocked_reason.as_deref(),
+        Some(BLOCKED_REASON_AWAITING_GATEKEEPER)
+    );
+    assert!(
+        parked.operator_question.is_none(),
+        "a single pane death must requeue, not fail-open: {:?}",
+        parked.operator_question
+    );
+
+    let mut bg = BossClient::connect_socket(stack.engine.socket_str()).await?;
+    match bg
+        .send_request(&FrontendRequest::ResolveGatekeeperEvent {
+            event_id: event_id.clone(),
+            decision_summary: "Resolved after the background pane restarted".into(),
+            resolution: GatekeeperResolution::PushBack {
+                feedback: "Proceed with the original plan after the pane restart.".into(),
+            },
         })
-        .await?;
-    let view = after.operator_question.expect("crash fail-open card is visible");
-    assert_eq!(view.text, question.text);
-    let prov = view.provenance.expect("crash unavailable provenance");
-    assert_eq!(prov.origin, OperatorQuestionProvenanceOrigin::PassthroughUnavailable);
-    let event = db.list_gatekeeper_events_for_item(&chore.id)?.remove(0);
-    assert_eq!(event.disposition, Some(GatekeeperDisposition::PassthroughUnavailable));
+        .await?
+    {
+        FrontendEvent::GatekeeperEvent { detail } => {
+            assert_eq!(detail.event.id, event_id);
+            assert_eq!(detail.event.disposition, Some(GatekeeperDisposition::PushedBack));
+        }
+        other => return Err(anyhow!("unexpected ResolveGatekeeperEvent: {other:?}")),
+    }
+    host.finish_prompt(req_id);
+
+    let after = db.get_gatekeeper_event(&event_id)?.expect("resolved event");
+    assert_eq!(after.state, GatekeeperEventState::Resolved);
+    assert_eq!(after.disposition, Some(GatekeeperDisposition::PushedBack));
+    let task = human.fetch_task(&chore.id).await?;
+    assert!(task.operator_question.is_none(), "{task:?}");
     Ok(())
 }
 

@@ -1393,8 +1393,9 @@ pub struct PrPollStateOutcome {
 }
 pub use gatekeeper::{
     GATEKEEPER_EVALUATION_DEADLINE_SECS, GATEKEEPER_QUEUED_DEADLINE_SECS, GatekeeperIngressOutcome,
-    GatekeeperPromotionSummary, GatekeeperStartupReconciliation, MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS,
-    MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR, MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION,
+    GatekeeperPromotionSummary, GatekeeperSessionEndOutcome, GatekeeperStartupReconciliation,
+    MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS, MAX_GATEKEEPER_EVALUATION_ATTEMPTS, MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR,
+    MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION,
 };
 pub use pr_flow::QueuedMergeQueueMember;
 #[cfg(any(test, feature = "test-support"))]

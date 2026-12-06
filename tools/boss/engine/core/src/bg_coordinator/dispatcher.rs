@@ -15,7 +15,7 @@ use super::{
         BgStartBriefInputs, compose_bg_start_brief, compose_handoff_delta, compose_turn_prompt, handoff_write_marker,
     },
 };
-use crate::work::WorkDb;
+use crate::work::{GatekeeperSessionEndOutcome, WorkDb};
 
 pub(crate) const POST_RESOLUTION_GRACE_SECS: i64 = 15;
 
@@ -199,7 +199,8 @@ impl BgCoordinatorDispatcher {
             .filter(|event| event.state == GatekeeperEventState::Evaluating)
         {
             if event.coordinator_spawn_token.as_deref() != Some(&session.record.spawn_token) {
-                self.promote(&event.id).await?;
+                self.requeue_after_session_end(&event.id, "background coordinator session ended")
+                    .await?;
                 continue;
             }
             if !idle {
@@ -209,6 +210,11 @@ impl BgCoordinatorDispatcher {
                 // The adapter finished without a terminal resolution. Never
                 // replay the completed mutation turn just to obtain an answer.
                 self.observer.bind(None);
+                tracing::warn!(
+                    event_id = %event.id,
+                    reason = "adapter finished without a terminal resolution",
+                    "promoted gatekeeper event to fail-open passthrough"
+                );
                 self.promote(&event.id).await?;
                 continue;
             }
@@ -237,6 +243,9 @@ impl BgCoordinatorDispatcher {
             return Ok(false);
         }
         self.observer.bind(None);
+        // Reload after possible session-end requeues so the replacement
+        // generation can claim the event in this drain.
+        let events = self.db.active_bg_coordinator_events()?;
         if let Some(event) = events.iter().find(|event| event.state == GatekeeperEventState::Queued)
             && let Some(claimed) = self
                 .db
@@ -352,6 +361,16 @@ impl BgCoordinatorDispatcher {
                 generation_id = %session.record.generation_id,
                 "failed to persist background coordinator handoff sync marker"
             );
+        }
+        Ok(())
+    }
+
+    async fn requeue_after_session_end(&self, event_id: &str, reason: &str) -> Result<()> {
+        match self.db.requeue_evaluating_gatekeeper_event(event_id, reason)? {
+            Some(GatekeeperSessionEndOutcome::Passthrough(summary)) => {
+                self.sweep.notify_promoted(std::slice::from_ref(summary.as_ref())).await;
+            }
+            Some(GatekeeperSessionEndOutcome::Requeued { .. }) | None => {}
         }
         Ok(())
     }

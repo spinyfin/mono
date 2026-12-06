@@ -15,6 +15,7 @@ use super::{
 };
 use crate::coordinator_tmux::CoordinatorRestartFailures;
 use crate::gatekeeper_timeout_sweep::GatekeeperTimeoutSweep;
+use crate::work::GatekeeperSessionEndOutcome;
 
 const POLL: Duration = Duration::from_secs(10);
 // Seven days of coordinator_usage_slices, observed via boss cost rows on
@@ -148,8 +149,29 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                         }
                     }
                     Err(error) => {
-                        available.store(false, Ordering::Release);
-                        let _ = supervisor.host.db.set_bg_coordinator_available(false);
+                        if let Some(live) = session.as_ref() {
+                            match supervisor.host.db.requeue_evaluating_gatekeeper_events_for_session(
+                                &live.record.spawn_token,
+                                "background coordinator session ended",
+                            ) {
+                                Ok(outcomes) => {
+                                    let promoted: Vec<_> = outcomes
+                                        .into_iter()
+                                        .filter_map(|outcome| match outcome {
+                                            GatekeeperSessionEndOutcome::Passthrough(summary) => Some(*summary),
+                                            GatekeeperSessionEndOutcome::Requeued { .. } => None,
+                                        })
+                                        .collect();
+                                    sweep.notify_promoted(&promoted).await;
+                                }
+                                Err(requeue_error) => {
+                                    tracing::error!(
+                                        ?requeue_error,
+                                        "failed to requeue evaluating gatekeeper events after session end"
+                                    );
+                                }
+                            }
+                        }
                         failures.record_failure();
                         retry_at =
                             Instant::now() + CoordinatorRestartFailures::churn_backoff(failures.consecutive_failures());
@@ -159,7 +181,11 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                         }
                         started = false;
                         cancelled_at = None;
-                        sweep.run_pass(boss_engine_utils::epoch_time::now_epoch_secs()).await;
+                        if failures.consecutive_failures() >= CoordinatorRestartFailures::LIMIT {
+                            available.store(false, Ordering::Release);
+                            let _ = supervisor.host.db.set_bg_coordinator_available(false);
+                            sweep.run_pass(boss_engine_utils::epoch_time::now_epoch_secs()).await;
+                        }
                     }
                 }
             }

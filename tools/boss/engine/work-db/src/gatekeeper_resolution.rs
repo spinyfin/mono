@@ -195,7 +195,15 @@ impl WorkDb {
             .iter()
             .map(|id| self.gatekeeper_event_detail(id))
             .collect::<Result<Vec<_>>>()?;
-        Ok(GatekeeperDigest { events, notes })
+        let evaluation_requeues = events
+            .iter()
+            .map(|detail| detail.event.evaluation_attempts)
+            .fold(0u32, u32::saturating_add);
+        Ok(GatekeeperDigest {
+            events,
+            evaluation_requeues,
+            notes,
+        })
     }
 
     pub fn write_gatekeeper_notes(&self, binding: &GatekeeperBinding, credential: &str, body: &str) -> Result<()> {

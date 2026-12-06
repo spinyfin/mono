@@ -43,6 +43,9 @@ pub struct GatekeeperEventDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatekeeperDigest {
+    /// Session-death evaluation requeues across `events` (`evaluation_attempts` sum).
+    #[serde(default)]
+    pub evaluation_requeues: u32,
     pub events: Vec<GatekeeperEventDetail>,
     pub notes: String,
 }
@@ -198,6 +201,15 @@ pub const DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS: i64 = 300;
 
 /// Cadence (seconds) of `gatekeeper_timeout_sweep`.
 pub const GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS: u64 = 15;
+
+/// Maximum session-death evaluation attempts for one gatekeeper event.
+/// Each session end while the event is `evaluating` increments the counter;
+/// reaching this cap fails open (`passthrough_unavailable`) with a logged
+/// retry-cap reason. The evaluation deadline remains the wall-clock bound.
+///
+/// Default `3`: the original evaluation plus two respawn redeliveries, then
+/// fail-open so a crash loop cannot pin a worker question forever.
+pub const DEFAULT_MAX_GATEKEEPER_EVALUATION_ATTEMPTS: u32 = 3;
 
 /// What worker signal created a `gatekeeper_events` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,6 +427,7 @@ pub enum GatekeeperActionKind {
     AddDependency,
     ForwardCard,
     RaiseCard,
+    RequeueEvent,
 }
 
 impl GatekeeperActionKind {
@@ -432,6 +445,7 @@ impl GatekeeperActionKind {
         Self::AddDependency,
         Self::ForwardCard,
         Self::RaiseCard,
+        Self::RequeueEvent,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -449,6 +463,7 @@ impl GatekeeperActionKind {
             Self::AddDependency => "add_dependency",
             Self::ForwardCard => "forward_card",
             Self::RaiseCard => "raise_card",
+            Self::RequeueEvent => "requeue_event",
         }
     }
 }
@@ -477,6 +492,7 @@ impl std::str::FromStr for GatekeeperActionKind {
             "add_dependency" => Ok(Self::AddDependency),
             "forward_card" => Ok(Self::ForwardCard),
             "raise_card" => Ok(Self::RaiseCard),
+            "requeue_event" => Ok(Self::RequeueEvent),
             other => Err(format!("unknown gatekeeper action_kind `{other}`")),
         }
     }
@@ -492,6 +508,11 @@ pub struct GatekeeperEvent {
     pub execution_id: String,
 
     pub created_at: String,
+    /// Session-death requeues. Incremented when an evaluating turn is returned
+    /// to the queue after the background coordinator session ends.
+    #[serde(default)]
+    #[builder(default)]
+    pub evaluation_attempts: u32,
     pub original_payload_json: String,
     pub state: GatekeeperEventState,
     pub task_description_sha256: String,
@@ -680,6 +701,19 @@ mod tests {
             .created_at("1")
             .build();
         assert_eq!(created.detail_summary().as_deref(), Some("created via gatekeeper"));
+
+        let requeue = GatekeeperAction::builder()
+            .id("gka_5")
+            .gatekeeper_event_id("gk_1")
+            .action_kind(GatekeeperActionKind::RequeueEvent)
+            .target_id("task_1")
+            .detail_json(r#"{"reason":"background coordinator session ended","attempt":2,"summary":"requeued after session ended (attempt 2)"}"#)
+            .created_at("1")
+            .build();
+        assert_eq!(
+            requeue.detail_summary().as_deref(),
+            Some("requeued after session ended (attempt 2)")
+        );
     }
 
     #[test]

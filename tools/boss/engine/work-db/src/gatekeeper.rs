@@ -11,9 +11,10 @@ use anyhow::Result;
 use boss_protocol::{
     Attention, AttentionGroup, BLOCKED_REASON_AWAITING_GATEKEEPER, DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS,
     DEFAULT_GATEKEEPER_QUEUED_DEADLINE_SECS, DEFAULT_MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS,
-    DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR, DEFAULT_MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION,
-    GATEKEEPER_STORM_WINDOW_SECS, GatekeeperAction, GatekeeperActionKind, GatekeeperDisposition, GatekeeperEvent,
-    GatekeeperEventState, GatekeeperTriggerKind, OperatorQuestion,
+    DEFAULT_MAX_GATEKEEPER_EVALUATION_ATTEMPTS, DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR,
+    DEFAULT_MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION, GATEKEEPER_STORM_WINDOW_SECS, GatekeeperAction,
+    GatekeeperActionKind, GatekeeperDisposition, GatekeeperEvent, GatekeeperEventState, GatekeeperTriggerKind,
+    OperatorQuestion,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -24,6 +25,7 @@ use crate::event_publish::{PendingEvents, commit_and_publish};
 pub const MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION: u32 = DEFAULT_MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION;
 pub const MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS: u32 = DEFAULT_MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS;
 pub const MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR: u32 = DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR;
+pub const MAX_GATEKEEPER_EVALUATION_ATTEMPTS: u32 = DEFAULT_MAX_GATEKEEPER_EVALUATION_ATTEMPTS;
 pub const GATEKEEPER_QUEUED_DEADLINE_SECS: i64 = DEFAULT_GATEKEEPER_QUEUED_DEADLINE_SECS;
 pub const GATEKEEPER_EVALUATION_DEADLINE_SECS: i64 = DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS;
 
@@ -72,6 +74,14 @@ pub struct GatekeeperPromotionSummary {
     pub question_attention: Option<(Attention, AttentionGroup)>,
 }
 
+/// Result of returning an evaluating gatekeeper event to the queue after the
+/// background coordinator session that claimed it ended.
+#[derive(Debug, Clone)]
+pub enum GatekeeperSessionEndOutcome {
+    Requeued { event_id: String, evaluation_attempts: u32 },
+    Passthrough(Box<GatekeeperPromotionSummary>),
+}
+
 /// Result of boot-time crash recovery for active `gatekeeper_events`.
 #[derive(Debug, Default)]
 pub struct GatekeeperStartupReconciliation {
@@ -95,7 +105,7 @@ pub(crate) const GATEKEEPER_EVENT_SELECT: &str = "
 SELECT id, work_item_id, product_id, execution_id, proposal_id, operator_question_id,
        trigger_kind, original_payload_json, task_snapshot_updated_at, task_description_sha256,
        state, disposition, decision_summary, result_question_id, coordinator_spawn_token,
-       created_at, started_at, resolved_at
+       created_at, started_at, resolved_at, evaluation_attempts
 FROM gatekeeper_events";
 
 pub(crate) fn map_gatekeeper_event(row: &Row<'_>) -> rusqlite::Result<GatekeeperEvent> {
@@ -134,6 +144,7 @@ pub(crate) fn map_gatekeeper_event(row: &Row<'_>) -> rusqlite::Result<Gatekeeper
         .created_at(row.get::<_, String>(15)?)
         .maybe_started_at(row.get::<_, Option<String>>(16)?)
         .maybe_resolved_at(row.get::<_, Option<String>>(17)?)
+        .evaluation_attempts(u32::try_from(row.get::<_, i64>(18)?.max(0)).unwrap_or(u32::MAX))
         .build())
 }
 
@@ -824,8 +835,8 @@ fn insert_gatekeeper_event_row(conn: &Connection, event: &GatekeeperEvent) -> Re
             id, work_item_id, product_id, execution_id, proposal_id, operator_question_id,
             trigger_kind, original_payload_json, task_snapshot_updated_at, task_description_sha256,
             state, disposition, decision_summary, result_question_id, coordinator_spawn_token,
-            created_at, started_at, resolved_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            created_at, started_at, resolved_at, evaluation_attempts
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             event.id,
             event.work_item_id,
@@ -845,6 +856,7 @@ fn insert_gatekeeper_event_row(conn: &Connection, event: &GatekeeperEvent) -> Re
             event.created_at,
             event.started_at,
             event.resolved_at,
+            i64::from(event.evaluation_attempts),
         ],
     )?;
     Ok(())
@@ -1306,6 +1318,7 @@ fn promote_gatekeeper_event_passthrough_in_tx(
     event_id: &str,
     disposition: GatekeeperDisposition,
     now: &str,
+    reason: Option<&str>,
 ) -> Result<Option<GatekeeperPromotionSummary>> {
     anyhow::ensure!(
         disposition.is_passthrough(),
@@ -1329,13 +1342,22 @@ fn promote_gatekeeper_event_passthrough_in_tx(
         "UPDATE gatekeeper_events
          SET state = 'passthrough',
              disposition = ?2,
+             decision_summary = COALESCE(?4, decision_summary),
              resolved_at = ?3
          WHERE id = ?1 AND state IN ('queued', 'evaluating')",
-        params![event.id, disposition.as_str(), now],
+        params![event.id, disposition.as_str(), now, reason],
     )?;
     if changed == 0 {
         return Ok(None);
     }
+    tracing::warn!(
+        event_id = %event.id,
+        prior_state = %event.state,
+        %disposition,
+        evaluation_attempts = event.evaluation_attempts,
+        reason = reason.unwrap_or(disposition.as_str()),
+        "promoted gatekeeper event to fail-open passthrough"
+    );
 
     let mut question_attention = None;
     match event.trigger_kind {
@@ -1416,6 +1438,85 @@ fn promote_gatekeeper_event_passthrough_in_tx(
         operator_question_id: event.operator_question_id,
         coordinator_spawn_token: event.coordinator_spawn_token,
         question_attention,
+    }))
+}
+
+fn requeue_evaluating_gatekeeper_event_in_tx(
+    tx: &Transaction<'_>,
+    pending: &mut PendingEvents,
+    event_id: &str,
+    reason: &str,
+) -> Result<Option<GatekeeperSessionEndOutcome>> {
+    let Some(event) = tx
+        .query_row(
+            &format!("{GATEKEEPER_EVENT_SELECT} WHERE id = ?1"),
+            [event_id],
+            map_gatekeeper_event,
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if event.state != GatekeeperEventState::Evaluating {
+        return Ok(None);
+    }
+    let now = now_string();
+    let attempts = event.evaluation_attempts.saturating_add(1);
+    tx.execute(
+        "UPDATE gatekeeper_events SET evaluation_attempts = ?2 WHERE id = ?1 AND state = 'evaluating'",
+        params![event_id, i64::from(attempts)],
+    )?;
+    if attempts >= MAX_GATEKEEPER_EVALUATION_ATTEMPTS {
+        let passthrough_reason = format!(
+            "{reason}: evaluation retry cap ({MAX_GATEKEEPER_EVALUATION_ATTEMPTS}) exceeded after {attempts} attempts"
+        );
+        return Ok(promote_gatekeeper_event_passthrough_in_tx(
+            tx,
+            pending,
+            event_id,
+            GatekeeperDisposition::PassthroughUnavailable,
+            &now,
+            Some(&passthrough_reason),
+        )?
+        .map(|summary| GatekeeperSessionEndOutcome::Passthrough(Box::new(summary))));
+    }
+    let changed = tx.execute(
+        "UPDATE gatekeeper_events
+         SET state = 'queued',
+             started_at = NULL,
+             coordinator_spawn_token = NULL,
+             evaluation_attempts = ?2
+         WHERE id = ?1 AND state = 'evaluating'",
+        params![event_id, i64::from(attempts)],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    let summary = format!("requeued after session ended (attempt {attempts})");
+    let detail = serde_json::json!({
+        "reason": reason,
+        "attempt": attempts,
+        "previous_spawn_token": event.coordinator_spawn_token,
+        "summary": summary,
+    });
+    record_gatekeeper_action_in_tx(
+        tx,
+        event_id,
+        GatekeeperActionKind::RequeueEvent,
+        &event.work_item_id,
+        &detail.to_string(),
+        &now,
+    )?;
+    tracing::info!(
+        event_id,
+        evaluation_attempts = attempts,
+        reason,
+        previous_spawn_token = event.coordinator_spawn_token.as_deref(),
+        "requeued gatekeeper event after coordinator session ended"
+    );
+    Ok(Some(GatekeeperSessionEndOutcome::Requeued {
+        event_id: event.id,
+        evaluation_attempts: attempts,
     }))
 }
 
@@ -1645,9 +1746,52 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
         let now = now_string();
-        let promoted = promote_gatekeeper_event_passthrough_in_tx(&tx, &mut pending, event_id, disposition, &now)?;
+        let promoted =
+            promote_gatekeeper_event_passthrough_in_tx(&tx, &mut pending, event_id, disposition, &now, None)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(promoted)
+    }
+
+    /// Return an evaluating event to `queued` after the claiming session ended,
+    /// incrementing `evaluation_attempts`. Hits the retry cap fail open.
+    pub fn requeue_evaluating_gatekeeper_event(
+        &self,
+        event_id: &str,
+        reason: &str,
+    ) -> Result<Option<GatekeeperSessionEndOutcome>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
+        let outcome = requeue_evaluating_gatekeeper_event_in_tx(&tx, &mut pending, event_id, reason)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(outcome)
+    }
+
+    /// Requeue every evaluating event claimed by `spawn_token` (session death).
+    pub fn requeue_evaluating_gatekeeper_events_for_session(
+        &self,
+        spawn_token: &str,
+        reason: &str,
+    ) -> Result<Vec<GatekeeperSessionEndOutcome>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let event_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM gatekeeper_events
+                 WHERE state = 'evaluating' AND coordinator_spawn_token = ?1
+                 ORDER BY CAST(created_at AS INTEGER) ASC, id ASC",
+            )?;
+            collect_rows(stmt.query_map([spawn_token], |row| row.get(0))?)?
+        };
+        let mut pending = PendingEvents::new();
+        let mut outcomes = Vec::with_capacity(event_ids.len());
+        for event_id in event_ids {
+            if let Some(outcome) = requeue_evaluating_gatekeeper_event_in_tx(&tx, &mut pending, &event_id, reason)? {
+                outcomes.push(outcome);
+            }
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(outcomes)
     }
 
     /// Atomically promote every active `gatekeeper_events` row whose age from
@@ -1666,7 +1810,12 @@ impl WorkDb {
         let overdue_ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM gatekeeper_events
-                 WHERE (state = 'queued' AND CAST(created_at AS INTEGER) <= ?1)
+                 WHERE (state = 'queued'
+                        AND evaluation_attempts = 0
+                        AND CAST(created_at AS INTEGER) <= ?1)
+                    OR (state = 'queued'
+                        AND evaluation_attempts > 0
+                        AND CAST(created_at AS INTEGER) <= ?2)
                     OR (state = 'evaluating' AND CAST(created_at AS INTEGER) <= ?2)
                  ORDER BY CAST(created_at AS INTEGER) ASC, id ASC",
             )?;
@@ -1685,6 +1834,7 @@ impl WorkDb {
                 &event_id,
                 GatekeeperDisposition::PassthroughTimeout,
                 &now,
+                Some("evaluation or queue deadline elapsed"),
             )? {
                 promoted.push(summary);
             }
@@ -1721,6 +1871,7 @@ impl WorkDb {
                 &event_id,
                 GatekeeperDisposition::PassthroughUnavailable,
                 &now,
+                Some("background coordinator unavailable"),
             )? {
                 promoted.push(summary);
             }

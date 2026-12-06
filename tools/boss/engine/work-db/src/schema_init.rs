@@ -1518,6 +1518,10 @@ mod floor_tests {
             Box::new(|c| super::super::conflict_stop::migrate_declared_blocker(c).unwrap()),
         ));
         steps.push((
+            super::super::schema_gatekeeper::EVALUATION_ATTEMPTS_MIGRATION_ID,
+            Box::new(|c| super::super::schema_gatekeeper::migrate_evaluation_attempts(c).unwrap()),
+        ));
+        steps.push((
             super::super::schema_gatekeeper_guard::MIGRATION_ID,
             Box::new(|c| super::super::schema_gatekeeper_guard::migrate(c).unwrap()),
         ));

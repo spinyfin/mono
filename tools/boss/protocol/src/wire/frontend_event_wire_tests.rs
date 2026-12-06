@@ -71,6 +71,7 @@ fn tag_cases() -> Vec<TagCase> {
             event: FrontendEvent::GatekeeperDigest {
                 digest: crate::GatekeeperDigest {
                     events: vec![],
+                    evaluation_requeues: 0,
                     notes: String::new(),
                 },
             },

@@ -588,6 +588,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: driver_allocation::traffic_split_migration::migrate,
         },
         Migration {
+            id: schema_gatekeeper::EVALUATION_ATTEMPTS_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: schema_gatekeeper::migrate_evaluation_attempts,
+        },
+        Migration {
             id: schema_gatekeeper_guard::MIGRATION_ID.into(),
             legacy_version: None,
             apply: schema_gatekeeper_guard::migrate,
