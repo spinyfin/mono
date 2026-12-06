@@ -806,6 +806,10 @@ struct WorkTaskRuntime: Hashable {
     /// Engine-selected queued label. The app paints `text` and localizes
     /// each `tooltipTimes` epoch. Mirrors `TaskRuntime.queued_display`.
     var queuedDisplay: QueuedDisplay? = nil
+    /// Who acts next to unblock this wait: `"boss"`, `"human"`, or `"external"`.
+    var nextActor: String? = nil
+    /// Compact wait chain from the immediate parent to the root blocker.
+    var waitChain: [WaitBlockerRef] = []
 }
 
 /// One row from `work_item_dependencies` — the dependent is gated by

@@ -1,0 +1,360 @@
+//! Wait-root walk: a 3-level chain ending at a mergeable PR, a chain ending
+//! at a running run, multiple roots, and a cycle.
+use super::*;
+use crate::wait_root;
+use crate::{PrOpenState, PrStateChecker};
+use boss_protocol::{
+    AddDependencyInput, CreateChoreInput, CreateExecutionInput, CreateProductInput, CreateRevisionInput, ExecutionKind,
+    ExecutionStatus, NEXT_ACTOR_BOSS, NEXT_ACTOR_HUMAN,
+};
+
+struct OpenPrChecker;
+impl PrStateChecker for OpenPrChecker {
+    fn check(&self, _pr_url: &str) -> Result<PrOpenState> {
+        Ok(PrOpenState::Open)
+    }
+}
+
+fn product(db: &WorkDb, name: &str) -> String {
+    db.create_product(CreateProductInput {
+        name: name.to_owned(),
+        repo_remote_url: Some("https://github.com/spinyfin/mono.git".to_owned()),
+        ..Default::default()
+    })
+    .unwrap()
+    .id
+}
+
+fn chore(db: &WorkDb, product_id: &str, name: &str) -> Task {
+    db.create_chore(
+        CreateChoreInput::builder()
+            .product_id(product_id)
+            .name(name)
+            .autostart(false)
+            .build(),
+    )
+    .unwrap()
+}
+
+fn revision(db: &WorkDb, parent_id: &str, name: &str) -> Task {
+    db.create_revision(
+        CreateRevisionInput::builder()
+            .parent_task_id(parent_id)
+            .name(name)
+            .description(name)
+            .autostart(false)
+            .build(),
+        &OpenPrChecker,
+    )
+    .unwrap()
+}
+
+fn set_in_review(db: &WorkDb, id: &str, pr_url: &str, ci: &str, mergeable: &str) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2, ci_required_state = ?3,
+                    pr_mergeable_state = ?4, pr_head_sha = 'head' WHERE id = ?1",
+            rusqlite::params![id, pr_url, ci, mergeable],
+        )
+        .unwrap();
+}
+
+fn block_on(db: &WorkDb, dependent: &str, prerequisite: &str) {
+    db.add_dependency(AddDependencyInput {
+        dependent: dependent.to_owned(),
+        prerequisite: prerequisite.to_owned(),
+        relation: Some("blocks".to_owned()),
+    })
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency' WHERE id = ?1",
+            [dependent],
+        )
+        .unwrap();
+}
+
+fn findings_verdict(db: &WorkDb, owner: &str, revision_id: &str) {
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(owner)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+        WorkDb::insert_review_verdict_in_tx(
+            &conn,
+            &execution.id,
+            owner,
+            &crate::ReviewVerdictInput {
+                head_sha: Some("head".to_owned()),
+                findings_count: 2,
+                revision_warranted: true,
+                gate_outcome: "completed_with_findings",
+            },
+        )
+        .unwrap();
+    }
+    db.set_review_verdict_revision_task_id(&execution.id, revision_id)
+        .unwrap();
+}
+
+fn runtime_of<'a>(tree: &'a boss_protocol::WorkTree, id: &str) -> &'a TaskRuntime {
+    tree.task_runtimes
+        .iter()
+        .find(|rt| rt.work_item_id == id)
+        .unwrap_or_else(|| panic!("{id} missing from board runtimes"))
+}
+
+fn card<'a>(tree: &'a boss_protocol::WorkTree, id: &str) -> &'a Task {
+    tree.chores
+        .iter()
+        .chain(tree.tasks.iter())
+        .find(|t| t.id == id)
+        .unwrap_or_else(|| panic!("{id} missing from board"))
+}
+
+/// Review card waits on a findings revision that is itself blocked on a
+/// mergeable PR: the card names the mergeable PR and says the person acts next.
+#[test]
+fn three_level_chain_ending_at_mergeable_pr_is_your_move() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root mergeable");
+    let parent = chore(&db, &product_id, "Parent review card");
+    set_in_review(
+        &db,
+        &parent.id,
+        "https://github.com/spinyfin/mono/pull/4323",
+        "success",
+        "mergeable",
+    );
+    let findings = revision(&db, &parent.id, "Fix review findings");
+    let dep = chore(
+        &db,
+        &product_id,
+        "Check design_investigation_model in effort compatibility test",
+    );
+    set_in_review(
+        &db,
+        &dep.id,
+        "https://github.com/spinyfin/mono/pull/4339",
+        "success",
+        "mergeable",
+    );
+    block_on(&db, &findings.id, &dep.id);
+    findings_verdict(&db, &parent.id, &findings.id);
+
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let rt = runtime_of(&tree, &parent.id);
+    assert_eq!(rt.dispatch_wait_reason.as_deref(), Some("revision_pending"));
+    assert_eq!(
+        rt.dispatch_wait_label.as_deref(),
+        Some(
+            "Waiting on mono#4339 'Check design_investigation_model in effort compatibility test': ready to merge (your move)"
+        )
+    );
+    assert_eq!(rt.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+    let blocker = rt.dispatch_wait_blocker.as_ref().expect("root blocker");
+    assert_eq!(blocker.work_item_id, dep.id);
+    assert_eq!(blocker.pr_label.as_deref(), Some("mono#4339"));
+    assert_eq!(blocker.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+    assert!(
+        rt.wait_chain.iter().any(|hop| hop.work_item_id == findings.id),
+        "chain should name the findings revision hop: {:?}",
+        rt.wait_chain
+    );
+    assert!(
+        rt.wait_chain.iter().any(|hop| hop.work_item_id == dep.id),
+        "chain should end at the mergeable PR: {:?}",
+        rt.wait_chain
+    );
+
+    let parent_card = card(&tree, &parent.id);
+    let rev_status = parent_card
+        .in_progress_revision_status
+        .as_ref()
+        .expect("parent carries revision status");
+    assert_eq!(
+        rev_status.summary,
+        "Waiting on mono#4339 'Check design_investigation_model in effort compatibility test': ready to merge (your move)"
+    );
+    assert_eq!(rev_status.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+}
+
+/// Review card waits on a findings revision that is actually running: name
+/// that revision and say Boss acts next, not a generic "waiting for it to finish".
+#[test]
+fn chain_ending_at_running_run_is_boss() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root running");
+    let parent = chore(&db, &product_id, "Parent review card");
+    set_in_review(
+        &db,
+        &parent.id,
+        "https://github.com/spinyfin/mono/pull/4323",
+        "success",
+        "mergeable",
+    );
+    let findings = revision(&db, &parent.id, "Fix review findings");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&findings.id])
+        .unwrap();
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&findings.id)
+            .kind(ExecutionKind::RevisionImplementation)
+            .status(ExecutionStatus::Running)
+            .build(),
+    )
+    .unwrap();
+    findings_verdict(&db, &parent.id, &findings.id);
+
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let rt = runtime_of(&tree, &parent.id);
+    assert_eq!(rt.dispatch_wait_reason.as_deref(), Some("revision_pending"));
+    assert_eq!(
+        rt.dispatch_wait_label.as_deref(),
+        Some("Waiting on 'Fix review findings': running (Boss)")
+    );
+    assert_eq!(rt.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
+    assert_eq!(
+        rt.dispatch_wait_blocker.as_ref().map(|b| b.work_item_id.as_str()),
+        Some(findings.id.as_str())
+    );
+}
+
+/// Two independent mergeable prerequisites: the caption lists both roots.
+#[test]
+fn multiple_roots_are_listed() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root multi");
+    let waiting = chore(&db, &product_id, "Needs two parsers");
+    let first = chore(&db, &product_id, "Add parser support");
+    let second = chore(&db, &product_id, "Add type checker");
+    set_in_review(
+        &db,
+        &first.id,
+        "https://github.com/spinyfin/mono/pull/4339",
+        "success",
+        "mergeable",
+    );
+    set_in_review(
+        &db,
+        &second.id,
+        "https://github.com/spinyfin/mono/pull/4340",
+        "success",
+        "mergeable",
+    );
+    block_on(&db, &waiting.id, &first.id);
+    db.add_dependency(AddDependencyInput {
+        dependent: waiting.id.clone(),
+        prerequisite: second.id.clone(),
+        relation: Some("blocks".to_owned()),
+    })
+    .unwrap();
+
+    let resolved = {
+        let conn = db.connect().unwrap();
+        wait_root::resolve(&conn, &waiting.id).unwrap()
+    };
+    assert_eq!(resolved.roots.len(), 2, "roots={:?}", resolved.roots);
+    let caption = resolved.caption();
+    assert!(
+        caption.contains("mono#4339") && caption.contains("mono#4340"),
+        "caption={caption}"
+    );
+    assert!(caption.contains("also"), "caption={caption}");
+    assert!(
+        resolved
+            .roots
+            .iter()
+            .all(|hop| hop.next_actor.as_deref() == Some(NEXT_ACTOR_HUMAN))
+    );
+
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let blocked = card(&tree, &waiting.id)
+        .blocked_status_summary
+        .as_ref()
+        .expect("blocked summary");
+    assert!(
+        blocked.summary.contains("mono#4339") && blocked.summary.contains("mono#4340"),
+        "summary={}",
+        blocked.summary
+    );
+}
+
+/// A two-node dependency cycle is reported as an error instead of looping.
+#[test]
+fn cycle_is_reported_as_error() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root cycle");
+    let left = chore(&db, &product_id, "Left");
+    let right = chore(&db, &product_id, "Right");
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at)
+             VALUES (?1, ?2, 'blocks', '1'), (?2, ?1, 'blocks', '1')",
+            rusqlite::params![left.id, right.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO dependency_cycle_members (work_item_id) VALUES (?1), (?2)",
+            rusqlite::params![left.id, right.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency'
+             WHERE id IN (?1, ?2)",
+            rusqlite::params![left.id, right.id],
+        )
+        .unwrap();
+    }
+
+    let resolved = {
+        let conn = db.connect().unwrap();
+        wait_root::resolve(&conn, &left.id).unwrap()
+    };
+    let caption = resolved.caption();
+    assert!(caption.starts_with("Wait cycle:"), "caption={caption}");
+    assert!(
+        caption.contains("'Left'") && caption.contains("'Right'"),
+        "caption={caption}"
+    );
+    assert!(resolved.cycle.is_some());
+    assert!(resolved.roots.is_empty());
+
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let summary = card(&tree, &left.id)
+        .blocked_status_summary
+        .as_ref()
+        .expect("blocked summary");
+    assert!(
+        summary.summary.starts_with("Wait cycle:"),
+        "summary={}",
+        summary.summary
+    );
+    assert_eq!(summary.tone, "attention");
+}
+
+/// `resolve_among` on an empty set runs no statements, so a board with no
+/// revision-pending cards pays nothing for the walk.
+#[test]
+fn empty_resolve_among_is_a_no_op() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let conn = db.connect().unwrap();
+    let resolved = wait_root::resolve_among(&conn, &[]).unwrap();
+    assert!(resolved.is_empty());
+}

@@ -343,6 +343,9 @@ struct WorkCardPopoverView: View {
                     }
                 }
             }
+            if let chain = WorkCardWaitingMetadata.chainLine(runtime.waitChain) {
+                metadataRow("Wait chain", value: chain)
+            }
         }
     }
 
@@ -352,6 +355,9 @@ struct WorkCardPopoverView: View {
             metadataRow("Revision", value: revStatus.summary)
             if let detail = revStatus.detail, !detail.isEmpty, detail != revStatus.summary {
                 metadataRow("Revision detail", value: detail)
+            }
+            if let chain = WorkCardWaitingMetadata.chainLine(revStatus.waitChain) {
+                metadataRow("Wait chain", value: chain)
             }
             ForEach(revStatus.blockers, id: \.workItemID) { blocker in
                 if let prURL = blocker.prURL, !prURL.isEmpty {
@@ -735,6 +741,19 @@ enum WorkCardWaitingMetadata {
             return "\(title) (\(state))"
         }
         return title
+    }
+
+    static func chainLine(_ hops: [WaitBlockerRef]) -> String? {
+        guard hops.count >= 2 else { return nil }
+        return hops.map(hopLabel).joined(separator: " waits on ")
+    }
+
+    static func hopLabel(_ hop: WaitBlockerRef) -> String {
+        let title = hop.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let pr = hop.prLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !pr.isEmpty {
+            return "\(pr) '\(title)'"
+        }
+        return "'\(title)'"
     }
 }
 

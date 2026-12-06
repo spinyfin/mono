@@ -1735,6 +1735,17 @@ pub struct TaskRuntime {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub dispatch_failures: Vec<DispatchFailureAttempt>,
+
+    /// Who acts next to unblock this wait: `"boss"`, `"human"`, or `"external"`.
+    /// Present when the engine walked the wait to a root blocker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_actor: Option<String>,
+
+    /// Compact wait chain from the immediate parent to the root blocker
+    /// (`A waits on B waits on C`). Empty when there is no chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub wait_chain: Vec<WaitBlockerRef>,
 }
 
 /// One recorded failure that fed a `failure_backoff` wait.
@@ -1790,7 +1801,19 @@ pub struct DispatchWaitBlocker {
     /// `"in merge queue, position 2"`, `"CI running"`, `"in progress"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_label: Option<String>,
+    /// Who acts next on this blocker (`"boss"`, `"human"`, `"external"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_actor: Option<String>,
 }
+
+/// Who must act next to unblock a waiting card. Same vocabulary as
+/// merge-blocked popovers (`boss` / `human`), plus `external` for CI,
+/// merge queues, and provider waits.
+pub const NEXT_ACTOR_BOSS: &str = "boss";
+/// The person using Boss: merge, answer a question, or clear a hold.
+pub const NEXT_ACTOR_HUMAN: &str = "human";
+/// CI, a merge queue, or an external provider — not Boss and not the person.
+pub const NEXT_ACTOR_EXTERNAL: &str = "external";
 
 /// A concrete work item or pull request being waited on by a blocked or waiting
 /// item (for example a gating dependency or same-PR writer).
@@ -1811,6 +1834,9 @@ pub struct WaitBlockerRef {
     pub pr_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_label: Option<String>,
+    /// Who acts next on this hop (`"boss"`, `"human"`, `"external"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_actor: Option<String>,
 }
 
 /// Engine-owned structured reason summary for a blocked or waiting card or
@@ -1825,13 +1851,22 @@ pub struct StatusReasonSummary {
     /// Concrete single-line summary owned by the engine.
     pub summary: String,
     /// Optional multi-line supporting details (dependency title/state,
-    /// `blocked_detail`, multiple revisions, etc.).
+    /// `blocked_detail`, multiple revisions, wait chain, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// Concrete blocking items/PRs so popovers can render clickable links.
+    /// Root blockers when the engine walked a wait chain.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub blockers: Vec<WaitBlockerRef>,
+    /// Compact wait chain from the immediate parent to the root
+    /// (`A waits on B waits on C`). Empty when there is no chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub wait_chain: Vec<WaitBlockerRef>,
+    /// Who acts next: `"boss"`, `"human"`, or `"external"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_actor: Option<String>,
     /// `true` when the underlying block reason was missing or unrecognized.
     #[serde(default, skip_serializing_if = "is_false")]
     #[builder(default)]

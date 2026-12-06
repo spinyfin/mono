@@ -65,11 +65,13 @@ fn classify_all(conn: &Connection) -> BTreeMap<String, String> {
                     let reason = wait.reason.clone().expect("a classified item carries a reason");
                     let phrase = boss_engine_storage_values::dispatch_wait::dispatch_wait_phrase(&reason);
                     let label = wait.label.as_deref().expect("a classified item carries a phrase");
-                    assert_eq!(
-                        label, phrase,
-                        "{} carries the phrase of its reason, got {label}",
-                        task.id
-                    );
+                    if !wait.complete_caption {
+                        assert_eq!(
+                            label, phrase,
+                            "{} carries the phrase of its reason, got {label}",
+                            task.id
+                        );
+                    }
                     reason
                 }
                 None => "(none)".to_owned(),

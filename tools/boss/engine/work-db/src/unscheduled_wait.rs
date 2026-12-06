@@ -1064,6 +1064,7 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
     let others = TaskBrief::load(conn, &others)?;
 
     let mut undecided = Vec::new();
+    let mut walk_ids: Vec<&str> = Vec::new();
     for task in rest {
         let review = reviews.get(&roots[&task.id]);
         let outcome = review
@@ -1093,6 +1094,7 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
             name(waits, task, HUMAN_REVIEW);
         } else if revision_pending {
             name(waits, task, DISPATCH_WAIT_REASON_REVISION_PENDING);
+            walk_ids.push(task.id.as_str());
         } else if task.review_required_state.as_deref() == Some("changes_requested")
             || review.is_some_and(|review| review.state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS)
         {
@@ -1123,6 +1125,7 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
         }
     }
     if undecided.is_empty() {
+        apply_wait_roots(conn, waits, &walk_ids)?;
         return Ok(());
     }
 
@@ -1180,17 +1183,36 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
     let outstanding = family_work_among(conn, &owners)?;
     for task in merging {
         let (revision, reviewer) = outstanding.get(&roots[&task.id]).copied().unwrap_or_default();
-        name(
-            waits,
-            task,
-            if revision {
-                DISPATCH_WAIT_REASON_REVISION_PENDING
-            } else if reviewer {
-                DISPATCH_WAIT_REASON_REVIEW_BATCH
-            } else {
-                DISPATCH_WAIT_REASON_AWAITING_MERGE
-            },
-        );
+        if revision {
+            name(waits, task, DISPATCH_WAIT_REASON_REVISION_PENDING);
+            walk_ids.push(task.id.as_str());
+        } else {
+            name(
+                waits,
+                task,
+                if reviewer {
+                    DISPATCH_WAIT_REASON_REVIEW_BATCH
+                } else {
+                    DISPATCH_WAIT_REASON_AWAITING_MERGE
+                },
+            );
+        }
+    }
+    apply_wait_roots(conn, waits, &walk_ids)?;
+    Ok(())
+}
+
+/// Overlay walked root-blocker captions onto waits that currently stop at an
+/// unfinished findings revision. No statements when `walk_ids` is empty.
+fn apply_wait_roots(conn: &Connection, waits: &mut HashMap<String, DispatchWait>, walk_ids: &[&str]) -> Result<()> {
+    if walk_ids.is_empty() {
+        return Ok(());
+    }
+    let resolved = super::wait_root::resolve_among(conn, walk_ids)?;
+    for (id, root) in resolved {
+        if let Some(wait) = waits.get_mut(&id) {
+            wait.apply_root(&root);
+        }
     }
     Ok(())
 }

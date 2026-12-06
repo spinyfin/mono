@@ -624,7 +624,13 @@ pub(crate) fn compute_task_runtime(
             None => latest,
         }
     };
-    let wait = super::queued_wait::for_execution_naming(conn, execution.as_ref(), now, review)?;
+    let wait = super::queued_wait::for_execution_naming(
+        conn,
+        execution.as_ref(),
+        now,
+        review,
+        super::queued_wait::RootWalk::Apply,
+    )?;
     let mut display_expires_at = None;
     let queued_display =
         super::queued_display::for_execution(conn, execution.as_ref(), &wait, now, &mut display_expires_at)?;
@@ -686,6 +692,8 @@ pub(crate) fn compute_task_runtime(
         .maybe_dispatch_wait_blocker(wait.blocker)
         .maybe_queued_display(queued_display)
         .dispatch_failures(wait.failures)
+        .maybe_next_actor(wait.next_actor)
+        .wait_chain(wait.wait_chain)
         .build();
     Ok(ComputedRuntime {
         runtime,
