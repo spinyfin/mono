@@ -1140,12 +1140,15 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "boss-claude-client",
+ "boss-command-runner",
+ "boss-deterministic-resolvers",
  "boss-engine-structured-call",
  "boss-engine-unified-patch",
  "boss-engine-utility-model",
  "boss-github",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

@@ -8,10 +8,15 @@
 
 use anyhow::{Context, Result};
 
-use crate::gh_runner::{gh_output_blocking, run_gh};
+use crate::gh_runner::{gh_output, gh_output_blocking, run_gh};
 
 /// GitHub JSON Accept header shared by every compare call.
 pub const GH_COMPARE_ACCEPT: &str = "Accept: application/vnd.github+json";
+
+/// GitHub unified-diff Accept header for compare calls that need complete text
+/// hunks when `Accept: application/vnd.github+json` omits `files[].patch` on
+/// large files.
+pub const GH_COMPARE_DIFF_ACCEPT: &str = "Accept: application/vnd.github.diff";
 
 /// `repos/{slug}/compare/{base}...{head}` endpoint used by every engine
 /// compare fetcher.
@@ -31,6 +36,21 @@ pub async fn gh_compare_jq(repo_slug: &str, base: &str, head: &str, jq: &str) ->
     let endpoint = gh_compare_endpoint(repo_slug, base, head);
     let stdout = run_gh(&gh_compare_api_args(&endpoint, jq), &format!("gh api {endpoint}")).await?;
     Ok(stdout.trim().to_owned())
+}
+
+/// Shell out to `gh api repos/<repo_slug>/compare/<base>...<head>` with the
+/// GitHub unified-diff `Accept` header, returning raw UTF-8 stdout without
+/// trimming whitespace (which would corrupt space-prefixed blank context lines).
+pub async fn gh_compare_diff(repo_slug: &str, base: &str, head: &str) -> Result<String> {
+    let endpoint = gh_compare_endpoint(repo_slug, base, head);
+    let display = format!("gh api {endpoint}");
+    let output = gh_output(&["api", &endpoint, "-H", GH_COMPARE_DIFF_ACCEPT])
+        .await
+        .with_context(|| format!("failed to spawn `{display}`"))?;
+    if !output.status.success() {
+        anyhow::bail!("`{display}` failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    String::from_utf8(output.stdout).with_context(|| format!("failed to parse `{display}` diff as UTF-8"))
 }
 
 /// Blocking counterpart of [`gh_compare_jq`] for call sites that already

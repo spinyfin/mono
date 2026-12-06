@@ -22,6 +22,17 @@ pub struct ExpectedCounts {
     pub deletions: u64,
 }
 
+/// Parsed `@@ -old +new @@ heading` line. `heading` includes the leading space
+/// when one is present, matching the original header suffix after ` @@`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HunkHeader<'a> {
+    pub old_start: u64,
+    pub old_count: u64,
+    pub new_start: u64,
+    pub new_count: u64,
+    pub heading: &'a str,
+}
+
 fn parse_range(text: &str, prefix: char) -> Result<(u64, u64), InvalidPatchError> {
     let text = text.strip_prefix(prefix).ok_or(InvalidPatchError)?;
     let (start, count) = text.split_once(',').unwrap_or((text, "1"));
@@ -38,6 +49,32 @@ fn parse_range(text: &str, prefix: char) -> Result<(u64, u64), InvalidPatchError
     }
     start.checked_add(count).ok_or(InvalidPatchError)?;
     Ok((start, count))
+}
+
+/// Parse a unified-diff hunk header. Returns `Ok(None)` when `structural_line`
+/// is not a hunk header. Rejects malformed ranges, missing ` @@`, headings
+/// without a leading space, and empty `0,0` hunks.
+pub fn parse_hunk_header(structural_line: &str) -> Result<Option<HunkHeader<'_>>, InvalidPatchError> {
+    let Some(header) = structural_line.strip_prefix("@@ ") else {
+        return Ok(None);
+    };
+    let (ranges, heading) = header.split_once(" @@").ok_or(InvalidPatchError)?;
+    if !heading.is_empty() && !heading.starts_with(' ') {
+        return Err(InvalidPatchError);
+    }
+    let (old, new) = ranges.split_once(' ').ok_or(InvalidPatchError)?;
+    let (old_start, old_count) = parse_range(old, '-')?;
+    let (new_start, new_count) = parse_range(new, '+')?;
+    if old_count == 0 && new_count == 0 {
+        return Err(InvalidPatchError);
+    }
+    Ok(Some(HunkHeader {
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+        heading,
+    }))
 }
 
 /// Validate complete unified hunks and remove position-only line ranges from
@@ -57,26 +94,16 @@ pub fn normalize(patch: &str, expected_counts: Option<ExpectedCounts>) -> Result
     for line in patch.split_inclusive('\n') {
         let line = line.strip_suffix('\n').unwrap_or(line);
         let structural_line = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(header) = structural_line.strip_prefix("@@ ") {
+        if let Some(hunk) = parse_hunk_header(structural_line)? {
             if remaining.is_some_and(|counts| counts != (0, 0)) {
                 return Err(InvalidPatchError);
             }
-            let (ranges, heading) = header.split_once(" @@").ok_or(InvalidPatchError)?;
-            if !heading.is_empty() && !heading.starts_with(' ') {
+            if previous_ends.is_some_and(|(old_end, new_end)| hunk.old_start < old_end || hunk.new_start < new_end) {
                 return Err(InvalidPatchError);
             }
-            let (old, new) = ranges.split_once(' ').ok_or(InvalidPatchError)?;
-            let (old_start, old_count) = parse_range(old, '-')?;
-            let (new_start, new_count) = parse_range(new, '+')?;
-            if old_count == 0 && new_count == 0 {
-                return Err(InvalidPatchError);
-            }
-            if previous_ends.is_some_and(|(old_end, new_end)| old_start < old_end || new_start < new_end) {
-                return Err(InvalidPatchError);
-            }
-            previous_ends = Some((old_start + old_count, new_start + new_count));
-            remaining = Some((old_count, new_count));
-            normalized.push(format!("@@{heading}"));
+            previous_ends = Some((hunk.old_start + hunk.old_count, hunk.new_start + hunk.new_count));
+            remaining = Some((hunk.old_count, hunk.new_count));
+            normalized.push(format!("@@{}", hunk.heading));
             can_mark_no_newline = false;
             continue;
         }

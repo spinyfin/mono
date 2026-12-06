@@ -21,6 +21,7 @@ rust_library(
         "//tools/boss/cli:__pkg__",
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/merge-intent-review:__pkg__",
     ],
     deps = DETERMINISTIC_RESOLVERS_DEPS + all_crate_deps(normal = True),
 )
@@ -39,6 +40,7 @@ rust_library(
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/merge-intent-review:__pkg__",
     ],
     deps = DETERMINISTIC_RESOLVERS_DEPS + all_crate_deps(normal = True),
 )

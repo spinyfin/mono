@@ -34,10 +34,10 @@ fn comparison() -> RangeDiff {
             "additions": 1, "deletions": 1
         }]})
     };
-    RangeDiff {
-        before: source::parse_diff(&patch("approved"), "approved").unwrap(),
-        after: source::parse_diff(&patch("repaired"), "repaired").unwrap(),
-    }
+    RangeDiff::new(
+        source::parse_diff(&patch("approved"), "approved").unwrap(),
+        source::parse_diff(&patch("repaired"), "repaired").unwrap(),
+    )
 }
 
 #[tokio::test]

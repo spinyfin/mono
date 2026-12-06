@@ -36,8 +36,8 @@ pub use keep_both::{InsertionKind, KeepBothResolution, KeepBothScope, keep_both_
 pub use recipe_config::{ConflictRecipe, ConflictRecipesStore, ConflictRules, KeepBothRule};
 pub use registry::{DeclinedFile, FailedFile, RegistryResolution, ResolvedFile, ResolverRegistry};
 pub use resolvers::{
-    BazelModuleLockResolver, CargoLockResolver, InvalidRecipe, KeepBothRuleResolver, KeepBothUnionResolver,
-    RecipeResolver, is_generated_lockfile, rustfmt_command,
+    BazelModuleLockResolver, CargoLockResolver, GeneratedLockResolver, InvalidRecipe, KeepBothRuleResolver,
+    KeepBothUnionResolver, RecipeResolver, is_generated_lockfile, rustfmt_command,
 };
 
 /// Ladder-fixture constructors that inject a
@@ -55,6 +55,10 @@ pub mod inject {
 
     pub fn cargo_lock(runner: Arc<dyn boss_command_runner::CommandRunner>) -> CargoLockResolver {
         CargoLockResolver::with_runner(runner)
+    }
+
+    pub fn generated_lock(runner: Arc<dyn boss_command_runner::CommandRunner>) -> GeneratedLockResolver {
+        GeneratedLockResolver::with_runner(runner)
     }
 }
 
