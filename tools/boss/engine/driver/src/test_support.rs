@@ -183,6 +183,35 @@ impl Drop for GrokHomesOverride {
     }
 }
 
+/// RAII override of [`crate::kiro::KIRO_HOMES_ROOT_ENV`].
+pub struct KiroHomesOverride {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prior: Option<std::ffi::OsString>,
+}
+
+/// Point per-run `KIRO_HOME` resolution at `root` for as long as the
+/// returned guard lives. Mirrors [`grok_homes_override`].
+pub fn kiro_homes_override(root: &Path) -> KiroHomesOverride {
+    let lock = crate::kiro::KIRO_HOMES_ENV_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let prior = std::env::var_os(crate::kiro::KIRO_HOMES_ROOT_ENV);
+    // SAFETY: `lock` is held for the lifetime of the returned guard.
+    unsafe { std::env::set_var(crate::kiro::KIRO_HOMES_ROOT_ENV, root) };
+    KiroHomesOverride { _lock: lock, prior }
+}
+
+impl Drop for KiroHomesOverride {
+    fn drop(&mut self) {
+        // SAFETY: same as in `kiro_homes_override` — the lock this guard
+        // owns is still held, and is released only after this body returns.
+        match self.prior.as_ref() {
+            Some(value) => unsafe { std::env::set_var(crate::kiro::KIRO_HOMES_ROOT_ENV, value) },
+            None => unsafe { std::env::remove_var(crate::kiro::KIRO_HOMES_ROOT_ENV) },
+        }
+    }
+}
+
 /// RAII override of [`crate::agy::AGY_HOMES_ROOT_ENV`], obtained from
 /// [`agy_homes_override`]. Mirrors [`GrokHomesOverride`] — see that type
 /// and [`codex_homes_override`] for the lock-and-set-together rationale.

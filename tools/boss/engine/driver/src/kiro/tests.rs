@@ -387,6 +387,7 @@ if __name__ == "__main__":
 pub(super) struct KiroTestFixture {
     pub(super) _temp: TempDir,
     _env: KiroEnvGuard,
+    _transcript_store: crate::test_support::TranscriptStoreOverride,
     pub(super) workspace: PathBuf,
     pub(super) auth_dir: PathBuf,
 }
@@ -466,10 +467,12 @@ impl KiroTestFixture {
             (KIRO_SKIP_BINARY_ASSERT_ENV, None),
             (KIRO_SKIP_AUTH_PROBE_ENV, None),
         ]);
+        let transcript_store = crate::test_support::transcript_store_override(&homes_root.join("transcripts"));
 
         Self {
             _temp: temp,
             _env: env,
+            _transcript_store: transcript_store,
             workspace,
             auth_dir,
         }
@@ -514,7 +517,7 @@ pub(super) fn populate_ready_session_artifacts(run_id: &str, model: &str, effort
 
     let log_dir = kiro_home.join("logs/20261203T000000-1");
     fs::create_dir_all(&log_dir).unwrap();
-    let sessions_canon = fs::canonicalize(&kiro_home).unwrap().join("sessions");
+    let sessions_canon = fs::canonicalize(kiro_home.join("sessions")).unwrap();
     fs::write(
         log_dir.join("kiro.log"),
         format!(

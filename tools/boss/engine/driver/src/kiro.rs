@@ -18,9 +18,12 @@
 //!   brief until the live session proves Boss's configuration is in force, plus
 //!   first-turn `SessionStart` confirmation.
 //!
-//! Kept unregistered in `DriverRegistry::default()` so production Kiro traffic
-//! remains 0% until approval mediation, turn lifecycle, durable transcripts,
-//! credit reporting, and registration land.
+//! `$KIRO_HOME/sessions` is a symlink into Boss's durable per-execution
+//! transcript store. [`KiroTranscriptSession`] normalises the native
+//! `{id, timestamp, payload}` `messages.jsonl` dialect. Kept unregistered in
+//! `DriverRegistry::default()` so production Kiro traffic remains 0% until
+//! approval mediation, turn lifecycle, durable transcripts, credit reporting,
+//! and registration land.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,8 +40,10 @@ use super::{
     AgentDriver, Capability, CapabilitySet, DriverDescriptor, DriverRuntimeState, EnvDirective, ExecutionWorkspaceKind,
     ModelMenu, PermissionArtifacts, PermissionInput, ProgressFidelity, ProgressIngress, ProgressIngressKind,
     ProgressObservationConfig, ProviderLimitSignal, SettingsLogCheckSpec, SpawnPlan, SpawnRequest,
-    ToolUseInterceptionConfig, ToolUseInterceptionWiring, TurnEnd, WorkerErrorClass,
+    ToolUseInterceptionConfig, ToolUseInterceptionWiring, TranscriptSessionNormalizer, TurnEnd, WorkerErrorClass,
 };
+
+use crate::transcript_store::{durable_transcript_containment_root, persistable_transcript_path};
 
 mod approval_watch;
 pub mod classify_error;
@@ -51,6 +56,7 @@ mod pending_input;
 pub mod permissions;
 pub mod profile;
 mod progress;
+mod transcript;
 mod turn_boundary;
 mod turn_end_recovery;
 
@@ -71,6 +77,7 @@ pub use environment::{
     KIRO_SKIP_AUTH_PROBE_ENV, KIRO_SKIP_BINARY_ASSERT_ENV, KiroBinaryIdentity, KiroNotInstalled,
     parse_kiro_cli_version, refuse_remote_host, verify_admitted_cli_version, verify_kas_version_in_log,
 };
+pub(crate) use home::KIRO_HOMES_DIR_NAME;
 pub use home::{
     BOSS_WORKER_RULES_FILENAME, KIRO_AUTH_DIR_ENV, KIRO_HOMES_ENV_TEST_LOCK, KIRO_HOMES_ROOT_ENV, KiroRuntimeState,
     assert_kiro_home_safe_to_delete, control_dir_for_run, dump_dir_for_run, kiro_home_for_run, kiro_homes_root,
@@ -91,6 +98,12 @@ pub use profile::{
     KIRO_PERMISSION_HOOK_TIMEOUT_SECS, KIRO_UNANSWERED_APPROVAL_DEADLINE_SECS, QUALIFIED_KIRO_CAPABILITIES,
     QUALIFIED_KIRO_TOOLS,
 };
+use transcript::KiroTranscriptSession;
+
+/// Namespace this driver's durable transcripts are filed under in Boss's
+/// worker transcript store. Every caller that resolves, provisions, or grants
+/// access to that directory must agree on it.
+pub const TRANSCRIPT_DRIVER_SLUG: &str = "kiro";
 
 pub const KIRO_SONNET_MODEL: &str = "claude-sonnet-5.5";
 pub const KIRO_OPUS_MODEL: &str = "claude-opus-5.5";
@@ -642,12 +655,29 @@ impl AgentDriver for KiroDriver {
         })
     }
 
-    fn transcript_path_for_session(&self, _raw: &serde_json::Value) -> Option<String> {
-        None
+    fn transcript_path_for_session(&self, raw: &serde_json::Value) -> Option<String> {
+        let s = raw
+            .get("transcriptPath")
+            .or_else(|| raw.get("transcript_path"))
+            .and_then(|v| v.as_str())?;
+        if s.is_empty() {
+            None
+        } else {
+            Some(persistable_transcript_path(Path::new(s)).to_string_lossy().into_owned())
+        }
+    }
+
+    fn transcript_session(&self) -> Option<Box<dyn TranscriptSessionNormalizer>> {
+        Some(Box::new(KiroTranscriptSession::default()))
+    }
+
+    fn transcript_containment_root(&self, run_id: &str) -> anyhow::Result<Option<PathBuf>> {
+        let kiro_home = home::kiro_home_for_run(run_id)?;
+        durable_transcript_containment_root(&kiro_home.join("sessions"), TRANSCRIPT_DRIVER_SLUG, run_id)
     }
 
     fn normalize_transcript_entry(&self, raw: serde_json::Value) -> serde_json::Value {
-        raw
+        transcript::normalize_native_record(raw)
     }
 
     fn extract_error_from_transcript(&self, lines: &[serde_json::Value]) -> Option<String> {

@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use crate::driver::test_support::AgyHarnessAliasDriver;
-use crate::driver::{DriverRegistry, HARNESS_AGY, HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_GROK};
+use crate::driver::{DriverRegistry, HARNESS_AGY, HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_GROK, HARNESS_KIRO};
 use crate::driver_transcript::parse_transcript_with_driver;
 use crate::transcript_markdown::{TranscriptEvent, TranscriptEventKind};
 
@@ -83,6 +83,20 @@ fn native_blocked_marker_jsonl(harness: &str) -> Option<String> {
         // *model's* row that surfaces as assistant text. The driver's own
         // `agy/testdata/` captures hold the other row shapes.
         HARNESS_AGY => Some(AGY_BLOCKED_MARKER_CAPTURE.to_owned()),
+        // Kiro writes `{id, timestamp, payload:{type,…}}` to messages.jsonl
+        // under `$KIRO_HOME/sessions/<workspace-key>/<session-id>/` (measured
+        // 3.8.1 layout). Kiro stays unregistered, so registry-coverage tests
+        // do not hit this arm; `unregistered_kiro_guard_surfaces_blocked_marker`
+        // exercises it through `require_for_guard("kiro")`.
+        HARNESS_KIRO => Some(format!(
+            concat!(
+                r#"{{"id":"u","timestamp":"2026-12-03T17:31:13.158Z","payload":{{"type":"user","content":[{{"type":"text","text":"do the work"}}]}}}}"#,
+                "\n",
+                r#"{{"id":"a","timestamp":"2026-12-03T17:31:21.609Z","payload":{{"type":"assistant","content":[{{"type":"text","text":{marker}}}]}}}}"#,
+                "\n",
+            ),
+            marker = serde_json::to_string(BLOCKED_MARKER).unwrap(),
+        )),
         _ => None,
     }
 }
@@ -176,6 +190,25 @@ fn every_registered_driver_surfaces_blocked_marker_from_its_native_dialect() {
              as assistant text; got {texts:?}",
         );
     }
+}
+
+#[test]
+fn unregistered_kiro_guard_surfaces_blocked_marker_from_native_dialect() {
+    let registry = DriverRegistry::default();
+    let driver = registry
+        .require_for_guard("kiro")
+        .expect("kiro remains available through require_for_guard while unregistered");
+    let jsonl = native_blocked_marker_jsonl(driver.descriptor().harness).unwrap_or_else(|| {
+        panic!(
+            "kiro (harness={}) must resolve a native transcript fixture",
+            driver.descriptor().harness
+        )
+    });
+    let texts = assistant_texts(&parse_transcript_with_driver(Some(driver.as_ref()), &jsonl));
+    assert!(
+        texts.iter().any(|text| text.contains(BLOCKED_MARKER)),
+        "driver kiro: normalizing its native dialect must surface the [blocked] marker; got {texts:?}",
+    );
 }
 
 #[test]

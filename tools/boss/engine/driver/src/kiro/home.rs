@@ -35,6 +35,7 @@ use super::profile::{AGENT_PROFILE_NAME, CLI_SETTINGS_JSON, DEFAULT_PROFILE_MODE
 use crate::ExecutionWorkspaceKind;
 use crate::WorkerKind;
 use crate::scoped_home::{nonempty_env, optional_delegate};
+use crate::transcript_store::provision_durable_sessions;
 
 /// Process-global lock for tests that override [`KIRO_HOMES_ROOT_ENV`] or `HOME`.
 pub use crate::scoped_home::SCOPED_HOME_ENV_TEST_LOCK as KIRO_HOMES_ENV_TEST_LOCK;
@@ -249,9 +250,41 @@ pub fn validate_private_layout(container: &Path, process_home: &Path, kiro_home:
     Ok(())
 }
 
+/// `$KIRO_HOME/sessions` is the one private-tree symlink Boss provisions:
+/// it points at `<state>/executions/<run>/transcripts/kiro/sessions`.
+/// Inner session files remain regular files looked up through that link.
+fn is_durable_sessions_link(path: &Path) -> bool {
+    if path.file_name() != Some(std::ffi::OsStr::new("sessions")) {
+        return false;
+    }
+    if path.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new(KIRO_HOME_LEAF)) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(target) = fs::canonicalize(path) else {
+        return false;
+    };
+    let comps: Vec<_> = target.iter().collect();
+    comps.len() >= 3
+        && comps[comps.len() - 3] == "transcripts"
+        && comps[comps.len() - 2] == super::TRANSCRIPT_DRIVER_SLUG
+        && comps[comps.len() - 1] == "sessions"
+}
+
 pub fn check_private_entry(path: &Path) -> anyhow::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || (meta.is_file() && meta.nlink() != 1) => {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if is_durable_sessions_link(path) {
+                return Ok(());
+            }
+            bail!("kiro private path {} is a symlink or shared hard link", path.display());
+        }
+        Ok(meta) if meta.is_file() && meta.nlink() != 1 => {
             bail!("kiro private path {} is a symlink or shared hard link", path.display());
         }
         Ok(_) => Ok(()),
@@ -262,7 +295,15 @@ pub fn check_private_entry(path: &Path) -> anyhow::Result<()> {
 
 pub fn check_private_tree(path: &Path) -> anyhow::Result<()> {
     check_private_entry(path)?;
-    if path.is_dir() {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("stat private path {}", path.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
         for entry in fs::read_dir(path)? {
             check_private_tree(&entry?.path())?;
         }
@@ -518,6 +559,9 @@ pub fn provision_kiro_home_with_kind(
 
     crate::initial_prompt::provision(&control_dir, &control_dir, prompt_text, &super::KiroDriver::default())
         .context("provisioning Kiro initial-prompt launcher under the Boss-owned control directory")?;
+
+    provision_durable_sessions(&kiro_home, super::TRANSCRIPT_DRIVER_SLUG, run_id)
+        .context("linking KIRO_HOME/sessions into the durable transcript store")?;
 
     write_integrity_artifacts(
         &KiroIntegrityArtifactsInput::builder()

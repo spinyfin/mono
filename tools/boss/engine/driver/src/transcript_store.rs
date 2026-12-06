@@ -1,9 +1,9 @@
 //! Durable storage for the transcripts of isolated agent homes.
 //!
-//! Codex, Grok and Antigravity (`agy`) retain their session records under
+//! Codex, Grok, Kiro and Antigravity (`agy`) retain their session records under
 //! Boss's state root while keeping credentials, hooks, and all other per-run
 //! state in their temporary homes. The per-execution layout mirrors Boss's
-//! other durable artifacts. Codex and Grok link a dedicated `sessions`
+//! other durable artifacts. Codex, Grok and Kiro link a dedicated `sessions`
 //! directory that holds nothing but session JSONL; `agy` has no such
 //! directory (its transcript lives inside the per-conversation `brain/` tree),
 //! so it links `brain` itself — see [`AGY_BRAIN_LEAF`].
@@ -22,6 +22,7 @@ use crate::agy::{
 };
 use crate::codex::CODEX_HOMES_DIR_NAME as CODEX_HOMES_DIR_MARKER;
 use crate::grok::GROK_HOMES_DIR_NAME as GROK_HOMES_DIR_MARKER;
+use crate::kiro::KIRO_HOMES_DIR_NAME as KIRO_HOMES_DIR_MARKER;
 
 /// Test/operator override for the Boss-owned worker transcript-store root.
 pub const WORKER_TRANSCRIPTS_ROOT_ENV: &str = "BOSS_WORKER_TRANSCRIPTS_ROOT";
@@ -79,10 +80,10 @@ pub fn provision_durable_sessions_in(
 /// Make `link` a symlink to `driver`'s durable transcript directory for
 /// `run_id`, creating that directory first.
 ///
-/// The general form of [`provision_durable_sessions_in`]: Codex and Grok link
-/// `<home>/sessions`, `agy` links `<home>/.gemini/antigravity-cli/brain`. The
-/// link's parent must already exist. An existing link is verified rather than
-/// replaced; an empty directory is replaced; a non-empty one is refused.
+/// The general form of [`provision_durable_sessions_in`]: Codex, Grok and Kiro
+/// link `<home>/sessions`, `agy` links `<home>/.gemini/antigravity-cli/brain`.
+/// The link's parent must already exist. An existing link is verified rather
+/// than replaced; an empty directory is replaced; a non-empty one is refused.
 pub fn provision_durable_link_in(
     link: &Path,
     store_root: &Path,
@@ -154,7 +155,7 @@ pub(crate) fn durable_transcript_containment_root(
 
 /// Rewrite a driver-stamped transcript path onto Boss's durable store.
 ///
-/// Codex and Grok provision `home/sessions`, and `agy` provisions
+/// Codex, Grok and Kiro provision `home/sessions`, and `agy` provisions
 /// `home/.gemini/antigravity-cli/brain`, as a symlink into
 /// `<state>/executions/<run_id>/transcripts/<driver>/sessions`. Hook payloads
 /// stamp the path *through* that link, which dies when the per-run home is
@@ -248,9 +249,12 @@ fn is_inside_transcript_store(canonical_target: &Path) -> bool {
 /// in the first place (`agy::home::durable_run_id`).
 fn rewrite_known_ephemeral_layout(path: &Path) -> Option<PathBuf> {
     let comps: Vec<_> = path.iter().collect();
-    let marker_idx = comps
-        .iter()
-        .position(|c| *c == GROK_HOMES_DIR_MARKER || *c == CODEX_HOMES_DIR_MARKER || *c == AGY_HOMES_DIR_MARKER)?;
+    let marker_idx = comps.iter().position(|c| {
+        *c == GROK_HOMES_DIR_MARKER
+            || *c == CODEX_HOMES_DIR_MARKER
+            || *c == AGY_HOMES_DIR_MARKER
+            || *c == KIRO_HOMES_DIR_MARKER
+    })?;
     let marker = comps[marker_idx];
     let run_id = comps.get(marker_idx + 1)?.to_str()?;
     let (driver, sessions_idx) = if marker == AGY_HOMES_DIR_MARKER {
@@ -269,6 +273,13 @@ fn rewrite_known_ephemeral_layout(path: &Path) -> Option<PathBuf> {
             return None;
         }
         (crate::HARNESS_GROK, marker_idx + 3)
+    } else if marker == KIRO_HOMES_DIR_MARKER {
+        let kiro_home = *comps.get(marker_idx + 2)?;
+        let sessions = *comps.get(marker_idx + 3)?;
+        if kiro_home != "kiro-home" || sessions != "sessions" {
+            return None;
+        }
+        (crate::HARNESS_KIRO, marker_idx + 3)
     } else {
         let sessions = *comps.get(marker_idx + 2)?;
         if sessions != "sessions" {
@@ -282,8 +293,12 @@ fn rewrite_known_ephemeral_layout(path: &Path) -> Option<PathBuf> {
 }
 
 fn looks_like_ephemeral_agent_home(path: &Path) -> bool {
-    path.iter()
-        .any(|c| c == GROK_HOMES_DIR_MARKER || c == CODEX_HOMES_DIR_MARKER || c == AGY_HOMES_DIR_MARKER)
+    path.iter().any(|c| {
+        c == GROK_HOMES_DIR_MARKER
+            || c == CODEX_HOMES_DIR_MARKER
+            || c == AGY_HOMES_DIR_MARKER
+            || c == KIRO_HOMES_DIR_MARKER
+    })
 }
 
 /// Resolve and verify a provisioned `home/sessions` link against its
@@ -351,6 +366,7 @@ mod tests {
     use crate::AgentDriver;
     use crate::codex::{CodexDriver, codex_home_for_run};
     use crate::grok::{GrokDriver, grok_home_for_run};
+    use crate::kiro::{KiroDriver, kiro_home_for_run};
 
     #[test]
     fn sessions_link_retains_only_the_transcript_subtree() {
@@ -455,6 +471,20 @@ mod tests {
                 Some(fs::canonicalize(grok_expected).unwrap())
             );
         }
+
+        {
+            let _kiro_homes = crate::test_support::kiro_homes_override(&tmp.path().join("kiro-homes"));
+            let _store = crate::test_support::transcript_store_override(&store);
+            let kiro_run_id = "kiro-containment";
+            let kiro_home = kiro_home_for_run(kiro_run_id).unwrap();
+            fs::create_dir_all(&kiro_home).unwrap();
+            let kiro_expected = provision_durable_sessions(&kiro_home, "kiro", kiro_run_id).unwrap();
+            fs::remove_dir_all(&kiro_home).unwrap();
+            assert_eq!(
+                KiroDriver::default().transcript_containment_root(kiro_run_id).unwrap(),
+                Some(fs::canonicalize(kiro_expected).unwrap())
+            );
+        }
     }
 
     #[test]
@@ -464,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn ephemeral_home_markers_include_agy_grok_and_codex() {
+    fn ephemeral_home_markers_include_agy_grok_codex_and_kiro() {
         assert!(looks_like_ephemeral_agent_home(
             &PathBuf::from("/tmp")
                 .join(AGY_HOMES_DIR_MARKER)
@@ -479,6 +509,11 @@ mod tests {
             &PathBuf::from("/tmp")
                 .join(CODEX_HOMES_DIR_MARKER)
                 .join("run/sessions/x")
+        ));
+        assert!(looks_like_ephemeral_agent_home(
+            &PathBuf::from("/tmp")
+                .join(KIRO_HOMES_DIR_MARKER)
+                .join("run/kiro-home/sessions/x")
         ));
         assert!(!looks_like_ephemeral_agent_home(Path::new(
             "/home/u/.claude/projects/foo/sess-1.jsonl"
@@ -620,6 +655,27 @@ mod tests {
 
         let stamped = PathBuf::from(format!(
             "/var/folders/xx/T/{GROK_HOMES_DIR_MARKER}/{run_id}/grok-home/sessions/%2Ftmp/sess-1/updates.jsonl"
+        ));
+        assert!(!stamped.exists(), "precondition: ephemeral stamp is already gone");
+        assert_eq!(persistable_transcript_path(&stamped), durable);
+    }
+
+    #[test]
+    fn persistable_path_rewrites_a_known_kiro_layout_after_the_home_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("executions");
+        let _store = crate::test_support::transcript_store_override(&store);
+        let run_id = "exec-kiro-backfill";
+        let durable = durable_sessions_dir(&store, "kiro", run_id)
+            .unwrap()
+            .join("ws-key")
+            .join("sess-1")
+            .join("messages.jsonl");
+        fs::create_dir_all(durable.parent().unwrap()).unwrap();
+        fs::write(&durable, "durable\n").unwrap();
+
+        let stamped = PathBuf::from(format!(
+            "/var/folders/xx/T/{KIRO_HOMES_DIR_MARKER}/{run_id}/kiro-home/sessions/ws-key/sess-1/messages.jsonl"
         ));
         assert!(!stamped.exists(), "precondition: ephemeral stamp is already gone");
         assert_eq!(persistable_transcript_path(&stamped), durable);

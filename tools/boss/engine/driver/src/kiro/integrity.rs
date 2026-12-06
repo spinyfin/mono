@@ -1114,9 +1114,8 @@ pub fn verify_kas_and_launcher_logs(manifest: &KiroIntegrityManifest) -> anyhow:
         return Ok(false);
     };
 
-    let expected_sessions = fs::canonicalize(&manifest.kiro_home)
-        .unwrap_or_else(|_| manifest.kiro_home.clone())
-        .join("sessions");
+    let expected_sessions =
+        fs::canonicalize(manifest.kiro_home.join("sessions")).unwrap_or_else(|_| manifest.kiro_home.join("sessions"));
     let persistence_ok = log_text.lines().any(|line| {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             return false;
@@ -1573,7 +1572,13 @@ def check_private_entry(path: Path) -> None:
         st = os.lstat(path)
     except FileNotFoundError:
         return
-    if os.path.islink(path) or (os.path.isfile(path) and st.st_nlink != 1):
+    if os.path.islink(path):
+        # Boss provisions KIRO_HOME/sessions as a link into the durable
+        # per-run transcript store. Inner files stay regular.
+        if path.name == "sessions" and path.parent.name == "kiro-home":
+            return
+        raise IntegrityError(f"private path {path} is a symlink or shared hard link")
+    if os.path.isfile(path) and st.st_nlink != 1:
         raise IntegrityError(f"private path {path} is a symlink or shared hard link")
 
 
