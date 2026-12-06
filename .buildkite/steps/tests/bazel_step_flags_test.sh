@@ -188,6 +188,26 @@ for script in boss-release.sh checkleft-release.sh release-release.sh \
     "release step ${script} must not select ci-strip"
 done
 
+# Worker test verification must not build unrelated wildcard targets (such as
+# Boss.app and the unsigned installer). The separate build entries still cover
+# those artifacts. Parse shell words so a flag after `--` cannot satisfy this.
+python3 -c '
+import json
+import shlex
+import sys
+
+with open(sys.argv[1]) as source:
+    contracts = json.load(source)
+for job, runs in contracts.items():
+    for run in runs:
+        words = shlex.split(run["command"])
+        if words[:2] != ["bazel", "test"]:
+            continue
+        options = words[2:words.index("--")] if "--" in words else words[2:]
+        if "--build_tests_only" not in options:
+            raise SystemExit(f"{job}: test verification must use --build_tests_only")
+' "${workspace}/BOSS_CI_VERIFICATION.json" || fail "worker test verification builds unrelated targets"
+
 if ((failures > 0)); then
   echo "${failures} failure(s)" >&2
   exit 1
