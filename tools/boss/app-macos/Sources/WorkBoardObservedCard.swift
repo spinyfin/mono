@@ -4,7 +4,6 @@ import SwiftUI
 struct WorkCardRenderValue: Equatable {
     let task: WorkTask
     let snapshot: WorkCardSnapshot
-    let reviewers: [WorkerLiveState]
     let isRevealed: Bool
     let dragRefusal: ChatViewModel.DragRefusalNotice?
     let mergeFeedbackMessage: String?
@@ -29,7 +28,7 @@ final class WorkCardRenderState: ObservableObject {
     private var subscription: AnyCancellable?
     private var lastLiveState: WorkerLiveState?
     private var lastWorkerCheck: LiveWorkerStateStore.CheckState?
-    private var lastReviewers: [WorkerLiveState] = []
+    private var lastAttached: [WorkerLiveState] = []
     private var style: KanbanBoardStyle
 
     init(model: ChatViewModel, id: String, column: WorkBoardColumnKey, style: KanbanBoardStyle) {
@@ -52,21 +51,27 @@ final class WorkCardRenderState: ObservableObject {
             if value != nil { value = nil }
             return
         }
-        let live = column == .doing ? model.workerLiveState(forTaskID: id) : nil
+        let live = (column == .doing || column == .review) ? model.workerLiveState(forTaskID: id) : nil
         let reviewers = (column == .doing || column == .review)
             ? WorkBoardSectionItemsView.reviewWorkers(for: task, index: model.presentationUpdates.reviewersByPR) : []
-        let check = live.flatMap { model.liveWorkerStates.checksByRunID[$0.runId] }
-        if liveOnly && live == lastLiveState && reviewers == lastReviewers && check == lastWorkerCheck { return }
+        let revisionWorkers = (column == .doing || column == .review)
+            ? model.attachedRevisionLiveStates(forParentTaskID: id)
+            : []
+        let attached = WorkCardAttachedWorkers.merge(
+            liveState: live, reviewers: reviewers, revisionWorkers: revisionWorkers)
+        let checkTarget = attached.first(where: \.needsAttention) ?? attached.first ?? live
+        let check = checkTarget.flatMap { model.liveWorkerStates.checksByRunID[$0.runId] }
+        if liveOnly && live == lastLiveState && attached == lastAttached && check == lastWorkerCheck { return }
         lastWorkerCheck = check
         lastLiveState = live
-        lastReviewers = reviewers
+        lastAttached = attached
         let snapshot = model.workCardSnapshot(
             for: task, column: column,
             isSelected: model.navigator.mode == .kanban && model.selectedWorkCardID == id,
             isFrontierHighlighted: model.depFrontierHighlightIDs.contains(id) || model.selectedRevisionParentID == id,
-            boardStyle: style, liveState: live)
+            boardStyle: style, liveState: live, attachedWorkers: attached)
         let next = WorkCardRenderValue(
-            task: task, snapshot: snapshot, reviewers: reviewers,
+            task: task, snapshot: snapshot,
             isRevealed: model.revealHighlightID == id,
             dragRefusal: model.dragRefusalNotice?.taskID == id ? model.dragRefusalNotice : nil,
             mergeFeedbackMessage: model.mergeFeedbackNotice?.taskID == id ? model.mergeFeedbackNotice?.message : nil,
@@ -104,7 +109,7 @@ struct WorkBoardObservedCard: View, @MainActor Equatable {
         if let value = state.value {
             WorkBoardCardItem(
                 task: value.task, column: column, snapshot: value.snapshot,
-                reviewers: value.reviewers, model: model,
+                model: model,
                 revisionHighlight: model.revisionHighlightState(for: id),
                 isRevealed: value.isRevealed, dragRefusal: value.dragRefusal,
                 mergeFeedbackMessage: value.mergeFeedbackMessage,

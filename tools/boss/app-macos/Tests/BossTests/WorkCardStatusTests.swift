@@ -385,6 +385,176 @@ final class WorkCardStatusTests: XCTestCase {
         let worker = status(task, .worker, context: .init(column: .doing, runtime: runtime))
         XCTAssertEqual(worker.tone, .progress)
         XCTAssertTrue(worker.summary.contains("identity not yet reported"))
+        XCTAssertEqual(worker.workerRunID, "worker")
+        XCTAssertTrue(worker.attachedWorkers.isEmpty)
+    }
+
+    func testWorkerPopoverListsReviewBatchMembersAndSuppressesUnknownIdentity() {
+        var task = task()
+        task.aiReviewState = "reviewing"
+        let runtime = WorkTaskRuntime(workItemID: task.id, executionStatus: "running", runStatus: "running",
+            executionID: "row-exec", dispatchRetryAt: nil, dispatchWaitReason: nil, dispatchWaitSince: nil)
+        let now = WorkerStaleness.parse("2026-12-05T23:10:00Z")!
+        let reviewers = ["Chekov", "Seven"].enumerated().map { index, name in
+            WorkerLiveState(
+                name: name, slotId: 4 + index, runId: "review-\(index)", model: "grok-4",
+                shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil,
+                activity: .working, liveStatus: "Reading the diff", liveStatusAt: nil,
+                recoveryStatus: nil, tmuxHosted: true, agentType: "review",
+                reviewStage: "reviewers", executionKind: "pr_review",
+                startedAt: "2026-12-05T23:04:00Z", workItemId: task.id, prURL: task.prURL
+            )
+        }
+        let worker = status(task, .worker, context: .init(
+            column: .review, runtime: runtime, attachedWorkers: reviewers, now: now
+        ))
+        XCTAssertEqual(worker.summary, "Workers: Chekov, Seven")
+        XCTAssertNil(worker.popoverTitle)
+        XCTAssertEqual(worker.workerCount, 2)
+        XCTAssertEqual(worker.iconBadgeText, "2")
+        XCTAssertFalse(worker.summary.contains("identity not yet reported"))
+        XCTAssertEqual(worker.attachedWorkers.map(\.displayName), ["Chekov", "Seven"])
+        XCTAssertEqual(worker.attachedWorkers.map(\.headline), ["Worker: Chekov", "Worker: Seven"])
+        XCTAssertEqual(worker.attachedWorkers.map(\.role), ["Reviewing", "Reviewing"])
+        XCTAssertEqual(worker.attachedWorkers.map(\.runId), ["review-0", "review-1"])
+        XCTAssertEqual(worker.attachedWorkers.map(\.model), ["grok-4", "grok-4"])
+        XCTAssertEqual(worker.attachedWorkers.map(\.activity), [
+            "Agent is actively working", "Agent is actively working",
+        ])
+        XCTAssertEqual(BossCardStatusCapture.workerPopoverStatus().attachedWorkers.map(\.displayName),
+                       ["Chekov", "Seven"])
+        XCTAssertEqual(BossCardStatusCapture.workerPopoverStatus().attachedWorkers.map(\.headline),
+                       ["Worker: Chekov", "Worker: Seven"])
+    }
+
+    func testAttachedWorkersMergeIncludesRevisionWorkerAndDropsTerminated() {
+        let live = WorkerLiveState(
+            name: "Data", slotId: 2, runId: "row", model: "grok-4", shellPid: 0,
+            lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: .working,
+            liveStatus: nil, liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true,
+            agentType: "coding"
+        )
+        let duplicateReviewer = WorkerLiveState(
+            name: "Data", slotId: 2, runId: "row", model: "grok-4", shellPid: 0,
+            lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: .working,
+            liveStatus: nil, liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true,
+            agentType: "coding"
+        )
+        let reviewer = WorkerLiveState(
+            name: "Chekov", slotId: 5, runId: "review", model: "grok-4", shellPid: 0,
+            lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: .working,
+            liveStatus: nil, liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true,
+            agentType: "review", executionKind: "pr_review"
+        )
+        let revision = WorkerLiveState(
+            name: "Seven", slotId: 3, runId: "rev", model: "grok-4", shellPid: 0,
+            lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: .working,
+            liveStatus: nil, liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true,
+            agentType: "coding"
+        )
+        let finished = WorkerLiveState(
+            name: "Spock", slotId: 9, runId: "done", model: "grok-4", shellPid: 0,
+            lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: .terminated,
+            liveStatus: nil, liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true
+        )
+        let merged = WorkCardAttachedWorkers.merge(
+            liveState: live,
+            reviewers: [duplicateReviewer, reviewer, finished],
+            revisionWorkers: [revision]
+        )
+        XCTAssertEqual(merged.map(\.runId), ["row", "rev", "review"])
+        XCTAssertEqual(
+            WorkCardAttachedWorkers.role(for: live, resolvingConflict: true),
+            "Resolving conflict"
+        )
+        XCTAssertEqual(
+            WorkCardAttachedWorkers.role(for: reviewer, resolvingConflict: true),
+            "Reviewing"
+        )
+    }
+
+    func testReviewCardRenderStateUsesReviewBatchMembersForWorkerPopover() {
+        let model = ChatViewModel(socketPath: "/tmp/worker-popover-\(UUID().uuidString).sock")
+        var task = task()
+        task.status = "in_review"
+        task.aiReviewState = "reviewing"
+        task.aiReviewing = true
+        model.choresByProductID = [task.productID: [task]]
+        model.taskRuntimesByID = [task.id: WorkTaskRuntime(
+            workItemID: task.id, executionStatus: "running", runStatus: "running",
+            executionID: "row-exec", dispatchRetryAt: nil, dispatchWaitReason: nil, dispatchWaitSince: nil
+        )]
+        let reviewers = ["Chekov", "Seven"].enumerated().map { index, name in
+            WorkerLiveState(
+                name: name, slotId: 4 + index, runId: "review-\(index)", model: "grok-4",
+                shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil,
+                activity: .working, liveStatus: nil, liveStatusAt: nil,
+                recoveryStatus: nil, tmuxHosted: true, agentType: "review",
+                reviewStage: "reviewers", executionKind: "pr_review",
+                workItemId: task.id, prURL: task.prURL
+            )
+        }
+        model.liveWorkerStates.update(states: reviewers)
+        model.presentationUpdates.flush()
+        let row = WorkCardRenderState(model: model, id: task.id, column: .review, style: .classic)
+        model.presentationUpdates.flush()
+        let worker = row.value!.snapshot.statuses.first { $0.id == .worker }!
+        XCTAssertEqual(worker.attachedWorkers.map(\.displayName), ["Chekov", "Seven"])
+        XCTAssertEqual(worker.attachedWorkers.map(\.role), ["Reviewing", "Reviewing"])
+        XCTAssertEqual(worker.workerCount, 2)
+        XCTAssertFalse(worker.summary.contains("identity not yet reported"))
+        XCTAssertEqual(worker.attachedWorkers.map(\.runId), ["review-0", "review-1"])
+    }
+
+    func testReviewCardRenderStateIncludesActiveRevisionWorkerAndFocusRunIDs() {
+        let model = ChatViewModel(socketPath: "/tmp/revision-worker-\(UUID().uuidString).sock")
+        var parent = task(id: "task_parent")
+        parent.status = "in_review"
+        parent.hasInProgressRevision = true
+        var folded = WorkTask(
+            id: "task_folded", productID: parent.productID, projectID: nil, kind: "revision",
+            name: "Folded review revision", description: "", status: "in_review",
+            priority: "medium", ordinal: nil, prURL: nil, deletedAt: nil,
+            createdAt: "2026-12-05T12:00:00Z", updatedAt: "2026-12-05T12:00:00Z",
+            parentTaskId: parent.id, revisionSeq: 1
+        )
+        folded.boardFoldedRevision = true
+        var active = WorkTask(
+            id: "task_active_rev", productID: parent.productID, projectID: nil, kind: "revision",
+            name: "Active revision on the PR", description: "", status: "active",
+            priority: "medium", ordinal: nil, prURL: nil, deletedAt: nil,
+            createdAt: "2026-12-05T12:30:00Z", updatedAt: "2026-12-05T12:30:00Z",
+            parentTaskId: parent.id, revisionSeq: 2
+        )
+        active.boardFoldedRevision = false
+        model.choresByProductID = [parent.productID: [parent]]
+        model.productLevelRevisionsByProductID = [parent.productID: [folded, active]]
+        model.taskRuntimesByID = [
+            active.id: WorkTaskRuntime(
+                workItemID: active.id, executionStatus: "running", runStatus: "running",
+                executionID: "rev-exec", dispatchRetryAt: nil, dispatchWaitReason: nil, dispatchWaitSince: nil
+            ),
+        ]
+        model.liveWorkerStates.update(states: [
+            WorkerLiveState(
+                name: "Seven", slotId: 3, runId: "rev-exec", model: "grok-4",
+                shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil,
+                activity: .working, liveStatus: "Editing the PR", liveStatusAt: nil,
+                recoveryStatus: nil, tmuxHosted: true, agentType: "coding",
+                workItemId: active.id
+            ),
+        ])
+        model.presentationUpdates.flush()
+        let row = WorkCardRenderState(model: model, id: parent.id, column: .review, style: .classic)
+        model.presentationUpdates.flush()
+        let worker = row.value!.snapshot.statuses.first { $0.id == .worker }!
+        XCTAssertEqual(model.inReviewRevisions(forParentTaskID: parent.id).map(\.id), [folded.id])
+        XCTAssertEqual(model.activeRevisions(forParentID: parent.id).map(\.id), [active.id])
+        XCTAssertEqual(worker.attachedWorkers.map(\.displayName), ["Seven"])
+        XCTAssertEqual(worker.attachedWorkers.map(\.headline), ["Worker: Seven"])
+        XCTAssertEqual(worker.attachedWorkers.map(\.runId), ["rev-exec"])
+        XCTAssertEqual(worker.workerCount, nil)
+        XCTAssertFalse(worker.summary.contains("identity not yet reported"))
     }
 
     func testRevisionAlwaysPresentAndBlockedRevisionNeedsAttention() {
@@ -900,6 +1070,7 @@ final class WorkCardStatusTests: XCTestCase {
         let nogStatus = status(task, .worker, context: .init(column: .doing, liveState: nog))
         var nogWithoutPersona = nogStatus
         nogWithoutPersona.workerPersona = nil
+        nogWithoutPersona.attachedWorkers[0].persona = nil
         XCTAssertNotEqual(
             try renderPopover(nogStatus),
             try renderPopover(nogWithoutPersona),
@@ -915,6 +1086,7 @@ final class WorkCardStatusTests: XCTestCase {
         let unknownStatus = status(task, .worker, context: .init(column: .doing, liveState: unknown))
         var unknownWithoutPersona = unknownStatus
         unknownWithoutPersona.workerPersona = nil
+        unknownWithoutPersona.attachedWorkers[0].persona = nil
         XCTAssertEqual(
             try renderPopover(unknownStatus),
             try renderPopover(unknownWithoutPersona),

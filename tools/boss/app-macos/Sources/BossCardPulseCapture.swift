@@ -37,7 +37,7 @@ enum BossCardPulseCapture {
                 HStack(alignment: .top, spacing: 24) {
                     WorkBoardCardView(snapshot: BossCardStatusCapture.snapshot(
                         6, liveStatus: "Grepping for result \(update)"
-                    ), onFocusAgent: {}, onOpenTerminal: {})
+                    ), onFocusAgent: { _ in }, onOpenTerminal: {})
                         .frame(width: 320)
                     VStack(alignment: .leading, spacing: 20) {
                         Text("All progress statuses")

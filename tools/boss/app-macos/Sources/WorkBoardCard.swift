@@ -29,7 +29,8 @@ struct WorkBoardSectionItemsView: View {
     }
 
     /// Live reviewers and supervisors shared by PR identity: primary Review
-    /// cards and held revisions in Doing both link to the same review workers.
+    /// cards and held revisions in Doing both attach the same review workers
+    /// to the worker icon / popover.
     static func reviewWorkers(for task: WorkTask, index: [ReviewPRIdentity: [WorkerLiveState]]) -> [WorkerLiveState] {
         guard (task.kind == "revision" && task.aiReviewing) || (task.kind != "revision" && task.boardColumn == .review),
               let url = task.prURL ?? task.revisionParentPrUrl, !url.isEmpty
@@ -80,7 +81,6 @@ struct WorkBoardCardItem: View {
     /// Board column for action routing / debug logs only (value, not observed).
     let column: WorkBoardColumnKey
     let snapshot: WorkCardSnapshot
-    var reviewers: [WorkerLiveState] = []
     /// Non-observing; action dispatch only. The row state owns
     /// observation and snapshot construction.
     let model: ChatViewModel
@@ -143,13 +143,10 @@ struct WorkBoardCardItem: View {
             ? { openWindow(id: "attachment-viewer", value: AttachmentViewerRef(taskId: task.id)) }
             : nil
 
-        // Doing cards with a live run can jump to that run's Agents cell.
-        let onFocusAgent: (() -> Void)? = {
-            guard column == .doing,
-                  let runId = model.taskRuntime(for: task.id)?.executionID
-            else { return nil }
-            return { model.focusAgentFromWorkCard(runId) }
-        }()
+        // Worker-icon popover rows jump to that run's Agents cell.
+        let onFocusAgent: ((String) -> Void)? = { runId in
+            model.focusAgentFromWorkCard(runId)
+        }
 
         let selectCard = { model.selectWorkCard(snapshot.isSelected ? nil : task.id) }
         VStack(alignment: .leading, spacing: 6) {
@@ -333,10 +330,6 @@ struct WorkBoardCardItem: View {
                 }
             }
 
-            ForEach(reviewers, id: \.runId) { reviewer in
-                ReviewWorkerLink(reviewer: reviewer, model: model)
-            }
-
             if let mergeFeedbackMessage {
                 WorkMergeFeedbackBanner(message: mergeFeedbackMessage) {
                     model.clearMergeFeedback()
@@ -422,25 +415,6 @@ struct WorkBoardCardItem: View {
     }
 }
 
-/// A live review worker on a revision card held in Doing for AI review.
-struct ReviewWorkerLink: View {
-    let reviewer: WorkerLiveState
-    let model: ChatViewModel
-    var title: String { "\(reviewer.displayName) — \(reviewer.badgeLabel)" }
-    let tooltip = "Show live review worker"
-
-    func activate() { model.focusAgentFromWorkCard(reviewer.runId) }
-
-    var body: some View {
-        Button(action: activate) {
-            Label(title, systemImage: "person.crop.circle")
-        }
-        .buttonStyle(.plain)
-        .font(.caption)
-        .help(tooltip)
-    }
-}
-
 /// Rendered directly on a kanban card whenever `task.dispatchFailedReason`
 /// is set — the card has been bounced to Backlog with `autostart` cleared,
 /// so it will NOT auto-retry. Distinguishes "held, needs you" from "waiting
@@ -483,7 +457,8 @@ struct ReviewWorkerLink: View {
 struct WorkBoardCardView: View, @MainActor Equatable {
     let snapshot: WorkCardSnapshot
     /// Shows the run in the Agents view; outside `==` like other handlers.
-    var onFocusAgent: (() -> Void)? = nil
+    /// The run id is the attached worker the user clicked.
+    var onFocusAgent: ((String) -> Void)? = nil
     var onCheckWorker: ((WorkCardStatus) -> Void)? = nil
     var onRevealQueueBlocker: ((DispatchWaitBlocker) -> Void)? = nil
     /// Keyed revision-hover input, kept outside the snapshot so changing it

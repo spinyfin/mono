@@ -18,7 +18,7 @@ extension WorkCardStatus.Tone {
 struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     let statuses: [WorkCardStatus]
     var onCheckWorker: ((WorkCardStatus) -> Void)? = nil
-    var onFocusAgent: (() -> Void)? = nil
+    var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
     var onRevisionHover: ((Bool) -> Void)? = nil
@@ -53,7 +53,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let isPresented: Bool
     @Binding var presented: WorkCardStatus.Kind?
     let onCheckWorker: ((WorkCardStatus) -> Void)?
-    let onFocusAgent: (() -> Void)?
+    let onFocusAgent: ((String) -> Void)?
     let onRevealFindings: (() -> Void)?
     let onRevealRevision: (() -> Void)?
     let onRevisionHover: ((Bool) -> Void)?
@@ -77,8 +77,8 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
                 // Pulse the whole symbol consistently for every progress status.
                 .symbolEffect(.pulse.wholeSymbol, options: .repeating, isActive: status.tone == .progress && !reduceMotion)
                 .overlay(alignment: .topTrailing) {
-                    if let position = status.position {
-                        Text(String(position)).font(.system(size: 8, weight: .bold))
+                    if let badge = status.iconBadgeText {
+                        Text(badge).font(.system(size: 8, weight: .bold))
                             .padding(2).background(.background, in: Circle()).offset(x: 5, y: -5)
                     }
                 }
@@ -95,7 +95,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
         )) {
             WorkCardStatusPopoverContent(
                 status: status,
-                onFocusAgent: onFocusAgent.map { action in { presented = nil; action() } },
+                onFocusAgent: onFocusAgent.map { action in { runId in presented = nil; action(runId) } },
                 onRevealFindings: onRevealFindings.map { action in { presented = nil; action() } },
                 onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } }
             )
@@ -109,13 +109,25 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
 struct WorkCardStatusPopoverContent: View {
     let status: WorkCardStatus
     var detailsExpanded: Bool = false
-    var onFocusAgent: (() -> Void)? = nil
+    var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            WorkCardStatusDetail(status: status, detailsExpanded: detailsExpanded)
+            if status.id == .worker, !status.attachedWorkers.isEmpty {
+                ForEach(Array(status.attachedWorkers.enumerated()), id: \.element.id) { index, worker in
+                    if index > 0 { Divider() }
+                    WorkCardWorkerPopoverBlock(
+                        worker: worker,
+                        tone: worker.needsAttention ? status.tone : .progress,
+                        workerCheck: worker.runId == status.workerRunID ? status.workerCheck : nil,
+                        onFocusAgent: onFocusAgent
+                    )
+                }
+            } else {
+                WorkCardStatusDetail(status: status, detailsExpanded: detailsExpanded)
+            }
             ForEach(status.blockerLinks, id: \.url) { blocker in
                 Link(blocker.name, destination: blocker.url)
             }
@@ -125,8 +137,9 @@ struct WorkCardStatusPopoverContent: View {
             if let url = status.link {
                 Link(status.linkTitle, destination: url)
             }
-            if status.id == .worker, status.tone != .neutral, let onFocusAgent {
-                Button("View agent", action: onFocusAgent)
+            if status.id == .worker, status.attachedWorkers.isEmpty, status.tone != .neutral,
+               let onFocusAgent, let runId = status.workerRunID {
+                Button("View agent") { onFocusAgent(runId) }
             }
             if status.id == .aiReview, let onRevealFindings {
                 Button("Read findings", action: onRevealFindings)
@@ -137,6 +150,63 @@ struct WorkCardStatusPopoverContent: View {
         }
         .padding(14)
         .frame(width: status.findingDetails.isEmpty ? 320 : 360, alignment: .leading)
+    }
+}
+
+/// Avatar, "Worker: Name" headline, model/liveness/activity lines, and a
+/// per-worker View agent button. Used for the one-worker popover and for
+/// each attached worker when several are on the card.
+struct WorkCardWorkerPopoverBlock: View {
+    let worker: WorkCardAttachedWorker
+    let tone: WorkCardStatus.Tone
+    var workerCheck: LiveWorkerStateStore.CheckState? = nil
+    var onFocusAgent: ((String) -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header
+            if workerCheck == .checking {
+                HStack { ProgressView().controlSize(.small); Text("Checking…") }
+            } else if case .failed(let message) = workerCheck {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
+            if workerCheck != .checking && !worker.detailText.isEmpty {
+                Text(worker.detailText)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let onFocusAgent {
+                Button("View agent") { onFocusAgent(worker.runId) }
+            }
+        }
+    }
+
+    private var headerTitle: String {
+        workerCheck == .checking ? "Worker" : worker.headline
+    }
+
+    @ViewBuilder
+    private var header: some View {
+        if let persona = worker.persona, let nsImage = TrekIconAssets.portrait(forPersona: persona) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .interpolation(.none)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 24, height: 24)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .accessibilityHidden(true)
+                Text(headerTitle)
+                    .font(.headline)
+                    .foregroundStyle(tone.color)
+            }
+        } else {
+            Label(headerTitle, systemImage: "person.crop.circle.fill")
+                .font(.headline)
+                .foregroundStyle(tone.color)
+        }
     }
 }
 

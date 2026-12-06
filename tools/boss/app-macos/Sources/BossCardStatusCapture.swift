@@ -100,6 +100,46 @@ enum BossCardStatusCapture {
         return WorkCardSnapshot.build(task: task, context: context)
     }
 
+    static func workerPopoverSnapshot(now: Date = WorkerStaleness.parse("2026-12-05T23:10:00Z") ?? Date()) -> WorkCardSnapshot {
+        var task = WorkTask(
+            id: "worker-popover", productID: "fixture", projectID: "project", kind: "chore",
+            name: "Card worker popover lists review-batch members", description: "",
+            status: "in_review", priority: "medium", ordinal: 1,
+            prURL: "https://github.com/spinyfin/mono/pull/4257",
+            deletedAt: nil, createdAt: "2026-12-05T12:00:00Z", updatedAt: "2026-12-05T12:00:00Z"
+        )
+        task.shortID = 4257
+        task.ciRequiredState = "success"
+        task.prMergeableState = "mergeable"
+        task.aiReviewState = "reviewing"
+        task.aiReviewing = true
+        let reviewers = ["Chekov", "Seven"].enumerated().map { index, name in
+            WorkerLiveState(
+                name: name, slotId: 4 + index, runId: "review-\(index)", model: "grok-4",
+                shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil,
+                activity: .working, liveStatus: "Reading the diff", liveStatusAt: nil,
+                recoveryStatus: nil, tmuxHosted: true, agentType: "review",
+                reviewStage: "reviewers", executionKind: "pr_review",
+                startedAt: "2026-12-05T23:04:00Z", workItemId: task.id, prURL: task.prURL
+            )
+        }
+        let runtime = WorkTaskRuntime(
+            workItemID: task.id, executionStatus: "running", runStatus: "running",
+            executionID: "row-exec", dispatchRetryAt: nil, dispatchWaitReason: nil, dispatchWaitSince: nil
+        )
+        return WorkCardSnapshot.build(
+            task: task,
+            context: WorkCardSnapshotContext(
+                column: .review, projectName: "Boss", runtime: runtime,
+                attachedWorkers: reviewers, now: now, showsTerminalButton: true
+            )
+        )
+    }
+
+    static func workerPopoverStatus() -> WorkCardStatus {
+        workerPopoverSnapshot().statuses.first { $0.id == .worker }!
+    }
+
     static func workerCheckStatus(_ phase: Int) -> WorkCardStatus {
         var status = snapshot(6, liveStatus: "Exploring codebase with grep and read", workerHung: phase < 2)
             .statuses.first { $0.id == .worker }!
@@ -115,7 +155,7 @@ enum BossCardStatusCapture {
                 HStack(alignment: .top, spacing: 16) {
                     ForEach(0..<4) { column in
                         if row * 4 + column < 14 {
-                        WorkBoardCardView(snapshot: snapshot(row * 4 + column), onFocusAgent: {}, onOpenTerminal: {})
+                        WorkBoardCardView(snapshot: snapshot(row * 4 + column), onFocusAgent: { _ in }, onOpenTerminal: {})
                             .frame(width: 280)
                         }
                     }
@@ -323,6 +363,53 @@ enum BossCardStatusCapture {
                 NSApp.terminate(nil)
             } catch {
                 fputs("Merge popover capture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    }
+
+    /// AI Review card with two named review-batch workers, rendered next to
+    /// the worker popover that lists them as repeated single-worker blocks.
+    static func startWorkerPopover(path: String) {
+        guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+        let snap = workerPopoverSnapshot()
+        let workerStatus = snap.statuses.first { $0.id == .worker }!
+        let view = VStack(alignment: .leading, spacing: 18) {
+            Text("Worker popover repeats the single-worker block per attached worker").font(.title2.bold())
+            HStack(alignment: .top, spacing: 24) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("AI Review card — worker icon carries the count").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    WorkBoardCardView(snapshot: snap, onFocusAgent: { _ in }, onOpenTerminal: {})
+                        .frame(width: 310)
+                }
+                WorkCardStatusPopoverContent(status: workerStatus, onFocusAgent: { _ in })
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                            )
+                    )
+                    .padding(.top, 20)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(24)
+        .frame(width: 780, height: 720, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+        let captureWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 780, height: 720),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        captureWindow.contentView = NSHostingView(rootView: view)
+        window = captureWindow
+        DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
+            do {
+                try BossWindowCapture.captureWindow(captureWindow, to: path)
+                NSApp.terminate(nil)
+            } catch {
+                fputs("Worker popover capture failed: \(error)\n", stderr)
                 exit(1)
             }
         }
