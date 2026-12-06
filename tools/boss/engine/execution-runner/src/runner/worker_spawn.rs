@@ -521,8 +521,8 @@ fn yield_pins_that_fail_capability_gate<'a>(
 
 /// Model/driver compatibility gate. Returns an error naming both the driver
 /// and the model when `model` is not one `driver_descriptor`'s
-/// [`crate::driver::ModelMenu::model_belongs_to_driver`] recognises as
-/// belonging to that driver.
+/// [`crate::driver::ModelMenu::accepts_model`] accepts, including hosted models
+/// whose native owner is another driver.
 ///
 /// A separate, standalone function (rather than inlined at the
 /// [`compose_worker_spawn`] call site) so it can be exercised directly by
@@ -532,7 +532,7 @@ fn check_model_driver_compatibility(
     driver_descriptor: &crate::driver::DriverDescriptor,
     model: &str,
 ) -> anyhow::Result<()> {
-    if (driver_descriptor.model_menu.model_belongs_to_driver)(model) {
+    if driver_descriptor.model_menu.accepts_model(model) {
         Ok(())
     } else {
         Err(anyhow::anyhow!(

@@ -296,16 +296,39 @@ fn eligible_drivers_for(
     design_or_investigation_tier: bool,
 ) -> Vec<&'static str> {
     let registry = boss_engine_driver::DriverRegistry::default();
+    eligible_drivers_for_in(
+        &registry,
+        &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER,
+        kind,
+        execution_kind,
+        model_override,
+        design_or_investigation_tier,
+    )
+}
+
+fn eligible_drivers_for_in(
+    registry: &boss_engine_driver::DriverRegistry,
+    candidates: &[&'static str],
+    kind: &TaskKind,
+    execution_kind: &ExecutionKind,
+    model_override: Option<&str>,
+    design_or_investigation_tier: bool,
+) -> Vec<&'static str> {
     registry
-        .eligible_drivers_for_kind(kind, Some(execution_kind), &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER)
+        .eligible_drivers_for_kind(kind, Some(execution_kind), candidates)
         .into_iter()
         .filter(|slug| registry.get(slug).is_some_and(|driver| driver.launch_implemented()))
-        .filter(|slug| !design_or_investigation_tier || driver_has_design_investigation_model(slug))
+        .filter(|slug| {
+            !design_or_investigation_tier
+                || registry
+                    .get(slug)
+                    .is_some_and(|driver| driver.descriptor().model_menu.design_investigation_model.is_some())
+        })
         .filter(|slug| {
             model_override.is_none_or(|model| {
                 registry
                     .get(slug)
-                    .is_some_and(|driver| (driver.descriptor().model_menu.model_belongs_to_driver)(model))
+                    .is_some_and(|driver| driver.natively_owns_model(model))
             })
         })
         .collect()
@@ -571,7 +594,7 @@ pub fn pin_is_honourable(
 ///    byte-for-byte behaviour-preserving for ordinary kinds.
 /// 5. An honourable pin has already returned. A trimmed, non-empty
 ///    `model_override` restricts candidates through [`eligible_drivers_for`]
-///    and `model_belongs_to_driver` before applying the split.
+///    and `AgentDriver::natively_owns_model` before applying the split.
 /// 6. Otherwise, place the work item's own id on the split's bucket line,
 ///    renormalised over exactly the drivers eligible for the row's
 ///    [`TaskKind`] ([`eligible_drivers_for`]).

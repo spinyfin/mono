@@ -505,11 +505,19 @@ pub struct ModelMenu {
     /// Used to branch the spawn invocation's permission flag.
     pub model_requires_auto_permissions: fn(&str) -> bool,
     /// Returns `true` iff the given model slug is one this driver's CLI
-    /// accepts. Coupled spawn resolution uses it to refuse invalid literal
-    /// overrides (and to make an incompatible product default yield to the
-    /// driver default); the spawn path checks it again immediately before
+    /// accepts, including hosted models owned by another driver. Coupled spawn
+    /// resolution uses it to refuse invalid literal overrides and make an
+    /// incompatible product default yield to the driver default. The spawn
+    /// path checks it again immediately before
     /// launch as a defence-in-depth compatibility gate.
     pub model_belongs_to_driver: fn(&str) -> bool,
+}
+
+impl ModelMenu {
+    /// Compatibility with an already selected driver, independent of native ownership.
+    pub fn accepts_model(&self, model: &str) -> bool {
+        (self.model_belongs_to_driver)(model)
+    }
 }
 
 /// Underlying CLI harness identifiers for [`DriverDescriptor::harness`].
@@ -2104,6 +2112,13 @@ pub trait AgentDriver: Send + Sync {
 
     fn descriptor(&self) -> &DriverDescriptor;
     fn capabilities(&self) -> CapabilitySet;
+
+    /// Whether an unpinned model override may select this driver as its native owner.
+    /// Drivers hosting another provider's models must override this independently
+    /// of their menu's compatibility predicate.
+    fn natively_owns_model(&self, model: &str) -> bool {
+        self.descriptor().model_menu.accepts_model(model)
+    }
 
     /// Model service used by this driver's worker. Overrides are read from
     /// the same engine environment inherited by workers. Unknown providers

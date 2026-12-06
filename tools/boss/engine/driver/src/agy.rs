@@ -173,6 +173,10 @@ impl AgentDriver for AgyDriver {
         self.quota_group.descriptor()
     }
 
+    fn natively_owns_model(&self, model: &str) -> bool {
+        self.quota_group != AgyQuotaGroup::ThirdParty && self.descriptor().model_menu.accepts_model(model)
+    }
+
     fn capabilities(&self) -> CapabilitySet {
         // Capability declaration for AgyDriver (v1) — design doc
         // §Capability declaration. Every omission below is deliberate;

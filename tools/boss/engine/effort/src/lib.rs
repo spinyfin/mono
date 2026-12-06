@@ -775,7 +775,7 @@ pub fn resolve_spawn_config_in_with_evidence(
     // default. This substitution is explicit in `model_source` and therefore
     // in spawn-resolution logs/events. A task-level model override remains a
     // hard configuration error instead of being silently discarded.
-    if model_source == ModelResolutionSource::ProductDefault && !(menu.model_belongs_to_driver)(&model) {
+    if model_source == ModelResolutionSource::ProductDefault && !menu.accepts_model(&model) {
         model = menu.engine_default.to_owned();
         model_source = ModelResolutionSource::DriverDefaultAfterProductDefaultMismatch;
     }
@@ -783,17 +783,8 @@ pub fn resolve_spawn_config_in_with_evidence(
     // Only an engine default can yield to model ownership here. Traffic
     // allocations are revalidated against the split before launch; choosing
     // another driver here would bypass its share and eligibility constraints.
-    if model_source == ModelResolutionSource::TaskOverride
-        && !(menu.model_belongs_to_driver)(&model)
-        && driver_source == DriverResolutionSource::EngineDefault
-    {
-        let replacement = registry
-            .slugs()
-            .filter_map(|slug| registry.get(slug).map(|driver| (slug, driver.descriptor().model_menu)))
-            .filter(|(_, candidate_menu)| (candidate_menu.model_belongs_to_driver)(&model))
-            .map(|(slug, _)| slug)
-            .min()
-            .map(str::to_owned);
+    if model_source == ModelResolutionSource::TaskOverride && driver_source == DriverResolutionSource::EngineDefault {
+        let replacement = registry.native_owner_for_model(&model).map(str::to_owned);
         if let Some(replacement) = replacement {
             driver = replacement;
             driver_source = DriverResolutionSource::EngineDefault;
@@ -801,7 +792,7 @@ pub fn resolve_spawn_config_in_with_evidence(
         }
     }
 
-    if !(menu.model_belongs_to_driver)(&model) {
+    if !menu.accepts_model(&model) {
         return Err(SpawnResolutionError::IncompatibleModel {
             driver,
             driver_source,
@@ -2676,6 +2667,9 @@ mod tests {
 
 #[cfg(test)]
 mod work_type_tests;
+
+#[cfg(test)]
+mod native_owner_tests;
 
 #[cfg(test)]
 mod investigation_routing_tests;
