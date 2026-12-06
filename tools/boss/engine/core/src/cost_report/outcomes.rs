@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod cost;
 mod health;
 
 use boss_protocol::{
@@ -276,15 +277,23 @@ pub fn build_experiment_outcomes_with_options(
         .iter()
         .map(|arm| arm_outcomes(arm, &cohorts[arm], stage_scope, reached_stage))
         .collect();
-    let (comparable, not_comparable_reason, deltas) = if experiment.is_some() {
+    let (comparable, not_comparable_reason, deltas, estimated_usd_not_comparable_reason) = if experiment.is_some() {
         let treatment = &arms[0].outcomes;
         let control = &arms[1].outcomes;
         match comparability_shortfall(treatment.families, control.families, reached_stage) {
-            None => (true, None, Some(compute_deltas(treatment, control, primary_stage))),
-            Some(reason) => (false, Some(reason), None),
+            None => {
+                let cost_reason = cost::cost_delta_shortfall(treatment, control);
+                (
+                    true,
+                    None,
+                    Some(compute_deltas(treatment, control, primary_stage)),
+                    cost_reason,
+                )
+            }
+            Some(reason) => (false, Some(reason), None, None),
         }
     } else {
-        (false, None, None)
+        (false, None, None, None)
     };
     let by_driver = if experiment.is_some() {
         driver_comparisons(&arms[0].by_driver, &arms[1].by_driver, primary_stage, reached_stage)
@@ -325,6 +334,8 @@ pub fn build_experiment_outcomes_with_options(
         .min_comparable_families(MIN_COMPARABLE_FAMILIES_PER_ARM)
         .maybe_not_comparable_reason(not_comparable_reason)
         .maybe_deltas(deltas)
+        .pricing_table_as_of(crate::cost_pricing::PRICING_TABLE_AS_OF)
+        .maybe_estimated_usd_not_comparable_reason(estimated_usd_not_comparable_reason)
         .by_driver(by_driver)
         .notes(report_notes)
         .build()
@@ -364,6 +375,10 @@ fn delta(treatment: Option<f64>, control: Option<f64>) -> Option<f64> {
     Some(treatment? - control?)
 }
 
+fn comparable_delta(comparable: bool, treatment: Option<f64>, control: Option<f64>) -> Option<f64> {
+    if comparable { delta(treatment, control) } else { None }
+}
+
 /// Compute treatment-minus-control deltas once [`comparability_shortfall`]
 /// passes.
 ///
@@ -377,12 +392,23 @@ fn compute_deltas(
     control: &FamilyOutcomeMetrics,
     primary_stage: Option<&str>,
 ) -> ExperimentOutcomeDeltas {
+    let cost_comparable = cost::cost_delta_shortfall(treatment, control).is_none();
     let affected_stage_runs = match (&treatment.affected_stage_runs, &control.affected_stage_runs) {
         (Some(t), Some(c)) => Some(
             AffectedStageRunDeltas::builder()
                 .maybe_mean_tokens_per_run(delta(t.mean_tokens_per_run, c.mean_tokens_per_run))
                 .maybe_median_tokens_per_run(delta(t.median_tokens_per_run, c.median_tokens_per_run))
                 .maybe_runs_per_qualifying_family(delta(t.runs_per_qualifying_family, c.runs_per_qualifying_family))
+                .maybe_mean_estimated_usd_per_run(comparable_delta(
+                    cost_comparable,
+                    t.mean_estimated_usd_per_run,
+                    c.mean_estimated_usd_per_run,
+                ))
+                .maybe_median_estimated_usd_per_run(comparable_delta(
+                    cost_comparable,
+                    t.median_estimated_usd_per_run,
+                    c.median_estimated_usd_per_run,
+                ))
                 .build(),
         ),
         _ => None,
@@ -442,6 +468,29 @@ fn compute_deltas(
             treatment.cache_read_tokens_per_merged_family,
             control.cache_read_tokens_per_merged_family,
         ))
+        .maybe_input_tokens_per_merged_family(delta(
+            treatment.input_tokens_per_merged_family,
+            control.input_tokens_per_merged_family,
+        ))
+        .maybe_cache_creation_tokens_per_merged_family(delta(
+            treatment.cache_creation_tokens_per_merged_family,
+            control.cache_creation_tokens_per_merged_family,
+        ))
+        .maybe_estimated_usd_per_merged_family(comparable_delta(
+            cost_comparable,
+            treatment.estimated_usd_per_merged_family,
+            control.estimated_usd_per_merged_family,
+        ))
+        .maybe_median_estimated_usd_per_merged_family(comparable_delta(
+            cost_comparable,
+            treatment.median_estimated_usd_per_merged_family,
+            control.median_estimated_usd_per_merged_family,
+        ))
+        .maybe_trimmed_mean_estimated_usd_per_merged_family(comparable_delta(
+            cost_comparable,
+            treatment.trimmed_mean_estimated_usd_per_merged_family,
+            control.trimmed_mean_estimated_usd_per_merged_family,
+        ))
         .maybe_tokens_per_ci_fix_run(delta(treatment.tokens_per_ci_fix_run, control.tokens_per_ci_fix_run))
         .maybe_median_ci_fix_wall_secs(delta(
             treatment.median_ci_fix_wall_secs,
@@ -473,15 +522,19 @@ fn driver_comparisons(
             let c = control.get(driver).copied();
             let shortfall =
                 comparability_shortfall(t.map_or(0, |m| m.families), c.map_or(0, |m| m.families), reached_stage);
-            let deltas = match (shortfall.as_ref(), t, c) {
-                (None, Some(t), Some(c)) => Some(compute_deltas(t, c, primary_stage)),
-                _ => None,
+            let (deltas, estimated_usd_not_comparable_reason) = match (shortfall.as_ref(), t, c) {
+                (None, Some(t), Some(c)) => (
+                    Some(compute_deltas(t, c, primary_stage)),
+                    cost::cost_delta_shortfall(t, c),
+                ),
+                _ => (None, None),
             };
             DriverComparison {
                 driver: driver.to_owned(),
                 comparable: shortfall.is_none(),
                 not_comparable_reason: shortfall,
                 deltas,
+                estimated_usd_not_comparable_reason,
             }
         })
         .collect()
@@ -604,7 +657,7 @@ fn metrics_scoped(
     let families = cohort.len() as u64;
     let observed = cohort.iter().filter(|family| family.first_ci.is_some()).count() as u64;
     let passes = cohort.iter().filter(|family| family.first_ci == Some(true)).count() as u64;
-    let merged: Vec<_> = cohort.iter().filter(|family| family.merged).collect();
+    let merged: Vec<&FamilyOutcomeRecord> = cohort.iter().copied().filter(|family| family.merged).collect();
     let merged_families = merged.len() as u64;
     let ci_fix_loops: u64 = cohort.iter().map(|family| family.ci_fix_loops).sum();
     let mut ci_fix_counts: Vec<i64> = cohort
@@ -639,6 +692,8 @@ fn metrics_scoped(
     let (mut measured_tokens, mut measured_families) = (0u64, 0u64);
     let (mut measured_output_tokens, mut measured_output_families) = (0u64, 0u64);
     let (mut measured_cache_read_tokens, mut measured_cache_read_families) = (0u64, 0u64);
+    let (mut measured_input_tokens, mut measured_input_families) = (0u64, 0u64);
+    let (mut measured_cache_creation_tokens, mut measured_cache_creation_families) = (0u64, 0u64);
     // Each fully measured family's tokens, in total and by pipeline stage.
     let mut family_tokens: Vec<i64> = Vec::new();
     let mut family_stage_tokens: Vec<BTreeMap<&'static str, i64>> = Vec::new();
@@ -667,11 +722,21 @@ fn metrics_scoped(
                 measured_cache_read_tokens += cache_read;
                 measured_cache_read_families += 1;
             }
+            if let Some(input) = one.input_tokens.and_then(|v| u64::try_from(v).ok()) {
+                measured_input_tokens += input;
+                measured_input_families += 1;
+            }
+            if let Some(cache_creation) = one.cache_creation_tokens.and_then(|v| u64::try_from(v).ok()) {
+                measured_cache_creation_tokens += cache_creation;
+                measured_cache_creation_families += 1;
+            }
             family_tokens.push(one.total_tokens);
             family_stage_tokens.push(by_stage);
         }
     }
     let stage_tokens = stage_token_rows(&family_stage_tokens);
+    let arm_cost = cost::fold_arm_cost(cohort, &merged);
+    let family_usd = arm_cost.family_usd;
     FamilyOutcomeMetrics::builder()
         .families(families)
         .maybe_enrolled_families(enrolled_families)
@@ -707,6 +772,19 @@ fn metrics_scoped(
         .merged_families_output_tokens_unmeasured(merged_families - measured_output_families)
         .maybe_cache_read_tokens_per_merged_family(ratio(measured_cache_read_tokens, measured_cache_read_families))
         .merged_families_cache_read_tokens_unmeasured(merged_families - measured_cache_read_families)
+        .maybe_input_tokens_per_merged_family(ratio(measured_input_tokens, measured_input_families))
+        .merged_families_input_tokens_unmeasured(merged_families - measured_input_families)
+        .maybe_cache_creation_tokens_per_merged_family(ratio(
+            measured_cache_creation_tokens,
+            measured_cache_creation_families,
+        ))
+        .merged_families_cache_creation_tokens_unmeasured(merged_families - measured_cache_creation_families)
+        .maybe_estimated_usd_per_merged_family(cost::mean(&family_usd))
+        .maybe_median_estimated_usd_per_merged_family(cost::median_f64(&mut family_usd.clone()))
+        .maybe_trimmed_mean_estimated_usd_per_merged_family(cost::trimmed_mean_f64(&family_usd))
+        .merged_families_cost_unpriced(arm_cost.merged_families_cost_unpriced)
+        .priced_runs(arm_cost.priced_runs)
+        .unpriced_runs(arm_cost.unpriced_runs)
         .ci_fix_attempts(cohort.iter().map(|family| family.ci_fix_attempts).sum())
         .ci_fix_bandaid_measured(cohort.iter().map(|family| family.ci_fix_bandaid_measured).sum())
         .ci_fix_bandaid_unavailable(cohort.iter().map(|family| family.ci_fix_bandaid_unavailable).sum())
@@ -817,6 +895,8 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
         .sum();
     let mean_tokens_per_run = ratio(total_measured_tokens, runs_measured);
     let median_tokens_per_run = median(&mut measured_tokens);
+    let run_costs = cost::fold_run_costs(qualifying.iter().flat_map(|family| scope.matching_runs(family)));
+    let mut priced_usd = run_costs.priced;
     let runs_per_qualifying_family = ratio(runs, qualifying.len() as u64);
     AffectedStageRunStats::builder()
         .stage(scope.primary_stage)
@@ -827,6 +907,10 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
         .maybe_mean_tokens_per_run(mean_tokens_per_run)
         .maybe_median_tokens_per_run(median_tokens_per_run)
         .maybe_runs_per_qualifying_family(runs_per_qualifying_family)
+        .runs_unpriced(run_costs.unpriced)
+        .runs_priced(priced_usd.len() as u64)
+        .maybe_mean_estimated_usd_per_run(cost::mean(&priced_usd))
+        .maybe_median_estimated_usd_per_run(cost::median_f64(&mut priced_usd))
         .build()
 }
 
@@ -876,7 +960,7 @@ fn notes(
             ));
         }
         notes.push(
-            "Affected-stage per-run figures cover all matching runs across qualifying families (open and merged); unmeasured runs are counted but excluded from mean and median tokens per run."
+            "Affected-stage per-run figures cover all matching runs across qualifying families (open and merged); unmeasured runs are counted but excluded from mean and median tokens per run. Estimated cost per run uses the same pricing table and skips unpriced runs rather than treating them as zero."
                 .into(),
         );
         if stage == "post_merge_review" {
@@ -890,7 +974,12 @@ fn notes(
         "Per-driver rows group families by the driver of the family's first launched execution; later executions in the family may have run on another driver.".into(),
         "First-attempt CI is the first terminal CI result on the first head published after the family's first launch. Unobserved families are left out of the rate, with the denominator shown. CI-fix loops count launched CI-fix revisions and `ci_remediation` executions per family, merged or not.".into(),
         "Revisions per family, review batches and review findings are over every family, merged or not. Revisions per merged PR, post-merge follow-ups and median time to merge (first launch to merge) are over merged families only. Median time to ready (first launch to the first poll that saw the family ready for review: green CI on a head the family published, root in review, no open revision, no block, mergeable PR) is over every family that reached it, merged or not; the review-ready flag is derived on read and never stored, so the ledger re-evaluates it at each PR poll.".into(),
-        "Tokens, output tokens and cache-read tokens per merged family average only merged families whose every run, up to the merge, recorded that figure, with excluded counts reported; missing classes and unmeasured runs are never priced as zero. The median and the trimmed mean (highest and lowest 10% of families dropped, rounded down) are over the same families; one runaway family moves the mean but not them. Per-stage means count a family that ran nothing in a stage as zero, so they add up to the mean. Post-merge reviews run after the merge and are not in these figures: read them with `boss cost rows`.".into(),
+        format!(
+            "Estimated cost per merged family is an API-equivalent list-price estimate from the engine pricing table (as of {}), not billing. Each run is priced from its model and four token classes (input, output, cache creation, cache read). A run whose model has no table entry is unpriced, never $0; a family with any unpriced run is left out of the cost mean. The cost delta is withheld when either arm's unpriced share of measured runs exceeds {:.0}%.",
+            crate::cost_pricing::PRICING_TABLE_AS_OF,
+            cost::MAX_UNPRICED_SHARE_FOR_COST_DELTA * 100.0,
+        ),
+        "Tokens, output tokens, input tokens, cache-creation tokens and cache-read tokens per merged family average only merged families whose every run, up to the merge, recorded that figure, with excluded counts reported; missing classes and unmeasured runs are never priced as zero. The median and the trimmed mean (highest and lowest 10% of families dropped, rounded down) are over the same families; one runaway family moves the mean but not them. Per-stage means count a family that ran nothing in a stage as zero, so they add up to the mean. Post-merge reviews run after the merge and are not in these figures: read them with `boss cost rows`.".into(),
     ]);
     notes
 }
@@ -1629,9 +1718,72 @@ mod tests {
         assert_eq!(control.cache_read_tokens_per_merged_family, Some(5_000.0));
         assert_eq!(control.merged_families_cache_read_tokens_unmeasured, 0);
 
-        let deltas = outcomes.deltas.expect("deltas emitted when comparable");
+        let deltas = outcomes.deltas.clone().expect("deltas emitted when comparable");
         assert_eq!(deltas.output_tokens_per_merged_family, Some(-200.0));
         assert_eq!(deltas.cache_read_tokens_per_merged_family, Some(-2_000.0));
+        // Dummy `model` has no table entry: unpriced, never $0, cost delta withheld.
+        assert!(treatment.unpriced_runs > 0);
+        assert!(treatment.estimated_usd_per_merged_family.is_none());
+        assert!(deltas.estimated_usd_per_merged_family.is_none());
+        assert!(
+            outcomes
+                .estimated_usd_not_comparable_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("unpriced")),
+            "{:?}",
+            outcomes.estimated_usd_not_comparable_reason
+        );
+        assert_eq!(
+            outcomes.pricing_table_as_of.as_deref(),
+            Some(crate::cost_pricing::PRICING_TABLE_AS_OF)
+        );
+    }
+
+    fn sonnet_run(input: i64, output: i64, cache_creation: i64, cache_read: i64) -> CostRunRecord {
+        CostRunRecord::builder()
+            .run_id("run")
+            .execution_id("execution")
+            .work_item_id("item")
+            .execution_kind("task_implementation")
+            .execution_status("completed")
+            .run_status("completed")
+            .created_at_epoch_s(1)
+            .driver("claude")
+            .model("claude-sonnet-5-5")
+            .input_tokens(input)
+            .output_tokens(output)
+            .cache_creation_tokens(cache_creation)
+            .cache_read_tokens(cache_read)
+            .build()
+    }
+
+    #[test]
+    fn estimated_cost_delta_is_treatment_minus_control_from_the_pricing_table() {
+        let min = MIN_COMPARABLE_FAMILIES_PER_ARM as usize;
+        let mut records = Vec::new();
+        for _ in 0..min {
+            let mut treated = family(&[arm_val("treatment")]);
+            treated.runs = vec![sonnet_run(1_000_000, 0, 0, 0)];
+            records.push(treated);
+            let mut control = family(&[arm_val("control")]);
+            control.runs = vec![sonnet_run(0, 1_000_000, 0, 0)];
+            records.push(control);
+        }
+        let outcomes = build_experiment_outcomes(Some("alpha"), &records);
+        assert!(outcomes.comparable);
+        assert!(outcomes.estimated_usd_not_comparable_reason.is_none());
+        let treatment = &arm(&outcomes, "treatment").outcomes;
+        assert_eq!(treatment.estimated_usd_per_merged_family, Some(2.0));
+        assert_eq!(treatment.unpriced_runs, 0);
+        assert_eq!(treatment.priced_runs, min as u64);
+        let control = &arm(&outcomes, "control").outcomes;
+        assert_eq!(control.estimated_usd_per_merged_family, Some(10.0));
+        let deltas = outcomes.deltas.clone().expect("deltas emitted when comparable");
+        assert_eq!(deltas.estimated_usd_per_merged_family, Some(-8.0));
+        assert_eq!(
+            outcomes.pricing_table_as_of.as_deref(),
+            Some(crate::cost_pricing::PRICING_TABLE_AS_OF)
+        );
     }
 
     /// A merged family whose runs are `(kind, stage, tokens)` triples, as the family

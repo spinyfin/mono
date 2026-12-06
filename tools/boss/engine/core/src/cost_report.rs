@@ -430,6 +430,13 @@ fn record_usd(record: &CostRunRecord, want_usd: bool) -> UsdOutcome {
     )
 }
 
+/// Price one run against the engine rate table. Unmeasured runs come back
+/// [`UsdOutcome::Unpriceable`] with cause `unmeasured`; a model with no
+/// table entry is `unknown_model`. Callers must never treat either as zero.
+pub(crate) fn price_cost_run(record: &CostRunRecord) -> UsdOutcome {
+    record_usd(record, true)
+}
+
 fn note_pricing_gap(record: &CostRunRecord, usd: UsdOutcome, gaps: &mut BTreeSet<String>) {
     if matches!(usd, UsdOutcome::Unpriceable(c) if !is_driver_unpriced_cause(c) && c != cause::UNMEASURED) {
         gaps.insert(record.model.as_deref().unwrap_or(NO_MODEL_GAP_LABEL).to_owned());

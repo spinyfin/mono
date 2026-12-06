@@ -107,7 +107,11 @@ final class TokenUsageExperimentTests: XCTestCase {
             "outcome-stage-review_finding_revision", "outcome-stage-ci_fix_revision",
             "outcome-stage-automation_triage"
         ])
-        XCTAssertEqual(snapshot.outcomeRows[5].id, "outcome-tokens-per-family")
+        XCTAssertEqual(snapshot.outcomeRows[5].id, "outcome-estimated-usd-per-family")
+        XCTAssertEqual(
+            snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family" }?.id,
+            "outcome-tokens-per-family"
+        )
         XCTAssertEqual(snapshot.outcomeRows[0].treatment.text, "40")
         XCTAssertEqual(snapshot.outcomeRows[0].control.text, "60")
         XCTAssertEqual(snapshot.outcomeRows[0].delta?.text, "-20")
@@ -566,7 +570,8 @@ final class TokenUsageExperimentTests: XCTestCase {
     }
 
     func testOutcomeMetricCatalogDeclaresADirectionForEveryRow() {
-        XCTAssertEqual(FamilyOutcomeMetric.allCases.count, 14)
+        XCTAssertEqual(FamilyOutcomeMetric.allCases.count, 19)
+        XCTAssertEqual(FamilyOutcomeMetric.allCases[0], .estimatedUsdPerFinishedFamily)
         for metric in FamilyOutcomeMetric.allCases {
             _ = metric.betterWhen
             _ = metric.title
@@ -574,10 +579,15 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(FamilyOutcomeMetric.mergeRate.betterWhen, .higher)
         XCTAssertEqual(FamilyOutcomeMetric.firstAttemptCiPassRate.betterWhen, .higher)
         for metric in [
-            FamilyOutcomeMetric.tokensPerFinishedFamily,
+            FamilyOutcomeMetric.estimatedUsdPerFinishedFamily,
+            .medianEstimatedUsdPerFinishedFamily,
+            .trimmedMeanEstimatedUsdPerFinishedFamily,
+            .tokensPerFinishedFamily,
             .medianTokensPerFinishedFamily,
             .trimmedMeanTokensPerFinishedFamily,
+            .inputTokensPerFinishedFamily,
             .outputTokensPerFinishedFamily,
+            .cacheCreationTokensPerFinishedFamily,
             .cacheReadTokensPerFinishedFamily,
             .revisionsPerFamily,
             .revisionsPerMergedPr,
@@ -589,6 +599,90 @@ final class TokenUsageExperimentTests: XCTestCase {
         ] {
             XCTAssertEqual(metric.betterWhen, .lower, metric.rowId)
         }
+    }
+
+    func testEstimatedCostLeadsOutcomeRowsAndIsLabelledAnEstimate() {
+        var treatment = sampleMetrics(families: 16, merged: 14)
+        treatment.estimatedUsdPerMergedFamily = 5.03
+        treatment.medianEstimatedUsdPerMergedFamily = 4.90
+        treatment.trimmedMeanEstimatedUsdPerMergedFamily = 4.95
+        treatment.unpricedRuns = 0
+        var control = sampleMetrics(families: 15, merged: 12)
+        control.estimatedUsdPerMergedFamily = 4.66
+        control.medianEstimatedUsdPerMergedFamily = 4.50
+        control.trimmedMeanEstimatedUsdPerMergedFamily = 4.55
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "terse_worker_output_instructions",
+            usageReport: nil,
+            outcomesReport: ExperimentOutcomesReport(
+                masterSwitchOn: true,
+                experiments: [
+                    ExperimentListEntry(key: "terse_worker_output_instructions", state: "split"),
+                ],
+                outcomes: ExperimentOutcomes(
+                    experiment: "terse_worker_output_instructions",
+                    arms: [
+                        ArmOutcomes(arm: "treatment", outcomes: treatment, byDriver: []),
+                        ArmOutcomes(arm: "control", outcomes: control, byDriver: []),
+                    ],
+                    comparable: true,
+                    minComparableFamilies: 15,
+                    deltas: ExperimentOutcomeDeltas(
+                        tokensPerMergedFamily: 1_300_000.0,
+                        estimatedUsdPerMergedFamily: 0.37
+                    ),
+                    pricingTableAsOf: "2026-11-27"
+                )
+            ),
+            estimateUsd: false
+        )
+        XCTAssertEqual(snapshot.outcomeRows[0].id, "outcome-estimated-usd-per-family")
+        XCTAssertEqual(snapshot.outcomeRows[0].treatment.text, "est. $5.03")
+        XCTAssertEqual(snapshot.outcomeRows[0].control.text, "est. $4.66")
+        XCTAssertEqual(snapshot.outcomeRows[0].delta?.text, "+est. $0.37")
+        XCTAssertEqual(snapshot.outcomeRows[0].displayedDeltaTone, .worse)
+        XCTAssertEqual(snapshot.pricingTableAsOf, "2026-11-27")
+        XCTAssertEqual(
+            snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family" }?.delta?.text,
+            "+1,300,000"
+        )
+    }
+
+    func testCostDeltaIsUnknownWhenTheEngineWithholdsIt() {
+        var treatment = sampleMetrics(families: 16, merged: 14)
+        treatment.estimatedUsdPerMergedFamily = 5.03
+        treatment.unpricedRuns = 2
+        treatment.pricedRuns = 18
+        var control = sampleMetrics(families: 15, merged: 12)
+        control.estimatedUsdPerMergedFamily = 4.66
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha",
+            usageReport: nil,
+            outcomesReport: ExperimentOutcomesReport(
+                masterSwitchOn: true,
+                experiments: [ExperimentListEntry(key: "alpha", state: "split")],
+                outcomes: ExperimentOutcomes(
+                    experiment: "alpha",
+                    arms: [
+                        ArmOutcomes(arm: "treatment", outcomes: treatment, byDriver: []),
+                        ArmOutcomes(arm: "control", outcomes: control, byDriver: []),
+                    ],
+                    comparable: true,
+                    minComparableFamilies: 15,
+                    deltas: ExperimentOutcomeDeltas(tokensPerMergedFamily: 1_300_000.0),
+                    pricingTableAsOf: "2026-11-27",
+                    estimatedUsdNotComparableReason: "treatment has 2/20 unpriced runs (10%); need at most 5% unpriced per arm"
+                )
+            ),
+            estimateUsd: false
+        )
+        XCTAssertEqual(
+            snapshot.estimatedUsdNotComparableReason,
+            "treatment has 2/20 unpriced runs (10%); need at most 5% unpriced per arm"
+        )
+        XCTAssertEqual(snapshot.outcomeRows[0].id, "outcome-estimated-usd-per-family")
+        XCTAssertEqual(snapshot.outcomeRows[0].delta?.isUnknown, true)
+        XCTAssertEqual(snapshot.outcomeRows[0].displayedDeltaTone, .neutral)
     }
 
     func testDisplayedDeltaToneUsesSignedNumberNotMagnitude() {
@@ -1464,15 +1558,25 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertTrue(overall.supportsDriverSplit)
         XCTAssertEqual(overall.affectedStageRunRows.map(\.id), [
             "stage-runs-count",
+            "stage-runs-mean-usd",
+            "stage-runs-median-usd",
             "stage-runs-mean-tokens",
             "stage-runs-median-tokens",
             "stage-runs-per-qualifying-family",
         ])
         XCTAssertEqual(overall.affectedStageRunRows[0].treatment.text, "24")
         XCTAssertEqual(overall.affectedStageRunRows[0].treatment.annotation, "(22/24 measured)")
-        XCTAssertEqual(overall.affectedStageRunRows[1].delta?.text, "-200,000")
-        XCTAssertEqual(overall.affectedStageRunRows[1].displayedDeltaTone, .better)
-        XCTAssertEqual(overall.affectedStageRunRows[3].delta?.text, "-0.50")
+        let meanTokens = overall.affectedStageRunRows.first { $0.id == "stage-runs-mean-tokens" }
+        XCTAssertEqual(meanTokens?.delta?.text, "-200,000")
+        XCTAssertEqual(meanTokens?.displayedDeltaTone, .better)
+        XCTAssertEqual(
+            overall.affectedStageRunRows.first { $0.id == "stage-runs-per-qualifying-family" }?.delta?.text,
+            "-0.50"
+        )
+        XCTAssertEqual(
+            overall.affectedStageRunRows.first { $0.id == "stage-runs-mean-usd" }?.delta?.isUnknown,
+            true
+        )
 
         // Selecting driver filter "claude" switches to engine-computed claude cohort & gate.
         let claude = ExperimentComparisonBuilder.buildExperiment(

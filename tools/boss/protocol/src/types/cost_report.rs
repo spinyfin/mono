@@ -610,6 +610,23 @@ pub struct AffectedStageRunStats {
     /// `None` when `qualifying_families == 0`.
     #[serde(default)]
     pub runs_per_qualifying_family: Option<f64>,
+    /// Of [`Self::runs`], measured runs whose model has no pricing-table
+    /// entry (or is otherwise unpriceable). Never priced as zero.
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_unpriced: u64,
+    /// Of [`Self::runs`], measured runs that produced a pricing-table estimate.
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_priced: u64,
+    /// Mean estimated USD per priced affected run; `None` when
+    /// `runs_priced == 0`. API-equivalent list price, not billing.
+    #[serde(default)]
+    pub mean_estimated_usd_per_run: Option<f64>,
+    /// Median estimated USD per priced affected run; `None` when
+    /// `runs_priced == 0`.
+    #[serde(default)]
+    pub median_estimated_usd_per_run: Option<f64>,
 }
 
 /// Treatment-minus-control deltas for [`AffectedStageRunStats`].
@@ -621,6 +638,10 @@ pub struct AffectedStageRunDeltas {
     pub median_tokens_per_run: Option<f64>,
     #[serde(default)]
     pub runs_per_qualifying_family: Option<f64>,
+    #[serde(default)]
+    pub mean_estimated_usd_per_run: Option<f64>,
+    #[serde(default)]
+    pub median_estimated_usd_per_run: Option<f64>,
 }
 
 /// Tokens one pipeline stage spent over the merged families of a set, up to
@@ -771,6 +792,52 @@ pub struct FamilyOutcomeMetrics {
     #[serde(default)]
     #[builder(default)]
     pub merged_families_cache_read_tokens_unmeasured: u64,
+    /// Mean input tokens over merged families whose every run was measured
+    /// and reported `input_tokens`; `None` when none did (NULL is never zero).
+    #[serde(default)]
+    pub input_tokens_per_merged_family: Option<f64>,
+    /// Merged families left out of `input_tokens_per_merged_family`.
+    #[serde(default)]
+    #[builder(default)]
+    pub merged_families_input_tokens_unmeasured: u64,
+    /// Mean cache-creation tokens over merged families whose every run was
+    /// measured and reported `cache_creation_tokens`; `None` when none did.
+    #[serde(default)]
+    pub cache_creation_tokens_per_merged_family: Option<f64>,
+    /// Merged families left out of `cache_creation_tokens_per_merged_family`.
+    #[serde(default)]
+    #[builder(default)]
+    pub merged_families_cache_creation_tokens_unmeasured: u64,
+    /// Mean estimated USD over merged families whose every run was priced
+    /// from that run's model and four token classes. `None` when no merged
+    /// family is fully priced. API-equivalent list price, not billing.
+    #[serde(default)]
+    pub estimated_usd_per_merged_family: Option<f64>,
+    /// Median of the same per-family estimates as
+    /// [`Self::estimated_usd_per_merged_family`].
+    #[serde(default)]
+    pub median_estimated_usd_per_merged_family: Option<f64>,
+    /// Trimmed mean of the same per-family estimates (highest and lowest
+    /// 10% of families dropped, rounded down).
+    #[serde(default)]
+    pub trimmed_mean_estimated_usd_per_merged_family: Option<f64>,
+    /// Merged families left out of the cost mean because at least one run
+    /// was unpriceable (no pricing-table entry or otherwise unpriceable).
+    /// Unmeasured families are counted in
+    /// [`Self::merged_families_tokens_unmeasured`] instead.
+    #[serde(default)]
+    #[builder(default)]
+    pub merged_families_cost_unpriced: u64,
+    /// Measured runs in this cohort whose model produced a pricing-table
+    /// estimate.
+    #[serde(default)]
+    #[builder(default)]
+    pub priced_runs: u64,
+    /// Measured runs in this cohort whose model has no pricing-table entry
+    /// (or is otherwise unpriceable). Never priced as zero.
+    #[serde(default)]
+    #[builder(default)]
+    pub unpriced_runs: u64,
     /// Mean tokens per measured CI-fix run (CI-fix revision runs and
     /// `ci_remediation` executions); `None` when no such run is measured.
     #[serde(default)]
@@ -862,6 +929,16 @@ pub struct ExperimentOutcomeDeltas {
     #[serde(default)]
     pub cache_read_tokens_per_merged_family: Option<f64>,
     #[serde(default)]
+    pub input_tokens_per_merged_family: Option<f64>,
+    #[serde(default)]
+    pub cache_creation_tokens_per_merged_family: Option<f64>,
+    #[serde(default)]
+    pub estimated_usd_per_merged_family: Option<f64>,
+    #[serde(default)]
+    pub median_estimated_usd_per_merged_family: Option<f64>,
+    #[serde(default)]
+    pub trimmed_mean_estimated_usd_per_merged_family: Option<f64>,
+    #[serde(default)]
     pub median_tokens_per_merged_family: Option<f64>,
     #[serde(default)]
     pub trimmed_mean_tokens_per_merged_family: Option<f64>,
@@ -921,6 +998,12 @@ pub struct DriverComparison {
     /// Treatment-minus-control deltas; present only when `comparable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deltas: Option<ExperimentOutcomeDeltas>,
+    /// Why the estimated-cost delta is withheld even when this driver
+    /// cohort meets the family-count gate (too many unpriced runs, or no
+    /// priced family). `None` when the cost delta is comparable or when
+    /// the cohort itself is not comparable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_usd_not_comparable_reason: Option<String>,
 }
 
 /// One arm of an experiment, overall and by the driver of each family's first
@@ -1021,6 +1104,17 @@ pub struct ExperimentOutcomes {
     /// [`Self::comparable`] is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deltas: Option<ExperimentOutcomeDeltas>,
+    /// Calendar date (`YYYY-MM-DD`) the pricing table was last sourced from
+    /// published API list prices. Present on every experiment readout so
+    /// the estimate can be labelled with the table version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_table_as_of: Option<String>,
+    /// Why the estimated-cost delta is withheld even when the family-count
+    /// gate passed: an arm's unpriced-run share is above the small-share
+    /// limit, or an arm has no fully priced merged family. `None` when the
+    /// cost delta is comparable or when [`Self::comparable`] is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_usd_not_comparable_reason: Option<String>,
     /// Per-driver comparability and deltas, sorted by driver slug. Empty when
     /// no experiment is selected.
     #[serde(default)]

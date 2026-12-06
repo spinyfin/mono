@@ -105,6 +105,7 @@ fn experiment_report(experiment: Option<&str>, master: bool) -> boss_protocol::E
             .maybe_not_comparable_reason(
                 experiment.map(|_| "treatment has 10 families and control has 0 families; need 15 per arm".to_owned()),
             )
+            .pricing_table_as_of("2026-11-27")
             .notes(vec!["A note.".to_owned()])
             .build(),
     }
@@ -145,13 +146,24 @@ fn an_experiment_prints_each_arm_by_driver_and_what_was_left_out() {
     let text = lines.join("\n");
     assert!(text.contains("Outcomes of batched_search:"), "{text}");
     assert!(
-        text.contains("treatment: 10 families, 4 merged (40.0%); first CI passes 5/10 (50.0%); CI-fix loops/family 1.00 (median 1.00); median time to merge 15m; median time to ready 10m; revisions/family 2.00; revisions/merged PR 1.50"),
+        text.contains(
+            "Estimated cost is API-equivalent list price from the engine pricing table (as of 2026-11-27), not billing."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("treatment: 10 families, 4 merged (40.0%)"), "{text}");
+    assert!(
+        text.contains("estimated cost/merged family unknown (median unknown, trimmed mean unknown) [ESTIMATE, API list price as of 2026-11-27, not billing]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("first CI passes 5/10 (50.0%); CI-fix loops/family 1.00 (median 1.00); median time to merge 15m; median time to ready 10m; revisions/family 2.00; revisions/merged PR 1.50"),
         "{text}"
     );
     assert!(text.contains("tokens/merged family 1,234,567"), "{text}");
     assert!(text.contains("(median 617,284, trimmed mean 925,925)"), "{text}");
-    assert!(text.contains("output tokens/merged family 61,728"), "{text}");
-    assert!(text.contains("cache-read tokens/merged family 987,654"), "{text}");
+    assert!(text.contains("output 61,728"), "{text}");
+    assert!(text.contains("cache-read 987,654"), "{text}");
     assert!(
         text.contains("tokens/merged family by stage: filed_work 1,234,567 (median 617,284)"),
         "{text}"
@@ -174,14 +186,8 @@ fn an_experiment_prints_each_arm_by_driver_and_what_was_left_out() {
         text.contains("tokens/merged family unknown (2 merged unmeasured)"),
         "{text}"
     );
-    assert!(
-        text.contains("output tokens/merged family unknown (2 merged unmeasured)"),
-        "{text}"
-    );
-    assert!(
-        text.contains("cache-read tokens/merged family unknown (2 merged unmeasured)"),
-        "{text}"
-    );
+    assert!(text.contains("output unknown (2 merged unmeasured)"), "{text}");
+    assert!(text.contains("cache-read unknown (2 merged unmeasured)"), "{text}");
 }
 
 #[test]
@@ -233,14 +239,17 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
                 boss_protocol::ExperimentOutcomeDeltas::builder()
                     .merge_rate(0.10)
                     .tokens_per_merged_family(-100_000.0)
+                    .estimated_usd_per_merged_family(-0.40)
                     .build(),
             ),
+            estimated_usd_not_comparable_reason: None,
         },
         boss_protocol::DriverComparison {
             driver: "codex".to_owned(),
             comparable: false,
             not_comparable_reason: Some("control has 2 families; need 15".to_owned()),
             deltas: None,
+            estimated_usd_not_comparable_reason: None,
         },
     ];
     report.outcomes.applicable_drivers = vec!["claude".to_owned(), "codex".to_owned()];
@@ -249,13 +258,19 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
     assert!(text.contains("Window:"), "{text}");
     assert!(
         text.contains(
-            "Delta (treatment - control): merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; median time to ready -5m; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10; tokens/merged family -250,000 (median -300,000, trimmed mean -280,000); output tokens/merged family -15,000; cache-read tokens/merged family -210,000"
+            "Delta (treatment - control): estimated cost/merged family unknown (median unknown, trimmed mean unknown); merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; median time to ready -5m; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Delta tokens/merged family (treatment - control): -250,000 (median -300,000, trimmed mean -280,000); input unknown; output -15,000; cache-creation unknown; cache-read -210,000"
         ),
         "{text}"
     );
     // The experiment's own stage leads, ahead of the whole-family deltas.
     let primary = text
-        .find("Primary stage filed_work (treatment - control): tokens/merged family -200,000 (median -250,000)")
+        .find("Primary stage filed_work (treatment - control): estimated cost/merged family unknown (median unknown); tokens/merged family -200,000 (median -250,000)")
         .unwrap_or_else(|| panic!("{text}"));
     assert!(primary < text.find("Delta (treatment - control)").unwrap(), "{text}");
     assert!(
@@ -265,7 +280,7 @@ fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
         "{text}"
     );
     assert!(
-        text.contains("first launch on claude: Delta (treatment - control): merge rate +10.0pp"),
+        text.contains("first launch on claude: Delta (treatment - control): estimated cost/merged family -$0.40"),
         "{text}"
     );
     assert!(
@@ -317,11 +332,11 @@ fn reached_stage_prints_cohort_qualifying_counts_and_affected_stage_run_stats() 
     );
     assert!(text.contains("treatment: 18 of 42 enrolled families"), "{text}");
     assert!(
-        text.contains("affected stage ci_fix_revision (CI-fix revision with no failing check attached) runs: 27 (25/27 measured); mean tokens/run 400,000; median tokens/run 350,000; runs/qualifying family 1.50"),
+        text.contains("affected stage ci_fix_revision (CI-fix revision with no failing check attached) runs: 27 (25/27 measured); estimated cost/run unknown (median unknown); mean tokens/run 400,000; median tokens/run 350,000; runs/qualifying family 1.50"),
         "{text}"
     );
     assert!(
-        text.contains("Affected stage ci_fix_revision per run (treatment - control): mean tokens/run -150,000; median tokens/run -120,000; runs/qualifying family -0.25"),
+        text.contains("Affected stage ci_fix_revision per run (treatment - control): estimated cost/run unknown (median unknown); mean tokens/run -150,000; median tokens/run -120,000; runs/qualifying family -0.25"),
         "{text}"
     );
 }
@@ -399,7 +414,7 @@ fn family_outcome_line_labels_ci_fix_rates_and_counters_distinctly() {
     metrics.ci_fix_no_push = 5;
     metrics.ci_fix_fallbacks = 6;
 
-    let line = family_outcome_line("treatment", &metrics, false, None);
+    let line = family_outcome_line("treatment", &metrics, false, None, None);
     let expected_suffix = concat!(
         "tokens/CI-fix run 412,345; ",
         "median CI-fix wall 4m 5s; ",
@@ -422,5 +437,101 @@ fn family_outcome_line_labels_ci_fix_rates_and_counters_distinctly() {
         line.matches("tokens/CI-fix run ").count(),
         1,
         "label must not repeat: {line}"
+    );
+}
+
+/// Recorded class counts for `terse_worker_output_instructions` (since
+/// 2026-12-04T17:02Z). Raw totals are ~95% cache-read; estimated USD is the
+/// Sonnet list-price fold of those classes against the engine table.
+#[test]
+fn recorded_terse_worker_readout_leads_with_estimated_cost_not_raw_tokens() {
+    let mut treatment = outcome_metrics(20, 16, Some(20_600_000.0));
+    treatment.output_tokens_per_merged_family = Some(110_000.0);
+    treatment.cache_read_tokens_per_merged_family = Some(19_500_000.0);
+    treatment.input_tokens_per_merged_family = Some(990_000.0);
+    treatment.cache_creation_tokens_per_merged_family = Some(0.0);
+    treatment.estimated_usd_per_merged_family = Some(5.03);
+    treatment.median_estimated_usd_per_merged_family = Some(4.90);
+    treatment.trimmed_mean_estimated_usd_per_merged_family = Some(4.95);
+    treatment.priced_runs = 40;
+    let mut control = outcome_metrics(18, 14, Some(19_300_000.0));
+    control.output_tokens_per_merged_family = Some(104_000.0);
+    control.cache_read_tokens_per_merged_family = Some(18_300_000.0);
+    control.input_tokens_per_merged_family = Some(896_000.0);
+    control.cache_creation_tokens_per_merged_family = Some(0.0);
+    control.estimated_usd_per_merged_family = Some(4.66);
+    control.median_estimated_usd_per_merged_family = Some(4.50);
+    control.trimmed_mean_estimated_usd_per_merged_family = Some(4.55);
+    control.priced_runs = 36;
+    let mut report = experiment_report(Some("terse_worker_output_instructions"), true);
+    report.outcomes.comparable = true;
+    report.outcomes.not_comparable_reason = None;
+    report.outcomes.arms = vec![
+        boss_protocol::ArmOutcomes {
+            arm: "treatment".to_owned(),
+            outcomes: treatment,
+            by_driver: vec![],
+        },
+        boss_protocol::ArmOutcomes {
+            arm: "control".to_owned(),
+            outcomes: control,
+            by_driver: vec![],
+        },
+    ];
+    report.outcomes.deltas = Some(
+        boss_protocol::ExperimentOutcomeDeltas::builder()
+            .estimated_usd_per_merged_family(0.37)
+            .median_estimated_usd_per_merged_family(0.40)
+            .trimmed_mean_estimated_usd_per_merged_family(0.40)
+            .tokens_per_merged_family(1_300_000.0)
+            .median_tokens_per_merged_family(1_000_000.0)
+            .trimmed_mean_tokens_per_merged_family(1_100_000.0)
+            .input_tokens_per_merged_family(94_000.0)
+            .output_tokens_per_merged_family(6_000.0)
+            .cache_creation_tokens_per_merged_family(0.0)
+            .cache_read_tokens_per_merged_family(1_200_000.0)
+            .build(),
+    );
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    let cost_line = text
+        .find("estimated cost/merged family $5.03")
+        .unwrap_or_else(|| panic!("treatment cost missing:\n{text}"));
+    let tokens_line = text
+        .find("tokens/merged family 20,600,000")
+        .unwrap_or_else(|| panic!("treatment tokens missing:\n{text}"));
+    assert!(cost_line < tokens_line, "cost must lead tokens:\n{text}");
+    assert!(text.contains("output 110,000"), "{text}");
+    assert!(text.contains("cache-read 19,500,000"), "{text}");
+    let delta_cost = text
+        .find("Delta (treatment - control): estimated cost/merged family +$0.37")
+        .unwrap_or_else(|| panic!("cost delta missing:\n{text}"));
+    let delta_tokens = text
+        .find("Delta tokens/merged family (treatment - control): +1,300,000")
+        .unwrap_or_else(|| panic!("token delta missing:\n{text}"));
+    assert!(delta_cost < delta_tokens, "cost delta must lead token delta:\n{text}");
+    assert!(
+        text.contains("[ESTIMATE, API list price as of 2026-11-27, not billing]"),
+        "{text}"
+    );
+}
+
+#[test]
+fn cost_delta_not_comparable_is_printed_when_unpriced_share_is_high() {
+    let mut report = experiment_report(Some("batched_search"), true);
+    report.outcomes.comparable = true;
+    report.outcomes.not_comparable_reason = None;
+    report.outcomes.estimated_usd_not_comparable_reason =
+        Some("treatment has 2/20 unpriced runs (10%); need at most 5% unpriced per arm".to_owned());
+    report.outcomes.deltas = Some(
+        boss_protocol::ExperimentOutcomeDeltas::builder()
+            .merge_rate(0.1)
+            .build(),
+    );
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        text.contains(
+            "Cost delta not comparable: treatment has 2/20 unpriced runs (10%); need at most 5% unpriced per arm."
+        ),
+        "{text}"
     );
 }

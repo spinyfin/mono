@@ -262,6 +262,30 @@ struct TokenUsageExperimentsView: View {
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.orange.opacity(0.3)))
                 }
 
+                if let asOf = snapshot.pricingTableAsOf {
+                    Text("Estimated cost is API-equivalent list price from the engine pricing table (as of \(asOf)), not billing.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let reason = snapshot.estimatedUsdNotComparableReason {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Cost delta not comparable")
+                                .font(.callout.weight(.semibold))
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.orange.opacity(0.3)))
+                }
+
                 if !snapshot.affectedStageRunRows.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Affected stage per-run figures")
@@ -317,6 +341,11 @@ struct TokenUsageExperimentsView: View {
                                 .foregroundStyle(.secondary)
                             if let reason = breakdown.notComparableReason, !breakdown.showDeltaColumn {
                                 Text("· \(reason)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let reason = breakdown.estimatedUsdNotComparableReason {
+                                Text("· cost: \(reason)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

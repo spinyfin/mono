@@ -1,0 +1,516 @@
+//! Text formatting for `boss cost experiment` readouts: family cost first,
+//! then token classes, with unpriced-run notes and treatment-minus-control
+//! deltas.
+
+use super::experiment_health;
+use super::{
+    DisplayTz, format_epoch, format_optional_average, format_optional_share, format_tokens,
+    format_unsigned_duration_secs, format_usd_estimate,
+};
+
+// ── `boss cost experiment` ────────────────────────────────────────────
+
+/// The experiment listing and the outcomes of one experiment (or of every
+/// family), as the lines `boss cost experiment` prints.
+pub(super) fn experiment_outcome_lines(
+    report: &boss_protocol::ExperimentOutcomesReport,
+    tz: &DisplayTz,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "Token experiments (master switch `token_experiments` is {})",
+        if report.master_switch_on {
+            "on"
+        } else {
+            "off: every experiment is off"
+        }
+    ));
+    if report.experiments.is_empty() {
+        lines.push("  No experiments are registered.".to_owned());
+    }
+    let key_width = report
+        .experiments
+        .iter()
+        .map(|entry| entry.key.len())
+        .max()
+        .unwrap_or(0);
+    for entry in &report.experiments {
+        let state = entry.state_label();
+        let lane = entry
+            .lane
+            .as_deref()
+            .map(|lane| format!("lane {lane}"))
+            .unwrap_or_else(|| "no lane".to_owned());
+        let split = if entry.splits { "splits" } else { "no split" };
+        let scope = if entry.applicable_drivers.is_empty() {
+            String::new()
+        } else {
+            format!(", drivers: {}", entry.applicable_drivers.join(", "))
+        };
+        lines.push(format!(
+            "  {:<key_width$}  {state}  ({lane}, {split}{scope})",
+            entry.key
+        ));
+    }
+
+    let outcomes = &report.outcomes;
+    lines.push(String::new());
+    match &outcomes.experiment {
+        Some(key) => lines.push(format!("Outcomes of {key}:")),
+        None => lines.push("Outcomes of every PR family:".to_owned()),
+    }
+    if !outcomes.applicable_drivers.is_empty() {
+        lines.push(format!(
+            "  Applicable drivers: {}",
+            outcomes.applicable_drivers.join(", ")
+        ));
+    }
+    if outcomes.reached_stage
+        && let Some(stage) = outcomes.primary_stage.as_deref()
+    {
+        match outcomes.run_predicate_label.as_deref() {
+            Some(predicate) => lines.push(format!("  Cohort: families matching {predicate} (stage {stage})")),
+            None => lines.push(format!("  Cohort: families that reached {stage}")),
+        }
+    }
+    match (outcomes.since_epoch_s, outcomes.until_epoch_s) {
+        (Some(since), Some(until)) => {
+            lines.push(format!(
+                "  Window: {} .. {}",
+                format_epoch(since, tz),
+                format_epoch(until, tz)
+            ));
+        }
+        (Some(since), None) => {
+            lines.push(format!("  Window: since {}", format_epoch(since, tz)));
+        }
+        (None, Some(until)) => {
+            lines.push(format!("  Window: until {}", format_epoch(until, tz)));
+        }
+        (None, None) => {}
+    }
+    let stage_ref = outcomes.primary_stage.as_deref();
+    let pricing_as_of = outcomes.pricing_table_as_of.as_deref();
+    if let Some(as_of) = pricing_as_of {
+        lines.push(format!(
+            "  Estimated cost is API-equivalent list price from the engine pricing table (as of {as_of}), not billing."
+        ));
+    }
+    if let Some(health) = &outcomes.health {
+        lines.extend(experiment_health::lines(health, tz));
+    }
+    for arm in &outcomes.arms {
+        lines.push(format!(
+            "  {}",
+            family_outcome_line(
+                &arm.arm,
+                &arm.outcomes,
+                outcomes.reached_stage,
+                stage_ref,
+                pricing_as_of
+            )
+        ));
+        lines.push(format!("    {}", family_token_line(&arm.outcomes)));
+        if let Some(stage_runs) = arm.outcomes.affected_stage_runs.as_ref() {
+            lines.push(format!("    {}", affected_stage_runs_line(stage_runs)));
+        }
+        if let Some(stages) = stage_tokens_line(&arm.outcomes) {
+            lines.push(format!("    {stages}"));
+        }
+        for driver in &arm.by_driver {
+            lines.push(format!(
+                "    first launch on {}",
+                family_outcome_line(
+                    &driver.driver,
+                    &driver.outcomes,
+                    outcomes.reached_stage,
+                    stage_ref,
+                    pricing_as_of
+                )
+            ));
+            lines.push(format!("      {}", family_token_line(&driver.outcomes)));
+            if let Some(stage_runs) = driver.outcomes.affected_stage_runs.as_ref() {
+                lines.push(format!("      {}", affected_stage_runs_line(stage_runs)));
+            }
+        }
+    }
+    if outcomes.experiment.is_some() {
+        if outcomes.comparable
+            && let Some(deltas) = &outcomes.deltas
+        {
+            // The experiment's own stage first: a whole-family total hides a
+            // real saving in the stage the treatment targets.
+            if let Some(stage) = &outcomes.primary_stage {
+                lines.push(format!("  {}", primary_stage_delta_line(stage, deltas)));
+                if let Some(run_deltas) = deltas.affected_stage_runs.as_ref() {
+                    lines.push(format!("  {}", affected_stage_run_deltas_line(stage, run_deltas)));
+                }
+            }
+            lines.push(format!("  {}", experiment_delta_line(deltas)));
+            lines.push(format!("  {}", experiment_token_delta_line(deltas)));
+            if let Some(stages) = stage_deltas_line(deltas) {
+                lines.push(format!("  {stages}"));
+            }
+            if let Some(reason) = &outcomes.estimated_usd_not_comparable_reason {
+                lines.push(format!("  Cost delta not comparable: {reason}."));
+            }
+        } else if let Some(reason) = &outcomes.not_comparable_reason {
+            lines.push(format!("  Not comparable: {reason}."));
+        }
+        for driver in &outcomes.by_driver {
+            if driver.comparable
+                && let Some(deltas) = &driver.deltas
+            {
+                lines.push(format!(
+                    "    first launch on {}: {}",
+                    driver.driver,
+                    experiment_delta_line(deltas)
+                ));
+                lines.push(format!(
+                    "    first launch on {}: {}",
+                    driver.driver,
+                    experiment_token_delta_line(deltas)
+                ));
+                if let Some(reason) = &driver.estimated_usd_not_comparable_reason {
+                    lines.push(format!(
+                        "    first launch on {}: Cost delta not comparable: {reason}.",
+                        driver.driver
+                    ));
+                }
+            } else if let Some(reason) = &driver.not_comparable_reason {
+                lines.push(format!(
+                    "    first launch on {}: Not comparable: {reason}.",
+                    driver.driver
+                ));
+            }
+        }
+        lines.push(format!(
+            "  Left out: {} mixed {}, {} stopped {}, {} not enrolled, {} not applicable, {} not recorded.",
+            outcomes.mixed_families,
+            if outcomes.mixed_families == 1 {
+                "family"
+            } else {
+                "families"
+            },
+            outcomes.stopped_families,
+            if outcomes.stopped_families == 1 {
+                "family"
+            } else {
+                "families"
+            },
+            outcomes.not_enrolled_families,
+            outcomes.not_applicable_families,
+            outcomes.not_recorded_families,
+        ));
+    }
+    lines.extend(outcomes.notes.iter().map(|note| format!("  {note}")));
+    lines
+}
+
+fn format_tokens_per_merged(value: Option<f64>, unmeasured: u64) -> String {
+    let tokens = value
+        .map(|tokens| format_tokens(tokens.round() as i64))
+        .unwrap_or_else(|| "unknown".to_owned());
+    if unmeasured == 0 {
+        tokens
+    } else {
+        format!("{tokens} ({unmeasured} merged unmeasured)")
+    }
+}
+
+pub(super) fn family_outcome_line(
+    label: &str,
+    metrics: &boss_protocol::FamilyOutcomeMetrics,
+    reached_stage: bool,
+    primary_stage: Option<&str>,
+    pricing_as_of: Option<&str>,
+) -> String {
+    let family_counts = match (metrics.enrolled_families, metrics.qualifying_families, reached_stage) {
+        (Some(enrolled), Some(_), true) => format!("{} of {enrolled} enrolled families", metrics.families),
+        (Some(_), Some(qualifying), false) => match primary_stage {
+            Some(stage) => format!("{} families ({qualifying} reached {stage})", metrics.families),
+            None => format!("{} families ({qualifying} qualifying)", metrics.families),
+        },
+        _ => format!("{} families", metrics.families),
+    };
+    format!(
+        "{label}: {family_counts}, {} merged ({}); {}; first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}; CI-fix attempts {}; CI-fix unobserved {}; band-aid measured {}; band-aid unavailable {}; CI-fix retriggers {}; CI-fix rebases {}; CI-fix no-push {}; CI-fix fallbacks {}",
+        metrics.merged_families,
+        format_optional_share(metrics.merge_rate),
+        format_family_cost(metrics, pricing_as_of),
+        metrics.first_attempt_ci_passes,
+        metrics.ci_observed_families,
+        format_optional_share(metrics.first_attempt_ci_pass_rate),
+        format_optional_average(metrics.ci_fix_loops_per_family),
+        format_optional_average(metrics.median_ci_fix_loops_per_family),
+        format_optional_duration_secs(metrics.median_time_to_merge_secs),
+        format_optional_duration_secs(metrics.median_time_to_ready_secs),
+        format_optional_average(metrics.revisions_per_family),
+        format_optional_average(metrics.revisions_per_merged_pr),
+        format_optional_average(metrics.review_batches_per_pr),
+        format_optional_average(metrics.review_findings_per_pr),
+        format_optional_average(metrics.post_merge_followups_per_merged_pr),
+        format_optional_tokens_f64(metrics.tokens_per_ci_fix_run),
+        format_optional_duration_secs(metrics.median_ci_fix_wall_secs),
+        format_optional_share(metrics.next_ci_green_rate),
+        format_optional_share(metrics.ci_fix_bandaid_rate),
+        metrics.ci_fix_attempts,
+        metrics.ci_fix_unobserved,
+        metrics.ci_fix_bandaid_measured,
+        metrics.ci_fix_bandaid_unavailable,
+        metrics.ci_fix_retriggers,
+        metrics.ci_fix_rebases,
+        metrics.ci_fix_no_push,
+        metrics.ci_fix_fallbacks,
+    )
+}
+
+fn format_family_cost(metrics: &boss_protocol::FamilyOutcomeMetrics, pricing_as_of: Option<&str>) -> String {
+    let estimate = format!(
+        "estimated cost/merged family {} (median {}, trimmed mean {})",
+        format_optional_usd(metrics.estimated_usd_per_merged_family),
+        format_optional_usd(metrics.median_estimated_usd_per_merged_family),
+        format_optional_usd(metrics.trimmed_mean_estimated_usd_per_merged_family),
+    );
+    let as_of = pricing_as_of
+        .map(|date| format!(" [ESTIMATE, API list price as of {date}, not billing]"))
+        .unwrap_or_else(|| " [ESTIMATE, API list price, not billing]".to_owned());
+    let unpriced = if metrics.unpriced_runs == 0 && metrics.merged_families_cost_unpriced == 0 {
+        String::new()
+    } else {
+        format!(
+            " ({} unpriced runs, {} merged unpriced)",
+            metrics.unpriced_runs, metrics.merged_families_cost_unpriced
+        )
+    };
+    format!("{estimate}{as_of}{unpriced}")
+}
+
+fn family_token_line(metrics: &boss_protocol::FamilyOutcomeMetrics) -> String {
+    format!(
+        "tokens/merged family {} (median {}, trimmed mean {}); input {}; output {}; cache-creation {}; cache-read {}",
+        format_tokens_per_merged(
+            metrics.tokens_per_merged_family,
+            metrics.merged_families_tokens_unmeasured,
+        ),
+        format_optional_tokens_f64(metrics.median_tokens_per_merged_family),
+        format_optional_tokens_f64(metrics.trimmed_mean_tokens_per_merged_family),
+        format_tokens_per_merged(
+            metrics.input_tokens_per_merged_family,
+            metrics.merged_families_input_tokens_unmeasured,
+        ),
+        format_tokens_per_merged(
+            metrics.output_tokens_per_merged_family,
+            metrics.merged_families_output_tokens_unmeasured,
+        ),
+        format_tokens_per_merged(
+            metrics.cache_creation_tokens_per_merged_family,
+            metrics.merged_families_cache_creation_tokens_unmeasured,
+        ),
+        format_tokens_per_merged(
+            metrics.cache_read_tokens_per_merged_family,
+            metrics.merged_families_cache_read_tokens_unmeasured,
+        ),
+    )
+}
+
+fn affected_stage_runs_line(stats: &boss_protocol::AffectedStageRunStats) -> String {
+    let scope = match stats.predicate_label.as_deref() {
+        Some(predicate) => format!("{} ({predicate})", stats.stage),
+        None => stats.stage.clone(),
+    };
+    let measured_note = if stats.runs_unmeasured > 0 {
+        format!(" ({}/{} measured)", stats.runs_measured, stats.runs)
+    } else {
+        String::new()
+    };
+    let unpriced_note = if stats.runs_unpriced > 0 {
+        format!(" ({} unpriced)", stats.runs_unpriced)
+    } else {
+        String::new()
+    };
+    format!(
+        "affected stage {scope} runs: {}{measured_note}; estimated cost/run {} (median {}){unpriced_note}; mean tokens/run {}; median tokens/run {}; runs/qualifying family {}",
+        stats.runs,
+        format_optional_usd(stats.mean_estimated_usd_per_run),
+        format_optional_usd(stats.median_estimated_usd_per_run),
+        format_optional_tokens_f64(stats.mean_tokens_per_run),
+        format_optional_tokens_f64(stats.median_tokens_per_run),
+        format_optional_average(stats.runs_per_qualifying_family),
+    )
+}
+
+fn affected_stage_run_deltas_line(stage: &str, deltas: &boss_protocol::AffectedStageRunDeltas) -> String {
+    format!(
+        "Affected stage {stage} per run (treatment - control): estimated cost/run {} (median {}); mean tokens/run {}; median tokens/run {}; runs/qualifying family {}",
+        format_optional_signed_usd(deltas.mean_estimated_usd_per_run),
+        format_optional_signed_usd(deltas.median_estimated_usd_per_run),
+        format_optional_signed_tokens(deltas.mean_tokens_per_run),
+        format_optional_signed_tokens(deltas.median_tokens_per_run),
+        format_optional_signed_average(deltas.runs_per_qualifying_family),
+    )
+}
+
+fn format_optional_tokens_f64(value: Option<f64>) -> String {
+    value
+        .map(|tokens| format_tokens(tokens.round() as i64))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// Mean tokens per merged family by pipeline stage; they add up to the mean.
+fn stage_tokens_line(metrics: &boss_protocol::FamilyOutcomeMetrics) -> Option<String> {
+    if metrics.stage_tokens.is_empty() {
+        return None;
+    }
+    let stages: Vec<String> = metrics
+        .stage_tokens
+        .iter()
+        .map(|stage| {
+            format!(
+                "{} {} (median {})",
+                stage.stage,
+                format_optional_tokens_f64(stage.mean_tokens_per_merged_family),
+                format_optional_tokens_f64(stage.median_tokens_per_merged_family),
+            )
+        })
+        .collect();
+    Some(format!("tokens/merged family by stage: {}", stages.join("; ")))
+}
+
+fn primary_stage_delta_line(stage: &str, deltas: &boss_protocol::ExperimentOutcomeDeltas) -> String {
+    match deltas.stage_tokens.iter().find(|entry| entry.stage == stage) {
+        Some(entry) => format!(
+            "Primary stage {stage} (treatment - control): estimated cost/merged family {} (median {}); tokens/merged family {} (median {})",
+            format_optional_signed_usd(deltas.estimated_usd_per_merged_family),
+            format_optional_signed_usd(deltas.median_estimated_usd_per_merged_family),
+            format_optional_signed_tokens(entry.mean_tokens_per_merged_family),
+            format_optional_signed_tokens(entry.median_tokens_per_merged_family),
+        ),
+        None => format!(
+            "Primary stage {stage} (treatment - control): no run in this stage up to the merge in either arm (see `boss cost rows` for stages that run after it)"
+        ),
+    }
+}
+
+fn stage_deltas_line(deltas: &boss_protocol::ExperimentOutcomeDeltas) -> Option<String> {
+    if deltas.stage_tokens.is_empty() {
+        return None;
+    }
+    let stages: Vec<String> = deltas
+        .stage_tokens
+        .iter()
+        .map(|stage| {
+            format!(
+                "{} {} (median {})",
+                stage.stage,
+                format_optional_signed_tokens(stage.mean_tokens_per_merged_family),
+                format_optional_signed_tokens(stage.median_tokens_per_merged_family),
+            )
+        })
+        .collect();
+    Some(format!("Delta by stage, tokens/merged family: {}", stages.join("; ")))
+}
+
+fn experiment_delta_line(deltas: &boss_protocol::ExperimentOutcomeDeltas) -> String {
+    format!(
+        "Delta (treatment - control): estimated cost/merged family {} (median {}, trimmed mean {}); merge rate {}; first CI {}; CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}",
+        format_optional_signed_usd(deltas.estimated_usd_per_merged_family),
+        format_optional_signed_usd(deltas.median_estimated_usd_per_merged_family),
+        format_optional_signed_usd(deltas.trimmed_mean_estimated_usd_per_merged_family),
+        format_optional_pp_delta(deltas.merge_rate),
+        format_optional_pp_delta(deltas.first_attempt_ci_pass_rate),
+        format_optional_signed_average(deltas.ci_fix_loops_per_family),
+        format_optional_signed_average(deltas.median_ci_fix_loops_per_family),
+        format_optional_signed_duration_secs(deltas.median_time_to_merge_secs),
+        format_optional_signed_duration_secs(deltas.median_time_to_ready_secs),
+        format_optional_signed_average(deltas.revisions_per_family),
+        format_optional_signed_average(deltas.revisions_per_merged_pr),
+        format_optional_signed_average(deltas.review_batches_per_pr),
+        format_optional_signed_average(deltas.review_findings_per_pr),
+        format_optional_signed_average(deltas.post_merge_followups_per_merged_pr),
+        format_optional_signed_tokens(deltas.tokens_per_ci_fix_run),
+        format_optional_signed_duration_secs(deltas.median_ci_fix_wall_secs),
+        format_optional_pp_delta(deltas.next_ci_green_rate),
+        format_optional_pp_delta(deltas.ci_fix_bandaid_rate),
+    )
+}
+
+fn experiment_token_delta_line(deltas: &boss_protocol::ExperimentOutcomeDeltas) -> String {
+    format!(
+        "Delta tokens/merged family (treatment - control): {} (median {}, trimmed mean {}); input {}; output {}; cache-creation {}; cache-read {}",
+        format_optional_signed_tokens(deltas.tokens_per_merged_family),
+        format_optional_signed_tokens(deltas.median_tokens_per_merged_family),
+        format_optional_signed_tokens(deltas.trimmed_mean_tokens_per_merged_family),
+        format_optional_signed_tokens(deltas.input_tokens_per_merged_family),
+        format_optional_signed_tokens(deltas.output_tokens_per_merged_family),
+        format_optional_signed_tokens(deltas.cache_creation_tokens_per_merged_family),
+        format_optional_signed_tokens(deltas.cache_read_tokens_per_merged_family),
+    )
+}
+
+fn format_optional_usd(value: Option<f64>) -> String {
+    value.map(format_usd_estimate).unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn format_optional_signed_usd(value: Option<f64>) -> String {
+    match value {
+        Some(v) => {
+            let sign = if v > 0.0 {
+                "+"
+            } else if v < 0.0 {
+                "-"
+            } else {
+                ""
+            };
+            format!("{sign}{}", format_usd_estimate(v.abs()))
+        }
+        None => "unknown".to_owned(),
+    }
+}
+
+fn format_optional_duration_secs(value: Option<f64>) -> String {
+    match value {
+        Some(secs) if secs >= 0.0 => format_unsigned_duration_secs(secs.round() as u64),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn format_optional_signed_duration_secs(value: Option<f64>) -> String {
+    match value {
+        Some(secs) => {
+            let rounded = secs.round() as i64;
+            if rounded == 0 {
+                "0s".to_owned()
+            } else {
+                let sign = if rounded > 0 { "+" } else { "-" };
+                format!("{sign}{}", format_unsigned_duration_secs(rounded.unsigned_abs()))
+            }
+        }
+        None => "unknown".to_owned(),
+    }
+}
+
+fn format_optional_pp_delta(value: Option<f64>) -> String {
+    match value {
+        Some(v) => format!("{:+.1}pp", v * 100.0),
+        None => "unknown".to_owned(),
+    }
+}
+
+fn format_optional_signed_average(value: Option<f64>) -> String {
+    match value {
+        Some(v) => format!("{v:+.2}"),
+        None => "unknown".to_owned(),
+    }
+}
+
+fn format_optional_signed_tokens(value: Option<f64>) -> String {
+    match value {
+        Some(v) => {
+            let rounded = v.round() as i64;
+            let sign = if rounded > 0 { "+" } else { "" };
+            format!("{sign}{}", format_tokens(rounded))
+        }
+        None => "unknown".to_owned(),
+    }
+}

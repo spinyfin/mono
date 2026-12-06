@@ -78,6 +78,9 @@ pub struct ModelPriceUsdPerMillion {
     pub cache_read: Option<f64>,
 }
 
+/// Date the API list rates were last sourced; experiment estimates echo this version.
+pub const PRICING_TABLE_AS_OF: &str = "2026-12-06";
+
 pub fn price_for_model(model: &str) -> Option<ModelPriceUsdPerMillion> {
     model_pricing(model).map(|entry| entry.base)
 }
