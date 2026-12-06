@@ -19,6 +19,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 boss-host-execution = { path = "../host-execution" }
+boss-host-suspension = { path = "../host-suspension" }
 anyhow = { workspace = true }
 boss-protocol-spoke = { path = "../../protocol-spoke" }
 boss-spoke-journal = { path = "../spoke-journal" }

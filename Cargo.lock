@@ -1317,6 +1317,7 @@ dependencies = [
  "boss-github-tracker",
  "boss-host-enrollment",
  "boss-host-execution",
+ "boss-host-suspension",
  "boss-log-files",
  "boss-metrics",
  "boss-observation-contracts",
@@ -1677,6 +1678,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-host-suspension"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "boss-http-retry"
 version = "0.1.0"
 dependencies = [
@@ -1915,6 +1927,7 @@ dependencies = [
  "boss-engine-stdout-progress",
  "boss-host-enrollment",
  "boss-host-execution",
+ "boss-host-suspension",
  "boss-protocol",
  "boss-protocol-spoke",
  "boss-spoke-journal",
