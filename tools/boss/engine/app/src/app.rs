@@ -1069,6 +1069,9 @@ struct ServerState {
     /// worker effort→model table so a coordinator-model change never
     /// silently changes what workers dispatch on, or vice versa.
     coordinator_model: String,
+    /// Nonblank `BOSS_COORDINATOR_MODEL` environment override, if present at
+    /// engine start. Takes explicit precedence over `coordinator.model`.
+    coordinator_model_env_override: Option<String>,
     /// Shared verdict from the `syspolicyd` CPU monitor. The sampler loop
     /// (spawned in `serve`) writes it; [`build_engine_health_report`]
     /// reads it to raise a banner when the daemon wedges and stalls all
@@ -1657,6 +1660,7 @@ impl ServerState {
         let automation_pool_size = cfg.work.automation_pool_size as u8;
         let review_pool_size = cfg.work.review_pool_size as u8;
         let coordinator_model = cfg.work.coordinator_model.clone();
+        let coordinator_model_env_override = cfg.work.coordinator_model_env_override.clone();
         let coordinator_acp_adapter_cmd = cfg.work.coordinator_acp_adapter_cmd.clone();
         let topic_broker = Arc::new(TopicBroker::default());
         let work_revision = Arc::new(AtomicU64::new(0));
@@ -2140,6 +2144,7 @@ impl ServerState {
                 .automation_pool_size(automation_pool_size)
                 .review_pool_size(review_pool_size)
                 .coordinator_model(coordinator_model)
+                .maybe_coordinator_model_env_override(coordinator_model_env_override)
                 .maybe_coordinator_acp_adapter_cmd(coordinator_acp_adapter_cmd)
                 .syspolicyd_health(Arc::new(
                     boss_engine_runtime::syspolicyd_monitor::SyspolicydHealth::new(),

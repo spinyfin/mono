@@ -172,6 +172,7 @@ mod tests {
                     session_name: "boss-coordinator".into(),
                     spawn_token: "token".into(),
                     model: "opus".into(),
+                    effort: None,
                     tmux_program: "/usr/bin/tmux".into(),
                     tmux_socket_path: "/state/boss/tmux.sock".into(),
                     coordinator_update_available_version: None,

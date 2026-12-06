@@ -40,8 +40,157 @@ pub struct IntSettingSpec {
     pub max: i64,
 }
 
-/// Startup-only agent selections; unknown model slugs are validated by ACP.
-pub const STRING_DEFAULTS: &[(&str, &str)] = &[("bg_coordinator.model", "opus"), ("bg_coordinator.effort", "medium")];
+/// Validation rule for a registered string setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringSettingValidation {
+    /// Value must match one of [`StringSettingSpec::allowed_values`] verbatim.
+    AllowedOptionsOnly,
+    /// Value must be an adapter-confirmed Claude alias (`opus`, `sonnet`,
+    /// `fable`, `haiku`, optional `[1m]`/`[200k]` suffix) or a versioned full
+    /// Claude model id (`claude-<segments>` with `[a-z0-9.-]`, at least two
+    /// segments after `claude-`, at least one digit, optional `[1m]`/`[200k]`).
+    ClaudeCoordinatorModel,
+}
+
+/// One registered string/selection setting.
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
+pub struct StringSettingSpec {
+    pub key: &'static str,
+    pub description: &'static str,
+    pub default_value: &'static str,
+    pub allowed_values: &'static [&'static str],
+    pub allows_custom: bool,
+    pub validation: StringSettingValidation,
+}
+
+impl StringSettingSpec {
+    pub fn validate(&self, value: &str) -> Result<()> {
+        match self.validation {
+            StringSettingValidation::AllowedOptionsOnly => {
+                if self.allowed_values.contains(&value) {
+                    Ok(())
+                } else {
+                    anyhow::bail!(
+                        "setting {:?} must be one of: {}",
+                        self.key,
+                        self.allowed_values.join(", ")
+                    )
+                }
+            }
+            StringSettingValidation::ClaudeCoordinatorModel => validate_claude_coordinator_model(value)
+                .with_context(|| format!("invalid value for setting {:?}", self.key)),
+        }
+    }
+}
+
+/// Snapshot of one registered string setting's metadata and current value.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct StringSettingSnapshot {
+    pub key: String,
+    pub description: String,
+    pub default_value: String,
+    pub value: String,
+    pub allowed_values: Vec<String>,
+    pub allows_custom: bool,
+}
+
+pub const COORDINATOR_MODEL_SETTING: &str = "coordinator.model";
+pub const COORDINATOR_EFFORT_SETTING: &str = "coordinator.effort";
+pub const BG_COORDINATOR_MODEL_SETTING: &str = "bg_coordinator.model";
+pub const BG_COORDINATOR_EFFORT_SETTING: &str = "bg_coordinator.effort";
+
+const CLAUDE_COORDINATOR_MODEL_OPTIONS: &[&str] = &["opus", "sonnet", "fable"];
+const CLAUDE_COORDINATOR_ACCEPTED_ALIASES: &[&str] = &["opus", "sonnet", "fable", "haiku"];
+const INTERACTIVE_EFFORT_OPTIONS: &[&str] = &["default", "low", "medium", "high", "xhigh", "max"];
+const BACKGROUND_EFFORT_OPTIONS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Validate a Claude coordinator model slug strictly.
+///
+/// Accepts adapter-confirmed aliases (`opus`, `sonnet`, `fable`, `haiku`) and
+/// versioned full Claude model IDs (`claude-<segments>` with `[a-z0-9.-]`, at
+/// least two hyphen-separated segments after `claude-`, at least one digit),
+/// each with an optional `[1m]` or `[200k]` context-window suffix.
+///
+/// Rejects empty/blank strings, whitespace, uppercase/control/shell characters,
+/// `default`, unversioned bogus strings, and non-Claude models.
+pub fn validate_claude_coordinator_model(raw: &str) -> Result<()> {
+    if raw.is_empty() {
+        anyhow::bail!("Claude coordinator model must not be empty");
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("Claude coordinator model must not contain whitespace or control characters: {raw:?}");
+    }
+    let base = raw
+        .strip_suffix("[1m]")
+        .or_else(|| raw.strip_suffix("[200k]"))
+        .unwrap_or(raw);
+    if CLAUDE_COORDINATOR_ACCEPTED_ALIASES.contains(&base) {
+        return Ok(());
+    }
+    if let Some(rest) = base.strip_prefix("claude-") {
+        if rest.is_empty()
+            || !rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        {
+            anyhow::bail!("Claude coordinator model contains invalid characters: {raw:?}");
+        }
+        if !rest.bytes().any(|b| b.is_ascii_digit()) {
+            anyhow::bail!("full Claude model ID must include a version digit: {raw:?}");
+        }
+        let segments: Vec<&str> = rest.split('-').collect();
+        if segments.len() < 2
+            || segments
+                .iter()
+                .any(|seg| seg.is_empty() || seg.starts_with('.') || seg.ends_with('.') || seg.contains(".."))
+        {
+            anyhow::bail!("full Claude model ID must have at least two valid segments after `claude-`: {raw:?}");
+        }
+        return Ok(());
+    }
+    anyhow::bail!(
+        "unsupported Claude coordinator model {raw:?}; expected one of opus, sonnet, fable, haiku, or a versioned `claude-...` model ID (optional [1m]/[200k] suffix)"
+    )
+}
+
+/// Static registry of string/selection settings. Read with
+/// [`SettingsStore::get_string`]; write with [`SettingsStore::set_string`].
+pub const STRING_REGISTRY: &[StringSettingSpec] = &[
+    StringSettingSpec {
+        key: COORDINATOR_MODEL_SETTING,
+        description: "Claude model for the interactive coordinator session (overridden when BOSS_COORDINATOR_MODEL is set).",
+        default_value: "opus",
+        allowed_values: CLAUDE_COORDINATOR_MODEL_OPTIONS,
+        allows_custom: true,
+        validation: StringSettingValidation::ClaudeCoordinatorModel,
+    },
+    StringSettingSpec {
+        key: COORDINATOR_EFFORT_SETTING,
+        description: "Reasoning effort level for the interactive coordinator session.",
+        default_value: "default",
+        allowed_values: INTERACTIVE_EFFORT_OPTIONS,
+        allows_custom: false,
+        validation: StringSettingValidation::AllowedOptionsOnly,
+    },
+    StringSettingSpec {
+        key: BG_COORDINATOR_MODEL_SETTING,
+        description: "Claude model for the unattended background coordinator session.",
+        default_value: "opus",
+        allowed_values: CLAUDE_COORDINATOR_MODEL_OPTIONS,
+        allows_custom: true,
+        validation: StringSettingValidation::ClaudeCoordinatorModel,
+    },
+    StringSettingSpec {
+        key: BG_COORDINATOR_EFFORT_SETTING,
+        description: "Reasoning effort level for the unattended background coordinator session.",
+        default_value: "medium",
+        allowed_values: BACKGROUND_EFFORT_OPTIONS,
+        allows_custom: false,
+        validation: StringSettingValidation::AllowedOptionsOnly,
+    },
+];
 
 /// Presence in `settings.toml` is a hard error so a stale empty list cannot
 /// silently select a hosting mode that no longer exists.
@@ -238,16 +387,13 @@ impl SettingsStore {
             backup: parsed.settings.get(BACKUP_TABLE_KEY).cloned(),
             ..SettingsState::default()
         };
-        for (key, _) in STRING_DEFAULTS {
-            if let Some(value) = lookup_nested(&parsed.settings, key) {
+        for spec in STRING_REGISTRY {
+            if let Some(value) = lookup_nested(&parsed.settings, spec.key) {
                 let value = value
                     .as_str()
-                    .filter(|value| !value.trim().is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("setting {key:?} must be a nonempty string"))?;
-                if *key == "bg_coordinator.effort" && !["low", "medium", "high", "xhigh", "max"].contains(&value) {
-                    anyhow::bail!("bg_coordinator.effort must be low, medium, high, xhigh, or max");
-                }
-                next.strings.insert((*key).to_owned(), value.to_owned());
+                    .ok_or_else(|| anyhow::anyhow!("setting {:?} must be a string, got {value}", spec.key))?;
+                spec.validate(value)?;
+                next.strings.insert(spec.key.to_owned(), value.to_owned());
             }
         }
         for spec in INT_REGISTRY {
@@ -310,10 +456,71 @@ impl SettingsStore {
         Some(guard.integers.get(key).copied().unwrap_or(spec.default))
     }
 
+    pub fn is_bool_setting(key: &str) -> bool {
+        REGISTRY.iter().any(|spec| spec.key == key)
+    }
+
+    pub fn is_string_setting(key: &str) -> bool {
+        STRING_REGISTRY.iter().any(|spec| spec.key == key)
+    }
+
     pub fn get_string(&self, key: &str) -> Option<String> {
-        let (_, default) = STRING_DEFAULTS.iter().find(|(name, _)| *name == key)?;
+        let spec = STRING_REGISTRY.iter().find(|spec| spec.key == key)?;
         let guard = self.state.lock().expect("settings lock poisoned");
-        Some(guard.strings.get(key).cloned().unwrap_or_else(|| (*default).to_owned()))
+        Some(
+            guard
+                .strings
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| spec.default_value.to_owned()),
+        )
+    }
+
+    /// Set a registered string setting and atomically persist. Validates before
+    /// mutating in-memory state and rolls back on write error.
+    pub fn set_string(&self, key: &str, value: &str) -> Result<()> {
+        let spec = STRING_REGISTRY
+            .iter()
+            .find(|spec| spec.key == key)
+            .ok_or_else(|| anyhow::anyhow!("unknown string setting: {key}"))?;
+        spec.validate(value)?;
+        let prior = {
+            let mut guard = self.state.lock().expect("settings lock poisoned");
+            guard.strings.insert(key.to_owned(), value.to_owned())
+        };
+        if let Err(err) = self.write_to_disk() {
+            let mut guard = self.state.lock().expect("settings lock poisoned");
+            match prior {
+                Some(prev) => {
+                    guard.strings.insert(key.to_owned(), prev);
+                }
+                None => {
+                    guard.strings.remove(key);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Snapshot of every registered string setting in registry order.
+    pub fn snapshot_string_settings(&self) -> Vec<StringSettingSnapshot> {
+        let guard = self.state.lock().expect("settings lock poisoned");
+        STRING_REGISTRY
+            .iter()
+            .map(|spec| StringSettingSnapshot {
+                key: spec.key.to_owned(),
+                description: spec.description.to_owned(),
+                default_value: spec.default_value.to_owned(),
+                value: guard
+                    .strings
+                    .get(spec.key)
+                    .cloned()
+                    .unwrap_or_else(|| spec.default_value.to_owned()),
+                allowed_values: spec.allowed_values.iter().map(|v| (*v).to_owned()).collect(),
+                allows_custom: spec.allows_custom,
+            })
+            .collect()
     }
 
     /// Convenience for the one-line consumer check.
@@ -829,5 +1036,151 @@ mod tests {
         assert!(on_disk.contains("default_pr_draft_mode"));
         assert!(on_disk.contains("true"));
         assert!(!tmp.path().join("settings.toml.tmp").exists());
+    }
+
+    #[test]
+    fn claude_coordinator_model_validation_accepts_valid_and_rejects_invalid() {
+        for valid in [
+            "opus",
+            "sonnet",
+            "fable",
+            "haiku",
+            "opus[1m]",
+            "sonnet[1m]",
+            "fable[1m]",
+            "haiku[200k]",
+            "opus[200k]",
+            "claude-opus-4-6",
+            "claude-sonnet-4-5-20250929",
+            "claude-haiku-4-5",
+            "claude-3-5-sonnet-20241022",
+            "claude-3.5-sonnet",
+            "claude-opus-4-6[1m]",
+            "claude-sonnet-4-6[200k]",
+        ] {
+            validate_claude_coordinator_model(valid)
+                .unwrap_or_else(|e| panic!("expected {valid:?} to be valid: {e:#}"));
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            " opus",
+            "opus ",
+            "opus\n",
+            "opus\t",
+            "Opus",
+            "SONNET",
+            "default",
+            "claude",
+            "claude-",
+            "claude-opus",
+            "claude-foo-bar",
+            "claude-4",
+            "claude--4-6",
+            "claude-opus-4-",
+            "claude-.4-6",
+            "claude-4..6-opus",
+            "opus[999k]",
+            "opus[1m][1m]",
+            "opus;rm -rf /",
+            "opus$(whoami)",
+            "gpt-5",
+            "codex",
+            "grok-3",
+            "gemini-2.5-pro",
+        ] {
+            assert!(
+                validate_claude_coordinator_model(invalid).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn string_settings_set_load_snapshot_and_nested_tables() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+
+        let snap = store.snapshot_string_settings();
+        assert_eq!(snap.len(), STRING_REGISTRY.len());
+        assert_eq!(snap[0].key, COORDINATOR_MODEL_SETTING);
+        assert_eq!(snap[0].default_value, "opus");
+        assert_eq!(snap[0].value, "opus");
+        assert!(snap[0].allows_custom);
+        assert_eq!(snap[1].key, COORDINATOR_EFFORT_SETTING);
+        assert_eq!(snap[1].default_value, "default");
+        assert!(!snap[1].allows_custom);
+        assert_eq!(snap[2].key, BG_COORDINATOR_MODEL_SETTING);
+        assert_eq!(snap[2].default_value, "opus");
+        assert!(snap[2].allows_custom);
+        assert_eq!(snap[3].key, BG_COORDINATOR_EFFORT_SETTING);
+        assert_eq!(snap[3].default_value, "medium");
+        assert!(!snap[3].allows_custom);
+
+        store
+            .set_string(COORDINATOR_MODEL_SETTING, "claude-opus-4-6[1m]")
+            .unwrap();
+        store.set_string(COORDINATOR_EFFORT_SETTING, "high").unwrap();
+        store.set_string(BG_COORDINATOR_MODEL_SETTING, "sonnet").unwrap();
+        store.set_string(BG_COORDINATOR_EFFORT_SETTING, "max").unwrap();
+
+        let reloaded = make_store(&tmp);
+        reloaded.load().unwrap();
+        assert_eq!(
+            reloaded.get_string(COORDINATOR_MODEL_SETTING).as_deref(),
+            Some("claude-opus-4-6[1m]")
+        );
+        assert_eq!(reloaded.get_string(COORDINATOR_EFFORT_SETTING).as_deref(), Some("high"));
+        assert_eq!(
+            reloaded.get_string(BG_COORDINATOR_MODEL_SETTING).as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(
+            reloaded.get_string(BG_COORDINATOR_EFFORT_SETTING).as_deref(),
+            Some("max")
+        );
+
+        // Invalid values are rejected without mutating memory or disk.
+        assert!(reloaded.set_string(COORDINATOR_MODEL_SETTING, "gpt-5").is_err());
+        assert!(reloaded.set_string(BG_COORDINATOR_EFFORT_SETTING, "default").is_err());
+        assert!(reloaded.set_string("unknown.key", "opus").is_err());
+        assert_eq!(
+            reloaded.get_string(COORDINATOR_MODEL_SETTING).as_deref(),
+            Some("claude-opus-4-6[1m]")
+        );
+        assert_eq!(
+            reloaded.get_string(BG_COORDINATOR_EFFORT_SETTING).as_deref(),
+            Some("max")
+        );
+
+        // Nested [coordinator] and [bg_coordinator] tables load cleanly.
+        std::fs::write(
+            store.path(),
+            "[coordinator]\nmodel = 'fable'\neffort = 'xhigh'\n[bg_coordinator]\nmodel = 'haiku'\neffort = 'low'\n",
+        )
+        .unwrap();
+        store.load().unwrap();
+        assert_eq!(store.get_string(COORDINATOR_MODEL_SETTING).as_deref(), Some("fable"));
+        assert_eq!(store.get_string(COORDINATOR_EFFORT_SETTING).as_deref(), Some("xhigh"));
+        assert_eq!(store.get_string(BG_COORDINATOR_MODEL_SETTING).as_deref(), Some("haiku"));
+        assert_eq!(store.get_string(BG_COORDINATOR_EFFORT_SETTING).as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn set_string_rolls_back_in_memory_state_on_write_error() {
+        let tmp = TempDir::new().unwrap();
+        // Point settings path at a directory so atomic rename fails.
+        let dir_path = tmp.path().join("settings.toml");
+        std::fs::create_dir(&dir_path).unwrap();
+        let store = SettingsStore::new(dir_path);
+        assert_eq!(store.get_string(COORDINATOR_MODEL_SETTING).as_deref(), Some("opus"));
+        assert!(store.set_string(COORDINATOR_MODEL_SETTING, "sonnet").is_err());
+        assert_eq!(
+            store.get_string(COORDINATOR_MODEL_SETTING).as_deref(),
+            Some("opus"),
+            "failed disk write must roll back in-memory value"
+        );
     }
 }

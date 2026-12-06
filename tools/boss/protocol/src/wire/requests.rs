@@ -2671,7 +2671,10 @@ pub enum FrontendRequest {
     /// ([`FrontendEvent::SettingSet`]) confirms the persisted value.
     SetSetting {
         key: String,
-        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
     },
     /// Set (or clear) a task's per-task doc pointer. Independent of
     /// `kind` — any leaf work item may carry one. Persists the three

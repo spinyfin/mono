@@ -157,6 +157,8 @@ fn allowlisted_kinds_are_independent_and_correlated_replies_are_never_coalesced(
             automation_slots: 2,
             review_slots: 1,
             coordinator_model: "test-model".into(),
+            coordinator_effort: Some("default".into()),
+            coordinators: None,
         },
         FrontendEvent::FeatureFlagsList {
             flags: vec![],
