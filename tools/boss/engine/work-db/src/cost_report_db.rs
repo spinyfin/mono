@@ -2432,7 +2432,7 @@ mod tests {
             .expect("the seed fixture applies to a freshly migrated database");
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let records = db.usage_records_for_window(0, now + 86_400).unwrap();
-        assert_eq!(records.runs.len(), 32);
+        assert_eq!(records.runs.len(), 33);
 
         let query = |since: i64| {
             UsageRowsQuery::builder()
@@ -2499,9 +2499,10 @@ mod tests {
                 coverage.runs_complete,
                 coverage.runs_partial,
                 coverage.runs_zero,
-                coverage.runs_unmeasured
+                coverage.runs_unmeasured,
+                coverage.runs_excluded_credit_billed
             ),
-            (32, 25, 2, 1, 4)
+            (32, 25, 2, 1, 4, 1)
         );
         let end_reasons = report
             .dimension_values
@@ -2559,7 +2560,7 @@ mod tests {
             .find(|d| d.dimension == UsageDimension::Driver)
             .unwrap();
         let driver_values: Vec<&str> = drivers.values.iter().map(|v| v.value.as_str()).collect();
-        for expected in ["claude", "codex", "grok", "agy", "(none)"] {
+        for expected in ["claude", "codex", "grok", "agy", "kiro", "(none)"] {
             assert!(
                 driver_values.contains(&expected),
                 "{expected} missing from {driver_values:?}"
@@ -2594,6 +2595,10 @@ mod tests {
         assert_eq!(count(caveat::OVERLAPPING_EXECUTION), 2);
         assert!(report.spans_capture_boundary);
         assert!(report.overall.runs_unmeasured == 4 && report.overall.runs_zero == 1);
+        assert_eq!(report.overall.runs_excluded_credit_billed, 1);
+        assert_eq!(report.overall.runs_total, 33);
+        assert_eq!(report.overall.provider_credits.len(), 1);
+        assert_eq!(report.overall.provider_credits[0].unit, "kiro_credit");
 
         // Grok and Antigravity: cache writes stay NULL in stored tokens and
         // still price as an API-equivalent subscription estimate.

@@ -161,6 +161,69 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         XCTAssertNil(row.model)
         XCTAssertFalse(row.unsplitCacheWrite, "omitted by the engine when false")
         XCTAssertEqual(report.excludedUnmeasuredByKind, [UnmeasuredKindCount(kind: "pr_review_guide", count: 3)])
+        XCTAssertEqual(report.excludedCreditBilledCount, 0)
+        XCTAssertTrue(report.creditRows.isEmpty)
+        XCTAssertFalse(report.creditRowsTruncated)
+        XCTAssertTrue(report.creditTotals.isEmpty)
+    }
+
+    func testTopReportDecodesCreditRankingSeparatelyFromTokens() throws {
+        let json: [String: Any] = [
+            "rows": [],
+            "excluded_unmeasured_count": 0,
+            "unmeasured_coordinator": [],
+            "excluded_unmeasured_by_kind": [],
+            "generated_at_epoch_s": 10,
+            "limit": 100,
+            "pricing_gaps": [],
+            "since_epoch_s": 1,
+            "truncated": false,
+            "until_epoch_s": 2,
+            "excluded_credit_billed_count": 1,
+            "credit_rows_truncated": false,
+            "credit_totals": [[
+                "unit": "kiro_credit",
+                "runs_with_credits": 1,
+                "main": 0.089119,
+                "runs_with_main": 1,
+            ]],
+            "credit_rows": [[
+                "execution_id": "exec_k",
+                "run_id": "run_k",
+                "work_item_id": "task_k",
+                "short_id": 116,
+                "kind": "chore_implementation",
+                "name": "Kiro credit-billed run (seed)",
+                "status": "completed",
+                "driver": "kiro",
+                "model": "claude-sonnet-5",
+                "provider_credits": [
+                    "unit": "kiro_credit",
+                    "main": 0.0891193294527363,
+                    "auxiliary": 0.0058450264013267,
+                    "basis": "session_cumulative",
+                ],
+                "unpriceable_cause": "credit_billed_unpriced",
+            ]],
+        ]
+        let report = try XCTUnwrap(TopCostReport.parse(json))
+        XCTAssertTrue(report.rows.isEmpty)
+        XCTAssertEqual(report.excludedCreditBilledCount, 1)
+        XCTAssertEqual(report.creditRows.count, 1)
+        let row = try XCTUnwrap(report.creditRows.first)
+        XCTAssertEqual(row.driver, "kiro")
+        XCTAssertEqual(row.unpriceableCause, "credit_billed_unpriced")
+        XCTAssertEqual(
+            TokenUsageFormatter.runCreditsCell(row.providerCredits, creditBilled: true),
+            "0.089119 kiro_credit (aux 0.005845, session_cumulative)"
+        )
+        let notes = TokenUsageFormatter.topRunsNotes(report, estimateRequested: true)
+        XCTAssertTrue(notes.contains { $0.contains("1 credit-billed run") }, notes.joined())
+        XCTAssertEqual(
+            TokenUsageFormatter.topCreditRunUsd(row, requested: true)?.display,
+            "— unpriced (credit_billed_unpriced)"
+        )
+        XCTAssertNil(TokenUsageFormatter.topCreditRunUsd(row, requested: false))
     }
 
     func testTaskReportDecodesWithoutRevisionsField() throws {

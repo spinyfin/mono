@@ -136,6 +136,100 @@ final class TokenUsageFormatterTests: XCTestCase {
             subscriptionEstimated: nil
         )
         XCTAssertNil(hidden)
+
+        let kiro = TokenUsageFormatter.usd(
+            estimated: nil,
+            partial: false,
+            unpriceableCause: "credit_billed_unpriced"
+        )
+        XCTAssertEqual(kiro?.text, "—")
+        XCTAssertEqual(kiro?.annotation, "unpriced (credit_billed_unpriced)")
+        XCTAssertFalse(kiro!.display.contains("$"))
+        XCTAssertFalse(kiro!.display.contains("0"))
+
+        let mixedCauses = TokenUsageFormatter.usd(
+            estimated: nil,
+            partial: false,
+            unpriceableCause: nil,
+            unpricedCauses: [
+                UnpricedCauseCount(cause: "subscription_unpriced", runs: 2),
+                UnpricedCauseCount(cause: "credit_billed_unpriced", runs: 1),
+            ]
+        )
+        XCTAssertEqual(
+            mixedCauses?.annotation,
+            "unpriced (subscription_unpriced ×2, credit_billed_unpriced ×1)"
+        )
+    }
+
+    func testCreditAmountPreservesSmallValuesZeroAndUnknownPortions() {
+        XCTAssertEqual(TokenUsageFormatter.creditAmount(0), "0")
+        XCTAssertEqual(TokenUsageFormatter.creditAmount(0.0891193294527363), "0.089119")
+        XCTAssertEqual(TokenUsageFormatter.creditAmount(0.0058450264013267), "0.005845")
+        XCTAssertEqual(TokenUsageFormatter.creditAmount(1.5), "1.5")
+
+        let partial = ProviderCreditTotals(
+            unit: "kiro_credit",
+            runsWithCredits: 2,
+            main: 0.089119,
+            runsWithMain: 1,
+            auxiliary: 0.018345,
+            runsWithAuxiliary: 2
+        )
+        let line = TokenUsageFormatter.creditTotalsLine(partial)
+        XCTAssertTrue(line.contains("kiro_credit (2 runs)"), line)
+        XCTAssertTrue(line.contains("main=0.089119 (partial 1/2 runs)"), line)
+        XCTAssertTrue(line.contains("auxiliary=0.018345"), line)
+        XCTAssertTrue(line.contains("delegated=unknown"), line)
+    }
+
+    func testCreditCellsNeverMixWithTokensOrInventZero() {
+        let credits = RunProviderCredits(
+            unit: "kiro_credit",
+            main: 0.0891193294527363,
+            auxiliary: 0.0058450264013267,
+            delegated: nil,
+            basis: "session_cumulative"
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.runCreditsCell(credits, creditBilled: true),
+            "0.089119 kiro_credit (aux 0.005845, session_cumulative)"
+        )
+        XCTAssertEqual(TokenUsageFormatter.runCreditsCell(nil, creditBilled: true), "unknown")
+        XCTAssertEqual(TokenUsageFormatter.runCreditsCell(nil, creditBilled: false), "—")
+
+        var creditOnly = CostMeasurement.empty
+        creditOnly.runsTotal = 1
+        creditOnly.runsExcludedCreditBilled = 1
+        creditOnly.providerCredits = [
+            ProviderCreditTotals(unit: "kiro_credit", runsWithCredits: 1, main: 0.089119, runsWithMain: 1),
+        ]
+        XCTAssertEqual(TokenUsageFormatter.measurementTotal(creditOnly).display, "— (credit-billed)")
+        XCTAssertFalse(TokenUsageFormatter.measurementTotal(creditOnly).display.contains("0"))
+        XCTAssertEqual(TokenUsageFormatter.measurementCreditsCell(creditOnly), "0.089119 kiro_credit")
+        XCTAssertEqual(TokenUsageFormatter.coverageBadge(measurement: creditOnly), "credit-billed")
+
+        let runTotal = TokenUsageFormatter.runTotal(
+            tokens: nil,
+            coverage: .unmeasured,
+            caveats: [],
+            inputConvention: .unknown,
+            creditBilled: true
+        )
+        XCTAssertEqual(runTotal.display, "— (credit-billed)")
+        XCTAssertFalse(runTotal.display.contains("0"))
+    }
+
+    func testCoverageSummaryAppendsCreditBilledCount() {
+        let coverage = UsageCoverage(
+            runsComplete: 5, runsPartial: 0, runsTotal: 5,
+            runsUnmeasured: 0, runsZero: 0, byCaveat: [], notes: [],
+            runsPriceable: nil, runsExcludedCreditBilled: 2
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.coverageSummary(coverage),
+            "5 runs · 5 complete · 0 partial · 0 unmeasured · 2 credit-billed"
+        )
     }
 
     func testGrossMarkerOnTotal() {

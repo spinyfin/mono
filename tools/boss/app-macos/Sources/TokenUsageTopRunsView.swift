@@ -13,6 +13,17 @@ struct TopRunTableRow: Identifiable, Equatable {
     }
 }
 
+struct TopCreditRunTableRow: Identifiable, Equatable {
+    let rank: Int
+    let row: CostCreditTopRow
+
+    var id: String { "credit:\(row.runId)" }
+
+    static func rows(_ report: TopCostReport) -> [TopCreditRunTableRow] {
+        report.creditRows.enumerated().map { TopCreditRunTableRow(rank: $0.offset + 1, row: $0.element) }
+    }
+}
+
 /// The Top runs tab: a flat ranking of the highest-token runs in the window's
 /// range, straight from `get_top_cost_consumers`. Selecting a row opens the
 /// run's inspector, the same one the Breakdown tab shows, when the Breakdown
@@ -32,13 +43,13 @@ struct TokenUsageTopRunsView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let report {
-                if report.rows.isEmpty {
+                if report.rows.isEmpty && report.creditRows.isEmpty {
                     emptyRanking(report)
                 } else {
                     HSplitView {
-                        table(report)
-                        if let row = selectedRow(report) {
-                            inspector(for: row)
+                        rankingTables(report)
+                        if selectedRow(report) != nil || selectedCreditRow(report) != nil {
+                            selectedInspector(report)
                                 .frame(minWidth: 280, idealWidth: 320, maxWidth: 420)
                         }
                     }
@@ -55,12 +66,113 @@ struct TokenUsageTopRunsView: View {
 
     // MARK: - Table
 
+    private func rankingTables(_ report: TopCostReport) -> some View {
+        VStack(spacing: 0) {
+            if !report.rows.isEmpty {
+                table(report)
+            } else {
+                emptyRanking(report)
+                    .frame(minHeight: 80)
+            }
+            if !report.creditRows.isEmpty || !report.creditTotals.isEmpty {
+                Divider()
+                creditSection(report)
+            }
+        }
+    }
+
     private func table(_ report: TopCostReport) -> some View {
         Table(TopRunTableRow.rows(report), selection: $selection) {
             identityColumns
             detailColumns
         }
         .accessibilityIdentifier("token-usage-top-runs-table")
+    }
+
+    private func creditSection(_ report: TopCostReport) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let headline = TokenUsageFormatter.topCreditRunsHeadline(report) {
+                Text(headline)
+                    .font(.callout.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+            }
+            ForEach(TokenUsageFormatter.creditTotalsSummary(report.creditTotals), id: \.self) { line in
+                Text(line)
+                    .font(.caption.monospacedDigit())
+                    .padding(.horizontal, 14)
+            }
+            if !report.creditRows.isEmpty {
+                Table(TopCreditRunTableRow.rows(report), selection: $selection) {
+                    creditIdentityColumns
+                }
+                .accessibilityIdentifier("token-usage-top-credit-runs-table")
+            }
+            if let truncated = TokenUsageFormatter.topCreditRunsTruncationNote(report) {
+                Text(truncated)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+            }
+        }
+    }
+
+    @TableColumnBuilder<TopCreditRunTableRow, Never>
+    private var creditIdentityColumns: some TableColumnContent<TopCreditRunTableRow, Never> {
+        TableColumn("#") { item in
+            Text("\(item.rank)")
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
+        .width(min: 28, ideal: 32)
+        TableColumn("Work item") { item in
+            Text(TokenUsageFormatter.workItemLabel(
+                shortId: item.row.shortId,
+                workItemId: item.row.workItemId,
+                name: item.row.name
+            ))
+            .lineLimit(1)
+            .help(item.row.workItemId)
+        }
+        .width(min: 140, ideal: 175)
+        TableColumn("Driver") { item in
+            Text(TokenUsageFormatter.driverLabel(item.row.driver))
+                .foregroundStyle(item.row.driver == nil ? .secondary : .primary)
+        }
+        .width(min: 60, ideal: 70)
+        TableColumn("Model") { item in
+            Text(item.row.model ?? "—")
+                .foregroundStyle(item.row.model == nil ? .secondary : .primary)
+                .lineLimit(1)
+        }
+        .width(min: 90, ideal: 110)
+        TableColumn("Credits") { item in
+            Text(TokenUsageFormatter.runCreditsCell(item.row.providerCredits, creditBilled: true))
+                .fontWeight(.semibold)
+                .monospacedDigit()
+        }
+        .width(min: 120, ideal: 180)
+        TableColumn("Kind") { item in
+            Text(item.row.kind)
+                .font(.caption)
+                .lineLimit(1)
+        }
+        .width(min: 110, ideal: 150)
+        TableColumn("Status") { item in
+            Text(item.row.status)
+        }
+        .width(min: 70, ideal: 90)
+        TableColumn("Est. USD") { item in
+            if let figure = TokenUsageFormatter.topCreditRunUsd(item.row, requested: estimateUsd) {
+                Text(figure.display)
+                    .foregroundStyle(figure.isUnknown ? .secondary : .primary)
+                    .monospacedDigit()
+            } else {
+                EmptyView()
+            }
+        }
+        .width(min: estimateUsd ? 90 : 1, ideal: estimateUsd ? 160 : 1)
     }
 
     // The columns that answer "what was it and what did it cost" come first, so
@@ -180,6 +292,21 @@ struct TokenUsageTopRunsView: View {
         return report.rows.first { $0.runId == id }
     }
 
+    private func selectedCreditRow(_ report: TopCostReport) -> CostCreditTopRow? {
+        guard let id = selection.first else { return nil }
+        let runId = id.hasPrefix("credit:") ? String(id.dropFirst("credit:".count)) : id
+        return report.creditRows.first { $0.runId == runId }
+    }
+
+    @ViewBuilder
+    private func selectedInspector(_ report: TopCostReport) -> some View {
+        if let row = selectedRow(report) {
+            inspector(for: row)
+        } else if let credit = selectedCreditRow(report) {
+            creditInspector(for: credit)
+        }
+    }
+
     @ViewBuilder
     private func inspector(for row: CostTopRow) -> some View {
         if let node = TokenUsageTree.runNode(runId: row.runId, in: roots) {
@@ -189,13 +316,22 @@ struct TokenUsageTopRunsView: View {
         }
     }
 
+    @ViewBuilder
+    private func creditInspector(for row: CostCreditTopRow) -> some View {
+        if let node = TokenUsageTree.runNode(runId: row.runId, in: roots) {
+            TokenUsageInspector(node: node, spansCaptureBoundary: spansCaptureBoundary) {}
+        } else {
+            TopCreditRunSummaryInspector(row: row, estimateUsd: estimateUsd)
+        }
+    }
+
     // MARK: - States
 
     private func emptyRanking(_ report: TopCostReport) -> some View {
         VStack(spacing: 6) {
-            Text("No measured runs in this range")
+            Text("No measured token runs in this range")
                 .font(.headline)
-            Text("Runs with no recorded tokens are not ranked; they are unknown, not zero.")
+            Text("Runs with no recorded tokens are not ranked; they are unknown, not zero. Credit-billed runs are listed separately and are never scored as zero tokens.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -252,7 +388,9 @@ struct TokenUsageTopRunsView: View {
             selection = []
             return
         }
-        if let id = selection.first, !report.rows.contains(where: { $0.runId == id }) {
+        let tokenIds = Set(report.rows.map(\.runId))
+        let creditIds = Set(report.creditRows.map { "credit:\($0.runId)" })
+        if let id = selection.first, !tokenIds.contains(id) && !creditIds.contains(id) {
             selection = []
         }
         if selectFirstOnLoad, selection.isEmpty, let first = report.rows.first {
@@ -333,6 +471,59 @@ private struct TopRunSummaryInspector: View {
             Text(figure.display)
                 .foregroundStyle(figure.isUnknown ? .secondary : .primary)
                 .monospacedDigit()
+        }
+    }
+}
+
+/// Inspector for a credit-billed run the Breakdown does not hold.
+private struct TopCreditRunSummaryInspector: View {
+    let row: CostCreditTopRow
+    let estimateUsd: Bool
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Run \(String(row.runId.prefix(8)))")
+                    .font(.headline)
+                labeled("Work item", TokenUsageFormatter.workItemLabel(
+                    shortId: row.shortId,
+                    workItemId: row.workItemId,
+                    name: row.name
+                ))
+                labeled("Execution kind", row.kind)
+                labeled("Status", row.status)
+                labeled("Driver", TokenUsageFormatter.driverLabel(row.driver))
+                labeled("Model", row.model ?? "not recorded")
+                labeled("Effort", row.effortLevel ?? "not recorded")
+                labeled("Started", row.startedAtEpochS.map(TokenUsageFormatter.utcTimestampString(epochS:)) ?? "not recorded")
+                Text("Credits")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(TokenUsageFormatter.runCreditsCell(row.providerCredits, creditBilled: true))
+                    .font(.callout.monospacedDigit())
+                labeled("Tokens", TokenUsageFormatter.Figure.unknown("(credit-billed)").display)
+                if let usd = TokenUsageFormatter.topCreditRunUsd(row, requested: estimateUsd) {
+                    labeled("Estimated USD", usd.display)
+                }
+                Text("Credit-billed runs are ranked separately from token totals and are never scored as zero tokens.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .accessibilityIdentifier("token-usage-top-credit-run-summary")
+    }
+
+    private func labeled(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.callout)
+                .textSelection(.enabled)
         }
     }
 }

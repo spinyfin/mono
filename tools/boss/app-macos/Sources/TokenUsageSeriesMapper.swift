@@ -396,9 +396,32 @@ struct UsageSeriesMapper {
         return shades
     }
 
-    /// Engine note text for the footer, in report order.
+    /// Engine note text for the footer, in report order, plus a left-out
+    /// sentence when credit-billed counts are present without that note.
     var noteDetails: [String] {
-        report.coverage.notes.map(\.detail)
+        var details = report.coverage.notes.map(\.detail)
+        let coverage = report.coverage
+        let hasCreditNote = report.coverage.notes.contains { $0.code == "credit_billed_excluded" }
+        if !hasCreditNote, let leftOut = Self.creditBilledLeftOutSentence(coverage) {
+            details.append(leftOut)
+        }
+        details.append(contentsOf: TokenUsageFormatter.creditTotalsSummary(coverage.excludedCreditTotals))
+        return details
+    }
+
+    static func creditBilledLeftOutSentence(_ coverage: UsageSeriesCoverage) -> String? {
+        var parts: [String] = []
+        if coverage.runsExcludedCreditBilled > 0 {
+            parts.append("\(coverage.runsExcludedCreditBilled) run\(coverage.runsExcludedCreditBilled == 1 ? "" : "s")")
+        }
+        if coverage.executionsExcludedCreditBilled > 0 {
+            parts.append("\(coverage.executionsExcludedCreditBilled) execution\(coverage.executionsExcludedCreditBilled == 1 ? "" : "s")")
+        }
+        if coverage.tasksExcludedCreditBilled > 0 {
+            parts.append("\(coverage.tasksExcludedCreditBilled) task\(coverage.tasksExcludedCreditBilled == 1 ? "" : "s")")
+        }
+        guard !parts.isEmpty else { return nil }
+        return "Left out of token series: \(parts.joined(separator: ", ")) credit-billed (not counted as zero tokens)."
     }
 
     // MARK: - Tokens card
@@ -683,6 +706,12 @@ struct UsageSeriesMapper {
                     text += " (partial)"
                 }
                 value = text
+            } else if !cell.measurement.unpricedCauses.isEmpty {
+                value = "unpriced (\(TokenUsageFormatter.formatUnpricedCauses(cell.measurement.unpricedCauses)))"
+            } else if cell.measurement.runsExcludedCreditBilled > 0 {
+                value = "unpriced (credit_billed_unpriced)"
+            } else if cell.measurement.runsMeasured > 0 && !cell.measurement.estimatedUsdPartial {
+                value = "unpriced (subscription)"
             } else {
                 value = "not priced"
             }

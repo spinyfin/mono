@@ -32,10 +32,11 @@
 -- task is done, so the engine has nothing to dispatch or recover.
 --
 -- Expected result over the whole history (also pinned by a test in the work
--- database): 32 runs = 25 measured, 2 partial (Grok, Antigravity: no cache
+-- database): 33 runs = 25 measured, 2 partial (Grok, Antigravity: no cache
 -- creation), 1 zero, 4 unmeasured (one pre-capture, one with a recorded
 -- `usage_unavailable` reason, one with no resolvable driver, one unreadable
--- coordinator session); 6 taskless executions (3 worker overhead + 3
+-- coordinator session), 1 credit-billed Kiro run left out of token totals
+-- (never counted as zero); 6 taskless executions (3 worker overhead + 3
 -- coordinator sessions); 2 runs with the `overlapping_execution` caveat
 -- (`exec_seed_l1` and `exec_seed_l2` on `task_seed_l_waste`). The review guide
 -- run counts toward "Fix cursor flicker (seed)".
@@ -67,7 +68,8 @@ INSERT INTO tasks (id, product_id, project_id, kind, name, status, created_at, u
   ('task_seed_i_zero_synth', 'prod_seed_boss',  NULL,              'chore',    'Failed start and a synthetic run (seed)','done','1784000000','1784000000', (SELECT now - 3 * 3600 FROM seed_clock),   NULL,                                       'standard', 'medium', 112, NULL),
   ('task_seed_j_design',     'prod_seed_boss',  'proj_seed_usage', 'design',   'Design the usage window (seed)',     'done', '1784000000', '1784000000', (SELECT now - 36 * 3600 FROM seed_clock),  NULL,                                       'high',     'xhigh',  113, NULL),
   ('task_seed_k_future_source','prod_seed_boss',  NULL,              'chore',    'Work from a newer source (seed)',    'done', '1784000000', '1784000000', NULL,                                       NULL,                                       'standard', 'medium', 114, NULL),
-  ('task_seed_l_waste',      'prod_seed_boss',  'proj_seed_usage', 'chore',    'Overlapping and non-completed runs (seed)', 'done', '1784000000', '1784000000', (SELECT now - 9 * 3600 FROM seed_clock), NULL, 'standard', 'medium', 115, NULL);
+  ('task_seed_l_waste',      'prod_seed_boss',  'proj_seed_usage', 'chore',    'Overlapping and non-completed runs (seed)', 'done', '1784000000', '1784000000', (SELECT now - 9 * 3600 FROM seed_clock), NULL, 'standard', 'medium', 115, NULL),
+  ('task_seed_m_kiro',       'prod_seed_boss',  'proj_seed_usage', 'chore',    'Kiro credit-billed run (seed)',     'done', '1784000000', '1784000000', (SELECT now - 2 * 3600 FROM seed_clock),  'https://github.com/example/boss/pull/116', 'standard', 'small',  116, NULL);
 
 -- Executions. driver / model / effort_level are the launch tuple; the
 -- pre-capture execution predates it, so those columns are NULL and its driver
@@ -116,7 +118,10 @@ INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, cr
   ('exec_seed_l1', 'task_seed_l_waste',       'chore_implementation',       'orphaned',  'https://github.com/example/boss',  (SELECT now - 15 * 3600 FROM seed_clock),  (SELECT now - 15 * 3600 FROM seed_clock),  (SELECT now - 13 * 3600 FROM seed_clock),  'claude', 'opus',          'medium', 'local', NULL),
   ('exec_seed_l2', 'task_seed_l_waste',       'chore_implementation',       'failed',    'https://github.com/example/boss',  (SELECT now - 14 * 3600 FROM seed_clock),  (SELECT now - 14 * 3600 FROM seed_clock),  (SELECT now - 12 * 3600 FROM seed_clock),  'claude', 'opus',          'medium', 'local', NULL),
   ('exec_seed_l3', 'task_seed_l_waste',       'chore_implementation',       'cancelled', 'https://github.com/example/boss',  (SELECT now - 11 * 3600 FROM seed_clock),  (SELECT now - 11 * 3600 FROM seed_clock),  (SELECT now - 10 * 3600 FROM seed_clock),  'claude', 'sonnet',        'medium', 'local', NULL),
-  ('exec_seed_l4', 'task_seed_l_waste',       'chore_implementation',       'abandoned', 'https://github.com/example/boss',  (SELECT now - 10 * 3600 FROM seed_clock),  (SELECT now - 10 * 3600 FROM seed_clock),  (SELECT now - 9 * 3600 FROM seed_clock),   'claude', 'sonnet',        'medium', 'local', NULL);
+  ('exec_seed_l4', 'task_seed_l_waste',       'chore_implementation',       'abandoned', 'https://github.com/example/boss',  (SELECT now - 10 * 3600 FROM seed_clock),  (SELECT now - 10 * 3600 FROM seed_clock),  (SELECT now - 9 * 3600 FROM seed_clock),   'claude', 'sonnet',        'medium', 'local', NULL),
+  -- Credit-billed Kiro run: every token class stays NULL (unknown, never
+  -- zero). Credits live in `run_provider_credits` and the headline columns.
+  ('exec_seed_m1', 'task_seed_m_kiro',        'chore_implementation',       'completed', 'https://github.com/example/boss',  (SELECT now - 2 * 3600 FROM seed_clock),   (SELECT now - 2 * 3600 FROM seed_clock),   (SELECT now - 2 * 3600 FROM seed_clock),   'kiro',   'claude-sonnet-5','small',  'local', 'https://github.com/example/boss/pull/116');
 
 -- The review guide's source comparison and the series that names the task
 -- owning the PR: `exec_seed_t2` -> `comparison_seed_1` -> `series_seed_1` ->
@@ -173,12 +178,26 @@ INSERT INTO work_runs (id, execution_id, agent_id, status, created_at, started_a
   ('run_seed_l1_1', 'exec_seed_l1', 'worker-1', 'orphaned',  (SELECT now - 15 * 3600 FROM seed_clock),  (SELECT now - 15 * 3600 FROM seed_clock),  (SELECT now - 13 * 3600 FROM seed_clock),  'local', 'claude-opus-5-5',   950,    4200,  28000, 20000, 8000,  410000, 19, 620000,  NULL, 19200, 18700, 96000, 0),
   ('run_seed_l2_1', 'exec_seed_l2', 'worker-2', 'failed',    (SELECT now - 14 * 3600 FROM seed_clock),  (SELECT now - 14 * 3600 FROM seed_clock),  (SELECT now - 12 * 3600 FROM seed_clock),  'local', 'claude-opus-5-5',   1100,   5100,  31000, 22000, 9000,  490000, 23, 740000,  NULL, 19500, 19000, 112000, 1),
   ('run_seed_l3_1', 'exec_seed_l3', 'worker-3', 'completed', (SELECT now - 11 * 3600 FROM seed_clock),  (SELECT now - 11 * 3600 FROM seed_clock),  (SELECT now - 10 * 3600 FROM seed_clock),  'local', 'claude-sonnet-5-5', 450,    1400,  6000,  6000,  0,     85000,  6,  150000,  NULL, 18400, 18000, 34000, 0),
-  ('run_seed_l4_1', 'exec_seed_l4', 'worker-4', 'completed', (SELECT now - 10 * 3600 FROM seed_clock),  (SELECT now - 10 * 3600 FROM seed_clock),  (SELECT now - 9 * 3600 FROM seed_clock),   'local', 'claude-sonnet-5-5', 320,    950,   4500,  4500,  0,     52000,  4,  95000,   NULL, 18100, 17800, 26000, 0);
+  ('run_seed_l4_1', 'exec_seed_l4', 'worker-4', 'completed', (SELECT now - 10 * 3600 FROM seed_clock),  (SELECT now - 10 * 3600 FROM seed_clock),  (SELECT now - 9 * 3600 FROM seed_clock),   'local', 'claude-sonnet-5-5', 320,    950,   4500,  4500,  0,     52000,  4,  95000,   NULL, 18100, 17800, 26000, 0),
+  ('run_seed_m1_1', 'exec_seed_m1', 'worker-6', 'completed', (SELECT now - 2 * 3600 FROM seed_clock),   (SELECT now - 2 * 3600 FROM seed_clock),   (SELECT now - 2 * 3600 FROM seed_clock),   'local', 'claude-sonnet-5',   NULL,   NULL,  NULL,  NULL,  NULL,  NULL,   NULL, NULL,    NULL, NULL, NULL, NULL, NULL);
 
 -- End-reason provenance: done-declaration outcomes, engine error text, and
 -- abandonment audit cause.
 UPDATE work_executions SET run_done_outcome = 'delivered'
- WHERE id IN ('exec_seed_a1', 'exec_seed_b0', 'exec_seed_b1', 'exec_seed_d1');
+ WHERE id IN ('exec_seed_a1', 'exec_seed_b0', 'exec_seed_b1', 'exec_seed_d1', 'exec_seed_m1');
+
+-- Kiro credits: headline amount plus per-portion rows. Token columns on this
+-- run stay NULL; the unit is `kiro_credit`, never converted to tokens or dollars.
+UPDATE work_runs
+   SET provider_credits = 0.0891193294527363,
+       provider_credit_unit = 'kiro_credit',
+       provider_credit_provenance = 'session_cumulative'
+ WHERE id = 'run_seed_m1_1';
+INSERT INTO run_provider_credits (
+  run_id, session_id, turn_id, portion, amount, unit, source, cli_version, recorded_at
+) VALUES
+  ('run_seed_m1_1', 'kiro-cli-s1', '', 'main', 0.0891193294527363, 'kiro_credit', 'session_usage', '3.8.1', (SELECT now - 2 * 3600 FROM seed_clock)),
+  ('run_seed_m1_1', 'kiro-cli-s1', '', 'auxiliary', 0.0058450264013267, 'kiro_credit', 'credit_split', '3.8.1', (SELECT now - 2 * 3600 FROM seed_clock));
 UPDATE work_executions SET run_done_outcome = 'no_changes_needed'
  WHERE id = 'exec_seed_b2';
 UPDATE work_executions SET last_error = 'cube workspace lease failed: pool exhausted'

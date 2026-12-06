@@ -1471,6 +1471,96 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         XCTAssertEqual(formatted.display, "— Coordinator transcript unreadable")
     }
 
+    func testCreditBilledRunShowsCreditsAndNeverZeroTokens() throws {
+        var kiro = sampleGrokLikeTask(id: "task_kiro", driver: "kiro", name: "Kiro work", total: 0)
+        kiro.direct = CostMeasurement(
+            usageUnavailable: [],
+            tokensPartial: false,
+            agentActiveMs: nil,
+            cacheCreationTokens: nil,
+            cacheReadTokens: nil,
+            estimatedUsdPartial: false,
+            inputTokens: nil,
+            outputTokens: nil,
+            runsMeasured: 0,
+            runsTotal: 1,
+            runsUnmeasured: 0,
+            runsZero: 0,
+            totalTokens: 0,
+            estimatedUsd: nil,
+            runsExcludedCreditBilled: 1,
+            providerCredits: [
+                ProviderCreditTotals(unit: "kiro_credit", runsWithCredits: 1, main: 0.089119, runsWithMain: 1),
+            ],
+            unpricedCauses: [UnpricedCauseCount(cause: "credit_billed_unpriced", runs: 1)]
+        )
+        kiro.executions[0].driver = "kiro"
+        kiro.executions[0].measurement = kiro.direct
+        kiro.executions[0].runs[0].coverage = .unmeasured
+        kiro.executions[0].runs[0].tokens = nil
+        kiro.executions[0].runs[0].totalTokens = nil
+        kiro.executions[0].runs[0].unpriceableCause = "credit_billed_unpriced"
+        kiro.executions[0].runs[0].providerCredits = RunProviderCredits(
+            unit: "kiro_credit",
+            main: 0.089119,
+            auxiliary: 0.005845,
+            delegated: nil,
+            basis: "session_cumulative"
+        )
+        let group = sampleGroup(dimension: .driver, value: "kiro", label: "Kiro", tasks: [kiro])
+        var grouped = group
+        grouped.measurement = kiro.direct
+        let roots = TokenUsageTree.build(sampleReport(tasks: [], groups: [grouped]))
+        XCTAssertTrue(TokenUsageTree.containsCredits(roots))
+        let run = try XCTUnwrap(TokenUsageTree.firstNode(in: roots, where: { $0.kind == .run }))
+        XCTAssertEqual(run.driver, "Kiro")
+        XCTAssertTrue(run.creditBilled)
+        XCTAssertEqual(TokenUsageFormatter.creditsCell(for: run), "0.089119 kiro_credit (aux 0.005845, session_cumulative)")
+        XCTAssertEqual(
+            TokenUsageFormatter.runTotal(
+                tokens: run.totalTokens,
+                coverage: run.coverage ?? .unmeasured,
+                caveats: run.caveats,
+                inputConvention: run.inputConvention ?? .unknown,
+                creditBilled: run.creditBilled
+            ).display,
+            "— (credit-billed)"
+        )
+        let usd = TokenUsageFormatter.usd(
+            estimated: run.estimatedUsd,
+            partial: run.estimatedUsdPartial,
+            unpriceableCause: run.unpriceableCause
+        )
+        XCTAssertEqual(usd?.display, "— unpriced (credit_billed_unpriced)")
+
+        let claude = sampleGrokLikeTask(id: "task_claude", driver: "claude", name: "Claude work", total: 40)
+        let mixed = sampleGroup(dimension: .project, value: "proj", label: "Proj", tasks: [claude, kiro])
+        let mixedRoots = TokenUsageTree.build(sampleReport(tasks: [], groups: [mixed]))
+        let mixedGroup = try XCTUnwrap(mixedRoots.first)
+        XCTAssertNil(mixedGroup.unpriceableCause, "mixed subscription and credit-billed causes do not collapse")
+        XCTAssertTrue(TokenUsageTree.containsCredits(mixedRoots))
+        let mixedClaude = try XCTUnwrap(TokenUsageTree.firstNode(in: mixedRoots, where: {
+            $0.kind == .run && $0.driver == "Claude"
+        }))
+        XCTAssertFalse(mixedClaude.creditBilled)
+        XCTAssertEqual(TokenUsageFormatter.creditsCell(for: mixedClaude), "—")
+    }
+
+    func testCreditFieldsDecodeWhenOmittedOnTheWire() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        var wire = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(CostMeasurement.empty)) as? [String: Any])
+        wire.removeValue(forKey: "runs_excluded_credit_billed")
+        wire.removeValue(forKey: "provider_credits")
+        wire.removeValue(forKey: "unpriced_causes")
+        let decoded = try decoder.decode(CostMeasurement.self, from: JSONSerialization.data(withJSONObject: wire))
+        XCTAssertEqual(decoded.runsExcludedCreditBilled, 0)
+        XCTAssertTrue(decoded.providerCredits.isEmpty)
+        XCTAssertTrue(decoded.unpricedCauses.isEmpty)
+    }
+
     // MARK: - Fixtures
 
     private func sampleReport(

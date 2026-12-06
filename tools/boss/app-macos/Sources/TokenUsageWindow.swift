@@ -81,6 +81,9 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case experimentsDeltaColors = "experiments-delta-colors"
     /// Top runs tab with the first row selected and its run inspector open.
     case topRuns = "top-runs"
+    /// Breakdown with a credit-billed Kiro run selected so credits show in
+    /// the table, inspector and estimated-dollar cell.
+    case creditRow = "credit-row"
     /// The work-item cost section on its own, for the item named by
     /// `--capture-work-item-id`.
     case workItemCost = "work-item-cost"
@@ -206,6 +209,11 @@ struct TokenUsageWindow: View {
             _groupSecondary = State(initialValue: .model)
             _selectedExperiment = State(initialValue: nil)
             _selectedComparisonTarget = State(initialValue: nil)
+        case .creditRow:
+            _groupPrimary = State(initialValue: .driver)
+            _groupSecondary = State(initialValue: nil)
+            _selectedExperiment = State(initialValue: nil)
+            _selectedComparisonTarget = State(initialValue: nil)
         case .endReason:
             _groupPrimary = State(initialValue: .endReason)
             _groupSecondary = State(initialValue: nil)
@@ -253,7 +261,10 @@ struct TokenUsageWindow: View {
             _selectedComparisonTarget = State(initialValue: nil)
         }
         _rollUpRevisions = State(initialValue: true)
-        _captureEstimateUsd = State(initialValue: captureScene == .inspector || captureScene == .overTime || captureScene == .topRuns)
+        _captureEstimateUsd = State(initialValue: captureScene == .inspector || captureScene == .overTime || captureScene == .topRuns || captureScene == .creditRow)
+        if captureScene == .creditRow {
+            _sortOrder = State(initialValue: [KeyPathComparator(\.sortCredits, order: .reverse)])
+        }
     }
 
     var body: some View {
@@ -889,7 +900,8 @@ struct TokenUsageWindow: View {
                 Text(TokenUsageFormatter.runsRatio(
                     measured: node.runsMeasured,
                     total: node.runsTotal,
-                    outsideWindow: node.runsOutsideWindow
+                    outsideWindow: node.runsOutsideWindow,
+                    creditBilled: node.runsExcludedCreditBilled
                 ))
                 .monospacedDigit()
             }
@@ -920,6 +932,16 @@ struct TokenUsageWindow: View {
             totalCell(node)
         }
         .width(min: 90, ideal: 110)
+        TableColumn("Credits", value: \.sortCredits) { node in
+            if node.kind == .tasklessHeader || node.kind == .tasklessKind {
+                EmptyView()
+            } else {
+                Text(TokenUsageFormatter.creditsCell(for: node))
+                    .monospacedDigit()
+                    .foregroundStyle(node.hasCredits ? .primary : .secondary)
+            }
+        }
+        .width(min: TokenUsageTree.containsCredits(roots) ? 110 : 1, ideal: TokenUsageTree.containsCredits(roots) ? 160 : 1)
         TableColumn("Active", value: \.sortActive) { node in
             Text(node.kind == .tasklessHeader || node.kind == .tasklessKind ? "" : node.activeTimeDisplay)
                 .monospacedDigit()
@@ -1016,7 +1038,8 @@ struct TokenUsageWindow: View {
             let figure = TokenUsageFormatter.tokenClass(
                 value,
                 coverage: coverage,
-                spansCaptureBoundary: spansCaptureBoundary
+                spansCaptureBoundary: spansCaptureBoundary,
+                creditBilled: node.creditBilled
             )
             Text(figure.display)
                 .foregroundStyle(figure.isUnknown ? .secondary : .primary)
@@ -1047,7 +1070,8 @@ struct TokenUsageWindow: View {
                 coverage: coverage,
                 caveats: node.caveats,
                 inputConvention: node.inputConvention ?? .unknown,
-                spansCaptureBoundary: spansCaptureBoundary
+                spansCaptureBoundary: spansCaptureBoundary,
+                creditBilled: node.creditBilled
             ).display)
             .monospacedDigit()
         } else if let measurement = node.measurement {
@@ -1080,7 +1104,8 @@ struct TokenUsageWindow: View {
         if let coverage = node.coverage {
             return TokenUsageFormatter.runCoverageBadge(
                 coverage,
-                reason: TokenUsageFormatter.unmeasuredReason(caveats: node.caveats)
+                reason: TokenUsageFormatter.unmeasuredReason(caveats: node.caveats),
+                creditBilled: node.creditBilled
             )
         }
         if let measurement = node.measurement {
@@ -1141,6 +1166,10 @@ struct TokenUsageWindow: View {
                     Text(overallCalls)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                }
+                ForEach(TokenUsageFormatter.creditTotalsSummary(report.overall.providerCredits), id: \.self) { line in
+                    Text(line)
+                        .font(.caption.monospacedDigit())
                 }
                 if report.spansCaptureBoundary {
                     let floorDate = TokenUsageFormatter.utcDateString(epochS: report.captureStartEpochS)
@@ -1475,6 +1504,10 @@ struct TokenUsageWindow: View {
                 $0.kind == .run && $0.caveats.contains(where: { $0.code == "overlapping_execution" })
             }) {
                 selection = [overlap.id]
+            }
+        case .creditRow:
+            if let credit = TokenUsageTree.firstNode(in: roots, where: { $0.hasCredits }) {
+                selection = [credit.id]
             }
         default:
             break
@@ -1816,10 +1849,17 @@ struct TokenUsageInspector: View {
 
     @ViewBuilder
     private var runInspector: some View {
-        TokenUsageToolCallInspector(calls: node.runToolCalls)
-        Divider()
         labeled("Status", node.status)
         labeled("Model", node.model)
+        if node.hasCredits {
+            Text("Credits")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(TokenUsageFormatter.creditsCell(for: node))
+                .font(.callout.monospacedDigit())
+        }
+        TokenUsageToolCallInspector(calls: node.runToolCalls)
+        Divider()
         labeled("Host", node.hostId ?? "not recorded")
         labeled("Experiment arms", TokenUsageFormatter.experimentArms(node.experimentArms))
         labeled("Rounds", TokenUsageFormatter.recordedCount(node.rounds).display)
@@ -1903,9 +1943,31 @@ struct TokenUsageInspector: View {
             ).display)
                 .font(emphasize ? .title3.weight(.semibold) : .body)
                 .monospacedDigit()
-            Text(TokenUsageFormatter.runsRatio(measured: measurement.runsMeasured, total: measurement.runsTotal))
+            Text(TokenUsageFormatter.runsRatio(
+                measured: measurement.runsMeasured,
+                total: measurement.runsTotal,
+                creditBilled: measurement.runsExcludedCreditBilled
+            ))
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if measurement.hasCredits {
+                Text(TokenUsageFormatter.measurementCreditsCell(measurement))
+                    .font(.callout.monospacedDigit())
+                ForEach(TokenUsageFormatter.creditTotalsSummary(measurement.providerCredits), id: \.self) { line in
+                    Text(line)
+                        .font(.caption.monospacedDigit())
+                }
+            }
+            if let usd = TokenUsageFormatter.usd(
+                estimated: measurement.estimatedUsd,
+                partial: measurement.estimatedUsdPartial,
+                unpriceableCause: nil,
+                unpricedCauses: measurement.unpricedCauses
+            ) {
+                Text(usd.display)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(usd.isUnknown ? .secondary : .primary)
+            }
         }
     }
 

@@ -136,6 +136,77 @@ struct UnmeasuredKindCount: Codable, Equatable, Hashable, Sendable {
     var count: UInt32
 }
 
+/// One credit-billed run listed beside the token ranking. Kept out of
+/// `TopCostReport.rows` so credits are never mixed with or ranked alongside tokens.
+struct CostCreditTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var executionId: String
+    var runId: String
+    var workItemId: String
+    var shortId: Int64?
+    var kind: String
+    var name: String
+    var status: String
+    var driver: String?
+    var model: String?
+    var effortLevel: String?
+    var startedAtEpochS: Int64?
+    var providerCredits: RunProviderCredits?
+    var unpriceableCause: String?
+    var caveats: [UsageCaveat]
+
+    var id: String { runId }
+
+    init(
+        executionId: String,
+        runId: String,
+        workItemId: String,
+        shortId: Int64? = nil,
+        kind: String,
+        name: String,
+        status: String,
+        driver: String? = nil,
+        model: String? = nil,
+        effortLevel: String? = nil,
+        startedAtEpochS: Int64? = nil,
+        providerCredits: RunProviderCredits? = nil,
+        unpriceableCause: String? = nil,
+        caveats: [UsageCaveat] = []
+    ) {
+        self.executionId = executionId
+        self.runId = runId
+        self.workItemId = workItemId
+        self.shortId = shortId
+        self.kind = kind
+        self.name = name
+        self.status = status
+        self.driver = driver
+        self.model = model
+        self.effortLevel = effortLevel
+        self.startedAtEpochS = startedAtEpochS
+        self.providerCredits = providerCredits
+        self.unpriceableCause = unpriceableCause
+        self.caveats = caveats
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        executionId = try c.decode(String.self, forKey: .executionId)
+        runId = try c.decode(String.self, forKey: .runId)
+        workItemId = try c.decode(String.self, forKey: .workItemId)
+        shortId = try c.decodeIfPresent(Int64.self, forKey: .shortId)
+        kind = try c.decode(String.self, forKey: .kind)
+        name = try c.decode(String.self, forKey: .name)
+        status = try c.decode(String.self, forKey: .status)
+        driver = try c.decodeIfPresent(String.self, forKey: .driver)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        effortLevel = try c.decodeIfPresent(String.self, forKey: .effortLevel)
+        startedAtEpochS = try c.decodeIfPresent(Int64.self, forKey: .startedAtEpochS)
+        providerCredits = try c.decodeIfPresent(RunProviderCredits.self, forKey: .providerCredits)
+        unpriceableCause = try c.decodeIfPresent(String.self, forKey: .unpriceableCause)
+        caveats = try c.decodeIfPresent([UsageCaveat].self, forKey: .caveats) ?? []
+    }
+}
+
 struct TopCostReport: Codable, Equatable, Hashable, Sendable {
     var rows: [CostTopRow]
     var excludedUnmeasuredCount: UInt32
@@ -147,6 +218,60 @@ struct TopCostReport: Codable, Equatable, Hashable, Sendable {
     var sinceEpochS: Int64
     var truncated: Bool
     var untilEpochS: Int64
+    var excludedCreditBilledCount: UInt32
+    var creditRows: [CostCreditTopRow]
+    var creditRowsTruncated: Bool
+    var creditTotals: [ProviderCreditTotals]
+
+    init(
+        rows: [CostTopRow],
+        excludedUnmeasuredCount: UInt32,
+        unmeasuredCoordinator: [CostUnmeasuredCoordinatorRow],
+        excludedUnmeasuredByKind: [UnmeasuredKindCount],
+        generatedAtEpochS: Int64,
+        limit: UInt32,
+        pricingGaps: [String],
+        sinceEpochS: Int64,
+        truncated: Bool,
+        untilEpochS: Int64,
+        excludedCreditBilledCount: UInt32 = 0,
+        creditRows: [CostCreditTopRow] = [],
+        creditRowsTruncated: Bool = false,
+        creditTotals: [ProviderCreditTotals] = []
+    ) {
+        self.rows = rows
+        self.excludedUnmeasuredCount = excludedUnmeasuredCount
+        self.unmeasuredCoordinator = unmeasuredCoordinator
+        self.excludedUnmeasuredByKind = excludedUnmeasuredByKind
+        self.generatedAtEpochS = generatedAtEpochS
+        self.limit = limit
+        self.pricingGaps = pricingGaps
+        self.sinceEpochS = sinceEpochS
+        self.truncated = truncated
+        self.untilEpochS = untilEpochS
+        self.excludedCreditBilledCount = excludedCreditBilledCount
+        self.creditRows = creditRows
+        self.creditRowsTruncated = creditRowsTruncated
+        self.creditTotals = creditTotals
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rows = try c.decode([CostTopRow].self, forKey: .rows)
+        excludedUnmeasuredCount = try c.decode(UInt32.self, forKey: .excludedUnmeasuredCount)
+        unmeasuredCoordinator = try c.decodeIfPresent([CostUnmeasuredCoordinatorRow].self, forKey: .unmeasuredCoordinator) ?? []
+        excludedUnmeasuredByKind = try c.decodeIfPresent([UnmeasuredKindCount].self, forKey: .excludedUnmeasuredByKind) ?? []
+        generatedAtEpochS = try c.decode(Int64.self, forKey: .generatedAtEpochS)
+        limit = try c.decode(UInt32.self, forKey: .limit)
+        pricingGaps = try c.decodeIfPresent([String].self, forKey: .pricingGaps) ?? []
+        sinceEpochS = try c.decode(Int64.self, forKey: .sinceEpochS)
+        truncated = try c.decode(Bool.self, forKey: .truncated)
+        untilEpochS = try c.decode(Int64.self, forKey: .untilEpochS)
+        excludedCreditBilledCount = try c.decodeIfPresent(UInt32.self, forKey: .excludedCreditBilledCount) ?? 0
+        creditRows = try c.decodeIfPresent([CostCreditTopRow].self, forKey: .creditRows) ?? []
+        creditRowsTruncated = try c.decodeIfPresent(Bool.self, forKey: .creditRowsTruncated) ?? false
+        creditTotals = try c.decodeIfPresent([ProviderCreditTotals].self, forKey: .creditTotals) ?? []
+    }
 
     static func parse(_ value: Any) -> TopCostReport? {
         UsageWireDecoder.decode(TopCostReport.self, from: value)

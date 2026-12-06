@@ -117,6 +117,12 @@ extension TokenUsageFormatter {
             }
             notes.append(sentence)
         }
+        if report.excludedCreditBilledCount > 0 {
+            let sentence = report.excludedCreditBilledCount == 1
+                ? "1 credit-billed run in this range is left out of token ranking (not scored as zero tokens)."
+                : "\(report.excludedCreditBilledCount) credit-billed runs in this range are left out of token ranking (not scored as zero tokens)."
+            notes.append(sentence)
+        }
         if report.truncated {
             notes.append("Showing the top \(report.limit) runs; more measured runs exist in this range.")
         }
@@ -124,6 +130,26 @@ extension TokenUsageFormatter {
             notes.append("USD estimate leaves out runs on: \(report.pricingGaps.joined(separator: ", ")) (no complete price).")
         }
         return notes
+    }
+
+    static func topCreditRunsHeadline(_ report: TopCostReport) -> String? {
+        guard !report.creditRows.isEmpty || !report.creditTotals.isEmpty else { return nil }
+        let runs = report.creditRows.count == 1 ? "1 run" : "\(report.creditRows.count) runs"
+        return "Top credit-billed \(runs) (separate from token ranking)"
+    }
+
+    static func topCreditRunUsd(_ row: CostCreditTopRow, requested: Bool) -> Figure? {
+        guard requested else { return nil }
+        return usd(
+            estimated: nil,
+            partial: false,
+            unpriceableCause: row.unpriceableCause
+        ) ?? .unknown("no estimate")
+    }
+
+    static func topCreditRunsTruncationNote(_ report: TopCostReport) -> String? {
+        guard report.creditRowsTruncated else { return nil }
+        return "Showing the top \(report.limit) credit-billed runs; more exist in this range."
     }
 
     static func topRunsHeadline(_ report: TopCostReport) -> String {
@@ -203,6 +229,9 @@ extension TokenUsageFormatter {
         if overall.runsZero > 0 {
             runsDetail.append("\(overall.runsZero) recorded zero")
         }
+        if overall.runsExcludedCreditBilled > 0 {
+            runsDetail.append("\(overall.runsExcludedCreditBilled) credit-billed (left out of token totals)")
+        }
 
         var usd: Figure?
         var usdNote: String?
@@ -219,6 +248,13 @@ extension TokenUsageFormatter {
                     text += " (partial)"
                 }
                 usd = .known(text)
+            } else if let figure = TokenUsageFormatter.usd(
+                estimated: nil,
+                partial: overall.estimatedUsdPartial,
+                unpriceableCause: overall.unpricedCauses.first?.cause,
+                unpricedCauses: overall.unpricedCauses
+            ) {
+                usd = figure
             } else {
                 usd = .unknown("no estimate")
             }
@@ -231,6 +267,11 @@ extension TokenUsageFormatter {
         }
         if estimateUsd, !report.pricingGaps.isEmpty {
             notes.append("USD estimate leaves out models with no complete price: \(report.pricingGaps.joined(separator: ", ")).")
+        }
+        if !overall.providerCredits.isEmpty {
+            notes.append(contentsOf: creditTotalsSummary(overall.providerCredits))
+        } else if overall.runsExcludedCreditBilled > 0 {
+            notes.append("Provider credits unknown — none of the \(overall.runsExcludedCreditBilled) credit-billed run(s) recorded credit data.")
         }
         if let reason = overall.usageUnavailable.first(where: { !$0.isEmpty }), overall.runsMeasured == 0 {
             notes.append(reason)
@@ -253,7 +294,11 @@ extension TokenUsageFormatter {
                     containsGross: row.measurement.containsGross,
                     dominantCaveat: nil
                 ),
-                runs: runsRatio(measured: row.measurement.runsMeasured, total: row.measurement.runsTotal)
+                runs: runsRatio(
+                    measured: row.measurement.runsMeasured,
+                    total: row.measurement.runsTotal,
+                    creditBilled: row.measurement.runsExcludedCreditBilled
+                )
             )
         }
 
