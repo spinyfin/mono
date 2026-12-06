@@ -2253,7 +2253,14 @@ impl WorkDb {
             input.pr_head_sha,
             input.ci_required_state,
         )?;
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        let _ = crate::merge_intent_decision::reconcile_head_move_in_tx(
+            &tx,
+            Some(&mut pending),
+            work_item_id,
+            input.pr_head_sha,
+        )?;
+        commit_and_publish(tx, pending, self.event_bus())?;
         if changed > 0
             && (prior_ci_state.as_deref() != Some(input.ci_required_state)
                 || prior_mergeable != Some(mergeable)

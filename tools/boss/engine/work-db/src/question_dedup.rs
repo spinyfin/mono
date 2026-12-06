@@ -537,6 +537,7 @@ pub(super) fn find_matching_open_question(
     if matches!(question.answer_type, OperatorAnswerType::PerItemChoice { .. })
         || crate::finding_confirmation::is_confirmation_decision(question)
         || crate::review_scope_gate::is_scope_gate_item(asking_task)
+        || crate::merge_intent_decision::is_merge_intent_decision_item(asking_task)
     {
         return Ok(None);
     }
@@ -572,7 +573,9 @@ pub(super) fn find_matching_open_question(
 /// `--same-as` discovery listing use this, so a hinted id is never refused
 /// for a structural reason.
 fn shareable_open_candidates(conn: &Connection, asking_task: &Task) -> Result<Vec<(String, OperatorQuestion)>> {
-    if crate::review_scope_gate::is_scope_gate_item(asking_task) {
+    if crate::review_scope_gate::is_scope_gate_item(asking_task)
+        || crate::merge_intent_decision::is_merge_intent_decision_item(asking_task)
+    {
         return Ok(Vec::new());
     }
     let asking_root_id = crate::chain_helpers::chain_root(conn, &asking_task.id)?;
@@ -616,7 +619,9 @@ fn shareable_open_candidates(conn: &Connection, asking_task: &Task) -> Result<Ve
         let Some(candidate_task) = query_task(conn, &candidate_item_id)? else {
             continue;
         };
-        if crate::review_scope_gate::is_scope_gate_item(&candidate_task) {
+        if crate::review_scope_gate::is_scope_gate_item(&candidate_task)
+            || crate::merge_intent_decision::is_merge_intent_decision_item(&candidate_task)
+        {
             continue;
         }
         let candidate_root_id = crate::chain_helpers::chain_root(conn, &candidate_task.id)?;
@@ -1052,6 +1057,18 @@ pub(super) fn apply_item_answer_in_tx(
             )?;
             effect.minted_execution = restart.minted;
             effect.dispatch_work_item_id = restart.dispatch_work_item_id;
+        }
+        (OperatorAnswer::MultipleChoice { .. }, OperatorAnswerType::MultipleChoice { .. })
+            if ctx.is_canonical && crate::merge_intent_decision::is_merge_intent_decision_item(task) =>
+        {
+            anyhow::ensure!(
+                ctx.actor == LAST_STATUS_ACTOR_HUMAN,
+                "only the owner can answer a merge-intent confirmation decision"
+            );
+            effect
+                .touched_work_item_ids
+                .extend(db.answer_merge_intent_decision_in_tx(pending, tx, task, ctx.disposition)?);
+            archive_reason = Some("merge-intent confirmation recorded".to_owned());
         }
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
             if ctx.disposition == Some(ChoiceDisposition::Archive) =>

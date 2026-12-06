@@ -93,7 +93,7 @@ async fn settle_refusal(
     let refusal_may_hide_conflict = matches!(failure, MergeFailure::Other | MergeFailure::BranchRules);
     if refusal_may_hide_conflict && let Ok(settled) = client.probe(pr_url).await {
         if is_conflicting(&settled) {
-            return MergeFailure::Conflict.into();
+            return conflict_with_probe(&settled, head_sha);
         }
         if settled.mergeable == "UNKNOWN" && settled.head_ref_oid == head_sha && settled.state == "OPEN" {
             return MergeabilityUnsettled {
@@ -103,6 +103,13 @@ async fn settle_refusal(
         }
     }
     failure.into()
+}
+
+fn conflict_with_probe(probe: &MergeProbe, head_sha: &str) -> anyhow::Error {
+    anyhow::Error::new(MergeFailure::Conflict).context(MergeConflictObserved {
+        head_sha: head_sha.to_owned(),
+        base_ref_name: probe.base_ref_name.clone().filter(|b| !b.is_empty()),
+    })
 }
 
 fn is_conflicting(probe: &MergeProbe) -> bool {
@@ -130,14 +137,14 @@ fn validate_probe(probe: &MergeProbe, head_sha: &str) -> Result<()> {
     if probe.state != "OPEN" {
         return Err(MergeFailure::Closed.into());
     }
-    if is_conflicting(probe) {
-        return Err(MergeFailure::Conflict.into());
-    }
     if probe.is_draft {
         return Err(MergeFailure::Draft.into());
     }
     if probe.review_decision.as_deref() == Some("CHANGES_REQUESTED") {
         return Err(MergeFailure::ChangesRequested.into());
+    }
+    if is_conflicting(probe) {
+        return Err(conflict_with_probe(probe, head_sha));
     }
     Ok(())
 }

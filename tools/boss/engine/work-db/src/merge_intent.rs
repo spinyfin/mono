@@ -61,8 +61,8 @@ use super::*;
 use boss_protocol::{
     CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX, MERGE_INTENT_ACTIVE,
     MERGE_INTENT_CLOSED, MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_MERGED, MERGE_INTENT_NEEDS_REVIEW,
-    MERGE_INTENT_REASON_BLOCKED, MERGE_INTENT_REASON_CHANGES_REQUESTED, MERGE_INTENT_REASON_MERGED,
-    MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW, MERGE_INTENT_REASON_NEW_REQUEST, MERGE_INTENT_REASON_NO_DECISION,
+    MERGE_INTENT_REASON_BLOCKED, MERGE_INTENT_REASON_CHANGES_REQUESTED, MERGE_INTENT_REASON_CI_FIX_DECLINED,
+    MERGE_INTENT_REASON_MERGED, MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW, MERGE_INTENT_REASON_NEW_REQUEST,
     MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED, MERGE_INTENT_REASON_PR_REBOUND,
     MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MERGE_INTENT_REASON_TASK_DELETED, MERGE_INTENT_REASON_TASK_FINISHED,
     MERGE_INTENT_SUPERSEDED, MERGE_INTENT_WITHDRAWN, MergeIntent,
@@ -456,6 +456,13 @@ fn end_by_id_at(
     if ended && let Some((work_item_id, pr_url)) = identity {
         crate::merge_blocking::clear_github_queue_departure(conn, &work_item_id, &pr_url)?;
         crate::merge_conflict_merging::forget_confirmed_for_intent(conn, intent_id)?;
+        let _ = crate::merge_intent_decision::retire_decisions_for_item_in_tx(
+            conn,
+            None,
+            &work_item_id,
+            None,
+            "standing merge request ended",
+        )?;
     }
     Ok(ended)
 }
@@ -542,7 +549,7 @@ impl MergeIntentCiFixDecline {
     fn end(self, decided_head_sha: Option<String>) -> MergeIntentEnd {
         let reason = match self {
             Self::BudgetExhausted => boss_protocol::MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED,
-            _ => MERGE_INTENT_REASON_NO_DECISION,
+            _ => MERGE_INTENT_REASON_CI_FIX_DECLINED,
         };
         MergeIntentEnd {
             status: MERGE_INTENT_NEEDS_REVIEW,
@@ -709,6 +716,13 @@ pub(crate) fn record_merge_intent_in_tx(
     )?;
     let intent = query_intent(tx, "id = ?1", [&id])?.context("merge intent vanished after insert")?;
     crate::merge_blocking::clear_github_queue_departure(tx, work_item_id, pr_url)?;
+    let _ = crate::merge_intent_decision::retire_decisions_for_item_in_tx(
+        tx,
+        None,
+        work_item_id,
+        None,
+        "superseded by newer merge request",
+    )?;
     Ok(intent)
 }
 
@@ -1062,8 +1076,17 @@ impl WorkDb {
             1
         };
         tx.execute(
-            "UPDATE merge_intents SET automatic_merges = ?3, decided_head_sha = ?2 WHERE id = ?1",
-            params![intent_id, head_sha, automatic_merges],
+            "UPDATE merge_intents
+             SET automatic_merges = ?3,
+                 decided_head_sha = ?2,
+                 reason = CASE WHEN reason = ?4 THEN NULL ELSE reason END
+             WHERE id = ?1",
+            params![
+                intent_id,
+                head_sha,
+                automatic_merges,
+                crate::merge_intent_decision::OWNER_APPROVED_REMERGE_REASON,
+            ],
         )?;
         tx.commit()?;
         Ok(MergeIntentRearm::Recorded { automatic_merges })
@@ -1232,6 +1255,7 @@ impl WorkDb {
             return Ok(0);
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut pending_events = PendingEvents::new();
         let ended: Vec<MergeIntent> = {
             let mut stmt = tx.prepare(&format!(
                 "SELECT {INTENT_JSON} FROM merge_intents WHERE {untraced}
@@ -1244,7 +1268,15 @@ impl WorkDb {
             &format!("UPDATE merge_intents SET traced_at = ?1 WHERE {untraced}"),
             [now_string()],
         )?;
-        tx.commit()?;
+        for intent in &ended {
+            let _ = crate::merge_intent_decision::reconcile_head_move_in_tx(
+                &tx,
+                Some(&mut pending_events),
+                &intent.work_item_id,
+                None,
+            )?;
+        }
+        commit_and_publish(tx, pending_events, self.event_bus())?;
         for intent in &ended {
             tracing::info!(
                 work_item_id = %intent.work_item_id,
@@ -1330,8 +1362,8 @@ impl WorkDb {
 mod tests {
     use super::*;
     use boss_protocol::{
-        MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION, ProposalKind, ProposalState, QueueCiEvidence,
-        QueueCiRun, RunDoneOutcome, RunDoneProposalPayload,
+        MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_CI_FIX_DECLINED, MERGE_INTENT_REASON_OWNER_DECLINED,
+        ProposalKind, ProposalState, QueueCiEvidence, QueueCiRun, RunDoneOutcome, RunDoneProposalPayload,
     };
 
     const PR: &str = "https://github.com/example/repo/pull/42";
@@ -1587,7 +1619,7 @@ mod tests {
         );
         let ended = f.stored(&intent.id);
         assert_eq!(ended.status, MERGE_INTENT_NEEDS_REVIEW);
-        assert_eq!(ended.reason.as_deref(), Some(MERGE_INTENT_REASON_NO_DECISION));
+        assert_eq!(ended.reason.as_deref(), Some(MERGE_INTENT_REASON_CI_FIX_DECLINED));
         assert!(
             ended.detail.unwrap().contains("automatic PR maintenance is off"),
             "the card says why the merge will not be retried"
@@ -1805,7 +1837,7 @@ mod tests {
                 &intent.id,
                 &MergeIntentEnd {
                     status: MERGE_INTENT_NEEDS_REVIEW,
-                    reason: MERGE_INTENT_REASON_NO_DECISION,
+                    reason: MERGE_INTENT_REASON_CI_FIX_DECLINED,
                     detail: Some("Review before merging again: an automatic CI fix changed the PR.".into()),
                     decided_head_sha: Some("head-1".into()),
                 },
@@ -2134,7 +2166,7 @@ mod tests {
         let second = f.request();
         let end = MergeIntentEnd {
             status: MERGE_INTENT_NEEDS_REVIEW,
-            reason: MERGE_INTENT_REASON_NO_DECISION,
+            reason: MERGE_INTENT_REASON_OWNER_DECLINED,
             detail: Some("The PR changed.".into()),
             decided_head_sha: Some("head-2".into()),
         };
@@ -2289,7 +2321,7 @@ mod tests {
                     &first.id,
                     &MergeIntentEnd {
                         status: MERGE_INTENT_NEEDS_REVIEW,
-                        reason: MERGE_INTENT_REASON_NO_DECISION,
+                        reason: MERGE_INTENT_REASON_OWNER_DECLINED,
                         detail: Some("Review before merging again: the PR changed.".into()),
                         decided_head_sha: Some("head-2".into()),
                     },
@@ -2310,7 +2342,11 @@ mod tests {
             1
         );
         assert_eq!(
-            log.count(&["merge intent: request ended", MERGE_INTENT_REASON_NO_DECISION, "head-2",]),
+            log.count(&[
+                "merge intent: request ended",
+                MERGE_INTENT_REASON_OWNER_DECLINED,
+                "head-2",
+            ]),
             1
         );
         assert_eq!(

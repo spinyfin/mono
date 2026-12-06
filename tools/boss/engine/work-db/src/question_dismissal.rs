@@ -85,7 +85,7 @@ impl WorkDb {
             params![task.id, note, actor, now],
         )?;
         let mut pending = PendingEvents::new();
-        let _ = crate::question_dedup::dismiss_linked_items_in_tx(
+        let mut touched_work_item_ids = crate::question_dedup::dismiss_linked_items_in_tx(
             &mut pending,
             &tx,
             &question.question.id,
@@ -94,10 +94,21 @@ impl WorkDb {
             provenance,
             &now,
         )?;
+        if crate::merge_intent_decision::is_merge_intent_decision_item(&task) {
+            touched_work_item_ids.extend(self.dismiss_merge_intent_decision_in_tx(
+                &mut pending,
+                &tx,
+                &task,
+                actor,
+                provenance,
+            )?);
+        }
         let mut updated = query_task(&tx, &task.id).require("task", &task.id)?;
         project_for_work_item_updated(&tx, &mut updated, "dismiss_operator_question");
         stage_task_board_change(&mut pending, &tx, &task.id)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
-        Ok(OperatorAnswerOutcome::unchanged(task_to_item(updated)))
+        let mut outcome = OperatorAnswerOutcome::unchanged(task_to_item(updated));
+        outcome.touched_work_item_ids = touched_work_item_ids;
+        Ok(outcome)
     }
 }

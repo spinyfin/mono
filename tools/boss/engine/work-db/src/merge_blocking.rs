@@ -356,6 +356,22 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
 
     let mut result: HashMap<String, MergeBlockingSignals> = HashMap::new();
 
+    // 0. Current PR head SHA per work_item_id, used to scope head-specific
+    //    review holds / blocks (`decided_head_sha`) so an older head's review
+    //    block never survives to gate later commits.
+    let head_sql = format!(
+        "SELECT id, NULLIF(pr_head_sha, '')
+         FROM tasks
+         WHERE id IN ({placeholders}) AND NULLIF(pr_head_sha, '') IS NOT NULL"
+    );
+    let mut stmt = conn.prepare(&head_sql)?;
+    let head_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?)?;
+    for (id, head_sha) in head_rows {
+        result.entry(id).or_default().pr_head_sha = head_sha;
+    }
+
     // 1. Latest Trunk merge intent per work_item_id matching the current PR.
     //    Active rows take precedence over terminal ones; among terminal ones,
     //    most recently inserted wins.
@@ -859,55 +875,86 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
         return Some(stopped_conflict(task));
     }
 
-    // 4. Ended standing merge request that needs attention on this card.
-    // A lapsed hand removal is informational: the PR is mergeable again and
-    // the person can merge when ready. It must not demote Ready.
-    // When the PR head has moved past `decided_head_sha` and a later check
-    // covers the current head, stop gating/alarming on the stale head.
-    // Otherwise, when the head moved without a covering check yet, say which
-    // older head the warning applies to.
-    // When Boss is actively working on the next step (e.g. a findings
-    // revision or re-review is queued/running), project `merge_paused` with
-    // `next_actor = "boss"`; otherwise project `merge_blocked` with
-    // `next_actor = "human"`.
-    let current_head = signals.and_then(|s| s.pr_head_sha.as_deref());
-    if let Some(intent) = task.merge_intent.as_ref()
-        && matches!(
+    // 4. Standing merge request awaiting owner confirmation on the current
+    //    head, or ended standing merge request that needs attention on this card.
+    //    A lapsed hand removal is informational: the PR is mergeable again and
+    //    the person can merge when ready. It must not demote Ready.
+    //    When the PR head has moved past `decided_head_sha` and a later check
+    //    covers the current head, stop gating/alarming on the stale head.
+    //    Otherwise, when the head moved without a covering check yet, say which
+    //    older head the warning applies to.
+    //    When Boss is actively working on the next step (e.g. a findings
+    //    revision or re-review is queued/running), project `merge_paused` with
+    //    `next_actor = "boss"`; otherwise project `merge_blocked` with
+    //    `next_actor = "human"`.
+    if let Some(intent) = task.merge_intent.as_ref() {
+        let current_head_raw = signals.and_then(|s| s.pr_head_sha.as_deref());
+        let current_head = current_head_raw.map(str::trim).filter(|s| !s.is_empty());
+        let head_moved_past_decision = matches!(
+            (
+                intent.decided_head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                current_head,
+            ),
+            (Some(decided), Some(current))
+                if !same_head_sha(decided, current) && Some(current) != intent.approved_head_sha.as_deref()
+        );
+        let awaiting_owner_on_current_head = intent.is_active()
+            && intent.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+            && !head_moved_past_decision
+            && !is_pr_conflicting
+            && !is_conflict_blocked;
+        if awaiting_owner_on_current_head {
+            let detail = intent
+                .detail
+                .clone()
+                .unwrap_or_else(|| "Merge request needs attention".to_owned());
+            let next_step = "Your action: confirm or decline the merge decision.".to_owned();
+            return Some(MergeBlockingState {
+                kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
+                badge_label: "Merge blocked".to_owned(),
+                tooltip: format!("{detail}\n{next_step}"),
+                status_line: detail,
+                next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+                next_step: Some(next_step),
+                popover_title: None,
+            });
+        }
+        if matches!(
             intent.status.as_str(),
             MERGE_INTENT_NEEDS_REVIEW | MERGE_INTENT_LAPSED | MERGE_INTENT_INVALIDATED
-        )
-        && ended_intent_applies_to_current_state(task, intent, current_head)
-    {
-        let current_head = signals
-            .and_then(|s| s.pr_head_sha.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let decided_head = intent
-            .decided_head_sha
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let suppress_stale_intent = current_head.is_some() && ended_intent_suppressed(task, intent, current_head);
-        let older_head = match (decided_head, current_head) {
-            (Some(decided), Some(current)) if !same_head_sha(decided, current) && !suppress_stale_intent => {
-                Some((decided, current))
+        ) && ended_intent_applies_to_current_state(task, intent, current_head_raw)
+        {
+            let decided_head = intent
+                .decided_head_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let suppress_stale_intent =
+                current_head.is_some() && ended_intent_suppressed(task, intent, current_head);
+            let older_head = match (decided_head, current_head) {
+                (Some(decided), Some(current))
+                    if !same_head_sha(decided, current) && !suppress_stale_intent =>
+                {
+                    Some((decided, current))
+                }
+                _ => None,
+            };
+            if !suppress_stale_intent {
+                let mut state = resolve_ended_merge_intent(
+                    task,
+                    intent,
+                    signals.map(|s| s.active_revisions.as_slice()).unwrap_or_default(),
+                );
+                if let Some((decided, current)) = older_head {
+                    state.status_line =
+                        annotate_older_head_detail(&state.status_line, decided, current);
+                    state.tooltip = match state.next_step.as_deref() {
+                        Some(next_step) => format!("{}\n{next_step}", state.status_line),
+                        None => state.status_line.clone(),
+                    };
+                }
+                return Some(state);
             }
-            _ => None,
-        };
-        if !suppress_stale_intent {
-            let mut state = resolve_ended_merge_intent(
-                task,
-                intent,
-                signals.map(|s| s.active_revisions.as_slice()).unwrap_or_default(),
-            );
-            if let Some((decided, current)) = older_head {
-                state.status_line = annotate_older_head_detail(&state.status_line, decided, current);
-                state.tooltip = match state.next_step.as_deref() {
-                    Some(next_step) => format!("{}\n{next_step}", state.status_line),
-                    None => state.status_line.clone(),
-                };
-            }
-            return Some(state);
         }
     }
 
