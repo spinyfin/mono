@@ -66,6 +66,14 @@ line_number 'build:dev-remote-endpoint --remote_cache=' > /dev/null
   fail "dev-remote must be selected from ~/.bazelrc only"
 
 # What an opted-in machine gets.
+# Analysis stays local even when every action runs remotely. Each workspace
+# must use the bounded pool, rather than Bazel's host-sized automatic pool.
+line_number 'build:dev-remote --loading_phase_threads=2' > /dev/null
+line_number 'build:dev-remote --experimental_skyframe_cpu_heavy_skykeys_thread_pool_size=2' > /dev/null
+[[ "$(count_active '^[a-z]+:dev-remote .*--loading_phase_threads')" == "1" ]] ||
+  fail "dev-remote must bound its local analysis pool exactly once"
+[[ "$(count_active '^[a-z]+:dev-remote .*--experimental_skyframe_cpu_heavy_skykeys_thread_pool_size')" == "1" ]] ||
+  fail "dev-remote must bound its CPU-heavy analysis pool exactly once"
 #
 # A disk cache of its own in front of the remote cache, not the directory local
 # builds write to: an output that only a disk cache holds is lost to every

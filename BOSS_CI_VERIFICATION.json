@@ -8,12 +8,12 @@
     {
       "kind": "test",
       "tool": "bazel",
-      "command": "bazel test --test_output=errors //tools/boss/app-macos/..."
+      "command": "bazel test --build_tests_only --test_output=errors //tools/boss/app-macos/..."
     },
     {
       "kind": "test",
       "tool": "bazel",
-      "command": "bazel test --test_output=errors //tools/boss/installer/..."
+      "command": "bazel test --build_tests_only --test_output=errors //tools/boss/installer/..."
     }
   ],
   "mono/bazel-build-test": [
@@ -25,7 +25,7 @@
     {
       "kind": "test",
       "tool": "bazel",
-      "command": "bazel test --test_output=errors --keep_going -- //... -//tools/boss/app-macos/... -//tools/boss/installer/..."
+      "command": "bazel test --build_tests_only --test_output=errors --keep_going -- //... -//tools/boss/app-macos/... -//tools/boss/installer/..."
     }
   ],
   "mono/checks": [{ "kind": "lint", "tool": "project", "command": "checkleft run" }]
