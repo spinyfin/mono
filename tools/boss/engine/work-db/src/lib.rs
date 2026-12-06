@@ -890,6 +890,9 @@ mod pr_state;
 mod pr_terminal_watch;
 mod pre_start_failure;
 mod prerequisite_decisions;
+pub use pr_terminal_watch::{
+    ORPHANED_REVISION_PR_CLOSED_UNMERGED_BASIS, ORPHANED_REVISION_PR_MERGED_BASIS, OrphanedRevisionChain, PrClose,
+};
 mod prerequisite_edge_resolution;
 mod prerequisite_link;
 mod prerequisite_question;
@@ -914,6 +917,7 @@ mod proposals;
 mod provider_credits;
 mod query_ensure;
 mod question_dedup;
+mod question_lookup;
 pub mod queue_ci_evidence;
 pub mod queue_ci_success;
 mod queued_display;

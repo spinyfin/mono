@@ -273,22 +273,6 @@ pub(super) fn withdraw_links(conn: &Connection, work_item_id: &str, reason: &str
     Ok(())
 }
 
-/// Look up the canonical open question id when `work_item_id` is linked to an
-/// existing open question rather than owning one directly.
-pub(super) fn open_canonical_question_id_for_item(conn: &Connection, work_item_id: &str) -> Result<Option<String>> {
-    conn.query_row(
-        "SELECT l.canonical_question_id
-         FROM operator_question_links l
-         JOIN operator_questions q ON q.id = l.canonical_question_id
-         WHERE l.work_item_id = ?1 AND l.status = 'open' AND q.status = 'open'
-         ORDER BY l.created_at DESC, l.id DESC LIMIT 1",
-        [work_item_id],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(Into::into)
-}
-
 fn format_linked_blocked_detail(canonical_name: &str, question_text: &str) -> String {
     let holder = canonical_name.trim();
     if holder.is_empty() {
@@ -1416,14 +1400,26 @@ pub(super) fn dismiss_linked_items_in_tx(
             continue;
         };
         if task.blocked_reason.as_deref() == Some("awaiting_operator_answer") {
-            crate::task_status_audit::execute(
-                tx,
-                &basis,
-                actor,
-                "UPDATE tasks SET blocked_reason = 'question_dismissed', blocked_detail = ?2,
-                 autostart = 0, last_status_actor = ?3, updated_at = ?4 WHERE id = ?1",
-                params![task.id, note, actor, now],
-            )?;
+            if crate::question_lookup::item_has_open_operator_question(tx, &task.id)? {
+                let remaining_detail = crate::question_lookup::open_question_blocked_detail(tx, &task.id)?;
+                crate::task_status_audit::execute(
+                    tx,
+                    &basis,
+                    actor,
+                    "UPDATE tasks SET blocked_detail = COALESCE(?2, blocked_detail),
+                     autostart = 0, last_status_actor = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![task.id, remaining_detail, actor, now],
+                )?;
+            } else {
+                crate::task_status_audit::execute(
+                    tx,
+                    &basis,
+                    actor,
+                    "UPDATE tasks SET blocked_reason = 'question_dismissed', blocked_detail = ?2,
+                     autostart = 0, last_status_actor = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![task.id, note, actor, now],
+                )?;
+            }
             let mut updated = query_task(tx, &task.id).require("task", &task.id)?;
             project_for_work_item_updated(tx, &mut updated, "dismiss_operator_question");
             stage_task_board_change(pending, tx, &task.id)?;

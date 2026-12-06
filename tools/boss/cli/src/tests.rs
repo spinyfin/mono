@@ -2861,6 +2861,7 @@ fn default_comment_author_is_user_prefixed() {
 fn answer_args(yes: bool, choice: Option<&str>) -> crate::commands::TaskAnswerArgs {
     crate::commands::TaskAnswerArgs {
         id: "task_1".into(),
+        product: None,
         yes,
         no: !yes && choice.is_none(),
         choice: choice.map(str::to_owned),

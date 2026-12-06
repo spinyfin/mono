@@ -585,11 +585,17 @@ pub(crate) fn restore_and_promote_queued_questions_in_tx(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some((oq_id, event_id)) = next_ready
-        && promote_pending_question_to_open_in_tx(conn, event_id.as_deref(), &task.id, &oq_id, now)?
-    {
-        stage_task_board_change(pending, conn, &task.id)?;
-        return Ok(true);
+    if let Some((oq_id, event_id)) = next_ready {
+        if promote_pending_question_to_open_in_tx(conn, event_id.as_deref(), &task.id, &oq_id, now)? {
+            stage_task_board_change(pending, conn, &task.id)?;
+            return Ok(true);
+        }
+        conn.execute(
+            "UPDATE operator_questions
+             SET status = 'withdrawn', withdrawn_reason = 'task_not_parkable'
+             WHERE id = ?1 AND status = 'pending_gatekeeper'",
+            [&oq_id],
+        )?;
     }
     let has_active_eval: bool = conn.query_row(
         "SELECT EXISTS(
@@ -633,6 +639,25 @@ fn promote_pending_question_to_open_in_tx(
     oq_id: &str,
     now: &str,
 ) -> Result<bool> {
+    let can_park = query_task(conn, work_item_id)?.is_some_and(|task| {
+        task.deleted_at.is_none()
+            && (matches!(
+                task.status,
+                boss_protocol::TaskStatus::Active | boss_protocol::TaskStatus::Todo
+            ) || (task.status == boss_protocol::TaskStatus::Blocked
+                && matches!(
+                    task.blocked_reason.as_deref(),
+                    Some(
+                        BLOCKED_REASON_AWAITING_GATEKEEPER
+                            | "awaiting_operator_answer"
+                            | "worker_failed"
+                            | "question_dismissed"
+                    )
+                )))
+    });
+    if !can_park {
+        return Ok(false);
+    }
     let promoted_q = conn.execute(
         "UPDATE operator_questions
          SET status = 'open',
@@ -671,7 +696,8 @@ fn promote_pending_question_to_open_in_tx(
          WHERE id = ?1
            AND deleted_at IS NULL
            AND (status IN ('active', 'todo')
-                OR (status = 'blocked' AND blocked_reason IN (?4, 'awaiting_operator_answer')))",
+                OR (status = 'blocked'
+                    AND blocked_reason IN (?4, 'awaiting_operator_answer', 'worker_failed', 'question_dismissed')))",
         params![work_item_id, question_text, now, BLOCKED_REASON_AWAITING_GATEKEEPER,],
     )?;
     Ok(true)
