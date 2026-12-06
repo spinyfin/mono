@@ -1,12 +1,12 @@
 //! Shared isolation setup for standalone agy evidence binaries.
 //!
 //! These binaries run before any threads start and redirect HOME-derived
-//! paths into a caller-selected evidence directory so a diagnostic never
-//! writes into the developer's live Boss state.
+//! paths into temporary state outside checkouts. Only diagnostic reports remain
+//! in the caller-selected evidence directory when the probe finishes.
 
 use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use boss_ssh_transport::shell_quote;
@@ -17,27 +17,62 @@ use super::permissions;
 use crate::WorkerKind;
 use crate::transcript_store::WORKER_TRANSCRIPTS_ROOT_ENV;
 
-/// Create `directory` mode 0700 and point every agy home / transcript override
-/// at children of it. Also clears the test-only skip flags so a live probe
+/// Transient runtime state for one standalone probe invocation.
+///
+/// Owns the temporary directory holding per-run homes, transcripts, and scratch
+/// workspace. Call [`Self::close`] to remove it and report cleanup failures;
+/// dropping it also removes the directory on early errors and unwinding.
+#[derive(Debug)]
+#[must_use = "keep the runtime directory alive until the probe finishes"]
+pub struct ProbeRuntime {
+    dir: tempfile::TempDir,
+}
+
+impl ProbeRuntime {
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn homes(&self) -> PathBuf {
+        self.dir.path().join("homes")
+    }
+
+    pub fn scratch(&self) -> PathBuf {
+        self.dir.path().join("scratch")
+    }
+
+    pub fn close(self) -> std::io::Result<()> {
+        self.dir.close()
+    }
+}
+
+/// Create `directory` mode 0700 outside any checkout and point every agy home /
+/// transcript override at a fresh temporary child. The returned guard must live
+/// until all probe processes finish; close it to report cleanup failures. Drop
+/// also removes runtime state on early errors and unwinding. Clears skip flags so a live probe
 /// cannot inherit a loosened posture from the parent environment.
 ///
 /// # Safety
 ///
 /// Mutates process environment. Call only from a standalone binary `main`
 /// before any threads exist.
-pub unsafe fn prepare_evidence_dir(directory: &Path) -> anyhow::Result<()> {
-    anyhow::ensure!(directory.is_absolute(), "evidence directory must be absolute");
+#[must_use = "keep the runtime directory alive until the probe finishes"]
+pub unsafe fn prepare_evidence_dir(directory: &Path) -> anyhow::Result<ProbeRuntime> {
+    crate::runtime_location::outside_checkout(directory)?;
     DirBuilder::new().mode(0o700).create(directory)?;
+    let runtime = ProbeRuntime {
+        dir: tempfile::Builder::new().prefix("runtime-").tempdir_in(directory)?,
+    };
     // This standalone process has no threads yet; never mutate engine globals.
     unsafe {
-        std::env::set_var(AGY_HOMES_ROOT_ENV, directory.join("homes"));
+        std::env::set_var(AGY_HOMES_ROOT_ENV, runtime.homes());
         // Provisioning of worker homes links transcripts into the durable store;
         // keep the probe's inside its own evidence directory, never Boss's.
-        std::env::set_var(WORKER_TRANSCRIPTS_ROOT_ENV, directory.join("transcripts"));
+        std::env::set_var(WORKER_TRANSCRIPTS_ROOT_ENV, runtime.path().join("transcripts"));
         std::env::remove_var(AGY_SKIP_BINARY_ASSERT_ENV);
         std::env::remove_var(AGY_SKIP_POSTURE_ASSERT_ENV);
     }
-    Ok(())
+    Ok(runtime)
 }
 
 /// Live-validated PreToolUse deny: record the hook payload, emit a deny
@@ -110,6 +145,61 @@ mod tests {
         // SAFETY: the relative-path check returns before any env mutation.
         let err = unsafe { prepare_evidence_dir(Path::new("relative")) }.unwrap_err();
         assert!(err.to_string().contains("absolute"), "{err}");
+    }
+
+    #[test]
+    fn qualification_rejects_checkout_evidence_without_creating_a_bazel_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("MODULE.bazel"), "").unwrap();
+        let evidence = tmp.path().join(".boss/qualification");
+        // The path check fails before environment mutation.
+        let error = unsafe { prepare_evidence_dir(&evidence) }.unwrap_err();
+        assert!(error.to_string().contains("inside repository checkout"), "{error}");
+        assert!(!tmp.path().join(".boss").exists());
+    }
+
+    #[test]
+    fn qualification_removes_homes_caches_and_scratch_on_success_and_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = super::super::test_environment::EnvGuard::set(&[
+            (AGY_HOMES_ROOT_ENV, ""),
+            (WORKER_TRANSCRIPTS_ROOT_ENV, ""),
+            (AGY_SKIP_BINARY_ASSERT_ENV, "1"),
+            (AGY_SKIP_POSTURE_ASSERT_ENV, "1"),
+        ]);
+        for success in [true, false] {
+            let evidence = tmp.path().join(success.to_string());
+            let runtime_path;
+            {
+                // Serialized with other environment-mutating driver tests.
+                let runtime = unsafe { prepare_evidence_dir(&evidence) }.unwrap();
+                runtime_path = runtime.path().to_path_buf();
+                let homes = super::super::home::agy_homes_root();
+                assert_eq!(homes, runtime.path().join("homes"));
+                assert_eq!(
+                    std::env::var_os(WORKER_TRANSCRIPTS_ROOT_ENV).unwrap(),
+                    runtime.path().join("transcripts")
+                );
+                assert!(std::env::var_os(AGY_SKIP_BINARY_ASSERT_ENV).is_none());
+                assert!(std::env::var_os(AGY_SKIP_POSTURE_ASSERT_ENV).is_none());
+                for leaf in [
+                    "homes/run/process-home/Library/Caches/bazel",
+                    "homes/scratch",
+                    "transcripts",
+                ] {
+                    std::fs::create_dir_all(runtime.path().join(leaf)).unwrap();
+                }
+                std::fs::write(evidence.join("result.txt"), "diagnostic report").unwrap();
+                if success {
+                    runtime.close().unwrap();
+                }
+                // The error path drops the guard, as `?` does in a probe.
+            }
+            assert!(!runtime_path.exists());
+            assert_eq!(std::fs::read_dir(&evidence).unwrap().count(), 1);
+            assert!(evidence.join("result.txt").is_file());
+            assert!(!evidence.join("BUILD.bazel").exists());
+        }
     }
 
     #[test]

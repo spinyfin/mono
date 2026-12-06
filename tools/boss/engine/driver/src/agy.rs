@@ -1107,7 +1107,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let homes = tmp.path().join("homes");
         let _guard = env_for_provision(&homes);
-        provision_agy_home(tmp.path(), "prompt", "run-old").unwrap();
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        provision_agy_home(&workspace, "prompt", "run-old").unwrap();
         let script = tmp.path().join("old-agy");
         fs::write(&script, "#!/bin/sh\necho 1.5.5\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();

@@ -433,6 +433,7 @@ pub fn provision_kiro_home_with_kind(
     refuse_remote_host(is_remote, "provision_workspace")?;
 
     let homes_root = kiro_homes_root();
+    crate::runtime_location::outside_workspace(&homes_root, workspace)?;
     fs::create_dir_all(&homes_root).with_context(|| format!("creating Kiro homes root {}", homes_root.display()))?;
 
     let container = kiro_run_container_for_run(run_id)?;

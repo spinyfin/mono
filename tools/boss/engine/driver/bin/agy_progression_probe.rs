@@ -6,8 +6,8 @@ fn main() -> anyhow::Result<()> {
     let args = boss_engine_driver::agy::probe_capture::ProbeArgs::parse(std::env::args_os().skip(1), false)
         .map_err(|error| anyhow::anyhow!("{USAGE}\n{error}"))?;
     // SAFETY: this binary has not started any threads.
-    unsafe {
-        boss_engine_driver::agy::probe_isolation::prepare_evidence_dir(&args.directory)?;
-    }
-    boss_engine_driver::agy::progression_probe::run(&args.directory, args.model.as_deref())
+    let runtime = unsafe { boss_engine_driver::agy::probe_isolation::prepare_evidence_dir(&args.directory)? };
+    let result = boss_engine_driver::agy::progression_probe::run(&args.directory, &runtime, args.model.as_deref());
+    runtime.close()?;
+    result
 }

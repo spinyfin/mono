@@ -20,6 +20,11 @@ if args == ["--version"]:
 
 log = Path(args[args.index("--log-file") + 1])
 if args[-1] == "models":
+    evidence = home.parent.parent.parent.parent
+    if (evidence / "mock-models-failure").exists():
+        log.write_text("UNAUTHENTICATED: host CLI not signed in; refresh_token=syntheticsecret\n")
+        print("models check failed; refresh_token=syntheticsecret", file=sys.stderr)
+        sys.exit(1)
     log.write_text("ChainedAuth: authenticated via keyring\n")
     print("claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)")
     print("claude-opus-5-5-low\tClaude Opus 5.5 (Low)")
@@ -38,7 +43,8 @@ log.write_text(
     + "\nloaded 1 named hooks from 1 hooks.json file(s)\nChainedAuth: authenticated via keyring\n"
 )
 hooks = json.loads((home / ".gemini/config/hooks.json").read_text())["boss"]
-evidence = home.parent.parent.parent
+evidence = home.parent.parent.parent.parent
+assert home.parent.parent.parent.name.startswith("runtime-")
 if (evidence / "mock-new-settings-field").exists():
     log.write_text(log.read_text().replace("V2Migrated:false}", "V2Migrated:false UnknownProbeField:true}"))
 (evidence / "invocation.json").write_text(

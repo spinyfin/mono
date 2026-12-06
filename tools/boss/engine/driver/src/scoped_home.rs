@@ -98,6 +98,18 @@ impl HostToolPaths {
     /// a symlink of the keychain *file*; this helper never opens the file or
     /// talks to a keychain API.
     pub(crate) fn provision_into(&self, process_home: &Path) -> anyhow::Result<()> {
+        crate::runtime_location::outside_checkout_below_home(process_home)?;
+        for cache in [
+            &self.caches.xdg_cache_home,
+            &self.caches.repobin_cache_dir,
+            &self.caches.bazelisk_home,
+            &self.caches.bazel_output_root,
+            &self.caches.bazel_disk_cache,
+        ] {
+            if cache.is_absolute() {
+                crate::runtime_location::outside_checkout_below_home(cache)?;
+            }
+        }
         optional_delegate(
             &self.gh_config_dir,
             &process_home.join(GH_DEFAULT_CONFIG_LEAF),
@@ -601,6 +613,83 @@ mod tests {
             "BAZELISK_HOME",
             "TEST_TMPDIR",
         ]
+    }
+
+    #[test]
+    fn scoped_home_refuses_cache_delegation_into_a_checkout() {
+        let tmp = TempDir::new().unwrap();
+        let host = tmp.path().join("host");
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&host).unwrap();
+        fs::create_dir(&repo).unwrap();
+        fs::write(repo.join("MODULE.bazel"), "").unwrap();
+        let _guard = EnvGuard::set_and_clear(&[("HOME", &host)], &host_clear());
+        let mut tools = HostToolPaths::resolve().unwrap();
+        tools.caches.bazel_output_root = repo.join(".boss/cache");
+        let process_home = tmp.path().join("process-home");
+        let error = tools.provision_into(&process_home).unwrap_err();
+        assert!(error.to_string().contains("inside repository checkout"), "{error}");
+        assert!(!process_home.exists());
+        assert!(!repo.join(".boss").exists());
+    }
+
+    #[test]
+    fn dotfiles_repo_at_host_home_still_provisions_caches_transcripts_and_relative_overrides() {
+        let tmp = TempDir::new().unwrap();
+        let host = tmp.path().join("host");
+        let disk_cache = host.join(BAZEL_DISK_CACHE_LEAF);
+        fs::create_dir_all(&disk_cache).unwrap();
+        fs::create_dir(host.join(".git")).unwrap();
+        let process_home = tmp.path().join("process-home");
+        {
+            let _guard = EnvGuard::set_and_clear(&[("HOME", &host)], &host_clear());
+            let tools = HostToolPaths::resolve().unwrap();
+            tools.provision_into(&process_home).unwrap();
+            assert_eq!(
+                fs::read_link(process_home.join(BAZEL_DISK_CACHE_LEAF)).unwrap(),
+                disk_cache
+            );
+
+            // Durable transcripts under a Boss state root beneath `$HOME` also succeed.
+            let durable_home = tmp.path().join("durable-home");
+            fs::create_dir_all(&durable_home).unwrap();
+            let store = host.join("Library/Application Support/Boss/executions");
+            let durable = crate::transcript_store::provision_durable_link_in(
+                &durable_home.join("sessions"),
+                &store,
+                "codex",
+                "dotfiles-run",
+            )
+            .unwrap();
+            assert!(durable.is_dir());
+
+            // A nested checkout strictly below `$HOME` is still rejected.
+            let nested_repo = host.join("work/mono");
+            fs::create_dir_all(&nested_repo).unwrap();
+            fs::write(nested_repo.join("MODULE.bazel"), "").unwrap();
+            let mut bad_tools = tools.clone();
+            bad_tools.caches.bazel_output_root = nested_repo.join(".boss/cache");
+            let error = bad_tools.provision_into(&tmp.path().join("other-home")).unwrap_err();
+            assert!(error.to_string().contains("inside repository checkout"), "{error}");
+        }
+
+        // Relative XDG_CACHE_HOME / BAZELISK_HOME overrides remain tolerated.
+        let clear: Vec<&'static str> = host_clear()
+            .into_iter()
+            .filter(|key| *key != "XDG_CACHE_HOME" && *key != "BAZELISK_HOME")
+            .collect();
+        let _guard = EnvGuard::set_and_clear(
+            &[
+                ("HOME", &host),
+                ("XDG_CACHE_HOME", Path::new("relative-xdg-cache")),
+                ("BAZELISK_HOME", Path::new("relative-bazelisk-home")),
+            ],
+            &clear,
+        );
+        let tools = HostToolPaths::resolve().unwrap();
+        assert_eq!(tools.caches.xdg_cache_home, Path::new("relative-xdg-cache"));
+        assert_eq!(tools.caches.bazelisk_home, Path::new("relative-bazelisk-home"));
+        tools.provision_into(&tmp.path().join("relative-home")).unwrap();
     }
 
     #[test]

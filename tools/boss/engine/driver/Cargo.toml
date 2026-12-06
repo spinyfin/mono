@@ -28,10 +28,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "fs", "io-util"] }
 tracing = { workspace = true }
+tempfile = { workspace = true }
 
 [dev-dependencies]
 boss-engine-test-process = { path = "../test-process" }
 boss-pr-review = { path = "../pr-review" }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 toml = { workspace = true }
