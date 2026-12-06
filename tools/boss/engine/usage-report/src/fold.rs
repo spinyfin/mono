@@ -92,6 +92,7 @@ pub struct RunFold {
     cache_creation: i64,
     cache_read: i64,
     agent_active_ms: i64,
+    runs_with_active_time: u32,
     unknown_classes: BTreeSet<&'static str>,
     unavailable: BTreeSet<String>,
     priced_runs: u32,
@@ -104,6 +105,10 @@ pub struct RunFold {
 impl RunFold {
     pub fn add(&mut self, run: &RunSample<'_>) {
         self.total += 1;
+        if let Some(duration) = run.agent_active_ms {
+            self.agent_active_ms = self.agent_active_ms.saturating_add(duration);
+            self.runs_with_active_time += 1;
+        }
         if let Some(reason) = run.usage_unavailable {
             self.unavailable.insert(reason.to_owned());
         }
@@ -133,7 +138,6 @@ impl RunFold {
                 }
             }
         }
-        self.agent_active_ms += run.agent_active_ms.unwrap_or(0);
         match run.usd {
             UsdOutcome::NotRequested => {}
             UsdOutcome::Estimate {
@@ -158,7 +162,8 @@ impl RunFold {
 
     pub fn finish(&self) -> CostMeasurement {
         CostMeasurement::builder()
-            .agent_active_ms(self.agent_active_ms)
+            .maybe_agent_active_ms((self.runs_with_active_time > 0).then_some(self.agent_active_ms))
+            .runs_with_active_time(self.runs_with_active_time)
             .maybe_cache_creation_tokens(self.class("cache_creation", self.cache_creation))
             .maybe_cache_read_tokens(self.class("cache_read", self.cache_read))
             .estimated_usd_partial(self.usd_partial)
@@ -407,6 +412,28 @@ mod tests {
             cache_creation: Some(value),
             cache_read: Some(value),
         }
+    }
+
+    #[test]
+    fn active_time_has_its_own_coverage_and_preserves_unknown_and_zero() {
+        let mut fold = RunFold::default();
+        assert_eq!(fold.finish().agent_active_ms, None);
+        let mut run = sample(all(1), UsdOutcome::NotRequested);
+        run.agent_active_ms = None;
+        fold.add(&run);
+        assert_eq!(fold.finish().agent_active_ms, None);
+        assert_eq!(fold.finish().runs_with_active_time, 0);
+        run.agent_active_ms = Some(0);
+        fold.add(&run);
+        assert_eq!(fold.finish().agent_active_ms, Some(0));
+        assert_eq!(fold.finish().runs_with_active_time, 1);
+        run.agent_active_ms = Some(1200);
+        run.tokens = RunTokens::default();
+        fold.add(&run);
+        let result = fold.finish();
+        assert_eq!(result.agent_active_ms, Some(1200));
+        assert_eq!((result.runs_with_active_time, result.runs_total), (2, 3));
+        assert_eq!((result.runs_measured, result.runs_unmeasured), (2, 1));
     }
 
     #[test]

@@ -185,7 +185,8 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
     var usageUnavailable: [String]
     var tokensPartial: Bool
     var containsGross: Bool
-    var agentActiveMs: Int64
+    var agentActiveMs: Int64?
+    var runsWithActiveTime: UInt32?
     var cacheCreationTokens: Int64?
     var cacheReadTokens: Int64?
     var estimatedUsdPartial: Bool
@@ -202,7 +203,8 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
         usageUnavailable: [String],
         tokensPartial: Bool,
         containsGross: Bool = false,
-        agentActiveMs: Int64,
+        agentActiveMs: Int64?,
+        runsWithActiveTime: UInt32? = nil,
         cacheCreationTokens: Int64?,
         cacheReadTokens: Int64?,
         estimatedUsdPartial: Bool,
@@ -219,6 +221,7 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
         self.tokensPartial = tokensPartial
         self.containsGross = containsGross
         self.agentActiveMs = agentActiveMs
+        self.runsWithActiveTime = runsWithActiveTime
         self.cacheCreationTokens = cacheCreationTokens
         self.cacheReadTokens = cacheReadTokens
         self.estimatedUsdPartial = estimatedUsdPartial
@@ -237,7 +240,8 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
         usageUnavailable = try c.decodeIfPresent([String].self, forKey: .usageUnavailable) ?? []
         tokensPartial = try c.decodeIfPresent(Bool.self, forKey: .tokensPartial) ?? false
         containsGross = try c.decodeIfPresent(Bool.self, forKey: .containsGross) ?? false
-        agentActiveMs = try c.decode(Int64.self, forKey: .agentActiveMs)
+        agentActiveMs = try c.decodeIfPresent(Int64.self, forKey: .agentActiveMs)
+        runsWithActiveTime = try c.decodeIfPresent(UInt32.self, forKey: .runsWithActiveTime)
         cacheCreationTokens = try c.decodeIfPresent(Int64.self, forKey: .cacheCreationTokens)
         cacheReadTokens = try c.decodeIfPresent(Int64.self, forKey: .cacheReadTokens)
         estimatedUsdPartial = try c.decodeIfPresent(Bool.self, forKey: .estimatedUsdPartial) ?? false
@@ -254,7 +258,8 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
     static let empty = CostMeasurement(
         usageUnavailable: [],
         tokensPartial: false,
-        agentActiveMs: 0,
+        agentActiveMs: nil,
+        runsWithActiveTime: 0,
         cacheCreationTokens: nil,
         cacheReadTokens: nil,
         estimatedUsdPartial: false,

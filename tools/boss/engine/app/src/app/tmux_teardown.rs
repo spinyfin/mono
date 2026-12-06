@@ -21,6 +21,7 @@ use boss_tmux::{KillSessionError, KillSessionOutcome, Tmux};
 use super::*;
 use boss_work_db::TmuxIdentity;
 
+mod active_time;
 mod grok;
 #[cfg(test)]
 pub(crate) use boss_engine_driver::grok::GROK_TEARDOWN_USAGE_UNAVAILABLE_REASON;
@@ -229,6 +230,7 @@ impl ServerState {
                 let pending_usage_persist = self
                     .capture_grok_cost_if_present(execution_id, &identity.session_name)
                     .await;
+                self.capture_turn_time_before_reap(execution_id, None).await;
                 let outcome = match reap_worker_process_tree(tmux, &identity.spawn_token).await {
                     Ok(_) => self.finish_tmux_reap(execution_id, identity),
                     Err(err) => {
@@ -290,6 +292,11 @@ impl ServerState {
             &observation,
         );
 
+        self.capture_turn_time_before_reap(
+            execution_id,
+            (observation.pane_dead != Some(true)).then_some((tmux, identity.session_name.as_str())),
+        )
+        .await;
         let pending_usage_persist = if observation.pane_dead == Some(true) {
             self.capture_grok_cost_if_present(execution_id, &identity.session_name)
                 .await

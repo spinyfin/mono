@@ -3,6 +3,42 @@ import XCTest
 
 final class TokenUsageTreeBuilderTests: XCTestCase {
 
+    func testActiveCoverageReachesGroupsTasksExecutionsAndRunInspector() throws {
+        var task = sampleChainRoot()
+        task.direct.agentActiveMs = 1000
+        task.direct.runsWithActiveTime = 1
+        task.direct.runsTotal = 2
+        task.executions[0].measurement = task.direct
+        task.executions[0].runs[0].agentActiveMs = nil
+        var group = sampleGroup(dimension: .driver, value: "codex", label: "Codex", tasks: [task])
+        group.measurement = task.direct
+        let roots = TokenUsageTree.build(sampleReport(tasks: [], groups: [group]))
+        for kind in [TokenUsageTableNode.Kind.group, .task, .execution] {
+            let node = try XCTUnwrap(TokenUsageTree.firstNode(in: roots, where: { $0.kind == kind }))
+            XCTAssertEqual(node.activeTimeDisplay, "1s (1/2 runs)")
+        }
+        let run = try XCTUnwrap(TokenUsageTree.firstNode(in: roots, where: { $0.kind == .run }))
+        XCTAssertEqual(run.activeTimeDisplay, "— (0/1 runs)")
+    }
+
+    func testActiveCoverageDecodesUnknownWithoutInventingLegacyCoverage() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        var wire = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(CostMeasurement.empty)) as? [String: Any])
+        wire["agent_active_ms"] = NSNull()
+        wire["runs_with_active_time"] = 0
+        let unknown = try decoder.decode(CostMeasurement.self, from: JSONSerialization.data(withJSONObject: wire))
+        XCTAssertNil(unknown.agentActiveMs)
+        XCTAssertEqual(unknown.runsWithActiveTime, 0)
+        wire.removeValue(forKey: "runs_with_active_time")
+        wire["agent_active_ms"] = 1000
+        let legacy = try decoder.decode(CostMeasurement.self, from: JSONSerialization.data(withJSONObject: wire))
+        XCTAssertEqual(legacy.agentActiveMs, 1000)
+        XCTAssertNil(legacy.runsWithActiveTime)
+    }
+
     func testToolCallMeasurementsDecodeAndReachEveryTreeLevel() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase

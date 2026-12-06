@@ -5,6 +5,11 @@ import Foundation
 /// numeric work here is grouping separators, USD rounding, and
 /// converting `agent_active_ms` into hours and minutes.
 enum TokenUsageFormatter {
+    static func activeTime(ms: Int64?, measuredRuns: UInt32?, totalRuns: UInt32) -> String {
+        let coverage = measuredRuns.map { "\($0)/\(totalRuns) runs" } ?? "coverage unknown"
+        return "\(duration(ms: ms)) (\(coverage))"
+    }
+
     struct Figure: Equatable, Sendable {
         var text: String
         var annotation: String?

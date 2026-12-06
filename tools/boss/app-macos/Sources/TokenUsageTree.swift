@@ -78,6 +78,14 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     var toolCalls: ToolCallStats? = nil
     var runToolCalls: RunToolCalls? = nil
 
+    var activeTimeDisplay: String {
+        TokenUsageFormatter.activeTime(
+            ms: agentActiveMs,
+            measuredRuns: kind == .run ? (agentActiveMs == nil ? 0 : 1) : measurement?.runsWithActiveTime,
+            totalRuns: runsTotal
+        )
+    }
+
     var sortName: String { name }
     var sortDriver: String { driver }
     var sortModel: String { model }
@@ -332,7 +340,7 @@ enum TokenUsageTree {
             cacheReadTokens: task.direct.cacheReadTokens,
             totalTokens: task.direct.runsMeasured == 0 ? nil : task.direct.totalTokens,
             tokensPartial: task.direct.tokensPartial,
-            agentActiveMs: task.direct.runsMeasured == 0 ? nil : task.direct.agentActiveMs,
+            agentActiveMs: task.direct.agentActiveMs,
             estimatedUsd: task.direct.estimatedUsd,
             estimatedUsdPartial: task.direct.estimatedUsdPartial,
             unpriceableCause: aggregateUnpriceableCause(of: executionNodes),
@@ -435,7 +443,7 @@ enum TokenUsageTree {
             cacheReadTokens: execution.measurement.cacheReadTokens,
             totalTokens: execution.measurement.runsMeasured == 0 ? nil : execution.measurement.totalTokens,
             tokensPartial: execution.measurement.tokensPartial,
-            agentActiveMs: execution.measurement.runsMeasured == 0 ? nil : execution.measurement.agentActiveMs,
+            agentActiveMs: execution.measurement.agentActiveMs,
             estimatedUsd: execution.measurement.estimatedUsd,
             estimatedUsdPartial: execution.measurement.estimatedUsdPartial,
             unpriceableCause: aggregateUnpriceableCause(of: children),
@@ -599,7 +607,7 @@ enum TokenUsageTree {
             cacheReadTokens: effective.cacheReadTokens,
             totalTokens: effective.runsMeasured == 0 ? nil : effective.totalTokens,
             tokensPartial: effective.tokensPartial,
-            agentActiveMs: effective.runsMeasured == 0 ? nil : effective.agentActiveMs,
+            agentActiveMs: effective.agentActiveMs,
             estimatedUsd: effective.estimatedUsd,
             estimatedUsdPartial: effective.estimatedUsdPartial,
             unpriceableCause: aggregateUnpriceableCause(of: children),
@@ -819,7 +827,7 @@ enum TokenUsageTree {
             cacheReadTokens: measurement.cacheReadTokens,
             totalTokens: measurement.runsMeasured == 0 ? nil : measurement.totalTokens,
             tokensPartial: measurement.tokensPartial,
-            agentActiveMs: measurement.runsMeasured == 0 ? nil : measurement.agentActiveMs,
+            agentActiveMs: measurement.agentActiveMs,
             estimatedUsd: measurement.estimatedUsd,
             estimatedUsdPartial: measurement.estimatedUsdPartial,
             unpriceableCause: aggregateUnpriceableCause(of: childList),

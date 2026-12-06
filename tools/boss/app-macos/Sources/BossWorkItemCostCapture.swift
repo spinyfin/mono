@@ -16,7 +16,7 @@ enum BossWorkItemCostCapture {
             createdAt: "2026-11-01T12:00:00Z", updatedAt: "2026-11-01T12:00:00Z"
         )
         let measurement = CostMeasurement(
-            usageUnavailable: [], tokensPartial: true, containsGross: false, agentActiveMs: 90_000,
+            usageUnavailable: [], tokensPartial: true, containsGross: false, agentActiveMs: 90_000, runsWithActiveTime: 1,
             cacheCreationTokens: nil, cacheReadTokens: 40_000, estimatedUsdPartial: true,
             inputTokens: 10_000, outputTokens: 20_000, runsMeasured: 4, runsTotal: 8,
             runsUnmeasured: 4, runsZero: 0, totalTokens: 70_000, estimatedUsd: 0.42
