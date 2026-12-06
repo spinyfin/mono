@@ -346,3 +346,97 @@ fn sidecar_roundtrip_preserves_adapter_reported_failure_and_respects_run_scope()
         "sidecar scoped to another run must not fail this run"
     );
 }
+
+#[tokio::test]
+async fn non_default_prompt_class_pending_interaction_fails_as_unanswered_deadline() {
+    // Supplemental coverage for prompt classes PermissionRequest cannot answer
+    // (protected-path, organization, administration, changed-input): until live
+    // terminal captures confirm their native shape, any `tool_approval`
+    // `pending_interaction` carrying non-default class metadata falls through
+    // the generic unanswered-approval deadline.
+    for prompt_class in ["protected_path", "organization", "administration", "changed_input"] {
+        let mut watch = ApprovalWatch::default();
+        let pending_ts = "2026-12-03T17:31:14.359Z";
+        let pending_ms = chrono::DateTime::parse_from_rfc3339(pending_ts)
+            .unwrap()
+            .timestamp_millis();
+        let deadline_ms = pending_ms + KIRO_UNANSWERED_APPROVAL_DEADLINE_SECS as i64 * 1000;
+        watch
+            .observe(
+                &json!({
+                    "id": "call",
+                    "timestamp": "2026-12-03T17:31:14.341Z",
+                    "payload": {
+                        "type": "tool_call",
+                        "toolName": "fs_write",
+                        "turnId": "turn-1",
+                        "executionId": "turn-1",
+                        "toolCallId": "call-unanswerable",
+                    }
+                }),
+                Some("turn-1"),
+            )
+            .unwrap();
+        watch
+            .observe(
+                &json!({
+                    "id": "pending",
+                    "timestamp": pending_ts,
+                    "payload": {
+                        "type": "pending_interaction",
+                        "interactionType": "tool_approval",
+                        "promptClass": prompt_class,
+                        "reason": prompt_class,
+                        "executionId": "turn-1",
+                        "toolCallId": "call-unanswerable",
+                    }
+                }),
+                Some("turn-1"),
+            )
+            .unwrap();
+        assert!(
+            watch.check(deadline_ms - 1).is_ok(),
+            "{prompt_class}: must not fail 1ms before deadline"
+        );
+        let err = watch.check(deadline_ms).unwrap_err();
+        let failure = err
+            .downcast_ref::<PermissionRelayFailure>()
+            .unwrap_or_else(|| panic!("{prompt_class}: expected PermissionRelayFailure, got {err:#}"));
+        assert_eq!(failure.cause, PermissionRelayCause::UnansweredDeadline);
+        assert_eq!(failure.tool, "fs_write");
+        assert_eq!(failure.capability, "fs_write");
+        let text = failure.to_string();
+        assert!(text.contains("never answered"), "{prompt_class}: {text}");
+        assert_eq!(classify_kiro_error(&text), WorkerErrorClass::Permanent);
+    }
+
+    let fx = NativeFixture::new("approval-unanswerable-class").await;
+    fx.append(&record("turn_start", "turn-1"));
+    fx.append(&json!({
+        "id": "tool",
+        "timestamp": "2026-12-03T17:31:14.341Z",
+        "payload": {
+            "type": "tool_call",
+            "toolName": "fs_write",
+            "turnId": "turn-1",
+            "executionId": "turn-1",
+            "toolCallId": "call-protected",
+        }
+    }));
+    fx.append(&json!({
+        "id": "pending",
+        "timestamp": "2026-12-03T17:31:14.359Z",
+        "payload": {
+            "type": "pending_interaction",
+            "interactionType": "tool_approval",
+            "promptClass": "protected_path",
+            "executionId": "turn-1",
+            "toolCallId": "call-protected",
+        }
+    }));
+    let err = KiroControl(fx.run.clone()).check_health().unwrap_err();
+    let failure = err.downcast_ref::<PermissionRelayFailure>().unwrap();
+    assert_eq!(failure.cause, PermissionRelayCause::UnansweredDeadline);
+    assert_eq!(failure.tool, "fs_write");
+    assert_eq!(failure.capability, "fs_write");
+}

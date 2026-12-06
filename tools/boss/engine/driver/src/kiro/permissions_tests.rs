@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use boss_engine_codex_hook_trust::sha256_hex_prefixed;
 use boss_engine_structured_output::StructuredOutputKind;
-use boss_protocol::WorkerEvent;
+use boss_protocol::{NormalizeError, WorkerEvent};
 use serde_json::{Value, json};
 
 use super::KiroDriver;
@@ -30,7 +30,9 @@ use super::profile::{
 };
 use super::tests::KiroTestFixture;
 use super::turn_end_recovery::KiroControl;
-use crate::{AgentDriver, BoundaryControl, Capability, PermissionInput, WorkerKind, initial_prompt};
+use crate::{
+    AgentDriver, BoundaryControl, Capability, PermissionInput, ProgressSessionConfig, WorkerKind, initial_prompt,
+};
 
 fn invoke_adapter(control_dir: &Path, stdin_raw: &str, extra_env: &[(&str, &str)]) -> (Option<i32>, String, String) {
     let policy: Value = serde_json::from_slice(&fs::read(policy_path_for_control(control_dir)).unwrap()).unwrap();
@@ -1317,10 +1319,28 @@ mod.report_relay_failure(long_exc, payload, policy)
         !logged.contains("super_secret_token_value"),
         "must not leak token: {logged}"
     );
+    let stateless_err = driver
+        .normalize_progress_event(&forwarded)
+        .expect_err("stateless normalizer must not turn PermissionRelayFailure into a plain Notification");
     assert!(
-        driver.normalize_progress_event(&forwarded).is_ok(),
-        "PermissionRelayFailure must not be rejected as UnknownEvent"
+        matches!(stateless_err, NormalizeError::Malformed(ref msg) if msg.contains("run-bound progress session")),
+        "expected explicit run-bound progress session error, got {stateless_err:?}"
     );
+
+    // Exercise the production KiroProgress hook-ingestion path without the sidecar.
+    fs::remove_file(runtime.control_dir.join(RELAY_FAILURE_FILENAME)).unwrap();
+    let mut progress = driver
+        .progress_session(&ProgressSessionConfig {
+            run_id: Some(run_id.to_owned()),
+            ..ProgressSessionConfig::default()
+        })
+        .expect("KiroDriver must provide a run-bound progress session");
+    let emitted = progress.normalize_progress_events(&forwarded).unwrap();
+    assert!(
+        emitted.is_empty(),
+        "PermissionRelayFailure must not emit Notification or AwaitingInput: {emitted:?}"
+    );
+    let _ = fs::remove_file(runtime.control_dir.join(RELAY_FAILURE_FILENAME));
 
     let error = KiroControl(run_id.to_owned()).check_health().unwrap_err();
     let failure = error.downcast_ref::<PermissionRelayFailure>().unwrap();
@@ -1328,4 +1348,92 @@ mod.report_relay_failure(long_exc, payload, policy)
     assert_eq!(failure.tool, "read_file");
     assert_eq!(failure.capability, "fs_read");
     assert!(failure.to_string().contains("never answered"));
+}
+
+#[tokio::test]
+async fn sanitize_relay_detail_redacts_quoted_and_compound_credentials_and_main_omits_exc_text() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let run_id = "run-relay-redact";
+    let state = driver
+        .provision_workspace(&fx.workspace, "brief", run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+    let adapter = runtime.control_dir.join(PERMISSION_ADAPTER_FILENAME);
+    let policy_path = policy_path_for_control(&runtime.control_dir);
+    let event_log = fx._temp.path().join("relay-redact-events.jsonl");
+    let script = format!(
+        r#"
+import importlib.util, io, json, sys
+spec = importlib.util.spec_from_file_location("adapter", {adapter:?})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cases = [
+    ('{{"token":"super_secret_value"}}', ["super_secret_value"]),
+    ('password="super_secret_value"', ["super_secret_value"]),
+    ("refresh_token=abcdef123 id_token: zzzzzzzz session_cookie=cookie_secret_9", ["abcdef123", "zzzzzzzz", "cookie_secret_9"]),
+    ('invalid_grant {{"refresh_token":"abcdef12345","api_key":"qwertyuiop"}}', ["abcdef12345", "qwertyuiop"]),
+    ('{{"authorization": "Basic dXNlcjpwYXNz"}}', ["dXNlcjpwYXNz"]),
+]
+for raw, secrets in cases:
+    out = mod.sanitize_relay_detail(raw)
+    for secret in secrets:
+        assert secret not in out, (raw, out)
+    assert "[REDACTED]" in out, (raw, out)
+
+kept = '{{"max_tokens": 8192, "input_tokens": 12345}}'
+assert mod.sanitize_relay_detail(kept) == kept, mod.sanitize_relay_detail(kept)
+
+def boom(_payload, _policy):
+    raise RuntimeError('{{"token":"raw_exc_secret_123"}}')
+
+mod.authorize = boom
+sys.stdin = io.StringIO(json.dumps({{
+    "tool_name": "read_file",
+    "toolCallId": "call-redact",
+    "session_id": "sess-redact",
+    "permission": {{"capability": "fs_read"}},
+}}))
+mod.main()
+"#
+    );
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .env("BOSS_KIRO_POLICY", &policy_path)
+        .env("BOSS_RUN_ID", run_id)
+        .env("BOSS_TEST_EVENT_LOG", &event_log)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let decision: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(decision["hookSpecificOutput"]["decision"]["behavior"], "deny");
+
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(runtime.control_dir.join(RELAY_FAILURE_FILENAME)).unwrap()).unwrap();
+    let detail = sidecar["detail"].as_str().unwrap();
+    assert_eq!(detail, "unexpected adapter error (RuntimeError)");
+    assert!(!detail.contains("raw_exc_secret_123"), "{detail}");
+
+    let logged = fs::read_to_string(&event_log).unwrap();
+    assert!(!logged.contains("raw_exc_secret_123"), "{logged}");
+    let forwarded: Value = serde_json::from_str(logged.lines().next().unwrap()).unwrap();
+    assert_eq!(forwarded["detail"], "unexpected adapter error (RuntimeError)");
 }

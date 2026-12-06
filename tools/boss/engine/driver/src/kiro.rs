@@ -697,16 +697,9 @@ impl AgentDriver for KiroDriver {
 
 fn normalize_kiro_progress_event(raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
     if approval_watch::adapter_reported_failure(raw) {
-        let failure = approval_watch::failure_from_hook(raw);
-        let session_id = raw["session_id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .unwrap_or("unknown")
-            .to_owned();
-        return Ok(WorkerEvent::Notification {
-            session_id,
-            message: failure.to_string(),
-        });
+        return Err(NormalizeError::Malformed(
+            "Kiro PermissionRelayFailure requires the run-bound progress session".into(),
+        ));
     }
     let Some(obj) = raw.as_object() else {
         return boss_protocol::normalize_hook_event(raw);

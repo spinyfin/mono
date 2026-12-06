@@ -92,8 +92,24 @@ def _nonempty_str(*candidates):
 RELAY_DETAIL_MAX_LEN = 240
 _RELAY_SECRET_PATTERNS = (
     (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+"), r"\1 [REDACTED]"),
-    (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pou]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16})\b"), "[REDACTED]"),
-    (re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)(\s*[:=]\s*)([^\s,;\"']+)"), r"\1\2[REDACTED]"),
+    (
+        re.compile(
+            r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|A[KS]IA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,})\b"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"""(?i)\b([a-z0-9_-]*(?:password|passwd|pwd|secret|token|api[_-]?key|cookie))(["']?\s*[:=]\s*)(["']?)([^\s,;"'}\]]+)(["']?)"""
+        ),
+        r"\1\2\3[REDACTED]\5",
+    ),
+    (
+        re.compile(
+            r"""(?i)\b(authorization)(["']?\s*[:=]\s*)(["']?)([^"'\r\n,;{}]+)(["']?)"""
+        ),
+        r"\1\2\3[REDACTED]\5",
+    ),
 )
 
 
@@ -1085,7 +1101,7 @@ def main():
     except SystemExit:
         raise
     except Exception as exc:
-        report_relay_failure("unexpected adapter error: %s" % (exc,), payload, policy)
+        report_relay_failure("unexpected adapter error (%s)" % (type(exc).__name__,), payload, policy)
 
 
 def authorize(payload, policy):
@@ -1122,4 +1138,4 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception as exc:
-        report_relay_failure("unexpected adapter error: %s" % (exc,))
+        report_relay_failure("unexpected adapter error (%s)" % (type(exc).__name__,))
