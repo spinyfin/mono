@@ -349,7 +349,9 @@ fn fill_resolved_drivers_with_cache<'a>(
     let pending: Vec<(&'a str, &'a mut RecordedDriver)> = items
         .into_iter()
         .filter(|(execution_id, driver)| {
-            driver.slug().is_none() && !execution_id.starts_with(coordinator_usage::COORDINATOR_EXECUTION_ID_PREFIX)
+            driver.slug().is_none()
+                && !execution_id.starts_with(coordinator_usage::COORDINATOR_EXECUTION_ID_PREFIX)
+                && !execution_id.starts_with(boss_protocol::BG_COORDINATOR_EXECUTION_ID_PREFIX)
         })
         .collect();
     if pending.is_empty() {
@@ -728,7 +730,7 @@ impl WorkDb {
 
             let mut work_item_ids: Vec<&str> = runs
                 .iter()
-                .filter(|run| run.execution_kind != boss_protocol::COORDINATOR_USAGE_KIND)
+                .filter(|run| !boss_protocol::is_coordinator_usage_kind(&run.execution_kind))
                 .map(UsageRunRecord::task_key)
                 .collect();
             work_item_ids.sort_unstable();

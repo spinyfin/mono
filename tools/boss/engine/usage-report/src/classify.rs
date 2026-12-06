@@ -8,8 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_protocol::{
-    COORDINATOR_USAGE_KIND, DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DriverSource,
-    ExecutionKind, InputConvention, RunCoverage, RunToolCalls, SpendClass, TokenClasses, UsageCaveat, UsageDimension,
+    DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DriverSource, ExecutionKind,
+    InputConvention, RunCoverage, RunToolCalls, SpendClass, TokenClasses, UsageCaveat, UsageDimension,
+    coordinator_usage_kind_label, is_coordinator_usage_kind,
 };
 
 use crate::end_reason::{EndReason, EndReasonInput, classify_end_reason};
@@ -184,7 +185,7 @@ impl RunFacts<'_> {
         // and compactions are reduced per session and day by
         // `coordinator_context`, and must not enter the per-run medians and
         // compacted-run counts that describe worker runs.
-        let coordinator = self.rec.execution_kind == boss_protocol::COORDINATOR_USAGE_KIND;
+        let coordinator = is_coordinator_usage_kind(&self.rec.execution_kind);
         RunCalls {
             rounds: self.rec.rounds,
             known_tokens,
@@ -338,7 +339,7 @@ pub(crate) fn price_if_requested(facts: &mut RunFacts<'_>, ctx: &ClassifyContext
 /// [`ExecutionKind`], so a new kind fails to compile here until someone
 /// decides which class it belongs to.
 pub fn spend_class(kind: &str) -> SpendClass {
-    if kind == COORDINATOR_USAGE_KIND {
+    if is_coordinator_usage_kind(kind) {
         return SpendClass::Overhead;
     }
     let Ok(kind) = kind.parse::<ExecutionKind>() else {
@@ -426,7 +427,7 @@ pub fn run_coverage(rec: &UsageRunRecord) -> RunCoverage {
 /// NULL and `usage_unavailable` NULL; the slice exists so the event is not
 /// dropped. It is not a token-measurement unit.
 pub(crate) fn is_event_only_coordinator_slice(rec: &UsageRunRecord) -> bool {
-    rec.execution_kind == COORDINATOR_USAGE_KIND
+    is_coordinator_usage_kind(&rec.execution_kind)
         && rec.rounds.is_none()
         && rec.input_tokens.is_none()
         && rec.output_tokens.is_none()
@@ -577,7 +578,7 @@ pub(crate) fn visit_run_caveats(
     if input.driver.is_none() {
         visit(caveat::DRIVER_NOT_RECORDED, &|| None);
     }
-    if measured && input.driver == Some(DRIVER_SLUG_CLAUDE) && input.execution_kind != COORDINATOR_USAGE_KIND {
+    if measured && input.driver == Some(DRIVER_SLUG_CLAUDE) && !is_coordinator_usage_kind(input.execution_kind) {
         visit(caveat::SUBAGENTS_EXCLUDED, &|| None);
     }
     if input.run_model == Some(SYNTHETIC_MODEL) {
@@ -751,7 +752,7 @@ pub(crate) fn dimension_value_of<'a>(src: &DimensionSource<'a>, dimension: Usage
             .task
             .map_or_else(|| none("(no task)"), |task| same(task.kind.as_str())),
         UsageDimension::ExecutionKind => match src.execution_kind.filter(|kind| !kind.is_empty()) {
-            Some(kind) if kind == COORDINATOR_USAGE_KIND => (COORDINATOR_USAGE_KIND, "Coordinator"),
+            Some(kind) if is_coordinator_usage_kind(kind) => (kind, coordinator_usage_kind_label(kind)),
             Some(kind) => same(kind),
             None => none("(none)"),
         },

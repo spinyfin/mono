@@ -39,10 +39,12 @@ use crate::run_cost::{
     enumerate_subagent_transcripts, merge_claude_chunk,
 };
 use crate::transcript_tail::TranscriptTail;
+use crate::work::bg_coordinator::BgResolvedGatekeeperEvent;
 use crate::work::{
     COORDINATOR_UNREADABLE_SPAWN_PREFIX, CoordinatorSessionSnapshot, CoordinatorTmuxRecord, CoordinatorUsageSlice,
     WorkDb,
 };
+use boss_protocol::{BG_COORDINATOR_USAGE_KIND, COORDINATOR_USAGE_KIND};
 
 /// Source identifier persisted on slices captured from Claude Code transcripts.
 pub const CLAUDE_TRANSCRIPT_SOURCE: &str = "claude_transcript";
@@ -54,8 +56,10 @@ const HOUR_SECS: i64 = 3_600;
 #[builder(on(String, into))]
 pub struct CoordinatorUsageContext {
     /// Coordinator session working directory (`boss-session` in production, or
-    /// the fixture-scoped session directory in an isolated engine).
-    pub working_directory: PathBuf,
+    /// the fixture-scoped session directory in an isolated engine). `None` when
+    /// the interactive directory could not be resolved; the background lane
+    /// still runs independently.
+    pub working_directory: Option<PathBuf>,
     /// Optional explicit Claude config directory (`~/.claude` / `CLAUDE_CONFIG_DIR`).
     /// When `None`, resolved from `CLAUDE_CONFIG_DIR` then `$HOME/.claude`.
     pub claude_config_dir: Option<PathBuf>,
@@ -64,6 +68,23 @@ pub struct CoordinatorUsageContext {
     /// launch-time `experiment_arms`; a transcript with no matching launch
     /// stays unrecorded.
     pub live_record: Option<CoordinatorTmuxRecord>,
+    /// Background coordinator working directory (`<state_root>/bg-coordinator`).
+    /// When set, the same transcript pass also captures that directory as
+    /// `"bg_coordinator"`.
+    pub bg_working_directory: Option<PathBuf>,
+    /// Durable background coordinator record, mapped into the same live-session
+    /// shape the interactive capture uses.
+    pub bg_live_record: Option<CoordinatorTmuxRecord>,
+    /// Durable gatekeeper resolutions keyed by `coordinator_spawn_token`.
+    /// Populated by [`CoordinatorUsageRecorder`] from `WorkDb` when `None`.
+    /// Remains `None` if unavailable so background resolved counts stay unknown
+    /// rather than reporting zero.
+    pub bg_resolved_events: Option<HashMap<String, Vec<BgResolvedGatekeeperEvent>>>,
+    /// Previously stored `session_id -> spawn_token` mappings for background
+    /// coordinator sessions, so completed sessions keep joining their durable
+    /// gatekeeper outcomes across rotations and restarts.
+    #[builder(default)]
+    pub bg_session_spawn_tokens: HashMap<String, String>,
     /// Current wall-clock time (epoch seconds).
     pub now_epoch_s: i64,
 }
@@ -97,6 +118,47 @@ pub struct CoordinatorUsageCollection {
     /// directory listing succeeded. `None` when the source does not list a
     /// directory or the listing failed, so stale-fact pruning is skipped.
     pub listed_session_ids: Option<Vec<String>>,
+    /// Per-kind listing and active sets. Empty means a single interactive
+    /// coordinator lane built from the top-level fields (custom sources).
+    pub lanes: Vec<CoordinatorUsageLane>,
+}
+
+/// One captured coordinator directory: interactive or background.
+#[derive(Debug, Clone)]
+pub struct CoordinatorUsageLane {
+    pub kind: String,
+    pub active_session_ids: Vec<String>,
+    pub covered_spawn_tokens: Vec<String>,
+    pub listed_session_ids: Option<Vec<String>>,
+}
+
+fn recorder_lanes(collection: &CoordinatorUsageCollection) -> Vec<CoordinatorUsageLane> {
+    if collection.lanes.is_empty() {
+        vec![CoordinatorUsageLane {
+            kind: COORDINATOR_USAGE_KIND.to_owned(),
+            active_session_ids: collection.active_session_ids.clone(),
+            covered_spawn_tokens: collection.covered_spawn_tokens.clone(),
+            listed_session_ids: collection.listed_session_ids.clone(),
+        }]
+    } else {
+        collection.lanes.clone()
+    }
+}
+
+struct PreparedLane {
+    kind: String,
+    active_sorted: Vec<String>,
+    listed_sorted: Option<Vec<String>>,
+    covered_spawn_tokens: Vec<String>,
+}
+
+#[derive(Clone)]
+struct LaneAction {
+    kind: String,
+    active_sorted: Vec<String>,
+    listed_sorted: Option<Vec<String>>,
+    mark_inactive: bool,
+    prune: bool,
 }
 
 /// Small source interface for coordinator token usage.
@@ -119,9 +181,9 @@ pub trait CoordinatorUsageSource: Send + Sync {
 
 #[derive(Default)]
 struct RecorderBookkeeping {
-    last_active_sessions: Option<Vec<String>>,
+    last_active_sessions: HashMap<String, Vec<String>>,
     cleared_spawn_tokens: HashSet<String>,
-    last_pruned_listed_sessions: Option<Vec<String>>,
+    last_pruned_listed_sessions: HashMap<String, Option<Vec<String>>>,
 }
 
 /// Coordinates polling a [`CoordinatorUsageSource`] (or accepting pushed
@@ -160,18 +222,83 @@ impl CoordinatorUsageRecorder {
     }
 
     async fn sync_locked(&self, work_db: &WorkDb, context: &CoordinatorUsageContext) -> Result<usize> {
-        let collection = self.source.collect(context).await;
+        let enriched;
+        let effective_context = if context.bg_working_directory.is_some() && context.bg_resolved_events.is_none() {
+            let db = work_db.clone();
+            let live_token = context.bg_live_record.as_ref().map(|r| r.spawn_token.clone());
+            let caller_tokens = context.bg_session_spawn_tokens.clone();
+            let loaded = crate::work::db_diagnostics::spawn_blocking(move || -> Result<_> {
+                let mut session_tokens = db.bg_coordinator_session_spawn_tokens()?;
+                for (session_id, token) in caller_tokens {
+                    session_tokens.entry(session_id).or_insert(token);
+                }
+                let mut tokens: Vec<String> = session_tokens.values().cloned().collect();
+                if let Some(token) = live_token
+                    && !token.is_empty()
+                {
+                    tokens.push(token);
+                }
+                tokens.sort();
+                tokens.dedup();
+                let events = db.bg_coordinator_resolved_events_for_tokens(&tokens)?;
+                let mut by_token: HashMap<String, Vec<BgResolvedGatekeeperEvent>> = HashMap::new();
+                for event in events {
+                    by_token.entry(event.spawn_token.clone()).or_default().push(event);
+                }
+                Ok((session_tokens, by_token))
+            })
+            .await;
+            match loaded {
+                Ok(Ok((session_tokens, by_token))) => {
+                    let mut ctx = context.clone();
+                    ctx.bg_session_spawn_tokens = session_tokens;
+                    ctx.bg_resolved_events = Some(by_token);
+                    enriched = ctx;
+                    &enriched
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "failed to load background coordinator resolved gatekeeper events; leaving counts unknown"
+                    );
+                    context
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "background coordinator gatekeeper resolution lookup task failed; leaving counts unknown"
+                    );
+                    context
+                }
+            }
+        } else {
+            context
+        };
 
-        let mut active_sorted = collection.active_session_ids.clone();
-        active_sorted.sort();
-        active_sorted.dedup();
-        let listed_sorted = collection.listed_session_ids.clone().map(|mut ids| {
-            ids.sort();
-            ids.dedup();
-            ids
-        });
+        let collection = self.source.collect(effective_context).await;
+        let lanes = recorder_lanes(&collection);
 
-        let (tokens_to_clear, run_mark_inactive, run_prune) = {
+        let prepared: Vec<PreparedLane> = lanes
+            .into_iter()
+            .map(|lane| {
+                let mut active_sorted = lane.active_session_ids;
+                active_sorted.sort();
+                active_sorted.dedup();
+                let listed_sorted = lane.listed_session_ids.map(|mut ids| {
+                    ids.sort();
+                    ids.dedup();
+                    ids
+                });
+                PreparedLane {
+                    kind: lane.kind,
+                    active_sorted,
+                    listed_sorted,
+                    covered_spawn_tokens: lane.covered_spawn_tokens,
+                }
+            })
+            .collect();
+
+        let (tokens_to_clear, lane_actions) = {
             let mut guard = self.bookkeeping.lock().expect("recorder bookkeeping poisoned");
             // A transient listing failure can recreate a previously cleared
             // placeholder; allow the next covered pass to clear it again.
@@ -180,22 +307,35 @@ impl CoordinatorUsageRecorder {
                     guard.cleared_spawn_tokens.remove(token);
                 }
             }
-            let tokens: Vec<String> = collection
-                .covered_spawn_tokens
+            let mut tokens = Vec::new();
+            for lane in &prepared {
+                tokens.extend(
+                    lane.covered_spawn_tokens
+                        .iter()
+                        .filter(|t| !guard.cleared_spawn_tokens.contains(*t))
+                        .cloned(),
+                );
+            }
+            tokens.sort();
+            tokens.dedup();
+            let actions: Vec<LaneAction> = prepared
                 .iter()
-                .filter(|t| !guard.cleared_spawn_tokens.contains(*t))
-                .cloned()
+                .map(|lane| LaneAction {
+                    kind: lane.kind.clone(),
+                    active_sorted: lane.active_sorted.clone(),
+                    listed_sorted: lane.listed_sorted.clone(),
+                    mark_inactive: guard.last_active_sessions.get(&lane.kind) != Some(&lane.active_sorted),
+                    prune: lane.listed_sorted.is_some()
+                        && guard.last_pruned_listed_sessions.get(&lane.kind) != Some(&lane.listed_sorted),
+                })
                 .collect();
-            let mark_inactive = guard.last_active_sessions.as_ref() != Some(&active_sorted);
-            let prune = listed_sorted.is_some() && guard.last_pruned_listed_sessions != listed_sorted;
-            (tokens, mark_inactive, prune)
+            (tokens, actions)
         };
 
         let db = work_db.clone();
         let snapshots = collection.snapshots;
-        let active_for_db = active_sorted.clone();
-        let listed_for_db = listed_sorted.clone();
         let tokens_for_db = tokens_to_clear.clone();
+        let actions_for_db = lane_actions.clone();
         let outcome = crate::work::db_diagnostics::spawn_blocking(move || {
             let mut slices_written = 0usize;
             let mut persisted = Vec::with_capacity(snapshots.len());
@@ -226,16 +366,20 @@ impl CoordinatorUsageRecorder {
                     return (persisted, Err(error));
                 }
             }
-            if run_mark_inactive {
-                let active_refs: Vec<&str> = active_for_db.iter().map(String::as_str).collect();
-                if let Err(error) = db.mark_inactive_coordinator_sessions_completed(&active_refs) {
-                    return (persisted, Err(error));
+            for action in &actions_for_db {
+                if action.mark_inactive {
+                    let active_refs: Vec<&str> = action.active_sorted.iter().map(String::as_str).collect();
+                    if let Err(error) = db.mark_inactive_coordinator_sessions_completed(&action.kind, &active_refs) {
+                        return (persisted, Err(error));
+                    }
                 }
-            }
-            if run_prune && let Some(listed) = listed_for_db.as_ref() {
-                let listed_refs: Vec<&str> = listed.iter().map(String::as_str).collect();
-                if let Err(error) = db.prune_stale_coordinator_usage_facts(&listed_refs) {
-                    return (persisted, Err(error));
+                if action.prune
+                    && let Some(listed) = action.listed_sorted.as_ref()
+                {
+                    let listed_refs: Vec<&str> = listed.iter().map(String::as_str).collect();
+                    if let Err(error) = db.prune_stale_coordinator_usage_facts(&action.kind, &listed_refs) {
+                        return (persisted, Err(error));
+                    }
                 }
             }
             (persisted, Ok(slices_written))
@@ -250,11 +394,17 @@ impl CoordinatorUsageRecorder {
             for token in tokens_to_clear {
                 guard.cleared_spawn_tokens.insert(token);
             }
-            if run_mark_inactive {
-                guard.last_active_sessions = Some(active_sorted);
-            }
-            if run_prune {
-                guard.last_pruned_listed_sessions = listed_sorted;
+            for action in lane_actions {
+                if action.mark_inactive {
+                    guard
+                        .last_active_sessions
+                        .insert(action.kind.clone(), action.active_sorted);
+                }
+                if action.prune {
+                    guard
+                        .last_pruned_listed_sessions
+                        .insert(action.kind, action.listed_sorted);
+                }
             }
         }
         if let Ok(mut last) = self.last_sync.lock() {
@@ -297,13 +447,16 @@ impl CoordinatorUsageRecorder {
 
 /// What a session's last emitted snapshot was built from. A session is
 /// re-emitted whenever any part changes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 struct EmitKey {
     progress: u64,
     status: String,
     spawn_token: Option<String>,
     launched_model: Option<String>,
     gap: Option<String>,
+    inbound_turns_measured: bool,
+    resolved_gatekeeper_ids: Vec<String>,
 }
 
 /// One transcript file read incrementally into a session accumulator.
@@ -350,6 +503,7 @@ struct SessionCapture {
     dirty: DirtyFacts,
     progress: u64,
     acknowledged: Option<EmitKey>,
+    count_transcript_inbound: bool,
 }
 
 /// Outcome of polling one session.
@@ -361,7 +515,7 @@ enum PollOutcome {
 }
 
 impl SessionCapture {
-    fn new(parent_path: &Path) -> Self {
+    fn new(parent_path: &Path, count_transcript_inbound: bool) -> Self {
         Self {
             parent: TrackedTail::new(parent_path, false),
             subagents: BTreeMap::new(),
@@ -369,6 +523,7 @@ impl SessionCapture {
             dirty: DirtyFacts::default(),
             progress: 0,
             acknowledged: None,
+            count_transcript_inbound,
         }
     }
 
@@ -390,7 +545,15 @@ impl SessionCapture {
         for path in paths {
             if let Some(tracked) = self.subagents.get_mut(&path)
                 && matches!(
-                    poll_tracked(tracked, &mut self.acc, &mut self.dirty, &mut self.progress, fallback_ts).await,
+                    poll_tracked(
+                        tracked,
+                        &mut self.acc,
+                        &mut self.dirty,
+                        &mut self.progress,
+                        fallback_ts,
+                        self.count_transcript_inbound,
+                    )
+                    .await,
                     PollOutcome::Rebuild
                 )
             {
@@ -403,6 +566,7 @@ impl SessionCapture {
             &mut self.dirty,
             &mut self.progress,
             fallback_ts,
+            self.count_transcript_inbound,
         )
         .await
     }
@@ -460,6 +624,7 @@ async fn poll_tracked(
     dirty: &mut DirtyFacts,
     progress: &mut u64,
     fallback_ts: i64,
+    count_transcript_inbound: bool,
 ) -> PollOutcome {
     if !tracked.path.exists() {
         tracked.read_error = Some("previously observed transcript is missing".into());
@@ -478,7 +643,14 @@ async fn poll_tracked(
             *progress += poll.skipped_lines as u64;
             let file_key = tracked.path.to_string_lossy().into_owned();
             for value in &poll.values {
-                if let Some(fact) = acc.ingest_value(&file_key, tracked.next_value_index, value, fallback_ts, tracked) {
+                if let Some(fact) = acc.ingest_value(
+                    &file_key,
+                    tracked.next_value_index,
+                    value,
+                    fallback_ts,
+                    tracked,
+                    count_transcript_inbound,
+                ) {
                     dirty.insert(fact);
                     *progress += 1;
                 }
@@ -497,7 +669,7 @@ struct SourceState {
     sessions: HashMap<String, SessionCapture>,
     /// Keys of the snapshots handed out by the latest `collect`, moved to the
     /// session's `acknowledged` key once the write commits.
-    pending: HashMap<String, EmitKey>,
+    pending: HashMap<String, (String, EmitKey)>,
 }
 
 /// Reads coordinator session usage from Claude Code's project transcript
@@ -523,8 +695,8 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
     async fn acknowledge(&self, persisted_session_ids: &[String]) {
         let mut state = self.state.lock().await;
         for session_id in persisted_session_ids {
-            if let Some(key) = state.pending.remove(session_id)
-                && let Some(capture) = state.sessions.get_mut(session_id)
+            if let Some((kind, key)) = state.pending.remove(session_id)
+                && let Some(capture) = state.sessions.get_mut(&session_capture_key(&kind, session_id))
             {
                 capture.acknowledged = Some(key);
                 capture.dirty.clear();
@@ -534,8 +706,58 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
     }
 
     async fn collect(&self, context: &CoordinatorUsageContext) -> CoordinatorUsageCollection {
+        {
+            let mut state = self.state.lock().await;
+            state.pending.clear();
+        }
         let mut collection = CoordinatorUsageCollection::default();
-        let live_record = context.live_record.as_ref();
+        let mut lanes = Vec::new();
+        if let Some(working_dir) = &context.working_directory {
+            let interactive = self
+                .collect_lane(
+                    COORDINATOR_USAGE_KIND,
+                    working_dir,
+                    context.live_record.as_ref(),
+                    context,
+                )
+                .await;
+            lanes.push(lane_from(&interactive, COORDINATOR_USAGE_KIND));
+            collection.listed_session_ids = interactive.listed_session_ids;
+            collection.snapshots.extend(interactive.snapshots);
+            collection.active_session_ids.extend(interactive.active_session_ids);
+            collection.covered_spawn_tokens.extend(interactive.covered_spawn_tokens);
+        }
+        if let Some(bg_dir) = &context.bg_working_directory {
+            let bg = self
+                .collect_lane(
+                    BG_COORDINATOR_USAGE_KIND,
+                    bg_dir,
+                    context.bg_live_record.as_ref(),
+                    context,
+                )
+                .await;
+            lanes.push(lane_from(&bg, BG_COORDINATOR_USAGE_KIND));
+            collection.snapshots.extend(bg.snapshots);
+            collection.active_session_ids.extend(bg.active_session_ids);
+            collection.covered_spawn_tokens.extend(bg.covered_spawn_tokens);
+            // Keep top-level `listed_session_ids` as the interactive listing only;
+            // the recorder prunes from `lanes` so a failed listing cannot complete
+            // or delete the other kind.
+        }
+        collection.lanes = lanes;
+        collection
+    }
+}
+
+impl ClaudeTranscriptCoordinatorUsageSource {
+    async fn collect_lane(
+        &self,
+        kind: &str,
+        working_directory: &Path,
+        live_record: Option<&CoordinatorTmuxRecord>,
+        context: &CoordinatorUsageContext,
+    ) -> CoordinatorUsageCollection {
+        let mut collection = CoordinatorUsageCollection::default();
         let launched_model = live_record
             .map(|r| r.model.trim())
             .filter(|m| !m.is_empty())
@@ -546,6 +768,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                 emit_unmeasured_spawn_placeholder(
                     &mut collection,
                     rec,
+                    kind,
                     launched_model.as_deref(),
                     context.now_epoch_s,
                     "Claude config directory is unavailable".to_owned(),
@@ -554,7 +777,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
             return collection;
         };
 
-        let projects_dir = transcript_projects_dir_in_config(&config_dir, &context.working_directory);
+        let projects_dir = transcript_projects_dir_in_config(&config_dir, working_directory);
         let session_files = match list_session_transcripts(&projects_dir).await {
             Ok(files) => files,
             Err(ListSessionsError::NotFound) => {
@@ -562,6 +785,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                     emit_unmeasured_spawn_placeholder(
                         &mut collection,
                         rec,
+                        kind,
                         launched_model.as_deref(),
                         context.now_epoch_s,
                         format!(
@@ -577,6 +801,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                     emit_unmeasured_spawn_placeholder(
                         &mut collection,
                         rec,
+                        kind,
                         launched_model.as_deref(),
                         context.now_epoch_s,
                         reason,
@@ -604,15 +829,19 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
         });
 
         let mut state = self.state.lock().await;
-        state.pending.clear();
         let present: HashSet<String> = session_files
             .iter()
             .filter_map(|entry| entry.path.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
             .collect();
         collection.listed_session_ids = Some(present.iter().cloned().collect());
-        state.sessions.retain(|session_id, _| present.contains(session_id));
+        let kind_prefix = format!("{kind}:");
+        state.sessions.retain(|key, _| {
+            key.strip_prefix(&kind_prefix)
+                .is_none_or(|session_id| present.contains(session_id))
+        });
         let mut live_covered = false;
 
+        let is_bg_lane = kind == BG_COORDINATOR_USAGE_KIND;
         for entry in &session_files {
             let Some(session_id) = entry
                 .path
@@ -622,9 +851,17 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
             else {
                 continue;
             };
+            let capture_key = session_capture_key(kind, session_id);
             let is_active = active_transcript_path.as_deref() == Some(entry.path.as_path());
             let status = if is_active { "active" } else { "completed" }.to_owned();
-            let spawn_token = is_active.then(|| live_record.map(|r| r.spawn_token.clone())).flatten();
+            let spawn_token = is_active
+                .then(|| live_record.map(|r| r.spawn_token.clone()))
+                .flatten()
+                .or_else(|| {
+                    is_bg_lane
+                        .then(|| context.bg_session_spawn_tokens.get(session_id).cloned())
+                        .flatten()
+                });
             let session_launched_model = if is_active { launched_model.clone() } else { None };
             if is_active {
                 collection.active_session_ids.push(session_id.to_owned());
@@ -640,14 +877,32 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
             };
             let fallback_ts = entry.mtime_epoch_s.unwrap_or(context.now_epoch_s);
 
+            let count_transcript_inbound = !is_bg_lane;
             let mut capture = state
                 .sessions
-                .remove(session_id)
-                .unwrap_or_else(|| SessionCapture::new(&entry.path));
+                .remove(&capture_key)
+                .unwrap_or_else(|| SessionCapture::new(&entry.path, count_transcript_inbound));
             if matches!(capture.poll(&subagent_paths, fallback_ts).await, PollOutcome::Rebuild) {
-                capture = SessionCapture::new(&entry.path);
+                capture = SessionCapture::new(&entry.path, count_transcript_inbound);
                 capture.poll(&subagent_paths, fallback_ts).await;
             }
+
+            let bg_events: Option<&[BgResolvedGatekeeperEvent]> = if is_bg_lane {
+                match (&spawn_token, &context.bg_resolved_events) {
+                    (Some(token), Some(by_token)) => Some(by_token.get(token).map(Vec::as_slice).unwrap_or(&[])),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let inbound_turns_measured = !is_bg_lane || bg_events.is_some();
+            let mut resolved_gatekeeper_ids: Vec<String> = bg_events
+                .unwrap_or(&[])
+                .iter()
+                .map(|event| event.event_id.clone())
+                .collect();
+            resolved_gatekeeper_ids.sort();
+            resolved_gatekeeper_ids.dedup();
 
             let gap = capture.gap_reason(subagent_dir_error.as_deref());
             let key = EmitKey {
@@ -656,11 +911,14 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                 spawn_token: spawn_token.clone(),
                 launched_model: session_launched_model.clone(),
                 gap: gap.clone(),
+                inbound_turns_measured,
+                resolved_gatekeeper_ids,
             };
             if capture.acknowledged.as_ref() != Some(&key) {
                 let facts_complete = capture.acknowledged.is_none();
                 let snapshot = build_snapshot(
                     SnapshotInput::builder()
+                        .kind(kind)
                         .session_id(session_id)
                         .status(&status)
                         .maybe_spawn_token(spawn_token.as_deref())
@@ -672,15 +930,17 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                                 .then(|| live_record.and_then(|r| r.experiment_arms.clone()))
                                 .flatten(),
                         )
+                        .inbound_turns_measured(inbound_turns_measured)
                         .build(),
                     &capture.acc,
                     facts_complete,
                     &capture.dirty,
+                    bg_events.unwrap_or(&[]),
                 );
                 collection.snapshots.push(snapshot);
-                state.pending.insert(session_id.to_owned(), key);
+                state.pending.insert(session_id.to_owned(), (kind.to_owned(), key));
             }
-            state.sessions.insert(session_id.to_owned(), capture);
+            state.sessions.insert(capture_key, capture);
         }
 
         if let Some(rec) = live_record
@@ -689,6 +949,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
             emit_unmeasured_spawn_placeholder(
                 &mut collection,
                 rec,
+                kind,
                 launched_model.as_deref(),
                 context.now_epoch_s,
                 format!("Coordinator transcript not found in {}", projects_dir.display()),
@@ -699,9 +960,23 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
     }
 }
 
+fn session_capture_key(kind: &str, session_id: &str) -> String {
+    format!("{kind}:{session_id}")
+}
+
+fn lane_from(collection: &CoordinatorUsageCollection, kind: &str) -> CoordinatorUsageLane {
+    CoordinatorUsageLane {
+        kind: kind.to_owned(),
+        active_session_ids: collection.active_session_ids.clone(),
+        covered_spawn_tokens: collection.covered_spawn_tokens.clone(),
+        listed_session_ids: collection.listed_session_ids.clone(),
+    }
+}
+
 fn emit_unmeasured_spawn_placeholder(
     collection: &mut CoordinatorUsageCollection,
     rec: &CoordinatorTmuxRecord,
+    kind: &str,
     launched_model: Option<&str>,
     now_epoch_s: i64,
     reason: String,
@@ -712,10 +987,12 @@ fn emit_unmeasured_spawn_placeholder(
     collection.snapshots.push(
         CoordinatorSessionSnapshot::builder()
             .session_id(session_id.clone())
+            .kind(kind)
             .spawn_token(rec.spawn_token.clone())
             .maybe_experiment_arms(rec.experiment_arms.clone())
             .slices(vec![
                 CoordinatorUsageSlice::builder()
+                    .kind(kind)
                     .session_id(session_id)
                     .spawn_token(rec.spawn_token.clone())
                     .source(CLAUDE_TRANSCRIPT_SOURCE)
@@ -805,6 +1082,7 @@ fn hour_bucket(ts: i64) -> i64 {
 
 #[derive(bon::Builder)]
 struct SnapshotInput<'a> {
+    kind: &'a str,
     session_id: &'a str,
     status: &'a str,
     spawn_token: Option<&'a str>,
@@ -812,6 +1090,12 @@ struct SnapshotInput<'a> {
     fallback_ts: i64,
     gap: Option<&'a str>,
     experiment_arms: Option<String>,
+    /// Whether `inbound_turns` is measured for this session (true for
+    /// interactive transcripts and for background sessions with a known
+    /// `spawn_token` and durable gatekeeper resolution lookup; false when
+    /// unknown so message facts emit `None` rather than `0`).
+    #[builder(default = true)]
+    inbound_turns_measured: bool,
 }
 
 /// What the transcript showed about one assistant message as a model call.
@@ -933,6 +1217,18 @@ fn is_inbound_turn(value: &Value) -> bool {
 }
 
 impl SessionTranscriptAccumulator {
+    fn parent_model_for_bucket(&self, bucket_start: i64) -> Option<String> {
+        self.messages
+            .values()
+            .filter(|msg| {
+                msg.call != CallObservation::NotACall
+                    && hour_bucket(msg.timestamp_epoch_s) == bucket_start
+                    && msg.model.is_some()
+            })
+            .max_by_key(|msg| msg.timestamp_epoch_s)
+            .and_then(|msg| msg.model.clone())
+    }
+
     fn ingest_value(
         &mut self,
         file_key: &str,
@@ -940,11 +1236,15 @@ impl SessionTranscriptAccumulator {
         value: &Value,
         fallback_ts: i64,
         tracked: &mut TrackedTail,
+        count_transcript_inbound: bool,
     ) -> Option<DirtyFact> {
         if !tracked.is_subagent {
             let kind = claude_compact_boundary_uuid(value)
                 .map(|uuid| (EventKind::Compaction, uuid))
-                .or_else(|| is_inbound_turn(value).then(|| (EventKind::InboundTurn, uuid_of(value))));
+                .or_else(|| {
+                    (count_transcript_inbound && is_inbound_turn(value))
+                        .then(|| (EventKind::InboundTurn, uuid_of(value)))
+                });
             if let Some((kind, uuid)) = kind {
                 let key = uuid
                     .map(str::to_owned)
@@ -1038,6 +1338,7 @@ fn record_timestamp(value: &Value) -> Option<i64> {
 /// An unmeasured stand-in slice for a session whose read produced no usage.
 fn unmeasured_slice(input: &SnapshotInput<'_>, reason: String) -> CoordinatorUsageSlice {
     CoordinatorUsageSlice::builder()
+        .kind(input.kind)
         .session_id(input.session_id)
         .maybe_spawn_token(input.spawn_token.map(str::to_owned))
         .source(CLAUDE_TRANSCRIPT_SOURCE)
@@ -1075,6 +1376,7 @@ fn message_fact_slice(input: &SnapshotInput<'_>, msg: &MessageUsageRecord) -> Co
         CallObservation::Observed(None) | CallObservation::Reserved => (None, true),
     };
     CoordinatorUsageSlice::builder()
+        .kind(input.kind)
         .session_id(input.session_id)
         .maybe_spawn_token(input.spawn_token.map(str::to_owned))
         .source(CLAUDE_TRANSCRIPT_SOURCE)
@@ -1100,10 +1402,11 @@ fn message_fact_slice(input: &SnapshotInput<'_>, msg: &MessageUsageRecord) -> Co
         .maybe_peak_context_tokens(peak_context_tokens)
         .context_unknown(context_unknown)
         // A message is an observation of a call, so it measures zero
-        // compactions and zero inbound turns; the events themselves are
-        // separate facts. Zero is a measured figure, not a missing one.
+        // compactions and (when inbound/resolved counts are known for this
+        // session) zero inbound turns; the events themselves are separate
+        // facts. Zero is a measured figure, not a missing one.
         .compactions(0)
-        .inbound_turns(0)
+        .maybe_inbound_turns(input.inbound_turns_measured.then_some(0))
         .build()
 }
 
@@ -1111,6 +1414,7 @@ fn duration_fact_slice(input: &SnapshotInput<'_>, dur: &DurationRecord) -> Coord
     let bucket_start = hour_bucket(dur.timestamp_epoch_s);
     CoordinatorUsageSlice::builder()
         .maybe_assistant_message_id(dur.assistant_message_id.clone())
+        .kind(input.kind)
         .session_id(input.session_id)
         .maybe_spawn_token(input.spawn_token.map(str::to_owned))
         .source(CLAUDE_TRANSCRIPT_SOURCE)
@@ -1133,6 +1437,7 @@ fn event_fact_slice(input: &SnapshotInput<'_>, event: &EventRecord) -> Coordinat
         EventKind::InboundTurn => (0, 1),
     };
     CoordinatorUsageSlice::builder()
+        .kind(input.kind)
         .session_id(input.session_id)
         .maybe_spawn_token(input.spawn_token.map(str::to_owned))
         .source(CLAUDE_TRANSCRIPT_SOURCE)
@@ -1148,11 +1453,37 @@ fn event_fact_slice(input: &SnapshotInput<'_>, event: &EventRecord) -> Coordinat
         .build()
 }
 
+/// One durable gatekeeper resolution by the background coordinator, counted in
+/// the UTC hour it resolved. Deduplicated by `gatekeeper:<event_id>` in
+/// `coordinator_usage_facts`.
+fn gatekeeper_fact_slice(
+    input: &SnapshotInput<'_>,
+    event: &BgResolvedGatekeeperEvent,
+    model: Option<String>,
+) -> CoordinatorUsageSlice {
+    CoordinatorUsageSlice::builder()
+        .kind(input.kind)
+        .session_id(input.session_id)
+        .maybe_spawn_token(input.spawn_token.map(str::to_owned))
+        .source(CLAUDE_TRANSCRIPT_SOURCE)
+        .driver(DRIVER_SLUG_CLAUDE)
+        .maybe_launched_model(input.launched_model.map(str::to_owned))
+        .status(input.status)
+        .bucket_start_epoch_s(hour_bucket(event.resolved_at_epoch_s))
+        .first_event_at(event.resolved_at_epoch_s)
+        .last_event_at(event.resolved_at_epoch_s)
+        .maybe_model(model)
+        .compactions(0)
+        .inbound_turns(1)
+        .build()
+}
+
 fn build_snapshot(
     input: SnapshotInput<'_>,
     acc: &SessionTranscriptAccumulator,
     facts_complete: bool,
     dirty: &DirtyFacts,
+    bg_events: &[BgResolvedGatekeeperEvent],
 ) -> CoordinatorSessionSnapshot {
     let mut facts = BTreeMap::new();
     if facts_complete {
@@ -1182,8 +1513,16 @@ fn build_snapshot(
             }
         }
     }
+    for event in bg_events {
+        let model = acc.parent_model_for_bucket(hour_bucket(event.resolved_at_epoch_s));
+        facts.insert(
+            format!("gatekeeper:{}", event.event_id),
+            gatekeeper_fact_slice(&input, event, model),
+        );
+    }
 
-    let slices = if acc.messages.is_empty() && acc.durations.is_empty() && acc.events.is_empty() {
+    let slices = if acc.messages.is_empty() && acc.durations.is_empty() && acc.events.is_empty() && bg_events.is_empty()
+    {
         let reason = input
             .gap
             .map(str::to_owned)
@@ -1195,6 +1534,7 @@ fn build_snapshot(
 
     CoordinatorSessionSnapshot::builder()
         .session_id(input.session_id)
+        .kind(input.kind)
         .maybe_spawn_token(input.spawn_token.map(str::to_owned))
         .maybe_launched_model(input.launched_model.map(str::to_owned))
         .status(input.status)
@@ -1318,6 +1658,274 @@ mod tests {
         assert_eq!(hour2.len(), 1);
         assert_eq!(hour2[0].input_tokens, Some(200));
         assert_eq!(hour2[0].model.as_deref(), Some("claude-opus-4-6"));
+    }
+
+    fn insert_gatekeeper_event(
+        db: &WorkDb,
+        id: &str,
+        state: &str,
+        disposition: Option<&str>,
+        resolved_at: Option<&str>,
+        spawn_token: &str,
+    ) {
+        let product = db
+            .list_products()
+            .unwrap()
+            .into_iter()
+            .next()
+            .map(|p| p.id)
+            .unwrap_or_else(|| crate::test_support::create_product(db));
+        let task = crate::test_support::create_active_chore(db, &product, &format!("gk-task-{id}"));
+        let exec = crate::test_support::create_execution_started_now(db, &task);
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, created_at,
+                 original_payload_json, state, disposition, resolved_at, task_description_sha256,
+                 task_snapshot_updated_at, trigger_kind, coordinator_spawn_token)
+                 VALUES (?1, ?2, ?3, ?4, '1795601000', '{}', ?5, ?6, ?7, 'sha', '1795601000',
+                         'operator_question', ?8)",
+                rusqlite::params![id, task, product, exec, state, disposition, resolved_at, spawn_token],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn captures_background_coordinator_transcripts_as_a_distinct_kind() {
+        let (_db_dir, db) = crate::test_support::open_db();
+        let dir = TempDir::new().unwrap();
+        let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
+        let bg_working_dir = dir.path().join("bg-coordinator");
+        let bg_projects_dir = transcript_projects_dir_in_config(&claude_config, &bg_working_dir);
+        std::fs::create_dir_all(&bg_working_dir).unwrap();
+        std::fs::create_dir_all(&bg_projects_dir).unwrap();
+
+        // Interactive coordinator receives a peer-tagged inbound turn.
+        std::fs::write(
+            projects_dir.join("sess-interactive.jsonl"),
+            concat!(
+                r#"{"type":"user","uuid":"peer-int","timestamp":"2026-11-25T10:04:00Z","origin":{"kind":"peer"},"message":{"role":"user","content":"worker note"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"m-int","model":"claude-opus-4-6","usage":{"input_tokens":10,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        // Background coordinator receives an ACP `session/prompt` user turn
+        // (plain user record, no `origin.kind == "peer"`), plus a stray peer
+        // record that must not be mistaken for a resolved question.
+        std::fs::write(
+            bg_projects_dir.join("sess-bg.jsonl"),
+            concat!(
+                r#"{"type":"user","uuid":"acp-bg-1","timestamp":"2026-11-25T10:04:00Z","message":{"role":"user","content":"Boss gatekeeper event: gk-ans\nEvaluate this event and resolve it through boss gatekeeper resolve."}}"#,
+                "\n",
+                r#"{"type":"user","uuid":"peer-bg-ignored","timestamp":"2026-11-25T10:04:30Z","origin":{"kind":"peer"},"message":{"role":"user","content":"stray peer"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"m-bg","model":"claude-opus-4-6","usage":{"input_tokens":40,"output_tokens":8,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        // Durable gatekeeper outcomes for `tok-bg`:
+        // - 2 genuine coordinator resolutions (answered in 10:00, forwarded in 10:00)
+        // - 1 still evaluating (must not count)
+        // - 1 passthrough_unavailable (turn exited unresolved; must not count)
+        // - 1 passthrough_timeout (timed out; must not count)
+        // - 1 superseded_by_operator (cancelled; must not count)
+        // - 1 superseded_by_newer_event (cancelled; must not count)
+        // Hour 10:00 UTC on 2026-11-25 = 1795600800
+        insert_gatekeeper_event(
+            &db,
+            "gk-ans",
+            "resolved",
+            Some("answered"),
+            Some("1795601100"),
+            "tok-bg",
+        );
+        insert_gatekeeper_event(
+            &db,
+            "gk-fwd",
+            "resolved",
+            Some("forwarded"),
+            Some("1795601200"),
+            "tok-bg",
+        );
+        insert_gatekeeper_event(&db, "gk-eval", "evaluating", None, None, "tok-bg");
+        insert_gatekeeper_event(
+            &db,
+            "gk-unavail",
+            "passthrough",
+            Some("passthrough_unavailable"),
+            Some("1795601300"),
+            "tok-bg",
+        );
+        insert_gatekeeper_event(
+            &db,
+            "gk-timeout",
+            "passthrough",
+            Some("passthrough_timeout"),
+            Some("1795601400"),
+            "tok-bg",
+        );
+        insert_gatekeeper_event(
+            &db,
+            "gk-op-cancel",
+            "resolved",
+            Some("superseded_by_operator"),
+            Some("1795601500"),
+            "tok-bg",
+        );
+        insert_gatekeeper_event(
+            &db,
+            "gk-newer-cancel",
+            "resolved",
+            Some("superseded_by_newer_event"),
+            Some("1795601600"),
+            "tok-bg",
+        );
+
+        let recorder = CoordinatorUsageRecorder::for_claude_transcripts();
+        let ctx = CoordinatorUsageContext::builder()
+            .working_directory(working_dir)
+            .claude_config_dir(claude_config)
+            .live_record(live_record("tok-int", "opus", 1_795_514_000))
+            .bg_working_directory(bg_working_dir)
+            .bg_live_record(live_record("tok-bg", "opus", 1_795_514_000))
+            .now_epoch_s(1_795_602_000)
+            .build();
+        recorder.sync(&db, &ctx).await.unwrap();
+
+        let records = db.cost_records_for_window(0, i64::MAX).unwrap();
+        let interactive = records
+            .iter()
+            .find(|r| r.execution_kind == COORDINATOR_USAGE_KIND)
+            .expect("interactive coordinator slice");
+        let background = records
+            .iter()
+            .find(|r| r.execution_kind == BG_COORDINATOR_USAGE_KIND)
+            .expect("background coordinator slice");
+        assert_eq!(interactive.input_tokens, Some(10));
+        assert_eq!(background.input_tokens, Some(40));
+        assert_ne!(interactive.execution_id, background.execution_id);
+
+        let usage = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let inbound = |kind: &str| {
+            usage
+                .runs
+                .iter()
+                .filter(|r| r.execution_kind == kind)
+                .filter_map(|r| r.inbound_turns)
+                .sum::<i64>()
+        };
+        assert_eq!(inbound(BG_COORDINATOR_USAGE_KIND), 2);
+        assert_eq!(inbound(COORDINATOR_USAGE_KIND), 1);
+
+        // Replaying the same events (repeated sync + simulated restart with a
+        // fresh recorder) must deduplicate by event id and never double-count.
+        assert_eq!(recorder.sync(&db, &ctx).await.unwrap(), 0);
+        let restarted = CoordinatorUsageRecorder::for_claude_transcripts();
+        restarted.sync(&db, &ctx).await.unwrap();
+        let usage_after_replay = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let bg_after_replay: i64 = usage_after_replay
+            .runs
+            .iter()
+            .filter(|r| r.execution_kind == BG_COORDINATOR_USAGE_KIND)
+            .filter_map(|r| r.inbound_turns)
+            .sum();
+        assert_eq!(bg_after_replay, 2);
+
+        // Resolving one more event later (without any new transcript lines)
+        // must still update the count on the next sync.
+        insert_gatekeeper_event(
+            &db,
+            "gk-late",
+            "resolved",
+            Some("re_briefed"),
+            Some("1795601700"),
+            "tok-bg",
+        );
+        restarted.sync(&db, &ctx).await.unwrap();
+        let usage_after_late = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let bg_after_late: i64 = usage_after_late
+            .runs
+            .iter()
+            .filter(|r| r.execution_kind == BG_COORDINATOR_USAGE_KIND)
+            .filter_map(|r| r.inbound_turns)
+            .sum();
+        assert_eq!(bg_after_late, 3);
+    }
+
+    #[tokio::test]
+    async fn background_resolved_count_preserves_unknown_vs_zero_and_runs_without_interactive_dir() {
+        let (_db_dir, db) = crate::test_support::open_db();
+        let dir = TempDir::new().unwrap();
+        let claude_config = dir.path().join("claude-config");
+        let bg_working_dir = dir.path().join("bg-coordinator");
+        let bg_projects_dir = transcript_projects_dir_in_config(&claude_config, &bg_working_dir);
+        std::fs::create_dir_all(&bg_working_dir).unwrap();
+        std::fs::create_dir_all(&bg_projects_dir).unwrap();
+
+        let acp_session = concat!(
+            r#"{"type":"user","uuid":"acp-1","timestamp":"2026-11-25T10:04:00Z","message":{"role":"user","content":"Boss gatekeeper event: gk-pending\nEvaluate this event."}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"m-bg","model":"claude-opus-4-6","usage":{"input_tokens":50,"output_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            "\n",
+        );
+
+        // 1. Live background session with a known spawn_token and 0 resolved
+        //    questions (one still evaluating), captured with no interactive
+        //    working_directory at all.
+        std::fs::write(bg_projects_dir.join("sess-bg-zero.jsonl"), acp_session).unwrap();
+        insert_gatekeeper_event(&db, "gk-pending", "evaluating", None, None, "tok-bg-zero");
+
+        let recorder = CoordinatorUsageRecorder::for_claude_transcripts();
+        let ctx_zero = CoordinatorUsageContext::builder()
+            .claude_config_dir(claude_config.clone())
+            .bg_working_directory(bg_working_dir.clone())
+            .bg_live_record(live_record("tok-bg-zero", "opus", 1_795_514_000))
+            .now_epoch_s(1_795_602_000)
+            .build();
+        recorder.sync(&db, &ctx_zero).await.unwrap();
+
+        let usage_zero = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let zero_slice = usage_zero
+            .runs
+            .iter()
+            .find(|r| r.execution_id.ends_with("sess-bg-zero"))
+            .expect("live bg slice captured even when interactive directory is None");
+        assert_eq!(
+            zero_slice.inbound_turns,
+            Some(0),
+            "known spawn_token with zero resolved events must be measured 0"
+        );
+
+        // 2. Historical background session with no spawn_token (spawn is in the
+        //    future, and no stored spawn_token in DB) -> resolved count is
+        //    unknown (None), never 0.
+        std::fs::write(bg_projects_dir.join("sess-bg-orphan.jsonl"), acp_session).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let ctx_orphan = CoordinatorUsageContext::builder()
+            .claude_config_dir(claude_config)
+            .bg_working_directory(bg_working_dir)
+            .bg_live_record(live_record("tok-bg-future", "opus", now + 600))
+            .now_epoch_s(now)
+            .build();
+        recorder.sync(&db, &ctx_orphan).await.unwrap();
+
+        let usage_orphan = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let orphan_slice = usage_orphan
+            .runs
+            .iter()
+            .find(|r| r.execution_id.ends_with("sess-bg-orphan"))
+            .expect("historical bg slice captured");
+        assert_eq!(
+            orphan_slice.inbound_turns, None,
+            "background session without a spawn_token must report unknown (None), never 0"
+        );
     }
 
     #[tokio::test]
@@ -1697,6 +2305,7 @@ mod tests {
                 active_session_ids: vec!["acp-sess-1".to_owned()],
                 covered_spawn_tokens: Vec::new(),
                 listed_session_ids: None,
+                lanes: Vec::new(),
             }
         }
     }

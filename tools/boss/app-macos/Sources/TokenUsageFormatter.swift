@@ -223,6 +223,11 @@ enum TokenUsageFormatter {
         return recordedCount(context.inboundTurns)
     }
 
+    /// Inspector label for inbound-message turns vs resolved questions.
+    static func inboundTurnsInspectorLabel(usageKind: String) -> String {
+        usageKind == TokenUsageTree.bgCoordinatorKind ? "Resolved questions" : "Inbound-message turns"
+    }
+
     /// Compact footer summary of `overall_calls`, omitting absent figures.
     static func overallCallsSummary(_ calls: CallStats) -> String? {
         var parts: [String] = []
@@ -595,9 +600,13 @@ enum TokenUsageFormatter {
     }
 
     /// One line per UTC day of a coordinator session's context shape.
-    static func coordinatorDayLine(_ day: CoordinatorDayUsage) -> String {
-        "\(utcDateString(epochS: day.dayStartEpochS)) · peak \(peakContext(day.peakContextTokens)) · "
-            + "compactions \(contextCount(day.compactions)) · inbound turns \(contextCount(day.inboundTurns))"
+    static func coordinatorDayLine(
+        _ day: CoordinatorDayUsage,
+        usageKind: String = TokenUsageTree.coordinatorKind
+    ) -> String {
+        let inbound = usageKind == TokenUsageTree.bgCoordinatorKind ? "resolved questions" : "inbound turns"
+        return "\(utcDateString(epochS: day.dayStartEpochS)) · peak \(peakContext(day.peakContextTokens)) · "
+            + "compactions \(contextCount(day.compactions)) · \(inbound) \(contextCount(day.inboundTurns))"
     }
 
     /// Format a UTC epoch second as `YYYY-MM-DD` for the capture-boundary banner.

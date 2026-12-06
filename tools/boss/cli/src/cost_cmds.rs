@@ -1090,7 +1090,7 @@ fn usage_tree_rows(
     ) {
         let [rounds, peak, compacted] = if let Some(context) = &execution.coordinator_context {
             let [rounds, ..] = node_call_cells(&execution.calls);
-            let [peak, compacted] = coordinator_context_cells(context);
+            let [peak, compacted] = coordinator_context_cells(context, &execution.kind);
             [rounds, peak, compacted]
         } else {
             node_call_cells(&execution.calls)
@@ -1123,7 +1123,7 @@ fn usage_tree_rows(
         }
         rows.push(row);
         for day in &execution.coordinator_days {
-            let [peak, compacted] = coordinator_day_cells(day);
+            let [peak, compacted] = coordinator_day_cells(day, &execution.kind);
             let mut row = vec![
                 format!("{indent}  day {} UTC", format_utc_day(day.day_start_epoch_s)),
                 String::new(),
@@ -1152,7 +1152,7 @@ fn usage_tree_rows(
                     None => "unknown".to_owned(),
                 };
                 let caveats: Vec<&str> = run.caveats.iter().map(|caveat| caveat.code.as_str()).collect();
-                let [rounds, peak, compacted] = run_call_cells(run);
+                let [rounds, peak, compacted] = run_call_cells(run, &execution.kind);
                 let [tools_total, read_search, poll_wait_ci] = run_tool_call_cells(run);
                 let mut row = vec![
                     format!("{indent}  run {}", run.run_id),
@@ -1204,18 +1204,29 @@ fn usage_tree_rows(
 
 const NO_FIGURE: &str = "—";
 
+/// Unit suffix for the coordinator's inbound-turn or resolved-question count.
+fn inbound_unit(kind: &str) -> &'static str {
+    if kind == boss_protocol::BG_COORDINATOR_USAGE_KIND {
+        "resolved"
+    } else {
+        "inbound"
+    }
+}
+
 /// The three call columns of a run: its own figures, each a dash when the
 /// driver's transcript did not expose it (never `0`).
-fn run_call_cells(run: &boss_protocol::RunUsageRow) -> [String; 3] {
+fn run_call_cells(run: &boss_protocol::RunUsageRow, kind: &str) -> [String; 3] {
     let cell = |value: Option<i64>, format: fn(i64) -> String| value.map_or_else(|| NO_FIGURE.to_owned(), format);
     [
         cell(run.rounds, |rounds| rounds.to_string()),
         cell(run.peak_context_tokens, format_tokens),
         match run.inbound_turns {
-            // A coordinator slice also counts the turns an inbound message started.
+            // A coordinator slice also counts inbound-message turns, or
+            // resolved questions on the background coordinator.
             Some(inbound) => format!(
-                "{}, {inbound} inbound",
-                cell(run.compactions, |compactions| compactions.to_string())
+                "{}, {inbound} {}",
+                cell(run.compactions, |compactions| compactions.to_string()),
+                inbound_unit(kind)
             ),
             None => cell(run.compactions, |compactions| compactions.to_string()),
         },
@@ -1227,19 +1238,29 @@ fn run_call_cells(run: &boss_protocol::RunUsageRow) -> [String; 3] {
 /// every slice, and the compactions with inbound-message turns beside them.
 /// Any figure unknown for any contributing slice is `None` and renders as a
 /// dash, never a partial max or sum.
-fn coordinator_context_cells(summary: &boss_protocol::CoordinatorContextSummary) -> [String; 2] {
-    coordinator_figure_cells(summary.peak_context_tokens, summary.compactions, summary.inbound_turns)
+fn coordinator_context_cells(summary: &boss_protocol::CoordinatorContextSummary, kind: &str) -> [String; 2] {
+    coordinator_figure_cells(
+        summary.peak_context_tokens,
+        summary.compactions,
+        summary.inbound_turns,
+        kind,
+    )
 }
 
-fn coordinator_day_cells(day: &boss_protocol::CoordinatorDayUsage) -> [String; 2] {
-    coordinator_figure_cells(day.peak_context_tokens, day.compactions, day.inbound_turns)
+fn coordinator_day_cells(day: &boss_protocol::CoordinatorDayUsage, kind: &str) -> [String; 2] {
+    coordinator_figure_cells(day.peak_context_tokens, day.compactions, day.inbound_turns, kind)
 }
 
-fn coordinator_figure_cells(peak: Option<i64>, compactions: Option<i64>, inbound: Option<i64>) -> [String; 2] {
+fn coordinator_figure_cells(
+    peak: Option<i64>,
+    compactions: Option<i64>,
+    inbound: Option<i64>,
+    kind: &str,
+) -> [String; 2] {
     let peak = peak.map_or_else(|| NO_FIGURE.to_owned(), |peak| format!("max {}", format_tokens(peak)));
     let compactions = compactions.map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
     let inbound = inbound.map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
-    [peak, format!("{compactions}, {inbound} inbound")]
+    [peak, format!("{compactions}, {inbound} {}", inbound_unit(kind))]
 }
 
 /// The three call columns of a task or execution row: the average rounds per
@@ -2329,6 +2350,23 @@ mod tests {
         coord_exec.display_label = Some(boss_protocol::coordinator_session_label(&coord_exec.execution_id));
         let coord_rows = usage_tree_rows(&[], &[coord_exec], UsageDepth::Execution, false);
         assert_eq!(coord_rows[0][0], "Coordinator session abcd1234");
+
+        let mut bg_exec = usage_execution(
+            vec![usage_run(
+                "bg_coord_run_1",
+                boss_protocol::RunCoverage::Measured,
+                Some(48),
+                "estimate_only",
+            )],
+            Some("claude"),
+        );
+        bg_exec.execution_id = "bg_coord_sess_bbbbbbbb-5678-90ab-cdef-1234567890ab".into();
+        bg_exec.work_item_id = "bg_coordinator:bbbbbbbb-5678-90ab-cdef-1234567890ab".into();
+        bg_exec.kind = boss_protocol::BG_COORDINATOR_USAGE_KIND.into();
+        bg_exec.spend_class = boss_protocol::SpendClass::Overhead;
+        bg_exec.display_label = Some(boss_protocol::bg_coordinator_session_label(&bg_exec.execution_id));
+        let bg_rows = usage_tree_rows(&[], &[bg_exec], UsageDepth::Execution, false);
+        assert_eq!(bg_rows[0][0], "Background coordinator session bbbbbbbb");
     }
 
     #[test]
@@ -2377,16 +2415,19 @@ mod tests {
             sessions: 1,
         };
         assert_eq!(
-            coordinator_context_cells(&summary(Some(173_801), Some(3), Some(5))),
+            coordinator_context_cells(
+                &summary(Some(173_801), Some(3), Some(5)),
+                boss_protocol::COORDINATOR_USAGE_KIND
+            ),
             ["max 173,801", "3, 5 inbound"]
         );
         assert_eq!(
-            coordinator_context_cells(&summary(None, None, None)),
+            coordinator_context_cells(&summary(None, None, None), boss_protocol::COORDINATOR_USAGE_KIND),
             ["—", "—, — inbound"],
             "a peak or count unknown for any slice is a dash, never a partial max or sum"
         );
         assert_eq!(
-            coordinator_context_cells(&summary(None, Some(2), Some(4))),
+            coordinator_context_cells(&summary(None, Some(2), Some(4)), boss_protocol::COORDINATOR_USAGE_KIND),
             ["—", "2, 4 inbound"],
             "an unknown peak renders as a dash even when counts are known"
         );
@@ -2400,7 +2441,21 @@ mod tests {
             .compactions(2)
             .inbound_turns(5)
             .build();
-        assert_eq!(run_call_cells(&slice)[2], "2, 5 inbound");
+        assert_eq!(
+            run_call_cells(&slice, boss_protocol::COORDINATOR_USAGE_KIND)[2],
+            "2, 5 inbound"
+        );
+        assert_eq!(
+            coordinator_context_cells(
+                &summary(Some(40), Some(1), Some(3)),
+                boss_protocol::BG_COORDINATOR_USAGE_KIND
+            ),
+            ["max 40", "1, 3 resolved"]
+        );
+        assert_eq!(
+            run_call_cells(&slice, boss_protocol::BG_COORDINATOR_USAGE_KIND)[2],
+            "2, 5 resolved"
+        );
     }
 
     #[test]

@@ -51,9 +51,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use boss_protocol::{
-    COORDINATOR_USAGE_KIND, CostMeasurement, DriverSource, RunCoverage, SpendClass, TokenUsageSeriesReport,
-    UsageBucket, UsageBucketWidth, UsageCaveatCount, UsageCell, UsageDimension, UsageFilter, UsageRatios,
-    UsageSeriesCoverage, UsageSeriesNote,
+    CostMeasurement, DriverSource, RunCoverage, SpendClass, TokenUsageSeriesReport, UsageBucket, UsageBucketWidth,
+    UsageCaveatCount, UsageCell, UsageDimension, UsageFilter, UsageRatios, UsageSeriesCoverage, UsageSeriesNote,
+    is_coordinator_usage_kind,
 };
 
 use crate::classify::{
@@ -625,7 +625,7 @@ struct CellAcc<'a> {
 impl<'a> CellAcc<'a> {
     fn add_run(&mut self, facts: &'a RunFacts<'a>) {
         self.measurement.add(&facts.sample());
-        if facts.rec.execution_kind == COORDINATOR_USAGE_KIND && facts.coverage != RunCoverage::Unmeasured {
+        if is_coordinator_usage_kind(&facts.rec.execution_kind) && facts.coverage != RunCoverage::Unmeasured {
             self.coordinator_slices_measured += 1;
             self.coordinator_slice_tokens += known_total(facts.rec, facts.coverage).unwrap_or(0);
         }
@@ -900,12 +900,12 @@ fn build_coverage(
     let mut notes = Vec::new();
     if window_runs
         .iter()
-        .any(|facts| facts.rec.execution_kind == COORDINATOR_USAGE_KIND && facts.contributes_token_coverage())
+        .any(|facts| is_coordinator_usage_kind(&facts.rec.execution_kind) && facts.contributes_token_coverage())
     {
         notes.push(UsageSeriesNote {
             code: note::COORDINATOR_HOUR_SLICES.to_owned(),
             epoch_s: None,
-            detail: "Coordinator usage is recorded in UTC hourly/model slices whose hour starts fall within the window (whole slices at partial-hour edges), included in work volume and tokens per active hour, and excluded from tokens per run, tokens per completed execution, and tokens per PR; those ratios describe worker work only.".to_owned(),
+            detail: "Coordinator and Background Coordinator usage is recorded in UTC hourly/model slices whose hour starts fall within the window (whole slices at partial-hour edges), included in work volume and tokens per active hour, and excluded from tokens per run, tokens per completed execution, and tokens per PR; those ratios describe worker work only.".to_owned(),
         });
     }
     if query.since_epoch_s < query.capture_start_epoch_s {

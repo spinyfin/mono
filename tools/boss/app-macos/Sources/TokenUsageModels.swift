@@ -301,7 +301,8 @@ struct RunUsageRow: Codable, Equatable, Hashable, Sendable, Identifiable {
     var compactions: Int64? = nil
     /// Captured tool classes; nil means this run has no capture.
     var toolCalls: RunToolCalls? = nil
-    /// Coordinator slices only: turns an inbound message started.
+    /// Coordinator slices: inbound-message turns, or resolved questions on
+    /// the background coordinator.
     var inboundTurns: Int64? = nil
 
     var id: String { runId }
@@ -400,6 +401,8 @@ struct UsageGroup: Codable, Equatable, Hashable, Sendable {
     var toolCalls: ToolCallStats? = nil
     var calls: CallStats = .empty
     var coordinatorContext: CoordinatorContextSummary? = nil
+    var bgCoordinatorMeasurement: CostMeasurement? = nil
+    var bgCoordinatorContext: CoordinatorContextSummary? = nil
 }
 
 struct UsageDimensionValue: Codable, Equatable, Hashable, Sendable, Identifiable {
@@ -476,6 +479,8 @@ struct TokenUsageRowsReport: Codable, Equatable, Hashable, Sendable {
     var overallToolCalls: ToolCallStats? = nil
     var overallCalls: CallStats = .empty
     var coordinatorContext: CoordinatorContextSummary? = nil
+    var bgCoordinatorMeasurement: CostMeasurement? = nil
+    var bgCoordinatorContext: CoordinatorContextSummary? = nil
 
     static func parse(_ value: Any) -> TokenUsageRowsReport? {
         guard JSONSerialization.isValidJSONObject(value),

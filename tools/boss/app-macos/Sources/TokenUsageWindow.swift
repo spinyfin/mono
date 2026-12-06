@@ -1660,13 +1660,13 @@ struct TokenUsageInspector: View {
                 case .coordinator:
                     if let measurement = node.measurement {
                         measurementBlock(
-                            "Coordinator",
+                            node.name,
                             measurement,
                             containsGross: node.containsGross,
                             dominantCaveat: node.dominantCaveat
                         )
                     }
-                    Text("Sums token usage across Boss coordinator sessions (including coordinator subagents) in this range.")
+                    Text(coordinatorRowCaption)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     coordinatorContextBlock
@@ -1689,10 +1689,16 @@ struct TokenUsageInspector: View {
         case .execution: return node.kindLabel
         case .run: return "Run \(node.name)"
         case .group: return node.name
-        case .coordinator: return TokenUsageTree.coordinatorName
+        case .coordinator: return node.name
         case .tasklessHeader: return TokenUsageTree.tasklessHeaderName
         case .tasklessKind: return node.name
         }
+    }
+
+    private var coordinatorRowCaption: String {
+        node.kindLabel == TokenUsageTree.bgCoordinatorKind
+            ? "Sums token usage across background coordinator sessions (including background coordinator subagents) in this range."
+            : "Sums token usage across Boss coordinator sessions (including coordinator subagents) in this range."
     }
 
     @ViewBuilder
@@ -1757,12 +1763,15 @@ struct TokenUsageInspector: View {
                 labeled("Compactions", TokenUsageFormatter.contextCount(context.compactions))
             }
             if let inboundTurns = context.inboundTurns {
-                labeled("Inbound-message turns", TokenUsageFormatter.contextCount(inboundTurns))
+                labeled(
+                    TokenUsageFormatter.inboundTurnsInspectorLabel(usageKind: context.usageKind),
+                    TokenUsageFormatter.contextCount(inboundTurns)
+                )
             }
             if !context.days.isEmpty {
                 ForEach(context.days) { day in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(TokenUsageFormatter.coordinatorDayLine(day))
+                        Text(TokenUsageFormatter.coordinatorDayLine(day, usageKind: context.usageKind))
                             .font(.callout)
                             .monospacedDigit()
                         Text("Experiments: \(TokenUsageFormatter.coordinatorArms(day.experimentArms))")

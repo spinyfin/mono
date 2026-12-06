@@ -461,7 +461,7 @@ struct UsageSeriesMapper {
         let scope = metric.map { "\($0.title) by group." }
             ?? "Runs, completed executions, completed tasks and distinct PRs."
         return metric == nil || metric == .runs
-            ? scope + " Runs + slices includes worker runs and coordinator hourly/model slices."
+            ? scope + " Runs + slices includes worker runs and Coordinator / Background Coordinator hourly/model slices."
             : scope
     }
 
@@ -523,7 +523,7 @@ struct UsageSeriesMapper {
     func normalizerCaption(_ normalizer: UsageNormalizer) -> String {
         switch normalizer {
         case .perRun:
-            return "Measured worker tokens divided by measured worker runs in the bucket. Coordinator hourly/model slices are excluded."
+            return "Measured worker tokens divided by measured worker runs in the bucket. Coordinator and Background Coordinator hourly/model slices are excluded."
         case .perCompletedExecution:
             return "Measured tokens in the bucket divided by executions that completed in it."
         case .perActiveHour:

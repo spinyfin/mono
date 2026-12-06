@@ -34,7 +34,10 @@
 
 use anyhow::Result;
 use boss_engine_storage_values::CostRunRecord;
-use boss_protocol::{COORDINATOR_USAGE_KIND, coordinator_session_label};
+use boss_protocol::{
+    BG_COORDINATOR_EXECUTION_ID_PREFIX, BG_COORDINATOR_USAGE_KIND, COORDINATOR_USAGE_KIND,
+    coordinator_session_label_for,
+};
 use boss_usage_report::{RecordedDriver, UsageRunRecord};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -50,6 +53,13 @@ pub(super) const FACTS_TYPED_AND_INDEXES_MIGRATION_ID: &str = "20261128_0235_coo
 
 /// Unique migration id for [`migrate_context_events`].
 pub(super) const CONTEXT_EVENTS_MIGRATION_ID: &str = "20261130_1500_coordinator_usage_context_events";
+
+/// Unique migration id for [`migrate_kind`].
+pub(super) const KIND_MIGRATION_ID: &str = "20261205_1800_coordinator_usage_kind";
+
+fn default_coordinator_kind() -> String {
+    COORDINATOR_USAGE_KIND.to_owned()
+}
 
 const MISSING_FACTS_GAP: &str = "Previously captured transcript contributions are missing; retained known usage";
 const LEGACY_FLOOR_GAP: &str =
@@ -294,6 +304,23 @@ pub(super) fn migrate_context_events(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Adds `kind` so interactive coordinator slices stay `"coordinator"` and
+/// background coordinator slices store `"bg_coordinator"`. Existing rows
+/// default to the interactive kind.
+pub(super) fn migrate_kind(conn: &Connection) -> Result<()> {
+    if !table_has_column(conn, "coordinator_usage_slices", "kind")? {
+        conn.execute_batch(&format!(
+            "ALTER TABLE coordinator_usage_slices ADD COLUMN kind TEXT NOT NULL DEFAULT '{COORDINATOR_USAGE_KIND}';"
+        ))?;
+    }
+    if !table_has_column(conn, "coordinator_usage_capture_state", "kind")? {
+        conn.execute_batch(&format!(
+            "ALTER TABLE coordinator_usage_capture_state ADD COLUMN kind TEXT NOT NULL DEFAULT '{COORDINATOR_USAGE_KIND}';"
+        ))?;
+    }
+    Ok(())
+}
+
 /// One durable `(session_id, bucket_start_epoch_s, model)` usage slice for the
 /// Boss coordinator. Token columns are `None` when unknown/unavailable — never
 /// coerced to zero.
@@ -303,6 +330,11 @@ pub struct CoordinatorUsageSlice {
     /// Message closed by a duration contribution (not a slice dimension).
     #[serde(default)]
     pub assistant_message_id: Option<String>,
+    /// `"coordinator"` or `"bg_coordinator"`. Defaults to the interactive
+    /// coordinator so historical rows and construction sites stay valid.
+    #[serde(default = "default_coordinator_kind")]
+    #[builder(default = default_coordinator_kind())]
+    pub kind: String,
     pub session_id: String,
     pub spawn_token: Option<String>,
     pub source: String,
@@ -356,6 +388,10 @@ pub struct CoordinatorUsageSlice {
 #[builder(on(String, into))]
 pub struct CoordinatorSessionSnapshot {
     pub session_id: String,
+    /// `"coordinator"` or `"bg_coordinator"`. Copied onto every slice this
+    /// snapshot writes.
+    #[builder(default = default_coordinator_kind())]
+    pub kind: String,
     pub spawn_token: Option<String>,
     #[builder(default)]
     pub slices: Vec<CoordinatorUsageSlice>,
@@ -514,23 +550,28 @@ impl WorkDb {
     /// Mark any previously `active` coordinator slices whose `session_id` is no
     /// longer in `active_session_ids` as `completed`. Preserves all historical
     /// token counts across restarts and handoffs.
-    pub fn mark_inactive_coordinator_sessions_completed(&self, active_session_ids: &[&str]) -> Result<usize> {
+    pub fn mark_inactive_coordinator_sessions_completed(
+        &self,
+        kind: &str,
+        active_session_ids: &[&str],
+    ) -> Result<usize> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated = if active_session_ids.is_empty() {
             tx.execute(
                 "UPDATE coordinator_usage_slices INDEXED BY coordinator_usage_slices_active_idx
                  SET status = 'completed'
-                 WHERE status = 'active'",
-                [],
+                 WHERE status = 'active' AND kind = ?1",
+                [kind],
             )?
         } else {
             tx.execute(
                 "UPDATE coordinator_usage_slices INDEXED BY coordinator_usage_slices_active_idx
                  SET status = 'completed'
                  WHERE status = 'active'
-                   AND session_id NOT IN (SELECT value FROM json_each(?1))",
-                [super::query_ensure::id_array(active_session_ids)],
+                   AND kind = ?1
+                   AND session_id NOT IN (SELECT value FROM json_each(?2))",
+                rusqlite::params![kind, super::query_ensure::id_array(active_session_ids)],
             )?
         };
         tx.commit()?;
@@ -552,32 +593,35 @@ impl WorkDb {
     /// Prune per-message facts and capture state for completed sessions whose
     /// transcript is no longer listed in the projects directory. Durable
     /// `coordinator_usage_slices` rows are kept.
-    pub fn prune_stale_coordinator_usage_facts(&self, listed_session_ids: &[&str]) -> Result<usize> {
+    pub fn prune_stale_coordinator_usage_facts(&self, kind: &str, listed_session_ids: &[&str]) -> Result<usize> {
         let mut conn = self.connect()?;
         let stale_sessions: Vec<String> = if listed_session_ids.is_empty() {
             let mut stmt = conn.prepare(
                 "SELECT s.session_id
                  FROM coordinator_usage_capture_state s
-                 WHERE NOT EXISTS (
+                 WHERE s.kind = ?1
+                   AND NOT EXISTS (
                      SELECT 1 FROM coordinator_usage_slices INDEXED BY coordinator_usage_slices_active_idx
                      WHERE status = 'active' AND session_id = s.session_id
                  )",
             )?;
-            stmt.query_map([], |row| row.get::<_, String>(0))?
+            stmt.query_map([kind], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             let mut stmt = conn.prepare(
                 "SELECT s.session_id
                  FROM coordinator_usage_capture_state s
-                 WHERE s.session_id NOT IN (SELECT value FROM json_each(?1))
+                 WHERE s.kind = ?1
+                   AND s.session_id NOT IN (SELECT value FROM json_each(?2))
                    AND NOT EXISTS (
                        SELECT 1 FROM coordinator_usage_slices INDEXED BY coordinator_usage_slices_active_idx
                        WHERE status = 'active' AND session_id = s.session_id
                    )",
             )?;
-            stmt.query_map([super::query_ensure::id_array(listed_session_ids)], |row| {
-                row.get::<_, String>(0)
-            })?
+            stmt.query_map(
+                rusqlite::params![kind, super::query_ensure::id_array(listed_session_ids)],
+                |row| row.get::<_, String>(0),
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
         if stale_sessions.is_empty() {
@@ -646,14 +690,14 @@ fn upsert_sql(merge: bool) -> String {
              model_key, model, input_tokens, output_tokens,
              cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
              cache_read_tokens, rounds, agent_active_ms, usage_unavailable, updated_at,
-             peak_context_tokens, compactions, inbound_turns, experiment_arms
+             peak_context_tokens, compactions, inbound_turns, experiment_arms, kind
          ) VALUES (
              ?1, ?2, ?3, ?4, ?5, ?6,
              ?7, ?8, ?9, ?10, ?11,
              ?12, ?13, ?14, ?15,
              ?16, ?17, ?18,
              ?19, ?20, ?21, ?22, ?23,
-             ?24, ?25, ?26, ?27
+             ?24, ?25, ?26, ?27, ?28
          )
          ON CONFLICT(session_id, bucket_start_epoch_s, model_key) DO UPDATE SET
              id = excluded.id,
@@ -663,6 +707,7 @@ fn upsert_sql(merge: bool) -> String {
              launched_model = COALESCE(excluded.launched_model, coordinator_usage_slices.launched_model),
              host_id = excluded.host_id,
              status = excluded.status,
+             kind = excluded.kind,
              {event_updates},
              model = excluded.model,
              {column_updates},
@@ -677,6 +722,7 @@ fn upsert_sql(merge: bool) -> String {
 fn load_slices(conn: &Connection, session: &str) -> Result<Vec<CoordinatorUsageSlice>> {
     let columns = [
         "session_id",
+        "kind",
         "spawn_token",
         "source",
         "driver",
@@ -780,6 +826,7 @@ fn execute_slice_upsert(stmt: &mut rusqlite::Statement<'_>, slice: &CoordinatorU
         slice.compactions,
         slice.inbound_turns,
         slice.experiment_arms,
+        slice.kind,
     ])?;
     Ok(())
 }
@@ -888,6 +935,7 @@ impl StoredFact {
     fn into_slice(self, session_id: &str, meta: &SessionMeta, status: &str) -> CoordinatorUsageSlice {
         CoordinatorUsageSlice {
             assistant_message_id: self.assistant_message_id,
+            kind: meta.kind.clone(),
             session_id: session_id.to_owned(),
             spawn_token: meta.spawn_token.clone(),
             source: meta.source.clone(),
@@ -920,6 +968,8 @@ impl StoredFact {
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 struct SessionMeta {
+    #[builder(default = default_coordinator_kind())]
+    kind: String,
     experiment_arms: Option<String>,
     spawn_token: Option<String>,
     launched_model: Option<String>,
@@ -939,6 +989,8 @@ struct CaptureStateRow {
     driver: Option<String>,
     host_id: Option<String>,
     experiment_arms: Option<String>,
+    #[builder(default = default_coordinator_kind())]
+    kind: String,
 }
 
 const SELECT_FACT_SQL: &str = "
@@ -1039,7 +1091,7 @@ fn upsert_facts_snapshot(
     let state_row: Option<CaptureStateRow> = conn
         .query_row(
             "SELECT gap, legacy_slices, spawn_token, launched_model, source, driver, host_id,
-                    experiment_arms
+                    experiment_arms, kind
              FROM coordinator_usage_capture_state
              WHERE session_id = ?1",
             [&snapshot.session_id],
@@ -1053,6 +1105,10 @@ fn upsert_facts_snapshot(
                     driver: row.get(5)?,
                     host_id: row.get(6)?,
                     experiment_arms: row.get(7)?,
+                    kind: row
+                        .get::<_, Option<String>>(8)?
+                        .filter(|kind| !kind.is_empty())
+                        .unwrap_or_else(default_coordinator_kind),
                 })
             },
         )
@@ -1080,6 +1136,21 @@ fn upsert_facts_snapshot(
     let sample = incoming_facts.values().next().or_else(|| snapshot.slices.first());
     let legacy_sample = legacy.first();
     let meta = SessionMeta::builder()
+        .kind(if snapshot.kind.is_empty() {
+            sample
+                .map(|s| s.kind.clone())
+                .filter(|kind| !kind.is_empty())
+                .or_else(|| {
+                    state_row
+                        .as_ref()
+                        .map(|s| s.kind.clone())
+                        .filter(|kind| !kind.is_empty())
+                })
+                .or_else(|| legacy_sample.map(|s| s.kind.clone()).filter(|kind| !kind.is_empty()))
+                .unwrap_or_else(default_coordinator_kind)
+        } else {
+            snapshot.kind.clone()
+        })
         .maybe_experiment_arms(experiment_arms)
         .maybe_spawn_token(
             snapshot
@@ -1483,13 +1554,14 @@ fn upsert_facts_snapshot(
         driver: meta.driver,
         host_id: Some(meta.host_id),
         experiment_arms: meta.experiment_arms,
+        kind: meta.kind,
     };
     if state_row.as_ref() != Some(&next_state) {
         conn.execute(
             "INSERT INTO coordinator_usage_capture_state (
                  session_id, gap, legacy_slices, spawn_token, launched_model, source, driver, host_id,
-                 experiment_arms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 experiment_arms, kind
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(session_id) DO UPDATE SET
                  gap = excluded.gap,
                  legacy_slices = excluded.legacy_slices,
@@ -1498,7 +1570,8 @@ fn upsert_facts_snapshot(
                  source = excluded.source,
                  driver = excluded.driver,
                  host_id = excluded.host_id,
-                 experiment_arms = excluded.experiment_arms",
+                 experiment_arms = excluded.experiment_arms,
+                 kind = excluded.kind",
             params![
                 snapshot.session_id,
                 next_state.read_gap,
@@ -1509,6 +1582,7 @@ fn upsert_facts_snapshot(
                 next_state.driver,
                 next_state.host_id,
                 next_state.experiment_arms,
+                next_state.kind,
             ],
         )?;
     }
@@ -1607,7 +1681,7 @@ pub(super) fn query_coordinator_cost_records(
                 cache_creation_tokens, cache_read_tokens,
                 agent_active_ms, usage_unavailable,
                 cache_creation_5m_tokens, cache_creation_1h_tokens,
-                launched_model, rounds, compactions, inbound_turns
+                launched_model, rounds, compactions, inbound_turns, kind
          FROM coordinator_usage_slices
          WHERE bucket_start_epoch_s >= ?1 AND bucket_start_epoch_s < ?2
            AND (
@@ -1625,9 +1699,23 @@ pub(super) fn query_coordinator_cost_records(
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
 }
 
+fn coordinator_kind_from_row(kind: Option<String>) -> String {
+    kind.filter(|kind| !kind.is_empty())
+        .unwrap_or_else(default_coordinator_kind)
+}
+
+fn coordinator_execution_prefix(kind: &str) -> &'static str {
+    if kind == BG_COORDINATOR_USAGE_KIND {
+        BG_COORDINATOR_EXECUTION_ID_PREFIX
+    } else {
+        COORDINATOR_EXECUTION_ID_PREFIX
+    }
+}
+
 fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     let session_id: String = row.get(1)?;
     let status: String = row.get(2)?;
+    let kind = coordinator_kind_from_row(row.get(19)?);
     Ok(CostRunRecord {
         rounds: row.get(16)?,
         peak_context_tokens: None,
@@ -1635,10 +1723,10 @@ fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
         compactions: row.get(17)?,
         inbound_turns: row.get(18)?,
         run_id: row.get(0)?,
-        execution_id: format!("{COORDINATOR_EXECUTION_ID_PREFIX}{session_id}"),
-        work_item_id: COORDINATOR_USAGE_KIND.to_owned(),
-        work_item_name: Some(coordinator_session_label(&session_id)),
-        execution_kind: COORDINATOR_USAGE_KIND.to_owned(),
+        execution_id: format!("{}{session_id}", coordinator_execution_prefix(&kind)),
+        work_item_id: kind.clone(),
+        work_item_name: Some(coordinator_session_label_for(&kind, &session_id)),
+        execution_kind: kind,
         execution_status: status.clone(),
         run_status: status,
         created_at_epoch_s: row.get(3)?,
@@ -1675,7 +1763,7 @@ pub(super) fn query_coordinator_usage_records(
                 cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
                 cache_read_tokens, rounds, agent_active_ms, usage_unavailable,
                 bucket_start_epoch_s, peak_context_tokens, compactions, inbound_turns,
-                experiment_arms
+                experiment_arms, kind
          FROM coordinator_usage_slices
          WHERE bucket_start_epoch_s >= ?1 AND bucket_start_epoch_s < ?2
          ORDER BY bucket_start_epoch_s ASC, id ASC",
@@ -1698,6 +1786,7 @@ fn map_usage_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
     let session_started_at: i64 = row.get(8)?;
     let session_last_event_at: i64 = row.get(9)?;
     let is_completed = status == "completed";
+    let kind = coordinator_kind_from_row(row.get(25)?);
 
     Ok(UsageRunRecord {
         execution_peers: Vec::new(),
@@ -1705,9 +1794,9 @@ fn map_usage_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         run_status: status.clone(),
         run_created_at_epoch_s: row.get(20)?,
         run_host_id: host_id.clone(),
-        execution_id: format!("{COORDINATOR_EXECUTION_ID_PREFIX}{session_id}"),
-        work_item_id: format!("{COORDINATOR_USAGE_KIND}:{session_id}"),
-        execution_kind: COORDINATOR_USAGE_KIND.to_owned(),
+        execution_id: format!("{}{session_id}", coordinator_execution_prefix(&kind)),
+        work_item_id: format!("{kind}:{session_id}"),
+        execution_kind: kind,
         execution_status: status,
         execution_created_at_epoch_s: session_started_at,
         run_started_at_epoch_s: Some(first_event_at),
@@ -1843,6 +1932,55 @@ mod tests {
     }
 
     #[test]
+    fn background_coordinator_slices_project_a_distinct_kind() {
+        let (_dir, db) = open_db();
+        db.upsert_coordinator_session_usage(
+            &CoordinatorSessionSnapshot::builder()
+                .session_id("bg-sess-1")
+                .kind(BG_COORDINATOR_USAGE_KIND)
+                .slices(vec![
+                    CoordinatorUsageSlice::builder()
+                        .kind(BG_COORDINATOR_USAGE_KIND)
+                        .session_id("bg-sess-1")
+                        .source("claude_transcript")
+                        .driver("claude")
+                        .bucket_start_epoch_s(3_600)
+                        .first_event_at(3_650)
+                        .last_event_at(3_900)
+                        .model("claude-opus-4-6")
+                        .input_tokens(40)
+                        .output_tokens(8)
+                        .cache_creation_tokens(0)
+                        .cache_read_tokens(0)
+                        .rounds(1)
+                        .inbound_turns(2)
+                        .build(),
+                ])
+                .build(),
+        )
+        .unwrap();
+
+        let cost = db.cost_records_for_window(0, 10_000).unwrap();
+        assert_eq!(cost.len(), 1);
+        assert_eq!(cost[0].execution_kind, BG_COORDINATOR_USAGE_KIND);
+        assert_eq!(cost[0].work_item_id, BG_COORDINATOR_USAGE_KIND);
+        assert_eq!(
+            cost[0].execution_id,
+            format!("{BG_COORDINATOR_EXECUTION_ID_PREFIX}bg-sess-1")
+        );
+        assert_eq!(
+            cost[0].work_item_name.as_deref(),
+            Some("Background coordinator session bg-sess-1")
+        );
+
+        let usage = db.usage_records_for_window(0, 10_000).unwrap();
+        assert_eq!(usage.runs.len(), 1);
+        assert_eq!(usage.runs[0].execution_kind, BG_COORDINATOR_USAGE_KIND);
+        assert_eq!(usage.runs[0].work_item_id, "bg_coordinator:bg-sess-1");
+        assert_eq!(usage.runs[0].inbound_turns, Some(2));
+    }
+
+    #[test]
     fn legacy_aggregate_upgrade_preserves_known_floor_with_explicit_gap() {
         let (_dir, db) = open_db();
         let path = db.path().to_owned();
@@ -1862,7 +2000,8 @@ mod tests {
                     '20261127_2215_coordinator_usage_facts',
                     '20261127_2305_coordinator_usage_capture_state',
                     '{FACTS_TYPED_AND_INDEXES_MIGRATION_ID}',
-                    '{CONTEXT_EVENTS_MIGRATION_ID}'
+                    '{CONTEXT_EVENTS_MIGRATION_ID}',
+                    '{KIND_MIGRATION_ID}'
                 );"
             ))
             .unwrap();
@@ -1901,7 +2040,8 @@ mod tests {
                 DELETE FROM schema_migrations WHERE id IN (
                     '20261127_2305_coordinator_usage_capture_state',
                     '{FACTS_TYPED_AND_INDEXES_MIGRATION_ID}',
-                    '{CONTEXT_EVENTS_MIGRATION_ID}'
+                    '{CONTEXT_EVENTS_MIGRATION_ID}',
+                    '{KIND_MIGRATION_ID}'
                 );"
             ))
             .unwrap();

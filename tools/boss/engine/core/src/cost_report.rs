@@ -353,7 +353,7 @@ const NO_MODEL_GAP_LABEL: &str = "(no model recorded)";
 /// A coordinator hour with a recorded event but no model calls, token
 /// classes, or capture gap is not a token-measurement unit.
 fn is_event_only_coordinator_record(record: &CostRunRecord) -> bool {
-    record.execution_kind == boss_protocol::COORDINATOR_USAGE_KIND
+    boss_protocol::is_coordinator_usage_kind(&record.execution_kind)
         && record.rounds.is_none()
         && !run_tokens(record).is_measured()
         && record.usage_unavailable.is_none()
@@ -671,7 +671,7 @@ pub fn build_top_cost_report(
             continue;
         }
         excluded_unmeasured_count += 1;
-        if record.execution_kind == boss_protocol::COORDINATOR_USAGE_KIND
+        if boss_protocol::is_coordinator_usage_kind(&record.execution_kind)
             && !measured_sessions.contains(record.execution_id.as_str())
         {
             // An unreadable coordinator is unknown, not absent: list its
@@ -681,7 +681,10 @@ pub fn build_top_cost_report(
                 .or_insert_with(|| {
                     CostUnmeasuredCoordinatorRow::builder()
                         .execution_id(record.execution_id.clone())
-                        .label(boss_protocol::coordinator_session_label(&record.execution_id))
+                        .label(boss_protocol::coordinator_session_label_for(
+                            &record.execution_kind,
+                            &record.execution_id,
+                        ))
                         .status(record.run_status.clone())
                         .maybe_reason(record.usage_unavailable.clone())
                         .build()
@@ -1470,5 +1473,43 @@ mod tests {
             idxs.iter().map(|&i| records[i].run_id.as_str()).collect::<Vec<_>>()
         );
         assert!(top.truncated);
+    }
+
+    #[test]
+    fn unmeasured_bg_coordinator_slice_uses_background_label_and_excludes_event_only_slices() {
+        let mut unusable = record("run_bg_unusable", "bg_coordinator:sess-bg-12345678");
+        unusable.execution_kind = boss_protocol::BG_COORDINATOR_USAGE_KIND.to_owned();
+        unusable.work_item_id.clear();
+        unusable.work_item_name = None;
+        unusable.usage_unavailable = Some("Coordinator transcript not found".to_owned());
+
+        let mut event_only = record("run_bg_event_only", "bg_coordinator:sess-bg-12345678");
+        event_only.execution_kind = boss_protocol::BG_COORDINATOR_USAGE_KIND.to_owned();
+        event_only.work_item_id.clear();
+        event_only.work_item_name = None;
+        event_only.rounds = None;
+        event_only.compactions = Some(0);
+        event_only.inbound_turns = Some(1);
+
+        let top = build_top_cost_report(0, i64::MAX, 10, &[unusable.clone(), event_only.clone()], false, 0);
+        assert!(top.rows.is_empty(), "unmeasured and event-only slices are not ranked");
+        assert_eq!(top.excluded_unmeasured_count, 1);
+        assert_eq!(top.unmeasured_coordinator.len(), 1);
+        assert!(
+            top.unmeasured_coordinator[0]
+                .label
+                .starts_with("Background coordinator session "),
+            "got label: {}",
+            top.unmeasured_coordinator[0].label
+        );
+        assert_eq!(
+            top.unmeasured_coordinator[0].reason.as_deref(),
+            Some("Coordinator transcript not found")
+        );
+
+        let window = build_window_cost_report(0, i64::MAX, &[unusable, event_only], false, 0);
+        assert_eq!(window.overall.runs_measured, 0);
+        assert_eq!(window.overall.runs_unmeasured, 1);
+        assert_eq!(window.overall.runs_total, 1);
     }
 }

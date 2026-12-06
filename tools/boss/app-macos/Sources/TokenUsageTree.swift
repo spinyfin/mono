@@ -135,14 +135,21 @@ struct CoordinatorContextFigures: Hashable {
     /// Sessions the figures cover; set on the Coordinator row only.
     let sessions: UInt32?
     let days: [CoordinatorDayUsage]
+    /// `"coordinator"` or `"bg_coordinator"`; drives inspector wording.
+    var usageKind: String = "coordinator"
 }
 
 enum TokenUsageTree {
     static let coordinatorKind = "coordinator"
-    static let coordinatorID = "coordinator"
     static let coordinatorName = "Coordinator"
+    static let bgCoordinatorKind = "bg_coordinator"
+    static let bgCoordinatorName = "Background Coordinator"
     static let tasklessHeaderID = "taskless"
     static let tasklessHeaderName = "Engine overhead (no task)"
+
+    static func isCoordinatorUsageKind(_ kind: String) -> Bool {
+        kind == coordinatorKind || kind == bgCoordinatorKind
+    }
 
     static func build(_ report: TokenUsageRowsReport) -> [TokenUsageTableNode] {
         if !report.groups.isEmpty {
@@ -150,12 +157,22 @@ enum TokenUsageTree {
         }
         return coordinatorNodes(
             report.taskless,
+            kind: coordinatorKind,
+            name: coordinatorName,
             measurement: report.coordinatorMeasurement,
             context: report.coordinatorContext,
             path: "root"
         )
+            + coordinatorNodes(
+                report.taskless,
+                kind: bgCoordinatorKind,
+                name: bgCoordinatorName,
+                measurement: report.bgCoordinatorMeasurement,
+                context: report.bgCoordinatorContext,
+                path: "root"
+            )
             + taskNodes(report.tasks, path: "root")
-            + tasklessNodes(report.taskless.filter { $0.kind != Self.coordinatorKind }, path: "root")
+            + tasklessNodes(report.taskless.filter { !isCoordinatorUsageKind($0.kind) }, path: "root")
     }
 
     static func sort(_ nodes: [TokenUsageTableNode], by comparators: [KeyPathComparator<TokenUsageTableNode>]) -> [TokenUsageTableNode] {
@@ -247,12 +264,22 @@ enum TokenUsageTree {
         } else {
             children = coordinatorNodes(
                 group.taskless,
+                kind: coordinatorKind,
+                name: coordinatorName,
                 measurement: group.coordinatorMeasurement,
                 context: group.coordinatorContext,
                 path: id
             )
+                + coordinatorNodes(
+                    group.taskless,
+                    kind: bgCoordinatorKind,
+                    name: bgCoordinatorName,
+                    measurement: group.bgCoordinatorMeasurement,
+                    context: group.bgCoordinatorContext,
+                    path: id
+                )
                 + taskNodes(group.tasks, path: id)
-                + tasklessNodes(group.taskless.filter { $0.kind != Self.coordinatorKind }, path: id)
+                + tasklessNodes(group.taskless.filter { !isCoordinatorUsageKind($0.kind) }, path: id)
         }
         return aggregateNode(
             id: id,
@@ -352,7 +379,8 @@ enum TokenUsageTree {
                 compactions: summary.compactions,
                 inboundTurns: summary.inboundTurns,
                 sessions: nil,
-                days: days
+                days: days,
+                usageKind: execution.kind
             )
         } else if !days.isEmpty {
             node.coordinatorContext = CoordinatorContextFigures(
@@ -360,7 +388,8 @@ enum TokenUsageTree {
                 compactions: nil,
                 inboundTurns: nil,
                 sessions: nil,
-                days: days
+                days: days,
+                usageKind: execution.kind
             )
         }
         return node
@@ -445,13 +474,14 @@ enum TokenUsageTree {
     private static func runNode(_ run: RunUsageRow, execution: ExecutionUsageNode, path: String) -> TokenUsageTableNode {
         var node = baseRunNode(run, execution: execution, path: path)
         node.runToolCalls = run.toolCalls
-        if execution.kind == Self.coordinatorKind {
+        if isCoordinatorUsageKind(execution.kind) {
             node.coordinatorContext = CoordinatorContextFigures(
                 peakContextTokens: run.peakContextTokens,
                 compactions: run.compactions,
                 inboundTurns: run.inboundTurns,
                 sessions: nil,
-                days: []
+                days: [],
+                usageKind: execution.kind
             )
         }
         return node
@@ -459,7 +489,7 @@ enum TokenUsageTree {
 
     private static func baseRunNode(_ run: RunUsageRow, execution: ExecutionUsageNode, path: String) -> TokenUsageTableNode {
         let id = "\(path)/run:\(run.runId)"
-        let displayName = execution.kind == Self.coordinatorKind
+        let displayName = isCoordinatorUsageKind(execution.kind)
             ? TokenUsageFormatter.utcTimestampString(epochS: run.startedAtEpochS ?? run.createdAtEpochS)
             : shortRunId(run.runId)
         return TokenUsageTableNode(
@@ -525,18 +555,20 @@ enum TokenUsageTree {
 
     // MARK: - Coordinator
 
-    /// Top-level Coordinator row using the engine-supplied `coordinatorMeasurement`
-    /// so the app never sums executions itself. Each child is a coordinator
-    /// session, expanding to its per-hour / per-model slices.
+    /// Top-level Coordinator or Background Coordinator row using the
+    /// engine-supplied measurement so the app never sums executions itself.
+    /// Each child is a session, expanding to its per-hour / per-model slices.
     private static func coordinatorNodes(
         _ executions: [ExecutionUsageNode],
+        kind: String,
+        name: String,
         measurement: CostMeasurement?,
         context: CoordinatorContextSummary?,
         path: String
     ) -> [TokenUsageTableNode] {
-        let coordinatorExecutions = executions.filter { $0.kind == Self.coordinatorKind }
+        let coordinatorExecutions = executions.filter { $0.kind == kind }
         guard !coordinatorExecutions.isEmpty else { return [] }
-        let id = "\(path)/\(coordinatorID)"
+        let id = "\(path)/\(kind)"
         let children = coordinatorExecutions.map { executionNode($0, path: id) }
         let effective = measurement
             ?? (coordinatorExecutions.count == 1 ? coordinatorExecutions[0].measurement : CostMeasurement.empty)
@@ -545,8 +577,8 @@ enum TokenUsageTree {
             id: id,
             kind: .coordinator,
             children: children,
-            name: coordinatorName,
-            kindLabel: coordinatorKind,
+            name: name,
+            kindLabel: kind,
             driver: uniqueDriver(coordinatorExecutions),
             driverSource: nil,
             model: uniqueModel(coordinatorExecutions),
@@ -606,7 +638,8 @@ enum TokenUsageTree {
                 compactions: $0.compactions,
                 inboundTurns: $0.inboundTurns,
                 sessions: $0.sessions,
-                days: []
+                days: [],
+                usageKind: kind
             )
         }
         return [node]

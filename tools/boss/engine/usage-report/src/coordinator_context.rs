@@ -77,18 +77,31 @@ impl ContextFold {
     }
 }
 
-fn coordinator_runs<'a, 'b>(runs: &'b [&'a RunFacts<'a>]) -> impl Iterator<Item = &'a UsageRunRecord> + 'b {
+fn coordinator_runs_of<'a, 'b>(
+    runs: &'b [&'a RunFacts<'a>],
+    kind: &'a str,
+) -> impl Iterator<Item = &'a UsageRunRecord> + 'b {
     runs.iter()
         .map(|facts| facts.rec)
-        .filter(|rec| rec.execution_kind == boss_protocol::COORDINATOR_USAGE_KIND)
+        .filter(move |rec| rec.execution_kind == kind)
 }
 
-/// The summary over every coordinator slice in `runs`, or `None` when there is
-/// none.
+/// The summary over every interactive coordinator slice in `runs`, or `None`
+/// when there is none.
 pub(crate) fn coordinator_context(runs: &[&RunFacts<'_>]) -> Option<CoordinatorContextSummary> {
+    coordinator_context_for(runs, boss_protocol::COORDINATOR_USAGE_KIND)
+}
+
+/// The summary over every background coordinator slice in `runs`, or `None`
+/// when there is none.
+pub(crate) fn bg_coordinator_context(runs: &[&RunFacts<'_>]) -> Option<CoordinatorContextSummary> {
+    coordinator_context_for(runs, boss_protocol::BG_COORDINATOR_USAGE_KIND)
+}
+
+pub(crate) fn coordinator_context_for(runs: &[&RunFacts<'_>], kind: &str) -> Option<CoordinatorContextSummary> {
     let mut fold = ContextFold::default();
     let mut sessions = BTreeSet::new();
-    for rec in coordinator_runs(runs) {
+    for rec in coordinator_runs_of(runs, kind) {
         sessions.insert(rec.execution_id.as_str());
         fold.add(rec);
     }
@@ -103,7 +116,11 @@ pub(crate) fn coordinator_context(runs: &[&RunFacts<'_>]) -> Option<CoordinatorC
 /// One entry per UTC day of one coordinator session's slices, oldest first.
 pub(crate) fn coordinator_days(members: &[&RunFacts<'_>]) -> Vec<CoordinatorDayUsage> {
     let mut days: std::collections::BTreeMap<i64, ContextFold> = std::collections::BTreeMap::new();
-    for rec in coordinator_runs(members) {
+    for rec in members
+        .iter()
+        .map(|facts| facts.rec)
+        .filter(|rec| boss_protocol::is_coordinator_usage_kind(&rec.execution_kind))
+    {
         let day = rec.run_created_at_epoch_s.div_euclid(SECONDS_PER_DAY) * SECONDS_PER_DAY;
         days.entry(day).or_default().add(rec);
     }
