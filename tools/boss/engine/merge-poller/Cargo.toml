@@ -26,7 +26,6 @@ boss-engine-storage-values = { path = "../storage-values" }
 boss-engine-utils = { path = "../utils" }
 boss-event-bus = { path = "../event-bus" }
 boss-execution-contracts = { path = "../execution-contracts" }
-boss-feature-flags = { path = "../feature-flags" }
 boss-gh-telemetry = { path = "../../gh_telemetry" }
 boss-github = { path = "../../github" }
 boss-metrics = { path = "../metrics" }
