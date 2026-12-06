@@ -1660,11 +1660,11 @@ mod tests {
         use boss_protocol::{DRIVER_SLUG_KIRO, PROVIDER_CREDIT_UNIT_KIRO};
 
         let mut claude = with_claude_driver(measured(record("run_claude", "exec_claude"), 1_000_000, 0, 0, 0));
-        claude.model = Some("claude-sonnet-5".to_owned());
+        claude.model = Some("claude-sonnet-5-5".to_owned());
 
         let mut kiro_full = record("run_kiro_full", "exec_kiro_1");
         kiro_full.driver = Some(DRIVER_SLUG_KIRO.to_owned());
-        kiro_full.model = Some("claude-sonnet-5".to_owned());
+        kiro_full.model = Some("claude-sonnet-5-5".to_owned());
         kiro_full.provider_credits = Some(StoredCredits {
             unit: ProviderCreditUnit::KiroCredit,
             main: Some(0.0891193294527363),
@@ -1675,7 +1675,7 @@ mod tests {
 
         let mut kiro_aux_only = record("run_kiro_aux", "exec_kiro_2");
         kiro_aux_only.driver = Some(DRIVER_SLUG_KIRO.to_owned());
-        kiro_aux_only.model = Some("claude-sonnet-5".to_owned());
+        kiro_aux_only.model = Some("claude-sonnet-5-5".to_owned());
         kiro_aux_only.provider_credits = Some(StoredCredits {
             unit: ProviderCreditUnit::KiroCredit,
             main: None,

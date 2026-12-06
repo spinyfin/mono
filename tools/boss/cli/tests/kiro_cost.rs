@@ -14,9 +14,9 @@ use harness::{TestEngine, create_chore_with, create_product};
 use serde_json::json;
 
 const CAPTURED_KIRO_TRANSCRIPT: &str = concat!(
-    r#"{"id":"t1-start","timestamp":"2026-12-03T06:49:55.000Z","payload":{"type":"turn_start","sessionId":"kiro-cli-s1","turnId":"turn-read","executionId":"turn-read","cliVersion":"3.8.1","modelId":"claude-sonnet-5"}}"#,
+    r#"{"id":"t1-start","timestamp":"2026-12-03T06:49:55.000Z","payload":{"type":"turn_start","sessionId":"kiro-cli-s1","turnId":"turn-read","executionId":"turn-read","cliVersion":"3.8.1","modelId":"claude-sonnet-5-5"}}"#,
     "\n",
-    r#"{"id":"t1-complete","timestamp":"2026-12-03T06:49:59.100Z","payload":{"type":"turn_completion","sessionId":"kiro-cli-s1","turnId":"turn-read","executionId":"turn-read","credits":0.05240020187396351,"cliVersion":"3.8.1","modelId":"claude-sonnet-5"}}"#,
+    r#"{"id":"t1-complete","timestamp":"2026-12-03T06:49:59.100Z","payload":{"type":"turn_completion","sessionId":"kiro-cli-s1","turnId":"turn-read","executionId":"turn-read","credits":0.05240020187396351,"cliVersion":"3.8.1","modelId":"claude-sonnet-5-5"}}"#,
     "\n",
     r#"{"id":"t1-meta","timestamp":"2026-12-03T06:49:59.500Z","payload":{"type":"metadata","sessionId":"kiro-cli-s1","turnId":"turn-read","executionId":"turn-read","contextUsagePercentage":0.5775,"meteringUsage":[{"unit":"credit","usage":0.05240020187396351}]}}"#,
     "\n",
@@ -41,7 +41,7 @@ const CAPTURED_KIRO_TRANSCRIPT: &str = concat!(
 );
 
 const CAPTURED_CLAUDE_TRANSCRIPT: &str = concat!(
-    r#"{"type":"assistant","message":{"id":"msg-claude-1","model":"claude-sonnet-5","usage":{"input_tokens":1000000,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+    r#"{"type":"assistant","message":{"id":"msg-claude-1","model":"claude-sonnet-5-5","usage":{"input_tokens":1000000,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
     "\n",
     r#"{"type":"system","subtype":"turn_duration","uuid":"turn-c1","durationMs":3600000}"#,
     "\n",
@@ -84,7 +84,7 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
 
     let exp_arms = r#"{"kiro_test_exp":"treatment"}"#;
 
-    // 1. Full Kiro run (uses `claude-sonnet-5` to verify USD is NEVER priced
+    // 1. Full Kiro run (uses `claude-sonnet-5-5` to verify USD is NEVER priced
     //    with Anthropic API rates even when the model name matches).
     let kiro_exec = db.create_execution(
         CreateExecutionInput::builder()
@@ -96,7 +96,7 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     db.record_execution_launch(&ExecutionLaunchRecord {
         execution_id: &kiro_exec.id,
         driver: DRIVER_SLUG_KIRO,
-        model: "claude-sonnet-5",
+        model: "claude-sonnet-5-5",
         effort_level: Some(EffortLevel::Small),
         experiment_arms: Some(exp_arms),
     })?;
@@ -113,7 +113,7 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     db.record_execution_launch(&ExecutionLaunchRecord {
         execution_id: &kiro_partial_exec.id,
         driver: DRIVER_SLUG_KIRO,
-        model: "claude-sonnet-5",
+        model: "claude-sonnet-5-5",
         effort_level: Some(EffortLevel::Small),
         experiment_arms: None,
     })?;
@@ -126,7 +126,7 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
         "/tmp/ws-k2",
     )?;
 
-    // 3. Claude run on the same model name (`claude-sonnet-5`), enrolled in the
+    // 3. Claude run on the same model name (`claude-sonnet-5-5`), enrolled in the
     //    same experiment to verify Kiro is left out as `not_applicable`.
     let claude_exec = db.create_execution(
         CreateExecutionInput::builder()
@@ -138,7 +138,7 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     db.record_execution_launch(&ExecutionLaunchRecord {
         execution_id: &claude_exec.id,
         driver: "claude",
-        model: "claude-sonnet-5",
+        model: "claude-sonnet-5-5",
         effort_level: Some(EffortLevel::Medium),
         experiment_arms: Some(exp_arms),
     })?;

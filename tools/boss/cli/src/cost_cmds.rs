@@ -4,10 +4,6 @@
 
 use crate::*;
 
-#[path = "cost_pricing_output.rs"]
-mod pricing_output;
-use pricing_output::*;
-
 #[derive(Debug, Subcommand)]
 pub(crate) enum CostCommand {
     /// Compare Sol-eligible PRs by Sol/Astra arm, including revisions and retries.
@@ -2887,7 +2883,13 @@ mod credits;
 #[path = "cost_reports.rs"]
 mod reports;
 
-use reports::{print_measurement_summary, print_task_cost_report, print_window_cost_report};
+use reports::{
+    format_top_row_usd, format_unpriced_share, print_measurement_summary, print_task_cost_report,
+    print_window_cost_report, with_pricing_caveats,
+};
+
+#[cfg(test)]
+use reports::format_measurement_usd_summary;
 
 #[path = "cost_experiment_health.rs"]
 mod experiment_health;
