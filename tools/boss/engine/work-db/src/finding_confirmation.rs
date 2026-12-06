@@ -40,6 +40,8 @@ pub const CONFIRM_REJECTIONS: &str = "Confirm: the rejections stand";
 pub const OVERTURN_REJECTIONS: &str = "Overturn: fix the rejected findings";
 /// Per-finding choices for a `scope_disposition` decision card.
 pub const SCOPE_ACCEPT: &str = "Accept: leave out of this PR";
+/// Per-finding accept choice when a card mixes scope dispositions and rejections.
+pub const MIXED_ACCEPT: &str = "Accept: defer or confirm rejection";
 pub const SCOPE_FIX: &str = "Fix in this PR";
 pub const SCOPE_BULK_ACCEPT_ALL: &str = "Accept all";
 pub const SCOPE_BULK_FIX_ALL: &str = "Fix all";
@@ -202,7 +204,9 @@ pub(crate) fn is_per_item_scope_decision(answer_type: &OperatorAnswerType) -> bo
     let OperatorAnswerType::PerItemChoice { choices, .. } = answer_type else {
         return false;
     };
-    choices.len() == 2 && choices.iter().any(|c| c == SCOPE_ACCEPT) && choices.iter().any(|c| c == SCOPE_FIX)
+    choices.len() == 2
+        && choices.iter().any(|c| c == SCOPE_ACCEPT || c == MIXED_ACCEPT)
+        && choices.iter().any(|c| c == SCOPE_FIX)
 }
 
 /// Whether `question` is the recognised confirm/overturn decision (either
@@ -214,6 +218,7 @@ pub(crate) fn is_confirmation_decision(question: &OperatorQuestion) -> bool {
         || [
             (CONFIRM_REJECTIONS, OVERTURN_REJECTIONS),
             (SCOPE_ACCEPT, SCOPE_FIX),
+            (MIXED_ACCEPT, SCOPE_FIX),
             (LEGACY_CONFIRM_SCOPE, LEGACY_REJECT_SCOPE),
             (CONFIRM_MIXED, REJECT_MIXED),
         ]
@@ -239,27 +244,14 @@ fn is_scope_disposition(disposition: &str) -> bool {
 fn matches_scope_confirmation(question: &OperatorQuestion, owed: &[OwedRejection]) -> bool {
     if let OperatorAnswerType::PerItemChoice { items, choices, .. } = &question.answer_type {
         return choices.len() == 2
-            && choices.iter().any(|c| c == SCOPE_ACCEPT)
+            && choices.iter().any(|c| c == SCOPE_ACCEPT || c == MIXED_ACCEPT)
             && choices.iter().any(|c| c == SCOPE_FIX)
             && owed.iter().all(|r| items.iter().any(|item| item.id == r.finding_id));
     }
     matches_choices(question, (SCOPE_ACCEPT, SCOPE_FIX))
+        || matches_choices(question, (MIXED_ACCEPT, SCOPE_FIX))
         || matches_choices(question, (LEGACY_CONFIRM_SCOPE, LEGACY_REJECT_SCOPE))
         || matches_choices(question, (CONFIRM_MIXED, REJECT_MIXED))
-}
-
-fn decision_choices(owed: &[OwedRejection]) -> (&'static str, &'static str) {
-    let scopes = owed
-        .iter()
-        .filter(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
-        .count();
-    if scopes == 0 {
-        (CONFIRM_REJECTIONS, OVERTURN_REJECTIONS)
-    } else if scopes == owed.len() {
-        (SCOPE_ACCEPT, SCOPE_FIX)
-    } else {
-        (CONFIRM_MIXED, REJECT_MIXED)
-    }
 }
 
 fn non_empty_trimmed(text: &str) -> Option<String> {
@@ -298,7 +290,7 @@ fn one_line_finding_summary(detail: &str) -> Option<String> {
 }
 
 /// Cut at `. ` only when it ends a sentence: skip `e.g.` / `i.e.` / `etc.`
-/// and cuts whose following character is lowercase.
+/// at a word boundary and cuts whose following character is lowercase.
 fn first_sentence_cut(text: &str) -> &str {
     const ABBREVIATIONS: &[&str] = &[
         "e.g.", "i.e.", "etc.", "vs.", "cf.", "mr.", "mrs.", "ms.", "dr.", "approx.",
@@ -307,9 +299,12 @@ fn first_sentence_cut(text: &str) -> &str {
     while let Some(rel) = text[search_from..].find(". ") {
         let period = search_from + rel;
         let prefix = &text[..=period];
-        let is_abbrev = ABBREVIATIONS
-            .iter()
-            .any(|abbrev| prefix.to_ascii_lowercase().ends_with(abbrev));
+        let lower_prefix = prefix.to_ascii_lowercase();
+        let is_abbrev = ABBREVIATIONS.iter().any(|abbrev| {
+            lower_prefix
+                .strip_suffix(abbrev)
+                .is_some_and(|before| before.chars().next_back().is_none_or(|ch| !ch.is_alphanumeric()))
+        });
         let next = text[period + 2..].chars().next();
         let follows_lowercase = next.is_some_and(|ch| ch.is_lowercase());
         if !is_abbrev && !follows_lowercase {
@@ -389,32 +384,62 @@ fn cites_separate_pr(text: &str) -> bool {
     has_pr_ref && has_separate_wording
 }
 
-fn production_data_needles() -> &'static [&'static str] {
-    &[
-        "production calibration",
-        "production data",
-        "production snapshot",
-        "production database",
-        "production db",
-        "live production",
-        "prod data",
-        "prod snapshot",
-    ]
+fn requires_production_data(text: &str) -> bool {
+    contains_any(
+        text,
+        &[
+            "requires production data",
+            "require production data",
+            "needs production data",
+            "need production data",
+            "requires production database",
+            "require production database",
+            "needs production database",
+            "need production database",
+            "requires production db",
+            "needs production db",
+            "requires production snapshot",
+            "needs production snapshot",
+            "requires production calibration",
+            "needs production calibration",
+            "requires live production",
+            "require live production",
+            "needs live production",
+            "need live production",
+            "against the live production",
+            "against live production",
+            "against the production database",
+            "against production database",
+            "live production data",
+            "live production database",
+            "live production db",
+            "live production metrics",
+            "live production snapshot",
+            "production data unavailable",
+            "production database unavailable",
+            "cannot reach production",
+        ],
+    )
 }
 
-fn external_access_needles() -> &'static [&'static str] {
-    &[
-        "requires credentials",
-        "live credentials",
-        "external credentials",
-        "production credentials",
-        "requires human",
-        "requires operator",
-        "manual operator",
-        "cannot be run in this environment",
-        "cannot run in sandbox",
-        "sandbox prevents",
-    ]
+fn requires_external_access(text: &str) -> bool {
+    contains_any(
+        text,
+        &[
+            "requires credentials",
+            "require credentials",
+            "needs credentials",
+            "live credentials",
+            "external credentials",
+            "production credentials",
+            "requires human",
+            "requires operator",
+            "manual operator",
+            "cannot be run in this environment",
+            "cannot run in sandbox",
+            "sandbox prevents",
+        ],
+    )
 }
 
 fn contradicts_production_need(text: &str) -> bool {
@@ -423,12 +448,43 @@ fn contradicts_production_need(text: &str) -> bool {
         &[
             "production data is not needed",
             "production data not needed",
+            "production data is not required",
+            "production data not required",
             "does not require production",
             "doesn't require production",
+            "does not require live production",
+            "doesn't require live production",
             "does not need production",
             "doesn't need production",
+            "does not need live production",
+            "doesn't need live production",
             "no production data",
+            "no live production",
             "without production data",
+            "without live production",
+        ],
+    )
+}
+
+fn contradicts_external_access_need(text: &str) -> bool {
+    contains_any(
+        text,
+        &[
+            "does not require credentials",
+            "doesn't require credentials",
+            "does not need credentials",
+            "doesn't need credentials",
+            "no credentials needed",
+            "no credentials required",
+            "without credentials",
+            "without live credentials",
+            "without external credentials",
+            "does not require human",
+            "doesn't require human",
+            "does not require operator",
+            "doesn't require operator",
+            "can run in sandbox",
+            "can be run in sandbox",
         ],
     )
 }
@@ -451,7 +507,8 @@ fn looks_automatable(reviewer_text: &str) -> bool {
 
 /// Per-finding recommendation grounded in reviewer- or engine-owned signals.
 /// Worker evidence never sets `recommended_choice` by itself; at most it is
-/// quoted as an attributed note.
+/// quoted as an attributed note. Negated or conflicting signals suppress a
+/// directional recommendation rather than being resolved by branch order.
 fn scope_finding_recommendation(
     finding: Option<&ParsedRevisionFinding>,
     evidence: &str,
@@ -462,13 +519,27 @@ fn scope_finding_recommendation(
     let reviewer = format!("{title}\n{detail}\n{rationale}").to_ascii_lowercase();
     let worker = evidence.to_ascii_lowercase();
 
-    if looks_automatable(&reviewer) {
-        return ("Automatable in this PR.".into(), Some(SCOPE_FIX));
-    }
+    let reviewer_negates_production = contradicts_production_need(&reviewer);
+    let worker_negates_production = contradicts_production_need(&worker);
+    let reviewer_negates_external = contradicts_external_access_need(&reviewer);
+    let worker_negates_external = contradicts_external_access_need(&worker);
 
-    let reviewer_production = contains_any(&reviewer, production_data_needles());
-    if reviewer_production && contradicts_production_need(&worker) {
+    let reviewer_automatable = looks_automatable(&reviewer);
+    let reviewer_production =
+        requires_production_data(&reviewer) && !reviewer_negates_production && !worker_negates_production;
+    let reviewer_external =
+        requires_external_access(&reviewer) && !reviewer_negates_external && !worker_negates_external;
+    let reviewer_blob = format!("{title}\n{detail}\n{rationale}");
+    let reviewer_separate_pr = cites_separate_pr(&reviewer_blob);
+
+    let wants_fix = reviewer_automatable;
+    let wants_accept = reviewer_production || reviewer_external || reviewer_separate_pr;
+
+    if wants_fix && wants_accept {
         return ("No recommendation.".into(), None);
+    }
+    if wants_fix {
+        return ("Automatable in this PR.".into(), Some(SCOPE_FIX));
     }
     if reviewer_production {
         return (
@@ -476,26 +547,23 @@ fn scope_finding_recommendation(
             Some(SCOPE_ACCEPT),
         );
     }
-
-    if contains_any(&reviewer, external_access_needles()) {
+    if reviewer_external {
         return (
             "Worker cannot do this: requires external credentials or manual access.".into(),
             Some(SCOPE_ACCEPT),
         );
     }
-
-    let reviewer_blob = format!("{title}\n{detail}\n{rationale}");
-    if cites_separate_pr(&reviewer_blob) {
+    if reviewer_separate_pr {
         return (
             "Tracked in a separate PR cited by the finding.".into(),
             Some(SCOPE_ACCEPT),
         );
     }
 
-    if contains_any(&worker, production_data_needles()) {
+    if requires_production_data(&worker) && !worker_negates_production {
         return ("Worker states this needs production data.".into(), None);
     }
-    if contains_any(&worker, external_access_needles()) {
+    if requires_external_access(&worker) && !worker_negates_external {
         return (
             "Worker states this needs external credentials or manual access.".into(),
             None,
@@ -567,6 +635,11 @@ fn build_scope_decision_question(
     let pr_number = subject.as_ref().and_then(|s| s.pr_number);
     let scope_count = owed.iter().filter(|r| is_scope_disposition(&r.disposition)).count();
     let rejection_count = owed.len().saturating_sub(scope_count);
+    let accept_choice = if rejection_count == 0 {
+        SCOPE_ACCEPT
+    } else {
+        MIXED_ACCEPT
+    };
     let items: Vec<OperatorChoiceItem> = owed
         .iter()
         .map(|r| {
@@ -576,12 +649,32 @@ fn build_scope_decision_question(
                 .unwrap_or_else(|| r.finding_id.clone());
             let detail = finding.map_or("", |f| f.detail.as_str());
             let rationale = finding.and_then(|f| f.resolution_rationale.as_deref()).unwrap_or("");
-            let summary = one_line_finding_summary(detail);
+            let is_scope = is_scope_disposition(&r.disposition);
+            let raw_summary = one_line_finding_summary(detail);
+            let summary = if rejection_count > 0 {
+                let kind_prefix = if is_scope {
+                    "Proposed deferral".to_owned()
+                } else {
+                    format!("Rejected ({})", r.disposition)
+                };
+                Some(match raw_summary {
+                    Some(s) => format!("{kind_prefix}: {s}"),
+                    None => format!("{kind_prefix}."),
+                })
+            } else {
+                raw_summary
+            };
             let file = finding.and_then(|f| non_empty_trimmed(&f.file));
             let evidence = non_empty_trimmed(&r.evidence);
-            let (recommendation, recommended_choice) = scope_finding_recommendation(finding, &r.evidence);
+            let (recommendation, recommended_choice) = if is_scope {
+                let (rec, choice) = scope_finding_recommendation(finding, &r.evidence);
+                let mapped = choice.map(|c| if c == SCOPE_ACCEPT { accept_choice } else { c });
+                (rec, mapped)
+            } else {
+                ("No recommendation.".into(), None)
+            };
             let (source_url, source_label) = source_link_for_finding(&[detail, rationale], pr_url, pr_number);
-            let kind_detail = if is_scope_disposition(&r.disposition) {
+            let kind_detail = if is_scope {
                 "Proposed as deferred scope.".to_owned()
             } else {
                 format!("Rejected as {}.", r.disposition)
@@ -626,7 +719,7 @@ fn build_scope_decision_question(
         text,
         answer_type: OperatorAnswerType::PerItemChoice {
             items,
-            choices: vec![SCOPE_ACCEPT.to_owned(), SCOPE_FIX.to_owned()],
+            choices: vec![accept_choice.to_owned(), SCOPE_FIX.to_owned()],
             bulk_labels: vec![SCOPE_BULK_ACCEPT_ALL.to_owned(), SCOPE_BULK_FIX_ALL.to_owned()],
             subject,
         },
@@ -655,32 +748,6 @@ fn format_owed_list(owed: &[OwedRejection], titles: &HashMap<String, ParsedRevis
 
 fn decision_explanation(owed: &[OwedRejection], titles: &HashMap<String, ParsedRevisionFinding>) -> String {
     let list = format_owed_list(owed, titles);
-    let (confirm, reject) = decision_choices(owed);
-    if confirm == CONFIRM_MIXED {
-        let scopes: Vec<_> = owed
-            .iter()
-            .filter(|r| r.disposition == boss_protocol::SCOPE_DISPOSITION)
-            .cloned()
-            .collect();
-        let rejections: Vec<_> = owed
-            .iter()
-            .filter(|r| r.disposition != boss_protocol::SCOPE_DISPOSITION)
-            .cloned()
-            .collect();
-        return format!(
-            "Context:\nThe revision proposes leaving some findings out of this PR and rejects other findings as wrongly raised.\n{confirm}: accept both the scope dispositions and the rejections.\n{reject}: resume the revision to fix both sets of findings.\nRecommendation:\nConfirm only if the evidence supports both sets; otherwise reject.\nDetails:\nScope dispositions:\n{}\nRejected findings:\n{}",
-            format_owed_list(&scopes, titles),
-            format_owed_list(&rejections, titles)
-        );
-    }
-    if confirm == SCOPE_ACCEPT {
-        return format!(
-            "Context:\nThe revision proposes leaving review findings out of this PR.\n\
-             {SCOPE_ACCEPT}: record the accepted finding as deferred scope with its evidence.\n\
-             {SCOPE_FIX}: resume the revision to fix the rejected finding in this PR.\n\
-             Details:\n{list}"
-        );
-    }
     format!(
         "Context:\nThis revision rejected review findings as wrong, with evidence, and the repo owner \
          has to confirm that. The rejections are listed under Details.\n\
@@ -700,17 +767,11 @@ fn build_decision_question(
     if has_scope(owed) {
         return build_scope_decision_question(owed, titles, subject);
     }
-    let (confirm, reject) = decision_choices(owed);
-    let text = if confirm == CONFIRM_MIXED {
-        "Accept the scope dispositions and confirm the other findings were wrongly raised?".into()
-    } else {
-        "Confirm that these review findings were wrongly raised?".into()
-    };
     OperatorQuestion {
-        text,
+        text: "Confirm that these review findings were wrongly raised?".into(),
         answer_type: OperatorAnswerType::multiple_choice(vec![
-            OperatorChoiceOption::resume(confirm),
-            OperatorChoiceOption::resume(reject),
+            OperatorChoiceOption::resume(CONFIRM_REJECTIONS),
+            OperatorChoiceOption::resume(OVERTURN_REJECTIONS),
         ]),
         explanation: decision_explanation(owed, titles),
     }
@@ -765,9 +826,13 @@ pub(crate) fn refuse_unconfirmed_finish(
     let subject = resolve_question_subject(conn, &execution.work_item_id)?;
     let decision = build_decision_question(&owed, &titles, subject);
     let (confirm, reject) = if has_scope(&owed) {
-        (SCOPE_ACCEPT, SCOPE_FIX)
+        if owed.iter().all(|r| is_scope_disposition(&r.disposition)) {
+            (SCOPE_ACCEPT, SCOPE_FIX)
+        } else {
+            (MIXED_ACCEPT, SCOPE_FIX)
+        }
     } else {
-        decision_choices(&owed)
+        (CONFIRM_REJECTIONS, OVERTURN_REJECTIONS)
     };
     let matches_required = if has_scope(&owed) {
         question.is_some_and(|q| matches_scope_confirmation(q, &owed))
@@ -965,14 +1030,14 @@ pub(crate) fn raise_engine_decision_in_tx(
 pub(crate) fn is_confirm_answer(choice: &str) -> bool {
     matches!(
         choice,
-        SCOPE_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_REJECTIONS | CONFIRM_MIXED
+        SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_REJECTIONS | CONFIRM_MIXED
     )
 }
 
 /// Store the owner's answer on every disposition the decision covers.
 pub(crate) fn record_answer(tx: &Connection, question_id: &str, choice: &str, now: &str) -> Result<()> {
     let answer = match choice {
-        CONFIRM_REJECTIONS | SCOPE_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_MIXED => ANSWER_CONFIRMED,
+        CONFIRM_REJECTIONS | SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE | CONFIRM_MIXED => ANSWER_CONFIRMED,
         OVERTURN_REJECTIONS | SCOPE_FIX | LEGACY_REJECT_SCOPE | REJECT_MIXED => ANSWER_OVERTURNED,
         _ => return Ok(()),
     };
@@ -994,7 +1059,7 @@ pub(crate) fn record_per_item_answer(
 ) -> Result<()> {
     for (finding_id, choice) in choices {
         let answer = match choice.as_str() {
-            SCOPE_ACCEPT | LEGACY_CONFIRM_SCOPE => ANSWER_CONFIRMED,
+            SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE => ANSWER_CONFIRMED,
             SCOPE_FIX | LEGACY_REJECT_SCOPE => ANSWER_OVERTURNED,
             _ => continue,
         };
@@ -1078,7 +1143,7 @@ pub(crate) fn apply_per_item_answer_in_tx(
     let mut rejected: Vec<&OperatorChoiceItem> = Vec::new();
     for item in items {
         match selected.get(&item.id).map(String::as_str) {
-            Some(SCOPE_ACCEPT | LEGACY_CONFIRM_SCOPE) => {
+            Some(SCOPE_ACCEPT | MIXED_ACCEPT | LEGACY_CONFIRM_SCOPE) => {
                 if is_scope_item(item) {
                     accepted_scope.push(item);
                 }
@@ -1891,6 +1956,63 @@ mod tests {
             assert_eq!(rec, "Worker states this needs production data.");
             assert_eq!(choice, None);
         }
+
+        // A non-test code fix that merely mentions production data gets no directional recommendation.
+        {
+            let (rec, choice) = scope_finding_recommendation(
+                Some(
+                    &ParsedRevisionFinding::builder()
+                        .id("C13")
+                        .severity(ReviewFindingSeverity::Medium)
+                        .sources(vec!["codex_reviewer".into()])
+                        .title("Redact production data from logs")
+                        .detail("Ensure log lines strip sensitive fields before writing.")
+                        .file("src/logging.rs")
+                        .build(),
+                ),
+                "src/logging.rs:20 logs only structured keys.",
+            );
+            assert_eq!(rec, "No recommendation.");
+            assert_eq!(choice, None);
+        }
+
+        // A negated reviewer requirement does not recommend Accept.
+        {
+            let (rec, choice) = scope_finding_recommendation(
+                Some(
+                    &ParsedRevisionFinding::builder()
+                        .id("C14")
+                        .severity(ReviewFindingSeverity::Medium)
+                        .sources(vec!["codex_reviewer".into()])
+                        .title("Redact production data from logs")
+                        .detail("This does not require production data; sanitize the formatter directly.")
+                        .file("src/logging.rs")
+                        .build(),
+                ),
+                "src/logging.rs:20 logs only structured keys.",
+            );
+            assert_eq!(rec, "No recommendation.");
+            assert_eq!(choice, None);
+        }
+
+        // Conflicting reviewer signals (integration test + live production/credentials) suppress direction.
+        {
+            let (rec, choice) = scope_finding_recommendation(
+                Some(
+                    &ParsedRevisionFinding::builder()
+                        .id("C15")
+                        .severity(ReviewFindingSeverity::High)
+                        .sources(vec!["codex_reviewer".into()])
+                        .title("Run the integration test against the live production database; requires credentials")
+                        .detail("Verify schema compatibility against the live production database.")
+                        .file("tests/integration.rs")
+                        .build(),
+                ),
+                "Sandbox lacks production credentials at tests/integration.rs:10.",
+            );
+            assert_eq!(rec, "No recommendation.");
+            assert_eq!(choice, None);
+        }
     }
 
     #[test]
@@ -1902,6 +2024,18 @@ mod tests {
         assert_eq!(
             one_line_finding_summary("Do the first thing. Then do the second.").as_deref(),
             Some("Do the first thing.")
+        );
+        assert_eq!(
+            one_line_finding_summary("Retry failed items. Then log.").as_deref(),
+            Some("Retry failed items.")
+        );
+        assert_eq!(
+            one_line_finding_summary("Covers two systems. Also X.").as_deref(),
+            Some("Covers two systems.")
+        );
+        assert_eq!(
+            one_line_finding_summary("See Dr. Smith for details. Next sentence.").as_deref(),
+            Some("See Dr. Smith for details.")
         );
     }
 

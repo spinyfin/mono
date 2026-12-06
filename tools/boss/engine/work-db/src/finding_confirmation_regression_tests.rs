@@ -124,6 +124,7 @@ fn answered_scope_and_mixed_findings_survive_redispatch_and_repeated_proposals()
         db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
             .unwrap();
         let question_id = db.list_operator_questions(&task).unwrap()[0].question.id.clone();
+        let accept_label = if count == 1 { SCOPE_ACCEPT } else { MIXED_ACCEPT };
         db.answer_operator_question(
             &question_id,
             OperatorAnswer::PerItemChoice {
@@ -133,7 +134,7 @@ fn answered_scope_and_mixed_findings_survive_redispatch_and_repeated_proposals()
                     .map(|finding| {
                         (
                             finding.id.clone().expect("fixture findings have ids"),
-                            SCOPE_ACCEPT.to_owned(),
+                            accept_label.to_owned(),
                         )
                     })
                     .collect(),
@@ -261,8 +262,10 @@ fn pending_scope_does_not_trigger_a_below_majority_rejection_in_either_order() {
 fn mixed_decision_names_scope_and_rejections_and_renders_clean_details() {
     let mut review = medium_findings(2);
     review.findings[0].required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
+    review.findings[0].detail = "Production calibration snapshot requires live production database metrics.".into();
     review.findings[0].resolution_rationale = Some("Cite mono#3780 and src/lib.rs:42.".into());
     review.findings[1].severity = ReviewFindingSeverity::High;
+    review.findings[1].title = "Add a test for edge case".into();
     let (db, task, execution, _) = fixture_for_review("mixed", &review);
     dispose(&db, &task, &execution, "f_1", FindingDisposition::ScopeDisposition).unwrap();
     dispose(&db, &task, &execution, "f_2", FindingDisposition::RejectedPremise).unwrap();
@@ -278,12 +281,31 @@ fn mixed_decision_names_scope_and_rejections_and_renders_clean_details() {
             question.answer_type
         );
     };
-    assert_eq!(choices, &[SCOPE_ACCEPT, SCOPE_FIX]);
+    assert_eq!(choices, &[MIXED_ACCEPT, SCOPE_FIX]);
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].id, "f_1");
     assert_eq!(items[0].detail.as_deref(), Some("Proposed as deferred scope."));
+    assert!(
+        items[0]
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Proposed deferral: ")),
+        "{:?}",
+        items[0].summary
+    );
+    assert_eq!(items[0].recommended_choice.as_deref(), Some(MIXED_ACCEPT));
     assert_eq!(items[1].id, "f_2");
     assert_eq!(items[1].detail.as_deref(), Some("Rejected as rejected_premise."));
+    assert!(
+        items[1]
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Rejected (rejected_premise): ")),
+        "{:?}",
+        items[1].summary
+    );
+    assert_eq!(items[1].recommendation.as_deref(), Some("No recommendation."));
+    assert_eq!(items[1].recommended_choice, None);
     assert!(question.explanation.contains("records it as deferred scope"));
     assert!(!question.explanation.contains("**Finding id:**"));
     assert!(!question.explanation.contains("Review summary"));
@@ -576,7 +598,7 @@ fn mixed_scope_and_rejection_answers_independently_and_records_deferral() {
     db.answer_operator_question(
         &stored.id,
         OperatorAnswer::PerItemChoice {
-            choices: BTreeMap::from([("f_1".into(), SCOPE_ACCEPT.into()), ("f_2".into(), SCOPE_FIX.into())]),
+            choices: BTreeMap::from([("f_1".into(), MIXED_ACCEPT.into()), ("f_2".into(), SCOPE_FIX.into())]),
         },
     )
     .unwrap();

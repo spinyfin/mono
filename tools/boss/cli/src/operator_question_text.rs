@@ -113,6 +113,9 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
             if let Some(summary) = item.summary.as_deref().filter(|s| !s.is_empty()) {
                 lines.push(format!("      Summary: {summary}"));
             }
+            if let Some(detail) = item.detail.as_deref().filter(|s| !s.is_empty()) {
+                lines.push(format!("      Detail: {detail}"));
+            }
             if let Some(recommendation) = item.recommendation.as_deref().filter(|s| !s.is_empty()) {
                 lines.push(format!("      Recommendation: {recommendation}"));
             }
@@ -389,5 +392,50 @@ mod tests {
         );
         assert!(scope.contains("    Accept all (--choice \"Accept all\")"), "{scope}");
         assert!(scope.contains("    Fix all (--choice \"Fix all\")"), "{scope}");
+    }
+
+    #[test]
+    fn a_mixed_per_item_question_renders_each_finding_with_its_disposition_kind() {
+        let scope_item = OperatorChoiceItem::builder()
+            .id("C1")
+            .label("Production calibration snapshot not performed")
+            .severity("high")
+            .summary("Proposed deferral: Requires live production database metrics.")
+            .detail("Proposed as deferred scope.")
+            .recommendation("Worker cannot do this: requires production data.")
+            .recommended_choice("Accept: defer or confirm rejection")
+            .evidence("Sandbox cannot reach production DB.")
+            .build();
+        let rejected_item = OperatorChoiceItem::builder()
+            .id("C2")
+            .label("Add a test for empty input")
+            .severity("high")
+            .summary("Rejected (rejected_premise): Missing test for empty input.")
+            .detail("Rejected as rejected_premise.")
+            .recommendation("No recommendation.")
+            .evidence("src/lib.rs:42 already covers empty input.")
+            .build();
+        let rendered = operator_question_lines(&record(
+            OperatorAnswerType::PerItemChoice {
+                items: vec![scope_item, rejected_item],
+                choices: vec!["Accept: defer or confirm rejection".into(), "Fix in this PR".into()],
+                bulk_labels: vec!["Accept all".into(), "Fix all".into()],
+                subject: None,
+            },
+            None,
+        ))
+        .join("\n");
+        assert!(
+            rendered.contains("    C1 [high] Production calibration snapshot not performed\n      Summary: Proposed deferral: Requires live production database metrics.\n      Detail: Proposed as deferred scope."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("    C2 [high] Add a test for empty input\n      Summary: Rejected (rejected_premise): Missing test for empty input.\n      Detail: Rejected as rejected_premise."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("    Accept: defer or confirm rejection"),
+            "{rendered}"
+        );
     }
 }
