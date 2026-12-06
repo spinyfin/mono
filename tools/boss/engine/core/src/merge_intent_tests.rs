@@ -239,12 +239,17 @@ fn a_product_the_engine_cannot_merge_for_returns_to_review_as_before() {
         assert_eq!(end.status, MERGE_INTENT_LAPSED);
         assert_eq!(end.reason, MERGE_INTENT_REASON_ATTEMPT_ENDED);
     }
-    let end = returned(decide(&intent(Some(APPROVED)), Some(FIXED), trunk(fixes(1, 1))));
-    assert_eq!(end.status, MERGE_INTENT_NEEDS_REVIEW);
-    assert_eq!(end.reason, MERGE_INTENT_REASON_NO_DECISION);
+}
+
+#[test]
+fn an_accounted_repair_is_compared_even_when_the_engine_cannot_merge() {
     assert_eq!(
-        end.detail.as_deref(),
-        Some("Review before merging again: automatic CI and conflict fixes changed the PR (aaaaaaa → bbbbbbb).")
+        remerged(decide(&intent(Some(APPROVED)), Some(FIXED), trunk(fixes(0, 2)))),
+        (FIXED.to_owned(), RemergeBasis::Repair)
+    );
+    assert_eq!(
+        remerged(decide(&intent(Some(APPROVED)), Some(FIXED), trunk(fixes(1, 1)))),
+        (FIXED.to_owned(), RemergeBasis::Repair)
     );
 }
 
@@ -1981,6 +1986,52 @@ async fn a_trunk_product_is_never_merged_through_github() {
     let shown = f.on_card().unwrap();
     assert_eq!(shown.status, MERGE_INTENT_LAPSED);
     assert_eq!(shown.reason.as_deref(), Some(MERGE_INTENT_REASON_ATTEMPT_ENDED));
+}
+
+#[tokio::test]
+async fn a_trunk_conflict_fix_with_equivalent_authored_lines_does_not_need_review() {
+    let f = fixture(APPROVED);
+    f.db.set_product_merge_mechanism(&f.candidate.product_id, Some("trunk_queue"))
+        .unwrap();
+    f.request_accepted(APPROVED);
+    f.attempt_ended();
+    let repair = conflict_attempt(&f, APPROVED, "base");
+    f.db.mark_conflict_resolution_succeeded(&repair, Some(FIXED)).unwrap();
+    f.probe(FIXED, "success");
+    f.settle().await;
+    assert!(f.github.merges().is_empty(), "Trunk does not merge through GitHub");
+    let shown = f.on_card().unwrap();
+    assert_eq!(shown.status, MERGE_INTENT_ACTIVE);
+    assert_eq!(shown.decided_head_sha.as_deref(), Some(FIXED));
+    assert!(
+        shown.detail.as_deref().unwrap().contains("Same behavior"),
+        "{}",
+        shown.detail.unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_conflict_fix_that_changes_authored_lines_needs_review_naming_files() {
+    let f = fixture(APPROVED);
+    f.request_accepted(APPROVED);
+    f.attempt_ended();
+    let repair = conflict_attempt(&f, APPROVED, "base");
+    f.db.mark_conflict_resolution_succeeded(&repair, Some(FIXED)).unwrap();
+    f.probe(FIXED, "success");
+    let review = VerdictReview {
+        repaired: FIXED,
+        verdict: boss_engine_merge_intent_review::Decision::NeedsReview(
+            "Enrolls every driver instead of only the approved drivers. (src/feature.rs)".into(),
+        ),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+    assert!(f.github.merges().is_empty());
+    let shown = f.on_card().unwrap();
+    assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
+    let detail = shown.detail.unwrap();
+    assert!(detail.contains("src/feature.rs"), "{detail}");
+    assert!(detail.contains("Enrolls every driver"), "{detail}");
 }
 
 /// A request withdrawn while GitHub is being called must not leave a
