@@ -219,6 +219,31 @@ impl ConversationReducer {
         self.queue_state.last_intent_seq
     }
 
+    /// True when a coordinator turn is currently in flight (a `session/prompt`
+    /// request awaiting its response or an open agent-started turn).
+    pub fn has_active_turn_now(&self) -> bool {
+        self.has_active_turn() || self.queue_state.queue.has_active_turn()
+    }
+
+    /// Number of currently running coordinator subagents: both native AIR
+    /// `Agent` items with `CoordinatorChatAgentStatus::Running` and legacy
+    /// `pending_background_launches`.
+    pub fn running_subagent_count(&self) -> usize {
+        let native_running = self
+            .items
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    &item.kind,
+                    CoordinatorChatItemKind::Agent(agent)
+                        if agent.status == boss_protocol::CoordinatorChatAgentStatus::Running
+                )
+            })
+            .count();
+        native_running + self.wire.turns.pending_background_launches.len()
+    }
+
     /// Client JSON-RPC request ids still awaiting a response from the agent.
     ///
     /// On engine restart, register each of these with
@@ -329,6 +354,27 @@ impl ConversationReducer {
                     delta.upserted_item_ids.push(id);
                 }
             }
+            IntentRecordKind::Notice {
+                notice_kind,
+                text,
+                wire_seq,
+            } => {
+                let id = format!("intent-notice-{}", record.seq);
+                self.insert_item(CoordinatorChatItem {
+                    id: id.clone(),
+                    seq: *wire_seq,
+                    updated_seq: *wire_seq,
+                    ts_ms: record.ts_ms,
+                    kind: CoordinatorChatItemKind::Notice(CoordinatorChatNoticeItem {
+                        notice_kind: *notice_kind,
+                        text: self.redactor.redact_str(text),
+                        pre_tokens: None,
+                        post_tokens: None,
+                        trigger: None,
+                    }),
+                });
+                delta.upserted_item_ids.push(id);
+            }
         }
         delta
     }
@@ -362,7 +408,21 @@ impl ConversationReducer {
 
     /// Inserts `item` into `self.items.items` in non-decreasing `seq` order,
     /// shifting any stored item indices at or after the insertion point.
+    ///
+    /// Wire items at `seq` always precede `intent-notice-*` items anchored at
+    /// the same `wire_seq`, so live traffic and intent-first replay produce
+    /// identical item ordering.
     fn insert_item(&mut self, item: CoordinatorChatItem) -> usize {
+        if !item.id.starts_with("intent-notice-") {
+            let idx = self.items.items.partition_point(|existing| {
+                existing.seq < item.seq || (existing.seq == item.seq && !existing.id.starts_with("intent-notice-"))
+            });
+            if idx == self.items.items.len() {
+                self.items.items.push(item);
+                return idx;
+            }
+            return self.insert_item_at(item, idx);
+        }
         if self.items.items.last().is_none_or(|last| last.seq <= item.seq) {
             let idx = self.items.items.len();
             self.items.items.push(item);
@@ -2072,4 +2132,160 @@ fn is_session_fatal_error(code: Option<i64>, message: &str) -> bool {
         return lower.contains("exited unexpectedly") || lower.contains("process died");
     }
     false
+}
+
+#[cfg(test)]
+mod notice_and_activity_tests {
+    use super::*;
+    use crate::snapshot::{UnsentDispatchPolicy, recover_from_slices};
+
+    fn wire(seq: u64, dir: Direction, value: Value) -> WireRecord {
+        WireRecord {
+            seq,
+            ts_ms: 1_700_000_000_000 + seq * 10,
+            dir,
+            line: value.to_string(),
+            invalid: None,
+        }
+    }
+
+    #[test]
+    fn durable_intent_notice_projects_deterministically_across_live_replay_and_snapshot() {
+        let wire_records = vec![
+            wire(
+                1,
+                Direction::ToAgent,
+                serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            ),
+            wire(
+                2,
+                Direction::FromAgent,
+                serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"claude-agent-acp","version":"0.110.0-boss.1"}}}),
+            ),
+            wire(
+                3,
+                Direction::ToAgent,
+                serde_json::json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{}}),
+            ),
+            wire(
+                4,
+                Direction::FromAgent,
+                serde_json::json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-1"}}),
+            ),
+            wire(
+                5,
+                Direction::FromAgent,
+                serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello"}}}}),
+            ),
+            wire(
+                6,
+                Direction::FromAgent,
+                serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"usage_update","used":1,"size":10}}}),
+            ),
+        ];
+        let notice = IntentRecord {
+            seq: 1,
+            ts_ms: 1_700_000_000_045,
+            kind: IntentRecordKind::Notice {
+                notice_kind: CoordinatorChatNoticeKind::Info,
+                text: "Coordinator upgraded automatically from 2.1.300 to 2.1.337 while idle.".to_owned(),
+                wire_seq: 4,
+            },
+        };
+
+        // Live order: apply wire 1..=4, then notice at wire_seq=4, then wire 5..=6.
+        let mut live = ConversationReducer::new(CredentialRedactor::none());
+        for rec in &wire_records[..4] {
+            live.apply_record(rec);
+        }
+        let delta = live.apply_intent_record(&notice);
+        assert_eq!(delta.upserted_item_ids, vec!["intent-notice-1".to_owned()]);
+        let snap_bytes = serde_json::to_vec(&live.snapshot()).unwrap();
+        for rec in &wire_records[4..] {
+            live.apply_record(rec);
+        }
+
+        // Full replay order: intent first, then all wire records.
+        let replayed = replay_with_intent_log(
+            &wire_records,
+            std::slice::from_ref(&notice),
+            CredentialRedactor::none(),
+            DEFAULT_TOOL_TEXT_LIMIT,
+        );
+        assert_eq!(live.items(), replayed.items());
+
+        // Snapshot + tail order.
+        let recovered = recover_from_slices(
+            &wire_records,
+            std::slice::from_ref(&notice),
+            Some(&snap_bytes),
+            CredentialRedactor::none(),
+            DEFAULT_TOOL_TEXT_LIMIT,
+            UnsentDispatchPolicy::ReconcileNow,
+        );
+        assert_eq!(live.items(), recovered.reducer.items());
+        let notice_item = live.item_by_id("intent-notice-1").expect("notice item present");
+        assert_eq!(notice_item.seq, 4);
+        assert_eq!(notice_item.updated_seq, 4);
+        match &notice_item.kind {
+            CoordinatorChatItemKind::Notice(n) => {
+                assert_eq!(n.notice_kind, CoordinatorChatNoticeKind::Info);
+                assert!(n.text.contains("2.1.337"));
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn running_subagent_count_tracks_native_agents_and_legacy_background_launches() {
+        let mut reducer = ConversationReducer::new(CredentialRedactor::none());
+        reducer.apply_record(&wire(
+            1,
+            Direction::ToAgent,
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}),
+        ));
+        reducer.apply_record(&wire(
+            2,
+            Direction::FromAgent,
+            serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"sessionId":"root"}}),
+        ));
+        assert_eq!(reducer.running_subagent_count(), 0);
+
+        // Native AIR subagent spawned -> Running (count = 1).
+        reducer.apply_record(&wire(
+            3,
+            Direction::FromAgent,
+            serde_json::json!({
+                "jsonrpc":"2.0","method":"session/update",
+                "params":{"sessionId":"root","update":{"sessionUpdate":"subagent_spawned","subagentSessionId":"child-1","name":"Explorer"}}
+            }),
+        ));
+        assert_eq!(reducer.running_subagent_count(), 1);
+
+        // Legacy background launch -> count = 2.
+        reducer.apply_record(&wire(
+            4,
+            Direction::FromAgent,
+            serde_json::json!({
+                "jsonrpc":"2.0","method":"session/update",
+                "params":{"sessionId":"root","update":{
+                    "sessionUpdate":"tool_call","toolCallId":"bg-1","title":"Background search","status":"in_progress",
+                    "rawInput":{"run_in_background":true,"description":"search"},
+                    "_meta":{"claudeCode":{"toolName":"Agent"}}
+                }}
+            }),
+        ));
+        assert_eq!(reducer.running_subagent_count(), 2);
+
+        // Native subagent completes -> count = 1.
+        reducer.apply_record(&wire(
+            5,
+            Direction::FromAgent,
+            serde_json::json!({
+                "jsonrpc":"2.0","method":"session/update",
+                "params":{"sessionId":"root","update":{"sessionUpdate":"subagent_state_update","subagentSessionId":"child-1","state":"completed"}}
+            }),
+        ));
+        assert_eq!(reducer.running_subagent_count(), 1);
+    }
 }

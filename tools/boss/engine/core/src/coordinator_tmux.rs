@@ -1522,6 +1522,8 @@ pub fn coordinator_update_available(record: &CoordinatorTmuxRecord, installed: O
     is_strictly_newer(installed, running).then_some(installed.to_owned())
 }
 
+pub use chat_backend::{coordinator_adapter_update_available, probe_installed_adapter_version};
+
 /// Resolve the production coordinator session directory under Application
 /// Support. Callers pass the result into lifecycle helpers so tests can
 /// inject a prepared temporary directory instead.

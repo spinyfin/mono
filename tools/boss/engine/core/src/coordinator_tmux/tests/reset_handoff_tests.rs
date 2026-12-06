@@ -1,5 +1,5 @@
 use super::*;
-use crate::coordinator_tmux::reset_handoff::HandoffRequest;
+use crate::coordinator_tmux::reset_handoff::{HandoffRequest, HandoffWaitOutcome};
 
 struct TestDelivery;
 #[async_trait::async_trait]
@@ -18,7 +18,7 @@ async fn request_and_wait(
     expected_token: &str,
     force: bool,
     timeout: Duration,
-) -> Result<bool> {
+) -> Result<HandoffWaitOutcome> {
     crate::coordinator_tmux::reset_handoff::request_and_wait(
         HandoffRequest::builder()
             .work_db(work_db)
@@ -73,11 +73,12 @@ async fn missing_authorization_is_minted_and_reset_can_wait_for_a_fresh_handoff(
     )
     .unwrap();
     written.notify_waiters();
-    assert!(
+    assert_eq!(
         tokio::time::timeout(Duration::from_secs(1), request)
             .await
             .unwrap()
-            .unwrap()
+            .unwrap(),
+        HandoffWaitOutcome::Written,
     );
 }
 
@@ -100,7 +101,7 @@ async fn fresh_write_during_delivery_is_retained_before_the_wait_is_registered()
     record(&db);
     let lock = tokio::sync::Mutex::new(());
     let written = Notify::new();
-    assert!(
+    assert_eq!(
         crate::coordinator_tmux::reset_handoff::request_and_wait(
             HandoffRequest::builder()
                 .work_db(&db)
@@ -114,7 +115,8 @@ async fn fresh_write_during_delivery_is_retained_before_the_wait_is_registered()
                 .build(),
         )
         .await
-        .unwrap()
+        .unwrap(),
+        HandoffWaitOutcome::Written,
     );
 }
 
@@ -157,11 +159,12 @@ async fn the_full_thirty_second_grace_period_starts_only_after_delivery() {
             .await
             .is_err()
     );
-    assert!(
-        !tokio::time::timeout(Duration::from_secs(2), &mut request)
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), &mut request)
             .await
             .unwrap()
-            .unwrap()
+            .unwrap(),
+        HandoffWaitOutcome::NoWrite,
     );
     assert!(
         send_keys_calls(&server.calls()).is_empty(),
@@ -175,7 +178,7 @@ async fn reset(
     force: bool,
     reason: CoordinatorRecreateReason,
 ) -> Result<CoordinatorTmuxRecord> {
-    let fresh = request_and_wait(
+    let outcome = request_and_wait(
         spawn.work_db,
         spawn.tmux,
         &tokio::sync::Mutex::new(()),
@@ -185,7 +188,7 @@ async fn reset(
         Duration::from_millis(100),
     )
     .await?;
-    recreate_after_confirmation(spawn, "token", reason, force || !fresh).await
+    recreate_after_confirmation(spawn, "token", reason, force || outcome == HandoffWaitOutcome::NoWrite).await
 }
 
 fn record(db: &WorkDb) {
@@ -387,11 +390,12 @@ async fn a_previous_write_cannot_satisfy_reset_even_with_the_same_timestamp_and_
     let new = db.set_coordinator_handoff("same facts", "token", i64::MAX).unwrap();
     assert_ne!(old.write_id, new.write_id);
     written.notify_waiters();
-    assert!(
+    assert_eq!(
         tokio::time::timeout(Duration::from_millis(100), request)
             .await
             .unwrap()
-            .unwrap()
+            .unwrap(),
+        HandoffWaitOutcome::Written,
     );
 }
 
@@ -472,7 +476,7 @@ async fn a_turn_that_ends_without_a_write_replaces_before_the_deadline() {
     let lock = tokio::sync::Mutex::new(());
     let written = Notify::new();
     let started = tokio::time::Instant::now();
-    let fresh = crate::coordinator_tmux::reset_handoff::request_and_wait(
+    let outcome = crate::coordinator_tmux::reset_handoff::request_and_wait(
         HandoffRequest::builder()
             .work_db(&db)
             .tmux(&tmux)
@@ -486,7 +490,11 @@ async fn a_turn_that_ends_without_a_write_replaces_before_the_deadline() {
     )
     .await
     .unwrap();
-    assert!(!fresh, "no handoff was written, so the missing-context path applies");
+    assert_eq!(
+        outcome,
+        HandoffWaitOutcome::NoWrite,
+        "no handoff was written, so the missing-context path applies"
+    );
     assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
 }
 
@@ -530,7 +538,7 @@ async fn delivery_failure_leaves_the_session_and_reports_a_forceable_error() {
         "a failed delivery must leave the session running"
     );
     // Forced reset bypasses delivery, so a failed delivery cannot block it.
-    assert!(!request(true).await.unwrap());
+    assert_eq!(request(true).await.unwrap(), HandoffWaitOutcome::NoWrite);
 }
 
 #[test]
@@ -667,4 +675,105 @@ async fn a_lifecycle_lock_held_too_long_fails_the_reset_loudly_instead_of_stalli
         "nothing touched the session: {:?}",
         server.calls()
     );
+}
+
+#[tokio::test]
+async fn absent_session_and_dead_pane_report_no_session_instead_of_written() {
+    for (sessions, pane_dead) in [(vec![], "0"), (vec![COORDINATOR_SESSION_NAME], "1")] {
+        let (db, tmux, _server, _dir) = fixture(FakeTmux::new(sessions, Some("token"), pane_dead));
+        record(&db);
+        let outcome = crate::coordinator_tmux::reset_handoff::request_and_wait(
+            HandoffRequest::builder()
+                .work_db(&db)
+                .tmux(&tmux)
+                .lifecycle_lock(&tokio::sync::Mutex::new(()))
+                .written(&Notify::new())
+                .expected_token("token")
+                .force(false)
+                .timeout(Duration::from_millis(50))
+                .delivery(&TestDelivery)
+                .require_fresh(true)
+                .build(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, HandoffWaitOutcome::NoSession);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn require_fresh_waits_for_handoff_turn_end_and_reports_turn_still_active_on_timeout() {
+    struct ControllableTurn(Notify);
+    #[async_trait::async_trait]
+    impl crate::coordinator_tmux::inbox::HandoffDelivery for ControllableTurn {
+        async fn deliver(&self, _: &Tmux, _: &CoordinatorTmuxRecord, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn turn_ended(&self, _: &Tmux, _: &CoordinatorTmuxRecord) {
+            self.0.notified().await;
+        }
+    }
+
+    // 1. Write lands, turn stays open past grace -> TurnStillActive.
+    let (db, tmux, _server, _dir) = fixture(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));
+    record(&db);
+    let delivery = ControllableTurn(Notify::new());
+    let lock = tokio::sync::Mutex::new(());
+    let written = Notify::new();
+    let request = crate::coordinator_tmux::reset_handoff::request_and_wait(
+        HandoffRequest::builder()
+            .work_db(&db)
+            .tmux(&tmux)
+            .lifecycle_lock(&lock)
+            .written(&written)
+            .expected_token("token")
+            .force(false)
+            .timeout(Duration::from_secs(5))
+            .delivery(&delivery)
+            .require_fresh(true)
+            .build(),
+    );
+    tokio::pin!(request);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut request)
+            .await
+            .is_err()
+    );
+    db.set_coordinator_handoff("written", "token", boss_engine_utils::epoch_time::now_epoch_secs())
+        .unwrap();
+    written.notify_waiters();
+    assert_eq!(request.await.unwrap(), HandoffWaitOutcome::TurnStillActive);
+
+    // 2. Write lands, then turn ends before grace -> Written.
+    let delivery2 = ControllableTurn(Notify::new());
+    let request2 = crate::coordinator_tmux::reset_handoff::request_and_wait(
+        HandoffRequest::builder()
+            .work_db(&db)
+            .tmux(&tmux)
+            .lifecycle_lock(&lock)
+            .written(&written)
+            .expected_token("token")
+            .force(false)
+            .timeout(Duration::from_secs(5))
+            .delivery(&delivery2)
+            .require_fresh(true)
+            .build(),
+    );
+    tokio::pin!(request2);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut request2)
+            .await
+            .is_err()
+    );
+    db.set_coordinator_handoff("written-2", "token", boss_engine_utils::epoch_time::now_epoch_secs())
+        .unwrap();
+    written.notify_waiters();
+    // Still waiting for turn_ended.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut request2)
+            .await
+            .is_err()
+    );
+    delivery2.0.notify_one();
+    assert_eq!(request2.await.unwrap(), HandoffWaitOutcome::Written);
 }

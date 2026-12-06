@@ -638,6 +638,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         | R::RegisterAppSession
         | R::RegisterCapabilities { .. }
         | R::ReleaseProject { .. }
+        | R::ReportCoordinatorDraftState { .. }
         | R::ReportSelectedProduct { .. }
         | R::RequestWorkerPaneAttach { .. }
         | R::RetryCiRemediation { .. }

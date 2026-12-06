@@ -236,6 +236,7 @@ impl ServerState {
         // window between registration and that report reads as "no
         // selection" rather than as the previous app's stale answer.
         self.clear_selected_product();
+        self.clear_coordinator_draft_state();
         match &prior {
             Some(prior) => tracing::info!(
                 session_id = %session_id,
@@ -266,6 +267,7 @@ impl ServerState {
             // outlived its app would answer `get_selected_product` with a
             // product nobody is looking at.
             self.clear_selected_product();
+            self.clear_coordinator_draft_state();
             *self
                 .coordinator_attached_spawn_token
                 .lock()

@@ -90,6 +90,9 @@ fn reject_removed_tmux_hosting_key(settings: &HashMap<String, toml::Value>) -> R
 /// Top-level table preserved verbatim across writes (`[backup.offsite]`).
 const BACKUP_TABLE_KEY: &str = "backup";
 
+/// Key for enabling automatic idle coordinator upgrades.
+pub const COORDINATOR_AUTO_UPGRADE_WHEN_IDLE_SETTING: &str = "coordinator.auto_upgrade_when_idle";
+
 /// Static registry. Append here, read with `SettingsStore::is_enabled`.
 pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec {
@@ -117,6 +120,11 @@ pub const REGISTRY: &[SettingSpec] = &[
         // Intended for the machine where Boss is actively developed using Boss.
         description: "Coordinator files Boss bugs/features as chores against the Boss product instead of GitHub issues. Use on a machine where you develop Boss with Boss.",
         default_enabled: false,
+    },
+    SettingSpec {
+        key: COORDINATOR_AUTO_UPGRADE_WHEN_IDLE_SETTING,
+        description: "Automatically upgrade the coordinator chat session while idle when a newer Claude Code or ACP adapter is installed.",
+        default_enabled: true,
     },
 ];
 
@@ -773,6 +781,26 @@ mod tests {
         let store2 = make_store(&tmp);
         store2.load().unwrap();
         assert!(store2.is_enabled("coordinator.direct_developer_mode"));
+    }
+
+    #[test]
+    fn coordinator_auto_upgrade_when_idle_defaults_to_true() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        assert!(store.is_enabled(COORDINATOR_AUTO_UPGRADE_WHEN_IDLE_SETTING));
+    }
+
+    #[test]
+    fn coordinator_auto_upgrade_when_idle_can_be_toggled() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        store.set(COORDINATOR_AUTO_UPGRADE_WHEN_IDLE_SETTING, false).unwrap();
+        assert!(!store.is_enabled(COORDINATOR_AUTO_UPGRADE_WHEN_IDLE_SETTING));
+        let store2 = make_store(&tmp);
+        store2.load().unwrap();
+        assert!(!store2.is_enabled(COORDINATOR_AUTO_UPGRADE_WHEN_IDLE_SETTING));
     }
 
     #[test]

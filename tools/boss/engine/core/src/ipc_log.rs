@@ -175,6 +175,7 @@ mod tests {
                     tmux_program: "/usr/bin/tmux".into(),
                     tmux_socket_path: "/state/boss/tmux.sock".into(),
                     coordinator_update_available_version: None,
+                    coordinator_adapter_update_available_version: None,
                     backend: crate::protocol::CoordinatorBackend::Terminal,
                 }),
                 "attach_coordinator_pane",

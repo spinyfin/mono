@@ -98,6 +98,23 @@ pub(crate) fn handoff_request_prompt(request_id: &str, authorization: &str) -> S
     )
 }
 
+/// Outcome of [`request_and_wait`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffWaitOutcome {
+    /// A fresh handoff was written by the running coordinator during grace
+    /// (and, when `require_fresh` is set, the handoff prompt's turn has ended).
+    Written,
+    /// Grace expired or the coordinator's turn ended without writing a fresh
+    /// handoff, or `force` skipped the handoff request.
+    NoWrite,
+    /// No live coordinator session or pane was running (`session_absent` or
+    /// `pane_dead`), so no handoff request was delivered.
+    NoSession,
+    /// A fresh handoff was written during grace, but `require_fresh` was set
+    /// and the handoff prompt's turn was still active when grace expired.
+    TurnStillActive,
+}
+
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 pub struct HandoffRequest<'a> {
@@ -109,13 +126,19 @@ pub struct HandoffRequest<'a> {
     force: bool,
     timeout: Duration,
     delivery: &'a dyn super::inbox::HandoffDelivery,
+    /// When true (automatic idle upgrades), wait for the handoff prompt's own
+    /// turn to end before returning [`HandoffWaitOutcome::Written`], and omit
+    /// the "proceeding WITHOUT a fresh handoff" log because the caller aborts
+    /// instead of proceeding.
+    #[builder(default)]
+    require_fresh: bool,
 }
 
 /// Validates and sends the request under `lifecycle_lock`, so the supervisor
 /// cannot replace the session between the token check and the prompt, then
 /// releases it for the (long) wait. Recreation must recheck the token under
 /// the lock after this returns. Errors leave the session untouched.
-pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<bool> {
+pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<HandoffWaitOutcome> {
     let HandoffRequest {
         work_db,
         tmux,
@@ -125,6 +148,7 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<bool> {
         force,
         timeout,
         delivery,
+        require_fresh,
     } = request;
     let started = std::time::Instant::now();
     audit::record_event(
@@ -175,7 +199,11 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<bool> {
                 "reason": reason, "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(), "spawn_token": expected_token,
             }),
         );
-        return Ok(!force);
+        return Ok(if force {
+            HandoffWaitOutcome::NoWrite
+        } else {
+            HandoffWaitOutcome::NoSession
+        });
     }
     let requested_at = boss_engine_utils::epoch_time::now_epoch_secs();
     let previous_write = match work_db.coordinator_handoff_state() {
@@ -259,25 +287,61 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<bool> {
     };
     // The turn is the one the delivered request started, so idleness from
     // before delivery cannot end the wait early.
+    let deadline = tokio::time::Instant::now() + timeout;
+    tokio::pin!(turn_ended);
     let outcome = tokio::select! {
-        () = wait_for_write => GraceOutcome::Written,
-        () = turn_ended => {
+        () = wait_for_write => {
+            if require_fresh {
+                // Wait for the handoff prompt's own turn to finish within the
+                // remaining grace window so auto-upgrade never kills an active turn.
+                tokio::select! {
+                    biased;
+                    () = &mut turn_ended => GraceOutcome::Written,
+                    () = tokio::time::sleep_until(deadline) => GraceOutcome::WrittenTurnStillActive,
+                }
+            } else {
+                GraceOutcome::Written
+            }
+        }
+        () = &mut turn_ended => {
             if fresh_write(work_db, expected_token, requested_at, &previous_write) {
                 GraceOutcome::Written
             } else {
                 GraceOutcome::TurnEndedWithoutWrite
             }
         }
-        () = tokio::time::sleep(timeout) => {
+        () = tokio::time::sleep_until(deadline) => {
             // A persisted write and the deadline can both be ready when this
             // task is polled. Selection order must not label that write stale.
             if fresh_write(work_db, expected_token, requested_at, &previous_write) {
-                GraceOutcome::Written
+                if require_fresh {
+                    tokio::select! {
+                        biased;
+                        () = &mut turn_ended => GraceOutcome::Written,
+                        () = std::future::ready(()) => GraceOutcome::WrittenTurnStillActive,
+                    }
+                } else {
+                    GraceOutcome::Written
+                }
             } else {
                 GraceOutcome::Expired
             }
         }
     };
+    if outcome == GraceOutcome::WrittenTurnStillActive {
+        audit::record_event(
+            "coordinator_handoff_turn_still_active",
+            &json!({
+                "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(), "spawn_token": expected_token, "requested_at": requested_at,
+            }),
+        );
+        tracing::warn!(
+            spawn_token = expected_token,
+            timeout_secs = timeout.as_secs(),
+            "coordinator handoff was written, but the handoff turn was still active when grace expired"
+        );
+        return Ok(HandoffWaitOutcome::TurnStillActive);
+    }
     if outcome != GraceOutcome::Written {
         let (event, why) = match outcome {
             GraceOutcome::TurnEndedWithoutWrite => (
@@ -292,12 +356,20 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<bool> {
                 "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(), "spawn_token": expected_token, "requested_at": requested_at,
             }),
         );
-        tracing::error!(
-            spawn_token = expected_token,
-            timeout_secs = timeout.as_secs(),
-            "coordinator reset proceeding WITHOUT a fresh handoff: {why}"
-        );
-        return Ok(false);
+        if require_fresh {
+            tracing::warn!(
+                spawn_token = expected_token,
+                timeout_secs = timeout.as_secs(),
+                "coordinator handoff not written; caller requires a fresh handoff: {why}"
+            );
+        } else {
+            tracing::error!(
+                spawn_token = expected_token,
+                timeout_secs = timeout.as_secs(),
+                "coordinator reset proceeding WITHOUT a fresh handoff: {why}"
+            );
+        }
+        return Ok(HandoffWaitOutcome::NoWrite);
     }
     audit::record_event(
         "coordinator_handoff_received",
@@ -305,12 +377,13 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<bool> {
             "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(), "spawn_token": expected_token, "requested_at": requested_at,
         }),
     );
-    Ok(true)
+    Ok(HandoffWaitOutcome::Written)
 }
 
 #[derive(PartialEq, Eq)]
 enum GraceOutcome {
     Written,
+    WrittenTurnStillActive,
     TurnEndedWithoutWrite,
     Expired,
 }

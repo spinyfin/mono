@@ -86,16 +86,27 @@ pub enum IntentRecordKind {
     Requeued { intent_id: u64 },
     /// A queued prompt was removed without being sent to the agent.
     Withdrawn { intent_id: u64, reason: WithdrawReason },
+    /// A durable engine-authored system notice stored in `intent.jsonl` and
+    /// projected deterministically at `wire_seq` across live traffic, replay,
+    /// and snapshots.
+    Notice {
+        notice_kind: boss_protocol::CoordinatorChatNoticeKind,
+        text: String,
+        #[serde(default)]
+        wire_seq: u64,
+    },
 }
 
 impl IntentRecord {
-    /// Returns the prompt `intent_id` referenced by this record.
+    /// Returns the prompt `intent_id` referenced by this record, or `0` for
+    /// non-prompt records such as durable notices.
     pub fn intent_id(&self) -> u64 {
         match &self.kind {
             IntentRecordKind::Queued { intent_id, .. }
             | IntentRecordKind::Sent { intent_id, .. }
             | IntentRecordKind::Requeued { intent_id }
             | IntentRecordKind::Withdrawn { intent_id, .. } => *intent_id,
+            IntentRecordKind::Notice { .. } => 0,
         }
     }
 }
@@ -233,6 +244,34 @@ impl IntentLog {
         reason: WithdrawReason,
     ) -> io::Result<IntentRecord> {
         self.append_kind(ts_ms, IntentRecordKind::Withdrawn { intent_id, reason })
+    }
+
+    /// Appends a durable system `Notice` record anchored at `wire_seq`.
+    pub fn append_notice(
+        &mut self,
+        notice_kind: boss_protocol::CoordinatorChatNoticeKind,
+        text: impl Into<String>,
+        wire_seq: u64,
+    ) -> io::Result<IntentRecord> {
+        self.append_notice_at(now_ms(), notice_kind, text, wire_seq)
+    }
+
+    /// Appends a durable system `Notice` record with an explicit `ts_ms`.
+    pub fn append_notice_at(
+        &mut self,
+        ts_ms: u64,
+        notice_kind: boss_protocol::CoordinatorChatNoticeKind,
+        text: impl Into<String>,
+        wire_seq: u64,
+    ) -> io::Result<IntentRecord> {
+        self.append_kind(
+            ts_ms,
+            IntentRecordKind::Notice {
+                notice_kind,
+                text: text.into(),
+                wire_seq,
+            },
+        )
     }
 
     fn append_kind(&mut self, ts_ms: u64, kind: IntentRecordKind) -> io::Result<IntentRecord> {
