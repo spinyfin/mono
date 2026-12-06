@@ -1,7 +1,12 @@
 //! Bounded synchronous process execution shared by command-line tools.
 use std::io::Read;
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// How long a timed-out child has after SIGTERM before the group is SIGKILL'd.
+/// git removes lockfiles from SIGTERM handlers, not SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(5);
 
 /// Run a prepared command, capturing its output, and kill it if it does not
 /// exit before `timeout`.
@@ -35,6 +40,21 @@ pub fn output_blocking_timeout_in_group(
     output_bounded(command, timeout, true, on_spawn, |_| {})
 }
 
+/// Like [`output_blocking_timeout_in_group`], plus an optional stall deadline.
+///
+/// `stall` is inactivity on stdout/stderr: a child that produces no output for
+/// that long is killed even if the overall timeout has not expired. `None`
+/// disables stall detection.
+#[cfg(unix)]
+pub fn output_blocking_timeout_in_group_with_stall(
+    command: &mut Command,
+    timeout: Duration,
+    stall: Option<Duration>,
+    on_spawn: impl FnOnce(u32),
+) -> std::io::Result<Output> {
+    output_with_lifecycle(command, timeout, stall, true, on_spawn, |_| {}, || {})
+}
+
 /// Like the group runner, but invalidates cancellation handles before any reap.
 #[cfg(unix)]
 pub fn output_blocking_timeout_in_group_with_lifecycle(
@@ -43,19 +63,36 @@ pub fn output_blocking_timeout_in_group_with_lifecycle(
     on_spawn: impl FnOnce(u32),
     before_reap: impl FnOnce(),
 ) -> std::io::Result<Output> {
-    output_with_lifecycle(command, timeout, true, on_spawn, |_| {}, before_reap)
+    output_with_lifecycle(command, timeout, None, true, on_spawn, |_| {}, before_reap)
 }
 
 /// SIGKILL every process in the group led by `pgid`. Best-effort: a group that
 /// has already exited is not an error.
 #[cfg(unix)]
 pub fn kill_process_group(pgid: u32) {
+    signal_group(pgid, libc::SIGKILL);
+}
+
+#[cfg(unix)]
+fn signal_group(pgid: u32, signal: i32) {
     if let Ok(pgid) = i32::try_from(pgid)
         && pgid > 0
     {
         // SAFETY: killpg takes plain integers and has no memory-safety preconditions.
         unsafe {
-            libc::killpg(pgid, libc::SIGKILL);
+            libc::killpg(pgid, signal);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_pid(pid: u32, signal: i32) {
+    if let Ok(pid) = i32::try_from(pid)
+        && pid > 0
+    {
+        // SAFETY: kill takes plain integers and has no memory-safety preconditions.
+        unsafe {
+            libc::kill(pid, signal);
         }
     }
 }
@@ -68,12 +105,13 @@ pub fn output_bounded(
     on_spawn: impl FnOnce(u32),
     on_poll: impl FnMut(Duration),
 ) -> std::io::Result<Output> {
-    output_with_lifecycle(command, timeout, kill_group, on_spawn, on_poll, || {})
+    output_with_lifecycle(command, timeout, None, kill_group, on_spawn, on_poll, || {})
 }
 
 fn output_with_lifecycle(
     command: &mut Command,
     timeout: Duration,
+    stall: Option<Duration>,
     kill_group: bool,
     on_spawn: impl FnOnce(u32),
     mut on_poll: impl FnMut(Duration),
@@ -92,31 +130,16 @@ fn output_with_lifecycle(
         if let Some(callback) = before_reap.take() {
             callback();
         }
-        #[cfg(unix)]
-        if kill_group {
-            kill_process_group(child.id());
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        reap_with_term_then_kill(child, kill_group);
     };
-    let timed_out = || {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("{program} exceeded {timeout:?} timeout"),
-        )
-    };
-    let mut stdout = child.stdout.take().expect("stdout piped");
-    let mut stderr = child.stderr.take().expect("stderr piped");
+    let timed_out = |reason: &str| std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{program} {reason}"));
+    let stdout = child.stdout.take().expect("stdout piped");
+    let stderr = child.stderr.take().expect("stderr piped");
+    let last_progress = Arc::new(Mutex::new(Instant::now()));
     let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
     let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_tx.send(stdout.read_to_end(&mut buf).map(|_| buf));
-    });
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_tx.send(stderr.read_to_end(&mut buf).map(|_| buf));
-    });
+    spawn_reader(stdout, stdout_tx, Arc::clone(&last_progress));
+    spawn_reader(stderr, stderr_tx, Arc::clone(&last_progress));
     let started = Instant::now();
     let deadline = started + timeout;
     let mut poll_delay = Duration::from_millis(1);
@@ -125,12 +148,16 @@ fn output_with_lifecycle(
         match exited_without_reaping(&mut child) {
             Ok(true) => break,
             Ok(false) if Instant::now() < deadline => {
+                if stalled(last_progress.as_ref(), stall) {
+                    kill(&mut child);
+                    return Err(timed_out(&stall_reason(stall)));
+                }
                 std::thread::sleep(poll_delay.min(deadline.saturating_duration_since(Instant::now())));
                 poll_delay = (poll_delay * 2).min(Duration::from_millis(20));
             }
             Ok(false) => {
                 kill(&mut child);
-                return Err(timed_out());
+                return Err(timed_out(&format!("exceeded {timeout:?} timeout")));
             }
             Err(err) => {
                 kill(&mut child);
@@ -145,7 +172,7 @@ fn output_with_lifecycle(
             match rx.recv_timeout(remaining.min(Duration::from_millis(20))) {
                 Ok(result) => return result,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
-                Err(_) => return Err(timed_out()),
+                Err(_) => return Err(timed_out(&format!("exceeded {timeout:?} timeout"))),
             }
         }
     };
@@ -162,6 +189,71 @@ fn output_with_lifecycle(
         (Ok(stdout), Ok(stderr)) => Ok(Output { status, stdout, stderr }),
         (stdout, stderr) => Err(stdout.err().or(stderr.err()).expect("one side failed")),
     }
+}
+
+fn spawn_reader(
+    mut pipe: impl Read + Send + 'static,
+    tx: std::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+    last_progress: Arc<Mutex<Instant>>,
+) {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Ok(mut guard) = last_progress.lock() {
+                        *guard = Instant::now();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(Ok(buf));
+    });
+}
+
+fn stalled(last_progress: &Mutex<Instant>, stall: Option<Duration>) -> bool {
+    let Some(stall) = stall else {
+        return false;
+    };
+    last_progress
+        .lock()
+        .map(|last| Instant::now().saturating_duration_since(*last) >= stall)
+        .unwrap_or(false)
+}
+
+fn stall_reason(stall: Option<Duration>) -> String {
+    format!("stalled after {:?} with no output", stall.unwrap_or_default())
+}
+
+fn reap_with_term_then_kill(child: &mut std::process::Child, kill_group: bool) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if kill_group {
+            signal_group(pid, libc::SIGTERM);
+        } else {
+            signal_pid(pid, libc::SIGTERM);
+        }
+        let grace_deadline = Instant::now() + TERM_GRACE;
+        loop {
+            match exited_without_reaping(child) {
+                Ok(true) => break,
+                Ok(false) if Instant::now() < grace_deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
+        if kill_group {
+            kill_process_group(pid);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(unix)]
@@ -186,4 +278,73 @@ fn exited_without_reaping(child: &mut std::process::Child) -> std::io::Result<bo
 #[cfg(not(unix))]
 fn exited_without_reaping(child: &mut std::process::Child) -> std::io::Result<bool> {
     child.try_wait().map(|status| status.is_some())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::time::Instant;
+
+    fn process_alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes for existence.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn group_timeout_returns_promptly_with_orphaned_sleep_descendant() {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("sleep 60 & sleep 60");
+        let started = Instant::now();
+        let err = output_blocking_timeout_in_group(&mut command, Duration::from_millis(200), |_| {}).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "timeout hung on pipe drain: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn stall_timeout_kills_a_silent_child_before_the_overall_deadline() {
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let started = Instant::now();
+        let err = output_blocking_timeout_in_group_with_stall(
+            &mut command,
+            Duration::from_secs(30),
+            Some(Duration::from_millis(200)),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("stalled"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "stall waited for the overall timeout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn group_timeout_kills_grandchildren() {
+        let pid_file = std::env::temp_dir().join(format!("process-runner-grandchild-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!("sleep 60 & echo $! > {}; wait", pid_file.display()));
+        let err = output_blocking_timeout_in_group(&mut command, Duration::from_millis(300), |_| {}).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        let grandchild: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_alive(grandchild) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !process_alive(grandchild),
+            "grandchild {grandchild} survived the timeout"
+        );
+    }
 }

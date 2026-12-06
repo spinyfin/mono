@@ -1,8 +1,14 @@
-use std::io::Read;
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::http_download::{DownloadRequest, download_with_retry};
+
+/// SSH options that bound connect time and detect a stalled connection.
+/// `http.lowSpeed*` only applies to HTTP remotes; Buildkite checkouts use SSH.
+const GIT_SSH_COMMAND: &str =
+    "ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=2";
+
+/// Inactivity on stdout/stderr after which a still-running child is treated as stalled.
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One subprocess invocation, represented as data so tests can inject a
 /// captured runner instead of executing programs.
@@ -58,7 +64,9 @@ impl std::error::Error for RunnerError {}
 /// This deliberately stays local to the release crate: Boss's similarly
 /// named runner is asynchronous and Tokio-backed, while Cube's is coupled to
 /// its command invocation and error types. Neither is a suitable dependency
-/// for this deterministic, synchronous library boundary.
+/// for this deterministic, synchronous library boundary. Process execution
+/// itself is [`process_runner`], which already has process-group kill and a
+/// bounded drain.
 pub trait CommandRunner {
     fn run(&self, command: &Command) -> std::result::Result<CommandOutput, RunnerError>;
 
@@ -69,7 +77,17 @@ pub trait CommandRunner {
     fn run_with_timeout(
         &self,
         command: &Command,
+        timeout: Duration,
+    ) -> std::result::Result<CommandOutput, RunnerError> {
+        self.run_with_timeouts(command, timeout, None)
+    }
+
+    /// Runs `command` with an overall timeout and optional stall (no-output) timeout.
+    fn run_with_timeouts(
+        &self,
+        command: &Command,
         _timeout: Duration,
+        _stall: Option<Duration>,
     ) -> std::result::Result<CommandOutput, RunnerError> {
         self.run(command)
     }
@@ -92,19 +110,7 @@ pub struct ProcessCommandRunner;
 
 impl CommandRunner for ProcessCommandRunner {
     fn run(&self, command: &Command) -> std::result::Result<CommandOutput, RunnerError> {
-        let mut cmd = std::process::Command::new(&command.program);
-        for arg in effective_args(command) {
-            cmd.arg(arg);
-        }
-        let output = cmd
-            .output()
-            .map_err(|error| RunnerError::new(format!("failed to run {}: {error}", command.program)))?;
-
-        Ok(CommandOutput {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        self.run_with_timeouts(command, Duration::from_secs(60), None)
     }
 
     fn run_with_timeout(
@@ -112,71 +118,51 @@ impl CommandRunner for ProcessCommandRunner {
         command: &Command,
         timeout: Duration,
     ) -> std::result::Result<CommandOutput, RunnerError> {
-        let mut cmd = std::process::Command::new(&command.program);
-        for arg in effective_args(command) {
-            cmd.arg(arg);
-        }
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        self.run_with_timeouts(command, timeout, Some(STALL_TIMEOUT))
+    }
+
+    fn run_with_timeouts(
+        &self,
+        command: &Command,
+        timeout: Duration,
+        stall: Option<Duration>,
+    ) -> std::result::Result<CommandOutput, RunnerError> {
+        let mut cmd = std_command(command);
+        let output = run_bounded(&mut cmd, timeout, stall)
             .map_err(|error| RunnerError::new(format!("failed to run {}: {error}", command.program)))?;
-
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let stdout_thread = std::thread::spawn(move || read_pipe(stdout_pipe));
-        let stderr_thread = std::thread::spawn(move || read_pipe(stderr_pipe));
-
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = stdout_thread.join();
-                        let _ = stderr_thread.join();
-                        return Err(RunnerError::new(format!(
-                            "{} timed out after {}s",
-                            command.program,
-                            timeout.as_secs()
-                        )));
-                    }
-                    let remaining = deadline.saturating_duration_since(now);
-                    std::thread::sleep(remaining.min(Duration::from_millis(25)));
-                }
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
-                    return Err(RunnerError::new(format!(
-                        "failed waiting on {}: {error}",
-                        command.program
-                    )));
-                }
-            }
-        };
-
-        let stdout = stdout_thread.join().unwrap_or_default();
-        let stderr = stderr_thread.join().unwrap_or_default();
-
         Ok(CommandOutput {
-            success: status.success(),
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
     }
 }
 
-fn read_pipe<R: Read>(pipe: Option<R>) -> Vec<u8> {
-    let mut buf = Vec::new();
-    if let Some(mut reader) = pipe {
-        let _ = reader.read_to_end(&mut buf);
+fn std_command(command: &Command) -> std::process::Command {
+    let mut cmd = std::process::Command::new(&command.program);
+    for arg in effective_args(command) {
+        cmd.arg(arg);
     }
-    buf
+    if command.program == "git" && is_git_network_subcommand(&command.args) {
+        cmd.env("GIT_SSH_COMMAND", GIT_SSH_COMMAND);
+    }
+    cmd
+}
+
+fn run_bounded(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+    stall: Option<Duration>,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(unix)]
+    {
+        process_runner::output_blocking_timeout_in_group_with_stall(cmd, timeout, stall, |_| {})
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stall;
+        process_runner::output_blocking_timeout(cmd, timeout)
+    }
 }
 
 fn effective_args(command: &Command) -> Vec<String> {
@@ -186,6 +172,8 @@ fn effective_args(command: &Command) -> Vec<String> {
             "http.lowSpeedLimit=1".to_owned(),
             "-c".to_owned(),
             "http.lowSpeedTime=30".to_owned(),
+            "-c".to_owned(),
+            format!("core.sshCommand={GIT_SSH_COMMAND}"),
         ];
         args.extend(command.args.iter().cloned());
         args
@@ -209,10 +197,31 @@ pub fn retry_command(
     attempts: usize,
     base_backoff: Duration,
 ) -> std::result::Result<CommandOutput, String> {
+    retry_command_with_stall(
+        runner,
+        label,
+        command,
+        timeout,
+        Some(STALL_TIMEOUT),
+        attempts,
+        base_backoff,
+    )
+}
+
+/// Like [`retry_command`], with an explicit stall timeout.
+pub fn retry_command_with_stall(
+    runner: &impl CommandRunner,
+    label: &str,
+    command: &Command,
+    timeout: Duration,
+    stall: Option<Duration>,
+    attempts: usize,
+    base_backoff: Duration,
+) -> std::result::Result<CommandOutput, String> {
     let attempts = attempts.max(1);
     let mut last_error = String::new();
     for attempt in 1..=attempts {
-        match runner.run_with_timeout(command, timeout) {
+        match runner.run_with_timeouts(command, timeout, stall) {
             Ok(output) if output.success => return Ok(output),
             Ok(output) => {
                 let detail = output.stderr.trim();
@@ -246,15 +255,19 @@ fn display_command(command: &Command) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn process_runner_enforces_subprocess_timeout() {
         let runner = ProcessCommandRunner;
         let cmd = Command::new("sleep", ["5"]);
         let err = runner
-            .run_with_timeout(&cmd, Duration::from_millis(80))
+            .run_with_timeouts(&cmd, Duration::from_millis(80), None)
             .expect_err("sleep 5 must time out");
-        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            err.to_string().contains("timed out") || err.to_string().contains("exceeded"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -266,5 +279,56 @@ mod tests {
             .expect("echo should succeed");
         assert!(out.success);
         assert_eq!(out.stdout.trim(), "ok");
+    }
+
+    #[test]
+    fn process_runner_returns_promptly_when_a_descendant_holds_the_pipe() {
+        let runner = ProcessCommandRunner;
+        let cmd = Command::new("sh", ["-c", "sleep 60 & sleep 60"]);
+        let started = Instant::now();
+        let err = runner
+            .run_with_timeouts(&cmd, Duration::from_millis(200), None)
+            .expect_err("orphaned sleep must time out");
+        assert!(
+            err.to_string().contains("timed out")
+                || err.to_string().contains("exceeded")
+                || err.to_string().contains("stalled"),
+            "{err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "pipe drain hung: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn process_runner_enforces_stall_timeout_before_overall_deadline() {
+        let runner = ProcessCommandRunner;
+        let cmd = Command::new("sleep", ["30"]);
+        let started = Instant::now();
+        let err = runner
+            .run_with_timeouts(&cmd, Duration::from_secs(30), Some(Duration::from_millis(200)))
+            .expect_err("silent sleep must stall");
+        assert!(err.to_string().contains("stalled"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "stall waited for overall timeout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn git_network_commands_get_http_and_ssh_timeouts() {
+        let args = effective_args(&Command::new("git", ["fetch", "--unshallow", "origin"]));
+        assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "http.lowSpeedLimit=1"));
+        assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "http.lowSpeedTime=30"));
+        assert!(
+            args.windows(2).any(|w| w[0] == "-c"
+                && w[1].starts_with("core.sshCommand=ssh ")
+                && w[1].contains("ConnectTimeout=30")),
+            "{args:?}"
+        );
+        assert_eq!(&args[args.len() - 3..], ["fetch", "--unshallow", "origin"]);
     }
 }

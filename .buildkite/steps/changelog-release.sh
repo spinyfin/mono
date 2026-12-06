@@ -59,6 +59,8 @@
 # `gh`. No dedicated release token is needed.
 set -euo pipefail
 
+_CHANGELOG_RELEASE_DIR="$(dirname "${BASH_SOURCE[0]}")"
+
 # ── configuration ─────────────────────────────────────────────────────────────
 REPO="spinyfin/mono"
 TAG_PREFIX="changelog-v"
@@ -115,20 +117,12 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 log() { echo "--- $*"; }
 
 # _exec_with_timeout TIMEOUT_SECS CMD... — runs CMD with a wall-clock timeout
-# on both macOS and Linux (macOS lacks GNU timeout). Exits 124 on timeout.
+# on both macOS and Linux (macOS lacks GNU timeout). SIGTERM then SIGKILL the
+# process group so git can drop lockfiles. Exits 124 on timeout.
 _exec_with_timeout() {
   local timeout_secs="$1"
   shift
-  python3 -c '
-import subprocess, sys
-timeout = int(sys.argv[1])
-try:
-    proc = subprocess.run(sys.argv[2:], timeout=timeout)
-    sys.exit(proc.returncode)
-except subprocess.TimeoutExpired:
-    print(f"command timed out after {timeout}s: {\" \".join(sys.argv[2:])}", file=sys.stderr)
-    sys.exit(124)
-' "$timeout_secs" "$@"
+  python3 "${_CHANGELOG_RELEASE_DIR}/exec_with_timeout.py" "$timeout_secs" "$@"
 }
 
 # _run_with_timeout_and_retry TIMEOUT_SECS ATTEMPTS BACKOFF_SECS LABEL CMD...
@@ -175,26 +169,59 @@ _capture_with_timeout_and_retry() {
   return "${rc}"
 }
 
+# SSH keepalives bound a stalled git-over-SSH connection. http.lowSpeed* only
+# applies to HTTP remotes; Buildkite checkouts use SSH.
+_GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=2'
+
 # _git_net TIMEOUT_SECS ATTEMPTS BACKOFF_SECS LABEL GIT_ARGS...
 _git_net() {
   local timeout_secs="$1" attempts="$2" backoff_secs="$3" label="$4"
   shift 4
-  _run_with_timeout_and_retry "${timeout_secs}" "${attempts}" "${backoff_secs}" "${label}" \
-    git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 "$@"
+  GIT_SSH_COMMAND="${_GIT_SSH_COMMAND}" \
+    _run_with_timeout_and_retry "${timeout_secs}" "${attempts}" "${backoff_secs}" "${label}" \
+      git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 \
+        -c "core.sshCommand=${_GIT_SSH_COMMAND}" "$@"
+}
+
+# _git_unshallow — bounded unshallow with a shallow-repo check before each retry.
+_git_unshallow() {
+  local attempts=3 attempt
+  for (( attempt = 1; attempt <= attempts; attempt++ )); do
+    if ! git rev-parse --is-shallow-repository 2>/dev/null | grep -q true; then
+      return 0
+    fi
+    if _git_net 180 1 5 "git fetch --unshallow" fetch --unshallow origin; then
+      if ! git rev-parse --is-shallow-repository 2>/dev/null | grep -q true; then
+        return 0
+      fi
+    fi
+  done
+  echo "[changelog-release] git fetch --unshallow failed after ${attempts} attempts" >&2
+  return 1
 }
 
 # ── buildkite meta-data helpers (env-overridable for local dry runs) ──────────
 
 meta_set() {
   command -v buildkite-agent &>/dev/null || return 0
-  buildkite-agent meta-data set "$1" "$2"
+  _run_with_timeout_and_retry 30 3 2 "buildkite-agent meta-data set" \
+    buildkite-agent meta-data set "$1" "$2" \
+    || die "buildkite-agent meta-data set failed after 3 attempts"
 }
 
 meta_get() {
   local key="$1"
   if command -v buildkite-agent &>/dev/null; then
-    buildkite-agent meta-data get "$key" --default "" 2>/dev/null || true
+    _capture_with_timeout_and_retry 30 3 2 "buildkite-agent meta-data get" \
+      buildkite-agent meta-data get "$key" --default "" \
+      || die "buildkite-agent meta-data get failed after 3 attempts"
   fi
+}
+
+_pipeline_upload() {
+  _run_with_timeout_and_retry 30 3 2 "buildkite-agent pipeline upload" \
+    buildkite-agent pipeline upload "$1" \
+    || die "buildkite-agent pipeline upload failed after 3 attempts"
 }
 
 # ── version helpers ───────────────────────────────────────────────────────────
@@ -315,15 +342,42 @@ is_manual() {
 # sees it even if it predates the workspace's last full fetch.
 _resolve_tag_sha() {
   local tag="$1" sha=""
-  if [[ -n "${tag}" ]]; then
-    _git_net 60 3 5 "git fetch tag ${tag}" fetch origin "refs/tags/${tag}:refs/tags/${tag}" 2>/dev/null || true
-    sha="$(git rev-list -n 1 "${tag}" 2>/dev/null || true)"
-    if [[ -z "${sha}" ]]; then
-      sha="$(_capture_with_timeout_and_retry 30 3 5 "gh api commit ${tag}" \
-        gh api "repos/${REPO}/commits/${tag}" --jq '.sha' 2>/dev/null || true)"
-    fi
+  [[ -z "${tag}" ]] && { echo ""; return 0; }
+  _git_net 60 3 5 "git fetch tag ${tag}" fetch origin "refs/tags/${tag}:refs/tags/${tag}" || true
+  sha="$(git rev-list -n 1 "${tag}" 2>/dev/null || true)"
+  if [[ -z "${sha}" ]]; then
+    sha="$(_gh_commit_sha "${tag}")"
   fi
   echo "${sha}"
+}
+
+# Confirmed HTTP 404 is "no such commit". Exhausted other errors abort.
+_gh_commit_sha() {
+  local tag="$1" attempt rc=0 out="" err_file
+  err_file="$(mktemp)"
+  for (( attempt = 1; attempt <= 3; attempt++ )); do
+    if out="$(_exec_with_timeout 30 gh api "repos/${REPO}/commits/${tag}" --jq '.sha' 2>"${err_file}")"; then
+      rm -f "${err_file}"
+      printf '%s' "${out}"
+      return 0
+    else
+      rc=$?
+    fi
+    if grep -qiE 'http[[:space:]]*404|not found' "${err_file}"; then
+      rm -f "${err_file}"
+      echo ""
+      return 0
+    fi
+    if (( attempt < 3 )); then
+      local delay=$(( attempt * 5 ))
+      echo "[changelog-release] gh api commit ${tag} attempt ${attempt}/3 failed (exit ${rc}); retrying in ${delay}s" >&2
+      sleep "${delay}"
+    fi
+  done
+  local last_err
+  last_err="$(tr '\n' ' ' < "${err_file}")"
+  rm -f "${err_file}"
+  die "gh api commit lookup for ${tag} failed after 3 attempts (last exit ${rc}): ${last_err}"
 }
 
 # resolve_last_release — sets LAST_TAG/LAST_SHA (newest PUBLISHED changelog-v*
@@ -339,7 +393,8 @@ resolve_last_release() {
   local releases_json
   releases_json="$(_capture_with_timeout_and_retry 60 3 5 "gh release list" \
     gh release list --repo "${REPO}" --limit 300 --json tagName,isDraft \
-    --jq "[.[] | select(.tagName | startswith(\"${TAG_PREFIX}\"))]" 2>/dev/null || true)"
+    --jq "[.[] | select(.tagName | startswith(\"${TAG_PREFIX}\"))]")" \
+    || die "gh release list failed after 3 attempts; aborting rather than treating a lookup failure as no prior releases"
   releases_json="${releases_json:-[]}"
   [[ "${releases_json}" == "null" ]] && releases_json="[]"
 
@@ -376,9 +431,7 @@ should_skip() {
     return 1
   fi
 
-  if git rev-parse --is-shallow-repository 2>/dev/null | grep -q true; then
-    git fetch --unshallow origin 2>/dev/null || true
-  fi
+  _git_unshallow || die "could not unshallow checkout before release change detection"
 
   local touched changelog_touched
   touched="$(git diff --name-only "${LAST_SHA}..HEAD" 2>/dev/null || true)"
@@ -403,7 +456,9 @@ should_skip() {
 cleanup() {
   if [[ "${TAG_PUSHED}" == "1" && -n "${NEW_TAG}" ]]; then
     echo "[changelog-release] release did not complete — deleting leaked remote tag ${NEW_TAG}" >&2
-    git push origin ":refs/tags/${NEW_TAG}" 2>/dev/null || true
+    if ! _git_net 30 3 5 "git push delete tag ${NEW_TAG}" push origin ":refs/tags/${NEW_TAG}"; then
+      echo "[changelog-release] failed to delete leaked remote tag ${NEW_TAG} after 3 attempts (idempotent retry is safe)" >&2
+    fi
     git tag -d "${NEW_TAG}" 2>/dev/null || true
   elif [[ "${LOCAL_TAG_CREATED}" == "1" && -n "${NEW_TAG}" ]]; then
     # git tag ran but the push failed; clean up the local tag so a re-run of
@@ -463,11 +518,15 @@ phase_prepare() {
       # around) — Buildkite step keys are unique per build, so re-uploading
       # would fail on a duplicate-key collision. Only upload if the publish
       # step (the last one in the fragment) isn't already present.
-      if buildkite-agent step get id --step "changelog-release-publish" &>/dev/null; then
+      local step_rc=0
+      _exec_with_timeout 30 buildkite-agent step get id --step "changelog-release-publish" >/dev/null 2>&1 || step_rc=$?
+      if (( step_rc == 0 )); then
         log "[changelog-release] build phases already present in this build — not re-uploading"
+      elif (( step_rc == 124 )); then
+        die "buildkite-agent step get timed out after 30s"
       else
         log "[changelog-release] uploading build phases for ${NEW_TAG}"
-        buildkite-agent pipeline upload .buildkite/pipeline-changelog-release-builds.yml
+        _pipeline_upload .buildkite/pipeline-changelog-release-builds.yml
       fi
     fi
     log "[changelog-release] prepare done — resumed draft ${NEW_TAG}; build phases will attach remaining assets"
@@ -519,10 +578,8 @@ phase_prepare() {
     # Ensure full history for git log — a shallow clone silently truncates the
     # commit range returned by changelog, including on manual (ui/api) triggers
     # where the change-detection unshallow inside should_skip() is skipped.
-    if git rev-parse --is-shallow-repository 2>/dev/null | grep -q true; then
-      echo "[changelog-release] unshallowing repo for changelog"
-      git fetch --unshallow origin 2>/dev/null || true
-    fi
+    echo "[changelog-release] unshallowing repo for changelog"
+    _git_unshallow || die "could not unshallow checkout before generating release notes"
     bin/changelog \
       --project tools/changelog/PROJECT.yaml \
       --from "${LAST_TAG}" \
@@ -581,7 +638,7 @@ phase_prepare() {
   # builds are wasted.
   if command -v buildkite-agent &>/dev/null; then
     log "[changelog-release] uploading build phases for ${NEW_TAG}"
-    buildkite-agent pipeline upload .buildkite/pipeline-changelog-release-builds.yml
+    _pipeline_upload .buildkite/pipeline-changelog-release-builds.yml
   fi
   log "[changelog-release] prepare done — ${NEW_TAG} created as a draft; build phases will attach assets, then publish will verify and publish"
 }
@@ -647,11 +704,14 @@ phase_darwin() {
 # transient failures into a fresh temp file per attempt.
 _download_asset_with_retry() {
   local url="$1" dest="$2" label="$3"
-  local token="" attempt tmp_file rc=0
+  local token="" attempt tmp_file rc=0 header_file=""
   token="${GH_TOKEN:-${GITHUB_TOKEN:-$(_exec_with_timeout 15 gh auth token 2>/dev/null || true)}}"
   local -a auth_args=()
   if [[ -n "${token}" ]]; then
-    auth_args=(-H "Authorization: Bearer ${token}")
+    header_file="$(mktemp "${STAGE}/.curl-auth.XXXXXX")"
+    printf 'Authorization: Bearer %s\n' "${token}" > "${header_file}"
+    chmod 600 "${header_file}"
+    auth_args=(-H "@${header_file}")
   fi
 
   for attempt in 1 2 3; do
@@ -665,6 +725,7 @@ _download_asset_with_retry() {
       -H "User-Agent: mono-changelog-release/0.1" \
       "${auth_args[@]}" \
       "${url}" -o "${tmp_file}"; then
+      rm -f "${header_file}"
       mv -f "${tmp_file}" "${dest}"
       return 0
     else
@@ -677,6 +738,7 @@ _download_asset_with_retry() {
       sleep "${delay}"
     fi
   done
+  rm -f "${header_file}"
   die "failed to download ${label} from ${NEW_TAG} after 3 attempts (last curl exit ${rc}) — leaving release as a draft for inspection"
 }
 

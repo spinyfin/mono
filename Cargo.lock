@@ -3860,6 +3860,7 @@ dependencies = [
  "anyhow",
  "clap",
  "globset",
+ "process-runner",
  "regex",
  "serde",
  "serde_yaml",
@@ -5695,7 +5696,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "git-utils",
  "git_changelog",
+ "process-runner",
  "reqwest",
  "rustls",
  "serde",

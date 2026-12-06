@@ -20,7 +20,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
+git-utils = { path = "../../lib/rust/git_utils" }
 git_changelog = { path = "../changelog" }
+process-runner = { path = "../../lib/rust/process_runner" }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

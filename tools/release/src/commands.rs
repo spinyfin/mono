@@ -443,18 +443,28 @@ fn resolve_tag_sha(
             ".sha".to_owned(),
         ],
     );
-    if let Ok(output) = retry_command(
+    match retry_command(
         runner,
         "gh api commit lookup",
         &remote,
         API_TIMEOUT,
         NETWORK_ATTEMPTS,
         DEFAULT_BACKOFF,
-    ) && !output.stdout.trim().is_empty()
-    {
-        return Ok(Some(output.stdout.trim().to_owned()));
+    ) {
+        Ok(output) => {
+            let sha = output.stdout.trim();
+            if sha.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(sha.to_owned()))
+            }
+        }
+        Err(error) if git_utils::gh_cli::classify_failure(&error) == git_utils::gh_cli::GhFailure::NotFound => Ok(None),
+        Err(error) => bail!(
+            "could not resolve SHA for {} after {NETWORK_ATTEMPTS} attempts: {error}",
+            release.tag_name
+        ),
     }
-    Ok(None)
 }
 
 fn ensure_unshallowed(runner: &impl CommandRunner, context_message: &'static str) -> Result<()> {
@@ -1069,7 +1079,10 @@ project = "tool/PROJECT.yaml"
             self.downloads.borrow_mut().push(request.clone());
             match self.download {
                 DownloadMaterialize::None => {
-                    crate::http_download::download_with_retry(request).map_err(RunnerError::new)
+                    panic!(
+                        "unexpected download of {}; tests must call with_matching_download() or with_mismatched_download()",
+                        request.url
+                    );
                 }
                 mode => {
                     materialize_download(&request.destination, mode);
@@ -1184,6 +1197,74 @@ project = "tool/PROJECT.yaml"
                 .ends_with(&["--repo", "example/project", "--clobber"].map(str::to_owned))
         );
         assert!(calls[0].args.iter().any(|arg| arg.ends_with("demo-linux.sha256")));
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected download")]
+    fn fixture_runner_panics_on_unexpected_download() {
+        let runner = FixtureRunner::new([]);
+        let _ = runner.download_file(&crate::DownloadRequest {
+            url: "https://example.invalid/asset".to_owned(),
+            destination: PathBuf::from("/tmp/unexpected-download"),
+            auth_token: None,
+            accept: None,
+            config: crate::DownloadConfig::default(),
+        });
+    }
+
+    #[test]
+    fn prepare_aborts_when_tag_sha_lookup_exhausts_before_tag_creation() {
+        let root = tempdir().expect("repo root");
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let runner = FixtureRunner::new([
+            success(""),
+            repo_root_response(root.path()),
+            success(r#"[{"tag_name":"demo-v1.0.0","draft":false}]"#),
+            success("sha\trefs/tags/demo-v1.0.0\n"),
+            success("head\n"),
+            failure("unknown revision"),
+            Err(RunnerError::new("connection reset by peer")),
+            Err(RunnerError::new("connection reset by peer")),
+            Err(RunnerError::new("connection reset by peer")),
+        ]);
+
+        let error = prepare(&runner, &config, "ui", Some("job-1"), false).expect_err("exhausted SHA lookup must abort");
+        assert!(error.to_string().contains("could not resolve SHA"), "{error:#}");
+        assert!(
+            runner
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| call.args.first().is_none_or(|arg| arg != "tag")),
+            "must not create a tag after lookup failure: {:?}",
+            runner.calls.borrow()
+        );
+    }
+
+    #[test]
+    fn prepare_aborts_when_release_list_lookup_exhausts() {
+        let root = tempdir().expect("repo root");
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let runner = FixtureRunner::new([
+            success(""),
+            repo_root_response(root.path()),
+            Err(RunnerError::new("connection reset by peer")),
+            Err(RunnerError::new("connection reset by peer")),
+            Err(RunnerError::new("connection reset by peer")),
+        ]);
+
+        let error =
+            prepare(&runner, &config, "ui", Some("job-1"), false).expect_err("exhausted release list must abort");
+        assert!(error.to_string().contains("failed to list releases"), "{error:#}");
+        assert!(
+            runner
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| call.args.first().is_none_or(|arg| arg != "tag")),
+            "must not create a tag after list failure: {:?}",
+            runner.calls.borrow()
+        );
     }
 
     #[test]

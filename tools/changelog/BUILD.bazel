@@ -19,7 +19,9 @@ rust_library(
         "//tools/changelog:__pkg__",
         "//tools/release:__pkg__",
     ],
-    deps = all_crate_deps(normal = True),
+    deps = [
+        "//lib/rust/process_runner",
+    ] + all_crate_deps(normal = True),
 )
 
 rust_binary(
@@ -30,6 +32,7 @@ rust_binary(
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [
         ":git_changelog_lib",
+        "//lib/rust/process_runner",
     ] + all_crate_deps(normal = True),
 )
 

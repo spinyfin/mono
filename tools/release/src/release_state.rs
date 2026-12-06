@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use git_utils::gh_cli::{GhFailure, classify_failure};
 use serde::Deserialize;
 
 use crate::version::{highest_matching_tag, matching_tag_counter};
@@ -185,14 +186,9 @@ fn verify_remote_tags(
                 });
             }
             Ok(output) => {
-                // HTTP 404 means the tag genuinely has no release; do not retry.
-                let stderr_lower = output.stderr.to_ascii_lowercase();
-                if !stderr_lower.contains("500")
-                    && !stderr_lower.contains("502")
-                    && !stderr_lower.contains("503")
-                    && !stderr_lower.contains("504")
-                    && !stderr_lower.contains("timeout")
-                {
+                // Only a confirmed HTTP 404 means the tag has no release.
+                // Connection resets, EOF, 429s and other 5xx responses are retried.
+                if classify_failure(&output.stderr) == GhFailure::NotFound {
                     return Err(ReleaseError::LeakedRemoteTag { tag: remote_tag });
                 }
                 last_detail = output.stderr;
@@ -457,5 +453,53 @@ mod tests {
             *runner.sleeps.borrow(),
             vec![Duration::from_secs(5), Duration::from_secs(10)]
         );
+    }
+
+    fn leaked_tag_runner(
+        responses: impl IntoIterator<Item = std::result::Result<CommandOutput, RunnerError>>,
+    ) -> FixtureRunner {
+        let config_releases = success(RELEASES);
+        let remote_tags = success("abc\trefs/tags/demo-v0.4.1-alpha.10\n");
+        let mut all = vec![config_releases, remote_tags];
+        all.extend(responses);
+        FixtureRunner::new(all)
+    }
+
+    fn failed_lookup(stderr: &str) -> std::result::Result<CommandOutput, RunnerError> {
+        Ok(CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+        })
+    }
+
+    #[test]
+    fn retries_connection_reset_eof_rate_limit_and_other_5xx_tag_lookups() {
+        let config = ReleaseConfig::parse(CONFIG).expect("parse config");
+        let runner = leaked_tag_runner([
+            failed_lookup("connection reset by peer"),
+            failed_lookup("EOF"),
+            failed_lookup("HTTP 429: Too Many Requests"),
+        ]);
+
+        let error = query_release_state(&runner, &config, Some(MANIFEST)).expect_err("exhausted transients");
+        assert!(
+            matches!(error, ReleaseError::ReleaseTagLookupUnavailable { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("3 attempts"), "{error}");
+    }
+
+    #[test]
+    fn retries_a_non_enumerated_5xx_then_reports_a_confirmed_missing_release() {
+        let config = ReleaseConfig::parse(CONFIG).expect("parse config");
+        let runner = leaked_tag_runner([
+            failed_lookup("HTTP 599: unknown"),
+            failed_lookup("gh: Not Found (HTTP 404)"),
+        ]);
+
+        let error = query_release_state(&runner, &config, Some(MANIFEST)).expect_err("404 is a leaked tag");
+        assert!(matches!(error, ReleaseError::LeakedRemoteTag { .. }), "{error}");
+        assert_eq!(runner.calls.borrow().len(), 4);
     }
 }
