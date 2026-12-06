@@ -480,6 +480,22 @@ pub struct TopCostReport {
     pub until_epoch_s: i64,
 }
 
+/// The payload of [`crate::FrontendRequest::GetRunHistory`]: the window
+/// (half-open on `work_runs.created_at` when both bounds are set) and
+/// optional filters. Serialized flat beside the request's `type` tag.
+/// Read-only; backs `boss runs list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct GetRunHistoryRequest {
+    pub since_epoch_s: Option<i64>,
+    pub until_epoch_s: Option<i64>,
+    pub driver: Option<String>,
+    pub kind: Option<String>,
+    pub status: Option<String>,
+    pub work_item_id: Option<String>,
+    pub limit: Option<u32>,
+}
+
 /// One row of `boss runs list` — a single `work_runs` row regardless of
 /// whether token counts were recorded.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, bon::Builder)]

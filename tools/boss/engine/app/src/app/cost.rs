@@ -310,7 +310,7 @@ pub(super) async fn handle_get_run_history(ctx: Dispatch, req: FrontendRequest) 
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetRunHistory {
+    let FrontendRequest::GetRunHistory(boss_protocol::GetRunHistoryRequest {
         since_epoch_s,
         until_epoch_s,
         driver,
@@ -318,7 +318,7 @@ pub(super) async fn handle_get_run_history(ctx: Dispatch, req: FrontendRequest) 
         status,
         work_item_id,
         limit,
-    } = req
+    }) = req
     else {
         unreachable!()
     };

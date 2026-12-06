@@ -536,7 +536,7 @@ pub(crate) async fn run_runs_command(command: RunsCommand, ctx: &RunContext) -> 
             let (since_epoch_s, until_epoch_s) =
                 resolve_runs_list_window(args.since.as_deref(), args.until.as_deref(), work_item_id.is_some())?;
             let response = client
-                .send_request(&FrontendRequest::GetRunHistory {
+                .send_request(&FrontendRequest::GetRunHistory(boss_protocol::GetRunHistoryRequest {
                     since_epoch_s,
                     until_epoch_s,
                     driver: args.driver,
@@ -544,7 +544,7 @@ pub(crate) async fn run_runs_command(command: RunsCommand, ctx: &RunContext) -> 
                     status: args.status,
                     work_item_id,
                     limit: args.limit,
-                })
+                }))
                 .await
                 .map_err(CliError::internal)?;
             let report = match response {

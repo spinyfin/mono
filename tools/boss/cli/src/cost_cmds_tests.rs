@@ -724,16 +724,18 @@ fn series_table_rows_renders_agy_3p_driver_label() {
         .group_labels(labels)
         .buckets(vec![boss_protocol::UsageBucket {
             start_epoch_s: 1_790_035_200,
-            cells: vec![boss_protocol::UsageCell::builder()
-                .distinct_prs(1)
-                .executions_completed(1)
-                .group("agy-3p")
-                .measurement(measurement(300, 1, 0))
-                .ratios(boss_protocol::UsageRatios::default())
-                .tasks_completed(0)
-                .tasks_completed_cost(measurement(0, 0, 0))
-                .share_of_bucket_total_tokens(1.0)
-                .build()],
+            cells: vec![
+                boss_protocol::UsageCell::builder()
+                    .distinct_prs(1)
+                    .executions_completed(1)
+                    .group("agy-3p")
+                    .measurement(measurement(300, 1, 0))
+                    .ratios(boss_protocol::UsageRatios::default())
+                    .tasks_completed(0)
+                    .tasks_completed_cost(measurement(0, 0, 0))
+                    .share_of_bucket_total_tokens(1.0)
+                    .build(),
+            ],
         }])
         .build();
     let tz = resolve_display_tz(true);

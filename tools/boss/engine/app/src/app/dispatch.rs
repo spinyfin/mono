@@ -202,7 +202,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetTokenUsageRows(_) => on_heap(|| cost::handle_get_token_usage_rows(ctx, r)),
         r @ FrontendRequest::GetTokenUsageSeries(_) => on_heap(|| cost::handle_get_token_usage_series(ctx, r)),
         r @ FrontendRequest::GetTopCostConsumers { .. } => on_heap(|| cost::handle_get_top_cost_consumers(ctx, r)),
-        r @ FrontendRequest::GetRunHistory { .. } => on_heap(|| cost::handle_get_run_history(ctx, r)),
+        r @ FrontendRequest::GetRunHistory(_) => on_heap(|| cost::handle_get_run_history(ctx, r)),
         r @ FrontendRequest::GetWorkerContext { .. } => on_heap(|| context::handle_get_worker_context(ctx, r)),
         r @ FrontendRequest::GetWorkItem { .. } => on_heap(|| work_items::handle_get_work_item(ctx, r)),
         r @ FrontendRequest::GetWorkItemByShortId { .. } => {
