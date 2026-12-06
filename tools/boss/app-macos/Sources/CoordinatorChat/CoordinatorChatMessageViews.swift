@@ -225,8 +225,8 @@ struct CoordinatorChatStreamingRow: View, @MainActor Equatable {
 ///
 /// Splits document-level fenced code blocks out of prose so each of those
 /// blocks' copy buttons reads its exact raw text from the message model.
-/// Fences nested in lists or quotes stay in the markdown segment; copy still
-/// uses the source slice via `CoordinatorChatCodeBlockCopyCursor`. Reference
+/// Fences nested in lists or quotes stay in the markdown segment; copy binds
+/// each rendered block to a source slice by matching parsed text. Reference
 /// definitions from the original message are prepended onto prose segments so
 /// they keep resolving across a split.
 struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
@@ -264,11 +264,7 @@ struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
             let nested = CoordinatorChatMarkdownSegments.fencedSources(in: prose)
             StructuredText(markdown: rendered)
                 .environment(\.codeBlockCopyEnabled, !nested.isEmpty)
-                .environment(\.codeBlockRawText, nested.count == 1 ? nested[0].rawCode : nil)
-                .environment(
-                    \.codeBlockCopyCursor,
-                    nested.count <= 1 ? nil : CoordinatorChatCodeBlockCopyCursor(sources: nested)
-                )
+                .environment(\.codeBlockFencedSources, nested)
                 .bossMarkdown()
                 .textual.textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)

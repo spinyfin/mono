@@ -173,5 +173,9 @@ final class CoordinatorChatLinksTests: XCTestCase {
             String(CoordinatorChatMarkdownFence.stripBlockPrefix("> \t```")),
             "```"
         )
+        XCTAssertEqual(CoordinatorChatMarkdownFence.opening("- ```sh")?.char, "`")
+        XCTAssertEqual(CoordinatorChatMarkdownFence.opening("1. ```sh")?.char, "`")
+        XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("- ```sh")?.contentIndent, 2)
+        XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("1. ```sh")?.contentIndent, 3)
     }
 }

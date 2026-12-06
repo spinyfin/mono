@@ -4,9 +4,123 @@
 /// where a fenced code block starts and ends. One helper keeps indentation
 /// limits, `~~~` info strings, and closing-fence length in lockstep.
 enum CoordinatorChatMarkdownFence {
-    /// Drop leading spaces, tabs, and blockquote markers so a fence indented
-    /// inside a list or quote is still recognised.
+    /// Opening fence plus the container depth used to strip content lines.
+    struct Opening: Equatable, Sendable {
+        let char: Character
+        let length: Int
+        /// Blockquote markers on the opening line. Content lines drop this many
+        /// `>` prefixes; extra `>` characters stay in the copied text.
+        let quoteDepth: Int
+        /// Spaces (and list-marker width) after quote prefixes, before the fence
+        /// characters. Stripped from content after quote prefixes.
+        let contentIndent: Int
+        /// First word of the info string, or `nil` when the fence has no language.
+        let language: String?
+    }
+
+    /// Drop leading spaces, tabs, and blockquote markers so a closing fence
+    /// indented inside a quote is still recognised. List markers are left in
+    /// place so a content line like `- ``` ` cannot close a fence.
     static func stripBlockPrefix(_ line: Substring) -> Substring {
+        stripQuoteAndIndentPrefix(line)
+    }
+
+    /// Opening fence: three or more backticks or tildes after quote, list, and
+    /// indent prefixes. A backtick fence whose info string contains a backtick
+    /// is rejected.
+    static func opening(_ line: Substring) -> (char: Character, length: Int)? {
+        guard let parsed = parseOpening(line) else { return nil }
+        return (parsed.char, parsed.length)
+    }
+
+    static func parseOpening(_ line: Substring) -> Opening? {
+        var rest = line
+        var quoteDepth = 0
+        var contentIndent = 0
+
+        while true {
+            let spaces = skipUpToThreeSpaces(&rest)
+            if rest.first == ">" {
+                rest = rest.dropFirst()
+                if rest.first == " " { rest = rest.dropFirst() }
+                quoteDepth += 1
+                contentIndent = 0
+                continue
+            }
+            if let markerWidth = skipListMarker(&rest) {
+                contentIndent = spaces + markerWidth
+                while rest.first == " " || rest.first == "\t" {
+                    rest = rest.dropFirst()
+                    contentIndent += 1
+                }
+                break
+            }
+            contentIndent = spaces
+            break
+        }
+
+        guard let ch = rest.first, ch == "`" || ch == "~" else { return nil }
+        var idx = rest.startIndex
+        var count = 0
+        while idx < rest.endIndex, rest[idx] == ch {
+            count += 1
+            idx = rest.index(after: idx)
+        }
+        guard count >= 3 else { return nil }
+        if ch == "`", rest[idx...].contains("`") {
+            return nil
+        }
+        let info = rest[idx...].drop(while: { $0 == " " || $0 == "\t" })
+        let word = info.split(whereSeparator: { $0 == " " || $0 == "\t" }).first
+        let language = word.map(String.init).flatMap { $0.isEmpty ? nil : $0 }
+        return Opening(
+            char: ch,
+            length: count,
+            quoteDepth: quoteDepth,
+            contentIndent: contentIndent,
+            language: language
+        )
+    }
+
+    /// Closing fence: at least `minLength` of the opening character, then only
+    /// spaces or tabs. Quote prefixes are stripped; list markers are not.
+    static func isClosing(_ line: Substring, char: Character, minLength: Int) -> Bool {
+        let content = stripQuoteAndIndentPrefix(line)
+        var idx = content.startIndex
+        var count = 0
+        while idx < content.endIndex, content[idx] == char {
+            count += 1
+            idx = content.index(after: idx)
+        }
+        guard count >= minLength else { return false }
+        return content[idx...].allSatisfy { $0 == " " || $0 == "\t" }
+    }
+
+    /// Remove `quoteDepth` blockquote prefixes, then `contentIndent` leading
+    /// spaces, leaving literal `>` in the code intact.
+    static func stripContentPrefix(
+        _ line: Substring,
+        quoteDepth: Int,
+        contentIndent: Int
+    ) -> Substring {
+        var rest = line
+        var depth = 0
+        while depth < quoteDepth {
+            _ = skipUpToThreeSpaces(&rest)
+            guard rest.first == ">" else { break }
+            rest = rest.dropFirst()
+            if rest.first == " " { rest = rest.dropFirst() }
+            depth += 1
+        }
+        var remaining = contentIndent
+        while remaining > 0, rest.first == " " || rest.first == "\t" {
+            rest = rest.dropFirst()
+            remaining -= 1
+        }
+        return rest
+    }
+
+    private static func stripQuoteAndIndentPrefix(_ line: Substring) -> Substring {
         var idx = line.startIndex
         while idx < line.endIndex {
             let ch = line[idx]
@@ -19,35 +133,31 @@ enum CoordinatorChatMarkdownFence {
         return line[idx...]
     }
 
-    /// Opening fence: three or more backticks or tildes after a block prefix.
-    /// A backtick fence whose info string contains a backtick is rejected.
-    static func opening(_ line: Substring) -> (char: Character, length: Int)? {
-        let content = stripBlockPrefix(line)
-        guard let ch = content.first, ch == "`" || ch == "~" else { return nil }
-        var idx = content.startIndex
+    private static func skipUpToThreeSpaces(_ rest: inout Substring) -> Int {
         var count = 0
-        while idx < content.endIndex, content[idx] == ch {
+        while count < 3, rest.first == " " {
+            rest = rest.dropFirst()
             count += 1
-            idx = content.index(after: idx)
         }
-        guard count >= 3 else { return nil }
-        if ch == "`", content[idx...].contains("`") {
-            return nil
-        }
-        return (ch, count)
+        return count
     }
 
-    /// Closing fence: at least `minLength` of the opening character, then only
-    /// spaces or tabs.
-    static func isClosing(_ line: Substring, char: Character, minLength: Int) -> Bool {
-        let content = stripBlockPrefix(line)
-        var idx = content.startIndex
-        var count = 0
-        while idx < content.endIndex, content[idx] == char {
-            count += 1
-            idx = content.index(after: idx)
+    /// Width of a consumed list marker including the following space, or `nil`.
+    private static func skipListMarker(_ rest: inout Substring) -> Int? {
+        guard let first = rest.first else { return nil }
+        if first == "-" || first == "*" || first == "+" {
+            let after = rest.dropFirst()
+            guard after.first == " " || after.first == "\t" else { return nil }
+            rest = after.dropFirst()
+            return 2
         }
-        guard count >= minLength else { return false }
-        return content[idx...].allSatisfy { $0 == " " || $0 == "\t" }
+        let digits = rest.prefix(while: { $0.isASCII && $0.isNumber })
+        guard (1...9).contains(digits.count) else { return nil }
+        var after = rest.dropFirst(digits.count)
+        guard let delimiter = after.first, delimiter == "." || delimiter == ")" else { return nil }
+        after = after.dropFirst()
+        guard after.first == " " || after.first == "\t" else { return nil }
+        rest = after.dropFirst()
+        return digits.count + 2
     }
 }

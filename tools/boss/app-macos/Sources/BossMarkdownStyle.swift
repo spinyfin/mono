@@ -38,10 +38,24 @@ private struct CodeBlockRawTextKey: EnvironmentKey {
     static let defaultValue: String? = nil
 }
 
-/// Nested fenced-block source slices for a markdown segment, claimed in document
-/// order as each compact code block renders.
-private struct CodeBlockCopyCursorKey: EnvironmentKey {
-    static let defaultValue: CoordinatorChatCodeBlockCopyCursor? = nil
+/// Nested fenced-block source slices for a markdown segment. Each rendered
+/// compact code block binds itself by matching its parsed text to a source.
+private struct CodeBlockFencedSourcesKey: EnvironmentKey {
+    static let defaultValue: [CoordinatorChatFencedSource] = []
+}
+
+/// Pasteboard used by compact code-block Copy. Tests inject a unique pasteboard.
+/// Optional so the default can be `nil` (use `.general`) without storing a
+/// non-Sendable `NSPasteboard` in a static EnvironmentKey value.
+final class CoordinatorChatCopyPasteboardBox: @unchecked Sendable {
+    let pasteboard: NSPasteboard
+    init(_ pasteboard: NSPasteboard) {
+        self.pasteboard = pasteboard
+    }
+}
+
+private struct CodeBlockCopyPasteboardKey: EnvironmentKey {
+    static let defaultValue: CoordinatorChatCopyPasteboardBox? = nil
 }
 
 extension EnvironmentValues {
@@ -70,9 +84,14 @@ extension EnvironmentValues {
         set { self[CodeBlockRawTextKey.self] = newValue }
     }
 
-    var codeBlockCopyCursor: CoordinatorChatCodeBlockCopyCursor? {
-        get { self[CodeBlockCopyCursorKey.self] }
-        set { self[CodeBlockCopyCursorKey.self] = newValue }
+    var codeBlockFencedSources: [CoordinatorChatFencedSource] {
+        get { self[CodeBlockFencedSourcesKey.self] }
+        set { self[CodeBlockFencedSourcesKey.self] = newValue }
+    }
+
+    var codeBlockCopyPasteboardBox: CoordinatorChatCopyPasteboardBox? {
+        get { self[CodeBlockCopyPasteboardKey.self] }
+        set { self[CodeBlockCopyPasteboardKey.self] = newValue }
     }
 }
 
@@ -601,12 +620,11 @@ private struct BossCompactCodeBlockView: View {
     let configuration: StructuredText.CodeBlockStyle.Configuration
     @Environment(\.codeBlockCopyEnabled) private var copyEnabled
     @Environment(\.codeBlockRawText) private var rawText
-    @Environment(\.codeBlockCopyCursor) private var copyCursor
+    @Environment(\.codeBlockFencedSources) private var fencedSources
+    @Environment(\.codeBlockCopyPasteboardBox) private var copyPasteboardBox
 
     @State private var copied = false
     @State private var contentWidth: CGFloat = 0
-    @State private var claimedRawText: String?
-    @State private var didClaim = false
     @State private var resetTask: Task<Void, Never>?
 
     /// Extra trailing inset reserved for the overlay Copy button. Counted in
@@ -614,14 +632,25 @@ private struct BossCompactCodeBlockView: View {
     /// viewport is not reported as overflowing because of the gutter.
     private static let copyButtonGutter: CGFloat = 56
 
+    /// Resolve from the current environment at evaluation time so a streaming
+    /// tail that grows in place copies the latest source, not a stale claim.
     private var resolvedRawText: String? {
-        rawText ?? claimedRawText
+        if let rawText { return rawText }
+        guard !fencedSources.isEmpty else { return nil }
+        guard let parsed = CoordinatorChatCodeBlockProxyText.parsedCode(from: configuration.codeBlock) else {
+            return nil
+        }
+        return CoordinatorChatMarkdownSegments.resolvedRawCode(
+            parsedCode: parsed,
+            languageHint: configuration.languageHint,
+            sources: fencedSources
+        )
     }
 
     /// Hide Copy when this block has no message-model slice: a button that
     /// falls back to formatted pasteboard text is worse than no button.
     private var showsCopyButton: Bool {
-        copyEnabled && (rawText != nil || claimedRawText != nil || copyCursor != nil)
+        copyEnabled && resolvedRawText != nil
     }
 
     var body: some View {
@@ -667,9 +696,6 @@ private struct BossCompactCodeBlockView: View {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
         )
-        .onAppear {
-            claimRawTextIfNeeded()
-        }
         .onDisappear {
             resetTask?.cancel()
             resetTask = nil
@@ -678,18 +704,9 @@ private struct BossCompactCodeBlockView: View {
         .proseMeasureClamped()
     }
 
-    private func claimRawTextIfNeeded() {
-        guard !didClaim else { return }
-        didClaim = true
-        if rawText != nil { return }
-        claimedRawText = copyCursor?.claim(languageHint: configuration.languageHint)
-    }
-
     private func performCopy() {
-        claimRawTextIfNeeded()
-        if let text = resolvedRawText {
-            CoordinatorChatCodeBlockCopy.copy(text)
-        }
+        guard let text = resolvedRawText else { return }
+        CoordinatorChatCodeBlockCopy.copy(text, to: copyPasteboardBox?.pasteboard ?? .general)
         copied = true
         resetTask?.cancel()
         resetTask = Task {
@@ -786,6 +803,21 @@ private struct CoordinatorChatCopyCodeButton: NSViewRepresentable {
 
 extension StructuredText.CodeBlockStyle where Self == BossCodeBlockStyle {
     static func boss(editorial: Bool) -> Self { .init(editorial: editorial) }
+}
+
+/// Reads the parsed code string Textual stores on `CodeBlockProxy`. The proxy
+/// does not expose that text, so Copy matches against `Mirror` of the stored
+/// `AttributedSubstring`.
+enum CoordinatorChatCodeBlockProxyText {
+    static func parsedCode(from proxy: StructuredText.CodeBlockProxy) -> String? {
+        let mirror = Mirror(reflecting: proxy)
+        for child in mirror.children {
+            if let substring = child.value as? AttributedSubstring {
+                return String(substring.characters)
+            }
+        }
+        return nil
+    }
 }
 
 // MARK: - Block quote
