@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import os.log
 import SwiftUI
 import UpdateCore
@@ -11,7 +12,23 @@ private let workBossPanelDividerHitWidth: CGFloat = 12
 
 struct ContentView: View {
     @EnvironmentObject private var model: ChatViewModel
+    var body: some View {
+        WindowContentView(model: model).equatable()
+    }
+}
+
+/// Board payloads belong to the board's row observers, not the window root.
+private struct WindowContentView: View, @MainActor Equatable {
+    let model: ChatViewModel
     @EnvironmentObject private var updateModel: UpdateModel
+    @StateObject private var windowUpdates: WindowPresentationUpdates
+
+    init(model: ChatViewModel) {
+        self.model = model
+        _windowUpdates = StateObject(wrappedValue: WindowPresentationUpdates(model: model))
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.model === rhs.model }
     #if canImport(GhosttyKit)
     @StateObject private var workersWorkspace = WorkersWorkspaceModel()
     @StateObject private var bossPane = BossPaneModel()
@@ -350,6 +367,7 @@ struct ContentView: View {
     }
 
     var body: some View {
+        let _ = windowUpdates.generation
         configuredContent
         // `model.workErrorMessage` is deliberately NOT an `.alert` here: it
         // renders as the passive `WorkNoticeBanner` in `chromeBanners`
@@ -375,7 +393,7 @@ struct ContentView: View {
             }
         )
         .mergeRevisionConfirmationAlert(model: model, surface: .board)
-        .sheet(item: $model.pendingWorkCreateRequest) { request in
+        .sheet(item: Binding(get: { model.pendingWorkCreateRequest }, set: { model.pendingWorkCreateRequest = $0 })) { request in
             WorkCreateSheet(
                 request: request,
                 productDefaultRepoURL: productDefaultRepoURL(for: request),
@@ -401,7 +419,7 @@ struct ContentView: View {
                 }
             }
         }
-        .sheet(item: $model.pendingParkRequest) { request in
+        .sheet(item: Binding(get: { model.pendingParkRequest }, set: { model.pendingParkRequest = $0 })) { request in
             ParkWorkItemSheet(
                 request: request,
                 onCancel: { model.dismissParkRequest() },
@@ -429,7 +447,7 @@ struct ContentView: View {
                 )
             }
         }
-        .sheet(item: $model.pendingWorkEditRequest) { request in
+        .sheet(item: Binding(get: { model.pendingWorkEditRequest }, set: { model.pendingWorkEditRequest = $0 })) { request in
             WorkEditSheet(
                 request: request,
                 onCancel: { model.dismissWorkEditRequest() },
@@ -761,24 +779,12 @@ struct ContentView: View {
                                 }
                             }
                         } banner: {
-                            DelayedBoardRefreshBanner(
-                                isRefreshing: model.boardLoad.isRefreshing(product.id),
-                                since: model.boardLoad.waitingSince(product.id),
-                                progress: model.boardLoad.progress(for: product.id),
-                                failed: model.boardLoad.hasFailed(product.id),
-                                isConnected: model.isConnected,
-                                retry: { model.refetchBoard(productID: product.id) }
-                            )
-                            .id(product.id)
+                            WorkBoardLoadStatus(model: model, productID: product.id, loaded: true)
+                                .id(product.id)
                         }
                     case .loading:
-                        BoardLoadingView(
-                            isConnected: model.isConnected,
-                            since: model.boardLoad.waitingSince(product.id),
-                            progress: model.boardLoad.progress(for: product.id),
-                            failed: model.boardLoad.hasFailed(product.id),
-                            retry: { model.refetchBoard(productID: product.id) }
-                        )
+                        WorkBoardLoadStatus(model: model, productID: product.id, loaded: false)
+                            .id(product.id)
                     }
                 }
             } else {
@@ -826,7 +832,7 @@ struct ContentView: View {
                     expandedWidth: expandedWidth,
                     isCollapsed: isCollapsed,
                     isSurfaceVisible: model.navigationMode == .work && !isCollapsed
-                )
+                ).equatable()
 
                 if isCollapsed {
                     VStack {
@@ -942,17 +948,37 @@ struct ContentView: View {
 /// Switches the Work-mode Boss panel body between the native SwiftUI chat
 /// panel and the terminal viewer while isolating `CoordinatorChatModel`
 /// observations from `ContentView` and the Kanban board.
-private struct WorkBossPanelBody: View {
+private struct WorkBossPanelBody: View, @MainActor Equatable {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.bossPane === rhs.bossPane && lhs.coordinatorChat === rhs.coordinatorChat
+            && lhs.expandedWidth == rhs.expandedWidth && lhs.isCollapsed == rhs.isCollapsed
+            && lhs.isSurfaceVisible == rhs.isSurfaceVisible
+    }
+
     @ObservedObject var bossPane: BossPaneModel
-    @ObservedObject var coordinatorChat: CoordinatorChatModel
+    let coordinatorChat: CoordinatorChatModel
+    @StateObject private var chatVisible: WorkPresentationValue<Bool>
     let expandedWidth: CGFloat
     let isCollapsed: Bool
     let isSurfaceVisible: Bool
 
+    init(bossPane: BossPaneModel, coordinatorChat: CoordinatorChatModel,
+         expandedWidth: CGFloat, isCollapsed: Bool, isSurfaceVisible: Bool) {
+        self.bossPane = bossPane
+        self.coordinatorChat = coordinatorChat
+        self.expandedWidth = expandedWidth
+        self.isCollapsed = isCollapsed
+        self.isSurfaceVisible = isSurfaceVisible
+        _chatVisible = StateObject(wrappedValue: WorkPresentationValue(
+            initial: coordinatorChat.shouldShowInWorkPanel,
+            publisher: coordinatorChat.$isBackendActive.combineLatest(coordinatorChat.$failureReason)
+                .map { active, failure in active || failure != nil }))
+    }
+
     var body: some View {
-        if bossPane.activeBackend == .chat || coordinatorChat.shouldShowInWorkPanel {
+        if bossPane.activeBackend == .chat || chatVisible.value {
             if !isCollapsed {
-                CoordinatorChatPanel(model: coordinatorChat)
+                HostedCoordinatorChatPanel(model: coordinatorChat)
                     .frame(width: expandedWidth)
                     .frame(maxHeight: .infinity, alignment: .topLeading)
             }
@@ -1000,5 +1026,94 @@ private struct WorkBossPanelBody: View {
             .allowsHitTesting(!isCollapsed)
             #endif
         }
+    }
+}
+
+/// Refresh progress is local to the indicator, not the window or chat.
+private struct WorkBoardLoadStatus: View {
+    let model: ChatViewModel
+    let productID: String
+    let loaded: Bool
+    @StateObject private var presentation: WorkPresentationValue<BoardLoadPresentation>
+
+    init(model: ChatViewModel, productID: String, loaded: Bool) {
+        self.model = model
+        self.productID = productID
+        self.loaded = loaded
+        _presentation = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
+            BoardLoadPresentation(refreshing: model.boardLoad.isRefreshing(productID),
+                since: model.boardLoad.waitingSince(productID), progress: model.boardLoad.progress(for: productID),
+                failed: model.boardLoad.hasFailed(productID), connected: model.isConnected)
+        })
+    }
+
+    var body: some View {
+        let state = presentation.value
+        if loaded {
+            DelayedBoardRefreshBanner(isRefreshing: state.refreshing, since: state.since,
+                progress: state.progress, failed: state.failed, isConnected: state.connected,
+                retry: { model.refetchBoard(productID: productID) })
+        } else {
+            BoardLoadingView(isConnected: state.connected, since: state.since, progress: state.progress,
+                failed: state.failed, retry: { model.refetchBoard(productID: productID) })
+        }
+    }
+}
+
+private struct BoardLoadPresentation: Equatable {
+    let refreshing: Bool
+    let since: Date?
+    let progress: BoardLoadProgress?
+    let failed: Bool
+    let connected: Bool
+}
+
+/// Chat owns a separate layout graph. Composer measurements and transcript
+/// scrolling must not remeasure the board, and board rows must not remeasure
+/// the chat. The parent supplies the panel size; content has no intrinsic-size
+/// feedback into the window's split view.
+private struct HostedCoordinatorChatPanel: NSViewRepresentable {
+    let model: CoordinatorChatModel
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.coordinatorChatDetailsStartExpanded) private var detailsExpanded
+
+    private var content: HostedCoordinatorChatContent {
+        HostedCoordinatorChatContent(model: model, colorScheme: colorScheme,
+            isEnabled: isEnabled, detailsExpanded: detailsExpanded)
+    }
+
+    func makeNSView(context: Context) -> NSHostingView<HostedCoordinatorChatContent> {
+        let host = NSHostingView(rootView: content)
+        host.sizingOptions = []
+        return host
+    }
+
+    func updateNSView(_ host: NSHostingView<HostedCoordinatorChatContent>, context: Context) {
+        if host.rootView != content { host.rootView = content }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSHostingView<HostedCoordinatorChatContent>, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height, width.isFinite, height.isFinite else { return nil }
+        return CGSize(width: width, height: height)
+    }
+}
+
+private struct HostedCoordinatorChatContent: View, @MainActor Equatable {
+    let model: CoordinatorChatModel
+    let colorScheme: ColorScheme
+    let isEnabled: Bool
+    let detailsExpanded: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.colorScheme == rhs.colorScheme
+            && lhs.isEnabled == rhs.isEnabled && lhs.detailsExpanded == rhs.detailsExpanded
+    }
+
+    var body: some View {
+        CoordinatorChatPanel(model: model)
+            .environment(\.colorScheme, colorScheme)
+            .environment(\.isEnabled, isEnabled)
+            .environment(\.coordinatorChatDetailsStartExpanded, detailsExpanded)
     }
 }

@@ -24,6 +24,11 @@ extension ChatViewModel {
         groups: [AttentionGroup],
         members: [Attention]
     ) {
+        let nextMembers = Dictionary(grouping: members, by: \.groupID)
+        if attentionGroupsByProductID[productID] == groups,
+           groups.allSatisfy({ attentionMembersByGroupID[$0.id] == (nextMembers[$0.id] ?? []).sorted { $0.ordinal < $1.ordinal } }) {
+            return
+        }
         // Mutate local copies and assign each dictionary once so a full
         // reload does not re-sort the selected-product caches once per
         // key write. Suppress didSet during the two assignments and

@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct CriticalPriorityRequest: Identifiable {
+struct CriticalPriorityRequest: Identifiable, Equatable {
     let id: String
     let ask: String
     let items: [String]
@@ -25,11 +25,17 @@ struct CriticalPriorityRequest: Identifiable {
 
 /// Human decisions live in the app chrome, never in the attention queue.
 struct CriticalPriorityBanner: View {
-    @ObservedObject var model: ChatViewModel
+    let model: ChatViewModel
+    @StateObject private var presentation: WorkPresentationValue<[CriticalPriorityRequest]>
+
+    init(model: ChatViewModel) {
+        self.model = model
+        _presentation = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) { model.criticalPriorityRequests })
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(model.criticalPriorityRequests.filter { $0.expiresAt > Date() }.prefix(1)) { request in
+            ForEach(presentation.value.filter { $0.expiresAt > Date() }.prefix(1)) { request in
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Set these items to critical?").font(.headline)
                     Text("Critical work runs ahead of other work and bypasses dispatch pause and concurrency limits.")
@@ -44,8 +50,8 @@ struct CriticalPriorityBanner: View {
                         Button("Deny") { resolve(request, confirm: false) }
                         Text("Expires \(request.expiresAt, style: .relative)").font(.caption)
                     }
-                    if model.criticalPriorityRequests.count > 1 {
-                        Text("\(model.criticalPriorityRequests.count - 1) more requests waiting").font(.caption)
+                    if presentation.value.count > 1 {
+                        Text("\(presentation.value.count - 1) more requests waiting").font(.caption)
                     }
                 }
                 .padding(8)

@@ -380,6 +380,7 @@ swift_library(
     srcs = [
         "Tests/EngineIntegration/EngineFixtureReadiness.swift",
         "Tests/EngineIntegration/EngineReconnectIntegrationTests.swift",
+        "Tests/EngineIntegration/NavigatorEngineFixture.swift",
         "Tests/EngineIntegration/NavigatorLifecycleIntegrationTests.swift",
     ],
     module_name = "EngineReconnectIntegrationTests",
@@ -613,7 +614,6 @@ filegroup(
     ],
     visibility = ["//tools/boss/protocol:__pkg__"],
 )
-
 # Keep routing labels shared with Rust; SwiftPM uses the checked-in copy.
 genrule(
     name = "driver_routing_labels_swift",
@@ -643,5 +643,31 @@ sh_test(
     data = [
         "Sources/DriverRoutingLabels.swift",
         ":driver_routing_labels_swift",
+    ],
+)
+
+# A real socket workload and offscreen AppKit input probe; never starts workers.
+macos_unit_test(
+    name = "BoardResponsivenessTests",
+    size = "medium",
+    data = ["//tools/boss/engine/core:engine_fixture_test"],
+    env = XCODE_TEST_ENV,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    deps = [":board_responsiveness_tests_lib"],
+)
+
+swift_library(
+    name = "board_responsiveness_tests_lib",
+    testonly = True,
+    srcs = [
+        "Tests/EngineIntegration/BoardResponsivenessTests.swift",
+        "Tests/EngineIntegration/EngineFixtureReadiness.swift",
+        "Tests/EngineIntegration/NavigatorEngineFixture.swift",
+    ],
+    module_name = "BoardResponsivenessTests",
+    deps = [
+        ":boss_mac_app_lib",
+        "//tools/boss/app-macos/Sources/UpdateCore",
     ],
 )

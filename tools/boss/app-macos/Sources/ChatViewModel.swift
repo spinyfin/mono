@@ -1414,6 +1414,7 @@ final class ChatViewModel: ObservableObject {
     var cachedNavigatorCompatibility: (message: String?, computed: Bool)?
     var cachedSidebarCounts: WorkSidebarCounts?
     var cachedParkedProjects: [String: WorkProject]?
+    var cachedBoardLayout: WorkBoardLayout?
     var cachedVisibleItems: [WorkTask]?
     var cachedItemsByColumn: [WorkBoardColumnKey: [WorkTask]] = [:]
     let boardDiagnostics = BoardDiagnostics()
@@ -1498,6 +1499,7 @@ final class ChatViewModel: ObservableObject {
         presentationUpdateStore?.workDataChanged()
         boardDiagnostics.record("invalidate", ["keys": String(keys.rawValue)])
         if keys.contains(.boardLayout) {
+            cachedBoardLayout = nil
             cachedSidebarCounts = nil
             cachedParkedProjects = nil
             cachedNavigatorSnapshot = nil

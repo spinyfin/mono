@@ -4,11 +4,17 @@ import SwiftUI
 import UpdateCore
 
 struct WorkViewModePicker: View {
-    @ObservedObject var model: ChatViewModel
+    let model: ChatViewModel
+    @StateObject private var presentation: WorkPresentationValue<WorkViewMode>
+
+    init(model: ChatViewModel) {
+        self.model = model
+        _presentation = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) { model.navigator.mode })
+    }
 
     var body: some View {
         Picker("Work view", selection: Binding(
-            get: { model.navigator.mode },
+            get: { presentation.value },
             set: { model.setWorkViewMode($0) }
         )) {
             ForEach(WorkViewMode.allCases) { mode in Text(mode.title).tag(mode) }
@@ -290,7 +296,13 @@ struct WorkSidebarFilterRow: View {
 }
 
 struct WorkGroupToolbarMenu: View {
-    @ObservedObject var model: ChatViewModel
+    let model: ChatViewModel
+    @StateObject private var presentation: WorkPresentationValue<WorkBoardGrouping>
+
+    init(model: ChatViewModel) {
+        self.model = model
+        _presentation = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) { model.workBoardGrouping })
+    }
 
     var body: some View {
         Menu {
@@ -298,7 +310,7 @@ struct WorkGroupToolbarMenu: View {
                 Button {
                     model.setWorkBoardGrouping(grouping)
                 } label: {
-                    if model.workBoardGrouping == grouping {
+                    if presentation.value == grouping {
                         Label(grouping.title, systemImage: "checkmark")
                     } else {
                         Text(grouping.title)

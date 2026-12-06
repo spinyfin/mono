@@ -479,10 +479,12 @@ extension ChatViewModel {
             liveWorkerStates.update(states: states)
             liveWorkerStates.finishCheck(requestID: requestID)
             if doingSectionsByID != doingSections {
+                cachedBoardLayout = nil
                 cachedSectionsByColumn[.doing] = nil
                 doingSectionsByID = doingSections
             }
             if queuedDispatchByID != queuedDispatch {
+                cachedBoardLayout = nil
                 cachedSectionsByColumn[.doing] = nil
                 queuedDispatchByID = queuedDispatch
             }

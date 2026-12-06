@@ -8,6 +8,27 @@ import os
 /// `UIUpdateCounters.recordEngineEventMainActor` counting on delivery
 /// (not enqueue).
 final class EngineClientEventBatchingTests: XCTestCase {
+    func testLargeDrainYieldsToInputWithoutDroppingOrReorderingEvents() {
+        let client = EngineClient(socketPath: "/tmp/boss-event-fairness-\(UUID().uuidString).sock")
+        let delivered = OSAllocatedUnfairLock(initialState: [String]())
+        let all = expectation(description: "all events delivered")
+        let input = expectation(description: "input gets a turn during the drain")
+        client.onEvent = { event in
+            guard case .error(let message, _) = event else { return }
+            let count = delivered.withLock { rows in rows.append(message); return rows.count }
+            if count == 1 {
+                DispatchQueue.main.async {
+                    XCTAssertLessThan(delivered.withLock { $0.count }, 1000)
+                    input.fulfill()
+                }
+            }
+            if count == 1000 { all.fulfill() }
+        }
+        for index in 0..<1000 { client.emitForTesting(.error(message: String(index))) }
+        wait(for: [input, all], timeout: 5)
+        XCTAssertEqual(delivered.withLock { $0 }, (0..<1000).map(String.init))
+    }
+
     func testMissingLiveWorkerSnapshotDoesNotPublishState() {
         let client = EngineClient(socketPath: "/tmp/boss-event-batch-missing-\(UUID().uuidString).sock")
         let delivered = expectation(description: "decode error delivered")

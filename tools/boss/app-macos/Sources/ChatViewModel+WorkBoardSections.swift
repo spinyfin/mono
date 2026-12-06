@@ -239,6 +239,7 @@ extension ChatViewModel {
         if let cached = cachedSectionsByColumn[column] {
             return cached
         }
+        UIUpdateCounters.shared.recordWorkSectionBuild()
         let sections = computeWorkSections(in: column)
         cachedSectionsByColumn[column] = sections
         return sections
@@ -326,7 +327,7 @@ extension ChatViewModel {
             merged[runtime.workItemID] = runtime
         }
         runtimeIDsByProductID[productID] = freshRuntimeIDs
-        taskRuntimesByID = merged
+        if taskRuntimesByID != merged { taskRuntimesByID = merged }
     }
 
     func taskRuntime(for taskID: String) -> WorkTaskRuntime? {

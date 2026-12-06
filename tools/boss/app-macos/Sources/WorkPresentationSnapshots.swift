@@ -36,7 +36,14 @@ struct WorkBoardLayout: Equatable {
 
     @MainActor
     init(model: ChatViewModel) {
+        if let cached = model.cachedBoardLayout,
+           cached.revealTarget == model.revealScrollTarget,
+           cached.revealGeneration == model.revealGeneration {
+            self = cached
+            return
+        }
         NavigatorWorkCounters.shared.record(.boardLayoutBuild)
+        UIUpdateCounters.shared.recordBoardLayoutBuild()
         columns = Dictionary(uniqueKeysWithValues: WorkBoardColumnKey.allCases.map {
             ($0, model.workSections(in: $0).map(WorkBoardSectionLayout.init))
         })
@@ -45,6 +52,7 @@ struct WorkBoardLayout: Equatable {
         projects = Dictionary(model.projectsForSelectedProduct.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         revealTarget = model.revealScrollTarget
         revealGeneration = model.revealGeneration
+        model.cachedBoardLayout = self
     }
 }
 

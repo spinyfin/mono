@@ -40,6 +40,7 @@ final class WorkCardRenderState: ObservableObject {
         refresh(model: model, id: id, column: column, liveOnly: false)
         subscription = model.presentationUpdates.cards.sink { [weak self, weak model] liveOnly in
             guard let model else { return }
+            if !liveOnly, let changed = model.presentationUpdates.changedCardIDs, !changed.contains(id) { return }
             self?.refresh(model: model, id: id, column: column, liveOnly: liveOnly)
         }
     }
