@@ -3,8 +3,8 @@ use super::*;
 
 use boss_engine_runtime::test_support::*;
 
-#[test]
-fn queue_probe_mints_unique_probe_ids() {
+#[tokio::test]
+async fn queue_probe_mints_unique_probe_ids() {
     let (server_state, _dir) = test_server_state();
     let id_one = server_state.queue_probe("run-x".into(), "first".into(), false);
     let id_two = server_state.queue_probe("run-x".into(), "second".into(), false);
@@ -29,8 +29,8 @@ fn queue_probe_mints_unique_probe_ids() {
 /// the three concurrent delivery sites (the `ProbeRun` call, `PostToolUse`,
 /// `Stop`) could each observe an empty slot across the seconds-long pane write
 /// and the first probe's pending `ProbeReplied` would be lost.
-#[test]
-fn reserving_a_probe_claims_the_runs_only_delivery_slot() {
+#[tokio::test]
+async fn reserving_a_probe_claims_the_runs_only_delivery_slot() {
     let (server_state, _dir) = test_server_state();
     server_state.worker_registry.register_run_slot("run-y", 1);
     let first = server_state.queue_probe("run-y".into(), "first".into(), false);
@@ -1120,8 +1120,8 @@ pub(super) fn attention_status(server_state: &ServerState, run_id: &str, attenti
 /// A probe tagged for worker-signal resolution must not resolve the
 /// attention item merely for being queued — only once its own delivery
 /// state actually confirms the worker got it.
-#[test]
-fn a_marked_probe_does_not_resolve_worker_signal_attentions_until_delivered() {
+#[tokio::test]
+async fn a_marked_probe_does_not_resolve_worker_signal_attentions_until_delivered() {
     let (server_state, _dir) = test_server_state();
     let run_id = execution_id_with_driver(&server_state, None);
     let attention_id = open_worker_escalation_attention(&server_state, &run_id);
@@ -1147,8 +1147,8 @@ fn a_marked_probe_does_not_resolve_worker_signal_attentions_until_delivered() {
 /// The converse: a marked probe that settles undeliverable must leave the
 /// attention item open — the acknowledgement never reached the worker, so
 /// the auto-nudge suppression it protects must not lift.
-#[test]
-fn a_marked_probe_that_never_delivers_leaves_worker_signal_attentions_open() {
+#[tokio::test]
+async fn a_marked_probe_that_never_delivers_leaves_worker_signal_attentions_open() {
     let (server_state, _dir) = test_server_state();
     let run_id = execution_id_with_driver(&server_state, None);
     let attention_id = open_worker_escalation_attention(&server_state, &run_id);

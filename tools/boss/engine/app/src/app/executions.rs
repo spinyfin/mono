@@ -646,7 +646,7 @@ pub(super) async fn handle_probe_run(ctx: Dispatch, req: FrontendRequest) {
                 return;
             }
         };
-        let probe_id = server_state.queue_probe_resolving_worker_signal(run_id.clone(), text, urgent);
+        let probe_id = server_state.queue_probe_resolving_worker_signal(run_id.clone(), text, urgent, interrupt);
         // `probe_delivery_expectation` above confirmed a slot mapping existed,
         // but that check and this insert are not atomic with
         // `release_worker_pane`'s teardown drain: if the run's pane was

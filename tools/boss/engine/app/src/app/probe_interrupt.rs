@@ -198,12 +198,62 @@ pub(super) async fn deliver_probe_interrupting(
         // reporting `queued` for a write that is already in flight.
         return raced_to_another_dispatcher(server_state, run_id, probe_id).await;
     };
+    deliver_reserved_probe_interrupting(server_state, run_id, slot_id, probe).await
+}
+
+/// Box the detached delivery to break the dispatch/verification retry cycle.
+pub(super) fn reserved_interrupt_task(
+    server: Arc<ServerState>,
+    run: String,
+    slot_id: u8,
+    probe: PendingProbe,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        deliver_reserved_probe_interrupting(&server, &run, slot_id, probe).await;
+    })
+}
+
+/// Complete an interrupting delivery even when a boundary dispatcher won the claim.
+pub(super) async fn deliver_reserved_probe_interrupting(
+    server_state: &ServerState,
+    run_id: &str,
+    slot_id: u8,
+    probe: PendingProbe,
+) -> InterruptingDelivery {
+    let probe_id = probe.probe_id.clone();
+    let deadline = probe.deadline;
+    let mut progress = (ProbeInterruptOutcome::DeadlineExceeded, 0);
+    match tokio::time::timeout_at(
+        deadline,
+        deliver_reserved_probe_inner(server_state, run_id, slot_id, probe, &mut progress),
+    )
+    .await
+    {
+        Ok(delivery) => delivery,
+        Err(_) => InterruptingDelivery {
+            state: server_state.expire_probe_after_operation(run_id, &probe_id).await,
+            interrupt: progress.0,
+            attempts: progress.1,
+            detail: server_state.probe_record(&probe_id).and_then(|record| record.detail),
+        },
+    }
+}
+
+async fn deliver_reserved_probe_inner(
+    server_state: &ServerState,
+    run_id: &str,
+    slot_id: u8,
+    probe: PendingProbe,
+    progress: &mut (ProbeInterruptOutcome, u8),
+) -> InterruptingDelivery {
+    let probe_id = probe.probe_id.as_str();
     server_state.mark_in_flight_probe_interrupting(run_id, probe_id);
 
     let (interrupt, attempts) = match interrupt_and_confirm(server_state, run_id, slot_id).await {
         Ok(result) => result,
         Err(failure) => return settle_interrupt_failure(server_state, run_id, probe, failure).await,
     };
+    *progress = (interrupt, attempts);
     if interrupt == ProbeInterruptOutcome::NotNeeded {
         server_state.clear_in_flight_probe_interrupt_boundary_pending(run_id, probe_id);
     }
@@ -758,7 +808,7 @@ async fn inject_after_interrupt(
 /// Settle a post-interrupt write that was issued but not positively confirmed
 /// as a prompt. The text did reach the pane, so `submitted` is recorded true
 /// with `resumed=unconfirmed` regardless of whether the liveness recheck in
-/// [`super::worker_events::record_pane_write_outcome`] then downgrades the
+/// [`super::probe_dispatch::record_pane_write_outcome`] then downgrades the
 /// state to `Orphaned`. The returned `detail` is read back from the stored
 /// record, so the synchronous reply always matches `probe-status`.
 ///
@@ -776,7 +826,7 @@ pub(super) async fn settle_unconfirmed_write(
 ) -> InterruptingDelivery {
     let probe_id = probe.probe_id.as_str();
     server_state.mark_in_flight_probe_awaiting_turn_start(run_id, probe_id, &probe.text);
-    let state = super::worker_events::record_pane_write_outcome(
+    let state = super::probe_dispatch::record_pane_write_outcome(
         server_state,
         run_id,
         slot_id,

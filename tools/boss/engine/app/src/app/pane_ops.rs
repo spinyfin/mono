@@ -338,7 +338,14 @@ impl ServerState {
         }
         let posture = self.pane_input_posture_for_run(run_id, slot_id);
         if posture == PaneInputPosture::MidTurnBuffered {
-            let probe_id = self.queue_probe(run_id.to_owned(), text, false);
+            let probe_id = self.queue_probe_inner(
+                run_id.to_owned(),
+                text,
+                false,
+                false,
+                super::probes::ProbeOrigin::Requested,
+                true,
+            );
             let delivery = super::probe_interrupt::deliver_probe_interrupting(self, run_id, &probe_id).await;
             if delivery.state.is_delivered() && delivery.state != boss_protocol::ProbeDeliveryState::Buffered {
                 return Ok((slot_id, Some(probe_id)));

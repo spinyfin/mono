@@ -710,7 +710,7 @@ async fn a_confirmed_parked_write_resolves_the_worker_signal_attention() {
     let (server, _dir) = test_server_state();
     let (run, _) = parked_codex_worker(&server);
     let attention = open_worker_escalation_attention(&server, &run);
-    let probe = server.queue_probe_resolving_worker_signal(run.clone(), "proceed".into(), false);
+    let probe = server.queue_probe_resolving_worker_signal(run.clone(), "proceed".into(), false, false);
     server.try_reserve_probe_for_delivery(&run, None, 0).unwrap();
     server.set_probe_lifecycle(&probe, ProbeDeliveryState::Injected);
     server.mark_in_flight_probe_awaiting_turn_start(&run, &probe, "proceed");
@@ -728,7 +728,7 @@ async fn a_failed_parked_write_leaves_the_attention_open_and_clears_the_tag() {
     let (server, _dir) = test_server_state();
     let (run, _) = parked_codex_worker(&server);
     let attention = open_worker_escalation_attention(&server, &run);
-    let probe = server.queue_probe_resolving_worker_signal(run.clone(), "proceed".into(), false);
+    let probe = server.queue_probe_resolving_worker_signal(run.clone(), "proceed".into(), false, false);
     server.try_reserve_probe_for_delivery(&run, None, 0).unwrap();
     server.set_probe_lifecycle(&probe, ProbeDeliveryState::Injected);
     server.mark_in_flight_probe_awaiting_turn_start(&run, &probe, "proceed");

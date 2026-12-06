@@ -435,7 +435,7 @@ async fn kiro_engine_restart_preserves_generation_against_child_events_and_late_
 
 /// Point `server_state`'s pane delivery at a recording tmux and register
 /// `run_id` as a tmux-hosted pane on `slot_id`.
-fn tmux_hosted(server_state: &Arc<ServerState>, run_id: &str, slot_id: u8) -> Arc<RecordingTmux> {
+pub(super) fn tmux_hosted(server_state: &Arc<ServerState>, run_id: &str, slot_id: u8) -> Arc<RecordingTmux> {
     const SPAWN_TOKEN: &str = "probe-interrupt-test-token";
     let session_name = "boss-probe-interrupt";
     let runner = Arc::new(RecordingPaneRunner::with_identity(session_name, SPAWN_TOKEN));
@@ -450,7 +450,7 @@ fn tmux_hosted(server_state: &Arc<ServerState>, run_id: &str, slot_id: u8) -> Ar
     runner
 }
 
-fn dispatch_for(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
+pub(super) fn dispatch_for(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
     Dispatch::builder()
         .server_state(state.clone())
         .work_db(state.work_db.clone())
@@ -462,7 +462,7 @@ fn dispatch_for(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
         .build()
 }
 
-async fn sole_response(sink: &SessionSink) -> FrontendEvent {
+pub(super) async fn sole_response(sink: &SessionSink) -> FrontendEvent {
     sink.close();
     let response = sink.next().await.expect("handler must send a response").payload;
     assert!(
@@ -472,7 +472,7 @@ async fn sole_response(sink: &SessionSink) -> FrontendEvent {
     response
 }
 
-fn probe_request(run_id: &str, text: &str) -> FrontendRequest {
+pub(super) fn probe_request(run_id: &str, text: &str) -> FrontendRequest {
     FrontendRequest::ProbeRun {
         run_id: run_id.to_owned(),
         text: text.to_owned(),
@@ -1252,8 +1252,8 @@ async fn a_turn_boundary_does_not_steal_a_claim_whose_probe_has_not_been_written
 /// Re-snapshotting the in-flight transcript offset must keep the claim. The
 /// alternative — release and re-claim — would reopen the very race the early
 /// claim closes.
-#[test]
-fn updating_the_in_flight_snapshot_keeps_the_claim() {
+#[tokio::test]
+async fn updating_the_in_flight_snapshot_keeps_the_claim() {
     let (server_state, _dir) = test_server_state();
     server_state.worker_registry.register_run_slot("run-snap", 1);
     let probe_id = server_state.queue_probe("run-snap".into(), "text".into(), false);
@@ -2349,4 +2349,36 @@ async fn kiro_boss_event_permission_relay_failure_fails_before_deadline_without_
     assert!(last_error.contains("permission adapter reported"), "{last_error}");
     assert!(last_error.contains("adapter raised RuntimeError"), "{last_error}");
     assert_no_approval_input_after_teardown(&state, &run, 3, &runner, &tool_executed, &fixture.messages).await;
+}
+
+#[tokio::test]
+async fn kiro_boundary_dispatch_keeps_the_native_interrupt_contract() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let runner = tmux_hosted(&state, &run, 3);
+    let fixture = Arc::new(KiroNativeFixture::new(&run, dir.path(), 1));
+    let probe = state.queue_probe_resolving_worker_signal(run.clone(), "inspect the current state".into(), false, true);
+    let boundary = {
+        let fixture = fixture.clone();
+        let runner = runner.clone();
+        tokio::spawn(async move {
+            for _ in 0..4000 {
+                if runner.escape_presses() > 0 {
+                    assert!(runner.stdin().is_empty());
+                    fixture.append("turn_end", "first", None);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            panic!("no native interrupt was sent");
+        })
+    };
+    assert_eq!(
+        dispatch_probe_now(&state, &run).await,
+        ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Injected)
+    );
+    super::probe_delivery_deadline::confirm_after_return(&state, &runner, &run, &probe).await;
+    boundary.await.unwrap();
+    assert_eq!(runner.escape_presses(), 1);
+    assert_eq!(runner.text_writes().len(), 1);
 }

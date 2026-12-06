@@ -226,18 +226,20 @@ impl ProbeQueuer for ServerStateProbeQueuer {
             // Waiting for a boundary, or written and waiting for the driver
             // to start a turn on it. Either way the worker has not been shown
             // it yet and the engine still intends that it will be.
-            ProbeDeliveryState::Queued | ProbeDeliveryState::Injected => NudgeDelivery::Pending { nudge_id },
+            ProbeDeliveryState::Queued | ProbeDeliveryState::Injected | ProbeDeliveryState::Buffered => {
+                NudgeDelivery::Pending { nudge_id }
+            }
             // Written after an interrupt and recorded on the strength of the
             // write alone; the turn it should start has not been seen yet.
             ProbeDeliveryState::Consumed if record.resumed != Some(ProbeResumeEvidence::Confirmed) => {
                 NudgeDelivery::Pending { nudge_id }
             }
             // Keep `nudges` populated while the worker is still inside the
-            // nudge's reply turn (`Consumed` / `Buffered`): if a subsequent
+            // nudge's reply turn (`Consumed`): if a subsequent
             // engine probe interrupts that turn before `Replied`, the next
             // evaluation must observe `Displaced` rather than mistaking the
             // interrupted nudge for an answered one.
-            ProbeDeliveryState::Consumed | ProbeDeliveryState::Buffered => NudgeDelivery::Settled,
+            ProbeDeliveryState::Consumed => NudgeDelivery::Settled,
             ProbeDeliveryState::Replied => {
                 guard.remove(run_id);
                 NudgeDelivery::Settled
@@ -251,17 +253,18 @@ impl ProbeQueuer for ServerStateProbeQueuer {
                 was_submitted: record.submitted == Some(true) && record.resumed == Some(ProbeResumeEvidence::Confirmed),
                 by_probe_id: record.displaced_by_probe.unwrap_or_default(),
             },
-            ProbeDeliveryState::Unconfirmed | ProbeDeliveryState::Abandoned | ProbeDeliveryState::Orphaned => {
-                NudgeDelivery::Failed {
-                    detail: record.detail.unwrap_or_else(|| {
-                        format!(
-                            "the nudge settled {} without reaching the worker",
-                            record.state.as_str()
-                        )
-                    }),
-                    nudge_id,
-                }
-            }
+            ProbeDeliveryState::Unconfirmed
+            | ProbeDeliveryState::Abandoned
+            | ProbeDeliveryState::Orphaned
+            | ProbeDeliveryState::Undeliverable => NudgeDelivery::Failed {
+                detail: record.detail.unwrap_or_else(|| {
+                    format!(
+                        "the nudge settled {} without reaching the worker",
+                        record.state.as_str()
+                    )
+                }),
+                nudge_id,
+            },
         }
     }
 
@@ -424,6 +427,9 @@ pub(super) struct PendingProbe {
     pub(super) probe_id: String,
     pub(super) text: String,
     pub(super) origin: ProbeOrigin,
+    /// Preserve the caller's delivery contract across competing dispatchers.
+    pub(super) interrupt: bool,
+    pub(super) deadline: tokio::time::Instant,
 }
 
 /// What [`ServerState::queue_task_update_probe`] did with an edit.
@@ -551,6 +557,9 @@ impl ServerState {
             .expect("probe_lifecycle mutex poisoned")
             .get_mut(probe_id)
         {
+            if record.state == ProbeDeliveryState::Undeliverable {
+                return;
+            }
             // A delayed transport result cannot undo positive turn evidence.
             if record.resumed == Some(ProbeResumeEvidence::Confirmed)
                 && resumed == Some(ProbeResumeEvidence::Unconfirmed)
@@ -622,6 +631,7 @@ impl ServerState {
             .expect("in_flight_probes mutex poisoned")
             .get_mut(run_id)
             .filter(|claim| claim.awaiting_turn_start || claim.writing_after_interrupt)
+            && self.probe_lifecycle_state(&claim.probe_id) != Some(ProbeDeliveryState::Buffered)
         {
             claim.stop_seen_while_awaiting = true;
         }
@@ -652,7 +662,7 @@ impl ServerState {
             let record = records.get_mut(probe_id).filter(|record| {
                 matches!(
                     record.state,
-                    ProbeDeliveryState::Injected | ProbeDeliveryState::Consumed
+                    ProbeDeliveryState::Injected | ProbeDeliveryState::Consumed | ProbeDeliveryState::Buffered
                 )
             })?;
             claim.awaiting_turn_start = false;
@@ -705,7 +715,7 @@ impl ServerState {
             && records.get(probe_id).is_some_and(|record| {
                 matches!(
                     record.state,
-                    ProbeDeliveryState::Injected | ProbeDeliveryState::Consumed
+                    ProbeDeliveryState::Injected | ProbeDeliveryState::Consumed | ProbeDeliveryState::Buffered
                 ) && record.resumed != Some(ProbeResumeEvidence::Confirmed)
             })
             && self.pane_typed_input_activity(slot_id) != Some(boss_protocol::WorkerActivity::Working)
@@ -937,7 +947,7 @@ impl ServerState {
     /// `PostToolUse`, then at every `Stop`). One probe is delivered per
     /// reply cycle: see [`Self::has_in_flight_probe`].
     pub fn queue_probe(&self, run_id: String, text: String, urgent: bool) -> String {
-        self.queue_probe_inner(run_id, text, urgent, false, ProbeOrigin::Requested)
+        self.queue_probe_inner(run_id, text, urgent, false, ProbeOrigin::Requested, false)
     }
 
     /// Queue one of the engine's own messages — see [`ProbeOrigin`]. It joins
@@ -945,7 +955,10 @@ impl ServerState {
     /// already answering.
     pub(super) fn queue_engine_probe(&self, run_id: String, text: String, origin: ProbeOrigin) -> String {
         debug_assert!(origin.is_engine_originated());
-        self.queue_probe_inner(run_id, text, false, false, origin)
+        // A parked worker can become busy before any dispatcher claims the
+        // nudge. Preserve the existing busy-worker policy across that race.
+        let interrupt = self.run_mid_turn_pane_input(&run_id) == boss_engine_driver::MidTurnPaneInput::Buffers;
+        self.queue_probe_inner(run_id, text, false, false, origin, interrupt)
     }
 
     /// Queue a `[task-update]` notice for `edit`, or fold `edit` into the
@@ -1019,6 +1032,7 @@ impl ServerState {
             return Some(TaskUpdateQueued::Cancelled(probe_id));
         }
         let text = edit.notice_text()?;
+        let deadline = tokio::time::Instant::now() + super::probe_deadline::PROBE_DELIVERY_TIMEOUT;
         let probe_id = self.allocate_probe_id();
         // The record must exist before the probe is visible to a dispatcher.
         self.probe_lifecycle
@@ -1036,7 +1050,10 @@ impl ServerState {
             probe_id: probe_id.clone(),
             text,
             origin: ProbeOrigin::TaskUpdate(edit),
+            interrupt: false,
+            deadline,
         });
+        self.watch_probe_deadline(run_id, &probe_id, deadline);
         Some(TaskUpdateQueued::Queued(probe_id))
     }
 
@@ -1056,23 +1073,34 @@ impl ServerState {
     /// worker-signal attention this probe was meant to ack never resolves.
     /// Use this method for any probe whose delivery is meant to ack an
     /// open `worker_signal` attention item.
-    pub fn queue_probe_resolving_worker_signal(&self, run_id: String, text: String, urgent: bool) -> String {
-        self.queue_probe_inner(run_id, text, urgent, true, ProbeOrigin::Requested)
+    /// The delivery mode is recorded before a boundary dispatcher can claim it.
+    pub fn queue_probe_resolving_worker_signal(
+        &self,
+        run_id: String,
+        text: String,
+        urgent: bool,
+        interrupt: bool,
+    ) -> String {
+        self.queue_probe_inner(run_id, text, urgent, true, ProbeOrigin::Requested, interrupt)
     }
 
-    fn queue_probe_inner(
+    pub(super) fn queue_probe_inner(
         &self,
         run_id: String,
         text: String,
         urgent: bool,
         resolves_worker_signal: bool,
         origin: ProbeOrigin,
+        interrupt: bool,
     ) -> String {
+        let deadline = tokio::time::Instant::now() + super::probe_deadline::PROBE_DELIVERY_TIMEOUT;
         let probe_id = self.allocate_probe_id();
         let probe = PendingProbe {
             probe_id: probe_id.clone(),
             text,
             origin,
+            interrupt,
+            deadline,
         };
         // Urgency lives on the queue (position) and on the lifecycle record
         // below (`ProbeRecord::urgent`, what `bossctl probe-status` reports).
@@ -1099,12 +1127,14 @@ impl ServerState {
             self.mark_probe_for_worker_signal_resolution(&probe_id, &run_id);
         }
         let mut guard = self.pending_probes.lock().expect("pending_probes mutex poisoned");
-        let queue = guard.entry(run_id).or_default();
+        let queue = guard.entry(run_id.clone()).or_default();
         if urgent {
             queue.push_front(probe);
         } else {
             queue.push_back(probe);
         }
+        drop(guard);
+        self.watch_probe_deadline(&run_id, &probe_id, deadline);
         probe_id
     }
 
@@ -1152,6 +1182,9 @@ impl ServerState {
         run_id: String,
         probe: PendingProbe,
     ) -> ProbeRequeueOutcome {
+        if self.probe_lifecycle_state(&probe.probe_id) == Some(ProbeDeliveryState::Undeliverable) {
+            return ProbeRequeueOutcome::Abandoned;
+        }
         let returning_id = probe.probe_id.clone();
         let mut probe = probe;
         let mut superseded = None;
@@ -1225,6 +1258,16 @@ impl ServerState {
             guard.remove(run_id);
         }
         probe
+    }
+
+    /// The next queued probe must keep its interrupt contract on every path.
+    pub(super) fn next_probe_interrupts(&self, run_id: &str) -> bool {
+        self.pending_probes
+            .lock()
+            .expect("pending_probes mutex poisoned")
+            .get(run_id)
+            .and_then(|queue| queue.front())
+            .is_some_and(|probe| probe.interrupt)
     }
 
     /// True when a probe has been written into `run_id`'s pane (or claimed
@@ -1801,7 +1844,10 @@ impl ServerState {
                 FrontendEventEnvelope::push(FrontendEvent::ProbeDeliveryEscalated {
                     run_id: run_id.to_owned(),
                     probe_id: probe_id.to_owned(),
-                    reason: format!("probe settled {} without reaching the worker: {cause}", state.as_str()),
+                    reason: format!(
+                        "probe settled {} without confirmed model receipt: {cause}",
+                        state.as_str()
+                    ),
                 }),
             )
             .await;
@@ -1842,29 +1888,29 @@ impl ServerState {
             .map(|record| record.urgent)
             .map(|urgent| if urgent { "urgent probe" } else { "probe" })
             .unwrap_or("probe");
+        let verdict = if state == ProbeDeliveryState::Undeliverable {
+            "delivery could not be confirmed before the deadline"
+        } else {
+            "never delivered to the worker"
+        };
         let body = format!(
-            "A {text} accepted for this run was never delivered to the worker.\n\n\
+            "A {text} accepted for this run: {verdict}.\n\n\
              - probe: `{probe_id}`\n\
              - execution: `{run_id}`\n\
              - final delivery state: `{}`\n\n\
              Why: {cause}.\n\n\
              Acceptance and delivery are different states. The engine accepted this probe \
              because the run had a live pane at the time, then the delivery boundary it \
-             committed to never arrived while a worker was there to read the text. Nothing \
-             landed, so re-issuing the same instruction against a live run cannot duplicate it \
-             — but if the instruction was load-bearing (an effort-escalation acknowledgement, a \
-             \"re-read the spec\" nudge after a description edit, a hold on some action), it did \
-             not take effect and the run proceeded without it.\n\n\
+             committed to did not confirm that the worker received the text. There is no \
+             confirmed model receipt. Text already written may still arrive; inspect the transcript \
+             before reissuing to avoid duplicates. If the instruction was load-bearing (an effort-escalation acknowledgement, a \
+             \"re-read the spec\" nudge after a description edit, a hold on some action), verify \
+             whether it took effect before relying on it.\n\n\
              Full record: `bossctl probe-status {probe_id}`.",
             state.as_str(),
         );
-        self.file_probe_attention(
-            run_id,
-            probe_id,
-            format!("Probe {probe_id} was never delivered to the worker"),
-            body,
-        )
-        .await;
+        self.file_probe_attention(run_id, probe_id, format!("Probe {probe_id}: {verdict}"), body)
+            .await;
     }
 
     /// File a [`PROBE_UNDELIVERED_ATTENTION_KIND`] item against `run_id` and
@@ -2105,6 +2151,9 @@ impl ServerState {
         let mut guard = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
         match guard.get_mut(probe_id) {
             Some(record) => {
+                if record.state == ProbeDeliveryState::Undeliverable {
+                    return;
+                }
                 record.state = state;
                 record.detail = detail;
             }

@@ -179,7 +179,7 @@ pub async fn probe_run(
                 eprintln!(
                     "warning: probe {probe_id} is not yet settled (state={}); another delivery \
                      path holds it or the write is still in flight. This is not a confirmed loss \
-                     — do not re-issue until probe-status shows a terminal state.",
+                     — check probe-status and its safe_to_reissue verdict before sending again.",
                     state.as_str(),
                 );
                 return Ok(());
@@ -446,7 +446,7 @@ mod tests {
         );
         assert_eq!(
             interrupting_status(ProbeDeliveryState::Buffered).as_json_status(),
-            "delivered"
+            "in_progress"
         );
         assert_eq!(
             interrupting_status(ProbeDeliveryState::Replied).as_json_status(),

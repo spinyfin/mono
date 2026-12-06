@@ -369,7 +369,7 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
 fn pre_pass_delivered_a_probe(outcome: ProbeDispatchOutcome) -> bool {
     matches!(
         outcome,
-        ProbeDispatchOutcome::Dispatched(state) if state.is_delivered() || state == ProbeDeliveryState::Injected
+        ProbeDispatchOutcome::Dispatched(state) if state.is_delivered() || state.is_in_progress()
     )
 }
 
@@ -1805,7 +1805,10 @@ pub(super) async fn dispatch_probe_on_stop(
     // bytes to the pane. Captured once so the recorded delivery state below
     // can tell a parked write from a mid-turn buffered one.
     let posture = server_state.pane_input_posture_for_run(run_id, slot_id);
-    if !posture.permits_write() {
+    if !posture.permits_write()
+        && !(server_state.next_probe_interrupts(run_id)
+            && server_state.pane_typed_input_activity(slot_id) == Some(boss_protocol::WorkerActivity::Working))
+    {
         tracing::warn!(
             run_id,
             slot_id,
@@ -1875,325 +1878,28 @@ async fn deliver_probe_via_pane_write(
         return ProbeDispatchOutcome::RacedToEmpty;
     };
     let probe_id = probe.probe_id.clone();
-    // Out of the queue means out of `Queued` — before the first `.await`, so
-    // the lifecycle table can never claim a delivery is still pending for a
-    // probe that is no longer anywhere a dispatcher will find it. `Injected`
-    // is corrected to the real outcome below, and reset to `Queued` on the
-    // requeue path.
-    server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Injected);
-    let parked = !posture.is_mid_turn();
-    if parked {
-        // Before the write, so a turn that starts while the keys are still
-        // going out is recognised as this probe's.
-        server_state.mark_in_flight_probe_awaiting_turn_start(run_id, &probe_id, &probe.text);
-    }
-    match server_state.send_pane_text_checked(run_id, slot_id, &probe.text).await {
-        Ok(()) => {
-            // The claim is conditional on somebody being home: a pane write
-            // returning Ok proves tmux accepted the keys, not that a process
-            // read them.
-            let intended = if parked {
-                ProbeDeliveryState::Injected
-            } else {
-                ProbeDeliveryState::Buffered
-            };
-            let state =
-                record_pane_write_outcome(server_state, run_id, slot_id, &probe_id, intended, success_message).await;
-            if parked && !state.is_undeliverable() {
-                server_state.mark_probe_written(&probe_id);
-                super::parked_delivery::watch_parked_write(server_state, run_id, slot_id, &probe_id, probe.text);
-            }
-            ProbeDispatchOutcome::Dispatched(state)
-        }
-        Err(PaneSendFailure::Tmux(error)) if error.is::<boss_tmux::BlockingDialogOnScreen>() => {
-            server_state
-                .settle_blocked_probe(run_id, &probe_id, error.to_string())
-                .await;
-            ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Abandoned)
-        }
-        Err(PaneSendFailure::DriverExited {
-            expected_driver_binary,
-            observed_process,
-        }) => {
-            // `send_pane_text_checked` synchronously terminalized the run and
-            // released its pane, which orphaned this in-flight probe with a
-            // durable lifecycle record. Never requeue text for a process that
-            // is gone: a later redispatch gets a new run and its own prompt.
-            tracing::error!(
-                run_id,
-                slot_id,
-                probe_id = %probe_id,
-                expected_driver_binary,
-                observed_process,
-                "probe refused because the foreground driver exited; run terminalized before any pane text was written",
-            );
-            ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Orphaned)
-        }
-        Err(err) => {
-            tracing::warn!(
-                ?err,
-                run_id,
-                slot_id,
-                probe_id = %probe_id,
-                "probe injection failed; pushing text back onto queue",
-            );
-            // Back to the front of the queue with the same probe id — callers
-            // waiting on the matching `ProbeReplied` must not see their id
-            // silently reissued — and the run's delivery slot freed. If the
-            // run's slot mapping is already gone, `release_probe_reservation`
-            // settles the probe as `Abandoned` instead of requeuing it
-            // against a dead run.
-            server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Queued);
-            settle_released_probe_for_dispatch(
-                server_state,
-                run_id,
-                probe,
-                "the pane write failed and the run had already been released, so there was \
-                 nothing left to retry against",
-            )
-            .await
-        }
+    let deadline = probe.deadline;
+    match tokio::time::timeout_at(
+        deadline,
+        super::probe_dispatch::write_claimed_probe(server_state, run_id, slot_id, posture, probe, success_message),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => ProbeDispatchOutcome::Dispatched(server_state.expire_probe_after_operation(run_id, &probe_id).await),
     }
 }
 
-/// Record the outcome of a successful pane write, downgrading `intended` to
-/// [`ProbeDeliveryState::Orphaned`] when the worker's own process has already
-/// exited or the run's pane has already been released out from under this
-/// write, and log the result. Returns the state actually recorded.
+/// Claim the next probe after a tool call, preserving its delivery policy.
+/// Interrupting probes use the driver plan and confirm a turn boundary before
+/// writing. Noninterrupting probes write only when the driver accepts input;
+/// otherwise they remain queued for a later boundary or their deadline.
 ///
-/// A pane write returning `Ok` only means tmux accepted the keys. A
-/// pane whose foreground process has already exited (observed with `codex`)
-/// accepts those bytes with nobody to read them, so a `consumed` status alone
-/// is not evidence anyone read the text — the engine checks liveness before
-/// making that claim.
-///
-/// **Async, and must be awaited before this run's pane can be torn down
-/// again.** The claim (`try_reserve_probe_for_delivery`) and this recording
-/// happen on opposite sides of the pane-write round trip, so a concurrent
-/// teardown (`release_worker_pane`, reached from completion, `bossctl agents
-/// stop`, or a dead-pid sweep) can run in between. `orphan_in_flight_probe_for_terminated_run`
-/// only sees the reservation if it is still in the in-flight table *when
-/// teardown runs* — for the `Injected` state that call is mid-flight in, it
-/// declines to touch it (that write task owns the outcome), which is exactly
-/// this function. So this function — not just teardown — must re-check
-/// whether the run's pane is still the one that was written into before it
-/// claims `Consumed`/`Buffered`: otherwise a probe written into a pane that
-/// was released microseconds later would settle `Consumed` forever, with
-/// nothing left to correct it. The recheck is the slot mapping, not
-/// liveness: teardown clears `worker_registry`'s `run_id → slot_id` entry
-/// before this function's caller could plausibly still be waiting on
-/// `send_to_app`, so a mapping that no longer points at `slot_id` means the
-/// pane this write went into is gone.
-///
-/// Every branch that settles `Orphaned` also surfaces it
-/// ([`ServerState::surface_undelivered_probe`]) — the engine must not
-/// silently record a terminal-as-far-as-we-know state and tell nobody, which
-/// is the same defect the teardown-orphan path exists to avoid.
-pub(super) async fn record_pane_write_outcome(
-    server_state: &ServerState,
-    run_id: &str,
-    slot_id: u8,
-    probe_id: &str,
-    intended: ProbeDeliveryState,
-    success_message: &'static str,
-) -> ProbeDeliveryState {
-    if server_state.run_process_probes_dead(run_id) {
-        tracing::warn!(
-            run_id,
-            slot_id,
-            probe_id,
-            would_have_recorded = intended.as_str(),
-            "pane write succeeded but the worker's recorded process is gone (kill(pid,0)=ESRCH); \
-             the bytes reached a pane nobody is reading — recording orphaned, not delivered",
-        );
-        server_state.set_probe_lifecycle_detail(
-            probe_id,
-            ProbeDeliveryState::Orphaned,
-            Some(
-                "the pane write succeeded but the worker's process had already exited, so nothing \
-                 consumed the text; re-issue against a live worker"
-                    .to_owned(),
-            ),
-        );
-        server_state
-            .surface_undelivered_probe(
-                run_id,
-                probe_id,
-                ProbeDeliveryState::Orphaned,
-                "the pane write succeeded but the worker's recorded process had already exited",
-            )
-            .await;
-        return ProbeDeliveryState::Orphaned;
-    }
-    if server_state.worker_registry.slot_for_run(run_id) != Some(slot_id) {
-        tracing::warn!(
-            run_id,
-            slot_id,
-            probe_id,
-            would_have_recorded = intended.as_str(),
-            "pane write succeeded but the run's pane was released (or reassigned) before this \
-             outcome was recorded; recording orphaned, not delivered",
-        );
-        server_state.set_probe_lifecycle_detail(
-            probe_id,
-            ProbeDeliveryState::Orphaned,
-            Some(
-                "the pane write succeeded but the run's pane was torn down before the outcome \
-                 could be recorded, so nothing was left to act on the text; re-issue against a \
-                 live worker"
-                    .to_owned(),
-            ),
-        );
-        server_state
-            .surface_undelivered_probe(
-                run_id,
-                probe_id,
-                ProbeDeliveryState::Orphaned,
-                "the pane write succeeded but the run's pane was torn down before the outcome \
-                 could be recorded",
-            )
-            .await;
-        return ProbeDeliveryState::Orphaned;
-    }
-    // Only from `Injected`, which is what every caller set before its write:
-    // the turn the write starts can begin, and even end, before this runs, and
-    // a state that path already recorded must not be overwritten.
-    let state = server_state
-        .advance_probe_lifecycle(
-            probe_id,
-            ProbeDeliveryState::Injected,
-            intended,
-            Some(success_message.to_owned()),
-        )
-        .unwrap_or(intended);
-    tracing::info!(run_id, slot_id, probe_id, state = state.as_str(), "{success_message}");
-    state
-}
-
-async fn settle_released_probe_for_dispatch(
-    server_state: &ServerState,
-    run_id: &str,
-    probe: super::probes::PendingProbe,
-    abandoned_detail: &str,
-) -> ProbeDispatchOutcome {
-    let probe_id = probe.probe_id.clone();
-    match server_state.release_probe_reservation(run_id, probe).outcome {
-        super::probes::ProbeRequeueOutcome::Requeued => ProbeDispatchOutcome::RequeuedAfterFailure,
-        super::probes::ProbeRequeueOutcome::Withdrawn => ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Dropped),
-        super::probes::ProbeRequeueOutcome::Abandoned => {
-            server_state
-                .surface_undelivered_probe(run_id, &probe_id, ProbeDeliveryState::Abandoned, abandoned_detail)
-                .await;
-            ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Abandoned)
-        }
-    }
-}
-
-/// How long a mid-turn probe's pane write waits for a `UserPromptSubmit`
-/// hook to confirm the CLI actually enqueued it, before treating the
-/// write as unverified and escalating to Stop-boundary delivery. This
-/// is the exact injection point implicated in the probe-6 incident:
-/// text written into the pane while the worker was mid-turn, which
-/// the CLI's TUI never enqueued as a pending prompt.
-const MID_TURN_PROBE_VERIFY_TIMEOUT: Duration = Duration::from_secs(6);
-
-/// On the `PostToolUse` boundary, pop the front probe in the per-run queue
-/// and attempt a verified pane write (prefixed with `[nudge]`).
-/// The tool call has already completed at this point, so no in-flight Bash
-/// is cancelled.
-///
-/// **This is where a probe's transport is selected.** Transport follows the
-/// worker's *posture*, not the caller's flag: a probe queued against a
-/// mid-turn worker whose driver buffers pane input is delivered here, into
-/// the agent's composer, exactly as an explicit input request
-/// ([`ServerState::send_input_to_worker`]) already does. Only a posture that
-/// forbids a mid-turn write falls through to [`dispatch_probe_on_stop`].
-/// `urgent` no longer selects a transport — it is queue *priority* alone
-/// (front of the per-run FIFO, see [`ServerState::queue_probe`]) — because
-/// waiting for a `Stop` that a long autonomous turn never reaches is not a
-/// delivery contract anyone wants by default.
-///
-/// **At most one probe is in flight per run.** `in_flight_probes` holds a
-/// single slot per run, so a second delivery inside the same turn would
-/// silently discard the first probe's pending `ProbeReplied`. Claiming a
-/// probe and claiming that slot are one atomic step
-/// ([`ServerState::try_reserve_probe_for_delivery`]); while it is held the
-/// queue is left alone, and the next turn boundary takes the in-flight entry
-/// in [`dispatch_probe_reply_on_stop`] so the queue drains from there. Probes
-/// therefore arrive in queue order, one per reply cycle, never two at once.
-///
-/// The engine's own messages — the completion ladder's auto-nudges and the
-/// `[task-update]` notice a work-item edit produces — all travel this queue,
-/// so they are serialized against each other: one is delivered, the worker
-/// answers it, and the boundary that ends that reply turn delivers the next.
-/// None of them interrupts another's reply turn (see
-/// [`super::probes::ProbeOrigin`] and "One ordered path for the engine's own
-/// messages" in `tools/boss/docs/worker-liveness-contract.md`). Explicit
-/// input sent to a *parked* worker with
-/// [`ServerState::send_input_to_worker`] is written directly and shares the
-/// composer but not this queue — the ordering a human typing into the pane
-/// would get.
-///
-/// **Posture short-circuit (before pop):** the ordering in
-/// [`dispatch_worker_event_fanout`] is load-bearing. `dispatch_live_worker_state`
-/// runs first and applies `PostToolUse`, which sets the activity to `Working`
-/// unconditionally — so at *this* boundary the activity is `Working` by
-/// construction, and a parked-only guard would be false here on every driver,
-/// refusing every probe. The guard must therefore reason about mid-turn
-/// input, not about being parked.
-///
-/// The guard is [`ServerState::pane_input_posture_for_run`], which admits
-/// mid-turn writes when — and only when — the run's driver declares
-/// [`boss_engine_driver::MidTurnPaneInput::Buffers`]. For Claude Code that is the
-/// ordinary case, so a probe delivers at the next tool boundary. For a driver
-/// whose foreground process is not known to read mid-turn stdin — the trait
-/// default — the write is still refused, preserving the tty-leak protection;
-/// the probe stays queued (no pop) for the next Stop boundary via
-/// [`dispatch_probe_on_stop`], and that deferral is treated as normal — no
-/// `ProbeDeliveryEscalated` per tool, since multi-tool turns would otherwise
-/// spam once per `PostToolUse`.
-///
-/// **A folded turn does not change the accounting here, and this is the place
-/// it would have.** A buffering driver may fold the delivered prompt into the
-/// turn that is already running rather than starting a new one for it (Codex,
-/// measured), so that prompt yields no boundary of its own. Nothing in this
-/// path counts turns or waits for a per-prompt boundary: it defers on
-/// [`ServerState::has_in_flight_probe`], and that slot is cleared
-/// unconditionally by whatever boundary comes next
-/// ([`dispatch_probe_reply_on_stop`]) — one that the folding driver still
-/// emits, because the *running* turn ends. So "deferred by at most one reply
-/// cycle" holds for a folding driver too, on one boundary rather than two.
-///
-/// When the guard passes, the write is not trusted just because
-/// tmux `send-keys` returned Ok: confirmation still requires a matching
-/// `UserPromptSubmit` hook or a transcript scan (probe-6). On a
-/// tmux transport failure the probe is pushed back to the front
-/// so a later retry keeps the same id.
-///
-/// A mid-turn injection that has not produced a `UserPromptSubmit` inside the
-/// verification window comes back as [`PaneInjectOutcome::Buffered`], which is
-/// the *expected* result: the agent cannot submit the text until it finishes
-/// the turn it is in. That records `ProbeDeliveryState::Buffered` and needs
-/// no escalation — the worker's reply at the next turn boundary is the
-/// end-to-end confirmation, and `dispatch_probe_reply_on_stop` already
-/// captures it. A folding driver that *does* submit inside that window
-/// still waits for the hook and comes back [`PaneInjectOutcome::Confirmed`].
-///
-/// On a genuinely *unconfirmed* write (parked worker, nothing observed), the
-/// corrected understanding of the probe-6 incident (2026-07-13) is that the
-/// text likely still reached the worker through a channel this engine can't
-/// yet observe — the defect was unverifiable delivery, not lost delivery. So
-/// this does **not** re-queue the probe for redelivery at the next `Stop`
-/// boundary: doing so would hand the worker the same instruction twice in
-/// exactly the scenario the incident actually hit. Instead it records the
-/// probe as `Unconfirmed` in the lifecycle table, still tracks it as in-flight
-/// (so a reply that does arrive is still captured), and pushes
-/// `ProbeDeliveryEscalated` so anyone watching the probe topic knows delivery
-/// is unverified and can choose to re-issue it deliberately.
-///
-/// Like every dispatch path, each exit logs and is named by the returned
-/// [`ProbeDispatchOutcome`], so a probe that never arrives can be traced to
-/// the branch that declined to deliver it.
+/// One claim spans submission and the reply cycle. A buffered write needs
+/// matching prompt or transcript evidence before a Stop can settle its reply.
+/// This also supports drivers that fold a prompt into the current turn.
+/// Engine-originated messages wait for an existing probe reply; requested
+/// interrupting probes may displace it through the interrupt delivery path.
 pub(super) async fn dispatch_probe_on_post_tool_use(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
@@ -2242,7 +1948,10 @@ pub(super) async fn dispatch_probe_on_post_tool_use(
     // mid-turn stdin. A refusal defers silently to Stop rather than
     // escalating once per tool call.
     let posture = server_state.pane_input_posture_for_run(run_id, slot_id);
-    if !posture.permits_write() {
+    if !posture.permits_write()
+        && !(server_state.next_probe_interrupts(run_id)
+            && server_state.pane_typed_input_activity(slot_id) == Some(boss_protocol::WorkerActivity::Working))
+    {
         tracing::debug!(
             run_id,
             slot_id,
@@ -2294,185 +2003,16 @@ async fn inject_probe_mid_turn(
         );
         return ProbeDispatchOutcome::RacedToEmpty;
     };
-    let marked_text = format!("{} {}", super::probe_interrupt::NUDGE_NOTICE, probe.text);
     let probe_id = probe.probe_id.clone();
-    // Lifecycle `Injected` only after the posture guard has passed and the
-    // probe has been claimed (we are about to write). A short-circuit before
-    // the claim leaves the probe at `Queued`.
-    server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Injected);
-    match server_state
-        .inject_pane_text_verified(
-            PaneInjectRequest::builder()
-                .run_id(run_id)
-                .slot_id(slot_id)
-                .text(marked_text)
-                .maybe_transcript_path(transcript_path.as_deref())
-                .offset_bytes(offset_bytes)
-                .verify_timeout(MID_TURN_PROBE_VERIFY_TIMEOUT)
-                .posture(posture)
-                .build(),
-        )
-        .await
+    let deadline = probe.deadline;
+    match tokio::time::timeout_at(
+        deadline,
+        super::probe_dispatch::inject_claimed_probe(server_state, run_id, slot_id, posture, probe),
+    )
+    .await
     {
-        PaneInjectOutcome::Confirmed => {
-            tracing::info!(
-                run_id,
-                slot_id,
-                probe_id = %probe_id,
-                "probe injected mid-turn (delivery confirmed)",
-            );
-            // No liveness downgrade here: `Confirmed` means the worker's own
-            // `UserPromptSubmit` hook fired, or the text was found in its
-            // transcript. That is direct evidence of consumption by a live
-            // process — strictly stronger than a `kill(pid, 0)` probe.
-            server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Consumed);
-            server_state.set_probe_submission(&probe_id, true, Some(ProbeResumeEvidence::Confirmed));
-            ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Consumed)
-        }
-        outcome
-            if matches!(outcome, PaneInjectOutcome::PaneEcho)
-                || (matches!(outcome, PaneInjectOutcome::Unconfirmed) && !posture.is_mid_turn()) =>
-        {
-            // The worker parked before the write. Verify submission with
-            // the same bounded watch as any other parked pane write.
-            server_state.mark_in_flight_probe_awaiting_turn_start(run_id, &probe_id, &probe.text);
-            let state = record_pane_write_outcome(
-                server_state,
-                run_id,
-                slot_id,
-                &probe_id,
-                ProbeDeliveryState::Injected,
-                "probe written into parked pane; awaiting submission evidence",
-            )
-            .await;
-            if !state.is_undeliverable() {
-                server_state.mark_probe_written(&probe_id);
-                super::parked_delivery::watch_parked_write(server_state, run_id, slot_id, &probe_id, probe.text);
-            }
-            ProbeDispatchOutcome::Dispatched(state)
-        }
-        PaneInjectOutcome::Buffered => {
-            // The normal successful shape of a mid-turn delivery: the text is
-            // in the agent's composer. No escalation — the reply at the next
-            // boundary the driver emits is the confirmation, and
-            // `dispatch_probe_reply_on_stop` reads it there. That is the
-            // running turn's own boundary on a driver that folds the prompt
-            // into it, and the following turn's on one that defers; this path
-            // deliberately does not distinguish them, because waiting for a
-            // boundary the folding driver never produces would strand the
-            // probe in flight forever.
-            tracing::info!(
-                run_id,
-                slot_id,
-                probe_id = %probe_id,
-                "probe injected and buffered by the mid-turn agent; \
-                 it will be picked up as a prompt when the composer drains",
-            );
-            server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Buffered);
-            ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Buffered)
-        }
-        PaneInjectOutcome::Unconfirmed | PaneInjectOutcome::PaneEcho => {
-            tracing::warn!(
-                run_id,
-                slot_id,
-                probe_id = %probe_id,
-                timeout = ?MID_TURN_PROBE_VERIFY_TIMEOUT,
-                "probe write reached the pane but delivery could not be confirmed within the \
-                 verification window; NOT auto-redelivering (the corrected probe-6 understanding is that \
-                 the text likely still reached the worker) — recording Unconfirmed and leaving \
-                 redelivery to whoever is watching the probe topic",
-            );
-            server_state.set_probe_lifecycle_detail(
-                &probe_id,
-                ProbeDeliveryState::Unconfirmed,
-                Some(format!(
-                    "pane write succeeded but no UserPromptSubmit hook or transcript match appeared within \
-                     {MID_TURN_PROBE_VERIFY_TIMEOUT:?}; not auto-redelivered (redelivery risks a duplicate \
-                     instruction) — re-issue deliberately if the worker shows no sign of it"
-                )),
-            );
-            // The claim is deliberately *kept*: the text may well have been
-            // consumed even though we couldn't confirm it, so a reply at the
-            // next turn boundary should still be captured rather than
-            // silently dropped.
-            server_state
-                .topic_broker
-                .publish(
-                    &probe_topic(run_id),
-                    FrontendEventEnvelope::push(FrontendEvent::ProbeDeliveryEscalated {
-                        run_id: run_id.to_owned(),
-                        probe_id,
-                        reason: "delivery unconfirmed after mid-turn pane injection (not re-delivered)".to_owned(),
-                    }),
-                )
-                .await;
-            ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Unconfirmed)
-        }
-        PaneInjectOutcome::NotAcceptingInput { activity } => {
-            // Race: activity flipped after the guard. Leave the probe queued
-            // for a later boundary; this is still expected mid-turn deferral,
-            // not a delivery escalation.
-            tracing::debug!(
-                run_id,
-                slot_id,
-                probe_id = %probe_id,
-                activity = activity.map(boss_protocol::WorkerActivity::as_str),
-                "probe refused after claim (activity race); re-queuing for a later boundary",
-            );
-            server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Queued);
-            settle_released_probe_for_dispatch(
-                server_state,
-                run_id,
-                probe,
-                "the worker's posture flipped after the claim and the run had already been \
-                 released, so there was no later boundary to re-queue against",
-            )
-            .await
-        }
-        PaneInjectOutcome::SendFailed(PaneSendFailure::Tmux(error))
-            if error.is::<boss_tmux::BlockingDialogOnScreen>() =>
-        {
-            server_state
-                .settle_blocked_probe(run_id, &probe_id, error.to_string())
-                .await;
-            ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Abandoned)
-        }
-        PaneInjectOutcome::SendFailed(PaneSendFailure::DriverExited {
-            expected_driver_binary,
-            observed_process,
-        }) => {
-            // The shared write layer already terminalized and released this
-            // run. `release_worker_pane` records the in-flight probe as
-            // orphaned, so do not requeue arbitrary prose for a shell that
-            // no longer belongs to a live agent.
-            tracing::error!(
-                run_id,
-                slot_id,
-                probe_id = %probe_id,
-                expected_driver_binary,
-                observed_process,
-                "mid-turn probe refused because the driver exited before input; run terminalized",
-            );
-            ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Orphaned)
-        }
-        PaneInjectOutcome::SendFailed(failure) => {
-            tracing::warn!(
-                ?failure,
-                run_id,
-                slot_id,
-                probe_id = %probe_id,
-                "mid-turn probe injection failed; pushing back onto queue",
-            );
-            server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Queued);
-            settle_released_probe_for_dispatch(
-                server_state,
-                run_id,
-                probe,
-                "the mid-turn pane write failed and the run had already been released, so \
-                 there was nothing left to retry against",
-            )
-            .await
-        }
+        Ok(outcome) => outcome,
+        Err(_) => ProbeDispatchOutcome::Dispatched(server_state.expire_probe_after_operation(run_id, &probe_id).await),
     }
 }
 
@@ -2547,7 +2087,10 @@ pub(super) async fn dispatch_probe_now(server_state: &Arc<ServerState>, run_id: 
         return ProbeDispatchOutcome::AlreadyInFlight;
     }
     let posture = server_state.pane_input_posture_for_run(run_id, slot_id);
-    if !posture.permits_write() {
+    if !posture.permits_write()
+        && !(server_state.next_probe_interrupts(run_id)
+            && server_state.pane_typed_input_activity(slot_id) == Some(boss_protocol::WorkerActivity::Working))
+    {
         tracing::debug!(
             run_id,
             slot_id,
@@ -2628,6 +2171,12 @@ async fn dispatch_probe_reply_on_stop_for_boundary(
     if pre_probe_interrupt_boundary {
         // Retain predecessors until the interrupt outcome settles displacement.
         return;
+    }
+    if server_state
+        .in_flight_probe_id(run_id)
+        .is_some_and(|id| server_state.probe_lifecycle_state(&id) == Some(ProbeDeliveryState::Buffered))
+    {
+        server_state.confirm_parked_write_turn_started(run_id, None, None).await;
     }
     // Remember a genuine boundary until write verification can extract its reply.
     server_state.note_boundary_for_awaiting_probe(run_id);

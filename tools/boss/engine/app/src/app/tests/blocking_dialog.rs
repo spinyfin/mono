@@ -34,7 +34,7 @@ async fn blocking_dialog_refuses_text_interrupt_and_recovery_return_and_fails_ru
                 "return" => state.resubmit_prompt(&run).await.unwrap_err().to_string(),
                 "probe" | "answer" => {
                     if path == "answer" {
-                        state.queue_probe_resolving_worker_signal(run.clone(), "answer: continue".into(), false);
+                        state.queue_probe_resolving_worker_signal(run.clone(), "answer: continue".into(), false, false);
                     } else {
                         state.queue_probe(run.clone(), "status?".into(), false);
                     }
@@ -90,7 +90,7 @@ async fn normal_screen_allows_text_interrupt_and_recovery_return() {
             }
             "probe" | "answer" => {
                 let probe_id = if path == "answer" {
-                    state.queue_probe_resolving_worker_signal(run.clone(), "answer: continue".into(), false)
+                    state.queue_probe_resolving_worker_signal(run.clone(), "answer: continue".into(), false, false)
                 } else {
                     state.queue_probe(run.clone(), "status?".into(), false)
                 };

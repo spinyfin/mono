@@ -131,6 +131,8 @@ mod parked_delivery;
 mod pid_file;
 mod planner_ops;
 mod pr_status;
+mod probe_deadline;
+mod probe_dispatch;
 mod probe_interrupt;
 pub(crate) mod probes;
 mod process_signals;

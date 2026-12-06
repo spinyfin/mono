@@ -481,6 +481,7 @@ mod pause_bypass_recheck;
 mod peer_disconnect;
 mod pr_status;
 mod probe_delivery;
+mod probe_delivery_deadline;
 mod probe_interrupt;
 mod probe_nudge_displacement;
 mod project_archive_cascade;

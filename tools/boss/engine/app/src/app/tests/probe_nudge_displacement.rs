@@ -380,6 +380,9 @@ async fn task_update_edits_and_interrupting_probes_reproduce_incident_without_fa
     );
     assert_eq!(server_state.pending_probe_count(&run_id), 0);
 
+    // The CLI submits the buffered task update before its reply boundary.
+    dispatch_worker_event_fanout(&server_state, &prompt_submit(&run_id, runner.text_writes()[0].clone())).await;
+
     // Boundary consumes the buffered task-update turn, then completion queues
     // auto-nudge #1 (`PROBE_NO_PR`) and injects it into the parked pane.
     dispatch_worker_event_fanout(&server_state, &completed_stop(&run_id)).await;

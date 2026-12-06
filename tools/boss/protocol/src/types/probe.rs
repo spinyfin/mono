@@ -244,6 +244,10 @@ pub enum ProbeDeliveryState {
     /// changed, so the honest advice is to use a channel that survives the
     /// run (a work-item description edit) instead.
     InterruptFailed,
+    /// Delivery exceeded its deadline without evidence of model receipt. The
+    /// engine released its queue/claim and surfaced the reason. Bytes may still
+    /// be in the CLI's input queue, so retrying can duplicate the instruction.
+    Undeliverable,
 }
 
 impl ProbeDeliveryState {
@@ -259,25 +263,27 @@ impl ProbeDeliveryState {
             Self::Abandoned => "abandoned",
             Self::Orphaned => "orphaned",
             Self::InterruptFailed => "interrupt_failed",
+            Self::Undeliverable => "undeliverable",
         }
     }
 
-    /// True when the probe is known to have reached the worker (or its input
-    /// buffer). `Queued`/`Injected` are still in progress, and `Unconfirmed`
+    /// True when the probe is known to have reached the worker.
+    /// `Queued`/`Injected`/`Buffered` are still in progress, and `Unconfirmed`
     /// is by definition unproven.
     pub fn is_delivered(self) -> bool {
-        matches!(self, Self::Consumed | Self::Buffered | Self::Replied)
+        matches!(self, Self::Consumed | Self::Replied)
     }
 
     /// True when the engine still intends to deliver and has not yet recorded
     /// an outcome. `Queued` is waiting for a claim or a boundary; `Injected`
-    /// is waiting for confirmation of a write that has already gone out.
+    /// is waiting for confirmation of a write that has already gone out, and
+    /// `Buffered` is waiting for the CLI to submit queued input.
     ///
     /// A synchronous `bossctl probe` that reports either of these as
     /// "NOT delivered" is lying: the probe has not failed, it has not
     /// finished. Distinct from [`Self::Unconfirmed`], which *did* write.
     pub fn is_in_progress(self) -> bool {
-        matches!(self, Self::Queued | Self::Injected)
+        matches!(self, Self::Queued | Self::Injected | Self::Buffered)
     }
 
     /// True when no further transition is possible: the worker answered, or
@@ -285,13 +291,13 @@ impl ProbeDeliveryState {
     ///
     /// `Consumed`/`Buffered`/`Unconfirmed`/`Orphaned` are *not* terminal —
     /// each can still become `Replied` when the worker's answer lands. Only
-    /// `Dropped` and `Abandoned` are settled by construction: in both the
-    /// engine discarded the probe before any pane write, so there is nothing
-    /// out there that could produce a reply.
+    /// `Dropped`, `Abandoned`, and `InterruptFailed` settle before a write.
+    /// `Undeliverable` closes a delivery after its deadline; it does not
+    /// retract bytes already accepted into the CLI queue.
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Replied | Self::Dropped | Self::Abandoned | Self::InterruptFailed
+            Self::Replied | Self::Dropped | Self::Abandoned | Self::InterruptFailed | Self::Undeliverable
         )
     }
 
@@ -305,7 +311,7 @@ impl ProbeDeliveryState {
     pub fn is_undeliverable(self) -> bool {
         matches!(
             self,
-            Self::Dropped | Self::Abandoned | Self::Orphaned | Self::InterruptFailed
+            Self::Dropped | Self::Abandoned | Self::Orphaned | Self::InterruptFailed | Self::Undeliverable
         )
     }
 
@@ -378,6 +384,9 @@ pub enum ProbeInterruptOutcome {
     /// worker that was never observed. The accompanying
     /// [`ProbeDeliveryState`] is whatever that other path recorded.
     NotAttempted,
+    /// The delivery deadline cancelled an interrupt whose outcome is unknown.
+    /// The worker may have been interrupted; no attempt count was confirmed.
+    DeadlineExceeded,
 }
 
 impl ProbeInterruptOutcome {
@@ -390,6 +399,7 @@ impl ProbeInterruptOutcome {
             Self::Failed => "failed",
             Self::WorkerGone => "worker_gone",
             Self::NotAttempted => "not_attempted",
+            Self::DeadlineExceeded => "deadline_exceeded",
         }
     }
 
@@ -423,9 +433,12 @@ impl ProbeInterruptOutcome {
                 "the worker's own state disappeared before (or while) the interrupt was attempted, so \
                  no gesture landed or none could be confirmed; nothing was typed into the pane"
             }
+            Self::DeadlineExceeded => {
+                "the delivery deadline elapsed before the interrupt outcome was confirmed; the worker may have been interrupted"
+            }
             Self::NotAttempted => {
-                "another delivery path already held this probe, so no interrupt was attempted and the \
-                 state above is what that path recorded"
+                "another delivery path owns this probe; this path sent no interrupt, and the \
+                 state above is what the owning path recorded"
             }
         }
     }
@@ -449,13 +462,13 @@ mod tests {
             ProbeDeliveryState::Queued,
             ProbeDeliveryState::Injected,
             ProbeDeliveryState::Consumed,
-            ProbeDeliveryState::Buffered,
             ProbeDeliveryState::Unconfirmed,
             ProbeDeliveryState::Replied,
             ProbeDeliveryState::Dropped,
             ProbeDeliveryState::Abandoned,
             ProbeDeliveryState::Orphaned,
             ProbeDeliveryState::InterruptFailed,
+            ProbeDeliveryState::Undeliverable,
         ] {
             let json = serde_json::to_string(&state).unwrap();
             let parsed: ProbeDeliveryState = serde_json::from_str(&json).unwrap();
@@ -469,7 +482,7 @@ mod tests {
     #[test]
     fn only_reached_the_worker_counts_as_delivered() {
         assert!(ProbeDeliveryState::Consumed.is_delivered());
-        assert!(ProbeDeliveryState::Buffered.is_delivered());
+        assert!(!ProbeDeliveryState::Buffered.is_delivered());
         assert!(ProbeDeliveryState::Replied.is_delivered());
         assert!(!ProbeDeliveryState::Queued.is_delivered());
         assert!(!ProbeDeliveryState::Injected.is_delivered());
@@ -484,18 +497,19 @@ mod tests {
     /// "not delivered" is the reporting bug that made a still-queued probe
     /// look like a failed one.
     #[test]
-    fn only_queued_and_injected_are_in_progress() {
+    fn queued_injected_and_buffered_are_in_progress() {
         assert!(ProbeDeliveryState::Queued.is_in_progress());
         assert!(ProbeDeliveryState::Injected.is_in_progress());
+        assert!(ProbeDeliveryState::Buffered.is_in_progress());
         for settled in [
             ProbeDeliveryState::Consumed,
-            ProbeDeliveryState::Buffered,
             ProbeDeliveryState::Unconfirmed,
             ProbeDeliveryState::Replied,
             ProbeDeliveryState::Dropped,
             ProbeDeliveryState::Abandoned,
             ProbeDeliveryState::Orphaned,
             ProbeDeliveryState::InterruptFailed,
+            ProbeDeliveryState::Undeliverable,
         ] {
             assert!(
                 !settled.is_in_progress(),
@@ -576,6 +590,10 @@ mod tests {
     /// instruction.
     #[test]
     fn only_states_that_wrote_nothing_are_safe_to_reissue() {
+        assert!(ProbeDeliveryState::Undeliverable.is_terminal());
+        assert!(ProbeDeliveryState::Undeliverable.is_undeliverable());
+        assert!(!ProbeDeliveryState::Undeliverable.is_delivered());
+        assert!(!ProbeDeliveryState::Undeliverable.is_safe_to_reissue());
         for wrote_nothing in [
             ProbeDeliveryState::Dropped,
             ProbeDeliveryState::Abandoned,
@@ -606,6 +624,7 @@ mod tests {
             ProbeInterruptOutcome::Failed,
             ProbeInterruptOutcome::WorkerGone,
             ProbeInterruptOutcome::NotAttempted,
+            ProbeInterruptOutcome::DeadlineExceeded,
         ] {
             let json = serde_json::to_string(&outcome).unwrap();
             assert_eq!(json, format!("\"{}\"", outcome.as_str()));
@@ -629,6 +648,7 @@ mod tests {
             ProbeInterruptOutcome::Failed,
             ProbeInterruptOutcome::WorkerGone,
             ProbeInterruptOutcome::NotAttempted,
+            ProbeInterruptOutcome::DeadlineExceeded,
         ] {
             assert!(!cheap.discarded_in_flight_work(), "{}", cheap.as_str());
         }
