@@ -41,14 +41,31 @@ pub enum ItemKind {
     Comparison,
 }
 
+/// Owning product metadata for a [`ShortIdCandidate`]. Kept as a small nested
+/// struct so [`ShortIdCandidate`] stays within the 5-field threshold while
+/// preserving the product slug needed by CLI remediation messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortIdCandidateProduct {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+}
+
+impl ShortIdCandidateProduct {
+    /// Human-facing label for chat pickers: the product's name, falling back
+    /// to its slug if the name is blank.
+    pub fn display_name(&self) -> &str {
+        if self.name.is_empty() { &self.slug } else { &self.name }
+    }
+}
+
 /// One candidate from a short-id lookup. Listed in full when a short id
 /// is ambiguous across products so the caller can disambiguate.
 /// Keep field count ≤5 (repo giant-struct rule).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortIdCandidate {
     pub id: String,
-    pub product_id: String,
-    pub product_name: String,
+    pub product: ShortIdCandidateProduct,
     pub name: String,
     pub status: String,
 }
@@ -56,10 +73,11 @@ pub struct ShortIdCandidate {
 impl ShortIdCandidate {
     fn display_line(&self) -> String {
         format!(
-            "  - {id}  product={product_name} ({product_id})  name={name:?}  status={status}",
+            "  - {id}  product={slug} ({product_name}, {product_id})  name={name:?}  status={status}",
             id = self.id,
-            product_name = self.product_name,
-            product_id = self.product_id,
+            slug = self.product.slug,
+            product_name = self.product.name,
+            product_id = self.product.id,
             name = self.name,
             status = self.status,
         )
@@ -121,14 +139,14 @@ pub fn resolve_short_id_in_context(
 
 fn unique_candidate_for_product(candidates: &[ShortIdCandidate], product_id: Option<&str>) -> Option<String> {
     let product_id = product_id?;
-    let matches: Vec<&ShortIdCandidate> = candidates.iter().filter(|c| c.product_id == product_id).collect();
+    let matches: Vec<&ShortIdCandidate> = candidates.iter().filter(|c| c.product.id == product_id).collect();
     (matches.len() == 1).then(|| matches[0].id.clone())
 }
 
 /// Plain-language ambiguity prompt for chat and other user-facing
 /// surfaces. Product names only; no flags, primary ids, or "Friendly ID".
 pub fn format_short_id_ambiguous_user_message(selector: &str, candidates: &[ShortIdCandidate]) -> String {
-    let names: Vec<&str> = candidates.iter().map(|c| c.product_name.as_str()).collect();
+    let names: Vec<&str> = candidates.iter().map(|c| c.product.display_name()).collect();
     match names.as_slice() {
         [] => format!("{selector} matches more than one item — which one?"),
         [one] => format!("{selector} exists in {one} — which one?"),
@@ -290,15 +308,12 @@ pub(crate) fn lookup_short_id_candidates(
 }
 
 fn map_short_id_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShortIdCandidate> {
-    let product_name: String = row.get(3)?;
-    let product_slug: String = row.get(2)?;
     Ok(ShortIdCandidate {
         id: row.get(0)?,
-        product_id: row.get(1)?,
-        product_name: if product_name.is_empty() {
-            product_slug
-        } else {
-            product_name
+        product: ShortIdCandidateProduct {
+            id: row.get(1)?,
+            slug: row.get(2)?,
+            name: row.get(3)?,
         },
         name: row.get(4)?,
         status: row.get(5)?,

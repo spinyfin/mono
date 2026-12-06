@@ -107,7 +107,7 @@ enum BossCoordinatorChatCapture {
                 inProgress: nil,
                 failureReason: nil
             )
-            model.noteRevealAmbiguous(
+            model.loadRevealPickerFixture(
                 message: "T42 exists in Flunge, Boss and isse — which one?",
                 candidates: [
                     WorkItemRevealChoice(
@@ -128,8 +128,7 @@ enum BossCoordinatorChatCapture {
                         productName: "isse",
                         status: "active"
                     )
-                ],
-                requestId: nil
+                ]
             )
         } else if scenario == .failed {
             model.loadFixture(

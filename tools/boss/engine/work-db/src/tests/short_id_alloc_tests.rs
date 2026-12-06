@@ -369,8 +369,12 @@ fn resolve_work_item_ref_ambiguous_short_id_lists_candidates() {
     );
     assert!(err.contains(&b.id) && err.contains(&f.id), "err={err}");
     assert!(
-        err.contains("Boss") && err.contains("Flunge") || err.contains(&boss.slug) && err.contains(&flunge.slug),
-        "err={err}"
+        err.contains(&format!("product={} ({}, {})", boss.slug, boss.name, boss.id)),
+        "ambiguity error must include Boss slug, name, and id: {err}"
+    );
+    assert!(
+        err.contains(&format!("product={} ({}, {})", flunge.slug, flunge.name, flunge.id)),
+        "ambiguity error must include Flunge slug, name, and id: {err}"
     );
     let _ = std::fs::remove_file(path);
 }
@@ -431,8 +435,11 @@ fn resolve_work_item_ref_product_scoped_slug_form() {
 fn cand(id: &str, product_id: &str, product_name: &str, name: &str, status: &str) -> ShortIdCandidate {
     ShortIdCandidate {
         id: id.into(),
-        product_id: product_id.into(),
-        product_name: product_name.into(),
+        product: ShortIdCandidateProduct {
+            id: product_id.into(),
+            slug: product_name.to_ascii_lowercase(),
+            name: product_name.into(),
+        },
         name: name.into(),
         status: status.into(),
     }

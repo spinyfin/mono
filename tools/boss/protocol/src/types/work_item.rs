@@ -341,12 +341,15 @@ pub struct WorkItemPatch {
 
 /// One work item sharing a short id with others, offered so the user can
 /// pick which product's row a chat link meant. Product name and title
-/// only on the user surface; `id` is the canonical row to reveal.
+/// appear on the user surface; `id` and `product_slug` give CLI callers
+/// actionable selectors (`task_…` / `proj_…` and `slug/n`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkItemRevealChoice {
     pub id: String,
     pub name: String,
     pub product_name: String,
+    #[serde(default)]
+    pub product_slug: String,
     pub status: String,
 }
 

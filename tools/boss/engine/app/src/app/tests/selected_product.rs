@@ -776,27 +776,31 @@ async fn reveal_work_item_selected_product_wins() {
     );
 }
 
-/// Chat reveal prefers the conversation's product over the app chooser.
+/// Dispatch focus is a scheduling filter, not a conversation signal: when it
+/// differs from the app's selected product, reveal must follow the selected
+/// product rather than letting a persisted dispatch focus override it.
 #[tokio::test]
-async fn reveal_work_item_conversation_product_beats_selected() {
+async fn reveal_work_item_selected_product_ignores_dispatch_focus() {
     let (server_state, _dir) = test_server_state();
     let boss = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "Boss");
     let isse = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "isse");
     let boss_task = boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &boss.id, "boss row");
     let isse_task = boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &isse.id, "isse row");
     assert_eq!(boss_task.short_id, isse_task.short_id);
+    mark_done(&server_state.work_db, &boss_task.id);
 
     let sink = make_session_sink();
     server_state
         .register_app_session("session-app".into(), sink.clone())
         .await;
+    // App has `isse` selected while dispatch focus points at `Boss`.
     assert!(
         server_state
-            .record_selected_product("session-app", Some(boss.id.clone()))
+            .record_selected_product("session-app", Some(isse.id.clone()))
             .await
     );
     let mut focus = boss_protocol::DispatchFocus::default();
-    focus.product_ids.insert(isse.id);
+    focus.product_ids.insert(boss.id.clone());
     server_state.execution_coordinator.restore_dispatch_focus(focus);
 
     let selector = boss_protocol::short_id_wire_form(isse_task.short_id.unwrap());
@@ -806,6 +810,32 @@ async fn reveal_work_item_conversation_product_beats_selected() {
     complete_reveal(&server_state, &sink, &isse_task.id).await;
     let revealed_id = reveal.await.expect("reveal_work_item task panicked").expect("reveal");
     assert_eq!(revealed_id, isse_task.id);
+}
+
+/// With no selected product and two live candidates, dispatch focus must not
+/// silently break the tie — the reveal stays ambiguous for the picker.
+#[tokio::test]
+async fn reveal_work_item_dispatch_focus_does_not_break_unselected_tie() {
+    let (server_state, _dir) = test_server_state();
+    let boss = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "Boss");
+    let isse = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "isse");
+    let boss_task = boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &boss.id, "boss row");
+    let isse_task = boss_engine_runtime::test_support::create_test_chore(&server_state.work_db, &isse.id, "isse row");
+    assert_eq!(boss_task.short_id, isse_task.short_id);
+
+    server_state
+        .register_app_session("session-app".into(), make_session_sink())
+        .await;
+    let mut focus = boss_protocol::DispatchFocus::default();
+    focus.product_ids.insert(boss.id.clone());
+    server_state.execution_coordinator.restore_dispatch_focus(focus);
+
+    let selector = boss_protocol::short_id_wire_form(boss_task.short_id.unwrap());
+    let err = server_state.reveal_work_item(&selector).await.unwrap_err();
+    assert!(
+        matches!(err, RevealItemError::Ambiguous { .. }),
+        "dispatch focus alone must not resolve a tie, got {err:?}"
+    );
 }
 
 /// With no selection, a single non-terminal candidate wins over done rows
@@ -867,8 +897,13 @@ async fn reveal_work_item_true_ambiguity_is_a_picker() {
             assert!(!message.contains("--product"));
             assert!(!message.to_lowercase().contains("friendly"));
             assert_eq!(candidates.len(), 2);
-            let names: Vec<&str> = candidates.iter().map(|c| c.product_name.as_str()).collect();
+            let names: Vec<&str> = candidates.iter().map(|c| c.product.display_name()).collect();
             assert!(names.contains(&"Boss") && names.contains(&"isse"), "{names:?}");
+            let slugs: Vec<&str> = candidates.iter().map(|c| c.product.slug.as_str()).collect();
+            assert!(
+                slugs.contains(&boss.slug.as_str()) && slugs.contains(&isse.slug.as_str()),
+                "{slugs:?}"
+            );
         }
         other => panic!("expected Ambiguous picker, got {other:?}"),
     }

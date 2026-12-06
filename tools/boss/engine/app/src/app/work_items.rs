@@ -1952,7 +1952,8 @@ pub(super) async fn handle_reveal_work_item(ctx: Dispatch, req: FrontendRequest)
                                 .map(|c| boss_protocol::WorkItemRevealChoice {
                                     id: c.id,
                                     name: c.name,
-                                    product_name: c.product_name,
+                                    product_name: c.product.display_name().to_owned(),
+                                    product_slug: c.product.slug,
                                     status: c.status,
                                 })
                                 .collect(),

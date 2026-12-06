@@ -714,6 +714,7 @@ final class CoordinatorChatModel: ObservableObject {
     private var needsFollowUpFetch = false
     private var supersededFetchRequestIds: Set<String> = []
     private var pendingRevealRequestIds: Set<String> = []
+    private var latestRevealRequestId: String?
     private var pendingSwitchRequestId: String?
     private var pendingCancelRequestId: String?
     private var pendingStopRequestedAtSeq: UInt64?
@@ -823,6 +824,7 @@ final class CoordinatorChatModel: ObservableObject {
         supersedePendingFetch()
         needsFollowUpFetch = false
         pendingRevealRequestIds.removeAll()
+        latestRevealRequestId = nil
         // Answers to requests on the dropped connection can no longer arrive.
         // Messages still waiting for an answer are reconciled against the fresh
         // post-reconnect fetch before resending in the matching generation.
@@ -874,12 +876,15 @@ final class CoordinatorChatModel: ObservableObject {
     func requestRevealWorkItem(_ id: String) {
         revealErrorMessage = nil
         revealChoices = []
+        latestRevealRequestId = nil
         if let reqId = revealWorkItem(id) {
             pendingRevealRequestIds.insert(reqId)
+            latestRevealRequestId = reqId
         }
     }
 
     func dismissRevealError() {
+        latestRevealRequestId = nil
         revealErrorMessage = nil
         revealChoices = []
     }
@@ -1313,17 +1318,26 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     func noteRevealSucceeded(id _: String, requestId: String?) {
-        if let requestId {
-            pendingRevealRequestIds.remove(requestId)
-        }
+        guard let requestId else { return }
+        pendingRevealRequestIds.remove(requestId)
+        guard requestId == latestRevealRequestId else { return }
+        latestRevealRequestId = nil
         revealErrorMessage = nil
         revealChoices = []
     }
 
     func noteRevealAmbiguous(message: String, candidates: [WorkItemRevealChoice], requestId: String?) {
-        if let requestId {
-            pendingRevealRequestIds.remove(requestId)
-        }
+        guard let requestId else { return }
+        pendingRevealRequestIds.remove(requestId)
+        guard requestId == latestRevealRequestId else { return }
+        latestRevealRequestId = nil
+        revealErrorMessage = message
+        revealChoices = candidates
+    }
+
+    /// Capture-only fixture injection for the short-id ambiguity picker banner.
+    func loadRevealPickerFixture(message: String, candidates: [WorkItemRevealChoice]) {
+        latestRevealRequestId = nil
         revealErrorMessage = message
         revealChoices = candidates
     }
@@ -1348,8 +1362,11 @@ final class CoordinatorChatModel: ObservableObject {
             return true
         }
         if let requestId, pendingRevealRequestIds.remove(requestId) != nil {
-            revealErrorMessage = Self.cleanRevealError(message)
-            revealChoices = []
+            if requestId == latestRevealRequestId {
+                latestRevealRequestId = nil
+                revealErrorMessage = Self.cleanRevealError(message)
+                revealChoices = []
+            }
             return true
         }
         if let requestId, supersededFetchRequestIds.remove(requestId) != nil {

@@ -1616,6 +1616,7 @@ fn tag_cases() -> Vec<TagCase> {
                     id: "task_1".into(),
                     name: "Boss row".into(),
                     product_name: "Boss".into(),
+                    product_slug: "boss".into(),
                     status: "done".into(),
                 }],
             },
