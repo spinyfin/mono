@@ -139,20 +139,12 @@ pub(super) async fn hand_eviction_to_conflict_lane(
     let projected_resolving = matches!(
         remediation,
         Remediation::RevisionSpawned | Remediation::AlreadyInFlight | Remediation::LeftToConflictSweep
-    ) && matches!(
-        ctx.work_db
-            .active_merge_intent(&member.intent.work_item_id, &member.intent.pr_url),
-        Ok(Some(_))
-    ) && boss_work_db::merge_conflict_handoff::start_resolution(
+    ) && boss_work_db::merge_conflict_handoff::start_resolution_for_standing_request(
         ctx.work_db,
         &member.intent.work_item_id,
         &member.intent.pr_url,
-        &boss_work_db::merge_conflict_handoff::ConflictEvidence {
-            confirmed: true,
-            base_branch: Some(&member.intent.target_branch),
-        },
-    )
-    .is_some();
+        Some(&member.intent.target_branch),
+    );
     if projected_resolving {
         ctx.publisher
             .publish_work_item_changed(

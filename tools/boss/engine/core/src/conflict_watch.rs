@@ -452,20 +452,12 @@ pub async fn on_conflict_detected_with(
     if auto_pr_maintenance_disabled(work_db, candidate, &probe.labels) {
         return false;
     }
-    if matches!(
-        work_db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url),
-        Ok(Some(_))
-    ) && crate::merge_conflict_handoff::start_resolution(
+    if crate::merge_conflict_handoff::start_resolution_for_standing_request(
         work_db,
         &candidate.work_item_id,
         &candidate.pr_url,
-        &crate::merge_conflict_handoff::ConflictEvidence {
-            confirmed: true,
-            base_branch: probe.base_ref_name.as_deref(),
-        },
-    )
-    .is_some()
-    {
+        probe.base_ref_name.as_deref(),
+    ) {
         publisher
             .publish_work_item_changed(
                 &candidate.product_id,
