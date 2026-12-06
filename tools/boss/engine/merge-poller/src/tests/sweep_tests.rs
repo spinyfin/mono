@@ -2563,3 +2563,102 @@ async fn merged_sweep_after_green_observation_keeps_ci_repair_outcome_through_ca
     assert_eq!(row.countable, 1);
     assert_eq!(row.next_ci_green, 1);
 }
+
+#[tokio::test]
+async fn ci_budget_exhausted_merge_block_stays_when_later_head_fails_and_clears_when_later_head_passes() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/4299";
+    let (_product, chore) = make_chore_in_review(&db, "C-budget-head-green", pr);
+
+    db.record_merge_intent(&chore, pr, Some("head-1")).unwrap();
+    for _ in 0..3 {
+        db.increment_ci_attempts_used(&chore).unwrap();
+    }
+
+    let probe = StubProbe::new();
+    let publisher = Arc::new(RecordingPublisher::default());
+
+    // 1. head-1 fails checks with budget spent -> merge_blocking_state is merge_blocked.
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(pr.to_owned(), Ok(probe_ci_failing(pr, "head-1")));
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    let WorkItem::Chore(after_head1) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(
+        after_head1.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+        Some(boss_protocol::MERGE_BLOCKING_KIND_MERGE_BLOCKED)
+    );
+    assert_eq!(
+        after_head1
+            .merge_blocking_state
+            .as_ref()
+            .map(|s| s.status_line.as_str()),
+        Some(boss_protocol::MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED)
+    );
+
+    // 2. Human-filed revision pushes head-2; while checks are in_progress, old head-1 block clears.
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(pr.to_owned(), Ok(probe_ci_in_flight(pr, "head-2")));
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    let WorkItem::Chore(head2_inflight) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(head2_inflight.status, TaskStatus::InReview);
+    assert_eq!(head2_inflight.merge_blocking_state, None);
+    assert_eq!(head2_inflight.merge_intent, None);
+
+    // 3. head-2 fails required checks -> budget is still spent, so the block stays on head-2.
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(pr.to_owned(), Ok(probe_ci_failing(pr, "head-2")));
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    let WorkItem::Chore(head2_failed) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(
+        head2_failed.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+        Some(boss_protocol::MERGE_BLOCKING_KIND_MERGE_BLOCKED)
+    );
+    assert_eq!(
+        head2_failed
+            .merge_intent
+            .as_ref()
+            .and_then(|i| i.decided_head_sha.as_deref()),
+        Some("head-2")
+    );
+
+    // 4. Another revision pushes head-3; checks run (in_progress) and then pass (Clean).
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(pr.to_owned(), Ok(probe_ci_in_flight(pr, "head-3")));
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .insert(pr.to_owned(), Ok(probe_ci_clean(pr, "head-3")));
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+
+    let WorkItem::Chore(head3_clean) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(head3_clean.status, TaskStatus::InReview);
+    assert_eq!(head3_clean.ci_required_state.as_deref(), Some("success"));
+    assert_eq!(
+        head3_clean.merge_blocking_state, None,
+        "stale CI-fix-budget-spent merge block must clear once head-3 required checks pass"
+    );
+    assert_eq!(head3_clean.merge_intent, None);
+}

@@ -15,7 +15,7 @@ use boss_protocol::{
     MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_BLOCKED,
     MERGE_INTENT_REASON_CHANGES_REQUESTED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED,
     MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MERGE_NEXT_ACTOR_BOSS, MERGE_NEXT_ACTOR_HUMAN, MergeBlockingState,
-    Task, TaskKind, TaskStatus,
+    MergeIntent, Task, TaskKind, TaskStatus,
 };
 use rusqlite::{Connection, params_from_iter};
 
@@ -208,6 +208,7 @@ pub(crate) struct ActiveRevisionSummary {
 #[derive(Debug, Default, bon::Builder)]
 #[builder(on(String, into))]
 pub(crate) struct MergeBlockingSignals {
+    pub pr_head_sha: Option<String>,
     pub trunk_intent: Option<TrunkIntentSummary>,
     #[builder(default)]
     pub has_active_conflict_resolution: bool,
@@ -218,7 +219,6 @@ pub(crate) struct MergeBlockingSignals {
     pub has_github_ci_eviction: bool,
     #[builder(default)]
     pub has_github_conflict_eviction: bool,
-    pub pr_head_sha: Option<String>,
     pub active_revision: Option<ActiveRevisionSummary>,
 }
 
@@ -252,6 +252,13 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
             continue;
         }
         let sig = signals.get(&task.id);
+        let current_head = sig.and_then(|s| s.pr_head_sha.as_deref());
+        if let Some(intent) = task.merge_intent.as_ref()
+            && !intent.is_active()
+            && !ended_intent_applies_to_current_state(task, intent, current_head)
+        {
+            task.merge_intent = None;
+        }
         task.merge_blocking_state = resolve(task, sig).map(Box::new);
         apply_stale_head_on_intent(task, sig);
     }
@@ -524,35 +531,48 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
         }
     }
 
-    // 3. GitHub merge-queue dequeue cause, stored on the task independently of
-    //    a Boss standing request and still mirrored on an active merge_intents
-    //    row (`failed_checks` via last_dequeue_reason or fix_owed_since;
-    //    `merge_conflict` via last_dequeue_reason).
-    if table_has_column(conn, "tasks", "github_dequeue_reason")? {
-        let dep_sql = format!(
-            "SELECT id, github_dequeue_pr_url, github_dequeue_reason
-             FROM tasks
-             WHERE id IN ({placeholders})
-               AND github_dequeue_reason IS NOT NULL
-               AND (lower(github_dequeue_reason) != 'failed_checks'
-                    OR github_dequeue_head_sha IS NULL
-                    OR pr_head_sha IS NULL
-                    OR github_dequeue_head_sha = pr_head_sha)"
-        );
-        let mut stmt = conn.prepare(&dep_sql)?;
-        let dep_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })?)?;
-        for (id, pr_url, dequeue_reason) in dep_rows {
-            if pr_by_id.get(id.as_str()).copied() != pr_url.as_deref() {
-                continue;
-            }
-            let entry = result.entry(id).or_default();
-            apply_github_dequeue_reason(entry, dequeue_reason.as_deref(), None);
+    // 3. Current PR head SHA plus GitHub merge-queue dequeue cause, stored on
+    //    the task independently of a Boss standing request and still mirrored
+    //    on an active merge_intents row (`failed_checks` via
+    //    last_dequeue_reason or fix_owed_since; `merge_conflict` via
+    //    last_dequeue_reason).
+    let has_dequeue_reason = table_has_column(conn, "tasks", "github_dequeue_reason")?;
+    let has_dequeue_head = table_has_column(conn, "tasks", "github_dequeue_head_sha")?;
+    let task_sql = match (has_dequeue_reason, has_dequeue_head) {
+        (true, true) => format!(
+            "SELECT id, NULLIF(TRIM(pr_head_sha), ''), github_dequeue_pr_url, github_dequeue_reason, NULLIF(TRIM(github_dequeue_head_sha), '')
+             FROM tasks WHERE id IN ({placeholders})"
+        ),
+        (true, false) => format!(
+            "SELECT id, NULLIF(TRIM(pr_head_sha), ''), github_dequeue_pr_url, github_dequeue_reason, NULL
+             FROM tasks WHERE id IN ({placeholders})"
+        ),
+        (false, _) => format!(
+            "SELECT id, NULLIF(TRIM(pr_head_sha), ''), NULL, NULL, NULL
+             FROM tasks WHERE id IN ({placeholders})"
+        ),
+    };
+    let mut stmt = conn.prepare(&task_sql)?;
+    let task_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?)?;
+    for (id, pr_head_sha, pr_url, dequeue_reason, dequeue_head_sha) in task_rows {
+        let entry = result.entry(id.clone()).or_default();
+        entry.pr_head_sha = pr_head_sha.clone();
+        if let Some(reason) = dequeue_reason.as_deref()
+            && pr_by_id.get(id.as_str()).copied() == pr_url.as_deref()
+            && (!github_dequeue_is(Some(reason), GITHUB_DEQUEUE_FAILED_CHECKS)
+                || dequeue_head_sha.is_none()
+                || pr_head_sha.is_none()
+                || dequeue_head_sha == pr_head_sha)
+        {
+            apply_github_dequeue_reason(entry, Some(reason), None);
         }
     }
     let gh_eviction_sql = format!(
@@ -594,6 +614,61 @@ fn apply_github_dequeue_reason(
     } else if github_dequeue_is(last_dequeue_reason, GITHUB_DEQUEUE_FAILED_CHECKS) || fix_owed_since.is_some() {
         entry.has_github_ci_eviction = true;
     }
+}
+
+/// Whether an ended `MergeIntent` still describes the current PR head's state.
+///
+/// CI-fix-budget-exhausted pauses describe failing required checks at a
+/// specific head:
+/// - PR-branch CI budget blocks require `ci_required_state == "fail"` (never
+///   `"success"` or `"in_progress"`) and, when both heads are known,
+///   `decided_head_sha == current_head` (legacy rows without `decided_head_sha`
+///   require an explicit `"fail"` state).
+/// - Merge-queue CI budget declines apply only while the PR remains on the
+///   dequeued `decided_head_sha`; once a new head is pushed, either its checks
+///   pass/run (clearing the stale block) or its checks fail (advancing the
+///   block to a branch-CI budget block on the new head).
+pub(crate) fn ended_intent_applies_to_current_state(
+    task: &Task,
+    intent: &MergeIntent,
+    current_head: Option<&str>,
+) -> bool {
+    let current_head = current_head.map(str::trim).filter(|s| !s.is_empty());
+    let decided_head = intent
+        .decided_head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if intent.is_branch_ci_budget_exhausted() {
+        if task.ci_required_state.as_deref() == Some("in_progress") {
+            return false;
+        }
+        if task.ci_required_state.as_deref() == Some("success") {
+            let same_head_queue_blocked = task.status == boss_protocol::TaskStatus::Blocked
+                && task.blocked_reason.as_deref() == Some("ci_failure_exhausted")
+                && decided_head.is_some()
+                && decided_head == current_head;
+            return same_head_queue_blocked;
+        }
+        if let (Some(decided), Some(head)) = (decided_head, current_head)
+            && decided != head
+        {
+            return false;
+        }
+        if decided_head.is_none() && task.ci_required_state.as_deref() != Some("fail") {
+            return false;
+        }
+        return true;
+    }
+    if intent.is_queue_ci_budget_exhausted() {
+        if let (Some(decided), Some(head)) = (decided_head, current_head)
+            && decided != head
+        {
+            return false;
+        }
+        return true;
+    }
+    true
 }
 
 /// Pure state-to-card mapping for merge-blocking states.
@@ -720,11 +795,13 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     // revision or re-review is queued/running), project `merge_paused` with
     // `next_actor = "boss"`; otherwise project `merge_blocked` with
     // `next_actor = "human"`.
+    let current_head = signals.and_then(|s| s.pr_head_sha.as_deref());
     if let Some(intent) = task.merge_intent.as_ref()
         && matches!(
             intent.status.as_str(),
             MERGE_INTENT_NEEDS_REVIEW | MERGE_INTENT_LAPSED | MERGE_INTENT_INVALIDATED
         )
+        && ended_intent_applies_to_current_state(task, intent, current_head)
     {
         let current_head = signals
             .and_then(|s| s.pr_head_sha.as_deref())
@@ -1222,7 +1299,7 @@ mod tests {
         CreateExecutionInput, ExecutionKind, ExecutionStatus, MERGE_BLOCKING_KIND_CONFLICT,
         MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI,
         MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, MERGE_INTENT_INVALIDATED,
-        MERGE_INTENT_LAPSED, MERGE_INTENT_REASON_ATTEMPT_ENDED, MergeIntent, ReviewSection, TaskStatus, WorkItemPatch,
+        MERGE_INTENT_LAPSED, MERGE_INTENT_REASON_ATTEMPT_ENDED, ReviewSection, TaskStatus, WorkItemPatch,
     };
     use std::path::PathBuf;
 
@@ -2552,6 +2629,7 @@ mod tests {
         );
     }
 
+
     #[test]
     fn stale_ended_intent_identifies_older_head_and_clears_when_later_check_covers_new_head() {
         let db = test_db();
@@ -2947,4 +3025,317 @@ mod tests {
         );
         assert!(needs_review.next_step.as_deref().unwrap().starts_with("Your action: "));
     }
+
+
+    #[test]
+    fn ci_budget_exhausted_block_stays_when_later_head_checks_fail_and_clears_when_they_pass() {
+        use crate::PrPollStateInput;
+        use crate::board_caches::BoardCaches;
+        use crate::board_projection::CachedProjection;
+        use boss_metrics::population_timing::PopulationTrace;
+        use boss_protocol::{MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED, WorkItem};
+
+        let db = test_db();
+        let (product_id, chore_id) = seed_review_chore(&db, "ci-budget-head-transitions");
+        let mut model: Option<CachedProjection> = None;
+        let mut read_card = |db: &WorkDb| -> Task {
+            let (warm_tree, _) = db
+                .refresh_board_projection(
+                    &product_id,
+                    &mut model,
+                    &mut PopulationTrace::disabled(),
+                    &BoardCaches::default(),
+                    100,
+                )
+                .unwrap();
+            let full_tree = db.get_work_tree_at(&product_id, 100).unwrap();
+            assert_eq!(
+                serde_json::to_value(&warm_tree).unwrap(),
+                serde_json::to_value(&full_tree).unwrap(),
+                "warm board projection must agree with full tree rebuild"
+            );
+            let warm_card = warm_tree.chores.into_iter().find(|c| c.id == chore_id).unwrap();
+            let patch = db
+                .get_work_runtime_patch(&product_id, std::slice::from_ref(&chore_id))
+                .unwrap();
+            let WorkItem::Chore(patch_card) = &patch.items[0].item else {
+                panic!("expected chore in runtime patch");
+            };
+            assert_eq!(patch_card.merge_blocking_state, warm_card.merge_blocking_state);
+            assert_eq!(patch_card.merge_intent, warm_card.merge_intent);
+            let WorkItem::Chore(single_card) = db.get_work_item(&chore_id).unwrap() else {
+                panic!("expected chore from get_work_item");
+            };
+            assert_eq!(single_card.merge_blocking_state, warm_card.merge_blocking_state);
+            assert_eq!(single_card.merge_intent, warm_card.merge_intent);
+            warm_card
+        };
+
+        db.update_task_pr_poll_state(
+            &chore_id,
+            PrPollStateInput {
+                caller: "test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("head-1"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.record_merge_intent(&chore_id, PR, Some("head-1")).unwrap();
+        for _ in 0..3 {
+            db.increment_ci_attempts_used(&chore_id).unwrap();
+        }
+
+        // Head-1 fails checks and exhausts the CI-fix budget.
+        db.mark_chore_blocked_ci_failure_exhausted(&chore_id, PR).unwrap();
+        db.update_task_pr_poll_state(
+            &chore_id,
+            PrPollStateInput {
+                caller: "test",
+                ci_required_state: "fail",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("head-1"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let on_head1 = read_card(&db);
+        let block1 = on_head1
+            .merge_blocking_state
+            .as_ref()
+            .expect("exhausted CI failure on head-1 must surface merge_blocked");
+        assert_eq!(block1.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+        assert_eq!(block1.status_line, MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED);
+
+        // Human-filed revision pushes head-2; checks start running (in_progress)
+        // and the supersede path returns the parent to in_review with ci_attempts_used still 3.
+        db.clear_chore_blocked_ci_failure(&chore_id, PR).unwrap();
+        assert_eq!(db.get_ci_attempts_used(&chore_id).unwrap(), 3);
+        db.update_task_pr_poll_state(
+            &chore_id,
+            PrPollStateInput {
+                caller: "test",
+                ci_required_state: "in_progress",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("head-2"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let head2_running = read_card(&db);
+        assert_eq!(
+            head2_running.merge_blocking_state, None,
+            "previous head's failing-CI block must not project onto head-2 while head-2 checks run"
+        );
+        assert_eq!(head2_running.merge_intent, None);
+
+        // Head-2's required checks fail -> budget is still spent, so the block stays on head-2.
+        db.update_task_pr_poll_state(
+            &chore_id,
+            PrPollStateInput {
+                caller: "test",
+                ci_required_state: "fail",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("head-2"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let head2_failed = read_card(&db);
+        let block2 = head2_failed
+            .merge_blocking_state
+            .as_ref()
+            .expect("budget-exhausted block must stay when later head-2 checks also fail");
+        assert_eq!(block2.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+        assert_eq!(block2.status_line, MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED);
+        assert_eq!(
+            head2_failed
+                .merge_intent
+                .as_ref()
+                .and_then(|i| i.decided_head_sha.as_deref()),
+            Some("head-2")
+        );
+
+        // Later head-3's required checks pass (with ci_attempts_used still 3) -> block clears.
+        db.update_task_pr_poll_state(
+            &chore_id,
+            PrPollStateInput {
+                caller: "test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("head-3"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(db.get_ci_attempts_used(&chore_id).unwrap(), 3);
+        let head3_green = read_card(&db);
+        assert_eq!(
+            head3_green.merge_blocking_state, None,
+            "budget-exhausted block must clear when head-3 required checks pass"
+        );
+        assert_eq!(head3_green.merge_intent, None);
+
+        // Once head-3 cleared the episode, a later unrequested head-4 failure does not revive it.
+        db.update_task_pr_poll_state(
+            &chore_id,
+            PrPollStateInput {
+                caller: "test",
+                ci_required_state: "fail",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("head-4"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let head4_failed = read_card(&db);
+        assert_eq!(head4_failed.merge_blocking_state, None);
+        assert_eq!(head4_failed.merge_intent, None);
+    }
+
+    #[test]
+    fn legacy_untagged_ci_budget_exhausted_row_clears_immediately_when_ci_is_green() {
+        use crate::{MergeIntentEnd, PrPollStateInput};
+        use boss_protocol::{MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED, MERGE_INTENT_REASON_NO_DECISION};
+
+        let db = test_db();
+        let (product_id, chore_id) = seed_review_chore(&db, "legacy-ci-budget");
+        let intent = db.record_merge_intent(&chore_id, PR, Some("head-1")).unwrap();
+        // Simulate a pre-fix database row recorded with generic `no_decision`
+        // and `decided_head_sha = None` while the PR has since moved to a green head.
+        db.end_merge_intent(
+            &intent.id,
+            &MergeIntentEnd {
+                status: MERGE_INTENT_NEEDS_REVIEW,
+                reason: MERGE_INTENT_REASON_NO_DECISION,
+                detail: Some(MERGE_INTENT_DETAIL_CI_BUDGET_EXHAUSTED.to_owned()),
+                decided_head_sha: None,
+            },
+        )
+        .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_head_sha = '34e5038', ci_required_state = 'success', ci_attempts_used = 3 WHERE id = ?1",
+                [&chore_id],
+            )
+            .unwrap();
+
+        // Even before the next poll writes to SQLite, reads recompute from current state.
+        let before_poll = get_chore(&db, &product_id, &chore_id);
+        assert_eq!(before_poll.merge_blocking_state, None);
+        assert_eq!(before_poll.merge_intent, None);
+
+        // And the next poll of that green head durably clears `on_card` and reports `changed`.
+        let outcome = db
+            .update_task_pr_poll_state(
+                &chore_id,
+                PrPollStateInput {
+                    caller: "test",
+                    ci_required_state: "success",
+                    review_required_state: "approved",
+                    pr_mergeable_state: "mergeable",
+                    pr_head_sha: Some("34e5038"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(outcome.changed, "clearing stale on_card intent must flag changed");
+        let on_card_count: i64 = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM merge_intents WHERE work_item_id = ?1 AND on_card = 1",
+                [&chore_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(on_card_count, 0);
+    }
+
+    #[test]
+    fn queue_ci_budget_exhausted_decline_clears_on_green_new_head_and_stays_when_new_head_fails() {
+        use crate::{MergeIntentCiFixDecline, PrPollStateInput};
+
+        let db = test_db();
+        let (product_id, chore_id) = seed_review_chore(&db, "queue-ci-budget");
+        db.set_ci_attempt_budget(&chore_id, Some(0)).unwrap();
+        db.update_task_pr_poll_state(
+            &chore_id,
+            PrPollStateInput {
+                caller: "test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("head-1"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.record_merge_intent(&chore_id, PR, Some("head-1")).unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET created_at = CAST(created_at AS INTEGER) - 5 WHERE work_item_id = ?1",
+                [&chore_id],
+            )
+            .unwrap();
+        db.note_merge_intent_left_queue_at_head(&chore_id, PR, "failed_checks", i64::MAX / 2, Some("head-1"))
+            .unwrap();
+        assert!(
+            db.decline_owed_merge_intent_ci_fix(&chore_id, PR, MergeIntentCiFixDecline::BudgetExhausted)
+                .unwrap()
+        );
+
+        // On head-1 (where the merge queue failed checks), the block surfaces even though branch CI is green.
+        let on_head1 = get_chore(&db, &product_id, &chore_id);
+        assert_eq!(
+            on_head1.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+            Some(MERGE_BLOCKING_KIND_MERGE_BLOCKED)
+        );
+
+        // Moving to head-2 whose checks fail keeps a budget-exhausted block on head-2.
+        db.update_task_pr_poll_state(
+            &chore_id,
+            PrPollStateInput {
+                caller: "test",
+                ci_required_state: "fail",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("head-2"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let on_head2_fail = get_chore(&db, &product_id, &chore_id);
+        assert_eq!(
+            on_head2_fail.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+            Some(MERGE_BLOCKING_KIND_MERGE_BLOCKED)
+        );
+
+        // Moving to head-3 whose checks pass clears the block.
+        db.update_task_pr_poll_state(
+            &chore_id,
+            PrPollStateInput {
+                caller: "test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("head-3"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let on_head3_green = get_chore(&db, &product_id, &chore_id);
+        assert_eq!(on_head3_green.merge_blocking_state, None);
+        assert_eq!(on_head3_green.merge_intent, None);
+    }
+
 }

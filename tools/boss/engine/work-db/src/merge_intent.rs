@@ -360,7 +360,11 @@ fn parse(index: usize, json: &str) -> rusqlite::Result<MergeIntent> {
         .map_err(|err| rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(err)))
 }
 
-fn query_intent(conn: &Connection, filter: &str, params: impl rusqlite::Params) -> Result<Option<MergeIntent>> {
+pub(crate) fn query_intent(
+    conn: &Connection,
+    filter: &str,
+    params: impl rusqlite::Params,
+) -> Result<Option<MergeIntent>> {
     conn.query_row(
         &format!("SELECT {INTENT_JSON} FROM merge_intents WHERE {filter}"),
         params,
@@ -510,9 +514,7 @@ impl MergeIntentCiFixDecline {
             Self::MaintenanceDisabled => {
                 "Review before merging again: automatic PR maintenance is off, so the merge that failed checks will not be retried."
             }
-            Self::BudgetExhausted => {
-                "Review before merging again: the CI-fix budget is spent, so the merge that failed checks will not be retried automatically."
-            }
+            Self::BudgetExhausted => boss_protocol::MERGE_INTENT_DETAIL_QUEUE_CI_BUDGET_EXHAUSTED,
             Self::EpisodeAlreadyHandled => {
                 "Review before merging again: this PR head already had a CI fix after a merge-queue failure. Merge again to retry."
             }
@@ -647,7 +649,27 @@ fn end_owed_ci_fix(conn: &Connection, work_item_id: &str, pr_url: &str, why: Mer
     if !stamped || own_fix_minted {
         return Ok(false);
     }
-    let head = intent.approved_head_sha.clone();
+    let task_head: Option<String> = if crate::schema_init::table_has_column(conn, "tasks", "github_dequeue_head_sha")? {
+        conn.query_row(
+            "SELECT COALESCE(NULLIF(TRIM(github_dequeue_head_sha), ''), NULLIF(TRIM(pr_head_sha), ''))
+             FROM tasks WHERE id = ?1",
+            [work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten()
+    } else {
+        conn.query_row(
+            "SELECT NULLIF(TRIM(pr_head_sha), '') FROM tasks WHERE id = ?1",
+            [work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten()
+    };
+    let head = task_head
+        .or_else(|| intent.decided_head_sha.clone())
+        .or_else(|| intent.approved_head_sha.clone());
     end_by_id(conn, &intent.id, &why.end(head))
 }
 

@@ -974,3 +974,82 @@ async fn full_sweep_preserves_resolving_state_after_waiting_typed_conflict_refus
         "typed Conflict in resume_after_conflict must not write a terminal failure, got {detail}"
     );
 }
+
+#[tokio::test]
+async fn waiting_ci_budget_exhausted_pause_stays_on_failing_later_head_and_clears_when_green() {
+    let (_dir, db, candidate, executor) = fixture();
+    for _ in 0..3 {
+        db.increment_ci_attempts_used(&candidate.work_item_id).unwrap();
+    }
+    let failed = probe(&candidate, OpenPrStatus::ci_failing(vec![]));
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &failed, &executor).await;
+    db.update_task_pr_poll_state(
+        &candidate.work_item_id,
+        crate::work::PrPollStateInput {
+            caller: "test",
+            ci_required_state: "fail",
+            review_required_state: "approved",
+            pr_mergeable_state: "mergeable",
+            pr_head_sha: Some("approved-head"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let boss_protocol::WorkItem::Chore(on_head1) = db.get_work_item(&candidate.work_item_id).unwrap() else {
+        panic!("chore");
+    };
+    assert_eq!(
+        on_head1.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+        Some(boss_protocol::MERGE_BLOCKING_KIND_MERGE_BLOCKED)
+    );
+    assert_eq!(
+        on_head1.merge_blocking_state.as_ref().map(|s| s.status_line.as_str()),
+        Some(MERGE_INTENT_DETAIL_WAITING_CI_BUDGET_EXHAUSTED)
+    );
+
+    // Later head fails required checks -> block stays on the new head.
+    db.update_task_pr_poll_state(
+        &candidate.work_item_id,
+        crate::work::PrPollStateInput {
+            caller: "test",
+            ci_required_state: "fail",
+            review_required_state: "approved",
+            pr_mergeable_state: "mergeable",
+            pr_head_sha: Some("head-2"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let boss_protocol::WorkItem::Chore(on_head2_fail) = db.get_work_item(&candidate.work_item_id).unwrap() else {
+        panic!("chore");
+    };
+    assert_eq!(
+        on_head2_fail.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+        Some(boss_protocol::MERGE_BLOCKING_KIND_MERGE_BLOCKED)
+    );
+
+    // Later head passes required checks -> block clears without reviving auto-merge.
+    db.update_task_pr_poll_state(
+        &candidate.work_item_id,
+        crate::work::PrPollStateInput {
+            caller: "test",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            pr_mergeable_state: "mergeable",
+            pr_head_sha: Some("head-3"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let boss_protocol::WorkItem::Chore(on_head3_green) = db.get_work_item(&candidate.work_item_id).unwrap() else {
+        panic!("chore");
+    };
+    assert_eq!(on_head3_green.merge_blocking_state, None);
+    assert_eq!(on_head3_green.merge_intent, None);
+    assert!(
+        db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .is_none()
+    );
+}

@@ -218,7 +218,8 @@ pub(crate) fn clear_resolved_signal_in_tx(
         let transitioned = crate::blocking::clear_blocked_ci_failure_in_tx(conn, item, pr, false, actor)?.is_some();
         crate::ci_merge_rebase::clear_in_tx(conn, item)?;
         let cleared = crate::ci_merge_rebase::clear_stopped_detail_in_tx(conn, item)?;
-        (transitioned, cleared)
+        let intent_cleared = crate::merge_intent_continuation::clear_ci_budget_exhausted_on_card(conn, item)?;
+        (transitioned, cleared || intent_cleared)
     } else {
         // A definitive mergeable observation of the task's current PR is the
         // authority for lifting the block, whichever attempt (if any) is

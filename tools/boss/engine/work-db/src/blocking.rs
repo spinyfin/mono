@@ -815,11 +815,7 @@ impl WorkDb {
             return Ok(None);
         }
         upsert_task_blocked_signal(&tx, work_item_id, "ci_failure_exhausted", None, &now)?;
-        crate::merge_intent_continuation::pause_for_review(
-            &tx,
-            work_item_id,
-            "Merge paused: the CI-fix budget is spent and required checks still fail. Review the failing checks before merging again.",
-        )?;
+        crate::merge_intent_continuation::pause_for_ci_budget_exhausted(&tx, work_item_id)?;
         let updated = query_task(&tx, work_item_id)?
             .with_context(|| format!("unknown task after ci_failure_exhausted flip: {work_item_id}"))?;
         tx.commit()?;
@@ -1118,14 +1114,19 @@ impl WorkDb {
     /// the CI-watch retire path on a successful cycle (design §Q3
     /// "Budget reset rules"). Idempotent.
     pub fn reset_ci_attempts_used(&self, work_item_id: &str) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "UPDATE tasks
                 SET ci_attempts_used = 0
               WHERE id = ?1
                 AND deleted_at IS NULL AND parked_at IS NULL",
             params![work_item_id],
         )?;
+        if changed > 0 {
+            crate::merge_intent_continuation::clear_ci_budget_exhausted_on_card(&tx, work_item_id)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1347,6 +1348,7 @@ impl WorkDb {
                 AND deleted_at IS NULL",
             params![work_item_id, now],
         )?;
+        crate::merge_intent_continuation::clear_ci_budget_exhausted_on_card(&tx, work_item_id)?;
         let was_exhausted = matches!(
             (status.as_deref(), blocked_reason.as_deref()),
             (Some("blocked"), Some("ci_failure_exhausted"))
@@ -1516,7 +1518,14 @@ impl WorkDb {
         if rows == 0 {
             return Ok(None);
         }
-        self.ci_budget_snapshot(work_item_id)
+        let snapshot = self.ci_budget_snapshot(work_item_id)?;
+        if let Some(snap) = &snapshot
+            && snap.effective > snap.used
+        {
+            let conn = self.connect()?;
+            crate::merge_intent_continuation::clear_ci_budget_exhausted_on_card(&conn, work_item_id)?;
+        }
+        Ok(snapshot)
     }
 
     /// Unified [`EngineAttemptListEntry`] projection across the three
@@ -1970,6 +1979,7 @@ impl WorkDb {
                 AND deleted_at IS NULL",
             params![work_item_id],
         )?;
+        crate::merge_intent_continuation::clear_ci_budget_exhausted_on_card(&tx, &work_item_id)?;
         tx.commit()?;
         Ok(Some(updated))
     }

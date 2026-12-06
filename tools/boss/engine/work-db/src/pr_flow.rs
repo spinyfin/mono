@@ -2250,6 +2250,12 @@ impl WorkDb {
                 input.pr_updated_at,
             ],
         )?;
+        let intent_changed = crate::merge_intent_continuation::reconcile_ci_budget_on_pr_poll(
+            &tx,
+            work_item_id,
+            input.pr_head_sha,
+            input.ci_required_state,
+        )?;
         tx.commit()?;
         if changed > 0
             && (prior_ci_state.as_deref() != Some(input.ci_required_state)
@@ -2277,7 +2283,7 @@ impl WorkDb {
             (true, false) => input.merge_queue_state.map(str::to_owned),
         };
         Ok(PrPollStateOutcome {
-            changed: changed > 0,
+            changed: changed > 0 || intent_changed,
             prior_ci_state,
             prior_merge_queue_state,
             merge_queue_state,
