@@ -41,7 +41,8 @@ use std::sync::LazyLock;
 
 use boss_engine_storage_values::CostRunRecord;
 use boss_usage_report::{
-    RecordedDriver, UsageExecutionRecord, UsageRunRecord, UsageSeriesRecords, UsageTaskRecord, UsageWindowRecords,
+    RecordedDriver, UsageDurationExecutionRecord, UsageDurationRunRecord, UsageExecutionRecord, UsageRunRecord,
+    UsageSeriesRecords, UsageTaskRecord, UsageWindowRecords,
 };
 
 /// The executions whose spend belongs to the tasks in the JSON id array bound
@@ -331,16 +332,8 @@ fn fill_review_guide_families(conn: &Connection, runs: &mut [UsageRunRecord]) ->
 /// while that chain re-enters `WorkDb`. An error on one execution (for example
 /// an unrecognised `kind` written by another engine build) is logged and
 /// leaves that run's driver unknown so one bad row never makes the whole
-/// window unreadable.
-fn fill_resolved_drivers(db: &WorkDb, runs: &mut [UsageRunRecord]) {
-    let mut resolved: HashMap<String, Option<String>> = HashMap::new();
-    fill_resolved_drivers_with_cache(
-        db,
-        runs.iter_mut().map(|run| (run.execution_id.as_str(), &mut run.driver)),
-        &mut resolved,
-    );
-}
-
+/// window unreadable. Callers share `resolved` across token runs and duration
+/// executions in one window so the same slug is not looked up twice.
 fn fill_resolved_drivers_with_cache<'a>(
     db: &WorkDb,
     items: impl IntoIterator<Item = (&'a str, &'a mut RecordedDriver)>,
@@ -477,6 +470,60 @@ static USAGE_EXECUTION_COLUMNS: LazyLock<String> = LazyLock::new(|| {
 "
     )
 });
+
+fn map_duration_execution_record(row: &Row) -> rusqlite::Result<UsageDurationExecutionRecord> {
+    let driver = row
+        .get::<_, Option<String>>(9)?
+        .filter(|slug| !slug.is_empty())
+        .map_or(RecordedDriver::Unknown, RecordedDriver::LaunchTuple);
+    Ok(UsageDurationExecutionRecord {
+        execution_id: row.get(0)?,
+        work_item_id: row.get(1)?,
+        execution_kind: row.get(2)?,
+        execution_status: row.get(3)?,
+        execution_created_at_epoch_s: row.get(4)?,
+        execution_finished_at_epoch_s: row.get(5)?,
+        execution_started_at_epoch_s: row.get(6)?,
+        execution_pr_url: row.get(7)?,
+        execution_host_id: row.get(8)?,
+        driver,
+        execution_model: row.get(10)?,
+        execution_effort: row.get(11)?,
+        execution_run_done_outcome: row.get(15)?,
+        execution_error_text: row.get(16)?,
+        execution_abandon_reason: row.get(17)?,
+        execution_launch_failed: row.get::<_, i64>(18)? != 0,
+        experiment_arms: row.get(12)?,
+        review_member_role: row.get(13)?,
+        owning_task_id: row.get(14)?,
+    })
+}
+
+fn map_duration_run_record(row: &Row) -> rusqlite::Result<UsageDurationRunRecord> {
+    Ok(UsageDurationRunRecord {
+        execution_id: row.get(0)?,
+        run_id: row.get(1)?,
+        agent_active_ms: row.get(2)?,
+    })
+}
+
+fn duration_window_sql() -> String {
+    format!(
+        "SELECT {execution_columns}
+         FROM work_executions we
+         WHERE (
+                we.started_at IS NOT NULL
+                AND CAST(we.started_at AS INTEGER) >= ?1
+                AND CAST(we.started_at AS INTEGER) < ?2
+             ) OR (
+                we.started_at IS NULL
+                AND CAST(we.created_at AS INTEGER) >= ?1
+                AND CAST(we.created_at AS INTEGER) < ?2
+             )
+         ORDER BY COALESCE(CAST(we.started_at AS INTEGER), CAST(we.created_at AS INTEGER)) ASC, we.id ASC",
+        execution_columns = *USAGE_EXECUTION_COLUMNS
+    )
+}
 
 fn map_usage_execution_record(row: &Row) -> rusqlite::Result<UsageExecutionRecord> {
     let driver = row
@@ -706,6 +753,8 @@ impl WorkDb {
     /// resolved in one batched lookup via [`Self::get_execution_driver_slugs_lenient`].
     pub fn usage_records_for_window(&self, since_epoch_s: i64, until_epoch_s: i64) -> Result<UsageWindowRecords> {
         let mut runs;
+        let mut duration_executions;
+        let duration_runs;
         let tasks;
         {
             let mut conn = self.connect()?;
@@ -728,11 +777,30 @@ impl WorkDb {
                 until_epoch_s,
             )?);
 
+            duration_executions = tx
+                .prepare(&duration_window_sql())?
+                .query_map(params![since_epoch_s, until_epoch_s], map_duration_execution_record)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let duration_ids: Vec<&str> = duration_executions.iter().map(|e| e.execution_id.as_str()).collect();
+            duration_runs = if duration_ids.is_empty() {
+                Vec::new()
+            } else {
+                tx.prepare(
+                    "SELECT wr.execution_id, wr.id, wr.agent_active_ms
+                     FROM work_runs wr
+                     WHERE wr.execution_id IN (SELECT value FROM json_each(?1))
+                     ORDER BY wr.id",
+                )?
+                .query_map([query_ensure::id_array(&duration_ids)], map_duration_run_record)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+
             let mut work_item_ids: Vec<&str> = runs
                 .iter()
                 .filter(|run| !boss_protocol::is_coordinator_usage_kind(&run.execution_kind))
                 .map(UsageRunRecord::task_key)
                 .collect();
+            work_item_ids.extend(duration_executions.iter().map(UsageDurationExecutionRecord::task_key));
             work_item_ids.sort_unstable();
             work_item_ids.dedup();
             let roots = chain_helpers::chain_roots(&tx, &work_item_ids)?;
@@ -760,8 +828,25 @@ impl WorkDb {
             fill_review_guide_families(&tx, &mut runs)?;
             tx.commit()?;
         }
-        fill_resolved_drivers(self, &mut runs);
-        Ok(UsageWindowRecords { runs, tasks })
+        let mut resolved: HashMap<String, Option<String>> = HashMap::new();
+        fill_resolved_drivers_with_cache(
+            self,
+            runs.iter_mut().map(|run| (run.execution_id.as_str(), &mut run.driver)),
+            &mut resolved,
+        );
+        fill_resolved_drivers_with_cache(
+            self,
+            duration_executions
+                .iter_mut()
+                .map(|execution| (execution.execution_id.as_str(), &mut execution.driver)),
+            &mut resolved,
+        );
+        Ok(UsageWindowRecords {
+            runs,
+            tasks,
+            duration_executions,
+            duration_runs,
+        })
     }
 
     /// Everything the series builder needs for `[since_epoch_s, until_epoch_s)`,

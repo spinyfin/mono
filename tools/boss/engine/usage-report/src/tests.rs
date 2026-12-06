@@ -81,7 +81,11 @@ fn task(id: &str, root: &str, runs_all_time: u32) -> UsageTaskRecord {
 }
 
 fn records(runs: Vec<UsageRunRecord>, tasks: Vec<UsageTaskRecord>) -> UsageWindowRecords {
-    UsageWindowRecords { runs, tasks }
+    UsageWindowRecords {
+        runs,
+        tasks,
+        ..Default::default()
+    }
 }
 
 fn run_codes(report: &TokenUsageRowsReport) -> Vec<Vec<String>> {

@@ -19,6 +19,7 @@
 pub mod classify;
 mod coordinator_context;
 mod dimensions;
+pub mod duration;
 pub mod end_reason;
 pub mod fold;
 pub mod record;
@@ -30,17 +31,20 @@ pub use classify::{
     price_run_tokens, run_caveats, run_coverage, spend_class,
 };
 pub use dimensions::{PIPELINE_STAGES, pipeline_stage_of};
+pub use duration::build_execution_duration_report;
 pub use end_reason::{EndReason, EndReasonInput, classify_end_reason, code as end_reason_code};
 pub use fold::{CallFold, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome, median, trimmed_mean};
 pub use record::{
-    RecordedDriver, UsageExecutionInterval, UsageExecutionRecord, UsageRunRecord, UsageSeriesRecords, UsageTaskRecord,
-    UsageWindowRecords,
+    RecordedDriver, UsageDurationExecutionRecord, UsageDurationRunRecord, UsageExecutionInterval, UsageExecutionRecord,
+    UsageRunRecord, UsageSeriesRecords, UsageTaskRecord, UsageWindowRecords,
 };
 pub use rows::{DEFAULT_RUN_CAP, MAX_GROUP_LEVELS, UsageRowsQuery, build_usage_rows_report, note};
 pub use series::{
     ALL_GROUP, DEFAULT_CELL_CAP, UsageSeriesQuery, bucket_start_epoch_s, build_usage_series_report, choose_bucket_width,
 };
 
+#[cfg(test)]
+mod duration_tests;
 #[cfg(test)]
 mod series_experiment_tests;
 #[cfg(test)]
