@@ -69,6 +69,7 @@ def runtime_libraries():
             ],
         ),
         compile_data = native.glob(["src/run_cost/testdata/*.jsonl"]) + [
+            "src/bg_coordinator/guard.py",
             "//tools/boss/event-shim:src/main.rs",
             "//tools/boss/engine/driver:agy_blocked_marker_capture",
             "//tools/boss/engine/driver:agy_claude_sonnet_capture",

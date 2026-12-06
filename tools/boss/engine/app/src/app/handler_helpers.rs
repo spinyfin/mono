@@ -135,6 +135,7 @@ pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> bos
     let anthropic_api_key_present = server_state.anthropic_api_key.is_some();
     let dispatch_paused = server_state.execution_coordinator.is_dispatch_paused();
     let mut issues: Vec<EngineHealthIssue> = Vec::new();
+    issues.extend(server_state.bg_coordinator_health_issue());
 
     // Pre-start spawn-failure streaks: a (driver, worker kind) combination
     // whose spawns keep failing before a pane exists, with no success in

@@ -40,6 +40,9 @@ pub struct IntSettingSpec {
     pub max: i64,
 }
 
+/// Startup-only agent selections; unknown model slugs are validated by ACP.
+pub const STRING_DEFAULTS: &[(&str, &str)] = &[("bg_coordinator.model", "opus"), ("bg_coordinator.effort", "medium")];
+
 /// Presence in `settings.toml` is a hard error so a stale empty list cannot
 /// silently select a hosting mode that no longer exists.
 const TMUX_HOSTING_SETTING: &str = "workers.tmux_hosting";
@@ -164,6 +167,7 @@ struct SettingsState {
     /// so that toggling a boolean setting never erases it from disk.
     backup: Option<toml::Value>,
     integers: HashMap<String, i64>,
+    strings: HashMap<String, String>,
 }
 
 /// Find `key` at the top level of the file, or as a path through nested
@@ -226,6 +230,18 @@ impl SettingsStore {
             backup: parsed.settings.get(BACKUP_TABLE_KEY).cloned(),
             ..SettingsState::default()
         };
+        for (key, _) in STRING_DEFAULTS {
+            if let Some(value) = lookup_nested(&parsed.settings, key) {
+                let value = value
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("setting {key:?} must be a nonempty string"))?;
+                if *key == "bg_coordinator.effort" && !["low", "medium", "high", "xhigh", "max"].contains(&value) {
+                    anyhow::bail!("bg_coordinator.effort must be low, medium, high, xhigh, or max");
+                }
+                next.strings.insert((*key).to_owned(), value.to_owned());
+            }
+        }
         for spec in INT_REGISTRY {
             let Some(value) = lookup_nested(&parsed.settings, spec.key) else {
                 continue;
@@ -284,6 +300,12 @@ impl SettingsStore {
         let spec = INT_REGISTRY.iter().find(|spec| spec.key == key)?;
         let guard = self.state.lock().expect("settings lock poisoned");
         Some(guard.integers.get(key).copied().unwrap_or(spec.default))
+    }
+
+    pub fn get_string(&self, key: &str) -> Option<String> {
+        let (_, default) = STRING_DEFAULTS.iter().find(|(name, _)| *name == key)?;
+        let guard = self.state.lock().expect("settings lock poisoned");
+        Some(guard.strings.get(key).cloned().unwrap_or_else(|| (*default).to_owned()))
     }
 
     /// Convenience for the one-line consumer check.
@@ -396,6 +418,12 @@ impl SettingsStore {
                         .iter()
                         .map(|(key, value)| (key.clone(), toml::Value::Integer(*value))),
                 )
+                .chain(
+                    guard
+                        .strings
+                        .iter()
+                        .map(|(key, value)| (key.clone(), toml::Value::String(value.clone()))),
+                )
                 .collect::<HashMap<_, _>>();
             if let Some(backup) = &guard.backup {
                 settings.insert(BACKUP_TABLE_KEY.to_owned(), backup.clone());
@@ -423,6 +451,23 @@ impl SettingsStore {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn background_agent_settings_load_validate_and_survive_boolean_updates() {
+        let dir = TempDir::new().unwrap();
+        let store = make_store(&dir);
+        assert_eq!(store.get_string("bg_coordinator.model").as_deref(), Some("opus"));
+        assert_eq!(store.get_string("bg_coordinator.effort").as_deref(), Some("medium"));
+        std::fs::write(store.path(), "[bg_coordinator]\nmodel = 'sonnet'\neffort = 'low'\n").unwrap();
+        store.load().unwrap();
+        store.set("default_pr_draft_mode", true).unwrap();
+        store.load().unwrap();
+        assert_eq!(store.get_string("bg_coordinator.model").as_deref(), Some("sonnet"));
+        assert_eq!(store.get_string("bg_coordinator.effort").as_deref(), Some("low"));
+        std::fs::write(store.path(), "'bg_coordinator.effort' = 'unbounded'\n").unwrap();
+        assert!(store.load().is_err());
+        assert_eq!(store.get_string("bg_coordinator.effort").as_deref(), Some("low"));
+    }
 
     fn make_store(tmp: &TempDir) -> SettingsStore {
         SettingsStore::new(tmp.path().join("settings.toml"))

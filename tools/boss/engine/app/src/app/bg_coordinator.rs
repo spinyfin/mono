@@ -1,0 +1,146 @@
+use super::*;
+use boss_engine_runtime::bg_coordinator::{BgCoordinatorObserver, Supervisor, environment::Paths, lifecycle::Host};
+use boss_work_db::gatekeeper_guard::GatekeeperBinding;
+
+#[derive(Default)]
+pub(super) struct BackgroundSlot {
+    pub health_error: Option<String>,
+    pub supervisor: Option<(tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
+}
+
+struct Observer(std::sync::Weak<ServerState>);
+
+impl BgCoordinatorObserver for Observer {
+    fn trust_root(&self, pid: Option<libc::pid_t>) {
+        if let Some(state) = self.0.upgrade() {
+            state.set_bg_coordinator_pid(pid);
+        }
+    }
+    fn bind(&self, binding: Option<GatekeeperBinding>) {
+        if let Some(state) = self.0.upgrade() {
+            state.bind_gatekeeper_event(binding);
+        }
+    }
+    fn unbind(&self, event_id: &str) {
+        if let Some(state) = self.0.upgrade() {
+            let mut active = state
+                .bg_coordinator_event
+                .lock()
+                .expect("background event mutex poisoned");
+            if active.as_ref().is_some_and(|binding| binding.event_id == event_id) {
+                *active = None;
+            }
+        }
+    }
+    fn health(&self, failure: Option<String>) {
+        if let Some(state) = self.0.upgrade() {
+            let changed = {
+                let mut slot = state.bg_coordinator.lock().expect("background slot mutex poisoned");
+                let changed = slot.health_error != failure;
+                slot.health_error = failure;
+                changed
+            };
+            if changed {
+                tokio::spawn(async move {
+                    state.broadcast_engine_health().await;
+                });
+            }
+        }
+    }
+}
+
+impl ServerState {
+    pub(super) async fn start_bg_coordinator(self: &Arc<Self>, socket: &Path) -> anyhow::Result<()> {
+        self.work_db.set_bg_coordinator_available(false)?;
+        let isolation = isolation::IsolationPaths::derive(&socket.to_string_lossy());
+        let root = isolation
+            .state_root
+            .as_deref()
+            .or_else(|| self.work_db.path().parent())
+            .context("background coordinator requires a state directory")?;
+        let host = Host::builder()
+            .db(self.work_db.clone())
+            .tmux(self.resolve_tmux()?)
+            .paths(Paths::under(root))
+            .engine_socket(socket.to_path_buf())
+            .observer(Arc::new(Observer(Arc::downgrade(self))))
+            .model(
+                self.settings
+                    .get_string("bg_coordinator.model")
+                    .expect("registered model setting"),
+            )
+            .effort(
+                self.settings
+                    .get_string("bg_coordinator.effort")
+                    .expect("registered effort setting"),
+            )
+            .build();
+        if let Err(error) = host.register_survivor().await {
+            tracing::warn!(?error, "background session registration needs supervisor recovery");
+        }
+        let supervisor = boss_engine_runtime::bg_coordinator::spawn_bg_coordinator_supervisor(
+            Supervisor::builder()
+                .host(host)
+                .feature_flags(self.feature_flags.clone())
+                .publisher(self.publisher.clone())
+                .build(),
+        );
+        self.bg_coordinator
+            .lock()
+            .expect("background slot mutex poisoned")
+            .supervisor = Some(supervisor);
+        Ok(())
+    }
+
+    pub(super) async fn shutdown_bg_coordinator(&self) {
+        let supervisor = self
+            .bg_coordinator
+            .lock()
+            .expect("background slot mutex poisoned")
+            .supervisor
+            .take();
+        if let Some((stop, task)) = supervisor {
+            let _ = stop.send(true);
+            let _ = task.await;
+        }
+    }
+
+    pub(super) fn bg_coordinator_health_issue(&self) -> Option<boss_protocol::EngineHealthIssue> {
+        let slot = self.bg_coordinator.lock().expect("background slot mutex poisoned");
+        slot.health_error.as_ref().map(|error| boss_protocol::EngineHealthIssue {
+            kind: "bg_coordinator_unhealthy".into(), severity: "warning".into(),
+            title: "Background coordinator unavailable".into(),
+            body: format!("Worker questions pass directly to you while recovery is unavailable. After five failed attempts, restart Boss or disable and re-enable the background coordinator to retry. {error}"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn background_registration_and_health_do_not_attach_interactive_chat() {
+        let (state, _dir) = crate::app::tests::test_server_state();
+        let interactive = state.current_boss_pid();
+        let observer = Observer(Arc::downgrade(&state));
+        observer.trust_root(Some(std::process::id() as i32));
+        observer.bind(Some(GatekeeperBinding {
+            event_id: "event".into(),
+            spawn_token: "background".into(),
+        }));
+        observer.unbind("another-event");
+        assert!(state.bg_coordinator_event.lock().unwrap().is_some());
+        observer.unbind("event");
+        assert!(state.bg_coordinator_event.lock().unwrap().is_none());
+        observer.health(Some("adapter unavailable".into()));
+        assert_eq!(
+            state.bg_coordinator_health_issue().unwrap().kind,
+            "bg_coordinator_unhealthy"
+        );
+        assert!(state.live_coordinator_chat_service().is_none());
+        assert_eq!(state.current_boss_pid(), interactive);
+        observer.health(None);
+        assert!(state.bg_coordinator_health_issue().is_none());
+    }
+}

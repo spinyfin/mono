@@ -40,14 +40,17 @@ impl MockHost {
         let socket_path = dir.join("host.sock");
         let listener = UnixListener::bind(&socket_path).unwrap();
         let shared = Arc::new(Shared {
-            journal: Arc::new(Mutex::new(initial_records)),
-            wire_path,
+            log: WireLog {
+                journal: Arc::new(Mutex::new(initial_records)),
+                wire_path,
+            },
             prompts: Prompts {
                 auto_reply: AtomicBool::new(auto_reply),
                 ..Prompts::default()
             },
             reads: ReadGate::default(),
             echo: EchoGate::default(),
+            reject_effort: AtomicBool::new(false),
         });
         let serving = shared.clone();
         let handle = tokio::spawn(async move {
@@ -146,7 +149,28 @@ impl MockHost {
     /// only pushed to live connections made by the host's own handlers; a
     /// client sees this record on its next replay.
     pub fn append_wire(&self, dir: Direction, line: String) -> WireRecord {
-        append_wire(&self.shared.journal, &self.shared.wire_path, dir, line)
+        append_wire(&self.shared.log.journal, &self.shared.log.wire_path, dir, line)
+    }
+
+    /// Appends a `FromAgent` record and pushes it to the current live client,
+    /// mirroring a live adapter notification (such as `usage_update`).
+    pub fn emit_from_agent(&self, payload: Value) -> WireRecord {
+        let rec = append_wire(
+            &self.shared.log.journal,
+            &self.shared.log.wire_path,
+            Direction::FromAgent,
+            payload.to_string(),
+        );
+        if let Some(out) = self.shared.echo.out.lock().unwrap().as_ref() {
+            let _ = out.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
+        }
+        rec
+    }
+
+    /// Configures whether `session/set_config_option` with `configId: "effort"`
+    /// returns JSON-RPC `-32602` (invalid params / unknown option).
+    pub fn set_reject_effort(&self, reject: bool) {
+        self.shared.reject_effort.store(reject, Ordering::SeqCst);
     }
 }
 
@@ -156,12 +180,17 @@ impl Drop for MockHost {
     }
 }
 
-struct Shared {
+struct WireLog {
     journal: Journal,
     wire_path: PathBuf,
+}
+
+struct Shared {
+    log: WireLog,
     prompts: Prompts,
     reads: ReadGate,
     echo: EchoGate,
+    reject_effort: AtomicBool,
 }
 
 /// Prompts the host has received and how it answers them.
@@ -185,7 +214,7 @@ struct ReadGate {
 struct EchoGate {
     hold: AtomicBool,
     held: Mutex<Vec<String>>,
-    out: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    out: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
 }
 
 async fn serve(stream: tokio::net::UnixStream, shared: &Shared) {
@@ -211,6 +240,7 @@ async fn serve(stream: tokio::net::UnixStream, shared: &Shared) {
 
     *shared.echo.out.lock().unwrap() = Some(out_tx.clone());
     let existing: Vec<WireRecord> = shared
+        .log
         .journal
         .lock()
         .unwrap()
@@ -256,7 +286,12 @@ async fn serve(stream: tokio::net::UnixStream, shared: &Shared) {
         if trimmed.is_empty() {
             continue;
         }
-        let rec = append_wire(&shared.journal, &shared.wire_path, Direction::ToAgent, trimmed.clone());
+        let rec = append_wire(
+            &shared.log.journal,
+            &shared.log.wire_path,
+            Direction::ToAgent,
+            trimmed.clone(),
+        );
         let frame = format!("{}\n", serde_json::to_string(&rec).unwrap());
         let parsed = serde_json::from_str::<Value>(&trimmed);
         let is_prompt = parsed
@@ -273,8 +308,8 @@ async fn serve(stream: tokio::net::UnixStream, shared: &Shared) {
         let req_id = parsed["id"].as_i64().unwrap_or(0);
         let reply = |response: Value| {
             let rec = append_wire(
-                &shared.journal,
-                &shared.wire_path,
+                &shared.log.journal,
+                &shared.log.wire_path,
                 Direction::FromAgent,
                 response.to_string(),
             );
@@ -301,6 +336,16 @@ async fn serve(stream: tokio::net::UnixStream, shared: &Shared) {
                     "modes": { "availableModes": [{ "id": "auto" }] }
                 }
             })),
+            Some("session/set_config_option")
+                if parsed["params"]["configId"].as_str() == Some("effort")
+                    && shared.reject_effort.load(Ordering::SeqCst) =>
+            {
+                reply(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32602, "message": "Unknown config option: effort" }
+                }));
+            }
             Some("session/set_config_option" | "session/set_mode") => {
                 reply(json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }));
             }
@@ -316,13 +361,18 @@ async fn serve(stream: tokio::net::UnixStream, shared: &Shared) {
                 } else {
                     let (tx, rx) = oneshot::channel::<Value>();
                     shared.prompts.pending_replies.lock().unwrap().insert(req_id, tx);
-                    let out_tx = out_tx.clone();
-                    let journal = shared.journal.clone();
-                    let wire_path = shared.wire_path.clone();
+                    // A held adapter turn survives engine connection takeover.
+                    // Deliver its response to the current connection, as the
+                    // real host does, rather than the disconnected requester.
+                    let current_out = shared.echo.out.clone();
+                    let journal = shared.log.journal.clone();
+                    let wire_path = shared.log.wire_path.clone();
                     tokio::spawn(async move {
                         if let Ok(response) = rx.await {
                             let rec = append_wire(&journal, &wire_path, Direction::FromAgent, response.to_string());
-                            let _ = out_tx.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
+                            if let Some(out) = current_out.lock().unwrap().as_ref() {
+                                let _ = out.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
+                            }
                         }
                     });
                 }

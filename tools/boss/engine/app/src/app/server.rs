@@ -1911,16 +1911,23 @@ async fn serve_scoped(
             .build(),
     );
 
-    let gatekeeper_timeout_sweep = boss_engine_runtime::gatekeeper_timeout_sweep::GatekeeperTimeoutSweep::builder()
-        .work_db(server_state.work_db.clone())
-        .feature_flags(server_state.feature_flags.clone())
-        .publisher(server_state.publisher.clone())
-        .build();
-    let _reconciliation = gatekeeper_timeout_sweep
-        .run_startup_reconciliation(boss_engine_utils::epoch_time::now_epoch_secs())
-        .await;
-    let _gatekeeper_timeout_handle =
-        boss_engine_runtime::gatekeeper_timeout_sweep::spawn_loop(gatekeeper_timeout_sweep);
+    if let Err(error) = server_state.start_bg_coordinator(&socket_path).await {
+        tracing::error!(?error, "background coordinator supervisor could not start");
+        server_state
+            .bg_coordinator
+            .lock()
+            .expect("background slot mutex poisoned")
+            .health_error = Some(format!("{error:#}"));
+        let sweep = boss_engine_runtime::gatekeeper_timeout_sweep::GatekeeperTimeoutSweep::builder()
+            .work_db(server_state.work_db.clone())
+            .feature_flags(server_state.feature_flags.clone())
+            .publisher(server_state.publisher.clone())
+            .build();
+        sweep
+            .run_startup_reconciliation(boss_engine_utils::epoch_time::now_epoch_secs())
+            .await;
+        boss_engine_runtime::gatekeeper_timeout_sweep::spawn_loop(sweep);
+    }
 
     let _stale_worker_sweep_handle = boss_engine_runtime::stale_worker_sweep::spawn_loop(
         boss_engine_runtime::stale_worker_sweep::StaleWorkerSweepDeps {
@@ -2764,6 +2771,7 @@ async fn serve_scoped(
                 tracing::info!(signal, "shutdown signal received; preserving workers");
                 boss_engine_runtime::audit::record_shutdown(format!("signal:{signal}"));
                 boss_task_scope::shutdown().await;
+                server_state.shutdown_bg_coordinator().await;
                 server_state.shutdown_coordinator_chat().await;
                 boss_engine_runtime::ladder_lease_registry::release_all_on_shutdown(server_state.cube_client.as_ref()).await;
                 server_state
@@ -2786,6 +2794,7 @@ async fn serve_scoped(
                 tracing::info!("shutdown rpc accepted; preserving workers");
                 boss_engine_runtime::audit::record_shutdown("rpc");
                 boss_task_scope::shutdown().await;
+                server_state.shutdown_bg_coordinator().await;
                 server_state.shutdown_coordinator_chat().await;
                 boss_engine_runtime::ladder_lease_registry::release_all_on_shutdown(server_state.cube_client.as_ref()).await;
                 server_state

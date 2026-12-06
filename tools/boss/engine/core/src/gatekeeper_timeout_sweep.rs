@@ -57,8 +57,8 @@ impl crate::sweep_loop::SweepOutcome for SweepOutcome {
     }
 }
 
-pub fn spawn_loop(sweep: GatekeeperTimeoutSweep) -> tokio::task::JoinHandle<()> {
-    let sweep = Arc::new(sweep);
+pub fn spawn_loop(sweep: impl Into<Arc<GatekeeperTimeoutSweep>>) -> tokio::task::JoinHandle<()> {
+    let sweep = sweep.into();
     crate::sweep_loop::spawn_sweep_loop(Duration::from_secs(GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS), move || {
         let sweep = sweep.clone();
         async move {
@@ -143,7 +143,7 @@ impl GatekeeperTimeoutSweep {
         self.feature_flags.is_enabled("background_coordinator") && (self.is_available)()
     }
 
-    async fn notify_promoted(&self, promoted: &[GatekeeperPromotionSummary]) {
+    pub async fn notify_promoted(&self, promoted: &[GatekeeperPromotionSummary]) {
         for summary in promoted {
             if let (Some(publisher), Some((attention, group))) = (&self.publisher, &summary.question_attention) {
                 publisher

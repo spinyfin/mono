@@ -174,6 +174,8 @@ pub trait ChatReplacementObserver: Send + Sync {
 /// on the chat backend.
 #[derive(Clone, bon::Builder)]
 pub struct ChatLaunchContext {
+    /// A separate session identity must not use the interactive credential.
+    pub redactor_override: Option<CredentialRedactor>,
     /// Explicit adapter command line (`program` + `args`) from config, or
     /// `None` to resolve the bundled `claude-agent-acp`.
     pub adapter_cmd: Option<Vec<String>>,
@@ -807,7 +809,9 @@ pub fn build_session_new_request(
             "_meta": {
                 "claudeCode": {
                     "options": {
-                        "settingSources": ["user", "project", "local"],
+                        "settingSources": if settings_value.get("crossSessionInbound").and_then(Value::as_str) == Some("refuse") {
+                            vec!["project", "local"]
+                        } else { vec!["user", "project", "local"] },
                         "allowDangerouslySkipPermissions": false,
                         "settings": settings_value,
                     }
@@ -913,10 +917,54 @@ pub async fn initialize_acp_session(
         .await
         .with_context(|| format!("ACP session/set_config_option(model={model})"))?;
 
-    let mode_req = build_set_mode_request(4, &session_info.session_id, "auto");
+    // Unattended calls are allowed by their restrictive hook. Anything that
+    // still needs permission must reach the engine's immediate denial.
+    let mode = if new_req
+        .pointer("/params/_meta/claudeCode/options/settings/crossSessionInbound")
+        .and_then(Value::as_str)
+        == Some("refuse")
+    {
+        "default"
+    } else {
+        "auto"
+    };
+    let mode_req = build_set_mode_request(4, &session_info.session_id, mode);
     send_setup_rpc(&mut connection, 4, &mode_req, deadline, &mut unauthenticated)
         .await
-        .context("ACP session/set_mode(auto)")?;
+        .with_context(|| format!("ACP session/set_mode({mode})"))?;
+
+    if let Some(effort) = new_req
+        .pointer("/params/_meta/claudeCode/options/settings/effortLevel")
+        .and_then(Value::as_str)
+    {
+        let advertised = new_res.get("configOptions").and_then(Value::as_array).map(|opts| {
+            opts.iter()
+                .any(|opt| opt.get("id").and_then(Value::as_str) == Some("effort"))
+        });
+        if advertised == Some(false) {
+            tracing::warn!(
+                effort,
+                "ACP session/new did not advertise config option `effort`; skipping session/set_config_option"
+            );
+        } else {
+            let mut effort_req = build_set_model_request(5, &session_info.session_id, effort);
+            effort_req["params"]["configId"] = json!("effort");
+            if let Err(error) = send_setup_rpc(&mut connection, 5, &effort_req, deadline, &mut unauthenticated).await {
+                if error
+                    .downcast_ref::<SetupRpcError>()
+                    .is_some_and(|rpc| matches!(rpc.code, Some(-32601) | Some(-32602)))
+                {
+                    tracing::warn!(
+                        effort,
+                        ?error,
+                        "ACP adapter rejected config option `effort`; continuing with settings effortLevel"
+                    );
+                } else {
+                    return Err(error).context("ACP session/set_config_option(effort)");
+                }
+            }
+        }
+    }
 
     if unauthenticated {
         return Err(anyhow::Error::new(LoginRequired(
@@ -995,6 +1043,20 @@ async fn send_setup_rpc(
             let Ok(value) = serde_json::from_str::<Value>(&record.line) else {
                 continue;
             };
+            // Setup has no permission UI. Deny callbacks here too, before the
+            // long-lived service takes over the connection.
+            if value.get("method").and_then(Value::as_str) == Some("session/request_permission") {
+                if let Some(id) = value.get("id") {
+                    connection
+                        .write_line(
+                            &json!({"jsonrpc": "2.0", "id": id,
+                        "result": {"outcome": {"outcome": "cancelled"}}})
+                            .to_string(),
+                        )
+                        .await?;
+                }
+                continue;
+            }
             if value.get("method").and_then(Value::as_str) == Some("auth/status_update")
                 && value.pointer("/params/state").and_then(Value::as_str) == Some("unauthenticated")
             {
@@ -1033,6 +1095,23 @@ pub fn failure_auth_state(error: &anyhow::Error) -> CoordinatorChatAuthState {
     }
 }
 
+#[derive(Debug)]
+struct SetupRpcError {
+    code: Option<i64>,
+    message: String,
+}
+
+impl std::fmt::Display for SetupRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.code {
+            Some(code) => write!(f, "JSON-RPC error {code}: {}", self.message),
+            None => write!(f, "JSON-RPC error: {}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for SetupRpcError {}
+
 fn format_rpc_error(error: &Value) -> anyhow::Error {
     let code = error.get("code").and_then(Value::as_i64);
     let message = error
@@ -1042,10 +1121,10 @@ fn format_rpc_error(error: &Value) -> anyhow::Error {
     if boss_engine_coordinator_chat::is_login_required_error(code, message) {
         return anyhow::Error::new(LoginRequired(message.to_owned()));
     }
-    match code {
-        Some(code) => anyhow!("JSON-RPC error {code}: {message}"),
-        None => anyhow!("JSON-RPC error: {message}"),
-    }
+    anyhow::Error::new(SetupRpcError {
+        code,
+        message: message.to_owned(),
+    })
 }
 
 /// Start [`ChatService`] for a generation and wait until it catches up and
@@ -1211,7 +1290,10 @@ pub async fn adopt_chat_session(
     let peer_pid = super::pane_pid(tmux, record)
         .await
         .context("reading pane PID for chat coordinator adoption")?;
-    let redactor = redactor_for_work_db(work_db)?;
+    let redactor = match chat_ctx.and_then(|ctx| ctx.redactor_override.clone()) {
+        Some(redactor) => redactor,
+        None => redactor_for_work_db(work_db)?,
+    };
     let mut tuning = chat_ctx.map(|ctx| ctx.service_tuning.clone()).unwrap_or_default();
     if tuning.stale_prompt_filter.is_none() {
         let is_auth_pending = chat_ctx.and_then(|ctx| ctx.is_authorization_pending.clone());

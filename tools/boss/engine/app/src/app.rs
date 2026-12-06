@@ -77,6 +77,7 @@ pub(crate) mod attachments;
 mod attentions;
 mod automations;
 mod background_confinement;
+mod bg_coordinator;
 mod blocking_dialog;
 mod board_progress;
 mod broadcasts;
@@ -1065,6 +1066,8 @@ struct ServerState {
     /// The single turn selected by the engine, never by RPC input.
     #[builder(default)]
     bg_coordinator_event: StdMutex<Option<boss_work_db::gatekeeper_guard::GatekeeperBinding>>,
+    #[builder(default)]
+    bg_coordinator: StdMutex<bg_coordinator::BackgroundSlot>,
     /// Run ids whose terminal-execution contradiction is currently being
     /// resolved (see
     /// [`crate::app::worker_events::converge_terminal_execution_contradiction`]).

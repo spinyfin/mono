@@ -656,7 +656,7 @@ impl CoordinatorRestartFailures {
         RestartChurnDecision { delay, notify }
     }
 
-    fn churn_backoff(count: u32) -> Duration {
+    pub(crate) fn churn_backoff(count: u32) -> Duration {
         let secs = 2u64.saturating_pow(count.min(6));
         Duration::from_secs(secs).min(Self::BACKOFF_CAP)
     }
