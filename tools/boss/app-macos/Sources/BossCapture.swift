@@ -22,6 +22,17 @@ struct BossCaptureArgs: Equatable, Sendable {
     /// Markdown file for `--capture-reveal-state=revision-brief`. Quiet
     /// capture reads this path instead of compiling a sample into the app.
     var captureBriefMarkdown: String?
+    /// `light` or `dark`. Applied to `NSApp` and the captured window so
+    /// chrome screenshots can pin appearance independently of the host.
+    var captureAppearance: String?
+    /// Optional `widthxheight` content size applied before the grab so
+    /// trailing toolbar items stay out of the overflow chevron.
+    var captureSize: CGSize?
+    /// Validation errors for present-but-invalid capture flags (e.g. a typo in
+    /// `--capture-appearance` or malformed `--capture-size`). Checked at
+    /// capture startup so invalid flags fail loudly instead of silently
+    /// falling back to the host appearance or default window size.
+    var parseErrors: [String] = []
 
     static let defaultCaptureAfter: TimeInterval = 0.6
 
@@ -31,6 +42,9 @@ struct BossCaptureArgs: Equatable, Sendable {
         var captureTo: String?
         var captureAfter = defaultCaptureAfter
         var captureBriefMarkdown: String?
+        var captureAppearance: String?
+        var captureSize: CGSize?
+        var parseErrors: [String] = []
         var i = 1 // skip argv[0]
         while i < arguments.count {
             let arg = arguments[i]
@@ -68,16 +82,110 @@ struct BossCaptureArgs: Equatable, Sendable {
                 i += 1
                 continue
             }
+            if arg == "--capture-appearance" {
+                if i + 1 < arguments.count {
+                    let raw = arguments[i + 1]
+                    if let normalized = normalizedAppearance(raw) {
+                        captureAppearance = normalized
+                    } else {
+                        parseErrors.append("invalid --capture-appearance '\(raw)': expected 'light' or 'dark'")
+                    }
+                    i += 2
+                } else {
+                    parseErrors.append("missing value for --capture-appearance: expected 'light' or 'dark'")
+                    i += 1
+                }
+                continue
+            }
+            if arg.hasPrefix("--capture-appearance=") {
+                let raw = String(arg.dropFirst("--capture-appearance=".count))
+                if let normalized = normalizedAppearance(raw) {
+                    captureAppearance = normalized
+                } else {
+                    parseErrors.append("invalid --capture-appearance '\(raw)': expected 'light' or 'dark'")
+                }
+                i += 1
+                continue
+            }
+            if arg == "--capture-size" {
+                if i + 1 < arguments.count {
+                    let raw = arguments[i + 1]
+                    if let parsed = parseSize(raw) {
+                        captureSize = parsed
+                    } else {
+                        parseErrors.append(
+                            "invalid --capture-size '\(raw)': expected WxH with finite width and height > 1 (e.g. 1600x720)"
+                        )
+                    }
+                    i += 2
+                } else {
+                    parseErrors.append("missing value for --capture-size: expected WxH (e.g. 1600x720)")
+                    i += 1
+                }
+                continue
+            }
+            if arg.hasPrefix("--capture-size=") {
+                let raw = String(arg.dropFirst("--capture-size=".count))
+                if let parsed = parseSize(raw) {
+                    captureSize = parsed
+                } else {
+                    parseErrors.append(
+                        "invalid --capture-size '\(raw)': expected WxH with finite width and height > 1 (e.g. 1600x720)"
+                    )
+                }
+                i += 1
+                continue
+            }
             i += 1
         }
         return BossCaptureArgs(
             captureTo: captureTo,
             captureAfter: captureAfter,
-            captureBriefMarkdown: captureBriefMarkdown
+            captureBriefMarkdown: captureBriefMarkdown,
+            captureAppearance: captureAppearance,
+            captureSize: captureSize,
+            parseErrors: parseErrors
         )
     }
 
     var isCaptureMode: Bool { captureTo != nil }
+
+    var nsAppearance: NSAppearance? {
+        switch captureAppearance {
+        case "dark": return NSAppearance(named: .darkAqua)
+        case "light": return NSAppearance(named: .aqua)
+        default: return nil
+        }
+    }
+
+    /// Pin `NSApp` appearance before SwiftUI's first layout when a capture
+    /// requests light or dark explicitly.
+    @MainActor
+    func applyAppearanceIfRequested() {
+        guard let nsAppearance else { return }
+        NSApp.appearance = nsAppearance
+    }
+
+    private static func normalizedAppearance(_ raw: String) -> String? {
+        switch raw.lowercased() {
+        case "dark": return "dark"
+        case "light": return "light"
+        default: return nil
+        }
+    }
+
+    private static func parseSize(_ raw: String) -> CGSize? {
+        let parts = raw.lowercased().split(separator: "x", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let width = Double(parts[0]),
+              let height = Double(parts[1]),
+              width.isFinite,
+              height.isFinite,
+              width > 1,
+              height > 1
+        else { return nil }
+        return CGSize(width: width, height: height)
+    }
 }
 
 /// In-process window capture via `cacheDisplay` — no ScreenCaptureKit,
@@ -95,6 +203,7 @@ enum BossWindowCapture {
         case blankImage(width: Int, height: Int, nonBlankFraction: Double)
         case writeFailed(path: String, underlying: String)
         case notIsolated
+        case invalidArguments([String])
 
         var description: String {
             switch self {
@@ -112,6 +221,8 @@ enum BossWindowCapture {
                 return "capture failed: could not write PNG to \(path): \(underlying)"
             case .notIsolated:
                 return "capture failed: --capture-to requires BOSS_SOCKET_PATH set to a non-production socket (not \(BossEnginePaths.defaultProductionSocket))"
+            case .invalidArguments(let errors):
+                return "capture failed: \(errors.joined(separator: "; "))"
             }
         }
     }
@@ -145,9 +256,22 @@ enum BossWindowCapture {
         guard BossEnginePaths.isIsolatedInstance else {
             throw CaptureError.notIsolated
         }
+        let args = BossCaptureArgs.shared
+        if !args.parseErrors.isEmpty {
+            throw CaptureError.invalidArguments(args.parseErrors)
+        }
         guard let window = pickWindow() else {
             throw CaptureError.noWindow
         }
+        args.applyAppearanceIfRequested()
+        if let appearance = args.nsAppearance {
+            window.appearance = appearance
+        }
+        if let size = args.captureSize {
+            window.setContentSize(size)
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.contentView?.superview?.layoutSubtreeIfNeeded()
         try captureWindow(window, to: path)
     }
 
@@ -345,6 +469,10 @@ enum BossWindowCapture {
             }
         }
         failAndExit(lastError)
+    }
+
+    static func failWithInvalidArguments(_ errors: [String]) -> Never {
+        failAndExit(CaptureError.invalidArguments(errors))
     }
 
     private static func failAndExit(_ error: Error) -> Never {

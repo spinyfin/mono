@@ -99,6 +99,11 @@ BOSS_SOCKET_PATH=/tmp/boss-shot-$ID.sock BOSS_ENGINE_AUTOSTART=0 \
   bazel run //tools/boss/app-macos:Boss -- --capture-to /tmp/shot.png --capture-after 3
 ```
 
+Optional `--capture-appearance=light|dark` pins `NSApp` appearance before
+the grab. Optional `--capture-size=WxH` sets the content size so trailing
+toolbar items (Paused pill, notification bell) stay out of the overflow
+chevron at the default 1060-wide capture window.
+
 **Launch-guard contract:** `bazel run` of an `app-macos` target is allowed
 only when both `BOSS_SOCKET_PATH` is non-production and
 `BOSS_ENGINE_AUTOSTART=0`. Direct `/Applications/Boss.app`, `open -a Boss`,

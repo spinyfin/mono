@@ -131,12 +131,9 @@ struct BackgroundWorkToolbarButton: View {
                 Button {
                     isPopoverPresented.toggle()
                 } label: {
+                    let badge = BackgroundWorkToolbarChrome.badgeText(count: count)
                     Image(systemName: "gearshape.2")
-                        .overlay(alignment: .topTrailing) {
-                            if let badge = BackgroundWorkToolbarChrome.badgeText(count: count) {
-                                ToolbarCountBadge(text: badge, fill: Color.accentColor)
-                            }
-                        }
+                        .toolbarCountBadge(badge, fill: Color.accentColor)
                 }
                 .help(BackgroundWorkToolbarChrome.accessibilityLabel(count: count))
                 .accessibilityLabel(BackgroundWorkToolbarChrome.accessibilityLabel(count: count))

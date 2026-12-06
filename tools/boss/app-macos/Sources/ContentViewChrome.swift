@@ -570,8 +570,9 @@ struct AutomationPauseToolbarButton: View {
                 Text(AutomationPauseControl.caption(isPaused: isPaused))
                     .font(.caption.weight(.semibold))
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .frame(minHeight: ToolbarControlMetrics.minControlHeight)
             .background(labelBackground)
             .foregroundStyle(isPaused ? Color.white : Color.secondary)
             .overlay(labelOverlay)
@@ -615,22 +616,79 @@ struct AutomationPauseToolbarButton: View {
 /// the singleton Attentions window. Mirrors the `.badge(openGroupCount)`
 /// pattern with an overlay (`.badge` only applies inside List/TabView).
 
+/// Shared geometry constants for custom primary-toolbar controls.
+enum ToolbarControlMetrics {
+    /// Minimum height for custom toolbar controls (the automation-pause pill
+    /// and badged toolbar icon buttons), matching the regular-size macOS
+    /// segmented control (`NSSegmentedControl` / `WorkViewModePicker`, 24pt)
+    /// so neighbouring toolbar groups share the same capsule height and
+    /// vertical centering.
+    static let minControlHeight: CGFloat = 24
+}
+
 /// Shared small numeric badge overlaid on a toolbar glyph. Caps its
 /// displayed text using `BackgroundWorkToolbarChrome.badgeCap` so the
 /// "99+" rule lives in one place across all toolbar badges.
 struct ToolbarCountBadge: View {
+    static let fontSize: CGFloat = 9
+    static let horizontalPadding: CGFloat = 4
+    static let verticalPadding: CGFloat = 1
+
+    /// Top and bottom inset reserved around a badged toolbar glyph so the
+    /// glyph stays vertically centered inside `ToolbarControlMetrics.minControlHeight`
+    /// while keeping the badge inside the button's layout bounds.
+    static let verticalReserve: CGFloat = 4
+    /// Trailing inset reserved for 1- and 2-character badges (e.g. `"3"`, `"!"`).
+    static let compactTrailingReserve: CGFloat = 16
+    /// Trailing inset reserved for 3+ character badges (e.g. `"99+"`) so the
+    /// wider capsule stays inside the button's bounds without covering the glyph.
+    static let wideTrailingReserve: CGFloat = 22
+
+    static func trailingReserve(for text: String?) -> CGFloat {
+        guard let text else { return 0 }
+        return text.count >= 3 ? wideTrailingReserve : compactTrailingReserve
+    }
+
     let text: String
     var fill: Color
 
     var body: some View {
         Text(text)
-            .font(.system(size: 9, weight: .bold))
+            .font(.system(size: Self.fontSize, weight: .bold))
             .foregroundStyle(.white)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 1)
+            .padding(.horizontal, Self.horizontalPadding)
+            .padding(.vertical, Self.verticalPadding)
             .background(Capsule().fill(fill))
-            .offset(x: 9, y: -7)
             .fixedSize()
+    }
+}
+
+/// Overlays a `ToolbarCountBadge` at `.topTrailing` while reserving top,
+/// bottom, and trailing layout space inside the button label whenever a badge
+/// is present. Enforces `ToolbarControlMetrics.minControlHeight` so every
+/// badged toolbar button matches neighbouring toolbar controls.
+private struct ToolbarCountBadgeOverlay: ViewModifier {
+    let text: String?
+    let fill: Color
+
+    func body(content: Content) -> some View {
+        let hasBadge = text != nil
+        content
+            .padding(.top, hasBadge ? ToolbarCountBadge.verticalReserve : 0)
+            .padding(.bottom, hasBadge ? ToolbarCountBadge.verticalReserve : 0)
+            .padding(.trailing, ToolbarCountBadge.trailingReserve(for: text))
+            .frame(minHeight: ToolbarControlMetrics.minControlHeight)
+            .overlay(alignment: .topTrailing) {
+                if let text {
+                    ToolbarCountBadge(text: text, fill: fill)
+                }
+            }
+    }
+}
+
+extension View {
+    func toolbarCountBadge(_ text: String?, fill: Color) -> some View {
+        modifier(ToolbarCountBadgeOverlay(text: text, fill: fill))
     }
 }
 
@@ -641,15 +699,12 @@ struct NotificationsToolbarButton: View {
     private var count: Int { model.openAttentionGroupCount }
 
     var body: some View {
+        let badge = BackgroundWorkToolbarChrome.badgeText(count: count)
         Button {
             openWindow(id: "attentions")
         } label: {
             Image(systemName: count > 0 ? "bell.badge" : "bell")
-                .overlay(alignment: .topTrailing) {
-                    if let badge = BackgroundWorkToolbarChrome.badgeText(count: count) {
-                        ToolbarCountBadge(text: badge, fill: Color.red)
-                    }
-                }
+                .toolbarCountBadge(badge, fill: Color.red)
         }
         .help(count > 0
               ? "\(count) notification\(count == 1 ? "" : "s") need your attention"
