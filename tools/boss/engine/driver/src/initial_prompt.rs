@@ -1084,3 +1084,7 @@ assert proc.returncode == 0, (proc.returncode, captured)
         assert!(!is_brief_not_delivered(Some(1), None, None));
     }
 }
+
+#[cfg(test)]
+#[path = "initial_prompt_relay_tests.rs"]
+mod relay_tests;

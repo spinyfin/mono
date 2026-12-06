@@ -24,6 +24,7 @@ async fn native_terminal_delivers_prompt_without_submitting_or_erasing_draft() -
 }
 
 pub(super) async fn terminal_handoff(real_model: bool) -> Result<()> {
+    use boss_engine::driver::AgentDriver;
     use std::os::unix::fs::PermissionsExt;
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let root = tempfile::tempdir()?;
@@ -160,19 +161,60 @@ pub(super) async fn terminal_handoff(real_model: bool) -> Result<()> {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    // Session JSON `idle` means the model turn ended, not that the TUI
+    // composer can take keys. Claude's pane monitor waits for consecutive
+    // idle captures for the same reason: a half-painted frame after the
+    // reply still shows an empty composer, and send-keys into it is delayed
+    // while the terminal relay drains that redraw.
+    let spec = boss_engine::driver::ClaudeDriver
+        .pane_monitor_spec()
+        .context("Claude declares pane markers")?;
+    let composer = spec
+        .prompt_prefixes
+        .first()
+        .context("Claude declares a composer prompt")?;
+    let busy = spec
+        .busy_markers
+        .first()
+        .map(String::as_str)
+        .unwrap_or("esc to interrupt");
+    let idle_needed = spec.idle_debounce_polls.max(1);
+    let composer_started = Instant::now();
+    let mut idle_captures = 0u8;
+    loop {
+        let pane = tmux(&program, &socket, &["capture-pane", "-p", "-t", "fixture"]).await?;
+        if pane.contains(composer.as_str()) && !pane.contains(busy) {
+            idle_captures = idle_captures.saturating_add(1);
+            if idle_captures >= idle_needed {
+                break;
+            }
+        } else {
+            idle_captures = 0;
+        }
+        anyhow::ensure!(
+            composer_started.elapsed() < boss_engine::driver::initial_prompt::STAGE_TIMEOUT,
+            "idle composer was not ready for draft input: {pane}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let draft = "UNSENT DRAFT: preserve this text and do not submit it";
-    tmux(&program, &socket, &["send-keys", "-t", "fixture", "-l", draft]).await?;
+    tmux(&program, &socket, &["send-keys", "-t", "fixture", "-l", "--", draft]).await?;
+    let draft_started = Instant::now();
     loop {
         let before = tmux(&program, &socket, &["capture-pane", "-p", "-t", "fixture"]).await?;
         if before.contains(draft) {
             break;
         }
         anyhow::ensure!(
-            started.elapsed() < Duration::from_secs(30),
+            draft_started.elapsed() < boss_engine::driver::initial_prompt::STAGE_TIMEOUT,
             "draft was not present before injection: {before}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    eprintln!(
+        "native terminal draft visible in {}ms after send-keys",
+        draft_started.elapsed().as_millis()
+    );
     let transcript = fixture_transcript(&config, &registration)?;
     let delivery_started = Instant::now();
     let turn = tokio::time::timeout(
