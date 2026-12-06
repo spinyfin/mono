@@ -1,0 +1,274 @@
+diff --git a/Sources/Textual/Internal/TextFragment/TextFragment.swift b/Sources/Textual/Internal/TextFragment/TextFragment.swift
+--- a/Sources/Textual/Internal/TextFragment/TextFragment.swift
++++ b/Sources/Textual/Internal/TextFragment/TextFragment.swift
+@@ -38,9 +38,13 @@
+   var body: some View {
+     text
+       .customAttribute(TextFragmentAttribute())
+-      .onGeometryChange(for: CGSize?.self, of: \.textContainerSize) { size in
+-        guard let size, let textBuilder else { return }
+-        textBuilder.sizeChanged(size, environment: textEnvironment)
++      .onGeometryChange(for: CGFloat?.self) { geometry in
++        // Plain text has no attachment sizes to resolve. Its changing height
++        // must not become an input to its own text construction.
++        content.attachments().isEmpty ? nil : geometry.bounds(of: .textContainer)?.width
++      } action: { width in
++        guard let width, let textBuilder else { return }
++        textBuilder.sizeChanged(.init(width: width, height: nil), environment: textEnvironment)
+       }
+       .onChange(of: content, initial: true) { _, newValue in
+         self.textBuilder = TextBuilder(newValue, environment: textEnvironment)
+@@ -70,8 +74,3 @@
+   }
+ }
+ 
+-extension GeometryProxy {
+-  fileprivate var textContainerSize: CGSize? {
+-    bounds(of: .textContainer)?.size
+-  }
+-}
+diff --git a/Sources/Textual/Internal/TextFragment/TextBuilder.swift b/Sources/Textual/Internal/TextFragment/TextBuilder.swift
+--- a/Sources/Textual/Internal/TextFragment/TextBuilder.swift
++++ b/Sources/Textual/Internal/TextFragment/TextBuilder.swift
+@@ -21,6 +21,7 @@
+     var text: Text
+ 
+     @ObservationIgnored private let content: Content
++    @ObservationIgnored private var attachmentSizes: [AttachmentKey: CGSize]
+     @ObservationIgnored private let cache: NSCache<KeyBox<[AttachmentKey: CGSize]>, Box<Text>>
+ 
+     init(_ content: Content, environment: TextEnvironmentValues) {
+@@ -32,14 +33,20 @@
+         in: environment
+       )
+       self.content = content
++      self.attachmentSizes = attachmentSizes
+       self.cache = NSCache()
+       self.cache.countLimit = 10
+ 
+       self.cache.setObject(Box(self.text), forKey: KeyBox(attachmentSizes))
+     }
+ 
+-    func sizeChanged(_ size: CGSize, environment: TextEnvironmentValues) {
+-      let attachmentSizes = content.attachmentSizes(for: .init(size), in: environment)
++    func sizeChanged(_ proposal: ProposedViewSize, environment: TextEnvironmentValues) {
++      let attachmentSizes = content.attachmentSizes(for: proposal, in: environment)
++      // Prose and tables without attachments do not change Text when their
++      // container resizes. A cache hit alone must not publish a new Text value
++      // from inside the geometry action that measured that same Text.
++      guard attachmentSizes != self.attachmentSizes else { return }
++      self.attachmentSizes = attachmentSizes
+       let cacheKey = KeyBox(attachmentSizes)
+ 
+       if let text = cache.object(forKey: cacheKey) {
+diff --git a/Sources/Textual/StructuredText/Style/Overflow.swift b/Sources/Textual/StructuredText/Style/Overflow.swift
+--- a/Sources/Textual/StructuredText/Style/Overflow.swift
++++ b/Sources/Textual/StructuredText/Style/Overflow.swift
+@@ -37,7 +37,6 @@
+ public struct Overflow<Content: View>: View {
+   @Environment(\.overflowMode) private var mode
+   @State private var containerWidth: CGFloat?
+-  @State private var contentHeight: CGFloat?
+ 
+   private let content: (OverflowState) -> Content
+ 
+@@ -61,23 +60,21 @@
+ 
+     case .scroll:
+       ScrollView(.horizontal) {
+-        ZStack {
+-          // Update the scroll view height when the content height changes
+-          Color.clear
+-            .frame(minHeight: contentHeight)
+-          content(.scroll(containerWidth: containerWidth))
+-            .onGeometryChange(for: CGFloat.self, of: \.size.height) {
+-              contentHeight = $0
+-            }
+-            // Make text selection local in scrollable regions
+-            .modifier(TextSelectionInteraction())
+-            .transformPreference(Text.LayoutKey.self) { value in
+-              value = []
+-            }
++        content(.scroll(containerWidth: containerWidth))
++          // Make text selection local in scrollable regions
++          .modifier(TextSelectionInteraction())
++          .transformPreference(Text.LayoutKey.self) { value in
++            value = []
++          }
++      }
++      // Ask for the content's ideal height instead of feeding its measured
++      // height back into its own minimum height during layout.
++      .fixedSize(horizontal: false, vertical: true)
++      .onScrollGeometryChange(for: CGFloat.self, of: \.containerSize.width) { _, width in
++        guard width > 0, containerWidth != width else { return }
++        DispatchQueue.main.async {
++          if containerWidth != width { containerWidth = width }
+         }
+-      }
+-      .onScrollGeometryChange(for: CGFloat.self, of: \.containerSize.width) {
+-        containerWidth = $1
+       }
+       // Propagate gesture exclusion area
+       .background(
+diff --git a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionInteraction.swift b/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionInteraction.swift
+--- a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionInteraction.swift
++++ b/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionInteraction.swift
+@@ -24,11 +24,18 @@
+       if textSelection.allowsSelection {
+         content
+           .overlayTextLayoutCollection { layoutCollection in
+-            Color.clear
+-              .onChange(of: AnyTextLayoutCollection(layoutCollection), initial: true) {
+-                model.setCoordinator(coordinator)
+-                model.setLayoutCollection(layoutCollection)
+-              }
++            #if canImport(AppKit)
++              TextSelectionLayoutUpdate(
++                model: model, selectionCoordinator: coordinator,
++                layoutCollection: AnyTextLayoutCollection(layoutCollection)
++              )
++            #else
++              Color.clear
++                .onChange(of: AnyTextLayoutCollection(layoutCollection), initial: true) {
++                  model.setCoordinator(coordinator)
++                  model.setLayoutCollection(layoutCollection)
++                }
++            #endif
+           }
+           .modifier(PlatformTextSelectionInteraction(model: model))
+       } else {
+@@ -48,3 +55,51 @@
+     @Entry var textSelection: any TextSelectability.Type = DisabledTextSelectability.self
+   }
+ #endif
++
++#if TEXTUAL_ENABLE_TEXT_SELECTION && canImport(AppKit)
++  // Text.Layout can change repeatedly during one layout pass. Neither onChange
++  // nor task(id:) can observe those intermediate values without reentering
++  // SwiftUI's change action. A representable hands the latest layout to the
++  // model on the next main-queue turn, outside the view update.
++  private struct TextSelectionLayoutUpdate: NSViewRepresentable {
++    let model: TextSelectionModel
++    let selectionCoordinator: TextSelectionCoordinator?
++    let layoutCollection: AnyTextLayoutCollection
++
++    func makeCoordinator() -> Coordinator { Coordinator() }
++
++    func makeNSView(context: Context) -> NSView {
++      let view = NSView(frame: .zero)
++      view.isHidden = true
++      return view
++    }
++
++    func updateNSView(_ view: NSView, context: Context) {
++      context.coordinator.enqueue {
++        model.setCoordinator(selectionCoordinator)
++        model.setLayoutCollection(layoutCollection)
++      }
++    }
++
++    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
++      coordinator.pending = nil
++    }
++
++    @MainActor
++    final class Coordinator {
++      var pending: (@MainActor () -> Void)?
++
++      func enqueue(_ update: @escaping @MainActor () -> Void) {
++        let wasScheduled = pending != nil
++        pending = update
++        guard !wasScheduled else { return }
++        DispatchQueue.main.async { [weak self] in
++          guard let self else { return }
++          let update = self.pending
++          self.pending = nil
++          update?()
++        }
++      }
++    }
++  }
++#endif
+diff --git a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionModel.swift b/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionModel.swift
+--- a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionModel.swift
++++ b/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionModel.swift
+@@ -13,6 +13,8 @@
+ 
+   @Observable
+   final class TextSelectionModel {
++    private(set) var layoutRevision = 0
++
+     var selectedRange: TextRange? {
+       willSet {
+         selectionWillChange?()
+@@ -52,6 +54,7 @@
+ 
+       let oldLayoutCollection = self.layoutCollection
+       self.layoutCollection = layoutCollection
++      layoutRevision &+= 1
+ 
+       guard
+         let selectedRange,
+@@ -61,10 +64,12 @@
+       }
+ 
+       // Try to reconcile the selected text range
+-      self.selectedRange = layoutCollection.reconcileRange(
++      let reconciledRange = layoutCollection.reconcileRange(
+         selectedRange,
+         from: oldLayoutCollection
+       )
++      guard reconciledRange != selectedRange else { return }
++      self.selectedRange = reconciledRange
+     }
+ 
+     func setCoordinator(_ coordinator: TextSelectionCoordinator?) {
+diff --git a/Sources/Textual/Internal/TextInteraction/AppKit/AppKitTextSelectionView.swift b/Sources/Textual/Internal/TextInteraction/AppKit/AppKitTextSelectionView.swift
+--- a/Sources/Textual/Internal/TextInteraction/AppKit/AppKitTextSelectionView.swift
++++ b/Sources/Textual/Internal/TextInteraction/AppKit/AppKitTextSelectionView.swift
+@@ -11,7 +11,6 @@
+ 
+   struct AppKitTextSelectionView: View {
+     @Environment(TextSelectionModel.self) private var textSelectionModel: TextSelectionModel?
+-    @State private var selectionRects: [TextSelectionRect] = []
+ 
+     private let layout: Text.Layout
+     private let origin: CGPoint
+@@ -22,7 +21,8 @@
+     }
+ 
+     var body: some View {
+-      Group {
++      let selectionRects = resolvedSelectionRects
++      return Group {
+         if selectionRects.isEmpty {
+           Color.clear
+         } else {
+@@ -37,18 +37,18 @@
+           }
+         }
+       }
+-      .onChange(of: textSelectionModel?.selectedRange, initial: true, updateSelectionRects)
+-      .onChange(of: layout, initial: true, updateSelectionRects)
+     }
+ 
+-    private func updateSelectionRects() {
+-      if let textSelectionModel,
++    private var resolvedSelectionRects: [TextSelectionRect] {
++      guard let textSelectionModel,
+         let selectedRange = textSelectionModel.selectedRange
+-      {
+-        selectionRects = textSelectionModel.selectionRects(for: selectedRange, layout: layout)
+-      } else {
+-        selectionRects = []
+-      }
++      else { return [] }
++
++      // The character range can stay unchanged while its glyph rectangles
++      // move. Observe the committed layout as well as the range, and derive
++      // highlights directly instead of feeding geometry back through State.
++      _ = textSelectionModel.layoutRevision
++      return textSelectionModel.selectionRects(for: selectedRange, layout: layout)
+     }
+   }
+ #endif

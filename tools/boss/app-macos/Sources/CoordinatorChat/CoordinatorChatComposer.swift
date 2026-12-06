@@ -305,6 +305,7 @@ struct CoordinatorChatOutgoingRow: View {
                     .font(.callout)
                     .foregroundStyle(message.status.isFailed ? .secondary : .primary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             CoordinatorChatSentImageStrip(urls: message.attachments.map(\.fileURL))

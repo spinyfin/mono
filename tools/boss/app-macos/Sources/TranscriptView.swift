@@ -189,13 +189,14 @@ struct TranscriptView: View {
                     Color.clear.frame(height: 1).id("transcript-bottom")
                 }
             }
-            .textSelection(.enabled)
             // Detect whether the user is at the bottom so we know whether to
             // tail-follow. A 20 pt slack prevents spurious flips near the edge.
             .onScrollGeometryChange(for: Bool.self) { geo in
                 geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 20
             } action: { _, atBottom in
-                isFollowing = atBottom
+                if isFollowing != atBottom {
+                    isFollowing = atBottom
+                }
             }
             // When new segments arrive, auto-scroll only if already following.
             // initial: true fires once on appear so a live transcript opens at
@@ -291,6 +292,7 @@ struct SegmentRowView: View, @MainActor Equatable {
                 Text("Showing \(Self.formatBytes(truncated.shownBytes)) of \(Self.formatBytes(truncated.totalBytes))")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
             }
         }
     }
@@ -325,6 +327,7 @@ struct SegmentHeaderView: View {
                     .foregroundStyle(.tertiary)
             }
         }
+        .textSelection(.enabled)
     }
 
     private var roleColor: Color {

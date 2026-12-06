@@ -18,6 +18,7 @@ struct CoordinatorChatPanel: View {
     @ObservedObject var model: CoordinatorChatModel
 
     @State private var follow = CoordinatorChatFollowState()
+    @State private var scrollPosition = ScrollPosition(idType: String.self)
 
     private static let bottomAnchorID = "coordinator-chat-bottom"
 
@@ -67,111 +68,122 @@ struct CoordinatorChatPanel: View {
 
     private var conversationList: some View {
         let waitingAgentIds = Set(model.waitingAgents.map(\.sessionId))
-        // Read visual intent here, in the panel's observation scope, rather
-        // than depending on observation inside ScrollViewReader's closure.
-        let shouldFollowLayout = follow.shouldFollowLayout
         let isFollowing = follow.isFollowing
-        return ScrollViewReader { proxy in
-            ZStack(alignment: .bottomTrailing) {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(model.transcriptItems) { item in
-                            CoordinatorChatItemRow(
-                                item: item,
-                                agentItems: model.agentDescendants(of: item),
-                                peerAgent: model.peerAgent(for: item),
-                                coordinatorIsWaiting: item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false,
-                                generation: model.generation,
-                                permissionAnswer: permissionAnswer(for: item),
-                                canAnswerPermission: canAnswerPermission(for: item),
-                                onAnswerPermission: { requestId, optionId in
-                                    model.answerPermission(requestId: requestId, optionId: optionId)
-                                }
-                            )
+        return ZStack(alignment: .bottomTrailing) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(model.transcriptItems) { item in
+                        CoordinatorChatItemRow(
+                            item: item,
+                            agentItems: model.agentDescendants(of: item),
+                            peerAgent: model.peerAgent(for: item),
+                            coordinatorIsWaiting: item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false,
+                            generation: model.generation,
+                            permissionAnswer: permissionAnswer(for: item),
+                            canAnswerPermission: canAnswerPermission(for: item),
+                            onAnswerPermission: { requestId, optionId in
+                                model.answerPermission(requestId: requestId, optionId: optionId)
+                            }
+                        )
+                        .equatable()
+                        .id(item.id)
+                    }
+
+                    if let streaming = model.streamingDisplay {
+                        CoordinatorChatStreamingRow(display: streaming)
                             .equatable()
-                            .id(item.id)
-                        }
-
-                        if let streaming = model.streamingDisplay {
-                            CoordinatorChatStreamingRow(display: streaming)
-                                .equatable()
-                                .id("streaming-\(streaming.itemId)")
-                        }
-
-                        ForEach(model.outgoing) { message in
-                            CoordinatorChatOutgoingRow(
-                                message: message,
-                                queuedLabel: model.queuedMessageLabel,
-                                onRetry: { model.retrySend(clientMessageId: message.clientMessageId) },
-                                onEdit: { model.editFailedSend(clientMessageId: message.clientMessageId) },
-                                onDismiss: { model.dismissFailedSend(clientMessageId: message.clientMessageId) }
-                            )
-                            .id("outgoing-\(message.clientMessageId)")
-                        }
-
-                        if let failureReason = model.failureReason {
-                            failureStateCard(reason: failureReason)
-                                .id("coordinator-chat-failure")
-                        }
-
-                        Color.clear
-                            .frame(height: 1)
+                            .id("streaming-\(streaming.itemId)")
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    // Target the measured stack edge, not a lazy child whose
-                    // cached position can lag behind newly measured rows.
-                    .id(Self.bottomAnchorID)
+
+                    ForEach(model.outgoing) { message in
+                        CoordinatorChatOutgoingRow(
+                            message: message,
+                            queuedLabel: model.queuedMessageLabel,
+                            onRetry: { model.retrySend(clientMessageId: message.clientMessageId) },
+                            onEdit: { model.editFailedSend(clientMessageId: message.clientMessageId) },
+                            onDismiss: { model.dismissFailedSend(clientMessageId: message.clientMessageId) }
+                        )
+                        .id("outgoing-\(message.clientMessageId)")
+                    }
+
+                    if let failureReason = model.failureReason {
+                        failureStateCard(reason: failureReason)
+                            .id("coordinator-chat-failure")
+                    }
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.bottomAnchorID)
                 }
-                .textSelection(.enabled)
-                .defaultScrollAnchor(.bottom, for: .initialOffset)
-                .defaultScrollAnchor(shouldFollowLayout ? .bottom : nil, for: .sizeChanges)
-                .onScrollGeometryChange(for: CoordinatorChatScrollGeometry.self) {
-                    CoordinatorChatScrollGeometry($0)
-                } action: { previous, geometry in
-                    follow.geometryChanged(geometry)
-                    // Lazy rows and the cleared composer can finish measuring
-                    // after a send's scrollTo. Follow their actual layout too.
-                    if follow.shouldFollowLayout, !geometry.isAtBottom,
-                       previous.contentSize != geometry.contentSize || previous.containerSize != geometry.containerSize {
-                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                .scrollTargetLayout()
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            // Markdown blocks own rich selection via `.textual.textSelection(.enabled)`
+            // and plain-text rows opt in on their leaf `Text` views; applying a second
+            // SwiftUI `.textSelection(.enabled)` on the outer ScrollView nests two
+            // selection containers over every markdown block.
+            .scrollPosition($scrollPosition, anchor: .bottom)
+            // Geometry tracks user intent only. The bound bottom target
+            // stays visible through layout changes without scrolling
+            // again from a geometry callback.
+            .onScrollGeometryChange(for: CoordinatorChatScrollGeometry?.self) {
+                follow.isUserScrolling ? CoordinatorChatScrollGeometry($0) : nil
+            } action: { _, geometry in
+                guard let geometry else { return }
+                follow.geometryChanged(geometry)
+            }
+            .onScrollPhaseChange { _, phase, context in
+                renderProbe?.noteScrollPhase(phase)
+                let geometry = CoordinatorChatScrollGeometry(context.geometry)
+                let beginsUserScroll = (phase == .interacting || phase == .decelerating)
+                    && !follow.isUserScrolling
+                // Release the retained target before the gesture moves it.
+                if beginsUserScroll {
+                    scrollPosition = ScrollPosition(idType: String.self)
+                }
+                let wasUserScrolling = follow.isUserScrolling
+                follow.phaseChanged(phase, geometry: geometry)
+                // After traversing lazy rows, their cached target positions
+                // can lag the measured stack. Resume at the actual edge; new
+                // content requests below register the tail target again.
+                if phase == .idle, wasUserScrolling, follow.shouldFollowLayout {
+                    follow.scheduleCatchUpIfNeeded(force: true) {
+                        scrollPosition.scrollTo(edge: .bottom)
                     }
                 }
-                .onScrollPhaseChange { _, phase, context in
-                    renderProbe?.noteScrollPhase(phase)
-                    let geometry = CoordinatorChatScrollGeometry(context.geometry)
-                    follow.phaseChanged(phase, geometry: geometry)
-                    // Content may have grown while a gesture paused following.
-                    if phase == .idle, follow.isFollowing, !geometry.isAtBottom {
-                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                    }
+            }
+            .onChange(of: model.scrollVersion, initial: true) { _, _ in
+                guard follow.shouldFollowLayout else { return }
+                follow.scheduleCatchUpIfNeeded(force: true) {
+                    scrollPosition.scrollTo(id: Self.bottomAnchorID, anchor: .bottom)
                 }
-                .onChange(of: model.scrollVersion, initial: true) { _, _ in
-                    guard follow.shouldFollowLayout else { return }
-                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+            }
+            .onChange(of: model.sendScrollVersion) { _, _ in
+                follow.pinToBottom()
+                follow.scheduleCatchUpIfNeeded(force: true) {
+                    scrollPosition.scrollTo(id: Self.bottomAnchorID, anchor: .bottom)
                 }
-                .onChange(of: model.sendScrollVersion) { _, _ in
+            }
+
+            if !isFollowing {
+                Button {
                     follow.pinToBottom()
-                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                }
-
-                if !isFollowing {
-                    Button {
-                        follow.pinToBottom()
-                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                    } label: {
-                        Label("Jump to latest", systemImage: "arrow.down.to.line")
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                    follow.scheduleCatchUpIfNeeded(force: true) {
+                        scrollPosition.scrollTo(id: Self.bottomAnchorID, anchor: .bottom)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
-                    .padding(12)
-                    .help("Scroll to the latest coordinator activity and resume tail-follow")
-                    .accessibilityIdentifier("coordinator-chat-jump-to-latest")
+                } label: {
+                    Label("Jump to latest", systemImage: "arrow.down.to.line")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+                .padding(12)
+                .help("Scroll to the latest coordinator activity and resume tail-follow")
+                .accessibilityIdentifier("coordinator-chat-jump-to-latest")
             }
         }
     }
@@ -245,6 +257,7 @@ struct CoordinatorChatPanel: View {
                 .stroke(Color.orange.opacity(0.35), lineWidth: 1)
         )
         .accessibilityIdentifier("coordinator-chat-failure-card")
+        .textSelection(.enabled)
     }
 
     // MARK: - Empty / Starting State

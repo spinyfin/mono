@@ -60,6 +60,29 @@ final class MarkdownTableOverflowTests: XCTestCase {
     /// what a user actually sees — narrower than any harness capture.
     private static let sceneWidth: CGFloat = 760
 
+    func testIndentedTablesUseTheirLocalViewport() throws {
+        let table = "| Key | Notes |\n| --- | --- |\n| First | "
+            + String(repeating: "Words that wrap inside a nested table. ", count: 20) + " |"
+        let quoted = table.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n")
+        let listed = "- Item\n\n" + table.components(separatedBy: "\n").map { "  " + $0 }.joined(separator: "\n")
+        for source in [quoted, listed] {
+            let document = inWindow(source, width: Self.sceneWidth)
+            let metrics = try tableMetrics(in: document)
+            XCTAssertLessThanOrEqual(metrics.overhang, 1, metrics.debugDescription)
+            document.window.contentView = nil
+        }
+    }
+
+    func testProseTableAccountsForPersistentScrollbars() throws {
+        let document = inWindow(Self.proseTable, width: Self.sceneWidth)
+        defer { document.window.contentView = nil }
+        for scroll in scrollViews(in: document.hosting) { scroll.scrollerStyle = .legacy }
+        settle(document.hosting)
+        let metrics = try tableMetrics(in: document)
+        XCTAssertEqual(metrics.overhang, 0, accuracy: 1, metrics.debugDescription)
+        assertFullyReachable(metrics, "persistent scrollbars")
+    }
+
     // MARK: - Harness
 
     private struct Metrics {

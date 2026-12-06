@@ -337,6 +337,7 @@ private struct CoordinatorChatTurnBoundaryView: View {
                 Text(CoordinatorChatTurnSource.isExternal(boundary) ? "Coordinator error: \(error)" : error)
                     .font(.caption)
                     .foregroundStyle(.red)
+                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
