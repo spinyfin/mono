@@ -240,7 +240,7 @@ extension TokenUsageFormatter {
                 estimated: overall.estimatedUsd,
                 partial: overall.estimatedUsdPartial,
                 unpriceableCause: nil,
-                unpricedCauses: overall.unpricedCauses,
+                unpricedCauses: creditBilledUnpricedCauses(overall.unpricedCauses),
                 subscriptionEstimated: overall.subscriptionEstimatedUsd
             ) ?? .unknown("no estimate")
             usdNote = "Estimate from a rate table, not billing."

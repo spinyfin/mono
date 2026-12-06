@@ -1601,6 +1601,48 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         )
     }
 
+    func testEngineShapedClaudePlusGrokMeasurementKeepsPlainDollarEstimate() throws {
+        let claude = sampleGrokLikeTask(id: "task_claude", driver: "claude", name: "Claude work", total: 40)
+        var grok = sampleGrokLikeTask(id: "task_grok", driver: "grok", name: "Grok work", total: 500)
+        grok.direct.estimatedUsd = nil
+        grok.direct.unpricedCauses = [UnpricedCauseCount(cause: "subscription_unpriced", runs: 1)]
+        grok.executions[0].measurement = grok.direct
+        grok.executions[0].runs[0].unpriceableCause = "subscription_unpriced"
+        var mixed = sampleGroup(dimension: .project, value: "proj", label: "Proj", tasks: [claude, grok])
+        mixed.measurement = CostMeasurement(
+            usageUnavailable: [],
+            tokensPartial: false,
+            agentActiveMs: nil,
+            cacheCreationTokens: 0,
+            cacheReadTokens: 0,
+            estimatedUsdPartial: false,
+            inputTokens: 25,
+            outputTokens: 15,
+            runsMeasured: 2,
+            runsTotal: 2,
+            runsUnmeasured: 0,
+            runsZero: 0,
+            totalTokens: 540,
+            estimatedUsd: 1.25,
+            unpricedCauses: [UnpricedCauseCount(cause: "subscription_unpriced", runs: 1)]
+        )
+        let mixedRoots = TokenUsageTree.build(sampleReport(tasks: [], groups: [mixed]))
+        let mixedGroup = try XCTUnwrap(mixedRoots.first)
+        XCTAssertNil(
+            mixedGroup.unpriceableCause,
+            "priced Claude plus Grok must not tag the group subscription_unpriced"
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.usd(
+                estimated: mixedGroup.estimatedUsd,
+                partial: mixedGroup.estimatedUsdPartial,
+                unpriceableCause: mixedGroup.unpriceableCause,
+                unpricedCauses: mixedGroup.unpricedCauses
+            )?.display,
+            "est. $1.25"
+        )
+    }
+
     func testRunWithRecordedCreditsAndMeasuredTokensIsNotMaskedAsCreditBilled() throws {
         var task = sampleGrokLikeTask(id: "task_hybrid", driver: "claude", name: "Hybrid run", total: 1_200)
         task.executions[0].runs[0].coverage = .measured

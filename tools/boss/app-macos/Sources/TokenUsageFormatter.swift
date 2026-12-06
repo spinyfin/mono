@@ -325,8 +325,9 @@ enum TokenUsageFormatter {
             if partial {
                 qualifiers.append("partial")
             }
-            if !unpricedCauses.isEmpty {
-                qualifiers.append("excl. \(formatUnpricedCauses(unpricedCauses))")
+            let creditBilledUnpriced = creditBilledUnpricedCauses(unpricedCauses)
+            if !creditBilledUnpriced.isEmpty {
+                qualifiers.append("excl. \(formatUnpricedCauses(creditBilledUnpriced))")
             }
             if !qualifiers.isEmpty {
                 text += " (\(qualifiers.joined(separator: ", ")))"
@@ -362,6 +363,12 @@ enum TokenUsageFormatter {
     /// Compact `cause ×N` list used for USD cells and notes.
     static func formatUnpricedCauses(_ causes: [UnpricedCauseCount]) -> String {
         causes.map { "\(unpricedCauseLabel($0.cause)) ×\($0.runs)" }.joined(separator: ", ")
+    }
+
+    /// Causes that belong on a dollar figure's `excl.` qualifier. Subscription
+    /// unpriced runs sit beside a priced estimate without renaming it.
+    static func creditBilledUnpricedCauses(_ causes: [UnpricedCauseCount]) -> [UnpricedCauseCount] {
+        causes.filter { $0.cause == "credit_billed_unpriced" }
     }
 
     static func usdAmount(_ value: Double) -> String {

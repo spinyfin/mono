@@ -551,6 +551,11 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
             mixedMapper.hoverUsd(0).rows.first?.value,
             "est. $1.50 (excl. credit_billed_unpriced ×1)"
         )
+
+        var mixedPricedAndGrok = claudePriced
+        mixedPricedAndGrok.unpricedCauses = [UnpricedCauseCount(cause: "subscription_unpriced", runs: 2)]
+        let mixedGrokMapper = makeMapper(report(buckets: [(day0, [cell(measurement: mixedPricedAndGrok)])]))
+        XCTAssertEqual(mixedGrokMapper.hoverUsd(0).rows.first?.value, "est. $1.50")
     }
 
     // MARK: - Shading

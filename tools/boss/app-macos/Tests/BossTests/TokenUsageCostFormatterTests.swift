@@ -801,7 +801,7 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         var grokOverall = measurement(measured: 2, runsTotal: 2, usd: nil, usdPartial: false)
         grokOverall.unpricedCauses = [UnpricedCauseCount(cause: "subscription_unpriced", runs: 2)]
         let grokSummary = TokenUsageFormatter.workItemCostSummary(report(overall: grokOverall), estimateUsd: true)
-        XCTAssertEqual(grokSummary.usd?.display, "— unpriced (subscription)")
+        XCTAssertEqual(grokSummary.usd?.display, "— no estimate")
 
         var mixedOverall = measurement(measured: 1, runsTotal: 2, usd: 1.25, usdPartial: false)
         mixedOverall.runsExcludedCreditBilled = 1
@@ -809,6 +809,11 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         let mixedSummary = TokenUsageFormatter.workItemCostSummary(report(overall: mixedOverall), estimateUsd: true)
         XCTAssertEqual(mixedSummary.usd?.display, "est. $1.25 (excl. credit_billed_unpriced ×1)")
         XCTAssertNil(mixedSummary.total.annotation)
+
+        var claudePlusGrok = measurement(measured: 2, runsTotal: 2, usd: 1.25, usdPartial: false)
+        claudePlusGrok.unpricedCauses = [UnpricedCauseCount(cause: "subscription_unpriced", runs: 1)]
+        let mixedDrivers = TokenUsageFormatter.workItemCostSummary(report(overall: claudePlusGrok), estimateUsd: true)
+        XCTAssertEqual(mixedDrivers.usd?.display, "est. $1.25")
     }
 
     private func focusJumpQuery() -> TokenUsageQuery {

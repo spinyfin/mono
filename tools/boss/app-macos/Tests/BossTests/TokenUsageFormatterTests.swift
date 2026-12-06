@@ -180,6 +180,28 @@ final class TokenUsageFormatterTests: XCTestCase {
             "est. $1.23 (excl. credit_billed_unpriced ×1)"
         )
 
+        let pricedClaudePlusGrok = TokenUsageFormatter.usd(
+            estimated: 1.25,
+            partial: false,
+            unpriceableCause: nil,
+            unpricedCauses: [UnpricedCauseCount(cause: "subscription_unpriced", runs: 2)]
+        )
+        XCTAssertEqual(pricedClaudePlusGrok?.display, "est. $1.25")
+
+        let pricedWithSubscriptionAndCredit = TokenUsageFormatter.usd(
+            estimated: 1.23,
+            partial: false,
+            unpriceableCause: nil,
+            unpricedCauses: [
+                UnpricedCauseCount(cause: "subscription_unpriced", runs: 2),
+                UnpricedCauseCount(cause: "credit_billed_unpriced", runs: 1),
+            ]
+        )
+        XCTAssertEqual(
+            pricedWithSubscriptionAndCredit?.display,
+            "est. $1.23 (excl. credit_billed_unpriced ×1)"
+        )
+
         let partialWithCreditExcluded = TokenUsageFormatter.usd(
             estimated: 4.0,
             partial: true,
