@@ -1,6 +1,6 @@
 //! `AgyDriver` — Google Antigravity (`agy`) agent driver.
 //!
-//! Descriptor, capability set, Gemini-family model menu, per-run `HOME`
+//! Quota-group descriptors and model menus, capability set, per-run `HOME`
 //! provisioning, per-kind permission rendering (`--settings`), PreToolUse
 //! authorization, hook progress observation (conversation-id filtering for
 //! undisableable subagents), transcript access: the per-run `brain/` tree
@@ -41,10 +41,15 @@ mod environment;
 mod home;
 mod hooks;
 mod model_menu;
+mod model_menu_3p;
 mod pane_command;
 mod pending_tools;
 pub mod permissions;
 mod progress;
+mod quota_group;
+pub use quota_group::AgyQuotaGroup;
+#[cfg(test)]
+mod third_party_tests;
 pub use environment::{
     AGY_BIN_ENV, AGY_VERSION_TIMEOUT, AgyNotInstalled, DISABLE_AUTO_UPDATE_ENV, DISABLE_AUTO_UPDATE_VALUE,
     MIN_QUALIFIED_AGY_VERSION, parse_agy_version, run_agy_bounded, version_at_least,
@@ -89,8 +94,8 @@ pub use transcript::BackgroundTaskCorrelation;
 // ---------------------------------------------------------------------------
 //
 // Model menu refresh path: `agy models` is the machine-readable source.
-// Update catalogue entries and role choices in model_menu. Do not dispatch
-// Claude, GPT-OSS, or orchestrator ids through this driver.
+// Each quota group's menu owns its catalogue and role choices. The default
+// Gemini group never dispatches Claude, GPT-OSS, or orchestrator ids.
 
 static AGY_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: "agy",
@@ -127,7 +132,8 @@ const AGY_AGENT_RULES_PREAMBLE_TEMPLATE: &str =
 
 /// Google Antigravity CLI driver.
 ///
-/// Registered under the `"agy"` slug. Declares the v1 capability set from
+/// Defaults to the registered `"agy"` Gemini group; the third-party group
+/// is deliberately unregistered. Declares the v1 capability set from
 /// the Antigravity driver design. Per-run `HOME` provisioning, permission
 /// rendering, PreToolUse authorization, hook progress observation, transcript
 /// access, pane controls, and the interactive pane command are live.
@@ -135,7 +141,13 @@ const AGY_AGENT_RULES_PREAMBLE_TEMPLATE: &str =
 /// Retention preserves per-run transcript evidence.
 #[derive(Default)]
 pub struct AgyDriver {
-    _private: (),
+    quota_group: AgyQuotaGroup,
+}
+
+impl AgyDriver {
+    pub const fn new(quota_group: AgyQuotaGroup) -> Self {
+        Self { quota_group }
+    }
 }
 
 /// Refuse launch while guard hooks are unavailable.
@@ -158,7 +170,7 @@ impl AgentDriver for AgyDriver {
         Some("https://daily-cloudcode-pa.googleapis.com".into())
     }
     fn descriptor(&self) -> &DriverDescriptor {
-        &AGY_DESCRIPTOR
+        self.quota_group.descriptor()
     }
 
     fn capabilities(&self) -> CapabilitySet {
@@ -289,6 +301,12 @@ impl AgentDriver for AgyDriver {
     }
 
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
+        if self.quota_group == AgyQuotaGroup::ThirdParty && model_menu_3p::model_id_rung(request.model).is_none() {
+            return refuse_agy_plan(
+                Vec::new(),
+                "agy-3p spawn refused: model must resolve to a captured Claude catalogue id",
+            );
+        }
         let Some(run_id) = request.run_id.filter(|id| !id.is_empty()) else {
             return refuse_agy_plan(
                 Vec::new(),

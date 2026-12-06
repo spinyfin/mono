@@ -192,3 +192,23 @@ fn every_agy_harness_driver_in_registry_resolves_harness_behaviours() {
     );
     assert_every_agy_harness_driver_resolves_harness_behaviours(&with_second_slug);
 }
+
+#[test]
+fn third_party_driver_reuses_harness_routing_and_reads_captured_claude_transcripts() {
+    use crate::driver::AgyDriver;
+    use crate::driver::agy::AgyQuotaGroup;
+    use boss_protocol::DRIVER_SLUG_AGY_3P;
+
+    let registry =
+        DriverRegistry::default().with_driver(DRIVER_SLUG_AGY_3P, Arc::new(AgyDriver::new(AgyQuotaGroup::ThirdParty)));
+    assert_eq!(registry.slugs_for_harness(HARNESS_AGY), vec!["agy", "agy-3p"]);
+    assert_every_agy_harness_driver_resolves_harness_behaviours(&registry);
+    let driver = registry.require(DRIVER_SLUG_AGY_3P).unwrap();
+    for fixture in [
+        include_str!(env!("AGY_CLAUDE_SONNET_CAPTURE")),
+        include_str!(env!("AGY_CLAUDE_OPUS_CAPTURE")),
+    ] {
+        let events = parse_transcript_with_driver(Some(driver.as_ref()), fixture);
+        assert_eq!(assistant_texts(&events), ["PROBE_DONE"]);
+    }
+}

@@ -1,0 +1,1 @@
+python3 -I '/capture/run/control'/initial-prompt.py '/capture/bin/agy' '--log-file' '/capture/run/control/agy.log' '--add-dir' '/capture/run/rules-root' --model '{model}' --effort '{rung}'

@@ -225,6 +225,18 @@ filegroup(
     visibility = ["//tools/boss/engine/core:__pkg__"],
 )
 
+filegroup(
+    name = "agy_claude_sonnet_capture",
+    srcs = ["src/agy/testdata/claude_1.5.23/sonnet-transcript.jsonl"],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+)
+
+filegroup(
+    name = "agy_claude_opus_capture",
+    srcs = ["src/agy/testdata/claude_1.5.23/opus-transcript.jsonl"],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+)
+
 rust_binary(
     name = "agy_quota_probe",
     srcs = ["bin/agy_quota_probe.rs"],

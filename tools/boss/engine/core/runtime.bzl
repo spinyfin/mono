@@ -71,6 +71,8 @@ def runtime_libraries():
         compile_data = native.glob(["src/run_cost/testdata/*.jsonl"]) + [
             "//tools/boss/event-shim:src/main.rs",
             "//tools/boss/engine/driver:agy_blocked_marker_capture",
+            "//tools/boss/engine/driver:agy_claude_sonnet_capture",
+            "//tools/boss/engine/driver:agy_claude_opus_capture",
             "remote/boss-remote-run.sh",
             # Read by boss_construct_scan.rs's self-test to assert the CHECKS.yaml
             # boss-ism pattern stays byte-identical to BOSS_ID_RE.
@@ -93,6 +95,8 @@ def runtime_libraries():
             "BOSS_EVENT_SHIM_SOURCE": "$(execpath //tools/boss/event-shim:src/main.rs)",
             # Native conformance captures are shared by all core test variants.
             "AGY_BLOCKED_MARKER_CAPTURE": "$(execpath //tools/boss/engine/driver:agy_blocked_marker_capture)",
+            "AGY_CLAUDE_SONNET_CAPTURE": "$(execpath //tools/boss/engine/driver:agy_claude_sonnet_capture)",
+            "AGY_CLAUDE_OPUS_CAPTURE": "$(execpath //tools/boss/engine/driver:agy_claude_opus_capture)",
             # Absolute path to the root CHECKS.yaml, read by
             # boss_construct_scan.rs's self-test via include_str!(env!(...)). A
             # plain relative include_str! can't cross this package boundary: the
