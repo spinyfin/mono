@@ -37,6 +37,12 @@ pub struct InFlightCiFixRevision {
     pub remediation_attempt_id: Option<String>,
 }
 
+/// SQL `IN (...)` list of [`boss_protocol::ExecutionStatus::is_terminal`]
+/// values, in [`boss_protocol::ExecutionStatus::ALL`] order. Shared by
+/// live-execution guards and operator-forced admission so the set cannot
+/// drift from the protocol predicate.
+pub(crate) const TERMINAL_EXECUTION_STATUSES_SQL: &str = "'completed', 'failed', 'abandoned', 'cancelled', 'orphaned'";
+
 /// SQL boolean: `{alias}` is a live writer for the revision chain-tail gate,
 /// [`WorkDb::has_in_flight_ci_fix_revision`], and same-chain revision
 /// gating in [`crate::work_dependencies::gating_prereqs_for`].
@@ -83,9 +89,7 @@ pub fn live_chain_writer_sql(alias: &str) -> String {
                   OR EXISTS (
                       SELECT 1 FROM work_executions e
                        WHERE e.work_item_id = {alias}.id
-                         AND e.status NOT IN (
-                             'completed', 'failed', 'abandoned', 'cancelled', 'orphaned'
-                         )
+                         AND e.status NOT IN ({TERMINAL_EXECUTION_STATUSES_SQL})
                   )
               )
           ))"

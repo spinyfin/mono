@@ -120,17 +120,63 @@ pub(crate) const PARKABLE_QUESTION_BLOCKED_REASONS_SQL: &str =
 
 /// Whether `work_item_id` currently has any non-terminal execution (queued,
 /// ready, waiting_dependency, claimed, running, waiting_human, etc.).
+///
+/// Progression executions count. This is a safety guard against rewriting
+/// task status or minting a duplicate attempt while any in-flight work still
+/// occupies the item. Dispatch's `query_live_execution_for_work_item`
+/// excludes `kind = 'progression'` because it is looking for the governing
+/// implementation worker to attach, which is a different question.
 pub(crate) fn item_has_non_terminal_execution(conn: &Connection, work_item_id: &str) -> Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM work_executions
-             WHERE work_item_id = ?1
-               AND status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
-         )",
+        &format!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM work_executions
+                 WHERE work_item_id = ?1
+                   AND status NOT IN ({})
+             )",
+            crate::TERMINAL_EXECUTION_STATUSES_SQL
+        ),
         [work_item_id],
         |row| row.get(0),
     )
     .map_err(Into::into)
+}
+
+/// Answers that create, park, archive, rewrite, or otherwise mutate the item
+/// beyond recording a resume. A live execution already owns the item, so these
+/// must refuse rather than record success and drop the effect.
+fn answer_mutates_item_beyond_resume(
+    tx: &Connection,
+    question: &OperatorQuestionRecord,
+    answer: &OperatorAnswer,
+    disposition: Option<boss_protocol::ChoiceDisposition>,
+) -> Result<bool> {
+    use boss_protocol::{ChoiceDisposition, OperatorAnswerType};
+    if matches!(
+        disposition,
+        Some(
+            ChoiceDisposition::Park
+                | ChoiceDisposition::Archive
+                | ChoiceDisposition::ForceMerge
+                | ChoiceDisposition::RewriteOntoBase
+        )
+    ) {
+        return Ok(true);
+    }
+    if crate::progression_ladder::is_ladder_question(tx, &question.question.id)? {
+        return Ok(true);
+    }
+    if crate::conflict_mismatch::attempt_for_question(tx, &question.question.id)?.is_some() {
+        return Ok(true);
+    }
+    Ok(match &question.question.answer_type {
+        OperatorAnswerType::CreatePrerequisiteTask { .. } | OperatorAnswerType::LinkPrerequisiteTask { .. } => true,
+        OperatorAnswerType::YesNo if question.complete_item_on_yes => {
+            matches!(answer, OperatorAnswer::YesNo { value: true })
+        }
+        OperatorAnswerType::PerItemChoice { .. } => true,
+        _ => false,
+    })
 }
 
 /// If an execution that is being terminalized outside `record_worker_failure_or_question`
@@ -564,6 +610,27 @@ impl WorkDb {
             .answer_type
             .check_answer(&answer)
             .map_err(|message| OperatorQuestionError::ValidationFailed { message })?;
+        let preserve_live_execution = matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
+            && item_has_non_terminal_execution(&tx, &task.id)?;
+        // Only the owner's choice of a structured item-local disposition acts on
+        // the item; non-owner answerers and `resume` options resume as normal,
+        // and label wording never affects which branch runs.
+        let disposition = match &answer {
+            OperatorAnswer::MultipleChoice { value } => {
+                crate::operator_disposition::owner_choice_disposition(actor, &question.question, value)
+            }
+            _ => None,
+        };
+        if preserve_live_execution && answer_mutates_item_beyond_resume(&tx, &question, &answer, disposition)? {
+            // The card belongs to an earlier run; a live execution already owns
+            // the item. Refuse rather than mark the card answered and drop
+            // park/archive, prerequisite, mismatch, or ladder effects.
+            return Err(OperatorQuestionError::Conflict {
+                state: "running".into(),
+                answer: None,
+            }
+            .into());
+        }
         let now = now_string();
         let answered_at = chrono::DateTime::from_timestamp(now.parse::<i64>()?, 0)
             .context("answer timestamp is outside the supported range")?;
@@ -584,23 +651,12 @@ impl WorkDb {
             )?
             .unwrap_or_default();
         let mut pending = PendingEvents::new();
-        let preserve_live_execution = matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
-            && item_has_non_terminal_execution(&tx, &task.id)?;
         let queued_behind = if preserve_live_execution {
             None
         } else {
             Some(crate::gatekeeper::snapshot_queued_questions_for_item_in_tx(
                 &tx, &task.id,
             )?)
-        };
-        // Only the owner's choice of a structured item-local disposition acts on
-        // the item; non-owner answerers and `resume` options resume as normal,
-        // and label wording never affects which branch runs.
-        let disposition = match &answer {
-            OperatorAnswer::MultipleChoice { value } => {
-                crate::operator_disposition::owner_choice_disposition(actor, &question.question, value)
-            }
-            _ => None,
         };
         let ctx = crate::question_dedup::ItemAnswerContext::builder()
             .pr_checker(pr_checker)
@@ -615,7 +671,7 @@ impl WorkDb {
             .build();
         let mut effect = if preserve_live_execution {
             // An active/todo item with a non-terminal execution already has a
-            // live or queued worker; record the answer on the stale card
+            // live or queued worker; a plain resume records the stale card
             // without rewriting task status or minting a duplicate execution.
             stage_task_board_change(&mut pending, &tx, &task.id)?;
             crate::question_dedup::ItemAnswerEffect::default()
