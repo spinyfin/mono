@@ -115,6 +115,10 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         """
         let segments = CoordinatorChatMarkdownSegments.split(markdown)
         XCTAssertEqual(segments, [.markdown(markdown)])
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.fencedSources(in: markdown).map(\.rawCode),
+            ["echo nested"]
+        )
     }
 
     func testListItemFenceAtContentColumnStaysInMarkdownSegment() {

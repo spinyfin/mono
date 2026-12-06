@@ -177,5 +177,7 @@ final class CoordinatorChatLinksTests: XCTestCase {
         XCTAssertEqual(CoordinatorChatMarkdownFence.opening("1. ```sh")?.char, "`")
         XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("- ```sh")?.contentIndent, 2)
         XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("1. ```sh")?.contentIndent, 3)
+        XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("    ```sh")?.contentIndent, 4)
+        XCTAssertEqual(CoordinatorChatMarkdownFence.parseOpening("    - ```sh")?.contentIndent, 6)
     }
 }

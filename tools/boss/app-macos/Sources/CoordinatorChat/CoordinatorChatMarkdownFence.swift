@@ -38,25 +38,31 @@ enum CoordinatorChatMarkdownFence {
         var quoteDepth = 0
         var contentIndent = 0
 
+        // Walk quote and list containers, then the remaining indent before the
+        // fence. Nested list-item fences are often indented 4+ spaces
+        // (`    ```sh`), which CommonMark would treat as indented code at
+        // document level; the streaming splitter and copy scanner still need
+        // them recognised so a blank line inside the fence does not split the
+        // block, and Copy still binds to the source slice.
         while true {
-            let spaces = skipUpToThreeSpaces(&rest)
-            if rest.first == ">" {
+            let spaces = skipSpacesAndTabs(&rest)
+            guard let first = rest.first else { return nil }
+            if first == ">" {
                 rest = rest.dropFirst()
-                if rest.first == " " { rest = rest.dropFirst() }
+                if rest.first == " " || rest.first == "\t" { rest = rest.dropFirst() }
                 quoteDepth += 1
                 contentIndent = 0
                 continue
             }
-            if let markerWidth = skipListMarker(&rest) {
-                contentIndent = spaces + markerWidth
-                while rest.first == " " || rest.first == "\t" {
-                    rest = rest.dropFirst()
-                    contentIndent += 1
-                }
+            if first == "`" || first == "~" {
+                contentIndent += spaces
                 break
             }
-            contentIndent = spaces
-            break
+            if let markerWidth = skipListMarker(&rest) {
+                contentIndent += spaces + markerWidth
+                continue
+            }
+            return nil
         }
 
         guard let ch = rest.first, ch == "`" || ch == "~" else { return nil }
@@ -136,6 +142,15 @@ enum CoordinatorChatMarkdownFence {
     private static func skipUpToThreeSpaces(_ rest: inout Substring) -> Int {
         var count = 0
         while count < 3, rest.first == " " {
+            rest = rest.dropFirst()
+            count += 1
+        }
+        return count
+    }
+
+    private static func skipSpacesAndTabs(_ rest: inout Substring) -> Int {
+        var count = 0
+        while rest.first == " " || rest.first == "\t" {
             rest = rest.dropFirst()
             count += 1
         }
