@@ -306,6 +306,8 @@ fn kiro_rules_are_attested_by_shared_setup_after_spawn_planning() {
     let _shared = lock_shared_settings_dir();
     let _env_lock = home::KIRO_HOMES_ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new().unwrap();
+    // Keep transcript resolution stable while other tests override the shared store.
+    let _transcripts = crate::driver::test_support::transcript_store_override(&temp.path().join("transcripts"));
     let homes = temp.path().join("homes");
     std::fs::create_dir_all(&homes).unwrap();
     struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
