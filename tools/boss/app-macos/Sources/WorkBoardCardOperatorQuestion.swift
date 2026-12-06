@@ -67,7 +67,7 @@ struct OperatorQuestionBody: View {
             if let subject = question.subject {
                 OperatorQuestionSubjectHeader(subject: subject, onOpenWorkItem: onOpenWorkItem)
             }
-            if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels) {
+            if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices) {
                 OperatorQuestionDecisionContent(question: question.text, explanation: explanation)
             } else {
                 // Three lines inline; the whole text is in the tooltip and the
@@ -83,6 +83,14 @@ struct OperatorQuestionBody: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .help(question.text)
                     .accessibilityIdentifier("operator-question-text")
+            }
+
+            if let provenance = question.provenance {
+                Text(provenance.origin.caption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("operator-question-provenance")
             }
 
             answerControls
@@ -197,16 +205,18 @@ struct OperatorQuestionBody: View {
 struct OperatorQuestionDetailPopover: View {
     let question: OperatorQuestionPresentation
     @State private var showingTechnicalDetails = false
+    @State private var showingOriginalQuestion = false
 
-    init(question: OperatorQuestionPresentation, detailsExpanded: Bool = false) {
+    init(question: OperatorQuestionPresentation, detailsExpanded: Bool = false, originalExpanded: Bool = false) {
         self.question = question
         _showingTechnicalDetails = State(initialValue: detailsExpanded)
+        _showingOriginalQuestion = State(initialValue: originalExpanded)
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels) {
+                if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices) {
                     OperatorQuestionDecisionContent(question: question.text, explanation: explanation)
                 } else {
                     section("Question", question.text)
@@ -214,9 +224,24 @@ struct OperatorQuestionDetailPopover: View {
                         section("Why the worker is asking", question.explanation)
                     }
                 }
+                if let provenance = question.provenance {
+                    section(provenance.origin.caption, provenance.decisionSummary ?? "No coordinator summary recorded.")
+                    if let original = provenance.originalQuestion {
+                        DisclosureGroup("Worker's original question", isExpanded: $showingOriginalQuestion) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                section("Question", original.text)
+                                section("Explanation", original.explanation)
+                                if let summary = original.runSummary {
+                                    section("Run summary", summary)
+                                }
+                            }
+                        }
+                        .accessibilityIdentifier("operator-question-original")
+                    }
+                }
                 DisclosureGroup("Details", isExpanded: $showingTechnicalDetails) {
                     VStack(alignment: .leading, spacing: 10) {
-                        if let details = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels)?.details {
+                        if let details = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?.details {
                             section("Technical details", details)
                         }
                         if let proposed = question.prerequisiteTask {
@@ -230,7 +255,11 @@ struct OperatorQuestionDetailPopover: View {
                                 section("Proposed brief", proposed.brief)
                             }
                         }
-                        section("Run summary", question.runSummary ?? "No run summary recorded.")
+                        if let summary = question.runSummary {
+                            section("Run summary", summary)
+                        } else if question.provenance?.origin != .raisedByCoordinator {
+                            section("Run summary", "No run summary recorded.")
+                        }
                     }
                 }
                 if let asked = Self.askedLabel(question.askedAt) {

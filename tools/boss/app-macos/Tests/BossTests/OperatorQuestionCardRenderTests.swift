@@ -132,6 +132,69 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         )
     }
 
+    func testCoordinatorWireProjectionSupportsUnrunChoresAndEveryOrigin() throws {
+        let origins: [String] = ["rewritten", "raised_by_coordinator", "passthrough_unavailable",
+                                 "passthrough_timeout", "passthrough_loop_cap", "passthrough_rate_limit"]
+        for origin in origins {
+            let wire: [String: Any] = [
+                "id": "question", "text": "Has the host token been renewed?", "asked_at": "123",
+                "answer_type": ["kind": "yes_no"],
+                "provenance": ["gatekeeper_event_id": "event", "origin": origin,
+                               "decision_summary": "Builds need a new token.",
+                               "original_question": ["text": "Original?", "explanation": "Original evidence.",
+                                                     "run_summary": "Original run."]],
+            ]
+            let question = try XCTUnwrap(OperatorQuestion.parse(wire))
+            XCTAssertEqual(question.executionID, "")
+            let projected = OperatorQuestionPresentation(question: question, answerInFlight: false, errorMessage: nil)
+            XCTAssertEqual(projected.provenance?.origin.rawValue, origin)
+            XCTAssertEqual(projected.provenance?.originalQuestion?.runSummary, "Original run.")
+            XCTAssertEqual(projected.provenance?.decisionSummary, "Builds need a new token.")
+            XCTAssertGreaterThan(fittingHeight(of: projected), 0)
+        }
+        XCTAssertNil(OperatorQuestionProvenance.parse(["origin": "future_origin", "gatekeeper_event_id": "event"]))
+    }
+
+    func testChoiceConsequencesParseInButtonOrderAndRenderInline() throws {
+        let choices = ["Renew token", "Use another host"]
+        let text = "Context:\nBuilds are blocked.\nRenew token:\nResume builds on this host.\nUse another host:\nMove waiting builds to the spare.\nRecommendation:\nRenew the token.\nDetails:\nRenew token:\nVerbatim evidence."
+        let explanation = try XCTUnwrap(OperatorQuestionExplanation(text, choices: choices))
+        XCTAssertEqual(explanation.consequences.map(\.label), choices)
+        XCTAssertEqual(explanation.consequences.map(\.text), ["Resume builds on this host.", "Move waiting builds to the spare."])
+        XCTAssertEqual(explanation.details, "Renew token:\nVerbatim evidence.")
+        XCTAssertNil(OperatorQuestionExplanation(text, choices: choices.reversed()))
+        XCTAssertNil(OperatorQuestionExplanation(text.replacingOccurrences(of: "Move waiting builds to the spare.", with: ""), choices: choices))
+        XCTAssertNotNil(OperatorQuestionExplanation("Context:\nOld card.\nRecommendation:\nChoose a host.", choices: choices))
+        var first = presentation(explanation: text)
+        first.choices = choices
+        var second = presentation(explanation: text.replacingOccurrences(of: "Resume builds on this host.", with: "Resume all waiting builds after renewing credentials."))
+        second.choices = choices
+        XCTAssertNotEqual(try render(first).representation(using: .png, properties: [:]),
+                          try render(second).representation(using: .png, properties: [:]))
+    }
+
+    func testProvenanceCaptionAndOriginalDisclosureRenderIndependently() throws {
+        var first = presentation(text: "Renew the token?")
+        first.provenance = OperatorQuestionProvenance(
+            gatekeeperEventID: "event", origin: .rewritten, decisionSummary: "Builds need credentials.",
+            originalQuestion: .init(text: "Original worker question", explanation: "Original evidence", runSummary: "Original run")
+        )
+        var second = first
+        second.provenance?.originalQuestion = .init(text: "Different original question", explanation: "Different evidence", runSummary: "Different run")
+        func popover(_ question: OperatorQuestionPresentation, expanded: Bool) throws -> Data? {
+            try renderView(OperatorQuestionDetailPopover(question: question, originalExpanded: expanded),
+                           size: CGSize(width: 340, height: 520)).representation(using: .png, properties: [:])
+        }
+        XCTAssertEqual(try popover(first, expanded: false), try popover(second, expanded: false))
+        XCTAssertNotEqual(try popover(first, expanded: true), try popover(second, expanded: true))
+        second = first
+        second.provenance?.decisionSummary = "Several builds are waiting for a renewed host token."
+        XCTAssertNotEqual(try popover(first, expanded: false), try popover(second, expanded: false))
+        second.provenance = .init(gatekeeperEventID: "raised", origin: .raisedByCoordinator)
+        XCTAssertNotEqual(try render(first).representation(using: .png, properties: [:]),
+                          try render(second).representation(using: .png, properties: [:]))
+    }
+
     // MARK: - Helpers
 
     func testInReviewAttentionRendersEngineLabelsAndLegacyFallback() throws {
