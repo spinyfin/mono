@@ -49,21 +49,41 @@ What decides whether a build executes remotely is elsewhere: [`.buildkite/README
 
 The hub is a Linux host with the stores on an internal disk. It runs no actions. Its listen addresses, data directory and store size are in `~/nativelink-macos-hub/hub.env` on that host, which is not in the repository; `hub.json5` lists the variables. `NL_HUB_CAS_MAX_BYTES` is 95% of the filesystem that holds `NL_HUB_DATA`, minus 5 GB for the action cache (3734977866444 bytes on the current host).
 
-The workers, as inspected on 2026-11-18:
+Live LaunchAgents inspected on 2026-12-06, **before the disk-budget rollout**. These are observations, not the settings to install:
 
-| Mac           | Model    | Cores | RAM   | `NL_WORKER_SLOTS` | `NL_WORKER_STORE_MAX_BYTES` |
-| ------------- | -------- | ----- | ----- | ----------------- | --------------------------- |
-| `anaplian`    | Mac16,10 | 10    | 16 GB | 10                | 40000000000                 |
-| `skaffen`     | Mac16,10 | 10    | 16 GB | 10                | 40000000000                 |
-| `arbitrary`   | Mac18,5  | 12    | 16 GB | 12                | 25000000000                 |
-| `determinist` | Mac18,5  | 12    | 16 GB | 12                | 25000000000                 |
-| `rascal`      | Mac18,5  | 12    | 16 GB | 12                | 25000000000                 |
+| Mac           | Model       | Cores | RAM   | Live slots | Live `NL_WORKER_STORE_MAX_BYTES` | Internal capacity (GB / GiB) |
+| ------------- | ----------- | ----- | ----- | ---------- | -------------------------------- | ---------------------------- |
+| `anaplian`    | Mac16,10    | 10    | 16 GB | 12         | 40000000000                      | 494 / 460                    |
+| `skaffen`     | Mac16,10    | 10    | 16 GB | 12         | 40000000000                      | 494 / 460                    |
+| `arbitrary`   | Mac18,5     | 12    | 16 GB | 10         | 40000000000                      | 245 / 228                    |
+| `determinist` | Mac18,5     | 12    | 16 GB | 10         | 40000000000                      | 245 / 228                    |
+| `rascal`      | Mac18,5     | 12    | 16 GB | 10         | 40000000000                      | 245 / 228                    |
+| `zakalwe`     | 10-core Mac | 10    | 16 GB | 12         | 25000000000                      | 245 / 228                    |
 
-`zakalwe` (10 cores, 16 GB) was the hub and a ten-slot worker in one process, with its stores on an external disk. It stops being the hub at the cutover. If it stays in the pool it is a worker like the others, with `NL_WORKER_DATA` on its internal disk: stalls of the external disk were what the scheduler turned into the hang of 2026-11-18.
+`zakalwe` now runs a worker with `NL_WORKER_DATA=$HOME/nativelink-data/v1.8` on the internal data volume. The other five use `$HOME/nativelink/v1.8`. Its internal disk had less than 1 GB available during this inspection; the owner should pause new builds and restore headroom before resuming it. The values below require an explicit host rollout; merging does not change live workers.
 
 The Linux workers are the hosts in [`.buildkite/linux-agents-runbook.md`](../../.buildkite/linux-agents-runbook.md), "Remote execution workers".
 
-The slot counts are the numbers the workers ran with before this change. They are sized by cores, and about four concurrent Rust compiles was the RAM-safe figure measured for a 16 GB host in September ([investigation](../../docs/investigations/nativelink-macos-remote-execution.md)), so expect memory pressure on a worker; the scheduler's `worker_timeout_s` is set with that in mind.
+### Disk budgets to install
+
+NativeLink 1.8.6's filesystem `max_bytes` counts `store/content`, **not** its executable copies in `store/content.exec`. Rascal measured 39,229,324 KiB of content plus 38,926,520 KiB of executable variants, but only 65,664 KiB of temp files: the nominal 40 GB content cap allowed about 80 GB of resident store. Eviction already removes a blob's executable variant; the missing piece is budgeting for that second copy. See [source evidence, rollout and verification commands](disk-budget.md).
+
+All following amounts are decimal GB. `worker_disk_budget.py` renders the existing host plist without changing addresses or paths. `NL_WORKER_STORE_MAX_BYTES` becomes the **total planning envelope**, while the new `NL_WORKER_CONTENT_MAX_BYTES = (envelope - 4 GB) / 2` is passed to eviction. The template uses 18 GB, not 40 GB, for content. The renderer never increases an existing lower cap or slot count.
+
+| Host          | New slots | Content eviction cap | Executable allowance | Store temp reserve | Total store envelope | Active work | Bazel output bases | Other caches | OS, tools, checkouts, logs and old versions | Free headroom | Total |
+| ------------- | --------- | -------------------- | -------------------- | ------------------ | -------------------- | ----------- | ------------------ | ------------ | ------------------------------------------- | ------------- | ----- |
+| `anaplian`    | 4         | 18                   | 18                   | 4                  | 40                   | 24          | 70                 | 80           | 160                                         | 120           | 494   |
+| `skaffen`     | 4         | 18                   | 18                   | 4                  | 40                   | 24          | 70                 | 80           | 160                                         | 120           | 494   |
+| `arbitrary`   | 4         | 18                   | 18                   | 4                  | 40                   | 24          | 35                 | 20           | 85                                          | 40            | 244   |
+| `determinist` | 4         | 18                   | 18                   | 4                  | 40                   | 24          | 35                 | 20           | 85                                          | 40            | 244   |
+| `rascal`      | 4         | 18                   | 18                   | 4                  | 40                   | 24          | 35                 | 20           | 85                                          | 40            | 244   |
+| `zakalwe`     | 4         | 10.5                 | 10.5                 | 4                  | 25                   | 24          | 35                 | 35           | 85                                          | 40            | 244   |
+
+Work reserves 6 GB per concurrent action, versus about 1.6 GB/action in rascal's reported 16 GB / ten-action snapshot. Four slots also match the previously measured RAM-safe concurrency on these 16 GB hosts ([investigation](../../docs/investigations/nativelink-macos-remote-execution.md)); this deliberately trades peak concurrency for memory and disk headroom. The four Buildkite job slots share the output-base and cache allowances; they do not each get the whole allowance. Current output bases measured about 20–27 GB on the small Macs and up to 55 GB on skaffen; caches measured about 16–20 GB on the small Macs, 33 GB on zakalwe, and 69–72 GB on the large Macs.
+
+These are capacity allocations, not filesystem quotas: NativeLink eviction is asynchronous, transient downloads and an individual action can exceed their reserves, and Bazel output bases are outside its control. Do not claim an absolute byte ceiling. Measure under the normal four-job workload after rollout, investigate overruns and reduce concurrency if the work allowance is insufficient. Older source/build directories, logs and rollback copies count in the OS/tools allowance; they are not evicted by the active store. No periodic store wipe is required or installed.
+
+The existing node_exporter supplies a new Grafana warning when an APFS data volume has **less than 40 GB or 15% available for one minute**. It checks the internal data volume and `/Volumes/*`, including cache volumes with quotas, and excludes tiny APFS system helper volumes. A separate alert detects missing node_exporter/data-volume metrics. The 40 GB reserve covers the 24 GB work allowance plus 4 GB temporary-store reserve and 12 GB additional burst margin. The rules are in `grafana/alerting/nativelink-volumes.yaml`; the [rollout](disk-budget.md) installs them without changing the existing receiver. Alerts are visible in Grafana; its current `empty` receiver sends no external notifications.
 
 ## Mac worker volume stalls
 
@@ -731,7 +751,7 @@ cp ~/Library/LaunchAgents/com.brianduff.nativelink.plist com.brianduff.nativelin
 install -m 644 "$REPO/com.brianduff.nativelink.plist" ~/Library/LaunchAgents/
 ```
 
-Edit the placeholders in the installed plist: `USER_HOME`, `WORKER_NAME`, `HUB_HOST` (and the ports, if the hub's are not 50051 and 50061), and the slots and store size from the table under "Hosts". `NL_WORKER_DATA` is a new directory, `~/nativelink/v1.8`, so the 1.6.6 store in `~/nativelink/data` is untouched and a rollback finds it as it left it. Then:
+Edit the placeholders in the installed plist: `USER_HOME`, `WORKER_NAME`, `HUB_HOST` (and the ports, if the hub's are not 50051 and 50061). Before starting it, use [the disk-budget renderer](disk-budget.md#owner-run-rollout-on-each-mac) to set this host's content cap and slots from "Disk budgets to install"; the live observation table is not installation guidance. `NL_WORKER_DATA` is a new directory, `~/nativelink/v1.8`, so the 1.6.6 store in `~/nativelink/data` is untouched and a rollback finds it as it left it. Then:
 
 ```sh
 plutil -lint ~/Library/LaunchAgents/com.brianduff.nativelink.plist

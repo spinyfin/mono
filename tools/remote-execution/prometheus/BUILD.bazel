@@ -26,6 +26,22 @@ alias(
 )
 
 sh_test(
+    name = "disk_alert_test",
+    size = "small",
+    srcs = ["disk_alert_test.sh"],
+    data = [
+        "disk_alert_test.py",
+        ":promtool",
+        "//tools/remote-execution/grafana:alert_preview.py",
+        "//tools/remote-execution/grafana:alerting/nativelink-volumes.yaml",
+        "//tools/remote-execution/grafana:preview-volume-alerts.py",
+    ],
+    env = {
+        "PROMTOOL": "$(rootpath :promtool)",
+    },
+)
+
+sh_test(
     name = "prometheus_test",
     size = "small",
     srcs = ["test.sh"],

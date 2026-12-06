@@ -1,0 +1,87 @@
+"""Evaluate committed disk alert PromQL with the pinned promtool via Bazel."""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+GRAFANA = Path(__file__).resolve().parents[1] / "grafana"
+sys.path.insert(0, str(GRAFANA))
+spec = importlib.util.spec_from_file_location("preview", GRAFANA / "preview-volume-alerts.py")
+preview = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(preview)
+
+
+def rule(uid):
+    text = (GRAFANA / "alerting/nativelink-volumes.yaml").read_text()
+    block = text.split(f"      - uid: {uid}\n", 1)[1].split("      - uid:", 1)[0]
+    # These provisioned rules use a single folded PromQL line. Read the
+    # committed expression rather than a parallel test-only copy of it.
+    expr = re.search(r"              expr: >-\n                ([^\n]+)\n", block)[1]
+    return dict(uid=uid, data=[dict(model=dict(expr=expr))])
+
+
+def labels(**values):
+    return "{" + ",".join(f'{key}="{value}"' for key, value in sorted(values.items())) + "}"
+
+
+def query_test(expr, expected, series=()):
+    return dict(interval="30s", input_series=list(series), promql_expr_test=[
+        dict(expr=expr, eval_time="0m", exp_samples=expected)])
+
+
+class DiskAlertTests(unittest.TestCase):
+    def test_threshold_boundaries_and_missing_monitor_branches(self):
+        tests = []
+        for uid in ("nl-mac-disk-headroom", "nl-mac-disk-monitor-missing"):
+            for name, expr, expected in preview.disk_cases(rule(uid)):
+                self.assertNotIn("node_filesystem_", expr, name)
+                tests.append(query_test(expr, [dict(labels="{}", value=expected)]))
+        self.run_promtool(tests)
+
+    def test_per_host_labels_and_system_volume_exclusion(self):
+        series, samples = [], []
+        for host, available in (("healthy", 80e9), ("low", 39e9)):
+            for mount in ("/System/Volumes/Data", "/Volumes/ssd", "/System/Volumes/xarts"):
+                label = labels(instance=host, job="node", platform="macos", fstype="apfs",
+                               mountpoint=mount, device="fixture", device_error="")
+                space = available if mount != "/System/Volumes/xarts" else 1e6
+                for metric, value in (("avail", space), ("size", 245e9)):
+                    series.append(dict(series=f"node_filesystem_{metric}_bytes{label}",
+                                       values=str(value)))
+                if mount != "/System/Volumes/xarts":
+                    # PromQL arithmetic normalizes empty-valued labels away.
+                    expected_labels = label.replace('device_error="",', '')
+                    samples.append(dict(labels=expected_labels, value=int(host == "low")))
+        self.run_promtool([query_test(rule("nl-mac-disk-headroom")["data"][0]["model"]["expr"],
+                                     samples, series)])
+
+    def test_missing_host_is_not_hidden_by_healthy_host(self):
+        series = []
+        for host in ("healthy", "missing"):
+            label = labels(instance=host, job="node", platform="macos")
+            series.append(dict(series="up" + label, values="1"))
+        series.append(dict(series="node_filesystem_avail_bytes" + labels(
+            instance="healthy", job="node", platform="macos", mountpoint="/System/Volumes/Data"),
+            values="80000000000"))
+        samples = [dict(labels=labels(instance=host), value=value)
+                   for host, value in (("healthy", 0), ("missing", 1))]
+        self.run_promtool([query_test(
+            rule("nl-mac-disk-monitor-missing")["data"][0]["model"]["expr"], samples, series)])
+
+    def run_promtool(self, tests):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "rules-test.json"
+            path.write_text(json.dumps(dict(evaluation_interval="30s", tests=tests)))
+            result = subprocess.run([os.environ["PROMTOOL"], "test", "rules", str(path)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
