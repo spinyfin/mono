@@ -2,8 +2,9 @@
 
 The rule is exercised on changed-file sets against a small repository on disk
 and a recorded dependency graph; git and bazel are replaced by a function. The
-last class checks that pipeline-verify.yml, the two uploaded fragments,
-mac-app-build.sh and the rule in the script still describe the same thing.
+last class checks that pipeline.yml, the release fragment, the two
+uploaded fragments, mac-app-build.sh and the rule in the script still
+describe the same thing.
 """
 import importlib.util
 import json
@@ -511,51 +512,166 @@ def condition(lines):
     return next(line.split('if: ', 1)[1] for line in lines if line.startswith('    if: '))
 
 
-def evaluate(expression, branch, tag):
-    """Evaluate the few Buildkite conditional forms pipeline-verify.yml uses for these steps."""
-    joiner = '||' if '||' in expression else '&&'
-    assert not ('||' in expression and '&&' in expression), expression
-    results = []
-    for clause in expression.split(joiner):
-        subject, operator, operand = clause.split()
-        assert operator in ('==', '!=', '=~', '!~'), clause
-        value = {'build.branch': branch, 'build.tag': tag}[subject]
+_IF_TOKEN = re.compile(
+    r'\s+|'
+    r'&&|\|\||==|!=|=~|!~|[()]|'
+    r'build\.env\("[^"]*"\)|'
+    r'build\.[A-Za-z_]+|'
+    r'"[^"]*"|'
+    r'/[^/]*/|'
+    r'null'
+)
+
+
+def tokenize_if(expression):
+    tokens = []
+    pos = 0
+    while pos < len(expression):
+        match = _IF_TOKEN.match(expression, pos)
+        if not match:
+            raise AssertionError('unparsed Buildkite if at %r' % expression[pos:pos + 40])
+        token = match.group()
+        pos = match.end()
+        if token.strip():
+            tokens.append(token)
+    return tokens
+
+
+class IfParser:
+    """Evaluates the Buildkite `if` forms pipeline.yml uses for these steps."""
+
+    def __init__(self, tokens, branch, tag, source, env):
+        self.tokens = tokens
+        self.i = 0
+        self.branch = branch
+        self.tag = tag
+        self.source = source
+        self.env = env
+
+    def peek(self):
+        return self.tokens[self.i] if self.i < len(self.tokens) else None
+
+    def take(self, expected=None):
+        token = self.peek()
+        if expected is not None and token != expected:
+            raise AssertionError('expected %r got %r' % (expected, token))
+        if token is None:
+            raise AssertionError('unexpected end of Buildkite if')
+        self.i += 1
+        return token
+
+    def parse(self):
+        value = self.parse_or()
+        if self.peek() is not None:
+            raise AssertionError('trailing %r' % self.tokens[self.i:])
+        return value
+
+    def parse_or(self):
+        value = self.parse_and()
+        while self.peek() == '||':
+            self.take()
+            rhs = self.parse_and()
+            value = value or rhs
+        return value
+
+    def parse_and(self):
+        value = self.parse_primary()
+        while self.peek() == '&&':
+            self.take()
+            rhs = self.parse_primary()
+            value = value and rhs
+        return value
+
+    def parse_primary(self):
+        if self.peek() == '(':
+            self.take()
+            value = self.parse_or()
+            self.take(')')
+            return value
+        return self.parse_comparison()
+
+    def parse_comparison(self):
+        subject = self.take()
+        operator = self.take()
+        operand = self.take()
+        value = self.resolve(subject)
         if operand == 'null':
             result = value is None
         elif operand.startswith('/'):
-            result = re.search(operand.strip('/'), value) is not None
+            result = re.search(operand.strip('/'), value or '') is not None
         else:
             result = value == operand.strip('"')
-        results.append(result if operator in ('==', '=~') else not result)
-    return any(results) if joiner == '||' else all(results)
+        if operator in ('==', '=~'):
+            return result
+        if operator in ('!=', '!~'):
+            return not result
+        raise AssertionError(operator)
+
+    def resolve(self, subject):
+        if subject == 'build.branch':
+            return self.branch
+        if subject == 'build.tag':
+            return self.tag
+        if subject == 'build.source':
+            return self.source
+        match = re.match(r'^build\.env\("([^"]*)"\)$', subject)
+        if match:
+            return self.env.get(match.group(1))
+        raise AssertionError(subject)
+
+
+def evaluate(expression, branch, tag, source='webhook', env=None):
+    """Evaluate the Buildkite conditional forms pipeline.yml uses for these steps."""
+    return IfParser(tokenize_if(expression), branch, tag, source, env or {}).parse()
 
 
 class PipelineTest(unittest.TestCase):
     """The pipeline files and the script agree, and exactly one step reports the check."""
 
+    ORDINARY = (
+        'build.branch != "main" || (build.source != "schedule" && '
+        'build.source != "ui" && build.source != "api") || '
+        'build.env("BOSS_SIGNING_PREFLIGHT") == "1"'
+    )
+    RELEASE = (
+        'build.branch == "main" && (build.source == "schedule" || '
+        'build.source == "ui" || build.source == "api") && '
+        'build.env("BOSS_SIGNING_PREFLIGHT") != "1"'
+    )
+
     def test_release_upload_and_verification_gates(self):
         bootstrap = steps('pipeline.yml')
-        self.assertEqual(len(bootstrap), 4)
-        ordinary = '\n'.join(step('pipeline.yml', 'verification-upload'))
-        self.assertIn('pipeline upload .buildkite/pipeline-verify.yml', ordinary)
+        self.assertEqual(len(bootstrap), 7)
+        self.assertEqual([key for lines in bootstrap for line in lines
+                          if line.startswith('    key: ')
+                          for key in [line.split('"')[1]]],
+                         ['boss-signing-preflight', 'bazel-build-test',
+                          'mac-app-build', 'mac-app-build-decide', 'checks',
+                          'boss-release-decide'])
         decide = step('pipeline.yml', 'boss-release-decide')
-        for key in ['verification-upload', 'boss-release-decide']:
-            upload = '\n'.join(step('pipeline.yml', key))
-            self.assertIn('    retry:\n      automatic:\n        - exit_status: "*"\n          limit: 2\n        - signal_reason: agent_stop\n          limit: 2', upload)
+        decide_text = '\n'.join(decide)
+        self.assertIn('pipeline upload .buildkite/pipeline-verify.yml',
+                      (BUILDKITE / 'steps' / 'boss-release-decide.sh').read_text())
+        self.assertIn('    retry:\n      automatic:\n        - exit_status: "*"\n          limit: 2\n        - signal_reason: agent_stop\n          limit: 2', decide_text)
+        self.assertEqual(condition(decide), self.RELEASE)
+        self.assertEqual(condition(step('pipeline.yml', 'bazel-build-test')), self.ORDINARY)
+        self.assertEqual(condition(step('pipeline.yml', 'checks')), self.ORDINARY)
         release = step('pipeline-verify.yml', 'boss-release')
         warm = step('pipeline-verify.yml', 'boss-release-warm')
         self.assertEqual(condition(decide), condition(release))
         self.assertEqual(condition(warm), condition(release))
-        self.assertIn('build.branch != "main"', ordinary)
-        self.assertIn('build.source != "schedule" && build.source != "ui" && build.source != "api"', ordinary)
-        self.assertIn('build.env("BOSS_SIGNING_PREFLIGHT") == "1"', ordinary)
         release_text = '\n'.join(release)
-        for key in ['bazel-build-test', 'mac-app-build', 'checks', 'boss-release-warm']:
+        for key in ['bazel-build-test-release', 'mac-app-build-release',
+                    'checks-release', 'boss-release-warm']:
             self.assertIn('      - "%s"' % key, release_text)
         self.assertNotIn('allow_dependency_failure', release_text)
         self.assertNotIn('depends_on:', '\n'.join(warm))
         self.assertIn('queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"', '\n'.join(warm))
         self.assertIn('queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"', release_text)
+        warm_text = '\n'.join(warm)
+        self.assertIn('        - exit_status: -1 # agent lost\n          limit: 1', warm_text)
+        self.assertIn('        - exit_status: 143 # job killed / SIGTERM\n          limit: 1', warm_text)
+        self.assertIn('        - signal_reason: agent_stop\n          limit: 1', warm_text)
 
     BUILDS = [
         ('main', None, True),
@@ -567,32 +683,67 @@ class PipelineTest(unittest.TestCase):
         ('maintenance', None, False),
     ]
 
-    def test_each_build_gets_the_static_step_or_the_decision_never_both(self):
-        static = condition(step('pipeline-verify.yml', 'mac-app-build'))
-        decide = condition(step('pipeline-verify.yml', 'mac-app-build-decide'))
+    def test_each_ordinary_build_gets_the_static_step_or_the_decision_never_both(self):
+        static = condition(step('pipeline.yml', 'mac-app-build'))
+        decide = condition(step('pipeline.yml', 'mac-app-build-decide'))
         for branch, tag, always in self.BUILDS:
             with self.subTest(branch=branch, tag=tag):
-                self.assertEqual(evaluate(static, branch, tag), always)
-                self.assertEqual(evaluate(decide, branch, tag), not always)
+                self.assertEqual(evaluate(static, branch, tag, source='webhook'), always)
+                self.assertEqual(evaluate(decide, branch, tag, source='webhook'), not always)
                 # The script holds the same rule, for a build that reaches it anyway.
                 self.assertEqual(decision.always_run_build(branch, tag or '', 'main') is not None, always)
 
+    def test_release_builds_exclude_static_verification(self):
+        for source in ['schedule', 'ui', 'api']:
+            with self.subTest(source=source):
+                for key in ['bazel-build-test', 'mac-app-build', 'checks']:
+                    self.assertFalse(
+                        evaluate(condition(step('pipeline.yml', key)),
+                                 branch='main', tag=None, source=source),
+                        key)
+                self.assertTrue(
+                    evaluate(condition(step('pipeline.yml', 'boss-release-decide')),
+                             branch='main', tag=None, source=source))
+                self.assertFalse(
+                    evaluate(condition(step('pipeline.yml', 'mac-app-build-decide')),
+                             branch='main', tag=None, source=source))
+        preflight = {'BOSS_SIGNING_PREFLIGHT': '1'}
+        self.assertTrue(
+            evaluate(condition(step('pipeline.yml', 'bazel-build-test')),
+                     branch='main', tag=None, source='schedule', env=preflight))
+        self.assertFalse(
+            evaluate(condition(step('pipeline.yml', 'boss-release-decide')),
+                     branch='main', tag=None, source='schedule', env=preflight))
+
     def test_uploaded_step_is_the_static_step_under_another_key(self):
         static = [line.replace('key: "mac-app-build"', 'key: "mac-app-build-branch"')
-                  for line in step('pipeline-verify.yml', 'mac-app-build') if not line.startswith('    if: ')]
+                  for line in step('pipeline.yml', 'mac-app-build') if not line.startswith('    if: ')]
         self.assertEqual(static, step('pipeline-mac-app-build.yml', 'mac-app-build-branch'))
         self.assertEqual(len(steps('pipeline-mac-app-build.yml')), 1)
+
+    def test_release_fragment_verification_matches_static_under_other_keys(self):
+        for static_key, release_key in [
+            ('bazel-build-test', 'bazel-build-test-release'),
+            ('mac-app-build', 'mac-app-build-release'),
+            ('checks', 'checks-release'),
+        ]:
+            static = [line.replace('key: "%s"' % static_key, 'key: "%s"' % release_key)
+                      for line in step('pipeline.yml', static_key) if not line.startswith('    if: ')]
+            self.assertEqual(static, step('pipeline-verify.yml', release_key), static_key)
 
     def test_uploaded_steps_do_not_reuse_a_key_of_pipeline_yml(self):
         # A step excluded by its `if` still holds its key, and Buildkite
         # rejects an upload that uses it again.
-        taken = {line.split('"')[1] for lines in steps('pipeline-verify.yml') for line in lines
+        taken = {line.split('"')[1] for lines in steps('pipeline.yml') for line in lines
                  if line.startswith('    key: ')}
         self.assertIn('mac-app-build', taken)
-        for path in ['pipeline-mac-app-build.yml', 'pipeline-mac-app-build-skipped.yml']:
+        self.assertIn('bazel-build-test', taken)
+        self.assertIn('checks', taken)
+        for path in ['pipeline-verify.yml', 'pipeline-mac-app-build.yml',
+                     'pipeline-mac-app-build-skipped.yml']:
             for lines in steps(path):
                 key = next(line.split('"')[1] for line in lines if line.startswith('    key: '))
-                self.assertNotIn(key, taken, path)
+                self.assertNotIn(key, taken, '%s %s' % (path, key))
 
     def test_skipped_step_reports_the_required_check_without_a_mac(self):
         self.assertEqual(len(steps('pipeline-mac-app-build-skipped.yml')), 1)
@@ -604,15 +755,17 @@ class PipelineTest(unittest.TestCase):
         self.assertNotIn('.sh', skipped)  # it runs no step script, so no bazel
 
     def test_only_mac_app_build_steps_report_the_required_check(self):
-        for path in ['pipeline-verify.yml', 'pipeline-mac-app-build.yml', 'pipeline-mac-app-build-skipped.yml']:
+        for path in ['pipeline.yml', 'pipeline-verify.yml',
+                     'pipeline-mac-app-build.yml', 'pipeline-mac-app-build-skipped.yml']:
             for lines in steps(path):
                 reports = any('context: "buildkite/mono/mac-app-build"' in line for line in lines)
                 expected = ('    key: "mac-app-build"' in lines
-                            or '    key: "mac-app-build-branch"' in lines)
+                            or '    key: "mac-app-build-branch"' in lines
+                            or '    key: "mac-app-build-release"' in lines)
                 self.assertEqual(reports, expected, lines[0])
 
     def test_decision_runs_on_any_agent(self):
-        decide = '\n'.join(step('pipeline-verify.yml', 'mac-app-build-decide'))
+        decide = '\n'.join(step('pipeline.yml', 'mac-app-build-decide'))
         self.assertIn('queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"', decide)
         self.assertIn('command: ".buildkite/steps/mac-app-build-decide.sh"', decide)
 

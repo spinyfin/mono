@@ -1,6 +1,6 @@
 # Buildkite: Boss release setup
 
-This document is the operator checklist for the **Boss release step** — the `boss-release` step in the existing `mono` pipeline that builds `Boss.app` and publishes it as `Boss-1.0.N.zip` on a GitHub Release of `spinyfin/mono` tagged `boss-v1.0.N`. Unlike checkleft, Boss is **not** a separately registered pipeline: it is one step inside [`.buildkite/pipeline-verify.yml`](../../../.buildkite/pipeline-verify.yml), gated on `main`, the three verification steps and the release warm build going green. The bootstrap in `pipeline.yml` checks for an already-published HEAD before uploading those steps on scheduled/UI/API release builds; ordinary builds upload verification immediately.
+This document is the operator checklist for the **Boss release step** — the `boss-release` step in the existing `mono` pipeline that builds `Boss.app` and publishes it as `Boss-1.0.N.zip` on a GitHub Release of `spinyfin/mono` tagged `boss-v1.0.N`. Unlike checkleft, Boss is **not** a separately registered pipeline: it is one step inside [`.buildkite/pipeline-verify.yml`](../../../.buildkite/pipeline-verify.yml), gated on `main`, the three verification steps and the release warm build going green. Ordinary builds declare verification in `pipeline.yml`. Main schedule/UI/API builds run `boss-release-decide` first, which uploads that fragment only when the run is not a confirmed no-op (already published, no release-affecting changes, or a scheduled unpublished draft).
 
 Version resolution, skip/idempotency, notes, the draft GitHub Release, the `.sha256` sidecar, verification, and publish are owned by the shared `//tools/release` tool. This step keeps only what is unique to Boss: loading `BOSS_SHAKE_*` compile secrets, the GhosttyKit stub, `bazel build --config=release -c opt --define=...`, build-event `.zip` discovery, and signing and notarizing the app before it is uploaded. The parallel warm step uses the same shared build flags, runs the two bundle-dependent installer tests against the opt app, and never signs or publishes. See [pipeline shape](../../../.buildkite/README.md#pipeline-shape).
 
@@ -18,7 +18,7 @@ The published app is signed with a Developer ID Application certificate, notariz
 
 ## How releases are triggered
 
-The `boss-release` step in `.buildkite/pipeline.yml` only fires when
+The `boss-release` step in `.buildkite/pipeline-verify.yml` only fires when
 `BUILDKITE_SOURCE` is `schedule`, `ui`, or `api`. It does **not** fire on every
 merge to main. There are two normal trigger paths:
 
@@ -27,7 +27,7 @@ merge to main. There are two normal trigger paths:
 | Hourly cron schedule              | Every hour at :00 | Skips if no Boss-affecting changes since last `boss-v*` tag |
 | `boss release` CLI (or BK UI/API) | On demand         | Always releases (skips change-detection)                    |
 
-A push or pull-request build never reaches this step (`pipeline.yml`'s `if:`), and the shared tool also refuses those trigger sources as defence in depth.
+A push or pull-request build never reaches this step (`boss-release-decide` in `pipeline.yml` and the step's `if:` in `pipeline-verify.yml`), and the shared tool also refuses those trigger sources as defence in depth.
 
 ---
 

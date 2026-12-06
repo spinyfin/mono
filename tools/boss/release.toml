@@ -8,7 +8,18 @@
 repo = "spinyfin/mono"
 tag_prefix = "boss-v"
 title_prefix = "Boss"
-change_paths = ["tools/boss/", ".buildkite/steps/boss-release.sh", ".buildkite/pipeline.yml"]
+change_paths = [
+  "tools/boss/",
+  ".buildkite/steps/boss-release.sh",
+  ".buildkite/pipeline.yml",
+  ".buildkite/pipeline-verify.yml",
+  ".buildkite/steps/bazel-step-flags.sh",
+  ".buildkite/steps/boss-release-build.sh",
+  ".buildkite/steps/boss-release-output.py",
+  ".buildkite/steps/boss-release-skip.sh",
+  ".buildkite/steps/boss-release-decide.sh",
+  ".buildkite/steps/boss-release-warm.sh",
+]
 required_assets = ["Boss-{version}.zip"]
 optional_assets = []
 

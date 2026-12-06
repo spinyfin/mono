@@ -139,8 +139,8 @@ sh_test(
 # change to the app, to the engine it bundles, or to Bazel or CI configuration
 # runs; a change to docs or to an unrelated tool skips; and a decision that
 # cannot be made (failed query, failed git) runs. It also checks that
-# pipeline-verify.yml, the two fragments the decision uploads, mac-app-build.sh and
-# the rule still describe the same step.
+# pipeline.yml, the release fragment, the two fragments the decision uploads,
+# mac-app-build.sh and the rule still describe the same step.
 sh_test(
     name = "mac_app_build_decision_test",
     size = "small",
@@ -148,6 +148,7 @@ sh_test(
     data = [
         "mac_app_build_decision_test.py",
         "//.buildkite:pipeline_ymls",
+        "//.buildkite/steps:boss-release-decide.sh",
         "//.buildkite/steps:boss-release-mode.sh",
         "//.buildkite/steps:clippy-manual-targets.sh",
         "//.buildkite/steps:integrity-bazel.sh",

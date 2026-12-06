@@ -2,15 +2,17 @@
 # into a build that needs it (see "Deciding whether mac-app-build runs" in
 # README.md).
 #
-# It is the mac-app-build step of pipeline-verify.yml without the `if` and under a
+# It is the mac-app-build step of pipeline.yml without the `if` and under a
 # key of its own, and //.buildkite/steps/tests:mac_app_build_decision_test
 # fails if the two differ in anything else. The key has to differ: in a build
-# that uploads this file the step in pipeline-verify.yml is excluded by its `if`, but
+# that uploads this file the step in pipeline.yml is excluded by its `if`, but
 # an excluded step still holds its key, and Buildkite rejects an upload that
 # reuses one ("The key ... has already been used by another step in this
 # build"). The commit-status context is the same, so the required check is.
 # Builds of the default branch, merge-queue branches, release branches and tags
-# use the step in pipeline-verify.yml and never upload this file.
+# use the step in pipeline.yml (or, on a main schedule/ui/api release build,
+# the mac-app-build-release copy in pipeline-verify.yml) and never upload this
+# file.
 
 steps:
   - label: ":apple: mac-app-build"
