@@ -584,6 +584,18 @@ fn every_control_rule_appears_exactly_once_in_treated_rules_plus_brief_across_ki
                     "{ctx} universal rule `{needle}` must appear exactly once"
                 );
             }
+
+            // 11. Worker rules teach `propose effort-escalation` with `--level` and `--reason` on every driver.
+            assert!(
+                slim_rules.contains(
+                    "\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\""
+                ),
+                "{ctx} worker rules must teach propose effort-escalation with --level and --reason"
+            );
+            assert!(
+                !slim_rules.contains("[effort-escalation]"),
+                "{ctx} worker rules must not teach the retired text marker"
+            );
         }
     }
 }
@@ -665,6 +677,17 @@ fn pointer_targets_exist_and_single_occurrence_holds_across_all_seam_combination
                         "{ctx} universal rule `{needle}` must appear exactly once"
                     );
                 }
+
+                assert!(
+                    rules.contains(
+                        "\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\""
+                    ),
+                    "{ctx} worker rules must teach propose effort-escalation with --level and --reason"
+                );
+                assert!(
+                    !rules.contains("[effort-escalation]"),
+                    "{ctx} worker rules must not teach the retired text marker"
+                );
 
                 // The two-hour hard cap and the still-compiling rule: stated
                 // once on every driver, including those whose preamble

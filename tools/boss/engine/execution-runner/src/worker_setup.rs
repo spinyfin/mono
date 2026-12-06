@@ -150,6 +150,20 @@ pub fn render_claude_md(input: &WorkerSetupInput, preamble: &str, config_dir: &s
     )
 }
 
+/// Short effort-escalation section appended to worker rules and specialized
+/// spawn prompts so every worker kind and driver is taught the synchronous
+/// `propose effort-escalation` command rather than the retired text marker.
+pub(crate) fn effort_escalation_directive(boss: &str) -> String {
+    format!(
+        "\n## If the work is bigger than estimated\n\
+         \n\
+         Call `{boss} propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"` \
+         when the assigned work needs a higher effort tier than it was classified at. \
+         Submission is synchronous and validated immediately: the engine records the new effort level \
+         for the next dispatch. Never print a text marker for effort escalation.\n"
+    )
+}
+
 /// Same as [`render_claude_md`], with an explicit Boss CLI spelling.
 /// Restricted Grok kinds pass `boss`; every other spawn passes
 /// [`boss_engine_worker_bin::WORKER_BOSS_INVOCATION`].
@@ -174,6 +188,7 @@ pub fn render_claude_md_with_invocation(
             rules.push_str(operator_question::GUIDANCE);
         }
     }
+    rules.push_str(&effort_escalation_directive(boss));
     rules.push('\n');
     rules
 }

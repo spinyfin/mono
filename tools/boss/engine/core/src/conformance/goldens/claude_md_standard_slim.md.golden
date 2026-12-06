@@ -413,3 +413,7 @@ This is not a Yes/No question: the card shows buttons named **Split** and **Bypa
 
 Before submitting, read only Context, Question, the two options (Yes and No, or Split and Bypass limit), and Recommendation. Can someone who has never seen the work decide what each button will do? If not, rewrite those parts yourself. This writing contract does not change when a question is warranted or grant permission to bypass checks.
 
+## If the work is bigger than estimated
+
+Call `"$BOSS_BIN" propose effort-escalation --level <trivial|small|medium|large|max> --reason "<why>"` when the assigned work needs a higher effort tier than it was classified at. Submission is synchronous and validated immediately: the engine records the new effort level for the next dispatch. Never print a text marker for effort escalation.
+
