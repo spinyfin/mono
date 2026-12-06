@@ -51,7 +51,7 @@ final class FindingDecisionRenderTests: XCTestCase {
             itemID: "old-links", choices: BossOperatorQuestionCapture.scopeChoices, selection: nil,
             recommendation: recommendation, onSelect: { _ in }
         ))
-        XCTAssertNotEqual(plain, highlighted, "The recommended button must have a visible highlight and reason")
+        XCTAssertNotEqual(plain, highlighted, "The recommended button must have a visible highlight and badge")
         let before = try render(WorkBoardCardOperatorQuestion(slice: .init(presentation: BossOperatorQuestionCapture.scopeExampleQuestion(after: false))))
         let after = try render(WorkBoardCardOperatorQuestion(slice: .init(presentation: BossOperatorQuestionCapture.scopeExampleQuestion(after: true))))
         XCTAssertNotEqual(before, after, "The full five-part explanation must render inline")
@@ -84,6 +84,91 @@ final class FindingDecisionRenderTests: XCTestCase {
             XCTAssertNotNil(
                 findIdentifier("operator-question-text", in: host),
                 "The confirmation headline must stay visible above the five-part explanation"
+            )
+        }
+    }
+
+    func testItemRowKeepsFileLinkWithStructuredExplanation() throws {
+        withAccessibilityTree {
+            let item = OperatorChoiceItem(
+                id: "old-links",
+                label: "Clean up the old revision order?",
+                file: "tools/boss/engine/work-db/src/revision_helpers.rs",
+                detail: BossOperatorQuestionCapture.scopeExample
+            )
+            let subject = OperatorQuestionSubject(
+                prNumber: 4253,
+                prURL: "https://github.com/spinyfin/mono/pull/4253"
+            )
+            let host = hosted(
+                OperatorQuestionItemRow(
+                    item: item,
+                    subject: subject,
+                    choices: BossOperatorQuestionCapture.scopeChoices
+                ),
+                size: CGSize(width: 460, height: 900)
+            )
+            XCTAssertNotNil(
+                findIdentifier("operator-question-item-file-old-links", in: host),
+                "The file link must remain visible when a structured explanation parses"
+            )
+        }
+    }
+
+    func testRecommendationChoiceAndReasonAreTrimmed() throws {
+        let padded = BossOperatorQuestionCapture.scopeExample.replacingOccurrences(
+            of: "Recommendation:\nOut of scope: drop\n",
+            with: "Recommendation:\nOut of scope: drop   \n\n  "
+        )
+        let explanation = try XCTUnwrap(FindingDecisionExplanation(
+            padded, choices: BossOperatorQuestionCapture.scopeChoices
+        ))
+        XCTAssertEqual(explanation.choice, "Out of scope: drop")
+        XCTAssertFalse(explanation.reason.hasPrefix("\n"))
+        XCTAssertFalse(explanation.reason.hasPrefix(" "))
+        XCTAssertTrue(explanation.reason.hasPrefix("A short-lived ordering difference"))
+    }
+
+    func testUnmatchedRecommendationChoiceFallsBackToLegacy() {
+        let unmatched = BossOperatorQuestionCapture.scopeExample.replacingOccurrences(
+            of: "Out of scope: drop",
+            with: "Ignore this finding"
+        )
+        XCTAssertNil(
+            FindingDecisionExplanation(unmatched, choices: BossOperatorQuestionCapture.scopeChoices),
+            "An unrecognized recommendation choice must fall back to the legacy renderer"
+        )
+    }
+
+    func testPreparingFlagParsingAndDefaultAbsence() throws {
+        var payload: [String: Any] = [
+            "id": "q-1",
+            "text": "Keep this finding out of the PR?",
+            "answer_type": [
+                "kind": "multiple_choice",
+                "choices": BossOperatorQuestionCapture.confirmationChoices
+            ],
+            "explanation": "Plain explanation.",
+            "asked_at": "2026-12-04T12:00:00Z"
+        ]
+        let withoutPreparing = try XCTUnwrap(OperatorQuestion.parse(payload))
+        XCTAssertFalse(withoutPreparing.preparing)
+
+        payload["preparing"] = true
+        let withPreparing = try XCTUnwrap(OperatorQuestion.parse(payload))
+        XCTAssertTrue(withPreparing.preparing)
+
+        withAccessibilityTree {
+            let presentation = OperatorQuestionPresentation(
+                question: withoutPreparing, answerInFlight: false, errorMessage: nil
+            )
+            let host = hosted(
+                WorkBoardCardOperatorQuestion(slice: .init(presentation: presentation)),
+                size: CGSize(width: 460, height: 600)
+            )
+            XCTAssertNil(
+                findIdentifier("operator-question-preparing", in: host),
+                "The preparing note must be absent by default when preparing is omitted"
             )
         }
     }

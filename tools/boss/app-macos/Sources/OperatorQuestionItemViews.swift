@@ -59,18 +59,19 @@ struct OperatorQuestionItemRow: View {
     @State private var showingDetail = false
 
     var body: some View {
+        let explanation = item.detail.flatMap { FindingDecisionExplanation($0, choices: choices) }
         VStack(alignment: .leading, spacing: 3) {
             Text(item.label)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("operator-question-item-label-\(item.id)")
-            if let explanation = FindingDecisionExplanation(item.detail ?? "", choices: choices) {
-                FindingDecisionContent(explanation: explanation)
-            } else if let file = item.file {
+            if let file = item.file {
                 fileView(file)
             }
-            if let detail = item.detail, FindingDecisionExplanation(detail, choices: choices) == nil {
+            if let explanation {
+                FindingDecisionContent(explanation: explanation)
+            } else if let detail = item.detail {
                 DisclosureGroup("Details", isExpanded: $showingDetail) {
                     Text(detail)
                         .font(.caption)

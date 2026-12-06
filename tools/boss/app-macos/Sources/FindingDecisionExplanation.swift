@@ -35,11 +35,13 @@ struct FindingDecisionExplanation: Equatable {
         parts.append(lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
         guard next >= 5, parts.prefix(5).allSatisfy({ !$0.isEmpty }) else { return nil }
         let recommendation = parts[4].split(separator: "\n", maxSplits: 1).map(String.init)
-        guard recommendation.count == 2, choices.contains(recommendation[0]),
-              !recommendation[1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard recommendation.count == 2 else { return nil }
+        let choice = recommendation[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = recommendation[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard choices.contains(choice), !reason.isEmpty else { return nil }
         self.parts = Array(parts.prefix(4))
-        choice = recommendation[0]
-        reason = recommendation[1]
+        self.choice = choice
+        self.reason = reason
         details = parts.count > 5 ? parts[5] : nil
     }
 }
@@ -75,10 +77,9 @@ struct FindingRecommendationLabel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(choice)
-            if recommendation?.choice == choice, let recommendation {
+            if recommendation?.choice == choice {
                 Label("Recommended", systemImage: "star.fill")
                     .font(.caption.bold()).foregroundStyle(Color.accentColor)
-                Text(recommendation.reason).font(.caption)
             }
         }
         .multilineTextAlignment(.leading)
