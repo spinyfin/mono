@@ -9,9 +9,17 @@ pub(super) async fn dispatch_request(ctx: Dispatch, request: FrontendRequest, bu
         session_id: ctx.session_id.clone(),
         background: String::new(),
     };
-    attribution.scope(dispatch_attributed(ctx, request, bulk_read)).await;
+    // Build the attributed future off this frame. `dispatch_attributed`'s first
+    // poll still contains the per-verb match; constructing that future inline
+    // here would put a copy of it on every connection's stack.
+    attribution
+        .scope(boss_engine_utils::heap_future::on_heap(|| {
+            dispatch_attributed(ctx, request, bulk_read)
+        }))
+        .await;
 }
 
+#[inline(never)]
 async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_read: bool) {
     if read_admission::read_lane(&request) != read_admission::ReadLane::Ordered
         && !matches!(request, FrontendRequest::GetWorkTree { .. })
