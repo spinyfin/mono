@@ -703,8 +703,8 @@ async fn task_answer_resolves_short_id_with_boss_product_and_finds_earlier_execu
         "{shown}"
     );
 
-    // Without BOSS_PRODUCT or --product, bare `T1` across two products reports
-    // ambiguity rather than claiming no question exists.
+    // Without BOSS_PRODUCT or --product, an unscoped short id shared by two
+    // products reports ambiguity rather than claiming no question exists.
     let (code, unscoped_err) = run_boss_expect_failure_with_product_env(
         engine.socket_str(),
         None,
@@ -720,8 +720,9 @@ async fn task_answer_resolves_short_id_with_boss_product_and_finds_earlier_execu
         "must not mask short-id ambiguity as NotFound: {unscoped_err}"
     );
 
-    // With BOSS_PRODUCT=isse, `boss task answer --choice ... T1` resolves `isse`'s
-    // item, finds `earlier_exec`'s open question, and applies the `park` choice.
+    // With BOSS_PRODUCT=isse, `boss task answer --choice ...` with a short id
+    // resolves `isse`'s item, finds `earlier_exec`'s open question, and applies
+    // the `park` choice.
     let answered = run_boss_with_product_env(
         engine.socket_str(),
         Some("isse"),
@@ -805,9 +806,19 @@ async fn task_answer_lists_multiple_open_questions_and_errors_when_none_exists()
         "{missing_err}"
     );
 
-    // 2. Multiple open questions -> answering by work-item id fails with exit 6
-    //    listing every open question id, and answering by `oq_...` succeeds.
+    // 2. Multiple open questions (a direct open card plus an open deduplication
+    //    link to another item's canonical question, matching production schema
+    //    constraints) -> answering by work-item id fails with exit 6 listing
+    //    every open question id, and answering by `oq_...` succeeds.
+    let canonical_chore = create_chore(&mut client, &product.id, "Canonical question chore").await?;
     let db = engine.db()?;
+    let exec_canon = db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&canonical_chore.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Failed)
+            .build(),
+    )?;
     let exec_1 = db.create_execution(
         CreateExecutionInput::builder()
             .work_item_id(&multi_chore.id)
@@ -822,30 +833,42 @@ async fn task_answer_lists_multiple_open_questions_and_errors_when_none_exists()
             .status(ExecutionStatus::Failed)
             .build(),
     )?;
-    let q1 = boss_protocol::OperatorQuestion {
+    let q_direct = boss_protocol::OperatorQuestion {
         text: "First open question?".into(),
         answer_type: boss_protocol::OperatorAnswerType::YesNo,
         explanation: "Context:\nOne.\nYes:\nYes.\nNo:\nNo.\nRecommendation:\nYes.".into(),
     };
-    let q2 = boss_protocol::OperatorQuestion {
+    let q_shared = boss_protocol::OperatorQuestion {
         text: "Second open question?".into(),
         answer_type: boss_protocol::OperatorAnswerType::YesNo,
         explanation: "Context:\nTwo.\nYes:\nYes.\nNo:\nNo.\nRecommendation:\nYes.".into(),
     };
     {
         let conn = db.connect()?;
-        let q1_json = serde_json::to_string(&q1)?;
-        let q2_json = serde_json::to_string(&q2)?;
-        conn.execute_batch("DROP INDEX IF EXISTS operator_questions_one_open_per_item;")?;
+        let q_direct_json = serde_json::to_string(&q_direct)?;
+        let q_shared_json = serde_json::to_string(&q_shared)?;
         conn.execute(
             "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
              VALUES ('oq_cli_1', ?1, ?2, 'prop_c1', ?3, 'open', '1000'),
-                    ('oq_cli_2', ?1, ?4, 'prop_c2', ?5, 'open', '1001')",
-            (&multi_chore.id, &exec_1.id, &q1_json, &exec_2.id, &q2_json),
+                    ('oq_cli_2', ?4, ?5, 'prop_c2', ?6, 'open', '1001')",
+            (
+                &multi_chore.id,
+                &exec_1.id,
+                &q_direct_json,
+                &canonical_chore.id,
+                &exec_canon.id,
+                &q_shared_json,
+            ),
         )?;
         conn.execute(
-            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', autostart = 0 WHERE id = ?1",
-            [&multi_chore.id],
+            "INSERT INTO operator_question_links
+             (id, canonical_question_id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
+             VALUES ('oql_cli_1', 'oq_cli_2', ?1, ?2, 'prop_c3', ?3, 'open', '1002')",
+            (&multi_chore.id, &exec_2.id, &q_shared_json),
+        )?;
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', autostart = 0 WHERE id IN (?1, ?2)",
+            (&multi_chore.id, &canonical_chore.id),
         )?;
     }
 
@@ -864,6 +887,6 @@ async fn task_answer_lists_multiple_open_questions_and_errors_when_none_exists()
 
     let second_resolved =
         run_boss_with_product_env(engine.socket_str(), None, &["task", "answer", &multi_chore.id, "--yes"])?;
-    assert_eq!(second_resolved["id"], multi_chore.id);
+    assert_eq!(second_resolved["id"], canonical_chore.id);
     Ok(())
 }

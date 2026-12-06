@@ -1141,8 +1141,8 @@ async fn operator_question_rpc_surfaces_ambiguous_short_id_and_resolves_product_
         .unwrap()
         .unwrap();
 
-    // 1. Bare `T1` across two products must report short-id ambiguity rather
-    //    than masking the resolver failure as `OperatorQuestionError::NotFound`.
+    // 1. An unscoped short id shared by two products must report short-id ambiguity
+    //    rather than masking the resolver failure as `OperatorQuestionError::NotFound`.
     let sink = make_session_sink();
     crate::app::work_items::handle_operator_question(
         dispatch_for(&server_state, &sink, "session-cli", None),

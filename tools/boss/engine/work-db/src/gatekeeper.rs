@@ -632,7 +632,7 @@ pub(crate) fn restore_and_promote_queued_questions_in_tx(
 /// Promote a `pending_gatekeeper` question to `'open'` and park/flip the
 /// holding task to `blocked: awaiting_operator_answer`. Returns `true` when
 /// the row transitioned to `'open'`.
-fn promote_pending_question_to_open_in_tx(
+pub(crate) fn promote_pending_question_to_open_in_tx(
     conn: &Connection,
     event_id: Option<&str>,
     work_item_id: &str,
@@ -640,20 +640,7 @@ fn promote_pending_question_to_open_in_tx(
     now: &str,
 ) -> Result<bool> {
     let can_park = query_task(conn, work_item_id)?.is_some_and(|task| {
-        task.deleted_at.is_none()
-            && (matches!(
-                task.status,
-                boss_protocol::TaskStatus::Active | boss_protocol::TaskStatus::Todo
-            ) || (task.status == boss_protocol::TaskStatus::Blocked
-                && matches!(
-                    task.blocked_reason.as_deref(),
-                    Some(
-                        BLOCKED_REASON_AWAITING_GATEKEEPER
-                            | "awaiting_operator_answer"
-                            | "worker_failed"
-                            | "question_dismissed"
-                    )
-                )))
+        task.deleted_at.is_none() && crate::question_lookup::task_accepts_open_question_resolution(&task)
     });
     if !can_park {
         return Ok(false);
@@ -682,10 +669,7 @@ fn promote_pending_question_to_open_in_tx(
         )
         .optional()?
         .flatten();
-    crate::task_status_audit::execute(
-        conn,
-        "gatekeeper_passthrough",
-        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+    let sql = format!(
         "UPDATE tasks
          SET status = 'blocked',
              blocked_reason = 'awaiting_operator_answer',
@@ -697,8 +681,15 @@ fn promote_pending_question_to_open_in_tx(
            AND deleted_at IS NULL
            AND (status IN ('active', 'todo')
                 OR (status = 'blocked'
-                    AND blocked_reason IN (?4, 'awaiting_operator_answer', 'worker_failed', 'question_dismissed')))",
-        params![work_item_id, question_text, now, BLOCKED_REASON_AWAITING_GATEKEEPER,],
+                    AND blocked_reason IN {}))",
+        crate::question_lookup::PARKABLE_QUESTION_BLOCKED_REASONS_SQL
+    );
+    crate::task_status_audit::execute(
+        conn,
+        "gatekeeper_passthrough",
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        &sql,
+        params![work_item_id, question_text, now],
     )?;
     Ok(true)
 }

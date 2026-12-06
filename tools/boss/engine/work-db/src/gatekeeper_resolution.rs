@@ -184,18 +184,21 @@ fn finish_dependency_gate(
             "The prerequisite no longer blocks the asking item.",
         ));
     }
-    // `gatekeeper_mutation_context` suppresses `operator_questions_task_override`,
-    // so explicitly withdraw any open card/link before flipping to `dependency`.
-    tx.execute(
-        "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'reason_edited'
-         WHERE work_item_id = ?1 AND status = 'open'",
-        [&event.work_item_id],
-    )?;
-    crate::question_dedup::withdraw_links(tx, &event.work_item_id, "reason_edited")?;
-    crate::task_status_audit::execute(tx, "gatekeeper_dependency", ACTOR,
+    let changed = crate::task_status_audit::execute(tx, "gatekeeper_dependency", ACTOR,
         "UPDATE tasks SET blocked_reason = 'dependency', blocked_detail = NULL, autostart = 1,
          updated_at = ?2, last_status_actor = ?3 WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper'",
         params![event.work_item_id, now, ACTOR])?;
+    if changed > 0 {
+        // `gatekeeper_mutation_context` suppresses `operator_questions_task_override`,
+        // so withdraw any open card/link only when this transition actually
+        // flipped the item out of `awaiting_gatekeeper`.
+        tx.execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'reason_edited'
+             WHERE work_item_id = ?1 AND status = 'open'",
+            [&event.work_item_id],
+        )?;
+        crate::question_dedup::withdraw_links(tx, &event.work_item_id, "reason_edited")?;
+    }
     if let Some(task) = query_task(tx, &event.work_item_id)? {
         ensure_gated_continuation(tx, pending, event, &task, now)?;
     }
@@ -1005,7 +1008,8 @@ impl WorkDb {
         )?;
         if resumed > 0 {
             tx.execute(
-                "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'status_edited' WHERE work_item_id = ?1 AND status = 'open'",
+                "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'status_edited'
+                 WHERE work_item_id = ?1 AND status = 'open'",
                 [&event.work_item_id],
             )?;
             crate::question_dedup::withdraw_links(tx, &event.work_item_id, "status_edited")?;
