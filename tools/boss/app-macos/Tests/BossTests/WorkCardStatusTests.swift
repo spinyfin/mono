@@ -1271,4 +1271,82 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(rt.dispatchWaitBlocker?.stateLabel, "in review")
     }
 
+    func testQueueRejectedMergeGateDeduplicatesFindingAndCapsLongSummary() {
+        let longFinding = """
+        Review before merging: The AFTER patch makes two notable changes beyond the approved feature across multiple CLI test modules and wire schemas that should be checked carefully before merging. (1) `operator_question_flags_require_a_complete_question_and_typed_answer` moved. (2) `progression_verbs_pin_their_wire_shapes` changed.
+        """
+        var blockedTask = task()
+        blockedTask.mergeIntent = .init(
+            status: "needs_review",
+            approvedHeadSha: "e0049071234",
+            decidedHeadSha: "72498e11234",
+            detail: longFinding
+        )
+        blockedTask.mergeBlockingState = .init(
+            kind: MergeBlockingKind.queueRejected,
+            badgeLabel: "Queue rejected",
+            statusLine: longFinding,
+            tooltip: longFinding
+        )
+        blockedTask.aiReviewState = "review_not_required"
+        blockedTask.lastReviewedSha = "2a1fb2d1234"
+        let merge = status(blockedTask, .merge)
+
+        XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
+        XCTAssertNotNil(merge.findingSummary)
+        XCTAssertLessThanOrEqual(merge.findingSummary?.count ?? 0, 120)
+        XCTAssertTrue(merge.findingSummary?.hasSuffix("…") == true)
+        XCTAssertFalse(merge.findingDetails.isEmpty)
+        XCTAssertFalse(merge.detail.contains("The AFTER patch makes two notable changes"))
+        XCTAssertEqual(
+            merge.detail,
+            "e004907 → 72498e1\nAI review: none scheduled on current head (last reviewed 2a1fb2d)"
+        )
+        assertNoBodyLineRepeatsTitle(merge)
+    }
+
+    func testOlderHeadQualifierAndNonBlockingClearedStaleIntent() {
+        let annotated = "Review before merging (older head 72498e1, current head a73b10d): The AFTER patch dropped tests."
+        var uncoveredTask = task()
+        uncoveredTask.mergeIntent = .init(
+            status: "needs_review",
+            approvedHeadSha: "e0049071234",
+            decidedHeadSha: "72498e11234",
+            detail: "Review before merging: The AFTER patch dropped tests."
+        )
+        uncoveredTask.mergeBlockingState = .init(
+            kind: MergeBlockingKind.mergeBlocked,
+            badgeLabel: "Merge blocked",
+            statusLine: annotated,
+            tooltip: annotated
+        )
+        uncoveredTask.aiReviewState = "not_reviewed"
+        let uncoveredMerge = status(uncoveredTask, .merge)
+        XCTAssertEqual(uncoveredMerge.popoverTitle, "Merge blocked: review needed (older head 72498e1, current head a73b10d)")
+        XCTAssertEqual(uncoveredMerge.findingSummary, "The AFTER patch dropped tests.")
+
+        // Once engine clears mergeBlockingState on a covered newer head, card is not alarming and
+        // any remaining ended-intent warning stays behind disclosure with its older head named.
+        var clearedTask = task()
+        clearedTask.prMergeableState = "mergeable"
+        clearedTask.aiReviewState = "review_not_required"
+        clearedTask.lastReviewedSha = "2a1fb2d1234"
+        clearedTask.mergeIntent = .init(
+            status: "needs_review",
+            approvedHeadSha: "e0049071234",
+            decidedHeadSha: "72498e11234",
+            detail: "Review before merging: The AFTER patch dropped tests. (1) `operator_question_flags_require_a_complete_question_and_typed_answer` missing. (2) `effort_escalation_parses` missing."
+        )
+        clearedTask.mergeBlockingState = nil
+        let clearedMerge = status(clearedTask, .merge)
+        XCTAssertEqual(clearedMerge.tone, .neutral)
+        XCTAssertEqual(clearedMerge.summary, "Merge: not requested")
+        XCTAssertEqual(clearedMerge.findingSummary, "Older head 72498e1: The AFTER patch dropped tests.")
+        XCTAssertEqual(clearedMerge.findingDetails, [
+            "(1) `operator_question_flags_require_a_complete_question_and_typed_answer` missing.",
+            "(2) `effort_escalation_parses` missing.",
+        ])
+        XCTAssertFalse(clearedMerge.detail.contains("The AFTER patch dropped tests"))
+        XCTAssertTrue(clearedMerge.detail.contains("e004907 → 72498e1"))
+    }
 }
