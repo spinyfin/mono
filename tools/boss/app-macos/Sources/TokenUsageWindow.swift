@@ -1109,7 +1109,8 @@ struct TokenUsageWindow: View {
             )
         }
         if let measurement = node.measurement {
-            let reason = measurement.runsUnmeasured == measurement.runsTotal && measurement.runsTotal > 0
+            let applicable = measurement.tokenApplicableRuns
+            let reason = measurement.runsUnmeasured == applicable && applicable > 0
                 ? TokenUsageFormatter.noMeasuredReason(measurement, dominantCaveat: node.dominantCaveat)
                 : node.usageUnavailable
             return TokenUsageFormatter.coverageBadge(
@@ -1849,6 +1850,8 @@ struct TokenUsageInspector: View {
 
     @ViewBuilder
     private var runInspector: some View {
+        TokenUsageToolCallInspector(calls: node.runToolCalls)
+        Divider()
         labeled("Status", node.status)
         labeled("Model", node.model)
         if node.hasCredits {
@@ -1858,8 +1861,6 @@ struct TokenUsageInspector: View {
             Text(TokenUsageFormatter.creditsCell(for: node))
                 .font(.callout.monospacedDigit())
         }
-        TokenUsageToolCallInspector(calls: node.runToolCalls)
-        Divider()
         labeled("Host", node.hostId ?? "not recorded")
         labeled("Experiment arms", TokenUsageFormatter.experimentArms(node.experimentArms))
         labeled("Rounds", TokenUsageFormatter.recordedCount(node.rounds).display)

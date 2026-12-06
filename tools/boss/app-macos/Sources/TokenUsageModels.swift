@@ -267,6 +267,7 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
     var estimatedUsd: Double?
     var subscriptionEstimatedUsd: Double?
     /// Credit-billed runs left out of every token total (never counted as zero).
+    /// Included in `runsTotal` (`runsTotal == runsMeasured + runsUnmeasured + runsExcludedCreditBilled`).
     var runsExcludedCreditBilled: UInt32
     /// Credit-only totals grouped by unit; never mixed with tokens or dollars.
     var providerCredits: [ProviderCreditTotals]
@@ -275,6 +276,14 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
 
     var hasCredits: Bool {
         runsExcludedCreditBilled > 0 || !providerCredits.isEmpty
+    }
+
+    /// Runs eligible for token coverage (`runsTotal` minus credit-billed runs
+    /// that are intentionally excluded from token totals).
+    var tokenApplicableRuns: UInt32 {
+        runsTotal >= runsExcludedCreditBilled
+            ? runsTotal - runsExcludedCreditBilled
+            : runsMeasured + runsUnmeasured
     }
 
     init(
@@ -405,11 +414,10 @@ struct RunUsageRow: Codable, Equatable, Hashable, Sendable, Identifiable {
 
     var id: String { runId }
 
-    /// Kiro and other credit-billed runs are left out of token totals rather
-    /// than scored as zero tokens.
+    /// Whether the engine classified this run as credit-billed (left out of
+    /// token totals rather than scored as zero tokens).
     var isCreditBilled: Bool {
-        unpriceableCause == "credit_billed_unpriced"
-            || providerCredits != nil
+        caveats.contains { $0.code == "credit_billed" }
     }
 }
 

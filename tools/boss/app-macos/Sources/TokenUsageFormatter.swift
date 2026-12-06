@@ -121,7 +121,7 @@ enum TokenUsageFormatter {
             return .unknown(noMeasuredReason(measurement, dominantCaveat: dominantCaveat))
         }
         var annotation: String?
-        let hasUnmeasured = measurement.runsUnmeasured > 0 || measurement.runsMeasured < measurement.runsTotal
+        let hasUnmeasured = measurement.runsUnmeasured > 0 || measurement.runsMeasured < measurement.tokenApplicableRuns
         if measurement.tokensPartial || hasUnmeasured || spansCaptureBoundary {
             annotation = "floor"
         }
@@ -321,12 +321,22 @@ enum TokenUsageFormatter {
                     subscriptionEstimated
                 )
             }
+            var qualifiers: [String] = []
             if partial {
-                text += " (partial)"
+                qualifiers.append("partial")
+            }
+            if !unpricedCauses.isEmpty {
+                qualifiers.append("excl. \(formatUnpricedCauses(unpricedCauses))")
+            }
+            if !qualifiers.isEmpty {
+                text += " (\(qualifiers.joined(separator: ", ")))"
             }
             return .known(text)
         }
         if !unpricedCauses.isEmpty {
+            if unpricedCauses.count == 1 && unpricedCauses[0].cause == "subscription_unpriced" {
+                return .unknown("unpriced (subscription)")
+            }
             return .unknown("unpriced (\(formatUnpricedCauses(unpricedCauses)))")
         }
         if let cause = unpriceableCause {
@@ -342,9 +352,16 @@ enum TokenUsageFormatter {
         return nil
     }
 
-    /// Compact `cause ×N` list matching the CLI, used for USD cells and notes.
+    static func unpricedCauseLabel(_ cause: String) -> String {
+        switch cause {
+        case "subscription_unpriced": return "subscription"
+        default: return cause
+        }
+    }
+
+    /// Compact `cause ×N` list used for USD cells and notes.
     static func formatUnpricedCauses(_ causes: [UnpricedCauseCount]) -> String {
-        causes.map { "\($0.cause) ×\($0.runs)" }.joined(separator: ", ")
+        causes.map { "\(unpricedCauseLabel($0.cause)) ×\($0.runs)" }.joined(separator: ", ")
     }
 
     static func usdAmount(_ value: Double) -> String {
@@ -367,7 +384,7 @@ enum TokenUsageFormatter {
     }
 
     static func noMeasuredReason(_ measurement: CostMeasurement, dominantCaveat: String?) -> String {
-        if measurement.runsTotal == 0 && measurement.runsExcludedCreditBilled == 0 {
+        if measurement.runsTotal == 0 {
             return "no runs"
         }
         if let dominantCaveat, !dominantCaveat.isEmpty {
@@ -447,21 +464,22 @@ enum TokenUsageFormatter {
     /// beyond the `tokens_partial` flag the engine set.
     static func coverageBadge(measurement: CostMeasurement, reason: String? = nil) -> String {
         if measurement.runsTotal == 0 {
-            return measurement.runsExcludedCreditBilled > 0 ? "credit-billed" : "none"
+            return "none"
         }
-        if measurement.runsMeasured == 0 && measurement.runsExcludedCreditBilled > 0 && measurement.runsUnmeasured == 0 {
+        let applicable = measurement.tokenApplicableRuns
+        if applicable == 0 {
             return "credit-billed"
         }
-        if measurement.runsUnmeasured == measurement.runsTotal {
+        if measurement.runsUnmeasured == applicable {
             return reason.map { "none (\($0))" } ?? "none"
         }
         if measurement.tokensPartial {
-            return "partial \(measurement.runsMeasured)/\(measurement.runsTotal)"
+            return "partial \(measurement.runsMeasured)/\(applicable)"
         }
-        if measurement.runsMeasured == measurement.runsTotal {
+        if measurement.runsMeasured == applicable {
             return "complete"
         }
-        return "partial \(measurement.runsMeasured)/\(measurement.runsTotal)"
+        return "partial \(measurement.runsMeasured)/\(applicable)"
     }
 
     static func coverageBadge(
@@ -806,7 +824,7 @@ enum TokenUsageFormatter {
 
     static func creditsCell(for node: TokenUsageTableNode) -> String {
         if let credits = node.runProviderCredits {
-            return runCreditsCell(credits, creditBilled: true)
+            return runCreditsCell(credits, creditBilled: node.creditBilled)
         }
         if let measurement = node.measurement {
             return measurementCreditsCell(measurement)

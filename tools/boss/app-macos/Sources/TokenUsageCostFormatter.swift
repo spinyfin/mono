@@ -236,28 +236,13 @@ extension TokenUsageFormatter {
         var usd: Figure?
         var usdNote: String?
         if estimateUsd {
-            if let estimated = overall.estimatedUsd {
-                var text = usdAmount(estimated)
-                if let subscription = overall.subscriptionEstimatedUsd {
-                    text += String(
-                        format: " (of which $%.2f API-equivalent for subscription drivers)",
-                        subscription
-                    )
-                }
-                if overall.estimatedUsdPartial {
-                    text += " (partial)"
-                }
-                usd = .known(text)
-            } else if let figure = TokenUsageFormatter.usd(
-                estimated: nil,
+            usd = TokenUsageFormatter.usd(
+                estimated: overall.estimatedUsd,
                 partial: overall.estimatedUsdPartial,
-                unpriceableCause: overall.unpricedCauses.first?.cause,
-                unpricedCauses: overall.unpricedCauses
-            ) {
-                usd = figure
-            } else {
-                usd = .unknown("no estimate")
-            }
+                unpriceableCause: nil,
+                unpricedCauses: overall.unpricedCauses,
+                subscriptionEstimated: overall.subscriptionEstimatedUsd
+            ) ?? .unknown("no estimate")
             usdNote = "Estimate from a rate table, not billing."
         }
 

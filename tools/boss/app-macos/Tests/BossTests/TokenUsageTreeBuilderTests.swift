@@ -1499,6 +1499,7 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         kiro.executions[0].runs[0].coverage = .unmeasured
         kiro.executions[0].runs[0].tokens = nil
         kiro.executions[0].runs[0].totalTokens = nil
+        kiro.executions[0].runs[0].caveats = [UsageCaveat(code: "credit_billed", detail: "kiro_credit")]
         kiro.executions[0].runs[0].unpriceableCause = "credit_billed_unpriced"
         kiro.executions[0].runs[0].providerCredits = RunProviderCredits(
             unit: "kiro_credit",
@@ -1534,16 +1535,100 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         XCTAssertEqual(usd?.display, "— unpriced (credit_billed_unpriced)")
 
         let claude = sampleGrokLikeTask(id: "task_claude", driver: "claude", name: "Claude work", total: 40)
-        let mixed = sampleGroup(dimension: .project, value: "proj", label: "Proj", tasks: [claude, kiro])
+        var mixed = sampleGroup(dimension: .project, value: "proj", label: "Proj", tasks: [claude, kiro])
+        mixed.measurement = CostMeasurement(
+            usageUnavailable: [],
+            tokensPartial: false,
+            agentActiveMs: nil,
+            cacheCreationTokens: 0,
+            cacheReadTokens: 0,
+            estimatedUsdPartial: false,
+            inputTokens: 25,
+            outputTokens: 15,
+            runsMeasured: 1,
+            runsTotal: 2,
+            runsUnmeasured: 0,
+            runsZero: 0,
+            totalTokens: 40,
+            estimatedUsd: 1.25,
+            runsExcludedCreditBilled: 1,
+            providerCredits: kiro.direct.providerCredits,
+            unpricedCauses: [UnpricedCauseCount(cause: "credit_billed_unpriced", runs: 1)]
+        )
         let mixedRoots = TokenUsageTree.build(sampleReport(tasks: [], groups: [mixed]))
         let mixedGroup = try XCTUnwrap(mixedRoots.first)
-        XCTAssertNil(mixedGroup.unpriceableCause, "mixed subscription and credit-billed causes do not collapse")
+        XCTAssertNil(mixedGroup.unpriceableCause, "mixed priced and credit-billed runs must not tag the group credit_billed_unpriced")
+        XCTAssertEqual(
+            TokenUsageFormatter.usd(
+                estimated: mixedGroup.estimatedUsd,
+                partial: mixedGroup.estimatedUsdPartial,
+                unpriceableCause: mixedGroup.unpriceableCause,
+                unpricedCauses: mixedGroup.unpricedCauses
+            )?.display,
+            "est. $1.25 (excl. credit_billed_unpriced ×1)"
+        )
+        XCTAssertEqual(TokenUsageFormatter.measurementTotal(mixed.measurement).annotation, nil)
+        XCTAssertEqual(TokenUsageFormatter.coverageBadge(measurement: mixed.measurement), "complete")
         XCTAssertTrue(TokenUsageTree.containsCredits(mixedRoots))
         let mixedClaude = try XCTUnwrap(TokenUsageTree.firstNode(in: mixedRoots, where: {
             $0.kind == .run && $0.driver == "Claude"
         }))
         XCTAssertFalse(mixedClaude.creditBilled)
         XCTAssertEqual(TokenUsageFormatter.creditsCell(for: mixedClaude), "—")
+    }
+
+    func testEngineShapedGrokMeasurementKeepsSubscriptionLabel() throws {
+        var grok = sampleGrokLikeTask(id: "task_grok", driver: "grok", name: "Grok work", total: 500)
+        grok.direct.runsTotal = 2
+        grok.direct.runsMeasured = 2
+        grok.direct.estimatedUsd = nil
+        grok.direct.unpricedCauses = [UnpricedCauseCount(cause: "subscription_unpriced", runs: 2)]
+        grok.executions[0].measurement = grok.direct
+        grok.executions[0].runs[0].unpriceableCause = "subscription_unpriced"
+        var group = sampleGroup(dimension: .driver, value: "grok", label: "Grok", tasks: [grok])
+        group.measurement = grok.direct
+        let roots = TokenUsageTree.build(sampleReport(tasks: [], groups: [group]))
+        let groupNode = try XCTUnwrap(roots.first)
+        XCTAssertEqual(groupNode.unpriceableCause, "subscription_unpriced")
+        XCTAssertEqual(
+            TokenUsageFormatter.usd(
+                estimated: groupNode.estimatedUsd,
+                partial: groupNode.estimatedUsdPartial,
+                unpriceableCause: groupNode.unpriceableCause,
+                unpricedCauses: groupNode.unpricedCauses
+            )?.display,
+            "— unpriced (subscription)"
+        )
+    }
+
+    func testRunWithRecordedCreditsAndMeasuredTokensIsNotMaskedAsCreditBilled() throws {
+        var task = sampleGrokLikeTask(id: "task_hybrid", driver: "claude", name: "Hybrid run", total: 1_200)
+        task.executions[0].runs[0].coverage = .measured
+        task.executions[0].runs[0].totalTokens = 1_200
+        task.executions[0].runs[0].tokens = TokenClasses(input: 800, output: 400, cacheCreation: 0, cacheRead: 0)
+        task.executions[0].runs[0].caveats = []
+        task.executions[0].runs[0].providerCredits = RunProviderCredits(
+            unit: "provider_credit",
+            main: 0.25,
+            auxiliary: nil,
+            delegated: nil,
+            basis: nil
+        )
+        let roots = TokenUsageTree.build(sampleReport(tasks: [task]))
+        let run = try XCTUnwrap(TokenUsageTree.firstNode(in: roots, where: { $0.kind == .run }))
+        XCTAssertFalse(run.creditBilled, "without the engine credit_billed caveat, measured tokens must not be masked")
+        XCTAssertTrue(run.hasCredits)
+        XCTAssertEqual(TokenUsageFormatter.creditsCell(for: run), "0.25 provider_credit")
+        XCTAssertEqual(
+            TokenUsageFormatter.runTotal(
+                tokens: run.totalTokens,
+                coverage: run.coverage ?? .unmeasured,
+                caveats: run.caveats,
+                inputConvention: run.inputConvention ?? .unknown,
+                creditBilled: run.creditBilled
+            ).display,
+            "1,200"
+        )
     }
 
     func testCreditFieldsDecodeWhenOmittedOnTheWire() throws {

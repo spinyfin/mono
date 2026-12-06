@@ -147,6 +147,14 @@ final class TokenUsageFormatterTests: XCTestCase {
         XCTAssertFalse(kiro!.display.contains("$"))
         XCTAssertFalse(kiro!.display.contains("0"))
 
+        let grokFromCauses = TokenUsageFormatter.usd(
+            estimated: nil,
+            partial: false,
+            unpriceableCause: "subscription_unpriced",
+            unpricedCauses: [UnpricedCauseCount(cause: "subscription_unpriced", runs: 2)]
+        )
+        XCTAssertEqual(grokFromCauses?.display, "— unpriced (subscription)")
+
         let mixedCauses = TokenUsageFormatter.usd(
             estimated: nil,
             partial: false,
@@ -158,7 +166,29 @@ final class TokenUsageFormatterTests: XCTestCase {
         )
         XCTAssertEqual(
             mixedCauses?.annotation,
-            "unpriced (subscription_unpriced ×2, credit_billed_unpriced ×1)"
+            "unpriced (subscription ×2, credit_billed_unpriced ×1)"
+        )
+
+        let pricedWithCreditExcluded = TokenUsageFormatter.usd(
+            estimated: 1.23,
+            partial: false,
+            unpriceableCause: nil,
+            unpricedCauses: [UnpricedCauseCount(cause: "credit_billed_unpriced", runs: 1)]
+        )
+        XCTAssertEqual(
+            pricedWithCreditExcluded?.display,
+            "est. $1.23 (excl. credit_billed_unpriced ×1)"
+        )
+
+        let partialWithCreditExcluded = TokenUsageFormatter.usd(
+            estimated: 4.0,
+            partial: true,
+            unpriceableCause: nil,
+            unpricedCauses: [UnpricedCauseCount(cause: "credit_billed_unpriced", runs: 2)]
+        )
+        XCTAssertEqual(
+            partialWithCreditExcluded?.display,
+            "est. $4.00 (partial, excl. credit_billed_unpriced ×2)"
         )
     }
 
@@ -218,6 +248,17 @@ final class TokenUsageFormatterTests: XCTestCase {
         )
         XCTAssertEqual(runTotal.display, "— (credit-billed)")
         XCTAssertFalse(runTotal.display.contains("0"))
+
+        var mixedClaudeKiro = CostMeasurement.empty
+        mixedClaudeKiro.runsTotal = 2
+        mixedClaudeKiro.runsMeasured = 1
+        mixedClaudeKiro.runsUnmeasured = 0
+        mixedClaudeKiro.runsExcludedCreditBilled = 1
+        mixedClaudeKiro.totalTokens = 4_200
+        let mixedTotal = TokenUsageFormatter.measurementTotal(mixedClaudeKiro)
+        XCTAssertEqual(mixedTotal.text, "4,200")
+        XCTAssertNil(mixedTotal.annotation, "credit-billed exclusion must not mark complete token totals a floor")
+        XCTAssertEqual(TokenUsageFormatter.coverageBadge(measurement: mixedClaudeKiro), "complete")
     }
 
     func testCoverageSummaryAppendsCreditBilledCount() {

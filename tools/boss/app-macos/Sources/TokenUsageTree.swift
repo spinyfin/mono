@@ -83,10 +83,10 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     var unpricedCauses: [UnpricedCauseCount] = []
 
     var creditBilled: Bool {
-        runsExcludedCreditBilled > 0
-            || runProviderCredits != nil
-            || unpriceableCause == "credit_billed_unpriced"
-            || (!providerCredits.isEmpty && runsMeasured == 0)
+        if kind == .run {
+            return caveats.contains { $0.code == "credit_billed" }
+        }
+        return runsExcludedCreditBilled > 0
     }
 
     var hasCredits: Bool {
@@ -510,7 +510,7 @@ enum TokenUsageTree {
         var node = baseRunNode(run, execution: execution, path: path)
         node.runToolCalls = run.toolCalls
         node.runProviderCredits = run.providerCredits
-        if run.isCreditBilled || execution.driver == "kiro" {
+        if run.isCreditBilled {
             node.runsExcludedCreditBilled = 1
         }
         if isCoordinatorUsageKind(execution.kind) {
@@ -942,7 +942,12 @@ enum TokenUsageTree {
         of nodes: [TokenUsageTableNode],
         measurement: CostMeasurement? = nil
     ) -> String? {
-        if let measurement, measurement.unpricedCauses.count == 1 {
+        if let measurement,
+           measurement.unpricedCauses.count == 1,
+           measurement.estimatedUsd == nil,
+           measurement.runsTotal > 0,
+           measurement.unpricedCauses[0].runs == measurement.runsTotal
+        {
             return measurement.unpricedCauses[0].cause
         }
         var sawRun = false

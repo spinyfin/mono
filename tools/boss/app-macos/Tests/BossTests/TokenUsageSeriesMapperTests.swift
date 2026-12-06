@@ -538,6 +538,19 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
                 "est. $0.40 (of which $0.40 API-equivalent for subscription drivers)",
             ]
         )
+
+        var grokWithCauses = grokOnly
+        grokWithCauses.unpricedCauses = [UnpricedCauseCount(cause: "subscription_unpriced", runs: 2)]
+        let grokEngineShaped = makeMapper(report(buckets: [(day0, [cell(measurement: grokWithCauses)])]))
+        XCTAssertEqual(grokEngineShaped.hoverUsd(0).rows.first?.value, "unpriced (subscription)")
+
+        var mixedPricedAndKiro = claudePriced
+        mixedPricedAndKiro.unpricedCauses = [UnpricedCauseCount(cause: "credit_billed_unpriced", runs: 1)]
+        let mixedMapper = makeMapper(report(buckets: [(day0, [cell(measurement: mixedPricedAndKiro)])]))
+        XCTAssertEqual(
+            mixedMapper.hoverUsd(0).rows.first?.value,
+            "est. $1.50 (excl. credit_billed_unpriced ×1)"
+        )
     }
 
     // MARK: - Shading

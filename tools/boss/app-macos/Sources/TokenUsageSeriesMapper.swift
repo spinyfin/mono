@@ -693,25 +693,23 @@ struct UsageSeriesMapper {
     func hoverUsd(_ index: Int) -> UsageHoverReadout {
         readout(index) { cell in
             let label = groupLabel(cell.group)
-            let value: String
-            if let usd = cell.measurement.estimatedUsd {
-                var text = TokenUsageFormatter.usdAmount(usd)
-                if let subscription = cell.measurement.subscriptionEstimatedUsd {
-                    text += String(
-                        format: " (of which $%.2f API-equivalent for subscription drivers)",
-                        subscription
-                    )
-                }
-                if cell.measurement.estimatedUsdPartial {
-                    text += " (partial)"
-                }
-                value = text
-            } else if !cell.measurement.unpricedCauses.isEmpty {
-                value = "unpriced (\(TokenUsageFormatter.formatUnpricedCauses(cell.measurement.unpricedCauses)))"
-            } else if cell.measurement.runsExcludedCreditBilled > 0 {
-                value = "unpriced (credit_billed_unpriced)"
+            let fallbackCause: String?
+            if cell.measurement.runsExcludedCreditBilled > 0 {
+                fallbackCause = "credit_billed_unpriced"
             } else if cell.measurement.runsMeasured > 0 && !cell.measurement.estimatedUsdPartial {
-                value = "unpriced (subscription)"
+                fallbackCause = "subscription_unpriced"
+            } else {
+                fallbackCause = nil
+            }
+            let value: String
+            if let figure = TokenUsageFormatter.usd(
+                estimated: cell.measurement.estimatedUsd,
+                partial: cell.measurement.estimatedUsdPartial,
+                unpriceableCause: fallbackCause,
+                unpricedCauses: cell.measurement.unpricedCauses,
+                subscriptionEstimated: cell.measurement.subscriptionEstimatedUsd
+            ) {
+                value = figure.isUnknown ? (figure.annotation ?? "not priced") : figure.display
             } else {
                 value = "not priced"
             }
