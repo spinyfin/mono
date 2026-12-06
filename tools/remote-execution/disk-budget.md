@@ -1,6 +1,6 @@
 # Mac worker disk budget: evidence and rollout
 
-The [host budget table](README.md#disk-budgets-to-install) accounts for the indexed CAS, executable variants, concurrent work, Buildkite output bases and the rest of the host. This change ships inert until the repo owner installs the config/plist and Grafana rules below. It needs no new worker binary and performs no live cleanup automatically.
+The [host budget table](README.md#disk-budgets-to-install) accounts for the indexed CAS, executable variants, concurrent work, Buildkite output bases and the rest of the host. The live content caps and slots are already the intended settings. Only the new Grafana alerts ship inert until the repo owner provisions them on headcrash. Disk reclamation remains owner-run. It needs no new worker binary and performs no live cleanup automatically.
 
 ## APFS measurement: executable variants share blocks
 
@@ -16,7 +16,7 @@ Read-only SSH measurements on rascal on 2026-12-06 used `nativelink/worker_disk_
 | `/private/var/tmp/bazel_darwin_ci_output_base` | 24,301,862,912            | 24,163,745,792 |
 | `~/Library/Caches`                             | 17,499,549,696            | 15,283,654,656 |
 
-Zero private variant bytes means that a second 40 GB of physical consumption cannot be inferred. The 40 GB planning envelope still reserves 18 GB each for content and variants, plus 4 GB transient writes (10.5 + 10.5 + 4 GB on zakalwe); sharing may make actual consumption lower. Private bytes exclude shared extents from **all** members of a clone family; summing private bytes does not recover that family's physical total. Allocated bytes can count the shared extents again. Use `df` and `diskutil apfs list` for volume/container capacity. These were live, sequential scans, not an atomic or drained snapshot; three files vanished during arbitrary's scan, reported explicitly.
+Zero private variant bytes means that a second 40 GB of physical consumption cannot be inferred. Keep the existing 40 GB content cap (25 GB on zakalwe). Private bytes exclude shared extents from **all** members of a clone family; summing private bytes does not recover that family's physical total. Allocated bytes can count the shared extents again. Use `df` and `diskutil apfs list` for volume/container capacity. These were live, sequential scans, not an atomic or drained snapshot; three files vanished during arbitrary's scan, reported explicitly.
 
 ## What occupies the disks
 
@@ -35,7 +35,65 @@ Rascal's `diskutil apfs list` independently showed 195.1 GB consumed of a 245.1 
 
 Zakalwe's internal container was genuinely full: 245.0 of 245.1 GB used, including 202.6 GB Data and 17.2 GB VM, with no Data snapshots. Its current NativeLink data tree reported 49.88 GB allocated but only 0.293 GB private, consistent with its 25 GB content cap and shared variants. Other measured consumers were the 21.93 GB private output base, 31.32 GB private caches, two Xcode apps (7.35 GB `du` combined), and `/Library/Developer` (23.87 GB `du`, including a mounted 18.08 GB simulator image; do not add the mounted image again). These are independent pressures; shrinking CAS cannot substitute for managing them.
 
-The current snapshot does not reproduce rascal's earlier full-disk event, and there is no historical clone-aware inventory identifying which path grew then. Do not claim that variants, a work-directory leak or ignored environment substitution caused it. What is established is shared-container competition from build output, caches and system/tooling volumes, plus missing disk-headroom alerting. The store budget splits the existing 40/25 GB envelope into content, executable variants and reserve, preserves all 10/12 action slots, budgets work at 2 GB per slot, includes sibling volumes, and adds headroom/missing-monitoring alerts. No limit is raised and no concurrency setting changes. The conservative pre-rollout shortfalls are 22.5 GB on arbitrary, 17.5 GB on determinist, 14.0 GB on rascal and 67.9 GB on zakalwe. The split does not guarantee that these disks fit: measure reclaimed space and remaining pressure rather than cutting slots.
+The current snapshot does not reproduce rascal's earlier full-disk event, and there is no historical clone-aware inventory identifying which path grew then. Do not claim that variants, a work-directory leak or ignored environment substitution caused it. What is established is shared-container competition from build output, caches and system/tooling volumes, plus missing disk-headroom alerting. Keep all 10/12 slots and current content caps. Work reserves are 2 GB per slot, with 4 GB temporary writes and separate free headroom. The baseline shortfalls are 22.5 GB on arbitrary, 17.5 GB on determinist, 14.0 GB on rascal and 67.9 GB on zakalwe. The concrete relocation plan below closes them without assuming CAS eviction frees clone-shared blocks.
+
+The existing [CI cache budget](../../.buildkite/steps/disk-cache-gc-cap.sh) limits disk-cache idle GC to 11G (11.81 decimal GB) on small containers and 46G (49.39 GB) on large containers. Its historical 13 GB incident reserve is superseded by the whole-container target of max(40 GB, 15%). The cache caps stay unchanged. The repository archive cache has no size GC. Read the actual paths from `.ci.bazelrc` (`build:ci-darwin --disk_cache` and `--repository_cache`); on rascal the shared `/Volumes/ssd` allocation is 17.1 GB, including both, inside the baseline. Keep at least 15% of its 40 GB quota free (6 GB); allow up to 11.81 GB disk cache and 22.19 GB repository cache there. If the latter exceeds that planning allowance, relocate the repository cache to the external container and update that host's CI configuration before resuming. Do not increase the quota or cache caps to conceal pressure.
+
+## Close the shortfalls
+
+The owner supplies a separate external APFS disk on each small Mac, mounted at `/Volumes/build-storage`, with at least 200 GB capacity and 150 GB available before migration. A sibling volume in the internal APFS container is insufficient: verify distinct container identifiers with `diskutil apfs list`. This is a physical storage requirement, not a claim that the disks are already attached. The large Macs need no reclamation under the corrected 75 GB headroom target (80.7/48.3 GB margins).
+
+| Host        | Consumer relocated from internal disk          | Expected private GB freed | Other reclamation                                              | Expected internal margin after reserves |
+| ----------- | ---------------------------------------------- | ------------------------- | -------------------------------------------------------------- | --------------------------------------- |
+| arbitrary   | `/private/var/tmp/bazel_darwin_ci_output_base` | 24.74                     | none                                                           | 2.24 GB                                 |
+| determinist | same CI output-base root                       | 20.20                     | none                                                           | 2.70 GB                                 |
+| rascal      | same CI output-base root                       | 24.16                     | none; retain the measured 17.1 GB cache volume                 | 10.16 GB                                |
+| zakalwe     | same root plus `~/Library/Caches`              | 21.93 + 31.32             | remove the measured simulator runtime image, expected 18.08 GB | 3.43 GB                                 |
+
+These are projections from recorded private bytes, not observed cleanup results. The simulator image's allocated size may include shared blocks; credit only the actual container free-space increase. Migration removes each original only after verification, so rollback copies must not remain on the internal disk. Output-base and cache regrowth then occurs externally. Budget the external container for 60 GB output bases, 60 GB Library caches (zakalwe), 40 GB free headroom and 40 GB margin; on other hosts the Library allowance is spare. Inspect these sizes and both disks after a normal four-job build burst, with unchanged concurrency. If a projection falls short, keep jobs paused and move the repository cache to the same external container within its spare allowance, measuring the result; never resume on the strength of this arithmetic alone.
+
+Read-only identification, after draining all Buildkite jobs and actions and shutting down their Bazel servers using each job's normal Bazel startup flags:
+
+```sh
+REPO=/absolute/path/to/mono/tools/remote-execution
+diskutil apfs list
+df -k /System/Volumes/Data /Volumes/ssd /Volumes/build-storage
+/usr/bin/python3 "$REPO/nativelink/worker_disk_usage.py" /private/var/tmp/bazel_darwin_ci_output_base "$HOME/Library/Caches" /Volumes/ssd
+du -sk /private/var/tmp/bazel_darwin_ci_output_base/* "$HOME/Library/Caches"/* /Volumes/ssd/*
+xcrun simctl runtime list
+mount | rg CoreSimulator
+```
+
+On zakalwe, use the runtime list and mount output to identify the 18.08 GB simulator runtime, not a device's data directory. Remove that runtime with `xcrun simctl runtime delete <runtime-UUID-from-list>`; Xcode can download it again if needed. This host's disk plan moves its cache/output allocation externally before reinstalling runtimes, and the final free-space check still applies. Do not delete mounted simulator files directly.
+
+For the output-base root on each small Mac, the exact owner-run migration is below. Run it only while its Bazel servers and jobs are stopped; copying a live output base is invalid. `ditto` preserves metadata. The recursive diff must succeed before removal; confirm the source and destination paths on screen. No worker executes these commands automatically.
+
+```sh
+set -eu
+test -d /Volumes/build-storage
+test ! -e /Volumes/build-storage/ci-output-bases
+sudo mkdir -p /Volumes/build-storage/ci-output-bases
+sudo ditto /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
+sudo diff -qr /private/var/tmp/bazel_darwin_ci_output_base /Volumes/build-storage/ci-output-bases
+sudo rm -rf /private/var/tmp/bazel_darwin_ci_output_base
+sudo ln -s /Volumes/build-storage/ci-output-bases /private/var/tmp/bazel_darwin_ci_output_base
+```
+
+On zakalwe, also log out other applications using the user's caches and migrate that root while the user session is quiescent:
+
+```sh
+set -eu
+test -d /Volumes/build-storage
+test ! -e /Volumes/build-storage/Library-Caches
+ditto "$HOME/Library/Caches" /Volumes/build-storage/Library-Caches
+diff -qr "$HOME/Library/Caches" /Volumes/build-storage/Library-Caches
+rm -rf "$HOME/Library/Caches"
+ln -s /Volumes/build-storage/Library-Caches "$HOME/Library/Caches"
+```
+
+Mount the external disk before starting jobs; verify `test -d /Volumes/build-storage/ci-output-bases` and `readlink /private/var/tmp/bazel_darwin_ci_output_base`. A disconnected disk must stop builds, not redirect writes internally. To roll back, drain again, replace the symlink with a `ditto` copy from external storage only after verifying enough internal capacity, then repeat the capacity gate. Do not remove the external copy until rollback verification succeeds.
+
+Acceptance: after migration and again after a normal build burst, `df -k /System/Volumes/Data` must show at least 64,000,000,000 bytes available on arbitrary/determinist/rascal or 68,000,000,000 on zakalwe (40 GB free + 4 GB temp + 2 GB per slot). Multiply `Available` KiB by 1024. Check with `diskutil apfs list` that the container agrees. Large hosts need 103 GB (75 + 4 + 24). Also verify external free space is at least 40 GB and `/Volumes/ssd` at least 15% free. Repeat inventory after sustained builds; these are capacity gates, not filesystem quotas. Keep the host paused if any gate fails. No space savings or production acceptance has been observed during this revision.
 
 ## Reproduce the read-only inventory
 
@@ -57,43 +115,19 @@ The helper reads metadata only, never opens blob contents or writes host data, a
 
 ## Owner-run rollout on each Mac
 
-The inspected live plists have the intended slot counts. Installing the store split requires the config and rendered plist together, followed by a worker restart; provisioning alerts alone does not. The following procedure preserves every existing slot count. If installation is needed, start with rascal, then arbitrary, determinist, anaplian, skaffen and zakalwe. Pause new Buildkite jobs on the host and wait for its jobs and remote actions to finish before stopping the worker. For zakalwe, restore internal-disk headroom first: it had less than 1 GB free at inspection. Inspect and deliberately retire only owner-selected unused build/source trees or old rollback copies after confirming their paths and that no process uses them; this runbook does not authorize deleting any of them. Do not enable new work while the host remains below its reserve.
+The inspected live plists already have the intended caps and slots: 40 GB content on five Macs, 25 GB on zakalwe; 12 slots on anaplian/skaffen/zakalwe, 10 on arbitrary/determinist/rascal. No worker config installation or restart is required for these changes. Complete the owner-run capacity plan above before resuming a full host.
 
-Use an absolute path to a checkout containing this change, on the host's internal disk. These commands preserve the host's addresses, data path, binary and other launchd settings. The renderer writes a candidate to a staging file; review it before the install. Do not redirect it over the input plist.
+For a new installation, fill the template's path/name/address placeholders and set `NL_WORKER_SLOTS` by hand from the host table. The renderer only enforces the content cap; it preserves lower existing limits and every other setting. Review its staged output before installation:
 
 ```sh
-REPO=/absolute/path/to/mono/tools/remote-execution
 PLIST="$HOME/Library/LaunchAgents/com.brianduff.nativelink.plist"
 STAGE=$(mktemp -d "$HOME/nativelink-budget.XXXXXX")
 /usr/bin/python3 "$REPO/nativelink/worker_disk_budget.py" --plist "$PLIST" > "$STAGE/worker.plist"
 plutil -lint "$STAGE/worker.plist"
 diff -u "$PLIST" "$STAGE/worker.plist"
-DATA=$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:NL_WORKER_DATA' "$PLIST")
-WORKER_HOME=$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:NL_WORKER_HOME' "$PLIST")
-df -k / "$DATA" /private/var/tmp/bazel_darwin_ci_output_base "$HOME/Library/Caches"
-du -sk "$DATA"/store/* "$DATA/work" /private/var/tmp/bazel_darwin_ci_output_base "$HOME/Library/Caches"
 ```
 
-`diff` exits 1 when the intended changes exist. Confirm the store envelope remains 40000000000 (25000000000 on zakalwe), content is 18000000000 (10500000000 on zakalwe), or lower for an existing lower limit, and slots retain their exact current values (rascal stays at 10). Confirm the running binary is the patched 1.8.6 from the version section of the README. Once drained, install the config and plist together; the config uses NL_WORKER_CONTENT_MAX_BYTES for eviction. The renderer preserves an existing lower content limit and is idempotent.
-
-```sh
-cp -p "$PLIST" "$STAGE/original.plist"
-cp -p "$WORKER_HOME/worker-macos.json5" "$STAGE/original.json5"
-launchctl bootout "gui/$(id -u)/com.brianduff.nativelink"
-install -m 644 "$REPO/nativelink/worker-macos.json5" "$WORKER_HOME/worker-macos.json5"
-install -m 644 "$STAGE/worker.plist" "$PLIST"
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
-launchctl print "gui/$(id -u)/com.brianduff.nativelink"
-tail -n 80 "$HOME/Library/Logs/nativelink/nativelink.log"
-df -k / "$DATA"
-du -sk "$DATA"/store/* "$DATA/work"
-```
-
-Verify connection to the hub and the existing offered slots in NativeLink Workers before resuming the host's agents. Observe content/variant private sizes, work and `df` through a normal four-job build burst and again after actions finish. Indexed content should settle near its new content cap, and variants should share its blocks; temporary writes should drain and completed action directories should disappear. If they do not, keep the host paused and preserve the directory sizes/logs for diagnosis rather than raising limits. Compare each one-minute disk alert with df on its own volume; a 40 GB quota-limited cache volume with any data is already below the absolute reserve and will warn even when the container has room. Existing oversized stores may need time for normal eviction after restart; a single `du` during a write is not a hard-cap assertion.
-
-If startup fails because of installation, keep the host drained, `launchctl bootout` the worker if it started, restore **both** files from `$STAGE`, then bootstrap again. Verify container and quota headroom before resuming production. Keep the backups until verification is complete.
-
-For a new Mac, first fill the template's path/name/address placeholders, then run this renderer against that plist before installing it. An unknown host is rejected until it has a reviewed budget in `worker_disk_budget.py` and the README. Copying the template directly is insufficient for zakalwe's smaller cap.
+Expect only a content-cap reduction if needed; a configured live host produces no change. Unknown hosts are rejected until reviewed. Follow the README cutover procedure for an actual new installation.
 
 ## Owner-run monitoring rollout on headcrash
 
@@ -109,4 +143,6 @@ curl -fsS http://localhost:3000/api/v1/provisioning/alert-rules
 curl -fsS http://localhost:3000/api/prometheus/grafana/api/v1/rules
 ```
 
-The preview uses Grafana's evaluator without saving rules or sending notifications: healthy space, both threshold boundaries, low absolute space, low percentage, zero space, failed scrape and missing filesystem metrics. Confirm the two disk rules appear after reload, and inspect each host/mount in Grafana. A warning on an already-full disk is expected; resolve the disk pressure, not the threshold. Missing metrics must alert rather than treating a healthy latency probe as proof of free space.
+The preview uses Grafana's evaluator without saving rules or sending notifications: healthy space, both threshold boundaries, low absolute space, low percentage, a healthy 40 GB quota with 23 GB available, quota exhaustion, zero space, failed scrape and missing filesystem metrics. Confirm the two disk rules appear after reload, and inspect each host/mount in Grafana. A warning on an already-full disk is expected; resolve the disk pressure, not the threshold. Missing metrics must alert rather than treating a healthy latency probe as proof of free space.
+
+The absolute 40 GB threshold applies only above 40 GB volume capacity; all watched volumes retain the 15% threshold. Data volumes keep both thresholds. Quota reporting is covered by fixtures, not a new live host observation.

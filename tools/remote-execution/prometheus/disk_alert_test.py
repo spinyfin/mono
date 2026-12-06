@@ -51,7 +51,10 @@ class DiskAlertTests(unittest.TestCase):
                 label = labels(instance=host, job="node", platform="macos", fstype="apfs",
                                mountpoint=mount, device="fixture", device_error="")
                 space = available if mount != "/System/Volumes/xarts" else 1e6
-                for metric, value in (("avail", space), ("size", 245e9)):
+                size = 245e9
+                if mount == "/Volumes/ssd":
+                    size, space = 40e9, (23e9 if host == "healthy" else 5e9)
+                for metric, value in (("avail", space), ("size", size)):
                     series.append(dict(series=f"node_filesystem_{metric}_bytes{label}",
                                        values=str(value)))
                 if mount != "/System/Volumes/xarts":

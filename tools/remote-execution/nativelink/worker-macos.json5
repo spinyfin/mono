@@ -24,10 +24,9 @@
 //                              action directory, and a clone cannot cross
 //                              volumes.
 //   NL_WORKER_SLOTS            How many actions run at once.
-//   NL_WORKER_STORE_MAX_BYTES   Total store planning envelope (../disk-budget.md).
-//   NL_WORKER_CONTENT_MAX_BYTES Indexed content eviction cap: half the envelope
-//                              after its 4 GB transient-write reserve. Executable
-//                              variants receive the other half; work is separate.
+//   NL_WORKER_STORE_MAX_BYTES   Indexed content eviction cap (../disk-budget.md).
+//                              APFS executable variants share content blocks;
+//                              work and transient writes need separate reserves.
 {
   stores: [
     {
@@ -56,7 +55,7 @@
           filesystem: {
             content_path: "${NL_WORKER_DATA}/store/content",
             temp_path: "${NL_WORKER_DATA}/store/tmp",
-            eviction_policy: { max_bytes: "${NL_WORKER_CONTENT_MAX_BYTES}" },
+            eviction_policy: { max_bytes: "${NL_WORKER_STORE_MAX_BYTES}" },
           },
         },
         fast_direction: "get",

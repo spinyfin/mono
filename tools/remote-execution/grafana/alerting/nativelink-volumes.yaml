@@ -22,7 +22,7 @@ groups:
             datasourceUid: PBFA97CFB590B2093
             model:
               expr: >-
-                ((node_filesystem_avail_bytes{job="node",platform="macos",fstype="apfs",mountpoint=~"/System/Volumes/Data|/Volumes/.*"} < bool 40000000000) + (node_filesystem_avail_bytes{job="node",platform="macos",fstype="apfs",mountpoint=~"/System/Volumes/Data|/Volumes/.*"} / node_filesystem_size_bytes{job="node",platform="macos",fstype="apfs",mountpoint=~"/System/Volumes/Data|/Volumes/.*"} < bool 0.15)) > bool 0
+                (((node_filesystem_avail_bytes{job="node",platform="macos",fstype="apfs",mountpoint=~"/System/Volumes/Data|/Volumes/.*"} < bool 40000000000) * (node_filesystem_size_bytes{job="node",platform="macos",fstype="apfs",mountpoint=~"/System/Volumes/Data|/Volumes/.*"} > bool 40000000000)) + (node_filesystem_avail_bytes{job="node",platform="macos",fstype="apfs",mountpoint=~"/System/Volumes/Data|/Volumes/.*"} / node_filesystem_size_bytes{job="node",platform="macos",fstype="apfs",mountpoint=~"/System/Volumes/Data|/Volumes/.*"} < bool 0.15)) > bool 0
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -49,7 +49,7 @@ groups:
         annotations:
           summary: "Low disk headroom on {{ $labels.instance }}: {{ $labels.mountpoint }}"
           description: >-
-            Available space is below 40 GB or 15 percent. Pause new builds on this Mac and inspect store/content, store/content.exec, store/tmp, active work, Bazel output bases and caches using the remote-execution disk budget runbook. APFS clones share blocks: do not add du totals for content, executable variants and work as physical usage. Use the read-only private-size inventory and df from the runbook. Do not wipe an active store or raise its cap. Check df for the affected mount (APFS quotas can fill before the container).
+            Available space is below 15 percent, or below 40 GB on a volume larger than 40 GB. The internal Data volume retains both thresholds. Pause new builds on this Mac and inspect store/content, store/content.exec, store/tmp, active work, Bazel output bases and caches using the remote-execution disk budget runbook. APFS clones share blocks: do not add du totals for content, executable variants and work as physical usage. Use the read-only private-size inventory and df from the runbook. Do not wipe an active store or raise its cap. Check df for the affected mount (APFS quotas can fill before the container).
         labels:
           severity: warning
           service: nativelink-hub
