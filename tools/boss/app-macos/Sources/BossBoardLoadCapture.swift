@@ -4,14 +4,21 @@ import UpdateCore
 
 /// Quiet real-window load probe. Use only with a private seeded engine and
 /// --capture-reveal-state=board-load --capture-to <path>. The engine must hold
-/// product `load`, 500 cards and 50 synthetic running executions (the same
-/// fixture as BoardResponsivenessTests). No agent or terminal is launched.
+/// product `load`, 500 active/todo cards (50 synthetic running executions) and
+/// optionally old done cards in Done > Earlier (pass
+/// `--board-load-expand-done-earlier` to expand that section). No agent or
+/// terminal is launched.
 @MainActor
 enum BossBoardLoadCapture {
     private static var window: NSWindow?
 
     static func start(path: String, updateModel: UpdateModel) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+        let expandDoneEarlier = CommandLine.arguments.contains("--board-load-expand-done-earlier")
+        BossDefaults.store.set(
+            expandDoneEarlier,
+            forKey: WorkBoardSectionCollapse.storageKey(sectionID: "done-earlier")
+        )
         let defaults = UserDefaults(suiteName: "BoardLoadCapture.\(UUID().uuidString)")!
         let model = ChatViewModel(paths: BossEnginePaths.production(), defaults: defaults)
         model.selectedWorkProductID = "load"
@@ -25,6 +32,11 @@ enum BossBoardLoadCapture {
                 }
                 guard model.task(withID: "task_card-499") != nil else {
                     throw NSError(domain: "BoardLoadMissingSeed", code: 1)
+                }
+                let doneEarlierCount = model.workSections(in: .done)
+                    .first { $0.id == "done-earlier" }?.items.count ?? 0
+                if expandDoneEarlier && doneEarlierCount == 0 {
+                    throw NSError(domain: "BoardLoadMissingDoneEarlierSeed", code: 1)
                 }
                 let host = NSHostingView(rootView: ContentView().environmentObject(model).environmentObject(updateModel))
                 let frame = NSRect(x: 0, y: 0, width: 1700, height: 900)
@@ -97,7 +109,12 @@ enum BossBoardLoadCapture {
                     "engine_events": after.engineEventsMainActor - before.engineEventsMainActor,
                     "tree_applies": after.applyWorkTree - before.applyWorkTree,
                     "section_builds": after.workSectionBuilds - before.workSectionBuilds,
-                    "layout_builds": after.boardLayoutBuilds - before.boardLayoutBuilds, "inputs": sorted.count, "scrolls": scrolls,
+                    "layout_builds": after.boardLayoutBuilds - before.boardLayoutBuilds,
+                    "card_snapshot_builds": after.cardSnapshotBuilds - before.cardSnapshotBuilds,
+                    "window_body_evaluations": after.windowBodyEvaluations - before.windowBodyEvaluations,
+                    "done_earlier_expanded": expandDoneEarlier,
+                    "done_earlier_count": doneEarlierCount,
+                    "inputs": sorted.count, "scrolls": scrolls,
                     "p50_ms": sorted[sorted.count / 2], "p95_ms": sorted[sorted.count * 95 / 100], "max_ms": sorted.last!]
                 try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
                     .write(to: URL(fileURLWithPath: path + ".latency.json"))

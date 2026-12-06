@@ -83,10 +83,12 @@ final class UIUpdateCounters: @unchecked Sendable {
 
         var workSectionBuilds: UInt64 = 0
         var boardLayoutBuilds: UInt64 = 0
+        var windowBodyEvaluations: UInt64 = 0
 
         var isEmpty: Bool {
             workSectionBuilds == 0
                 && boardLayoutBuilds == 0
+                && windowBodyEvaluations == 0
                 && applyWorkTree == 0
                 && incrementalTaskUpdates == 0
                 && engineEventsMainActor == 0
@@ -157,6 +159,10 @@ final class UIUpdateCounters: @unchecked Sendable {
 
     func recordBoardLayoutBuild() {
         counts.withLock { $0.boardLayoutBuilds &+= 1 }
+    }
+
+    func recordWindowBodyEvaluation() {
+        counts.withLock { $0.windowBodyEvaluations &+= 1 }
     }
 
     // MARK: - Accumulation / flush (testable without a timer)

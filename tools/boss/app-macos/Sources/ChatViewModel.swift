@@ -1273,6 +1273,14 @@ final class ChatViewModel: ObservableObject {
     /// or has exhausted its bounded retry policy.
     @Published private(set) var engineSupervisionState: EngineSupervisionState = .running
 
+    func setIsRestartingEngineForTest(_ value: Bool) {
+        isRestartingEngine = value
+    }
+
+    func setEngineSupervisionStateForTest(_ state: EngineSupervisionState) {
+        engineSupervisionState = state
+    }
+
     /// User-initiated recovery from the unreachable banner. Discovers the
     /// reachable engine by socket (token-auth shutdown RPC first, then a
     /// validated peer/pid-file SIGTERM/SIGKILL fallback) and

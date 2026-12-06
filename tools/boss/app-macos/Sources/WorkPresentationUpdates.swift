@@ -5,15 +5,22 @@ import Foundation
 /// arrival order immediately. One timer serves every mounted board/sidebar row.
 @MainActor
 final class WorkPresentationUpdates {
+    enum CardRefreshMode {
+        case data
+        case liveOnly
+        case clockTick
+    }
+
     private weak var model: ChatViewModel?
     private(set) var reviewersByPR: [ReviewPRIdentity: [WorkerLiveState]] = [:]
     static let clockTickSeconds: TimeInterval = 15
     let chrome = PassthroughSubject<Void, Never>()
-    let cards = PassthroughSubject<Bool, Never>()
+    let cards = PassthroughSubject<CardRefreshMode, Never>()
     private var subscriptions: Set<AnyCancellable> = []
     private var pending: Task<Void, Never>?
     private var chromeDirty = false
     private var cardsDirty = false
+    private var clockTickDirty = false
     private var pendingCardIDs: Set<String> = []
     private(set) var changedCardIDs: Set<String>?
     private var liveDirty = false
@@ -36,13 +43,7 @@ final class WorkPresentationUpdates {
         observe(model.$productLevelTasksByProductID)
         observe(model.$productLevelRevisionsByProductID)
         observe(model.$dependenciesByProductID)
-        model.$taskRuntimesByID.dropFirst().sink { [weak self, weak model] next in
-            guard let model else { return }
-            let changed = Set(next.keys).union(model.taskRuntimesByID.keys).filter {
-                next[$0] != model.taskRuntimesByID[$0]
-            }
-            if !changed.isEmpty { self?.workDataChanged(taskIDs: changed) }
-        }.store(in: &subscriptions)
+        observeKeyed(model.$taskRuntimesByID) { $0.taskRuntimesByID }
         observe(model.$selectedWorkProductID)
         observe(model.$selectedProjectFilterIDs)
         observe(model.$filterToChoresOnly)
@@ -53,42 +54,97 @@ final class WorkPresentationUpdates {
         observe(model.$workSearchText)
         observe(model.$workBoardGrouping)
         observe(model.$navigator)
-        observe(model.$selectedWorkCardID)
-        observe(model.$revealHighlightID)
-        observe(model.$revealScrollTarget)
+        model.$selectedWorkCardID.dropFirst().sink { [weak self, weak model] next in
+            guard let model, !model.suppressWorkCacheInvalidation else { return }
+            var changed: Set<String> = []
+            for id in [model.selectedWorkCardID, next].compactMap({ $0 }) {
+                changed.insert(id)
+                if let parent = model.task(withID: id)?.parentTaskId { changed.insert(parent) }
+            }
+            if !changed.isEmpty { self?.workDataChanged(taskIDs: changed) }
+        }.store(in: &subscriptions)
+        observeOptionalID(model.$revealHighlightID) { $0.revealHighlightID }
+        observeOptionalID(model.$revealScrollTarget) { $0.revealScrollTarget }
         observe(model.$revealGeneration)
-        observe(model.$depFrontierHighlightIDs)
-        observe(model.$dragRefusalNotice)
-        observe(model.$mergeFeedbackNotice)
-        observe(model.$mergeErrorNoticesByTaskID)
-        observe(model.$mergingWhenReadyIDs)
-        observe(model.$queuedDispatchByID)
-        observe(model.$doingSectionsByID)
+        observeKeyedSet(model.$depFrontierHighlightIDs) { $0.depFrontierHighlightIDs }
+        observeOptionalID(model.$dragRefusalNotice.map { $0?.taskID }) { $0.dragRefusalNotice?.taskID }
+        observeOptionalID(model.$mergeFeedbackNotice.map { $0?.taskID }) { $0.mergeFeedbackNotice?.taskID }
+        observeKeyed(model.$mergeErrorNoticesByTaskID) { $0.mergeErrorNoticesByTaskID }
+        observeKeyedSet(model.$mergingWhenReadyIDs) { $0.mergingWhenReadyIDs }
+        observeKeyed(model.$queuedDispatchByID) { $0.queuedDispatchByID }
+        observeKeyed(model.$doingSectionsByID) { $0.doingSectionsByID }
         observe(model.$designDocStateByProjectID)
         observe(model.$deferredScopeAttentionsByProductID)
         observe(model.$deferredScopeActionInFlightIDs)
-        observe(model.$operatorAnswerInFlightByTaskID)
-        observe(model.$operatorAnswerErrorByTaskID)
+        observeKeyed(model.$operatorAnswerInFlightByTaskID) { $0.operatorAnswerInFlightByTaskID }
+        observeKeyed(model.$operatorAnswerErrorByTaskID) { $0.operatorAnswerErrorByTaskID }
         observe(model.$recentlyClearedCIPRs)
         observe(model.$recentlyClearedConflictPRs)
         observe(model.$ciFailureBadges)
         observe(model.$conflictResolutions)
         observe(model.$ciRemediations)
-        observe(model.$retryingReviewGuideRootTaskIDs)
-        observe(model.$revisionComposerTaskID)
+        observeKeyedSet(model.$retryingReviewGuideRootTaskIDs) { $0.retryingReviewGuideRootTaskIDs }
+        observeOptionalID(model.$revisionComposerTaskID) { $0.revisionComposerTaskID }
         // Snapshots bake in `now`-relative text (countdowns, parked chip,
-        // badge freshness windows). Rebuild periodically; the render value's
-        // equality gate means only cards whose text changed republish.
+        // badge freshness windows). Rebuild periodically; static done rows
+        // without time-relative badges skip the clock tick.
         Timer.publish(every: Self.clockTickSeconds, on: .main, in: .common).autoconnect().sink { [weak self] _ in
-            self?.cardsDirty = true
-            self?.schedule()
+            self?.noteClockTick()
         }.store(in: &subscriptions)
+    }
+
+    func noteClockTick() {
+        clockTickDirty = true
+        schedule()
     }
 
     private func observe<Value>(_ publisher: Published<Value>.Publisher) {
         publisher.dropFirst().sink { [weak self] _ in
             guard self?.model?.suppressWorkCacheInvalidation != true else { return }
             self?.workDataChanged()
+        }.store(in: &subscriptions)
+    }
+
+    private func observe<Value: Equatable>(_ publisher: Published<Value>.Publisher) {
+        publisher.removeDuplicates().dropFirst().sink { [weak self] _ in
+            guard self?.model?.suppressWorkCacheInvalidation != true else { return }
+            self?.workDataChanged()
+        }.store(in: &subscriptions)
+    }
+
+    private func observeKeyed<Value: Equatable>(
+        _ publisher: Published<[String: Value]>.Publisher,
+        current: @escaping (ChatViewModel) -> [String: Value]
+    ) {
+        publisher.dropFirst().sink { [weak self, weak model] next in
+            guard let model, !model.suppressWorkCacheInvalidation else { return }
+            let prior = current(model)
+            let changed = Set(next.keys).union(prior.keys).filter { next[$0] != prior[$0] }
+            if !changed.isEmpty { self?.workDataChanged(taskIDs: changed) }
+        }.store(in: &subscriptions)
+    }
+
+    private func observeKeyedSet(
+        _ publisher: Published<Set<String>>.Publisher,
+        current: @escaping (ChatViewModel) -> Set<String>
+    ) {
+        publisher.dropFirst().sink { [weak self, weak model] next in
+            guard let model, !model.suppressWorkCacheInvalidation else { return }
+            let changed = next.symmetricDifference(current(model))
+            if !changed.isEmpty { self?.workDataChanged(taskIDs: changed) }
+        }.store(in: &subscriptions)
+    }
+
+    private func observeOptionalID<P: Publisher>(
+        _ publisher: P,
+        current: @escaping (ChatViewModel) -> String?
+    ) where P.Output == String?, P.Failure == Never {
+        publisher.dropFirst().sink { [weak self, weak model] next in
+            guard let model, !model.suppressWorkCacheInvalidation else { return }
+            let prior = current(model)
+            guard prior != next else { return }
+            let changed = Set([prior, next].compactMap { $0 })
+            if !changed.isEmpty { self?.workDataChanged(taskIDs: changed) }
         }.store(in: &subscriptions)
     }
 
@@ -113,9 +169,11 @@ final class WorkPresentationUpdates {
         pending = nil
         let rebuildChrome = chromeDirty
         let rebuildCards = cardsDirty
+        let rebuildClock = clockTickDirty
         let rebuildLive = liveDirty
         chromeDirty = false
         cardsDirty = false
+        clockTickDirty = false
         liveDirty = false
         if rebuildLive, let model {
             reviewersByPR = WorkBoardSectionItemsView.reviewerIndex(states: Array(model.liveWorkerStates.byRunID.values))
@@ -125,11 +183,14 @@ final class WorkPresentationUpdates {
         if rebuildChrome { chrome.send() }
         if rebuildCards || !rowIDs.isEmpty {
             changedCardIDs = rebuildCards ? nil : rowIDs
-            cards.send(false)
+            cards.send(.data)
             changedCardIDs = nil
         }
+        if rebuildClock && !rebuildCards {
+            cards.send(.clockTick)
+        }
         // A simultaneous keyed update must not consume unrelated live changes.
-        if rebuildLive && !rebuildCards { cards.send(true) }
+        if rebuildLive && !rebuildCards { cards.send(.liveOnly) }
     }
 }
 
@@ -159,54 +220,65 @@ final class WorkPresentationValue<Value: Equatable>: ObservableObject {
 
 
 /// Only state read by the window's chrome, navigation and sheet presenters.
-/// Row payloads and runtime dictionaries must never invalidate this boundary.
+///
+/// INVARIANT: `WindowContentView` is `.equatable()` and re-renders only when
+/// `WindowPresentationUpdates.generation` increments. Any `@Published` model
+/// input read directly by `WindowContentView` (or its derived chrome helpers)
+/// must be observed in `init(model:)` and covered by
+/// `testEveryWindowInputBumpsGeneration`; otherwise window chrome stays stale.
+/// Row payloads and runtime dictionaries (`tasksByProjectID`,
+/// `taskRuntimesByID`, `doingSectionsByID`, `queuedDispatchByID`, etc.) must
+/// never be added here.
 @MainActor
 final class WindowPresentationUpdates: ObservableObject {
     @Published private(set) var generation: UInt64 = 0
+    private(set) var recentTriggers: [String] = []
     private var subscriptions: Set<AnyCancellable> = []
 
     init(model: ChatViewModel) {
-        observe(model.$navigationMode.removeDuplicates())
-        observe(model.$isConnected.removeDuplicates())
-        observe(model.$isWorkSidebarHidden.removeDuplicates())
-        observe(model.$workSearchText.removeDuplicates())
-        observe(model.$selectedWorkProductID.removeDuplicates())
-        observe(model.$selectedProjectFilterIDs.removeDuplicates())
-        observe(model.$products.removeDuplicates())
-        observe(model.$projectsByProductID.removeDuplicates())
+        observe("navigationMode", model.$navigationMode.removeDuplicates())
+        observe("isConnected", model.$isConnected.removeDuplicates())
+        observe("isWorkSidebarHidden", model.$isWorkSidebarHidden.removeDuplicates())
+        observe("workSearchText", model.$workSearchText.removeDuplicates())
+        observe("selectedWorkProductID", model.$selectedWorkProductID.removeDuplicates())
+        observe("selectedProjectFilterIDs", model.$selectedProjectFilterIDs.removeDuplicates())
+        observe("products", model.$products.removeDuplicates())
+        observe("projectsByProductID", model.$projectsByProductID.removeDuplicates())
         // Progress belongs to the loading indicator; only first arrival
         // changes the window's loading-versus-board structure.
-        observe(model.$boardLoad.map { [weak model] tracker in
+        observe("boardLoad", model.$boardLoad.map { [weak model] tracker in
             model?.products.filter { tracker.isLoaded($0.id) }.map(\.id) ?? []
         }.removeDuplicates())
-        observe(model.$plannerInspectorProjectID.removeDuplicates())
-        observe(model.$editorialControlsProductID.removeDuplicates())
-        observe(model.$pendingParkRequest.removeDuplicates())
-        observe(model.$pendingPauseOverrideConfirmation.removeDuplicates())
-        observe(model.$coordinatorModelRecreateConfirmation.removeDuplicates())
-        observe(model.$showConnectionLostBanner.removeDuplicates())
-        observe(model.$engineSupervisionState.removeDuplicates())
-        observe(model.$engineHealthIssues.removeDuplicates())
-        observe(model.$disconnectedActionNotice.removeDuplicates())
-        observe(model.$hasUnsentActions.removeDuplicates())
-        observe(model.$workErrorMessage.removeDuplicates())
-        observe(model.$isRestartingEngine.removeDuplicates())
-        observe(model.$isBossPanelCollapsed.removeDuplicates())
-        observe(model.$bossPanelWidth.removeDuplicates())
-        observe(model.$coordinatorUpdateAvailable.removeDuplicates())
-        observe(model.$coordinatorAdapterUpdateAvailable.removeDuplicates())
-        observe(model.$attachedCoordinatorBackend.removeDuplicates())
-        observe(model.$navigator.map(\.mode).removeDuplicates())
-        observe(model.$pendingWorkCreateRequest.map { $0?.id }.removeDuplicates())
-        observe(model.$pendingWorkEditRequest.map { $0?.id }.removeDuplicates())
-        observe(model.$criticalPriorityRequests.removeDuplicates())
-        observe(model.$engineSettings)
-        observe(model.$featureFlags)
+        observe("plannerInspectorProjectID", model.$plannerInspectorProjectID.removeDuplicates())
+        observe("editorialControlsProductID", model.$editorialControlsProductID.removeDuplicates())
+        observe("pendingParkRequest", model.$pendingParkRequest.removeDuplicates())
+        observe("pendingPauseOverrideConfirmation", model.$pendingPauseOverrideConfirmation.removeDuplicates())
+        observe("coordinatorModelRecreateConfirmation", model.$coordinatorModelRecreateConfirmation.removeDuplicates())
+        observe("showConnectionLostBanner", model.$showConnectionLostBanner.removeDuplicates())
+        observe("engineSupervisionState", model.$engineSupervisionState.removeDuplicates())
+        observe("engineHealthIssues", model.$engineHealthIssues.removeDuplicates())
+        observe("disconnectedActionNotice", model.$disconnectedActionNotice.removeDuplicates())
+        observe("hasUnsentActions", model.$hasUnsentActions.removeDuplicates())
+        observe("workErrorMessage", model.$workErrorMessage.removeDuplicates())
+        observe("isRestartingEngine", model.$isRestartingEngine.removeDuplicates())
+        observe("isBossPanelCollapsed", model.$isBossPanelCollapsed.removeDuplicates())
+        observe("bossPanelWidth", model.$bossPanelWidth.removeDuplicates())
+        observe("coordinatorUpdateAvailable", model.$coordinatorUpdateAvailable.removeDuplicates())
+        observe("coordinatorAdapterUpdateAvailable", model.$coordinatorAdapterUpdateAvailable.removeDuplicates())
+        observe("attachedCoordinatorBackend", model.$attachedCoordinatorBackend.removeDuplicates())
+        observe("navigator.mode", model.$navigator.map(\.mode).removeDuplicates())
+        observe("pendingWorkCreateRequest", model.$pendingWorkCreateRequest.map { $0?.id }.removeDuplicates())
+        observe("pendingWorkEditRequest", model.$pendingWorkEditRequest.map { $0?.id }.removeDuplicates())
+        observe("criticalPriorityRequests", model.$criticalPriorityRequests.removeDuplicates())
+        observe("engineSettings", model.$engineSettings.removeDuplicates())
+        observe("featureFlags", model.$featureFlags.removeDuplicates())
     }
 
-    private func observe<P: Publisher>(_ publisher: P) where P.Failure == Never {
+    private func observe<P: Publisher>(_ name: String, _ publisher: P) where P.Failure == Never {
         publisher.dropFirst().sink { [weak self] _ in
-            self?.generation &+= 1
+            guard let self else { return }
+            if recentTriggers.count < 16 { recentTriggers.append(name) }
+            generation &+= 1
         }.store(in: &subscriptions)
     }
 }

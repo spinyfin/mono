@@ -368,6 +368,7 @@ private struct WindowContentView: View, @MainActor Equatable {
 
     var body: some View {
         let _ = windowUpdates.generation
+        let _ = UIUpdateCounters.shared.recordWindowBodyEvaluation()
         configuredContent
         // `model.workErrorMessage` is deliberately NOT an `.alert` here: it
         // renders as the passive `WorkNoticeBanner` in `chromeBanners`

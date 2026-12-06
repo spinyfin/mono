@@ -19,7 +19,7 @@ import tempfile
 import time
 
 
-def seed(path):
+def seed(path, done_earlier_count=2673):
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO products(id,name,slug,status,created_at,updated_at,auto_pr_maintenance_enabled) "
                    "VALUES ('load','Board load','board-load','active','100','100',0)")
@@ -36,6 +36,12 @@ def seed(path):
                            "VALUES (?,?,'task_implementation','running','','100')", (f"worker-{index}", f"task_card-{index}"))
                 db.execute("INSERT INTO work_runs(id,execution_id,agent_id,status,created_at) "
                            "VALUES (?,?,'fixture','active','100')", (f"run-{index}", f"worker-{index}"))
+        if done_earlier_count > 0:
+            db.executemany(
+                "INSERT INTO tasks(id,product_id,project_id,kind,name,description,status,autostart,created_at,updated_at,completed_at) "
+                "VALUES (?,'load',?,'project_task',?,'','done',0,'2025-01-01T00:00:00Z','2025-01-01T00:00:00Z','2025-01-01T00:00:00Z')",
+                [(f"task_done-{index}", f"project-{index % 10}", f"Done Card {index}") for index in range(done_earlier_count)],
+            )
 
 
 def main():
@@ -44,6 +50,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--engine", type=Path, help="use the same isolated Bazel-built engine for both app revisions")
     parser.add_argument("--scroll", action="store_true", help="also scroll the chat transcript during typing")
+    parser.add_argument("--done-earlier-count", type=int, default=2673, help="old done tasks seeded into Done > Earlier")
+    parser.add_argument("--expand-done-earlier", action="store_true", help="expand Done > Earlier before measuring")
     args = parser.parse_args()
     bundle = args.bundle.resolve()
     if bundle == Path("/Applications/Boss.app"):
@@ -76,12 +84,14 @@ def main():
                             break
                     else:
                         raise RuntimeError("engine disconnected before readiness reply")
-            seed(root / "engine.db")
+            seed(root / "engine.db", done_earlier_count=args.done_earlier_count)
             env["BOSS_SOCKET_PATH"] = address
             env["BOSS_ENGINE_AUTOSTART"] = "0"
             command = [str(bundle / "Contents/MacOS/Boss"), "--capture-reveal-state=board-load", "--capture-to", str(args.output)]
             if args.scroll:
                 command.append("--board-load-scroll")
+            if args.expand_done_earlier:
+                command.append("--board-load-expand-done-earlier")
             with Path(str(args.output) + ".log").open("w") as app_log:
                 subprocess.run(command, env=env, stdout=app_log, stderr=app_log, check=True)
         finally:
