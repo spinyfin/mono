@@ -93,6 +93,14 @@ pub struct MergeIntent {
     /// One plain sentence for the card: why the intent ended and what to do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// When this ended finding applies to a PR head older than the current
+    /// one, the SHA it was decided against. The engine sets this on the
+    /// card snapshot; clients render it rather than inferring staleness
+    /// from `decided_head_sha` or from detail length. `None` while the
+    /// request is active, when the heads match, or when either head is
+    /// missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_head_sha: Option<String>,
     /// Merges the engine has re-requested under this intent without a new
     /// request from a person.
     #[serde(default)]
@@ -144,6 +152,7 @@ mod tests {
             .decided_head_sha("bbb")
             .reason(MERGE_INTENT_REASON_NO_DECISION)
             .detail("The PR changed.")
+            .stale_head_sha("bbb")
             .automatic_merges(1)
             .requested_at("100")
             .ended_at("200")
@@ -155,9 +164,22 @@ mod tests {
             ("decided_head_sha", serde_json::json!("bbb")),
             ("reason", serde_json::json!("no_decision")),
             ("detail", serde_json::json!("The PR changed.")),
+            ("stale_head_sha", serde_json::json!("bbb")),
             ("automatic_merges", serde_json::json!(1)),
         ] {
             assert_eq!(wire[key], value, "{key}");
         }
+        let current_head = MergeIntent::builder()
+            .id("mi_1")
+            .work_item_id("task_1")
+            .pr_url("https://github.com/o/r/pull/1")
+            .status(MERGE_INTENT_NEEDS_REVIEW)
+            .requested_at("100")
+            .build();
+        let current_wire = serde_json::to_string(&current_head).unwrap();
+        assert!(
+            !current_wire.contains("stale_head_sha"),
+            "unset stale_head_sha stays off the wire: {current_wire}"
+        );
     }
 }

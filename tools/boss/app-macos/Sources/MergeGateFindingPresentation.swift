@@ -5,6 +5,10 @@ import SwiftUI
 /// merge status popover shows a one-line gate headline, a short first-sentence
 /// summary, and structured, non-hyphenated details behind a disclosure.
 struct MergeGateFindingPresentation: Equatable {
+    /// Inline summary cap shared by every gate-finding parse. Truncation
+    /// is independent of stale-head labelling, which the engine owns.
+    static let maxInlineSummaryChars = 120
+
     let headline: String
     let summary: String?
     let details: [String]
@@ -222,10 +226,10 @@ struct MergeGateFindingPresentation: Equatable {
     }
 
     /// Extracts the first sentence outside backtick spans. If no sentence boundary
-    /// is found within 120 characters, truncates cleanly at a word boundary so
-    /// the inline summary stays concise and never becomes a wall of text.
+    /// is found within `maxInlineSummaryChars`, truncates cleanly at a word
+    /// boundary so the inline summary stays concise and never becomes a wall of text.
     static func splitFirstSentence(_ line: String) -> (sentence: String, remainder: String?, truncated: Bool) {
-        let maxInlineChars = 120
+        let maxInlineChars = maxInlineSummaryChars
         let chars = Array(line)
         var inBackticks = false
         var i = 0

@@ -1335,6 +1335,7 @@ final class WorkCardStatusTests: XCTestCase {
             status: "needs_review",
             approvedHeadSha: "e0049071234",
             decidedHeadSha: "72498e11234",
+            staleHeadSha: "72498e11234",
             detail: "Review before merging: The AFTER patch dropped tests. (1) `operator_question_flags_require_a_complete_question_and_typed_answer` missing. (2) `effort_escalation_parses` missing."
         )
         clearedTask.mergeBlockingState = nil
@@ -1348,5 +1349,137 @@ final class WorkCardStatusTests: XCTestCase {
         ])
         XCTAssertFalse(clearedMerge.detail.contains("The AFTER patch dropped tests"))
         XCTAssertTrue(clearedMerge.detail.contains("e004907 → 72498e1"))
+    }
+
+    func testQueueRejectedKeepsDistinctNeedsReviewFindingOnce() {
+        let queueLine = "Merge queue rejected; automatic retries exhausted"
+        let reviewDetail = "Review before merging: The AFTER patch dropped tests that the approved head still has."
+        var task = task()
+        task.mergeIntent = .init(
+            status: "needs_review",
+            approvedHeadSha: "e0049071234",
+            decidedHeadSha: "72498e11234",
+            detail: reviewDetail
+        )
+        task.mergeBlockingState = .init(
+            kind: MergeBlockingKind.queueRejected,
+            badgeLabel: "Queue rejected",
+            statusLine: queueLine,
+            tooltip: queueLine
+        )
+        task.aiReviewState = "review_not_required"
+        let merge = status(task, .merge)
+        let combined = ([
+            merge.summary,
+            merge.popoverTitle ?? "",
+            merge.findingSummary ?? "",
+        ] + merge.findingDetails + [merge.detail]).joined(separator: "\n")
+        XCTAssertEqual(combined.components(separatedBy: queueLine).count - 1, 1)
+        XCTAssertEqual(combined.components(separatedBy: "The AFTER patch dropped tests").count - 1, 1)
+        XCTAssertTrue(merge.summary.contains(queueLine))
+        XCTAssertEqual(merge.findingSummary, "The AFTER patch dropped tests that the approved head still has.")
+        XCTAssertFalse(merge.detail.contains("The AFTER patch dropped tests"))
+        XCTAssertTrue(merge.detail.contains("e004907 → 72498e1"))
+        assertNoBodyLineRepeatsTitle(merge)
+    }
+
+    func testEngineStaleHeadFlagLabelsShortWarningAndSameHeadDoesNot() {
+        let shortWarning = "Review before merging: Dropped a test."
+        XCTAssertLessThanOrEqual(shortWarning.count, MergeGateFindingPresentation.maxInlineSummaryChars)
+
+        var cleared = task()
+        cleared.prMergeableState = "mergeable"
+        cleared.aiReviewState = "review_not_required"
+        cleared.mergeIntent = .init(
+            status: "needs_review",
+            approvedHeadSha: "e0049071234",
+            decidedHeadSha: "72498e11234",
+            staleHeadSha: "72498e11234",
+            detail: shortWarning
+        )
+        let clearedMerge = status(cleared, .merge)
+        XCTAssertEqual(clearedMerge.findingSummary, "Older head 72498e1: Dropped a test.")
+        XCTAssertFalse(clearedMerge.detail.contains("Dropped a test"))
+
+        let longWarning = """
+        Review before merging: The AFTER patch makes two notable changes beyond the approved feature across multiple CLI test modules and wire schemas that should be checked carefully before merging.
+        """
+        XCTAssertGreaterThan(longWarning.count, MergeGateFindingPresentation.maxInlineSummaryChars)
+        var sameHead = task()
+        sameHead.mergeIntent = .init(
+            status: "needs_review",
+            approvedHeadSha: "e0049071234",
+            decidedHeadSha: "72498e11234",
+            detail: longWarning
+        )
+        sameHead.mergeBlockingState = .init(
+            kind: MergeBlockingKind.resolvingConflict,
+            badgeLabel: "Resolving",
+            statusLine: "Resolving merge conflict",
+            tooltip: "Boss is resolving a merge conflict on this pull request."
+        )
+        let sameHeadMerge = status(sameHead, .merge)
+        XCTAssertEqual(sameHeadMerge.summary, "Merge: resolving conflicts")
+        XCTAssertNotNil(sameHeadMerge.findingSummary)
+        XCTAssertFalse(sameHeadMerge.findingSummary?.contains("Older head") == true)
+        XCTAssertTrue(sameHeadMerge.findingSummary?.contains("The AFTER patch makes two notable changes") == true)
+    }
+
+    func testMergeBlockedMatchingHeadsDoesNotInventOlderHeadLabel() {
+        let longFinding = """
+        Review before merging: The AFTER patch makes two notable changes beyond the approved feature across multiple CLI test modules and wire schemas that should be checked carefully before merging.
+        """
+        var blocked = task()
+        blocked.mergeIntent = .init(
+            status: "needs_review",
+            approvedHeadSha: "72498e11234",
+            decidedHeadSha: "72498e11234",
+            detail: longFinding
+        )
+        blocked.mergeBlockingState = .init(
+            kind: MergeBlockingKind.mergeBlocked,
+            badgeLabel: "Merge blocked",
+            statusLine: longFinding,
+            tooltip: longFinding
+        )
+        let merge = status(blocked, .merge)
+        XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
+        XCTAssertFalse(merge.findingSummary?.contains("Older head") == true)
+        XCTAssertNotNil(merge.findingSummary)
+    }
+
+    func testStripGatePrefixAgainQualifierAndSummaryCapBoundaries() {
+        let qualified = "Review before merging again (older head 72498e1, current head a73b10d): Semantic conflict still needs a person."
+        let parsed = MergeGateFindingPresentation.parse(rawText: qualified, isReviewGate: true)
+        XCTAssertEqual(
+            parsed.headline,
+            "Merge blocked: review needed (older head 72498e1, current head a73b10d)"
+        )
+        XCTAssertEqual(parsed.summary, "Semantic conflict still needs a person.")
+
+        let cap = MergeGateFindingPresentation.maxInlineSummaryChars
+        let atCap = String(repeating: "a", count: cap)
+        let (sentenceAtCap, remainderAtCap, truncatedAtCap) = MergeGateFindingPresentation.splitFirstSentence(atCap)
+        XCTAssertEqual(sentenceAtCap, atCap)
+        XCTAssertNil(remainderAtCap)
+        XCTAssertFalse(truncatedAtCap)
+
+        let under = String(repeating: "b", count: cap - 1)
+        let (sentenceUnder, remainderUnder, truncatedUnder) = MergeGateFindingPresentation.splitFirstSentence(under)
+        XCTAssertEqual(sentenceUnder, under)
+        XCTAssertNil(remainderUnder)
+        XCTAssertFalse(truncatedUnder)
+
+        let over = String(repeating: "c", count: cap + 1)
+        let (sentenceOver, _, truncatedOver) = MergeGateFindingPresentation.splitFirstSentence(over)
+        XCTAssertTrue(truncatedOver)
+        XCTAssertTrue(sentenceOver.hasSuffix("…"))
+        XCTAssertLessThanOrEqual(sentenceOver.count, cap)
+
+        let sentenceJustOver = String(repeating: "d", count: cap) + "."
+        let (sentenceCapped, _, truncatedSentence) = MergeGateFindingPresentation.splitFirstSentence(sentenceJustOver)
+        XCTAssertTrue(truncatedSentence)
+        XCTAssertTrue(sentenceCapped.hasSuffix("…"))
+        XCTAssertLessThanOrEqual(sentenceCapped.count, cap)
     }
 }
