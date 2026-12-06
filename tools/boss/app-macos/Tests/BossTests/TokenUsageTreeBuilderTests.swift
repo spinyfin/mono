@@ -658,12 +658,18 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         XCTAssertNil(execution.unpriceableCause)
         XCTAssertNil(task.unpriceableCause)
         XCTAssertNil(group.unpriceableCause)
-        let formatted = TokenUsageFormatter.usd(
-            estimated: group.measurement?.estimatedUsd ?? group.estimatedUsd,
-            partial: group.estimatedUsdPartial,
-            unpriceableCause: group.unpriceableCause,
-            subscriptionEstimated: group.measurement?.subscriptionEstimatedUsd
+        let run = try XCTUnwrap(execution.children?.first)
+        for node in [task, run] {
+            XCTAssertEqual(
+                TokenUsageFormatter.usd(node: node)?.display,
+                "est. $0.04 (of which $0.04 API-equivalent for subscription drivers)"
+            )
+        }
+        XCTAssertEqual(
+            TokenUsageFormatter.usd(measurement: grokGroup.measurement)?.display,
+            TokenUsageFormatter.usd(node: group)?.display
         )
+        let formatted = TokenUsageFormatter.usd(node: group)
         XCTAssertEqual(
             formatted?.display,
             "est. $0.04 (of which $0.04 API-equivalent for subscription drivers)"
@@ -1101,12 +1107,7 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         let grokRootNode = try XCTUnwrap(TokenUsageTree.build(sampleReport(tasks: [grokRootWithClaudeRev])).first)
         XCTAssertNil(grokRootNode.unpriceableCause)
         XCTAssertEqual(
-            TokenUsageFormatter.usd(
-                estimated: grokRootNode.estimatedUsd,
-                partial: grokRootNode.estimatedUsdPartial,
-                unpriceableCause: grokRootNode.unpriceableCause,
-                subscriptionEstimated: grokRootNode.measurement?.subscriptionEstimatedUsd
-            )?.display,
+            TokenUsageFormatter.usd(node: grokRootNode)?.display,
             "est. $0.03 (of which $0.03 API-equivalent for subscription drivers)"
         )
     }

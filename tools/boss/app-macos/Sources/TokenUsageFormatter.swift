@@ -271,11 +271,27 @@ enum TokenUsageFormatter {
     /// A priced run under half a cent is `<$0.01` so it cannot read as free.
     /// Unpriceable runs hide the figure. Subscription API-equivalent dollars
     /// are named beside the total when the engine reported them separately.
+    static func usd(node: TokenUsageTableNode) -> Figure? {
+        usd(
+            estimated: node.estimatedUsd,
+            partial: node.estimatedUsdPartial,
+            subscriptionEstimated: node.measurement?.subscriptionEstimatedUsd
+                ?? (node.caveats.contains { $0.code == "subscription_estimate" } ? node.estimatedUsd : nil)
+        )
+    }
+
+    static func usd(measurement: CostMeasurement) -> Figure? {
+        usd(
+            estimated: measurement.estimatedUsd,
+            partial: measurement.estimatedUsdPartial,
+            subscriptionEstimated: measurement.subscriptionEstimatedUsd
+        )
+    }
+
     static func usd(
         estimated: Double?,
         partial: Bool,
-        unpriceableCause: String?,
-        subscriptionEstimated: Double? = nil
+        subscriptionEstimated: Double?
     ) -> Figure? {
         if let estimated {
             var text = usdAmount(estimated)
@@ -290,7 +306,6 @@ enum TokenUsageFormatter {
             }
             return .known(text)
         }
-        _ = unpriceableCause
         return nil
     }
 

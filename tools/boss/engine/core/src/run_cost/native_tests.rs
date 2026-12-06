@@ -272,7 +272,7 @@ async fn completed_native_runs_are_durable_and_reported_by_driver() {
         assert_eq!(bucket.measurement.estimated_usd, None);
     }
     // Fixture models are not in the rate table, so they remain unknown-model
-    // gaps. Missing cache writes no longer make these runs tokens_incomplete.
+    // gaps. Missing cache writes alone do not make grok or agy runs tokens_incomplete.
     assert_eq!(report.pricing_gaps, ["gemini-3.8-flash-low", "grok-4.5-build"]);
     assert!(report.overall.estimated_usd_partial);
     assert_eq!(report.overall.unpriced_tokens, Some(55957));

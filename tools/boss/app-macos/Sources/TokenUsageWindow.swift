@@ -1065,12 +1065,9 @@ struct TokenUsageWindow: View {
 
     @ViewBuilder
     private func usdCell(_ node: TokenUsageTableNode) -> some View {
-        if let figure = TokenUsageFormatter.usd(
-            estimated: node.estimatedUsd,
-            partial: node.estimatedUsdPartial,
-            unpriceableCause: node.unpriceableCause
-        ) {
+        if let figure = TokenUsageFormatter.usd(node: node) {
             Text(figure.display)
+                .help(figure.display)
                 .foregroundStyle(figure.isUnknown ? .secondary : .primary)
                 .monospacedDigit()
         } else {
@@ -1869,11 +1866,7 @@ struct TokenUsageInspector: View {
     }
 
     private var estimateUsdFigure: Text? {
-        TokenUsageFormatter.usd(
-            estimated: node.estimatedUsd,
-            partial: node.estimatedUsdPartial,
-            unpriceableCause: node.unpriceableCause
-        ).map { Text($0.display) }
+        TokenUsageFormatter.usd(node: node).map { Text($0.display) }
     }
 
     private func classRow(_ title: String, _ value: Int64?, _ coverage: RunCoverage) -> some View {
