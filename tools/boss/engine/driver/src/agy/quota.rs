@@ -79,6 +79,7 @@ fn usage(capture: Option<(&Path, Option<&str>)>) -> anyhow::Result<String> {
         .try_lock()
         .map_err(|_| anyhow::anyhow!("agy quota check already running"))?;
     let workspace = agy_homes_root().join("quota-workspace");
+    crate::runtime_location::outside_checkout(&workspace)?;
     std::fs::create_dir_all(&workspace)?;
     usage_in(&workspace, capture)
 }

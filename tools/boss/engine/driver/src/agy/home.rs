@@ -523,6 +523,7 @@ fn provision_home(
     probe_models: bool,
 ) -> anyhow::Result<AgyRuntimeState> {
     let container = agy_run_container_for_run(run_id)?;
+    crate::runtime_location::outside_workspace(&container, workspace)?;
     let process_home = container.join(PROCESS_HOME_LEAF);
     let control_dir = container.join(CONTROL_LEAF);
     let session_settings_path = control_dir.join("session-settings.json");

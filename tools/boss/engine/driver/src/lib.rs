@@ -31,6 +31,7 @@ pub mod hook_settings;
 pub mod initial_prompt;
 mod investigation_routing;
 pub mod path_guard;
+mod runtime_location;
 pub mod scoped_home;
 pub mod transcript_store;
 pub mod work_type_policy;

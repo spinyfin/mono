@@ -64,6 +64,7 @@ pub(super) fn apply_model(command: &mut Command, model: Option<&str>) {
 }
 
 pub(super) fn write_private_evidence(path: &Path, bytes: impl AsRef<[u8]>) -> anyhow::Result<()> {
+    crate::runtime_location::outside_checkout(path.parent().context("evidence parent directory")?)?;
     home::check_private_entry(path.parent().context("evidence parent directory")?)?;
     home::check_private_entry(path)?;
     crate::initial_prompt::write_private(path, bytes.as_ref())

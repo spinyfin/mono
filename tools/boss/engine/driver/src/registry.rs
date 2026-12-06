@@ -955,11 +955,13 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
         for slug in agy_slugs {
             let driver = reg.require(slug).unwrap();
             let run_id = format!("run-{slug}");
             let state = runtime
-                .block_on(driver.provision_workspace(tmp.path(), "prompt", &run_id))
+                .block_on(driver.provision_workspace(&workspace, "prompt", &run_id))
                 .unwrap()
                 .unwrap();
             let process_home = crate::agy::AgyRuntimeState::from_driver_runtime_state(&state)

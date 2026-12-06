@@ -95,7 +95,9 @@ fn failed_provisioning_keeps_probe_log_and_fallback_metadata_without_echoing_sec
             format!("{AUTHENTICATED} keyring\n"),
         )
         .unwrap();
-        let error = super::super::home::provision_agy_home(tmp.path(), "brief", &run).unwrap_err();
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let error = super::super::home::provision_agy_home(&workspace, "brief", &run).unwrap_err();
         let error = format!("{error:#}");
         assert!(error.contains(ERROR_PREFIX), "{error}");
         assert!(!error.contains("secret sentinel"));
@@ -120,10 +122,12 @@ fn concurrent_homes_keep_only_metadata_and_follow_the_same_live_store() {
     let homes = tmp.path().join("homes");
     let _guard = super::super::test_environment::env_for_provision_with_home_override(&homes);
     fs::write(&source, b"credential contents must never be logged").unwrap();
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
     std::thread::scope(|scope| {
         for index in 0..16 {
             let source = &source;
-            let workspace = tmp.path();
+            let workspace = &workspace;
             scope.spawn(move || {
                 let runtime =
                     super::super::home::provision_agy_home(workspace, "brief", &format!("run-{index}")).unwrap();

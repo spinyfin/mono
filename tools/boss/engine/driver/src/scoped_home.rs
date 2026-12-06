@@ -98,6 +98,16 @@ impl HostToolPaths {
     /// a symlink of the keychain *file*; this helper never opens the file or
     /// talks to a keychain API.
     pub(crate) fn provision_into(&self, process_home: &Path) -> anyhow::Result<()> {
+        crate::runtime_location::outside_checkout(process_home)?;
+        for cache in [
+            &self.caches.xdg_cache_home,
+            &self.caches.repobin_cache_dir,
+            &self.caches.bazelisk_home,
+            &self.caches.bazel_output_root,
+            &self.caches.bazel_disk_cache,
+        ] {
+            crate::runtime_location::outside_checkout(cache)?;
+        }
         optional_delegate(
             &self.gh_config_dir,
             &process_home.join(GH_DEFAULT_CONFIG_LEAF),
@@ -601,6 +611,24 @@ mod tests {
             "BAZELISK_HOME",
             "TEST_TMPDIR",
         ]
+    }
+
+    #[test]
+    fn scoped_home_refuses_cache_delegation_into_a_checkout() {
+        let tmp = TempDir::new().unwrap();
+        let host = tmp.path().join("host");
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&host).unwrap();
+        fs::create_dir(&repo).unwrap();
+        fs::write(repo.join("MODULE.bazel"), "").unwrap();
+        let _guard = EnvGuard::set_and_clear(&[("HOME", &host)], &host_clear());
+        let mut tools = HostToolPaths::resolve().unwrap();
+        tools.caches.bazel_output_root = repo.join(".boss/cache");
+        let process_home = tmp.path().join("process-home");
+        let error = tools.provision_into(&process_home).unwrap_err();
+        assert!(error.to_string().contains("inside repository checkout"), "{error}");
+        assert!(!process_home.exists());
+        assert!(!repo.join(".boss").exists());
     }
 
     #[test]

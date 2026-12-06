@@ -2112,6 +2112,7 @@ impl AgentDriver for CodexDriver {
     ) -> anyhow::Result<Option<DriverRuntimeState>> {
         let codex_home = codex_home_for_run(run_id)
             .with_context(|| format!("resolving Boss-owned CODEX_HOME for run_id {run_id:?}"))?;
+        crate::runtime_location::outside_workspace(&codex_home, workspace)?;
         fs::create_dir_all(&codex_home)
             .with_context(|| format!("creating Boss-owned CODEX_HOME {}", codex_home.display()))?;
         provision_durable_sessions(&codex_home, "codex", run_id)?;

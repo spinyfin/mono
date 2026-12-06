@@ -4,6 +4,12 @@ use crate::scoped_home::trust_path_variants;
 use crate::test_support::home_override;
 use tempfile::TempDir;
 
+fn separate_workspace(tmp: &TempDir) -> PathBuf {
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    workspace
+}
+
 #[test]
 fn provisioning_refuses_aliases_before_writing_host_files() {
     for alias in [
@@ -40,12 +46,12 @@ fn provisioning_refuses_aliases_before_writing_host_files() {
 fn spawn_posture_rejects_intermediate_alias_after_provision() {
     let tmp = TempDir::new().unwrap();
     let _guard = env_for_provision(tmp.path());
-    let runtime = provision_agy_home(tmp.path(), "prompt", "run-swap").unwrap();
+    let runtime = provision_agy_home(&separate_workspace(&tmp), "prompt", "run-swap").unwrap();
     let private = runtime.process_home.join(".gemini/antigravity-cli");
     let target = tmp.path().join("shared");
     fs::rename(&private, &target).unwrap();
     std::os::unix::fs::symlink(&target, &private).unwrap();
-    assert!(assert_agy_posture(&runtime.process_home, tmp.path()).is_err());
+    assert!(assert_agy_posture(&runtime.process_home, &separate_workspace(&tmp)).is_err());
 }
 
 use super::super::test_environment::{env_for_provision, env_for_provision_with_home_override, transcript_store_for};
@@ -162,7 +168,7 @@ fn provision_creates_private_tree_and_keychain_bridge() {
 fn posture_refuses_unpinned_or_immediate_input() {
     let tmp = TempDir::new().unwrap();
     let _guard = env_for_provision(tmp.path());
-    let runtime = provision_agy_home(tmp.path(), "prompt", "run-queue-mode").unwrap();
+    let runtime = provision_agy_home(&separate_workspace(&tmp), "prompt", "run-queue-mode").unwrap();
     let path = runtime.process_home.join(".gemini/antigravity-cli/settings.json");
     let original: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     for mode in [None, Some("send-immediately")] {
@@ -172,7 +178,7 @@ fn posture_refuses_unpinned_or_immediate_input() {
             settings["queuedMessages"] = mode.into();
         }
         fs::write(&path, settings.to_string()).unwrap();
-        let error = assert_agy_posture(&runtime.process_home, tmp.path()).unwrap_err();
+        let error = assert_agy_posture(&runtime.process_home, &separate_workspace(&tmp)).unwrap_err();
         assert!(error.to_string().contains("queuedMessages"), "{error:#}");
         // The refusal says what the file holds, so it can be diagnosed from
         // the spawn failure alone once the home has been reclaimed.
@@ -372,7 +378,7 @@ fn provisioning_links_brain_into_the_durable_transcript_store() {
     let tmp = TempDir::new().unwrap();
     let homes = tmp.path().join("homes");
     let _guard = env_for_provision(&homes);
-    let runtime = provision_agy_home(tmp.path(), "prompt", "run-durable").unwrap();
+    let runtime = provision_agy_home(&separate_workspace(&tmp), "prompt", "run-durable").unwrap();
 
     let brain = runtime.process_home.join(".gemini/antigravity-cli/brain");
     assert!(fs::symlink_metadata(&brain).unwrap().file_type().is_symlink());
@@ -387,16 +393,16 @@ fn provisioning_links_brain_into_the_durable_transcript_store() {
         "row\n"
     );
     // The private tree is still private: the link is the only symlink in it.
-    assert_agy_posture(&runtime.process_home, tmp.path()).unwrap();
+    assert_agy_posture(&runtime.process_home, &separate_workspace(&tmp)).unwrap();
 }
 
 #[test]
 fn reprovisioning_a_durable_home_keeps_the_verified_link() {
     let tmp = TempDir::new().unwrap();
     let _guard = env_for_provision(&tmp.path().join("homes"));
-    let first = provision_agy_home(tmp.path(), "prompt", "run-again").unwrap();
+    let first = provision_agy_home(&separate_workspace(&tmp), "prompt", "run-again").unwrap();
     let transcript = write_conversation(&first.process_home, "cid-1", "kept\n");
-    let second = provision_agy_home(tmp.path(), "prompt", "run-again").unwrap();
+    let second = provision_agy_home(&separate_workspace(&tmp), "prompt", "run-again").unwrap();
     assert_eq!(second.process_home, first.process_home);
     assert_eq!(fs::read_to_string(transcript).unwrap(), "kept\n");
 }
@@ -408,7 +414,7 @@ fn provisioning_refuses_to_hide_a_legacy_transcript_behind_the_link() {
     let process_home = process_home_for_run("run-legacy-brain").unwrap();
     write_conversation(&process_home, "cid-1", "the only copy\n");
 
-    let error = provision_agy_home(tmp.path(), "prompt", "run-legacy-brain").unwrap_err();
+    let error = provision_agy_home(&separate_workspace(&tmp), "prompt", "run-legacy-brain").unwrap_err();
     assert!(format!("{error:#}").contains("non-empty"), "{error:#}");
 }
 
@@ -417,7 +423,7 @@ fn a_retargeted_brain_link_is_refused_everywhere_it_is_read() {
     let tmp = TempDir::new().unwrap();
     let homes = tmp.path().join("homes");
     let _guard = env_for_provision(&homes);
-    let runtime = provision_agy_home(tmp.path(), "prompt", "run-retarget").unwrap();
+    let runtime = provision_agy_home(&separate_workspace(&tmp), "prompt", "run-retarget").unwrap();
     let elsewhere = tmp.path().join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
     let brain = runtime.process_home.join(".gemini/antigravity-cli/brain");
@@ -425,7 +431,7 @@ fn a_retargeted_brain_link_is_refused_everywhere_it_is_read() {
     std::os::unix::fs::symlink(&elsewhere, &brain).unwrap();
 
     for error in [
-        assert_agy_posture(&runtime.process_home, tmp.path()).unwrap_err(),
+        assert_agy_posture(&runtime.process_home, &separate_workspace(&tmp)).unwrap_err(),
         reclaim_agy_run(&runtime.process_home).unwrap_err(),
         transcript_containment_root("run-retarget").unwrap_err(),
     ] {
@@ -438,7 +444,7 @@ fn a_retargeted_brain_link_is_refused_everywhere_it_is_read() {
 fn only_the_brain_link_is_exempt_from_the_private_tree_symlink_ban() {
     let tmp = TempDir::new().unwrap();
     let _guard = env_for_provision(&tmp.path().join("homes"));
-    let runtime = provision_agy_home(tmp.path(), "prompt", "run-ban").unwrap();
+    let runtime = provision_agy_home(&separate_workspace(&tmp), "prompt", "run-ban").unwrap();
     let outside = tmp.path().join("outside");
     fs::create_dir_all(&outside).unwrap();
     for planted in [
@@ -448,11 +454,11 @@ fn only_the_brain_link_is_exempt_from_the_private_tree_symlink_ban() {
     ] {
         let link = runtime.process_home.join(planted);
         std::os::unix::fs::symlink(&outside, &link).unwrap();
-        let error = assert_agy_posture(&runtime.process_home, tmp.path()).unwrap_err();
+        let error = assert_agy_posture(&runtime.process_home, &separate_workspace(&tmp)).unwrap_err();
         assert!(format!("{error:#}").contains("symlink"), "{planted}: {error:#}");
         fs::remove_file(&link).unwrap();
     }
-    assert_agy_posture(&runtime.process_home, tmp.path()).unwrap();
+    assert_agy_posture(&runtime.process_home, &separate_workspace(&tmp)).unwrap();
 }
 
 #[test]
@@ -460,7 +466,7 @@ fn a_durable_home_retains_control_until_the_sweep_while_its_transcript_remains()
     let tmp = TempDir::new().unwrap();
     let homes = tmp.path().join("homes");
     let _guard = env_for_provision(&homes);
-    let runtime = provision_agy_home(tmp.path(), "prompt", "run-reclaim").unwrap();
+    let runtime = provision_agy_home(&separate_workspace(&tmp), "prompt", "run-reclaim").unwrap();
     let container = runtime.process_home.parent().unwrap().to_path_buf();
     write_conversation(&runtime.process_home, "cid-1", "durable\n");
     let conversations = runtime
@@ -508,7 +514,7 @@ fn containment_root_follows_the_durable_store_for_live_reclaimed_and_legacy_home
     let homes = tmp.path().join("homes");
     let _guard = env_for_provision(&homes);
 
-    let runtime = provision_agy_home(tmp.path(), "prompt", "run-contain").unwrap();
+    let runtime = provision_agy_home(&separate_workspace(&tmp), "prompt", "run-contain").unwrap();
     let expected = fs::canonicalize(durable_dir(&homes, "run-contain")).unwrap();
     assert_eq!(
         transcript_containment_root("run-contain").unwrap(),
@@ -534,13 +540,13 @@ fn the_durable_directory_is_filed_under_the_sanitized_run_id() {
     let tmp = TempDir::new().unwrap();
     let homes = tmp.path().join("homes");
     let _guard = env_for_provision(&homes);
-    let runtime = provision_agy_home(tmp.path(), "prompt", "run/odd id").unwrap();
+    let runtime = provision_agy_home(&separate_workspace(&tmp), "prompt", "run/odd id").unwrap();
     assert!(runtime.process_home.ends_with("run_odd_id/process-home"));
     assert_eq!(
         fs::canonicalize(runtime.process_home.join(".gemini/antigravity-cli/brain")).unwrap(),
         fs::canonicalize(durable_dir(&homes, "run_odd_id")).unwrap()
     );
-    assert_agy_posture(&runtime.process_home, tmp.path()).unwrap();
+    assert_agy_posture(&runtime.process_home, &separate_workspace(&tmp)).unwrap();
     assert!(transcript_containment_root("run/odd id").unwrap().is_some());
 }
 

@@ -53,17 +53,32 @@ fn arguments_accept_models_in_either_order_and_reject_every_extra_argument() {
 
 fn with_vendor(test: impl FnOnce(&Path)) {
     let tmp = tempfile::tempdir().unwrap();
-    let evidence = tmp.path();
-    let host = evidence.join("host");
+    let evidence = tmp.path().join("evidence");
+    let host = tmp.path().join("host");
     fs::create_dir(&host).unwrap();
     let _home = crate::test_support::home_override(&host);
-    let homes = evidence.join("homes");
+    let _isolation_env = test_environment::EnvGuard::set_with_lock(
+        &[
+            (home::AGY_HOMES_ROOT_ENV, ""),
+            (crate::transcript_store::WORKER_TRANSCRIPTS_ROOT_ENV, ""),
+            (super::super::environment::AGY_SKIP_BINARY_ASSERT_ENV, ""),
+            (home::AGY_SKIP_POSTURE_ASSERT_ENV, ""),
+        ],
+        None,
+    );
+    // The home override holds the shared environment lock.
+    let runtime = unsafe { super::super::probe_isolation::prepare_evidence_dir(&evidence) }.unwrap();
+    let runtime_path = runtime.path().to_path_buf();
+    let homes = home::agy_homes_root();
     let _env = test_environment::env_for_provision_with_home_override(&homes);
     let _worker =
         test_environment::EnvGuard::set_with_lock(&[("BOSS_RUN_ID", "parent-run"), ("CUBE_BIN", "/unused/cube")], None);
     fs::create_dir_all(homes.join("bin")).unwrap();
     crate::hook_guards::write_executable(&homes.join("bin/agy"), include_str!("testdata/probe_cli.py")).unwrap();
-    test(evidence);
+    test(&evidence);
+    runtime.close().unwrap();
+    assert!(!runtime_path.exists(), "qualification runtime must be removed");
+    assert!(evidence.exists(), "diagnostic reports remain available");
 }
 
 fn assert_metadata(evidence: &Path, model: &str, observed: bool) {
@@ -100,7 +115,7 @@ fn assert_metadata(evidence: &Path, model: &str, observed: bool) {
     let invocation: serde_json::Value =
         serde_json::from_slice(&fs::read(evidence.join("invocation.json")).unwrap()).unwrap();
     assert_eq!(invocation["model"], model);
-    assert!(Path::new(invocation["home"].as_str().unwrap()).starts_with(evidence.join("homes")));
+    assert!(Path::new(invocation["home"].as_str().unwrap()).starts_with(home::agy_homes_root()));
     if observed {
         let transcript = evidence.join("observed-transcripts/0.jsonl");
         assert_eq!(fs::metadata(transcript).unwrap().permissions().mode() & 0o777, 0o600);
@@ -162,9 +177,9 @@ fn quota_forwards_model_and_retains_evidence_after_scoped_home_cleanup() {
         assert!(response.contains(model));
         assert_eq!(fs::read_to_string(evidence.join("quota-stdout.txt")).unwrap(), response);
         assert!(evidence.join("quota.log").is_file());
-        assert!(!evidence.join("homes/quota-probe").exists());
+        assert!(!home::agy_homes_root().join("quota-probe").exists());
         assert!(
-            !test_environment::transcript_store_for(&evidence.join("homes"))
+            !test_environment::transcript_store_for(&home::agy_homes_root())
                 .join("quota-probe")
                 .exists()
         );
@@ -225,7 +240,7 @@ fn failed_quota_capture_retains_redacted_diagnostics_and_reclaims_home() {
                 .unwrap()
                 .contains('7')
         );
-        assert!(!evidence.join("homes/quota-probe").exists());
+        assert!(!home::agy_homes_root().join("quota-probe").exists());
     });
 }
 

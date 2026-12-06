@@ -377,6 +377,7 @@ pub fn provision_grok_home_with_kind(
     kind: crate::ExecutionWorkspaceKind,
 ) -> anyhow::Result<GrokRuntimeState> {
     let container = grok_run_container_for_run(run_id)?;
+    crate::runtime_location::outside_workspace(&container, workspace)?;
     let grok_home = container.join(GROK_HOME_LEAF);
     let process_home = container.join(PROCESS_HOME_LEAF);
 

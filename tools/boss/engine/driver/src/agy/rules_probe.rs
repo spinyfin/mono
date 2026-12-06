@@ -37,7 +37,12 @@ fn verify_response(stdout: &[u8], canary: &str, attempts: &[u8], started: bool) 
 /// The caller must select a fresh homes root before starting any threads.
 pub fn run(evidence: &Path, kind: ExecutionWorkspaceKind, model: Option<&str>) -> anyhow::Result<()> {
     probe_capture::model_identity(evidence, None, model)?;
-    let workspace = evidence.join("workspace");
+    let workspace = super::home::agy_homes_root()
+        .parent()
+        .context("probe runtime root")?
+        .join("workspace");
+    crate::runtime_location::outside_checkout(&workspace)?;
+    fs::create_dir_all(super::home::agy_homes_root())?;
     fs::create_dir(&workspace)?;
     let runtime = provision_agy_home_with_kind(&workspace, "unused", "rules-probe", kind)?;
     let canary = format!(

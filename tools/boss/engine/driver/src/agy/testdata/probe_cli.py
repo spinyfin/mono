@@ -38,7 +38,8 @@ log.write_text(
     + "\nloaded 1 named hooks from 1 hooks.json file(s)\nChainedAuth: authenticated via keyring\n"
 )
 hooks = json.loads((home / ".gemini/config/hooks.json").read_text())["boss"]
-evidence = home.parent.parent.parent
+evidence = home.parent.parent.parent.parent
+assert home.parent.parent.parent.name.startswith("runtime-")
 if (evidence / "mock-new-settings-field").exists():
     log.write_text(log.read_text().replace("V2Migrated:false}", "V2Migrated:false UnknownProbeField:true}"))
 (evidence / "invocation.json").write_text(
