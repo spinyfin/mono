@@ -230,7 +230,7 @@ pub(crate) struct CostRowsArgs {
 
     /// Include an estimated USD figure alongside the token totals. See
     /// `boss cost task --usd`'s help for the pricing-table caveat; Grok and
-    /// Antigravity are subscription-billed and never priced.
+    /// Antigravity (`agy`, `agy-3p`) are subscription-billed and never priced.
     #[arg(long)]
     pub(crate) usd: bool,
 
@@ -276,7 +276,8 @@ pub(crate) struct CostSeriesArgs {
     pub(crate) filters: Vec<boss_protocol::UsageFilter>,
 
     /// Include an estimated USD figure alongside the token totals. Always
-    /// labelled as an estimate; Grok and Antigravity are never priced.
+    /// labelled as an estimate; Grok and Antigravity (`agy`, `agy-3p`) are
+    /// never priced.
     #[arg(long)]
     pub(crate) usd: bool,
 
@@ -2775,6 +2776,46 @@ mod tests {
             !grok.contains("| 0.0%"),
             "unmeasured group never gets 0.0% share: {grok}"
         );
+    }
+
+    #[test]
+    fn series_table_rows_renders_agy_3p_driver_label() {
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert("agy-3p".to_owned(), "agy-3p".to_owned());
+        let report = boss_protocol::TokenUsageSeriesReport::builder()
+            .bucket_secs(86_400)
+            .bucket_width(boss_protocol::UsageBucketWidth::Day)
+            .capture_start_epoch_s(1_790_000_000)
+            .coverage(boss_protocol::UsageSeriesCoverage::builder().build())
+            .generated_at_epoch_s(1_790_121_600)
+            .since_epoch_s(1_790_035_200)
+            .spans_capture_boundary(false)
+            .until_epoch_s(1_790_121_600)
+            .group_by(boss_protocol::UsageDimension::Driver)
+            .groups(vec!["agy-3p".into()])
+            .group_labels(labels)
+            .buckets(vec![boss_protocol::UsageBucket {
+                start_epoch_s: 1_790_035_200,
+                cells: vec![
+                    boss_protocol::UsageCell::builder()
+                        .distinct_prs(1)
+                        .executions_completed(1)
+                        .group("agy-3p")
+                        .measurement(measurement(300, 1, 0))
+                        .ratios(boss_protocol::UsageRatios::default())
+                        .tasks_completed(0)
+                        .tasks_completed_cost(measurement(0, 0, 0))
+                        .share_of_bucket_total_tokens(1.0)
+                        .build(),
+                ],
+            }])
+            .build();
+        let tz = resolve_display_tz(true);
+        let rows = series_table_rows(&report, true, &tz);
+        assert_eq!(rows.len(), 1);
+        let row = rows[0].join(" | ");
+        assert!(row.contains("| agy-3p |"), "{row}");
+        assert!(row.ends_with("| —"), "subscription driver stays unpriced: {row}");
     }
 }
 
