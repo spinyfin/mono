@@ -388,6 +388,11 @@ pub struct TmuxAdoptionOutcome {
     /// evidence. See [`dead_pane`].
     #[builder(default)]
     pub dead_panes: usize,
+    /// Live sessions whose `BOSS_SPAWN_TOKEN` matched the active owned
+    /// background coordinator generation in `WorkDb` (left untouched, never
+    /// flagged as leaked).
+    #[builder(default)]
+    pub owned_bg_coordinator: usize,
 }
 
 /// Run the startup invocation of [`run_adoption_pass`], adding the
@@ -1011,6 +1016,24 @@ async fn classify_untracked_session<S>(
     let execution_id = match work_db.execution_id_for_tmux_spawn_token(&session.spawn_token) {
         Ok(Some(id)) => id,
         Ok(None) => {
+            let leak_reason = match work_db.bg_coordinator_spawn_token_ownership(&session.spawn_token) {
+                Ok(crate::work::bg_coordinator::BgCoordinatorTokenOwnership::OwnedActive) => {
+                    outcome.owned_bg_coordinator += 1;
+                    return;
+                }
+                Ok(crate::work::bg_coordinator::BgCoordinatorTokenOwnership::Retired) => "bg_coordinator_retired",
+                Ok(crate::work::bg_coordinator::BgCoordinatorTokenOwnership::NotBgCoordinator) => {
+                    "spawn_token_not_found"
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        session = %session.session_name,
+                        error = %format!("{err:#}"),
+                        "tmux session sweep: failed to resolve background-coordinator spawn-token ownership; skipping",
+                    );
+                    return;
+                }
+            };
             dispatch_events
                 .emit(
                     // Not a real execution: the token has no `work_runs` row.
@@ -1027,7 +1050,7 @@ async fn classify_untracked_session<S>(
                     .with_details(serde_json::json!({
                         "tmux_session_name": session.session_name,
                         "spawn_token": session.spawn_token,
-                        "reason": "spawn_token_not_found",
+                        "reason": leak_reason,
                     })),
                 )
                 .await;
@@ -2939,4 +2962,7 @@ mod tests {
 
     #[path = "tmux_adoption_legacy_tests.rs"]
     mod legacy_tests;
+
+    #[path = "tmux_adoption_bg_coordinator_tests.rs"]
+    mod bg_coordinator_tests;
 }

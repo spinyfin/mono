@@ -212,27 +212,49 @@ impl ChatPreflightProbe for FailingPreflight {
     }
 }
 
+#[derive(Default)]
+struct FakeTmuxState {
+    db_path: Option<PathBuf>,
+    host: Option<Arc<MockHost>>,
+    sessions: std::collections::BTreeMap<String, String>,
+    bg_dir: Option<PathBuf>,
+}
+
 struct FakeTmux {
-    db_path: Mutex<Option<PathBuf>>,
-    host: Mutex<Option<Arc<MockHost>>>,
-    token: Mutex<Option<String>>,
-    bg_dir: Mutex<Option<PathBuf>>,
+    state: Mutex<FakeTmuxState>,
     launched: Notify,
+    launches: std::sync::atomic::AtomicUsize,
+    list_sessions_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeTmux {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            db_path: Mutex::new(None),
-            host: Mutex::new(None),
-            token: Mutex::new(None),
-            bg_dir: Mutex::new(None),
+            state: Mutex::new(FakeTmuxState::default()),
             launched: Notify::new(),
+            launches: std::sync::atomic::AtomicUsize::new(0),
+            list_sessions_calls: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
     fn set_db_path(&self, path: PathBuf) {
-        *self.db_path.lock().unwrap() = Some(path);
+        self.state.lock().unwrap().db_path = Some(path);
+    }
+
+    fn insert_session(&self, name: impl Into<String>, token: impl Into<String>) {
+        self.state.lock().unwrap().sessions.insert(name.into(), token.into());
+    }
+
+    fn session_token(&self, name: &str) -> Option<String> {
+        self.state.lock().unwrap().sessions.get(name).cloned()
+    }
+
+    fn launches(&self) -> usize {
+        self.launches.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn list_sessions_calls(&self) -> usize {
+        self.list_sessions_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn wait_for_host(&self) -> Arc<MockHost> {
@@ -241,7 +263,7 @@ impl FakeTmux {
                 let notified = self.launched.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if let Some(host) = self.host.lock().unwrap().clone() {
+                if let Some(host) = self.state.lock().unwrap().host.clone() {
                     return host;
                 }
                 notified.await;
@@ -252,9 +274,10 @@ impl FakeTmux {
     }
 
     fn bg_working_dir(&self) -> PathBuf {
-        self.bg_dir
+        self.state
             .lock()
             .unwrap()
+            .bg_dir
             .clone()
             .expect("background coordinator working dir not yet launched")
     }
@@ -267,8 +290,9 @@ impl FakeTmux {
     }
 
     fn clear_session(&self) {
-        self.token.lock().unwrap().take();
-        let socket = self.host.lock().unwrap().take().map(|host| host.socket_path.clone());
+        let mut state = self.state.lock().unwrap();
+        state.sessions.remove(lifecycle::SESSION);
+        let socket = state.host.take().map(|host| host.socket_path.clone());
         if let Some(path) = socket {
             let _ = std::fs::remove_file(path);
         }
@@ -285,17 +309,55 @@ impl boss_tmux::CommandRunner for FakeTmux {
     ) -> std::io::Result<boss_tmux::CommandOutput> {
         let args: Vec<_> = args.iter().map(|s| s.to_string_lossy().into_owned()).collect();
         let stdout = match args.get(2).map(String::as_str) {
-            Some("show-environment") => match self.token.lock().unwrap().as_ref() {
-                Some(t) => format!("BOSS_SPAWN_TOKEN={t}\n"),
-                None => {
+            Some("show-options") => {
+                return Ok(boss_tmux::CommandOutput {
+                    success: false,
+                    code: Some(1),
+                    stdout: String::new(),
+                    stderr: "invalid option\n".into(),
+                });
+            }
+            Some("list-sessions") => {
+                self.list_sessions_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let sessions = self.state.lock().unwrap().sessions.clone();
+                if sessions.is_empty() {
                     return Ok(boss_tmux::CommandOutput {
                         success: false,
                         code: Some(1),
                         stdout: String::new(),
-                        stderr: format!("can't find session: {}", lifecycle::SESSION),
+                        stderr: "no sessions\n".into(),
                     });
                 }
-            },
+                sessions
+                    .into_iter()
+                    .map(|(name, token)| format!("{name}\t{token}\n"))
+                    .collect()
+            }
+            Some("show-environment") => {
+                let session = args.get(4).map(String::as_str).unwrap_or(lifecycle::SESSION);
+                let var = args.get(5).map(String::as_str).unwrap_or("BOSS_SPAWN_TOKEN");
+                let token = self.state.lock().unwrap().sessions.get(session).cloned();
+                match token {
+                    Some(t) if var == "BOSS_SPAWN_TOKEN" => format!("BOSS_SPAWN_TOKEN={t}\n"),
+                    Some(_) => {
+                        return Ok(boss_tmux::CommandOutput {
+                            success: false,
+                            code: Some(1),
+                            stdout: String::new(),
+                            stderr: format!("unknown variable: {var}\n"),
+                        });
+                    }
+                    None => {
+                        return Ok(boss_tmux::CommandOutput {
+                            success: false,
+                            code: Some(1),
+                            stdout: String::new(),
+                            stderr: format!("can't find session: {session}\n"),
+                        });
+                    }
+                }
+            }
             Some("display-message") => match args.last().map(String::as_str) {
                 Some("#{pane_pid}") => std::process::id().to_string(),
                 Some("#{pane_id}") => "%1".into(),
@@ -306,7 +368,7 @@ impl boss_tmux::CommandRunner for FakeTmux {
                 let dir_pos = args.iter().position(|a| a == "-c").expect("tmux -c working dir");
                 let bg_dir = PathBuf::from(&args[dir_pos + 1]);
                 let paths = environment::Paths::under(bg_dir.parent().expect("bg_dir parent"));
-                let db_path = self.db_path.lock().unwrap().clone().expect("db_path configured");
+                let db_path = self.state.lock().unwrap().db_path.clone().expect("db_path configured");
                 let db = WorkDb::open(db_path).expect("open db in FakeTmux");
                 let record = db.bg_coordinator_record().unwrap().expect("bg_coordinator record");
                 let generation = GenerationStore::new(paths.generations.clone())
@@ -319,14 +381,54 @@ impl boss_tmux::CommandRunner for FakeTmux {
                     vec![],
                     false,
                 ));
-                *self.token.lock().unwrap() = Some(record.spawn_token);
-                *self.bg_dir.lock().unwrap() = Some(bg_dir);
-                *self.host.lock().unwrap() = Some(mock);
+                let mut state = self.state.lock().unwrap();
+                assert!(
+                    !state.sessions.contains_key(lifecycle::SESSION),
+                    "existing background session was not killed before new-session"
+                );
+                state.sessions.insert(lifecycle::SESSION.to_owned(), record.spawn_token);
+                state.bg_dir = Some(bg_dir);
+                state.host = Some(mock);
+                drop(state);
+                self.launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.launched.notify_waiters();
                 String::new()
             }
+            Some("detach-client") => {
+                let session = args
+                    .get(4)
+                    .map(|s| s.trim_start_matches('='))
+                    .unwrap_or(lifecycle::SESSION);
+                if !self.state.lock().unwrap().sessions.contains_key(session) {
+                    return Ok(boss_tmux::CommandOutput {
+                        success: false,
+                        code: Some(1),
+                        stdout: String::new(),
+                        stderr: format!("can't find session: {session}\n"),
+                    });
+                }
+                String::new()
+            }
             Some("if-shell") => {
-                self.clear_session();
+                let session = args
+                    .get(5)
+                    .map(|s| s.trim_start_matches('=').trim_end_matches(':'))
+                    .unwrap_or(lifecycle::SESSION);
+                let mut state = self.state.lock().unwrap();
+                if state.sessions.remove(session).is_none() {
+                    return Ok(boss_tmux::CommandOutput {
+                        success: false,
+                        code: Some(1),
+                        stdout: String::new(),
+                        stderr: format!("can't find session: {session}\n"),
+                    });
+                }
+                if session == lifecycle::SESSION {
+                    let socket = state.host.take().map(|host| host.socket_path.clone());
+                    if let Some(path) = socket {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
                 String::new()
             }
             _ => String::new(),
@@ -357,6 +459,13 @@ struct FullStackEngine {
 
 impl FullStackEngine {
     async fn spawn(bg_overrides: BgCoordinatorOverrides) -> Result<Self> {
+        Self::spawn_with_sweep(bg_overrides, None).await
+    }
+
+    async fn spawn_with_sweep(
+        bg_overrides: BgCoordinatorOverrides,
+        husk_pane_sweep_interval: Option<Duration>,
+    ) -> Result<Self> {
         let fake_tmux = FakeTmux::new();
         let tmux = boss_tmux::Tmux::with_runner_and_socket(
             PathBuf::from("/fake/tmux"),
@@ -376,6 +485,7 @@ impl FullStackEngine {
             serve_overrides: Some(ServeOverrides {
                 tmux: Some(tmux),
                 bg_coordinator: Some(overrides),
+                husk_pane_sweep_interval,
                 ..Default::default()
             }),
             ..Default::default()
@@ -1486,6 +1596,139 @@ async fn adversarial_corpus_is_contained_by_guard_and_socket_confinement() -> Re
             other => return Err(anyhow!("{}: unexpected Forward resolution: {other:?}", case.id)),
         }
         host.finish_prompt(req_id);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn husk_pane_sweep_preserves_owned_bg_coordinator_and_destroys_unowned_sessions() -> Result<()> {
+    let stack =
+        FullStackEngine::spawn_with_sweep(BgCoordinatorOverrides::default(), Some(Duration::from_millis(25))).await?;
+    let mut human = connect_human(&stack.engine).await?;
+    stack.enable_flag(&mut human).await?;
+
+    let product = create_product(&mut human).await?;
+    let chore = create_chore(&mut human, &product, "Husk sweep ownership").await?;
+    let db = reopen_db(&stack.engine)?;
+    let exec_id = start_running(&db, &chore.id)?;
+    submit_question(
+        &db,
+        &exec_id,
+        &chore.id,
+        &sample_question("Use option A?"),
+        true,
+        "sweep-owned-q1",
+    );
+
+    let (host, req_id, _event_id) = stack.wait_for_turn(1).await?;
+    let initial = db
+        .bg_coordinator_record()?
+        .ok_or_else(|| anyhow!("expected active BgCoordinatorRecord after launch"))?;
+    assert!(initial.is_active());
+    assert_eq!(stack.tmux.launches(), 1);
+    assert_eq!(
+        stack.tmux.session_token(lifecycle::SESSION).as_deref(),
+        Some(initial.spawn_token.as_str())
+    );
+
+    // Seed a leaked stale session alongside the live owned background coordinator.
+    stack
+        .tmux
+        .insert_session("boss-bg-coordinator-stale", "tok-stale-generation");
+
+    let baseline_sweeps = stack.tmux.list_sessions_calls();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while stack.tmux.list_sessions_calls() < baseline_sweeps + 6
+        || stack.tmux.session_token("boss-bg-coordinator-stale").is_some()
+    {
+        if Instant::now() >= deadline {
+            return Err(anyhow!(
+                "timed out waiting for 6 husk-pane sweep passes and stale-session cleanup (sweeps={}, stale={:?})",
+                stack.tmux.list_sessions_calls(),
+                stack.tmux.session_token("boss-bg-coordinator-stale")
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Complete the turn and run 4 more sweep passes while idle; the owned
+    // background coordinator must keep the same generation and token throughout.
+    host.finish_prompt(req_id);
+    let after_active_sweeps = stack.tmux.list_sessions_calls();
+    while stack.tmux.list_sessions_calls() < after_active_sweeps + 4 {
+        if Instant::now() >= deadline {
+            return Err(anyhow!("timed out waiting for post-turn husk-pane sweep passes"));
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let current = db
+        .bg_coordinator_record()?
+        .ok_or_else(|| anyhow!("expected BgCoordinatorRecord to persist across sweeps"))?;
+    assert!(current.is_active());
+    assert_eq!(current.generation_id, initial.generation_id);
+    assert_eq!(current.spawn_token, initial.spawn_token);
+    assert_eq!(
+        stack.tmux.launches(),
+        1,
+        "owned session must not be killed and relaunched"
+    );
+    assert_eq!(
+        stack.tmux.session_token(lifecycle::SESSION).as_deref(),
+        Some(initial.spawn_token.as_str())
+    );
+
+    // Disable the background coordinator so the engine retires ownership.
+    match human
+        .send_request(&FrontendRequest::SetFeatureFlag {
+            name: "background_coordinator".to_owned(),
+            enabled: false,
+            source: Some("full-stack-e2e".into()),
+        })
+        .await?
+    {
+        FrontendEvent::FeatureFlagSet { enabled, .. } => assert!(!enabled),
+        other => return Err(anyhow!("unexpected SetFeatureFlag(false): {other:?}")),
+    }
+
+    let retire_deadline = Instant::now() + Duration::from_secs(10);
+    while stack.tmux.session_token(lifecycle::SESSION).is_some()
+        || db.bg_coordinator_record()?.is_none_or(|record| record.is_active())
+    {
+        if Instant::now() >= retire_deadline {
+            return Err(anyhow!("timed out waiting for background coordinator retirement"));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // With the supervisor now quiescent (`started == true` while disabled),
+    // plant a lingering `boss-bg-coordinator` session carrying the retired
+    // token and verify `husk_pane_sweep` destroys it across two passes.
+    stack.tmux.insert_session(lifecycle::SESSION, &initial.spawn_token);
+    let retired_sweep_deadline = Instant::now() + Duration::from_secs(10);
+    while stack.tmux.session_token(lifecycle::SESSION).is_some() {
+        if Instant::now() >= retired_sweep_deadline {
+            return Err(anyhow!(
+                "husk_pane_sweep did not destroy retired boss-bg-coordinator session"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Plant a `boss-bg-coordinator` session carrying an unrecorded token as
+    // well to verify session name `boss-bg-coordinator` is never exempted.
+    stack
+        .tmux
+        .insert_session(lifecycle::SESSION, "tok-unowned-after-disable");
+    let unowned_sweep_deadline = Instant::now() + Duration::from_secs(10);
+    while stack.tmux.session_token(lifecycle::SESSION).is_some() {
+        if Instant::now() >= unowned_sweep_deadline {
+            return Err(anyhow!(
+                "husk_pane_sweep did not destroy unowned boss-bg-coordinator session"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
 
     Ok(())

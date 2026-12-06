@@ -46,6 +46,7 @@ impl ServerState {
                 .bg_coordinator_record()
                 .ok()
                 .flatten()
+                .filter(boss_work_db::bg_coordinator::BgCoordinatorRecord::is_active)
                 .map(bg_coordinator_live_record);
             (interactive, background)
         })

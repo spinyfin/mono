@@ -23,6 +23,8 @@ pub struct BgCoordinatorRecord {
     pub model: String,
     pub pane_id: Option<String>,
     pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_at: Option<i64>,
     #[serde(default)]
     #[builder(default)]
     pub start_brief_delivered: bool,
@@ -32,6 +34,28 @@ pub struct BgCoordinatorRecord {
     pub last_delivered_handoff_write_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_delivered_handoff_intent_id: Option<u64>,
+}
+
+impl BgCoordinatorRecord {
+    /// True while this generation is owned by the engine (`retire` has not
+    /// revoked it). Legacy records written without `retired_at` deserialize as
+    /// `None` and remain active across an upgrade.
+    pub fn is_active(&self) -> bool {
+        self.retired_at.is_none()
+    }
+}
+
+/// Durable ownership status of a tmux `BOSS_SPAWN_TOKEN` against the
+/// background coordinator record (`metadata["bg_coordinator.session"]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BgCoordinatorTokenOwnership {
+    /// Matches the active, unretired [`BgCoordinatorRecord`] in `WorkDb`.
+    OwnedActive,
+    /// Matches the stored [`BgCoordinatorRecord`], which has been retired and
+    /// is no longer owned by the engine.
+    Retired,
+    /// Does not match the stored [`BgCoordinatorRecord`] (or none exists).
+    NotBgCoordinator,
 }
 
 /// One durable gatekeeper event resolved by a background coordinator generation.
@@ -65,8 +89,41 @@ impl WorkDb {
         self.set_metadata(RECORD, &serde_json::to_string(record)?)
     }
 
+    /// Marks the stored background coordinator record as retired so the engine
+    /// no longer claims ownership of its `spawn_token`, while retaining the
+    /// record's token for verified tmux teardown and retry.
+    pub fn retire_bg_coordinator_record(&self, retired_at: i64) -> Result<Option<BgCoordinatorRecord>> {
+        let Some(mut record) = self.bg_coordinator_record()? else {
+            return Ok(None);
+        };
+        if record.retired_at.is_none() {
+            record.retired_at = Some(retired_at);
+            self.save_bg_coordinator_record(&record)?;
+        }
+        Ok(Some(record))
+    }
+
+    /// Resolve whether `spawn_token` belongs to the engine's currently owned
+    /// background coordinator generation, a retired generation, or neither.
+    pub fn bg_coordinator_spawn_token_ownership(&self, spawn_token: &str) -> Result<BgCoordinatorTokenOwnership> {
+        if spawn_token.is_empty() {
+            return Ok(BgCoordinatorTokenOwnership::NotBgCoordinator);
+        }
+        let Some(record) = self.bg_coordinator_record()? else {
+            return Ok(BgCoordinatorTokenOwnership::NotBgCoordinator);
+        };
+        if record.spawn_token != spawn_token {
+            return Ok(BgCoordinatorTokenOwnership::NotBgCoordinator);
+        }
+        if record.is_active() {
+            Ok(BgCoordinatorTokenOwnership::OwnedActive)
+        } else {
+            Ok(BgCoordinatorTokenOwnership::Retired)
+        }
+    }
+
     /// Persist handoff sync progress for `generation_id` without overwriting a
-    /// newer generation that replaced it concurrently.
+    /// newer generation that replaced it concurrently or a retired generation.
     pub fn record_bg_coordinator_handoff_sync(
         &self,
         generation_id: &str,
@@ -78,7 +135,7 @@ impl WorkDb {
         let Some(mut record) = self.bg_coordinator_record()? else {
             return Ok(false);
         };
-        if record.generation_id != generation_id {
+        if record.generation_id != generation_id || !record.is_active() {
             return Ok(false);
         }
         record.start_brief_delivered = start_brief_delivered;
@@ -364,5 +421,66 @@ mod tests {
             )
             .unwrap();
         assert!(plan.contains("gatekeeper_events_by_generation_state"), "{plan}");
+    }
+
+    #[test]
+    fn spawn_token_ownership_distinguishes_active_retired_and_stale_tokens() {
+        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        assert_eq!(
+            db.bg_coordinator_spawn_token_ownership("any").unwrap(),
+            BgCoordinatorTokenOwnership::NotBgCoordinator
+        );
+        assert_eq!(
+            db.bg_coordinator_spawn_token_ownership("").unwrap(),
+            BgCoordinatorTokenOwnership::NotBgCoordinator
+        );
+
+        // Legacy serialized record without `retired_at` deserializes as active.
+        db.set_metadata(
+            RECORD,
+            r#"{"spawn_token":"tok-legacy","generation_id":"gen-1","model":"opus","pane_id":"%1","started_at":100}"#,
+        )
+        .unwrap();
+        let legacy = db.bg_coordinator_record().unwrap().unwrap();
+        assert!(legacy.is_active());
+        assert_eq!(
+            db.bg_coordinator_spawn_token_ownership("tok-legacy").unwrap(),
+            BgCoordinatorTokenOwnership::OwnedActive
+        );
+        assert_eq!(
+            db.bg_coordinator_spawn_token_ownership("tok-stale").unwrap(),
+            BgCoordinatorTokenOwnership::NotBgCoordinator
+        );
+
+        let retired = db.retire_bg_coordinator_record(250).unwrap().unwrap();
+        assert_eq!(retired.retired_at, Some(250));
+        assert!(!retired.is_active());
+        assert_eq!(
+            db.bg_coordinator_spawn_token_ownership("tok-legacy").unwrap(),
+            BgCoordinatorTokenOwnership::Retired
+        );
+        assert!(
+            !db.record_bg_coordinator_handoff_sync("gen-1", true, Some(1), None, None)
+                .unwrap()
+        );
+
+        // Launching a replacement generation makes the new token active and the prior token stale.
+        db.save_bg_coordinator_record(
+            &BgCoordinatorRecord::builder()
+                .spawn_token("tok-next")
+                .generation_id("gen-2")
+                .model("opus")
+                .started_at(300)
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(
+            db.bg_coordinator_spawn_token_ownership("tok-next").unwrap(),
+            BgCoordinatorTokenOwnership::OwnedActive
+        );
+        assert_eq!(
+            db.bg_coordinator_spawn_token_ownership("tok-legacy").unwrap(),
+            BgCoordinatorTokenOwnership::NotBgCoordinator
+        );
     }
 }
