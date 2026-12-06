@@ -157,7 +157,12 @@ async fn settle_parked_trunk_intent(
         );
         // Show the card as merging at once; the queue poller owns the state
         // from its next sweep, once it has resubmitted the PR.
-        let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json();
+        let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json_for_task(
+            work_db,
+            &product_id,
+            work_item_id,
+            None,
+        );
         if let Err(err) = work_db.set_task_merge_queue_state(work_item_id, Some("queued"), Some(&detail)) {
             tracing::warn!(%work_item_id, ?err, "merge_when_ready: could not show the resubmitted PR as merging");
         }
@@ -173,7 +178,12 @@ async fn settle_parked_trunk_intent(
         // Trunk intent and the durable claim so the merge poller either hands
         // off to conflict resolution if it settles to CONFLICTING or marks it
         // awaiting_resubmit if it settles to CLEAN.
-        let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json();
+        let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json_for_task(
+            work_db,
+            &product_id,
+            work_item_id,
+            None,
+        );
         if let Err(err) = work_db.set_task_merge_queue_state(work_item_id, Some("queued"), Some(&detail)) {
             tracing::warn!(%work_item_id, ?err, "merge_when_ready: could not show unsettled Trunk request as pending");
         }

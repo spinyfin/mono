@@ -2071,7 +2071,7 @@ pub async fn update_pr_poll_state(
     // of a genuine `"queued"` state transition; blanket-demoting a queued
     // row on a transient required-check failure would violate that while
     // GitHub may still be actively merging it.
-    let (merge_queue_state, merge_queue_detail) =
+    let (merge_queue_state, mut merge_queue_detail) =
         if ci_state == "fail" && raw_merge_queue_state == Some("auto_merge_enabled") {
             (None, None)
         } else {
@@ -2089,6 +2089,39 @@ pub async fn update_pr_poll_state(
     // leaves the stored merge-queue columns exactly as `handle_trunk_queue_merge`
     // (or the Trunk queue poller, once it lands) left them.
     let preserve_trunk_merge_queue_state = is_trunk_queue_product(work_db, &candidate.product_id);
+    let github_queue_url = if !preserve_trunk_merge_queue_state {
+        crate::merge_queue::github_merge_queue_url(&probe.url, probe.base_ref_name.as_deref())
+            .or_else(|| crate::merge_queue::github_merge_queue_url(&candidate.pr_url, probe.base_ref_name.as_deref()))
+    } else {
+        None
+    };
+    if let Some(url) = github_queue_url.as_deref() {
+        let _ = work_db.record_github_queue_url(&candidate.product_id, &candidate.work_item_id, url);
+    }
+    // While a GitHub merge request is waiting locally for checks (an active
+    // `merge_intent` with neither `in_merge_queue` nor `auto_merge_enabled`
+    // true yet), keep `merge_queue_state = None` so the card stays out of the
+    // Merging lane, but still populate `source` + `queue_url` in
+    // `merge_queue_detail` so the popover renders "Open merge queue".
+    if !preserve_trunk_merge_queue_state
+        && merge_queue_detail.is_none()
+        && matches!(
+            work_db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url),
+            Ok(Some(_))
+        )
+    {
+        let pending_url = github_queue_url.clone().or_else(|| {
+            work_db
+                .get_github_queue_url(&candidate.product_id, &candidate.work_item_id)
+                .ok()
+                .flatten()
+        });
+        if let Some(url) = pending_url.as_deref() {
+            merge_queue_detail = Some(boss_engine_storage_values::merge_queue_section::pending_github_detail(
+                url,
+            ));
+        }
+    }
     // A direct GitHub merge intent is per-row, not a product-wide exception:
     // the first probe after `gh pr merge --auto --squash` can legitimately
     // contain neither a queue entry nor auto-merge request while GitHub
@@ -2157,7 +2190,15 @@ pub async fn update_pr_poll_state(
         // Re-assert `'queued'` so recovery does not depend on GitHub's
         // projection having materialized; preserve then keeps the restored
         // row (or the original queued detail) untouched.
-        let detail = boss_engine_storage_values::merge_queue_section::queued_no_position_detail();
+        let fallback_url = github_queue_url.clone().or_else(|| {
+            work_db
+                .get_github_queue_url(&candidate.product_id, &candidate.work_item_id)
+                .ok()
+                .flatten()
+        });
+        let detail = boss_engine_storage_values::merge_queue_section::queued_no_position_detail_with_url(
+            fallback_url.as_deref(),
+        );
         match work_db.reassert_github_merge_queue_if_cleared(&candidate.work_item_id, &detail) {
             Ok(true) => {
                 publisher
@@ -2228,18 +2269,48 @@ pub async fn update_pr_poll_state(
         );
     }
 
-    if preserve_trunk_merge_queue_state
-        && let Some(details_url) = probe.trunk_queue_details_url.as_deref()
-        && let Some(queue_url) = crate::merge_queue::trunk_merge_queue_url_from_details_url(details_url)
-    {
-        attach_trunk_queue_url(
+    if preserve_github_merge_queue_state && let Some(queue_url) = github_queue_url.as_deref() {
+        attach_github_queue_url(
             work_db,
             publisher,
             &candidate.product_id,
             &candidate.work_item_id,
-            &queue_url,
+            queue_url,
         )
         .await;
+    }
+
+    if preserve_trunk_merge_queue_state {
+        if let Some(details_url) = probe.trunk_queue_details_url.as_deref()
+            && let Some(queue_url) = crate::merge_queue::trunk_merge_queue_url_from_details_url(details_url)
+        {
+            let _ = work_db.record_trunk_queue_url(&candidate.product_id, probe.base_ref_name.as_deref(), &queue_url);
+            attach_trunk_queue_url(
+                work_db,
+                publisher,
+                &candidate.product_id,
+                &candidate.work_item_id,
+                &candidate.pr_url,
+                &queue_url,
+            )
+            .await;
+        } else {
+            let resolved_url = crate::trunk_merge::resolve_trunk_queue_url(
+                work_db,
+                &candidate.product_id,
+                &candidate.work_item_id,
+                probe.base_ref_name.as_deref(),
+            );
+            attach_trunk_queue_url(
+                work_db,
+                publisher,
+                &candidate.product_id,
+                &candidate.work_item_id,
+                &candidate.pr_url,
+                &resolved_url,
+            )
+            .await;
+        }
     }
 
     // Every Merging-lane transition is INFO in both directions. The normal
@@ -2843,36 +2914,6 @@ fn has_nonterminal_pr_review(work_db: &WorkDb, task_id: &str, cycle_root_id: &st
             .unwrap_or(false)
     };
     is_live_review(task_id) || (cycle_root_id != task_id && is_live_review(cycle_root_id))
-}
-
-async fn attach_trunk_queue_url(
-    work_db: &WorkDb,
-    publisher: &dyn ExecutionPublisher,
-    product_id: &str,
-    work_item_id: &str,
-    queue_url: &str,
-) {
-    let Ok(Some(raw)) = work_db.get_task_merge_queue_detail(work_item_id) else {
-        return;
-    };
-    let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else {
-        return;
-    };
-    if obj.get("source").and_then(|v| v.as_str()) != Some("trunk") {
-        return;
-    }
-    if obj.get("queue_url").and_then(|v| v.as_str()) == Some(queue_url) {
-        return;
-    }
-    obj.insert("queue_url".to_owned(), serde_json::Value::String(queue_url.to_owned()));
-    let Ok(updated) = serde_json::to_string(&obj) else {
-        return;
-    };
-    if matches!(work_db.update_task_merge_queue_detail(work_item_id, &updated), Ok(true)) {
-        publisher
-            .publish_work_item_runtime_changed(product_id, work_item_id, "trunk_queue_url_updated")
-            .await;
-    }
 }
 
 pub(crate) fn sample_review_pool_gauges(work_db: &WorkDb, outcome: &mut SweepOutcome) {

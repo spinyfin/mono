@@ -644,6 +644,39 @@ fn trunk_queue_check_failure_takes_the_latest_leaf_for_the_name() {
 }
 
 #[test]
+fn trunk_queue_details_url_extracts_target_url_from_trunk_leaf_ignoring_non_trunk_leaves() {
+    let leaves = [
+        serde_json::json!({
+            "name": "buildkite/flunge-ci",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "detailsUrl": "https://buildkite.com/flunge/flunge-ci/builds/1",
+        }),
+        serde_json::json!({
+            "__typename": "StatusContext",
+            "context": "Trunk Merge Queue (main)",
+            "state": "PENDING",
+            "targetUrl": "https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e/1156",
+        }),
+        serde_json::json!({
+            "name": "other/check",
+            "status": "IN_PROGRESS",
+            "detailsUrl": "https://example.com/other",
+        }),
+    ];
+    assert_eq!(
+        super::trunk_queue_details_url(&leaves).as_deref(),
+        Some("https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e/1156"),
+    );
+
+    let without_trunk = [serde_json::json!({
+        "name": "buildkite/flunge-ci",
+        "detailsUrl": "https://buildkite.com/flunge/flunge-ci/builds/1",
+    })];
+    assert_eq!(super::trunk_queue_details_url(&without_trunk), None);
+}
+
+#[test]
 fn leaf_matches_check_name_empty_names_is_false() {
     // Empty `names` short-circuits to false without inspecting the leaf —
     // even a leaf that would otherwise match.

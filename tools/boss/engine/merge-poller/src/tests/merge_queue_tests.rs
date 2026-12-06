@@ -2049,3 +2049,241 @@ async fn verified_same_head_requeue_allows_a_later_queue_failure() {
     assert_eq!(next.before_commit_sha.as_deref(), Some(next_queue.as_str()));
     assert_eq!(db.get_ci_attempts_used(&chore).unwrap(), 2);
 }
+
+#[tokio::test]
+async fn update_pr_poll_state_populates_github_queue_url_while_waiting_for_checks_with_both_probe_flags_false() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_with_repo(&db, "WaitLink", Some("git@github.com:foo/bar.git"));
+    let pr_url = "https://github.com/foo/bar/pull/42";
+    let t = chore_in_review_for_product(&db, &product.id, "Waiting PR", pr_url);
+
+    db.record_waiting_merge_intent(&t, pr_url, "sha-waiting").unwrap();
+
+    let mut probe = probe_with_queue_fields(false, None, None, None, false, None);
+    probe.url = pr_url.to_owned();
+    probe.base_ref_name = Some("main".to_owned());
+    let candidate = PendingMergeCheck {
+        work_item_id: t.clone(),
+        product_id: product.id.clone(),
+        pr_url: pr_url.to_owned(),
+    };
+    let publisher = RecordingPublisher::default();
+    update_pr_poll_state(&db, &publisher, &candidate, &probe, None, "test").await;
+
+    let (state, detail) = merge_queue_columns(&db, &t);
+    assert!(
+        state.is_none(),
+        "locally-waiting intent must keep merge_queue_state=None so the card stays out of the Merging lane"
+    );
+    assert_eq!(detail["source"], serde_json::json!("github"));
+    assert_eq!(
+        detail["queue_url"],
+        serde_json::json!("https://github.com/foo/bar/queue/main")
+    );
+}
+
+#[tokio::test]
+async fn update_pr_poll_state_backfills_github_queue_url_on_optimistic_preserved_request() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_with_repo(&db, "OptBackfill", Some("git@github.com:foo/bar.git"));
+    let pr_url = "https://github.com/foo/bar/pull/43";
+    let t = chore_in_review_for_product(&db, &product.id, "Optimistic PR", pr_url);
+
+    // Record an optimistic GitHub request whose blob lacked queue_url (e.g. written before base branch was known).
+    let legacy_detail = boss_engine_storage_values::merge_queue_section::queued_no_position_detail();
+    db.record_github_merge_intent(
+        crate::work::GithubMergeIntentInsertInput::builder()
+            .work_item_id(&t)
+            .pr_url(pr_url)
+            .head_sha("sha-opt")
+            .build(),
+        &legacy_detail,
+    )
+    .unwrap();
+
+    let mut probe = probe_with_queue_fields(false, None, None, None, false, None);
+    probe.url = pr_url.to_owned();
+    probe.head_ref_oid = Some("sha-opt".to_owned());
+    probe.base_ref_name = Some("release/v2".to_owned());
+    let candidate = PendingMergeCheck {
+        work_item_id: t.clone(),
+        product_id: product.id.clone(),
+        pr_url: pr_url.to_owned(),
+    };
+    let publisher = RecordingPublisher::default();
+    update_pr_poll_state(&db, &publisher, &candidate, &probe, None, "test").await;
+
+    let (state, detail) = merge_queue_columns(&db, &t);
+    assert_eq!(state.as_deref(), Some("queued"));
+    assert_eq!(detail["source"], serde_json::json!("github"));
+    assert_eq!(
+        detail["queue_url"],
+        serde_json::json!("https://github.com/foo/bar/queue/release/v2")
+    );
+}
+
+#[tokio::test]
+async fn renumber_merge_queue_preserves_source_and_queue_url() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_with_repo(&db, "RenumberUrl", Some("git@github.com:foo/bar.git"));
+    let t1 = chore_in_review_for_product(&db, &product.id, "First", "https://github.com/foo/bar/pull/1");
+    let t2 = chore_in_review_for_product(&db, &product.id, "Second", "https://github.com/foo/bar/pull/2");
+
+    let d1 = serde_json::json!({
+        "source": "github",
+        "position": 5,
+        "state": "QUEUED",
+        "enqueued_at": "2026-12-05T10:00:00Z",
+        "section_order": 5,
+        "queue_url": "https://github.com/foo/bar/queue/main",
+    })
+    .to_string();
+    let d2 = serde_json::json!({
+        "source": "github",
+        "position": 9,
+        "state": "QUEUED",
+        "enqueued_at": "2026-12-05T10:05:00Z",
+        "section_order": 9,
+        "queue_url": "https://github.com/foo/bar/queue/main",
+    })
+    .to_string();
+    db.set_task_merge_queue_state(&t1, Some("queued"), Some(&d1)).unwrap();
+    db.set_task_merge_queue_state(&t2, Some("queued"), Some(&d2)).unwrap();
+
+    let publisher = RecordingPublisher::default();
+    renumber_merge_queue(&db, &publisher, &product.id).await;
+
+    let (_, after1) = merge_queue_columns(&db, &t1);
+    let (_, after2) = merge_queue_columns(&db, &t2);
+    assert_eq!(after1["position"], serde_json::json!(1));
+    assert_eq!(after1["source"], serde_json::json!("github"));
+    assert_eq!(
+        after1["queue_url"],
+        serde_json::json!("https://github.com/foo/bar/queue/main")
+    );
+    assert_eq!(after2["position"], serde_json::json!(2));
+    assert_eq!(after2["source"], serde_json::json!("github"));
+    assert_eq!(
+        after2["queue_url"],
+        serde_json::json!("https://github.com/foo/bar/queue/main")
+    );
+}
+
+#[tokio::test]
+async fn attach_trunk_queue_url_updates_trunk_blob_and_skips_github_or_identical() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_with_repo(&db, "AttachTrunk", Some("git@github.com:brianduff/flunge.git"));
+    let pr_url = "https://github.com/brianduff/flunge/pull/101";
+    let trunk_task = chore_in_review_for_product(&db, &product.id, "Trunk PR", pr_url);
+    let github_task = chore_in_review_for_product(
+        &db,
+        &product.id,
+        "GitHub PR",
+        "https://github.com/brianduff/flunge/pull/102",
+    );
+
+    let queue_url = "https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e";
+    db.set_task_merge_queue_state(
+        &trunk_task,
+        Some("queued"),
+        Some(r#"{"source":"trunk","state":"pending"}"#),
+    )
+    .unwrap();
+    db.set_task_merge_queue_state(
+        &github_task,
+        Some("queued"),
+        Some(r#"{"source":"github","position":1,"queue_url":"https://github.com/brianduff/flunge/queue/main"}"#),
+    )
+    .unwrap();
+
+    let publisher = RecordingPublisher::default();
+    crate::merge_queue::attach_trunk_queue_url(&db, &publisher, &product.id, &trunk_task, pr_url, queue_url).await;
+    let (_, detail) = merge_queue_columns(&db, &trunk_task);
+    assert_eq!(detail["source"], serde_json::json!("trunk"));
+    assert_eq!(detail["queue_url"], serde_json::json!(queue_url));
+    assert_eq!(publisher.events.lock().await.len(), 1);
+
+    // Identical URL is a no-op (no extra publish).
+    crate::merge_queue::attach_trunk_queue_url(&db, &publisher, &product.id, &trunk_task, pr_url, queue_url).await;
+    assert_eq!(publisher.events.lock().await.len(), 1);
+
+    // Generic fallback never downgrades a specific `/merge-queue/<uuid>` URL.
+    crate::merge_queue::attach_trunk_queue_url(
+        &db,
+        &publisher,
+        &product.id,
+        &trunk_task,
+        pr_url,
+        crate::trunk_merge::TRUNK_APP_FALLBACK_QUEUE_URL,
+    )
+    .await;
+    let (_, after_fallback) = merge_queue_columns(&db, &trunk_task);
+    assert_eq!(after_fallback["queue_url"], serde_json::json!(queue_url));
+    assert_eq!(publisher.events.lock().await.len(), 1);
+
+    // GitHub blob is untouched.
+    crate::merge_queue::attach_trunk_queue_url(
+        &db,
+        &publisher,
+        &product.id,
+        &github_task,
+        "https://github.com/brianduff/flunge/pull/102",
+        queue_url,
+    )
+    .await;
+    let (_, gh_detail) = merge_queue_columns(&db, &github_task);
+    assert_eq!(gh_detail["source"], serde_json::json!("github"));
+    assert_eq!(
+        gh_detail["queue_url"],
+        serde_json::json!("https://github.com/brianduff/flunge/queue/main")
+    );
+    assert_eq!(publisher.events.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn update_pr_poll_state_trunk_without_check_run_populates_queue_url_and_upgrades_when_check_run_arrives() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_with_repo(&db, "TrunkNoCheck", Some("git@github.com:brianduff/flunge.git"));
+    db.set_product_merge_mechanism(&product.id, Some("trunk_queue"))
+        .unwrap();
+    let pr_url = "https://github.com/brianduff/flunge/pull/200";
+    let t = chore_in_review_for_product(&db, &product.id, "Trunk PR", pr_url);
+
+    // Simulate a pre-deploy Trunk queued blob without queue_url and a PR probe with no Trunk check run yet.
+    db.set_task_merge_queue_state(&t, Some("queued"), Some(r#"{"source":"trunk","state":"pending"}"#))
+        .unwrap();
+    let mut probe = probe_with_queue_fields(false, None, None, None, false, None);
+    probe.url = pr_url.to_owned();
+    probe.base_ref_name = Some("main".to_owned());
+    probe.trunk_queue_details_url = None;
+
+    let candidate = PendingMergeCheck {
+        work_item_id: t.clone(),
+        product_id: product.id.clone(),
+        pr_url: pr_url.to_owned(),
+    };
+    let publisher = RecordingPublisher::default();
+    update_pr_poll_state(&db, &publisher, &candidate, &probe, None, "test").await;
+
+    let (_, detail_before_check) = merge_queue_columns(&db, &t);
+    assert_eq!(detail_before_check["source"], serde_json::json!("trunk"));
+    assert_eq!(
+        detail_before_check["queue_url"],
+        serde_json::json!(crate::trunk_merge::TRUNK_APP_FALLBACK_QUEUE_URL)
+    );
+
+    // Once the Trunk check run appears, it caches the specific URL and upgrades the task.
+    probe.trunk_queue_details_url =
+        Some("https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e/200".to_owned());
+    update_pr_poll_state(&db, &publisher, &candidate, &probe, None, "test").await;
+
+    let (_, detail_after_check) = merge_queue_columns(&db, &t);
+    assert_eq!(
+        detail_after_check["queue_url"],
+        serde_json::json!("https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e")
+    );
+    assert_eq!(
+        db.get_trunk_queue_url(&product.id, Some("main")).unwrap().as_deref(),
+        Some("https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e")
+    );
+}

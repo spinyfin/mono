@@ -164,16 +164,81 @@ pub fn mark_trunk_intent_superseded_by_conflict(work_db: &WorkDb, work_item_id: 
     }
 }
 
+/// Fallback Trunk web app URL used when no `"Trunk Merge Queue (<branch>)"`
+/// check run has been observed yet for the product/branch (so the org slug and
+/// queue UUID are not yet known — Trunk's `getQueue` API does not return them).
+/// Upgraded automatically to `https://app.trunk.io/<org>/merge-queue/<uuid>`
+/// as soon as any PR in the product/branch observes a Trunk check run.
+pub const TRUNK_APP_FALLBACK_QUEUE_URL: &str = "https://app.trunk.io";
+
+/// Whether `url` is a specific Trunk merge-queue page URL
+/// (`https://app.trunk.io/<org>/merge-queue/<uuid>`) rather than the generic
+/// [`TRUNK_APP_FALLBACK_QUEUE_URL`].
+pub fn is_specific_trunk_queue_url(url: &str) -> bool {
+    url.contains("/merge-queue/")
+}
+
+/// Resolve the best-known Trunk merge-queue URL for a task:
+/// 1. A specific queue URL already stored on `work_item_id`'s own `merge_queue_detail`.
+/// 2. A specific queue URL cached in `work_db` for `(product_id, target_branch)`
+///    (populated whenever any PR in that product/branch observes a Trunk check run).
+/// 3. [`TRUNK_APP_FALLBACK_QUEUE_URL`] so the popover still renders a working
+///    `"Open merge queue"` link before the first check run has ever been seen.
+pub fn resolve_trunk_queue_url(
+    work_db: &WorkDb,
+    product_id: &str,
+    work_item_id: &str,
+    target_branch: Option<&str>,
+) -> String {
+    if let Ok(Some(raw)) = work_db.get_task_merge_queue_detail(work_item_id)
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+        && parsed.get("source").and_then(|v| v.as_str()) == Some("trunk")
+        && let Some(url) = parsed.get("queue_url").and_then(|v| v.as_str())
+        && is_specific_trunk_queue_url(url)
+    {
+        return url.to_owned();
+    }
+    if let Ok(Some(url)) = work_db.get_trunk_queue_url(product_id, target_branch)
+        && is_specific_trunk_queue_url(&url)
+    {
+        return url;
+    }
+    TRUNK_APP_FALLBACK_QUEUE_URL.to_owned()
+}
+
 /// The `merge_queue_detail` JSON written for an optimistic "just submitted,
 /// haven't heard back from `getQueue` yet" card placement — used both by
 /// `app::review::handle_merge_when_ready`'s initial submit and by
 /// `trunk_queue_poller::resubmit_intent`'s auto-resubmit, so the
-/// `{source, state}` shape can only drift in one place if it ever gains a
-/// field. Deliberately minimal: `TrunkQueueProbe::write_live_entry`
-/// overwrites this with the full shape (`position`, `enqueued_at`, …) on
-/// the next successful `getQueue` sweep.
+/// `{source, state, queue_url}` shape can only drift in one place.
+pub fn optimistic_pending_detail_json_with_url(queue_url: Option<&str>) -> String {
+    let url = queue_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(TRUNK_APP_FALLBACK_QUEUE_URL);
+    serde_json::json!({
+        "source": "trunk",
+        "state": "pending",
+        "queue_url": url,
+    })
+    .to_string()
+}
+
+/// Like [`optimistic_pending_detail_json_with_url`], resolving the best-known
+/// Trunk queue URL for `(product_id, work_item_id, target_branch)` from `work_db`.
+pub fn optimistic_pending_detail_json_for_task(
+    work_db: &WorkDb,
+    product_id: &str,
+    work_item_id: &str,
+    target_branch: Option<&str>,
+) -> String {
+    let url = resolve_trunk_queue_url(work_db, product_id, work_item_id, target_branch);
+    optimistic_pending_detail_json_with_url(Some(&url))
+}
+
+/// Minimal optimistic Trunk pending detail with [`TRUNK_APP_FALLBACK_QUEUE_URL`].
 pub fn optimistic_pending_detail_json() -> String {
-    serde_json::json!({"source": "trunk", "state": "pending"}).to_string()
+    optimistic_pending_detail_json_with_url(None)
 }
 
 /// Repo/PR coordinates Trunk's queue API addresses, parsed from a task's

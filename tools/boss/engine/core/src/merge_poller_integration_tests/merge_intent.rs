@@ -423,7 +423,11 @@ async fn conflict_cleared_automatically_and_head_advances_leaves_resolving_confl
         card.merge_queue_state, None,
         "merge phase must not remain resolving_conflicts after conflict cleared"
     );
-    assert_eq!(card.merge_queue_detail, None);
+    assert_eq!(
+        card.merge_queue_detail.as_deref(),
+        Some(r#"{"source":"github","queue_url":"https://github.com/spinyfin/mono/queue/main"}"#),
+        "conflict-resolution detail must be cleared while preserving pending GitHub queue_url for the active merge intent",
+    );
     assert_eq!(card.merge_blocking_state, None);
     assert_eq!(card.pr_mergeable_state.as_deref(), Some("mergeable"));
     assert_eq!(card.ci_required_state.as_deref(), Some("success"));

@@ -79,4 +79,128 @@ impl WorkDb {
         )?;
         Ok(changed > 0)
     }
+
+    /// Update `merge_queue_detail` for a live task without modifying
+    /// `merge_queue_state` and without requiring `merge_queue_state = 'queued'`.
+    /// Used when attaching or refreshing `queue_url` on a locally-pending merge
+    /// request (whose `merge_queue_state` is `NULL`) or on a queued/armed row.
+    pub fn update_task_pending_merge_queue_detail(&self, task_id: &str, merge_queue_detail: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let changed = conn.execute(
+            "UPDATE tasks
+             SET merge_queue_detail = ?2
+             WHERE id = ?1
+               AND deleted_at IS NULL
+               AND status NOT IN ('done', 'archived')
+               AND COALESCE(merge_queue_detail, '') != ?2",
+            params![task_id, merge_queue_detail],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Cache the derived GitHub merge-queue URL (`https://github.com/<owner>/<repo>/queue/<base>`)
+    /// observed for `work_item_id` (and as a fallback for `product_id`) so
+    /// optimistic merge writes and locally-waiting merge intents can include
+    /// `queue_url` immediately before the next PR poll completes.
+    pub fn record_github_queue_url(&self, product_id: &str, work_item_id: &str, queue_url: &str) -> Result<()> {
+        let url = queue_url.trim();
+        if url.is_empty() {
+            return Ok(());
+        }
+        let conn = self.connect()?;
+        let task_key = format!("github_queue_url:task:{work_item_id}");
+        let product_key = format!("github_queue_url:product:{product_id}");
+        for key in [&task_key, &product_key] {
+            conn.execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                 WHERE value != excluded.value",
+                params![key, url],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Look up the cached GitHub merge-queue URL for `work_item_id`, falling
+    /// back to the most recently observed URL for `product_id`.
+    pub fn get_github_queue_url(&self, product_id: &str, work_item_id: &str) -> Result<Option<String>> {
+        let conn = self.connect()?;
+        let task_key = format!("github_queue_url:task:{work_item_id}");
+        if let Some(url) = conn
+            .query_row("SELECT value FROM metadata WHERE key = ?1", params![task_key], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(url));
+        }
+        let product_key = format!("github_queue_url:product:{product_id}");
+        Ok(conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key = ?1",
+                params![product_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// Cache the observed Trunk merge-queue URL (`https://app.trunk.io/<org>/merge-queue/<uuid>`)
+    /// for `(product_id, target_branch)` (and `product_id` as fallback) so
+    /// newly submitted or queued Trunk PRs immediately carry the queue link
+    /// before their own `"Trunk Merge Queue (<branch>)"` check run appears.
+    pub fn record_trunk_queue_url(&self, product_id: &str, target_branch: Option<&str>, queue_url: &str) -> Result<()> {
+        let url = queue_url.trim();
+        if url.is_empty() {
+            return Ok(());
+        }
+        let conn = self.connect()?;
+        let product_key = format!("trunk_queue_url:product:{product_id}");
+        conn.execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE value != excluded.value",
+            params![product_key, url],
+        )?;
+        if let Some(branch) = target_branch.map(str::trim).filter(|s| !s.is_empty()) {
+            let branch_key = format!("trunk_queue_url:product:{product_id}:branch:{branch}");
+            conn.execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                 WHERE value != excluded.value",
+                params![branch_key, url],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Look up the cached Trunk merge-queue URL for `(product_id, target_branch)`,
+    /// falling back to the product-level cached URL.
+    pub fn get_trunk_queue_url(&self, product_id: &str, target_branch: Option<&str>) -> Result<Option<String>> {
+        let conn = self.connect()?;
+        if let Some(branch) = target_branch.map(str::trim).filter(|s| !s.is_empty()) {
+            let branch_key = format!("trunk_queue_url:product:{product_id}:branch:{branch}");
+            if let Some(url) = conn
+                .query_row(
+                    "SELECT value FROM metadata WHERE key = ?1",
+                    params![branch_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(Some(url));
+            }
+        }
+        let product_key = format!("trunk_queue_url:product:{product_id}");
+        Ok(conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key = ?1",
+                params![product_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .filter(|s| !s.is_empty()))
+    }
 }

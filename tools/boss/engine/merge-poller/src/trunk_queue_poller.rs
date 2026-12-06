@@ -1086,13 +1086,26 @@ async fn write_live_entry(
         .and_then(|json| parse_stored_trunk_queue_detail(Some(json)));
     let previous_section_order = previous_detail.as_ref().and_then(|detail| detail.section_order);
     let previous_queue_url = previous_detail.as_ref().and_then(|detail| detail.queue_url.as_deref());
+    let cached_queue_url = if previous_queue_url.is_some_and(crate::trunk_merge::is_specific_trunk_queue_url) {
+        None
+    } else {
+        ctx.work_db
+            .get_trunk_queue_url(&member.product_id, Some(&member.intent.target_branch))
+            .ok()
+            .flatten()
+    };
+    let resolved_queue_url = previous_queue_url
+        .filter(|url| crate::trunk_merge::is_specific_trunk_queue_url(url))
+        .or(cached_queue_url.as_deref())
+        .or(previous_queue_url)
+        .unwrap_or(crate::trunk_merge::TRUNK_APP_FALLBACK_QUEUE_URL);
     let detail = live_entry_detail_json(
         member,
         &state,
         position,
         queue_state,
         previous_section_order,
-        previous_queue_url,
+        Some(resolved_queue_url),
     );
     match ctx.work_db.set_task_merge_queue_state(
         &member.intent.work_item_id,
@@ -1388,7 +1401,12 @@ async fn resubmit_intent(
                     "trunk queue poller: resubmit succeeded but failed to record submit_count",
                 );
             }
-            let detail = crate::trunk_merge::optimistic_pending_detail_json();
+            let detail = crate::trunk_merge::optimistic_pending_detail_json_for_task(
+                ctx.work_db,
+                &member.product_id,
+                &member.intent.work_item_id,
+                Some(&member.intent.target_branch),
+            );
             match ctx.work_db.set_task_merge_queue_state(
                 &member.intent.work_item_id,
                 Some(MERGE_QUEUE_STATE_QUEUED),

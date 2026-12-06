@@ -659,6 +659,34 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertNil(status(merged, .merge).secondaryLink)
     }
 
+    func testMergeQueueLinkShownForEnginePendingWaitingOptimisticAndTrunkWithoutCheckRun() {
+        // 1. Locally-waiting GitHub merge intent: mergeQueueState is nil, mergeIntent is active,
+        //    engine emits pending_github_detail JSON (`{"source":"github","queue_url":"..."}`).
+        var waitingForChecks = task()
+        waitingForChecks.mergeQueueState = nil
+        waitingForChecks.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "sha-waiting")
+        waitingForChecks.mergeQueueDetail = #"{"source":"github","queue_url":"https://github.com/spinyfin/mono/queue/main"}"#
+        let waitingStatus = status(waitingForChecks, .merge)
+        XCTAssertEqual(waitingStatus.secondaryLinkTitle, "Open merge queue")
+        XCTAssertEqual(waitingStatus.secondaryLink?.absoluteString, "https://github.com/spinyfin/mono/queue/main")
+
+        // 2. Optimistic GitHub merge request (`queued_no_position_detail_with_url`).
+        var optimisticGithub = task()
+        optimisticGithub.mergeQueueState = "queued"
+        optimisticGithub.mergeQueueDetail = #"{"source":"github","position":null,"state":null,"enqueued_at":null,"section_order":500000,"queue_url":"https://github.com/spinyfin/mono/queue/main"}"#
+        let optimisticStatus = status(optimisticGithub, .merge)
+        XCTAssertEqual(optimisticStatus.secondaryLinkTitle, "Open merge queue")
+        XCTAssertEqual(optimisticStatus.secondaryLink?.absoluteString, "https://github.com/spinyfin/mono/queue/main")
+
+        // 3. Trunk-queued PR before any Trunk check run has appeared (engine emits fallback URL).
+        var trunkNoCheckRun = task()
+        trunkNoCheckRun.mergeQueueState = "queued"
+        trunkNoCheckRun.mergeQueueDetail = #"{"source":"trunk","state":"pending","queue_url":"https://app.trunk.io"}"#
+        let trunkFallbackStatus = status(trunkNoCheckRun, .merge)
+        XCTAssertEqual(trunkFallbackStatus.secondaryLinkTitle, "Open merge queue")
+        XCTAssertEqual(trunkFallbackStatus.secondaryLink?.absoluteString, "https://app.trunk.io")
+    }
+
     func testFormatPopoverTimestampUsesLocalTimeAndRelative() {
         let tz = TimeZone(identifier: "America/Chicago")!
         let locale = Locale(identifier: "en_US")

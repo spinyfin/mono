@@ -573,7 +573,13 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             // absence, not a dequeue; the per-row intent keeps it from
             // clobbering this state until the timeline or terminal probe says
             // otherwise.
-            let detail = boss_engine_storage_values::merge_queue_section::queued_no_position_detail();
+            let queue_url = after_rebase
+                .as_ref()
+                .and_then(|after| boss_engine_merge_poller::github_merge_queue_url(&pr_url, Some(&after.base_branch)))
+                .or_else(|| work_db.get_github_queue_url(&product_id, &work_item_id).ok().flatten());
+            let detail = boss_engine_storage_values::merge_queue_section::queued_no_position_detail_with_url(
+                queue_url.as_deref(),
+            );
             let record = work_db.record_github_merge_intent(
                 boss_work_db::GithubMergeIntentInsertInput::builder()
                     .work_item_id(work_item_id.clone())
@@ -1103,7 +1109,7 @@ pub(super) async fn handle_trunk_queue_merge(
                 coords.repo,
             ))
             .pr(boss_trunk_client::TrunkPrRef::new(coords.number))
-            .target_branch(target_branch)
+            .target_branch(target_branch.clone())
             .build();
         work_db.observe_merge_lifecycle(&work_item_id, "merge_attempted", "trunk_submit");
         match trunk_client.submit_pull_request(&request).await {
@@ -1122,7 +1128,12 @@ pub(super) async fn handle_trunk_queue_merge(
                 // optimistic write needs its own `work_item_changed` publish
                 // to reach the Merging UI — nothing else emits one for this
                 // write.
-                let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json();
+                let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json_for_task(
+                    &work_db,
+                    &product_id,
+                    &work_item_id,
+                    Some(&target_branch),
+                );
                 let recorded = work_db.set_task_merge_queue_state(&work_item_id, Some("queued"), Some(&detail));
                 if let Err(err) = &recorded {
                     tracing::error!(

@@ -579,7 +579,7 @@ pub(crate) const MERGE_WHEN_READY_UNKNOWN_ENABLED_AT_SECTION_ORDER: i64 = i64::M
 
 /// Build the GitHub merge-queue web URL for a PR (`https://github.com/<owner>/<repo>/queue/<base-branch>`).
 /// Returns `None` when `pr_url` is not a canonical GitHub PR URL or `base_branch` is missing/empty.
-pub(crate) fn github_merge_queue_url(pr_url: &str, base_branch: Option<&str>) -> Option<String> {
+pub fn github_merge_queue_url(pr_url: &str, base_branch: Option<&str>) -> Option<String> {
     let base = base_branch.map(str::trim).filter(|s| !s.is_empty())?;
     let (owner, repo, _) = boss_github::pr_url::parse_pr_url_parts(pr_url)?;
     Some(format!("https://github.com/{owner}/{repo}/queue/{base}"))
@@ -799,4 +799,108 @@ pub(crate) async fn renumber_merge_queue(work_db: &WorkDb, publisher: &dyn Execu
 
 pub(crate) fn has_dequeue_events(events: &HashMap<String, Vec<MergeQueueDequeueEvent>>, url: &str) -> bool {
     events.get(url).is_some_and(|events| !events.is_empty())
+}
+
+pub(crate) async fn attach_github_queue_url(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    product_id: &str,
+    work_item_id: &str,
+    queue_url: &str,
+) {
+    let Ok(Some(raw)) = work_db.get_task_merge_queue_detail(work_item_id) else {
+        return;
+    };
+    let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else {
+        return;
+    };
+    // Only backfill GitHub (or legacy untagged) blobs — never overwrite
+    // conflict_resolution, ci_merge_rebase, or trunk blobs.
+    match obj.get("source").and_then(|v| v.as_str()) {
+        None | Some("github") => {}
+        Some(_) => return,
+    }
+    if obj.get("queue_url").and_then(|v| v.as_str()) == Some(queue_url)
+        && obj.get("source").and_then(|v| v.as_str()) == Some("github")
+    {
+        return;
+    }
+    obj.insert("source".to_owned(), serde_json::Value::String("github".to_owned()));
+    obj.insert("queue_url".to_owned(), serde_json::Value::String(queue_url.to_owned()));
+    let Ok(updated) = serde_json::to_string(&obj) else {
+        return;
+    };
+    if matches!(
+        work_db.update_task_pending_merge_queue_detail(work_item_id, &updated),
+        Ok(true)
+    ) {
+        publisher
+            .publish_work_item_runtime_changed(product_id, work_item_id, "github_queue_url_updated")
+            .await;
+    }
+}
+
+pub(crate) async fn attach_trunk_queue_url(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    product_id: &str,
+    work_item_id: &str,
+    pr_url: &str,
+    queue_url: &str,
+) {
+    match work_db.get_task_merge_queue_detail(work_item_id) {
+        Ok(Some(raw)) => {
+            let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else {
+                return;
+            };
+            if obj.get("source").and_then(|v| v.as_str()) != Some("trunk") {
+                return;
+            }
+            let existing = obj.get("queue_url").and_then(|v| v.as_str());
+            if existing == Some(queue_url) {
+                return;
+            }
+            // Never downgrade a specific `/merge-queue/<uuid>` URL to the generic fallback.
+            if existing.is_some_and(crate::trunk_merge::is_specific_trunk_queue_url)
+                && !crate::trunk_merge::is_specific_trunk_queue_url(queue_url)
+            {
+                return;
+            }
+            obj.insert("queue_url".to_owned(), serde_json::Value::String(queue_url.to_owned()));
+            let Ok(updated) = serde_json::to_string(&obj) else {
+                return;
+            };
+            if matches!(
+                work_db.update_task_pending_merge_queue_detail(work_item_id, &updated),
+                Ok(true)
+            ) {
+                publisher
+                    .publish_work_item_runtime_changed(product_id, work_item_id, "trunk_queue_url_updated")
+                    .await;
+            }
+        }
+        Ok(None) => {
+            // When no `merge_queue_detail` blob exists yet, only attach one if
+            // the PR actually has an active merge request (local or Trunk).
+            let has_active_request = matches!(work_db.get_active_trunk_merge_intent(work_item_id), Ok(Some(_)))
+                || matches!(work_db.active_merge_intent(work_item_id, pr_url), Ok(Some(_)));
+            if !has_active_request {
+                return;
+            }
+            let updated = serde_json::json!({
+                "source": "trunk",
+                "queue_url": queue_url,
+            })
+            .to_string();
+            if matches!(
+                work_db.update_task_pending_merge_queue_detail(work_item_id, &updated),
+                Ok(true)
+            ) {
+                publisher
+                    .publish_work_item_runtime_changed(product_id, work_item_id, "trunk_queue_url_updated")
+                    .await;
+            }
+        }
+        Err(_) => {}
+    }
 }
