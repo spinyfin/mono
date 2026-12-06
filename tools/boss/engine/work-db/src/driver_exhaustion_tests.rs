@@ -2086,3 +2086,104 @@ fn agy_usage_3p_window_exhaustion_withholds_agy_3p_without_blocking_agy() {
         vec![boss_protocol::DRIVER_SLUG_AGY_3P],
     );
 }
+
+#[test]
+fn expired_agy_hold_serializes_pinned_agy_3p_probes_and_clears_on_owner_exit() {
+    let (_dir, db) = open_db();
+    let expired_at = now() - 60;
+    {
+        let conn = db.connect().unwrap();
+        record_exhaustion(
+            &conn,
+            boss_protocol::DRIVER_SLUG_AGY,
+            "prior-agy",
+            &quota(None),
+            expired_at - 3600,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE metadata SET value=json_set(value, '$.agy.until_epoch_s', ?1) WHERE key='driver_exhaustion'",
+            [expired_at],
+        )
+        .unwrap();
+    }
+    let before = db.list_driver_exhaustion().unwrap();
+    assert!(before.contains_key(boss_protocol::DRIVER_SLUG_AGY));
+    assert!(!before.contains_key(boss_protocol::DRIVER_SLUG_AGY_3P));
+
+    let product = create_test_product(&db);
+    let task_one = create_test_chore_manual(&db, &product.id, "pinned agy-3p probe one");
+    let task_two = create_test_chore_manual(&db, &product.id, "pinned agy-3p probe two");
+    {
+        let conn = db.connect().unwrap();
+        for task_id in [&task_one.id, &task_two.id] {
+            conn.execute("UPDATE tasks SET driver='agy-3p' WHERE id=?1", [task_id])
+                .unwrap();
+        }
+    }
+    let first = create_ready_chore_execution(&db, &task_one.id);
+    let second = create_ready_chore_execution(&db, &task_two.id);
+
+    // First pinned agy-3p claim wins and reserves the expired agy allowance.
+    assert_eq!(
+        db.claim_execution_for_dispatch(&first.id).unwrap(),
+        DispatchClaimOutcome::Won,
+    );
+    let after_first = db.list_driver_exhaustion().unwrap();
+    assert!(!after_first.contains_key(boss_protocol::DRIVER_SLUG_AGY_3P));
+    let agy_entry = &after_first[boss_protocol::DRIVER_SLUG_AGY];
+    assert_eq!(agy_entry.probe_execution_id.as_deref(), Some(first.id.as_str()));
+    assert!(agy_entry.until_epoch_s > now());
+
+    // Second pinned agy-3p claim is withheld while first owns the agy probe.
+    assert_eq!(
+        db.claim_execution_for_dispatch(&second.id).unwrap(),
+        DispatchClaimOutcome::Rejected,
+    );
+    assert_eq!(db.get_execution(&second.id).unwrap().status, ExecutionStatus::Ready);
+
+    // The probe owner passes the launch recheck; the non-owner is rejected.
+    db.check_provider_before_launch(&first.id, boss_protocol::DRIVER_SLUG_AGY_3P)
+        .expect("probe owner must pass launch recheck on inherited agy hold");
+    assert!(
+        db.check_provider_before_launch(&second.id, boss_protocol::DRIVER_SLUG_AGY_3P)
+            .is_err(),
+        "non-owner must fail launch recheck while probe is held",
+    );
+
+    // Abandoning the first probe lets the second take over once the hold expires.
+    {
+        let conn = db.connect().unwrap();
+        conn.execute("UPDATE work_executions SET status='ready' WHERE id=?1", [&first.id])
+            .unwrap();
+        conn.execute(
+            "UPDATE metadata SET value=json_set(value, '$.agy.until_epoch_s', ?1) WHERE key='driver_exhaustion'",
+            [now() - 1],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET dispatch_not_before=?2 WHERE id=?1",
+            params![second.id, now() - 1],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        db.claim_execution_for_dispatch(&second.id).unwrap(),
+        DispatchClaimOutcome::Won,
+        "abandoned inherited probe must transfer to the replacement agy-3p claim",
+    );
+    assert_eq!(
+        db.list_driver_exhaustion().unwrap()[boss_protocol::DRIVER_SLUG_AGY]
+            .probe_execution_id
+            .as_deref(),
+        Some(second.id.as_str()),
+    );
+
+    // Clearing the owner's probe via agy-3p also clears the inherited agy entry.
+    clear_own_probe(&db.connect().unwrap(), boss_protocol::DRIVER_SLUG_AGY_3P, &second.id).unwrap();
+    assert!(
+        !db.list_driver_exhaustion()
+            .unwrap()
+            .contains_key(boss_protocol::DRIVER_SLUG_AGY)
+    );
+}
