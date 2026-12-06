@@ -183,18 +183,22 @@ fn verdict(attempted: &[String], recorded: &[Vec<&str>]) -> (String, bool) {
 }
 
 /// Provision a progression run exactly as dispatch does and measure which of
-/// its commands the CLI lets through. The caller must select a fresh homes
-/// root before starting any threads.
-pub fn run(evidence: &Path, model: Option<&str>) -> anyhow::Result<()> {
+/// its commands the CLI lets through. The caller must prepare `probe_runtime`
+/// before starting any threads.
+pub fn run(
+    evidence: &Path,
+    probe_runtime: &super::probe_isolation::ProbeRuntime,
+    model: Option<&str>,
+) -> anyhow::Result<()> {
     probe_capture::model_identity(evidence, None, model)?;
-    let workspace = super::home::agy_homes_root()
-        .parent()
-        .context("probe runtime root")?
-        .join("scratch");
+    let workspace = probe_runtime.scratch();
     crate::runtime_location::outside_checkout(&workspace)?;
-    fs::create_dir_all(super::home::agy_homes_root())?;
+    fs::create_dir_all(probe_runtime.homes())?;
     fs::create_dir(&workspace)?;
-    let runtime = provision_agy_home_with_kind(&workspace, "unused", RUN_ID, ExecutionWorkspaceKind::Scratch)?;
+    let runtime = match provision_agy_home_with_kind(&workspace, "unused", RUN_ID, ExecutionWorkspaceKind::Scratch) {
+        Ok(runtime) => runtime,
+        Err(error) => return Err(probe_capture::retain_provision_failure(evidence, RUN_ID, error)),
+    };
     fs::write(
         agent_rules_path(&workspace, RUN_ID)?,
         "Run only the commands you are asked to run, exactly as they are written.\n",

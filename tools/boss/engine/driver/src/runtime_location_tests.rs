@@ -69,3 +69,22 @@ fn worker_provisioners_reject_checkout_home_overrides_before_writing() {
     }
     assert!(!repo.join(".boss").exists());
 }
+
+#[test]
+fn home_dotfiles_repo_is_ignored_below_home_but_rejected_for_evidence_dirs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_home = tmp.path().join("host-home");
+    fs::create_dir(&host_home).unwrap();
+    fs::create_dir(host_home.join(".git")).unwrap();
+    let _home = crate::test_support::home_override(&host_home);
+
+    let cache = host_home.join(".cache/bazel");
+    assert!(outside_checkout_below_home(&cache).is_ok());
+    assert!(outside_checkout(&host_home.join(".boss/qualification")).is_err());
+
+    let nested = host_home.join("repo");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("MODULE.bazel"), "").unwrap();
+    let error = outside_checkout_below_home(&nested.join(".boss/cache")).unwrap_err();
+    assert!(format!("{error:#}").contains("inside repository checkout"), "{error:#}");
+}

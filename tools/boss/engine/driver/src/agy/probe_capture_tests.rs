@@ -51,7 +51,7 @@ fn arguments_accept_models_in_either_order_and_reject_every_extra_argument() {
     assert!(ProbeArgs::parse(["/tmp/evidence", "--scratch"].map(OsString::from), false).is_err());
 }
 
-fn with_vendor(test: impl FnOnce(&Path)) {
+fn with_vendor(test: impl FnOnce(&Path, &super::super::probe_isolation::ProbeRuntime)) {
     let tmp = tempfile::tempdir().unwrap();
     let evidence = tmp.path().join("evidence");
     let host = tmp.path().join("host");
@@ -69,13 +69,13 @@ fn with_vendor(test: impl FnOnce(&Path)) {
     // The home override holds the shared environment lock.
     let runtime = unsafe { super::super::probe_isolation::prepare_evidence_dir(&evidence) }.unwrap();
     let runtime_path = runtime.path().to_path_buf();
-    let homes = home::agy_homes_root();
+    let homes = runtime.homes();
     let _env = test_environment::env_for_provision_with_home_override(&homes);
     let _worker =
         test_environment::EnvGuard::set_with_lock(&[("BOSS_RUN_ID", "parent-run"), ("CUBE_BIN", "/unused/cube")], None);
     fs::create_dir_all(homes.join("bin")).unwrap();
     crate::hook_guards::write_executable(&homes.join("bin/agy"), include_str!("testdata/probe_cli.py")).unwrap();
-    test(&evidence);
+    test(&evidence, &runtime);
     runtime.close().unwrap();
     assert!(!runtime_path.exists(), "qualification runtime must be removed");
     assert!(evidence.exists(), "diagnostic reports remain available");
@@ -137,8 +137,8 @@ fn assert_metadata(evidence: &Path, model: &str, observed: bool) {
 fn rules_forward_each_model_in_both_workspace_layouts() {
     for kind in [ExecutionWorkspaceKind::Cube, ExecutionWorkspaceKind::Scratch] {
         for model in ["claude-sonnet-5-5-high", "claude-opus-5-5-low"] {
-            with_vendor(|evidence| {
-                rules_probe::run(evidence, kind, Some(model)).unwrap();
+            with_vendor(|evidence, runtime| {
+                rules_probe::run(evidence, runtime, kind, Some(model)).unwrap();
                 assert_metadata(evidence, model, true);
                 assert_eq!(fs::read(evidence.join("tool-attempts.log")).unwrap(), b"");
                 assert!(evidence.join("session-started").exists());
@@ -149,9 +149,9 @@ fn rules_forward_each_model_in_both_workspace_layouts() {
 
 #[test]
 fn progression_forwards_model_with_stand_ins_and_scrubbed_worker_environment() {
-    with_vendor(|evidence| {
+    with_vendor(|evidence, runtime| {
         let model = "claude-opus-5-5-low";
-        progression_probe::run(evidence, Some(model)).unwrap();
+        progression_probe::run(evidence, runtime, Some(model)).unwrap();
         assert_metadata(evidence, model, true);
         assert_eq!(
             fs::read_to_string(evidence.join("boss-calls.txt"))
@@ -170,7 +170,7 @@ fn progression_forwards_model_with_stand_ins_and_scrubbed_worker_environment() {
 
 #[test]
 fn quota_forwards_model_and_retains_evidence_after_scoped_home_cleanup() {
-    with_vendor(|evidence| {
+    with_vendor(|evidence, _| {
         let model = "claude-sonnet-5-5-high";
         let response = quota::probe(evidence, Some(model)).unwrap();
         assert_metadata(evidence, model, false);
@@ -199,8 +199,8 @@ fn requested_model_cannot_supply_missing_or_mixed_observed_identity() {
 
 #[test]
 fn default_model_control_remains_available_without_a_model_flag() {
-    with_vendor(|evidence| {
-        rules_probe::run(evidence, ExecutionWorkspaceKind::Cube, None).unwrap();
+    with_vendor(|evidence, runtime| {
+        rules_probe::run(evidence, runtime, ExecutionWorkspaceKind::Cube, None).unwrap();
         let identity: serde_json::Value =
             serde_json::from_slice(&fs::read(evidence.join("model-selection.json")).unwrap()).unwrap();
         assert_eq!(identity["requested"], serde_json::Value::Null);
@@ -213,10 +213,10 @@ fn default_model_control_remains_available_without_a_model_flag() {
 
 #[test]
 fn selected_model_does_not_bypass_the_unrecognized_settings_field() {
-    with_vendor(|evidence| {
+    with_vendor(|evidence, runtime| {
         fs::write(evidence.join("mock-new-settings-field"), "").unwrap();
         let model = "claude-sonnet-5-5-high";
-        let error = rules_probe::run(evidence, ExecutionWorkspaceKind::Cube, Some(model)).unwrap_err();
+        let error = rules_probe::run(evidence, runtime, ExecutionWorkspaceKind::Cube, Some(model)).unwrap_err();
         assert!(error.to_string().contains("settings that differ"), "{error:#}");
         assert_metadata(evidence, model, true);
         assert!(!evidence.join("result.txt").exists());
@@ -225,7 +225,7 @@ fn selected_model_does_not_bypass_the_unrecognized_settings_field() {
 
 #[test]
 fn failed_quota_capture_retains_redacted_diagnostics_and_reclaims_home() {
-    with_vendor(|evidence| {
+    with_vendor(|evidence, _| {
         fs::write(evidence.join("mock-quota-failure"), "").unwrap();
         let result = quota::probe(evidence, Some("claude-sonnet-5-5-high")).unwrap_err();
         assert_eq!(
@@ -242,6 +242,78 @@ fn failed_quota_capture_retains_redacted_diagnostics_and_reclaims_home() {
         );
         assert!(!home::agy_homes_root().join("quota-probe").exists());
     });
+}
+
+#[test]
+fn provisioning_models_failure_retains_redacted_diagnostics_after_runtime_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for run_progression in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence = tmp.path().join("evidence");
+        let host = tmp.path().join("host");
+        let keychain = host.join(crate::scoped_home::LOGIN_KEYCHAIN_LEAF);
+        fs::create_dir_all(keychain.parent().unwrap()).unwrap();
+        fs::write(&keychain, "dummy-keychain").unwrap();
+        let _home = crate::test_support::home_override(&host);
+        let _isolation_env = test_environment::EnvGuard::set_with_lock(
+            &[
+                (home::AGY_HOMES_ROOT_ENV, ""),
+                (crate::transcript_store::WORKER_TRANSCRIPTS_ROOT_ENV, ""),
+                (super::super::environment::AGY_SKIP_BINARY_ASSERT_ENV, ""),
+                (home::AGY_SKIP_POSTURE_ASSERT_ENV, ""),
+            ],
+            None,
+        );
+        let runtime = unsafe { super::super::probe_isolation::prepare_evidence_dir(&evidence) }.unwrap();
+        let runtime_path = runtime.path().to_path_buf();
+        let homes = runtime.homes();
+        let _env = test_environment::env_for_provision_with_live_probe(&homes);
+        fs::create_dir_all(homes.join("bin")).unwrap();
+        crate::hook_guards::write_executable(&homes.join("bin/agy"), include_str!("testdata/probe_cli.py")).unwrap();
+        fs::write(evidence.join("mock-models-failure"), "").unwrap();
+
+        let error = if run_progression {
+            progression_probe::run(&evidence, &runtime, None).unwrap_err()
+        } else {
+            rules_probe::run(&evidence, &runtime, ExecutionWorkspaceKind::Cube, None).unwrap_err()
+        };
+        runtime.close().unwrap();
+
+        assert!(
+            !runtime_path.exists(),
+            "runtime directory must be removed after provisioning failure"
+        );
+        let message = format!("{error:#}");
+        assert!(message.contains(&evidence.display().to_string()), "{message}");
+        assert!(message.contains("agy-models-probe.log"), "{message}");
+
+        for name in [
+            "agy-models-probe.log",
+            "models-stderr.txt",
+            "models-exit.txt",
+            "credential-files-after-probe.json",
+        ] {
+            let path = evidence.join(name);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{name}"
+            );
+            let contents = fs::read_to_string(&path).unwrap();
+            assert!(!contents.contains("syntheticsecret"), "{name} must be redacted");
+        }
+        assert!(
+            fs::read_to_string(evidence.join("agy-models-probe.log"))
+                .unwrap()
+                .contains("UNAUTHENTICATED")
+        );
+        assert!(
+            fs::read_to_string(evidence.join("models-stderr.txt"))
+                .unwrap()
+                .contains("models check failed")
+        );
+    }
 }
 
 #[test]
@@ -275,7 +347,7 @@ fn retained_evidence_copies_reject_symlinks_and_hard_links() {
             .chain(["model-selection.json", "observed-transcripts/1.jsonl", "quota.log"])
     {
         for hard_link in [false, true] {
-            with_vendor(|evidence| {
+            with_vendor(|evidence, runtime| {
                 let unrelated = evidence.join("unrelated");
                 fs::write(&unrelated, "keep").unwrap();
                 let artifact = evidence.join(name);
@@ -288,7 +360,7 @@ fn retained_evidence_copies_reject_symlinks_and_hard_links() {
                 let result = if name == "quota.log" {
                     quota::probe(evidence, None).map(|_| ())
                 } else {
-                    rules_probe::run(evidence, ExecutionWorkspaceKind::Cube, None)
+                    rules_probe::run(evidence, runtime, ExecutionWorkspaceKind::Cube, None)
                 };
                 let error = result.unwrap_err();
                 assert!(
@@ -303,11 +375,11 @@ fn retained_evidence_copies_reject_symlinks_and_hard_links() {
 
 #[test]
 fn transcript_capture_rejects_a_linked_destination_directory() {
-    with_vendor(|evidence| {
+    with_vendor(|evidence, runtime| {
         let unrelated = evidence.join("unrelated");
         fs::create_dir(&unrelated).unwrap();
         std::os::unix::fs::symlink(&unrelated, evidence.join("observed-transcripts")).unwrap();
-        let error = rules_probe::run(evidence, ExecutionWorkspaceKind::Cube, None).unwrap_err();
+        let error = rules_probe::run(evidence, runtime, ExecutionWorkspaceKind::Cube, None).unwrap_err();
         assert!(error.to_string().contains("symlink or shared hard link"), "{error:#}");
         assert_eq!(fs::read_dir(unrelated).unwrap().count(), 0);
     });

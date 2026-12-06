@@ -83,6 +83,49 @@ pub(super) fn write_output(evidence: &Path, name: &str, output: &Output) -> anyh
     Ok(())
 }
 
+const CONTROL_DIAGNOSTICS: [&str; 6] = [
+    "models-stdout.txt",
+    "models-stderr.txt",
+    "models-exit.txt",
+    "agy-models-probe.log",
+    "credential-files-provisioned.json",
+    "credential-files-after-probe.json",
+];
+
+pub(super) fn retain_control_diagnostics(evidence: &Path, control_dir: &Path) -> anyhow::Result<Vec<&'static str>> {
+    let mut retained = Vec::new();
+    for name in CONTROL_DIAGNOSTICS {
+        let source = control_dir.join(name);
+        if source.exists() {
+            write_private_evidence(
+                &evidence.join(name),
+                boss_engine_live_status_redact::redact_text(&fs::read_to_string(&source)?),
+            )?;
+            retained.push(name);
+        }
+    }
+    Ok(retained)
+}
+
+/// Copy any redacted control-dir diagnostics into `evidence` before the
+/// transient probe runtime is removed on provisioning failure.
+pub(super) fn retain_provision_failure(evidence: &Path, run_id: &str, error: anyhow::Error) -> anyhow::Error {
+    let retained =
+        home::control_dir_for_run(run_id).and_then(|control_dir| retain_control_diagnostics(evidence, &control_dir));
+    match retained {
+        Ok(files) if !files.is_empty() => error.context(format!(
+            "retained redacted provisioning diagnostics in {}: {}",
+            evidence.display(),
+            files.join(", ")
+        )),
+        Ok(_) => error,
+        Err(copy_error) => error.context(format!(
+            "failed to retain provisioning diagnostics in {}: {copy_error:#}",
+            evidence.display()
+        )),
+    }
+}
+
 /// Reuse the provisioning catalogue and its authentication check. Quota homes
 /// normally skip that request, so only the standalone diagnostic adds it.
 pub(super) fn metadata(evidence: &Path, runtime: &AgyRuntimeState) -> anyhow::Result<()> {
@@ -114,21 +157,16 @@ pub(super) fn metadata(evidence: &Path, runtime: &AgyRuntimeState) -> anyhow::Re
             home::restore_private_cli_settings_after_cli_start(&runtime.process_home, &runtime.workspace_path)
         })
     };
-    for name in [
-        "models-stdout.txt",
-        "models-stderr.txt",
-        "models-exit.txt",
-        "agy-models-probe.log",
-    ] {
-        let source = runtime.control_dir.join(name);
-        if source.exists() {
-            write_private_evidence(
-                &evidence.join(name),
-                boss_engine_live_status_redact::redact_text(&fs::read_to_string(source)?),
-            )?;
-        }
+    let retained = retain_control_diagnostics(evidence, &runtime.control_dir)?;
+    match catalogue {
+        Ok(()) => Ok(()),
+        Err(error) if !retained.is_empty() => Err(error.context(format!(
+            "retained redacted provisioning diagnostics in {}: {}",
+            evidence.display(),
+            retained.join(", ")
+        ))),
+        Err(error) => Err(error),
     }
-    catalogue
 }
 
 /// Only native planner records establish which model ran. Catalogue entries,

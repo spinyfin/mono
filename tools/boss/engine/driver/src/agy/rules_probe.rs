@@ -34,17 +34,22 @@ fn verify_response(stdout: &[u8], canary: &str, attempts: &[u8], started: bool) 
 /// the `--add-dir` rules root for a cube checkout, and from the working
 /// directory's own `AGENTS.md` for a scratch directory, which is launched with
 /// no `--add-dir`.
-/// The caller must select a fresh homes root before starting any threads.
-pub fn run(evidence: &Path, kind: ExecutionWorkspaceKind, model: Option<&str>) -> anyhow::Result<()> {
+/// The caller must prepare `probe_runtime` before starting any threads.
+pub fn run(
+    evidence: &Path,
+    probe_runtime: &probe_isolation::ProbeRuntime,
+    kind: ExecutionWorkspaceKind,
+    model: Option<&str>,
+) -> anyhow::Result<()> {
     probe_capture::model_identity(evidence, None, model)?;
-    let workspace = super::home::agy_homes_root()
-        .parent()
-        .context("probe runtime root")?
-        .join("workspace");
+    let workspace = probe_runtime.scratch();
     crate::runtime_location::outside_checkout(&workspace)?;
-    fs::create_dir_all(super::home::agy_homes_root())?;
+    fs::create_dir_all(probe_runtime.homes())?;
     fs::create_dir(&workspace)?;
-    let runtime = provision_agy_home_with_kind(&workspace, "unused", "rules-probe", kind)?;
+    let runtime = match provision_agy_home_with_kind(&workspace, "unused", "rules-probe", kind) {
+        Ok(runtime) => runtime,
+        Err(error) => return Err(probe_capture::retain_provision_failure(evidence, "rules-probe", error)),
+    };
     let canary = format!(
         "AGY_RULES_{:032x}",
         std::time::SystemTime::now()

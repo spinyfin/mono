@@ -7,7 +7,7 @@ fn main() -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!("{USAGE}\n{error}"))?;
     // SAFETY: this binary has not started any threads.
     let runtime = unsafe { boss_engine_driver::agy::probe_isolation::prepare_evidence_dir(&args.directory)? };
-    let result = boss_engine_driver::agy::progression_probe::run(&args.directory, args.model.as_deref());
+    let result = boss_engine_driver::agy::progression_probe::run(&args.directory, &runtime, args.model.as_deref());
     runtime.close()?;
     result
 }

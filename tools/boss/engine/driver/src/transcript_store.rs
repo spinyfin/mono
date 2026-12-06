@@ -90,7 +90,7 @@ pub fn provision_durable_link_in(
     run_id: &str,
 ) -> anyhow::Result<PathBuf> {
     let destination = durable_sessions_dir(store_root, driver, run_id)?;
-    crate::runtime_location::outside_checkout(&destination)?;
+    crate::runtime_location::outside_checkout_below_home(&destination)?;
     fs::create_dir_all(&destination)
         .with_context(|| format!("creating durable worker transcript directory {}", destination.display()))?;
 

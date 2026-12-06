@@ -6,7 +6,7 @@
 
 use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use boss_ssh_transport::shell_quote;
@@ -16,6 +16,35 @@ use super::home::{AGY_HOMES_ROOT_ENV, AGY_SKIP_POSTURE_ASSERT_ENV, AgyRuntimeSta
 use super::permissions;
 use crate::WorkerKind;
 use crate::transcript_store::WORKER_TRANSCRIPTS_ROOT_ENV;
+
+/// Transient runtime state for one standalone probe invocation.
+///
+/// Owns the temporary directory holding per-run homes, transcripts, and scratch
+/// workspace. Call [`Self::close`] to remove it and report cleanup failures;
+/// dropping it also removes the directory on early errors and unwinding.
+#[derive(Debug)]
+#[must_use = "keep the runtime directory alive until the probe finishes"]
+pub struct ProbeRuntime {
+    dir: tempfile::TempDir,
+}
+
+impl ProbeRuntime {
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn homes(&self) -> PathBuf {
+        self.dir.path().join("homes")
+    }
+
+    pub fn scratch(&self) -> PathBuf {
+        self.dir.path().join("scratch")
+    }
+
+    pub fn close(self) -> std::io::Result<()> {
+        self.dir.close()
+    }
+}
 
 /// Create `directory` mode 0700 outside any checkout and point every agy home /
 /// transcript override at a fresh temporary child. The returned guard must live
@@ -28,13 +57,15 @@ use crate::transcript_store::WORKER_TRANSCRIPTS_ROOT_ENV;
 /// Mutates process environment. Call only from a standalone binary `main`
 /// before any threads exist.
 #[must_use = "keep the runtime directory alive until the probe finishes"]
-pub unsafe fn prepare_evidence_dir(directory: &Path) -> anyhow::Result<tempfile::TempDir> {
+pub unsafe fn prepare_evidence_dir(directory: &Path) -> anyhow::Result<ProbeRuntime> {
     crate::runtime_location::outside_checkout(directory)?;
     DirBuilder::new().mode(0o700).create(directory)?;
-    let runtime = tempfile::Builder::new().prefix("runtime-").tempdir_in(directory)?;
+    let runtime = ProbeRuntime {
+        dir: tempfile::Builder::new().prefix("runtime-").tempdir_in(directory)?,
+    };
     // This standalone process has no threads yet; never mutate engine globals.
     unsafe {
-        std::env::set_var(AGY_HOMES_ROOT_ENV, runtime.path().join("homes"));
+        std::env::set_var(AGY_HOMES_ROOT_ENV, runtime.homes());
         // Provisioning of worker homes links transcripts into the durable store;
         // keep the probe's inside its own evidence directory, never Boss's.
         std::env::set_var(WORKER_TRANSCRIPTS_ROOT_ENV, runtime.path().join("transcripts"));

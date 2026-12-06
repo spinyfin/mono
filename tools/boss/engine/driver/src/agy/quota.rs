@@ -103,6 +103,10 @@ fn usage_in(workspace: &Path, capture: Option<(&Path, Option<&str>)>) -> anyhow:
     let runtime = match provision_quota_home(workspace) {
         Ok(runtime) => runtime,
         Err(err) => {
+            let err = match capture {
+                Some((evidence, _)) => probe_capture::retain_provision_failure(evidence, QUOTA_PROBE_RUN_ID, err),
+                None => err,
+            };
             let _ = reclaim_quota_probe_container(&container);
             return Err(err);
         }

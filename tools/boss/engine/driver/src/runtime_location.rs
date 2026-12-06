@@ -22,6 +22,30 @@ fn resolve(path: &Path) -> anyhow::Result<PathBuf> {
 /// Validate before creating anything, including when an override points into a
 /// different checkout or traverses a symlink. No VCS or Bazel process is needed.
 pub(crate) fn outside_checkout(path: &Path) -> anyhow::Result<()> {
+    outside_checkout_with_stop(path, &[])
+}
+
+/// Like [`outside_checkout`], but ignores repository markers at or above `$HOME`
+/// so a user whose home directory is a dotfiles repo can still provision caches,
+/// durable transcripts, and worker homes beneath `$HOME`.
+pub(crate) fn outside_checkout_below_home(path: &Path) -> anyhow::Result<()> {
+    let mut stop_at = Vec::new();
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+    {
+        if let Ok(resolved) = resolve(&home)
+            && resolved != home
+        {
+            stop_at.push(resolved);
+        }
+        stop_at.push(home);
+    }
+    outside_checkout_with_stop(path, &stop_at)
+}
+
+fn outside_checkout_with_stop(path: &Path, stop_at: &[PathBuf]) -> anyhow::Result<()> {
     ensure!(
         path.is_absolute(),
         "runtime directory must be absolute: {}",
@@ -30,6 +54,9 @@ pub(crate) fn outside_checkout(path: &Path) -> anyhow::Result<()> {
     let resolved = resolve(path)?;
     for spelling in [path, resolved.as_path()] {
         for ancestor in spelling.ancestors() {
+            if stop_at.iter().any(|bound| bound.starts_with(ancestor)) {
+                break;
+            }
             for marker in [".git", ".jj", "MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel"] {
                 let marker_path = ancestor.join(marker);
                 let is_checkout = match std::fs::metadata(&marker_path) {
@@ -51,7 +78,7 @@ pub(crate) fn outside_checkout(path: &Path) -> anyhow::Result<()> {
 
 /// Also protects scratch workspaces, which need not have repository markers.
 pub(crate) fn outside_workspace(path: &Path, workspace: &Path) -> anyhow::Result<()> {
-    outside_checkout(path)?;
+    outside_checkout_below_home(path)?;
     let workspace = std::path::absolute(workspace)?;
     ensure!(
         !resolve(path)?.starts_with(resolve(&workspace)?),
