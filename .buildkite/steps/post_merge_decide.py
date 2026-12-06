@@ -14,12 +14,16 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import time
 
 
 ROOT = Path(__file__).resolve().parents[2]
 FULL_PIPELINE = ROOT / '.buildkite/pipeline-post-merge.yml'
 API_PIPELINE = 'https://api.buildkite.com/v2/organizations/flunge/pipelines/mono'
 CHECKS = ('bazel-build-test', 'mac-app-build', 'checks')
+IN_PROGRESS_STATES = ('creating', 'scheduled', 'running')
+LOOKUP_BUDGET_SECONDS = 45
+POLL_INTERVAL_SECONDS = 5
 
 
 def eligible(env):
@@ -34,9 +38,10 @@ def eligible(env):
             and re.fullmatch(r'[0-9a-f]{40}', env.get('BUILDKITE_COMMIT', '')) is not None)
 
 
-def matching_build(builds, sha, current_id):
+def _queue_builds(builds, sha, current_id):
     if not isinstance(builds, list):
         raise ValueError('expected a build list')
+    candidates = []
     for build in builds:
         if not isinstance(build, dict):
             continue
@@ -45,44 +50,90 @@ def matching_build(builds, sha, current_id):
                 ('gh-readonly-queue/main/', 'trunk-merge/')):
             continue
         number = build.get('number')
-        if (build.get('commit') != sha or build.get('state') != 'passed'
+        if (build.get('commit') != sha
                 or build.get('source') != 'webhook'
                 or type(number) is not int or number <= 0
                 or not build.get('id') or build['id'] == current_id
                 or build.get('url') != f'{API_PIPELINE}/builds/{number}'):
             continue
-        jobs = build.get('jobs')
-        if not isinstance(jobs, list):
-            continue
-        passed = {job.get('step_key') for job in jobs if isinstance(job, dict)
-                  and isinstance(job.get('step_key'), str)
-                  and job.get('state') == 'passed' and job.get('exit_status') == 0}
-        if ('bazel-build-test' in passed and 'checks' in passed
-                and passed.intersection(('mac-app-build', 'mac-app-build-branch'))):
+        candidates.append((number, build.get('state'), build))
+    return candidates
+
+
+def _has_required_passed_jobs(build):
+    jobs = build.get('jobs')
+    if not isinstance(jobs, list):
+        return False
+    passed = {job.get('step_key') for job in jobs if isinstance(job, dict)
+              and isinstance(job.get('step_key'), str)
+              and job.get('state') == 'passed' and job.get('exit_status') == 0}
+    return ('bazel-build-test' in passed and 'checks' in passed
+            and bool(passed.intersection(('mac-app-build', 'mac-app-build-branch'))))
+
+
+def matching_build(builds, sha, current_id):
+    for number, state, build in _queue_builds(builds, sha, current_id):
+        if state == 'passed' and _has_required_passed_jobs(build):
             return number
     return None
 
 
-def decide(env, run=subprocess.run):
+def _error_reason(error):
+    if isinstance(error, FileNotFoundError):
+        return 'bk not found'
+    if isinstance(error, subprocess.TimeoutExpired):
+        return 'bk api timed out'
+    if isinstance(error, subprocess.CalledProcessError):
+        return f'bk api failed with exit {error.returncode}'
+    if isinstance(error, ValueError):
+        return f'invalid Buildkite API response ({type(error).__name__})'
+    return type(error).__name__
+
+
+def _format_unmatched(candidates):
+    if not candidates:
+        return 'no passed merge-queue build for this exact SHA'
+    summaries = []
+    for number, state, _build in candidates:
+        label = 'passed (missing required jobs)' if state == 'passed' else str(state or 'unknown')
+        summaries.append(f'#{number}: {label}')
+    return ('no passed merge-queue build for this exact SHA '
+            f'(found {", ".join(summaries)})')
+
+
+def decide(env, run=subprocess.run, monotonic=time.monotonic, sleep=time.sleep):
     if not eligible(env):
         return None, 'not an ordinary main webhook build with a full commit SHA'
-    # Bound the lookup, including bk retries. A truncated page can only miss a
-    # receipt and run full CI; it can never manufacture a successful match.
-    endpoint = (f"/pipelines/mono/builds?commit={env['BUILDKITE_COMMIT']}"
-                '&state=passed&per_page=100')
-    try:
-        result = run(['bk', '--no-input', '--no-pager', 'api', endpoint],
-                     env=env, capture_output=True, text=True, timeout=45, check=True)
-        number = matching_build(json.loads(result.stdout), env['BUILDKITE_COMMIT'],
-                                env.get('BUILDKITE_BUILD_ID'))
-    except (OSError, subprocess.SubprocessError, ValueError) as error:
-        # Do not print subprocess output: authentication diagnostics may carry
-        # secrets. The error class and fallback are enough to diagnose routing.
-        return None, f'queue verification unavailable ({type(error).__name__})'
-    if number is None:
-        return None, 'no passed merge-queue build for this exact SHA'
-    return number, (f"matched merge-queue build https://buildkite.com/flunge/mono/builds/{number} "
-                    f"for {env['BUILDKITE_COMMIT']}; skipping build, test and Boss.app assembly")
+    # Bound the lookup (including bk retries and polling an in-progress queue
+    # build) within LOOKUP_BUDGET_SECONDS. A truncated page or timeout can only
+    # miss a receipt and run full CI; it can never manufacture a match.
+    sha = env['BUILDKITE_COMMIT']
+    current_id = env.get('BUILDKITE_BUILD_ID')
+    endpoint = f'/pipelines/mono/builds?commit={sha}&per_page=100'
+    deadline = monotonic() + LOOKUP_BUDGET_SECONDS
+    first = True
+    while True:
+        timeout = LOOKUP_BUDGET_SECONDS if first else max(1, deadline - monotonic())
+        first = False
+        try:
+            result = run(['bk', '--no-input', '--no-pager', 'api', endpoint],
+                         env=env, capture_output=True, text=True, timeout=timeout, check=True)
+            builds = json.loads(result.stdout)
+            candidates = _queue_builds(builds, sha, current_id)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            # Do not print subprocess output: authentication diagnostics may carry
+            # secrets. The classified cause and fallback are enough to diagnose routing.
+            return None, f'queue verification unavailable ({_error_reason(error)})'
+        for number, state, build in candidates:
+            if state == 'passed' and _has_required_passed_jobs(build):
+                return number, (
+                    f'matched merge-queue build https://buildkite.com/flunge/mono/builds/{number} '
+                    f'for {sha}; skipping build, test and Boss.app assembly')
+        has_in_progress = any(state in IN_PROGRESS_STATES for _, state, _ in candidates)
+        remaining = deadline - monotonic()
+        if not has_in_progress or remaining <= POLL_INTERVAL_SECONDS:
+            return None, _format_unmatched(candidates)
+        sleep(POLL_INTERVAL_SECONDS)
 
 
 def pipeline(number, reason, env):

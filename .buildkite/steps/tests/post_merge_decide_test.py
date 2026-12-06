@@ -33,7 +33,11 @@ BUILD = {
 class DecisionTest(unittest.TestCase):
     def decide(self, builds, env=None):
         runner = Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(builds)))
-        return decision.decide(env or ENV, run=runner)
+        now = [0.0]
+        return decision.decide(
+            env or ENV, run=runner,
+            monotonic=lambda: now[0],
+            sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
 
     def test_github_and_trunk_exact_sha_passes(self):
         for branch in ['gh-readonly-queue/main/pr-1-base', 'trunk-merge/pr-1/uuid']:
@@ -82,21 +86,94 @@ class DecisionTest(unittest.TestCase):
                 next(job for job in build['jobs'] if job['step_key'] == key)['state'] = state
                 self.assertIsNone(self.decide([build])[0])
 
+    def test_retried_required_job_failed_then_passed_matches(self):
+        build = copy.deepcopy(BUILD)
+        build['jobs'].insert(0, {'step_key': 'bazel-build-test', 'state': 'failed', 'exit_status': 1})
+        self.assertEqual(self.decide([build])[0], 42)
+
+    def test_failed_unrelated_job_outcome(self):
+        soft_failed = copy.deepcopy(BUILD)
+        soft_failed['jobs'].append({'step_key': 'unrelated-step', 'state': 'failed', 'exit_status': 1})
+        self.assertEqual(self.decide([soft_failed])[0], 42)
+
+        build_failed = copy.deepcopy(soft_failed)
+        build_failed['state'] = 'failed'
+        number, reason = self.decide([build_failed])
+        self.assertIsNone(number)
+        self.assertIn('#42: failed', reason)
+
+    def test_polls_in_progress_queue_build_until_passed(self):
+        running = dict(BUILD, state='running')
+        runner = Mock(side_effect=[
+            subprocess.CompletedProcess([], 0, json.dumps([running])),
+            subprocess.CompletedProcess([], 0, json.dumps([BUILD])),
+        ])
+        now = [0.0]
+        sleeps = []
+        number, reason = decision.decide(
+            ENV, run=runner,
+            monotonic=lambda: now[0],
+            sleep=lambda seconds: (sleeps.append(seconds), now.__setitem__(0, now[0] + seconds)))
+        self.assertEqual(number, 42)
+        self.assertIn('/builds/42', reason)
+        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(sleeps, [decision.POLL_INTERVAL_SECONDS])
+
+    def test_in_progress_queue_build_times_out_within_budget_and_logs_state(self):
+        running = dict(BUILD, state='running')
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps([running])))
+        now = [0.0]
+        sleeps = []
+        number, reason = decision.decide(
+            ENV, run=runner,
+            monotonic=lambda: now[0],
+            sleep=lambda seconds: (sleeps.append(seconds), now.__setitem__(0, now[0] + seconds)))
+        self.assertIsNone(number)
+        self.assertIn('#42: running', reason)
+        self.assertLessEqual(sum(sleeps), decision.LOOKUP_BUDGET_SECONDS)
+        self.assertGreater(runner.call_count, 1)
+
+    def test_terminal_non_passed_queue_build_does_not_poll_and_logs_state(self):
+        failed = dict(BUILD, state='failed')
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps([failed])))
+        sleeps = []
+        number, reason = decision.decide(
+            ENV, run=runner, monotonic=lambda: 0.0, sleep=sleeps.append)
+        self.assertIsNone(number)
+        self.assertIn('#42: failed', reason)
+        self.assertEqual(runner.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_passed_queue_build_missing_required_jobs_logs_reason(self):
+        incomplete = copy.deepcopy(BUILD)
+        incomplete['jobs'] = [job for job in incomplete['jobs'] if job['step_key'] != 'checks']
+        number, reason = self.decide([incomplete])
+        self.assertIsNone(number)
+        self.assertIn('#42: passed (missing required jobs)', reason)
+
     def test_api_failures_and_invalid_json_run_full_ci(self):
-        for error in [FileNotFoundError(), subprocess.TimeoutExpired('bk', 45),
-                      subprocess.CalledProcessError(1, 'bk')]:
-            runner = Mock(side_effect=error)
-            self.assertIsNone(decision.decide(ENV, runner)[0])
+        for error, expected in [
+            (FileNotFoundError(), 'bk not found'),
+            (subprocess.TimeoutExpired('bk', 45), 'bk api timed out'),
+            (subprocess.CalledProcessError(1, 'bk'), 'bk api failed with exit 1'),
+        ]:
+            with self.subTest(error=error):
+                runner = Mock(side_effect=error)
+                number, reason = decision.decide(ENV, runner)
+                self.assertIsNone(number)
+                self.assertIn(expected, reason)
         for payload in ['not json', '{}', 'null']:
             runner = Mock(return_value=subprocess.CompletedProcess([], 0, payload))
-            self.assertIsNone(decision.decide(ENV, runner)[0])
+            number, reason = decision.decide(ENV, runner)
+            self.assertIsNone(number)
+            self.assertIn('invalid Buildkite API response', reason)
 
     def test_lookup_scopes_and_bounds(self):
         runner = Mock(return_value=subprocess.CompletedProcess([], 0, '[]'))
         decision.decide(ENV, runner)
         args, kwargs = runner.call_args
         self.assertEqual(args[0], ['bk', '--no-input', '--no-pager', 'api',
-                                  f'/pipelines/mono/builds?commit={SHA}&state=passed&per_page=100'])
+                                  f'/pipelines/mono/builds?commit={SHA}&per_page=100'])
         self.assertEqual(kwargs['timeout'], 45)
         self.assertTrue(kwargs['check'])
 
