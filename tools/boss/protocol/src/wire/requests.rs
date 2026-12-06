@@ -2023,10 +2023,7 @@ pub enum FrontendRequest {
         run_id: String,
     },
 
-    /// Re-fetch the bound pull request's check, mergeability, and merge-queue
-    /// state from GitHub and return a fresh runtime card patch for the chain.
-    /// Replies with [`FrontendEvent::WorkRuntimePatch`] or
-    /// [`FrontendEvent::WorkError`].
+    /// Re-fetch the bound PR's check/mergeability/merge-queue state and emit a runtime card patch.
     RecheckPrChecks {
         work_item_id: String,
     },
