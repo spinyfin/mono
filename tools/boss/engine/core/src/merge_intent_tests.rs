@@ -2298,7 +2298,7 @@ async fn definitive_repair_review_rolls_back_if_ending_the_request_fails() {
 }
 
 #[tokio::test]
-async fn retired_conflict_revision_stays_merging_while_settlement_rearms() {
+async fn retired_conflict_revision_leaves_resolving_conflicts_while_settlement_waits_for_gates() {
     let f = fixture(APPROVED);
     let id = &f.candidate.work_item_id;
     f.request_accepted(APPROVED);
@@ -2327,16 +2327,19 @@ async fn retired_conflict_revision_stays_merging_while_settlement_rearms() {
         f.db.get_conflict_resolution(&attempt.id).unwrap().unwrap().status,
         "succeeded"
     );
-    assert_eq!(f.task().merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    assert_eq!(f.task().merge_queue_state, None);
+    assert_eq!(f.task().merge_blocking_state, None);
+    assert!(f.task().merge_intent.as_ref().is_some_and(|i| i.is_active()));
     let (WorkItem::Task(ready) | WorkItem::Chore(ready)) = f.db.get_work_item_for_merge_readiness(id).unwrap() else {
         panic!("expected task")
     };
     assert_eq!(ready.review_section, Some(ReviewSection::Ready));
-    // CI still gates re-arming even while the card remains in Merging.
+    // CI still gates re-arming while the standing request waits in Review.
     f.probe(FIXED, "in_progress");
     f.settle().await;
     assert!(f.github.merges().is_empty());
-    assert_eq!(f.task().merge_queue_state.as_deref(), Some("resolving_conflicts"));
+    assert_eq!(f.task().merge_queue_state, None);
+    assert_eq!(f.task().review_section, Some(ReviewSection::Pending));
     f.probe(FIXED, "success");
     f.settle().await;
     assert_eq!(f.github.merges(), [FIXED]);

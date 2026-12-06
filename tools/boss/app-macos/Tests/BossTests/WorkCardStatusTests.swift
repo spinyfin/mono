@@ -918,4 +918,81 @@ final class WorkCardStatusTests: XCTestCase {
             "Unknown worker popover must fall back to the generic symbol"
         )
     }
+
+    func testRequestedMergeHeadlineReflectsCurrentGateAfterConflictClears() {
+        // Conflict cleared automatically, head advanced, standing merge waits on
+        // AI review of the current head while the review pool is full.
+        var task = task(id: "pr-4261")
+        task.prURL = "https://github.com/spinyfin/mono/pull/4261"
+        task.prMergeableState = "mergeable"
+        task.ciRequiredState = "success"
+        task.aiReviewState = "not_reviewed"
+        task.lastReviewedSha = "fe5836f123456"
+        task.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "d05ef9b123456")
+        let reservationRuntime = WorkTaskRuntime(
+            workItemID: task.id, executionStatus: nil, runStatus: nil, executionID: nil,
+            dispatchRetryAt: nil, dispatchWaitReason: "review_reservation", dispatchWaitSince: nil,
+            dispatchWaitLabel: "waiting for a review reservation"
+        )
+        let context = WorkCardSnapshotContext(
+            column: .review, runtime: reservationRuntime, showsConflictClearedBadge: true
+        )
+        let merge = status(task, .merge, context: context)
+        XCTAssertEqual(merge.tone, .progress)
+        XCTAssertEqual(merge.summary, "Merge: waiting for AI review of the current head")
+        XCTAssertEqual(
+            merge.iconLabel,
+            "Merge: waiting for AI review of the current head — waiting for a review reservation"
+        )
+        XCTAssertEqual(
+            merge.detail,
+            [
+                "Review not started: waiting for a review reservation",
+                "Requested for d05ef9b, still standing",
+                "Conflict cleared automatically.",
+                "AI review: stale (older head fe5836f, current head not reviewed)",
+            ].joined(separator: "\n")
+        )
+        XCTAssertFalse(merge.summary.lowercased().contains("resolving conflicts"))
+        XCTAssertFalse(merge.detail.lowercased().contains("resolving conflicts"))
+        assertNoBodyLineRepeatsTitle(merge)
+
+        // Once the review batch is running, do not claim the review has not started.
+        let runningRuntime = WorkTaskRuntime(
+            workItemID: task.id, executionStatus: "running", runStatus: "running", executionID: "exec_rev",
+            dispatchRetryAt: nil, dispatchWaitReason: "review_batch", dispatchWaitSince: nil,
+            dispatchWaitLabel: "a review batch is in progress"
+        )
+        task.aiReviewState = "reviewing"
+        let reviewingMerge = status(task, .merge, context: .init(column: .review, runtime: runningRuntime))
+        XCTAssertEqual(reviewingMerge.summary, "Merge: waiting for AI review of the current head")
+        XCTAssertFalse(reviewingMerge.detail.contains("Review not started"))
+        assertNoBodyLineRepeatsTitle(reviewingMerge)
+
+        // Other readiness gates when AI review is clean.
+        task.aiReviewState = "reviewed_clean_pending"
+        task.ciRequiredState = "in_progress"
+        let checksRunning = status(task, .merge)
+        XCTAssertEqual(checksRunning.summary, "Merge: waiting for required checks")
+        assertNoBodyLineRepeatsTitle(checksRunning)
+
+        task.ciRequiredState = "fail"
+        task.hasInProgressRevision = true
+        task.hasInProgressCiFixRevision = true
+        let ciRepairing = status(task, .merge)
+        XCTAssertEqual(ciRepairing.summary, "Merge: waiting for CI repair")
+        assertNoBodyLineRepeatsTitle(ciRepairing)
+
+        task.ciRequiredState = "success"
+        task.hasInProgressCiFixRevision = false
+        let revising = status(task, .merge)
+        XCTAssertEqual(revising.summary, "Merge: waiting for revision")
+        assertNoBodyLineRepeatsTitle(revising)
+
+        task.hasInProgressRevision = false
+        task.aiReviewState = "reviewed_with_findings"
+        let findings = status(task, .merge)
+        XCTAssertEqual(findings.summary, "Merge: waiting for review findings")
+        assertNoBodyLineRepeatsTitle(findings)
+    }
 }

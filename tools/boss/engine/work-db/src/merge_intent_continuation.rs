@@ -126,8 +126,7 @@ impl WorkDb {
         {
             return Ok(false);
         }
-        let changed = crate::merge_conflict_merging::stop(&tx, &intent.work_item_id, "Waiting for required checks")?;
-        crate::merge_conflict_merging::clear_stopped(&tx, &intent.work_item_id)?;
+        let changed = crate::merge_conflict_merging::release_to_standing_intent(&tx, intent)?;
         tx.commit()?;
         Ok(changed)
     }

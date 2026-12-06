@@ -410,11 +410,6 @@ pub async fn resume_after_conflict(
         if db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)? {
             return db.stop_merge_conflict_resolution(&candidate.work_item_id, "The merge request was withdrawn");
         }
-        // A queue-backed request is resubmitted by the queue poller once the
-        // resolution lands; a GitHub-native merge here would bypass the queue.
-        if db.get_active_trunk_merge_intent(&candidate.work_item_id)?.is_some() {
-            return Ok(false);
-        }
         if db.is_parked_or_assume_not(&candidate.work_item_id, "resume merge after conflict") {
             return Ok(false);
         }
@@ -426,6 +421,10 @@ pub async fn resume_after_conflict(
         {
             return Ok(false);
         }
+        let has_trunk_intent = db.get_active_trunk_merge_intent(&candidate.work_item_id)?.is_some();
+        if has_trunk_intent && db.has_live_conflict_revision_for_pr(&candidate.pr_url)? {
+            return Ok(false);
+        }
         // Revisions open when the merge was requested were confirmed by the
         // person asking; a newer one may still add commits to the PR.
         if !db.unconfirmed_merge_revisions(&candidate.work_item_id)?.is_empty() {
@@ -434,15 +433,25 @@ pub async fn resume_after_conflict(
                 "A new revision opened while the merge waited for conflict resolution",
             );
         }
+        // Standing requests share the semantic repair gate, including a
+        // successful mechanical rebase or a conflict that cleared on its own.
+        // Queue-backed requests also release `resolving_conflicts` here once
+        // no conflict resolution is live, while leaving resubmission to the
+        // queue poller.
+        if let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? {
+            if db.task_blocked_reason(&candidate.work_item_id)?.as_deref() == Some("merge_conflict") {
+                return Ok(false);
+            }
+            return db.hold_merge_intent_after_conflict(&intent);
+        }
+        // A queue-backed request is resubmitted by the queue poller once the
+        // resolution lands; a GitHub-native merge here would bypass the queue.
+        if has_trunk_intent {
+            return Ok(false);
+        }
         // Never run the merge command unless the intent can be recorded for it.
         if !db.merge_conflict_resolution_ready(&candidate.work_item_id, &candidate.pr_url)? {
             return Ok(false);
-        }
-        // Standing requests share the semantic repair gate, including a
-        // successful mechanical rebase. Legacy requests without a standing
-        // record keep their existing continuation below.
-        if let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? {
-            return db.hold_merge_intent_after_conflict(&intent);
         }
         let attempt = db.latest_conflict_attempt_for_work_item(&candidate.work_item_id)?;
         let generation = (None::<String>, attempt.as_ref().map(|a| a.id.clone()));

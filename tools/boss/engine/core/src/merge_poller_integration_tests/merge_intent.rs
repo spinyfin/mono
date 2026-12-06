@@ -336,3 +336,109 @@ async fn run_repair_sequence(number: i64, ci_fix: bool, ai_review: bool) {
         .unwrap();
     assert_eq!(status, "merged");
 }
+
+#[tokio::test]
+async fn conflict_cleared_automatically_and_head_advances_leaves_resolving_conflicts_when_review_stale() {
+    let db = WorkDb::open(":memory:".into()).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4261";
+    let (product_id, id) = make_chore_in_review(&db, "PR 4261", pr);
+    let queue = Arc::new(Queue::default());
+    let review = Arc::new(RepairReview::default());
+    let host = core_host().with_merge_executor(queue.clone()).with_merge_review(review);
+    let publisher = RecordingPublisher::default();
+    let probe = StubProbe::new();
+
+    // Merge requested at d05ef9b; older head fe5836f has a clean AI review.
+    let request = db.record_merge_intent(&id, pr, Some("d05ef9b000000")).unwrap();
+    let epoch_base = boss_engine_utils::epoch_time::now_epoch_secs() - 600;
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET created_at = ?2 WHERE id = ?1",
+            rusqlite::params![request.id, (epoch_base + 100).to_string()],
+        )
+        .unwrap();
+    reviewed(&db, &id, "fe5836f000000");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET last_reviewed_sha = 'fe5836f000000' WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+
+    // 1. Conflict detected while merge request stands -> card enters resolving_conflicts.
+    db.start_merge_conflict_resolution(&id, pr, "main").unwrap();
+    probe.set_with_base_head(
+        pr,
+        PrLifecycleState::Open(OpenPrStatus {
+            mergeability: boss_observation_contracts::OpenPrMergeability::Conflict,
+            ci: boss_observation_contracts::OpenPrCiStatus::Clean,
+        }),
+        "base-1",
+        "fe5836f000000",
+    );
+    let out1 = run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+    assert_eq!(out1.conflict_flagged, 1);
+    let conflicting_card = db
+        .get_work_tree(&product_id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|c| c.id == id)
+        .unwrap();
+    assert_eq!(
+        conflicting_card.merge_queue_state.as_deref(),
+        Some("resolving_conflicts")
+    );
+
+    // 2. Conflict clears automatically and head advances to 0873dc471; AI review
+    //    is stale (review pool full -> admission deferred).
+    db.create_attention_item(boss_protocol::CreateAttentionItemInput {
+        work_item_id: Some(id.clone()),
+        kind: "pr_review_admission_deferred".to_owned(),
+        title: "Review deferred".to_owned(),
+        body_markdown: "Waiting for review pool slot.".to_owned(),
+        execution_id: None,
+        status: None,
+        resolved_at: None,
+    })
+    .unwrap();
+    probe.set_with_base_head(
+        pr,
+        PrLifecycleState::Open(OpenPrStatus::clean()),
+        "base-2",
+        "0873dc4710000",
+    );
+    let out2 = run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+    assert_eq!(out2.conflict_cleared, 1);
+    assert!(
+        queue.submitted.lock().unwrap().is_empty(),
+        "stale AI review must still gate re-arming"
+    );
+
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let card = tree.chores.iter().find(|c| c.id == id).expect("chore card");
+    assert_eq!(
+        card.merge_queue_state, None,
+        "merge phase must not remain resolving_conflicts after conflict cleared"
+    );
+    assert_eq!(card.merge_queue_detail, None);
+    assert_eq!(card.merge_blocking_state, None);
+    assert_eq!(card.pr_mergeable_state.as_deref(), Some("mergeable"));
+    assert_eq!(card.ci_required_state.as_deref(), Some("success"));
+    assert_eq!(card.ai_review_state.as_deref(), Some("not_reviewed"));
+    assert_eq!(card.last_reviewed_sha.as_deref(), Some("fe5836f000000"));
+    assert_eq!(card.review_section, Some(boss_protocol::ReviewSection::Pending));
+    assert!(card.merge_intent.as_ref().is_some_and(|i| i.is_active()));
+
+    let runtime = db.get_task_runtime(&id).unwrap();
+    assert_eq!(
+        runtime.dispatch_wait_reason.as_deref(),
+        Some(boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_REVIEW_RESERVATION)
+    );
+    assert_eq!(
+        runtime.dispatch_wait_label.as_deref(),
+        Some("waiting for a review reservation")
+    );
+}

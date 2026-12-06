@@ -391,8 +391,16 @@ impl WorkDb {
             return Ok(None);
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut pending = crate::PendingEvents::new();
         let ended = end_deferral_in_tx(&tx, work_item_id, end, &now_string())?;
-        tx.commit()?;
+        if end == ConflictDeferralEnd::ConflictCleared
+            && let Some(row) = &ended
+            && let Some(intent) = crate::merge_intent::query_active(&tx, work_item_id, &row.pr_url)?
+            && crate::merge_conflict_merging::release_to_standing_intent(&tx, &intent)?
+        {
+            crate::board_notifications::stage_task_board_change(&mut pending, &tx, work_item_id)?;
+        }
+        crate::commit_and_publish(tx, pending, self.event_bus())?;
         Ok(ended)
     }
 
