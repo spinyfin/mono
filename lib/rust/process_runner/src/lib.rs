@@ -9,6 +9,32 @@ use std::time::{Duration, Instant};
 /// SIGKILL. Existing callers default to immediate SIGKILL.
 pub const TERM_GRACE: Duration = Duration::from_secs(5);
 
+/// How many times [`retry_on_etxtbsy`] runs the operation before giving up.
+#[cfg(unix)]
+const ETXTBSY_SPAWN_ATTEMPTS: u32 = 50;
+#[cfg(unix)]
+const ETXTBSY_SPAWN_RETRY_SLEEP: Duration = Duration::from_millis(20);
+
+/// Run `spawn`, retrying briefly while it fails with `ETXTBSY`.
+///
+/// Linux fails `execve` with `ETXTBSY` while any fd still has the executable
+/// open for write, including a write fd briefly inherited by a child forked on
+/// another thread. The writer closes shortly, so retry the spawn. A failed
+/// spawn has no side effects, so `spawn` is safe to call repeatedly. Any other
+/// result, and `ETXTBSY` after the last attempt, is returned unchanged.
+pub fn retry_on_etxtbsy<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(unix)]
+    {
+        for _ in 1..ETXTBSY_SPAWN_ATTEMPTS {
+            match spawn() {
+                Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) => std::thread::sleep(ETXTBSY_SPAWN_RETRY_SLEEP),
+                result => return result,
+            }
+        }
+    }
+    spawn()
+}
+
 /// Run a prepared command, capturing its output, and kill it if it does not
 /// exit before `timeout`.
 ///
@@ -172,7 +198,8 @@ fn output_with_lifecycle(
         command.process_group(0);
     }
     let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = retry_on_etxtbsy(|| command.spawn())?;
     let mut before_reap = Some(before_reap);
     on_spawn(child.id());
     let mut kill = |child: &mut std::process::Child| {
