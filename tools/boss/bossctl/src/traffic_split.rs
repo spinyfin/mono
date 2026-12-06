@@ -2,17 +2,19 @@
 
 use anyhow::{Context, Result, bail};
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DriverEffectiveRouting,
-    DriverTrafficSplit, FrontendEvent, FrontendRequest,
+    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
+    DriverEffectiveRouting, DriverTrafficSplit, FrontendEvent, FrontendRequest,
 };
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub(crate) struct TrafficSplitArgs {
     pub(crate) set: Option<String>,
     pub(crate) grok: Option<u8>,
     pub(crate) claude: Option<u8>,
     pub(crate) codex: Option<u8>,
     pub(crate) agy: Option<u8>,
+    pub(crate) agy_3p: Option<u8>,
 }
 
 impl TrafficSplitArgs {
@@ -25,14 +27,20 @@ impl TrafficSplitArgs {
             split.validate()?;
             return Ok(Some(split));
         }
-        if self.grok.is_none() && self.claude.is_none() && self.codex.is_none() && self.agy.is_none() {
+        if self.grok.is_none()
+            && self.claude.is_none()
+            && self.codex.is_none()
+            && self.agy.is_none()
+            && self.agy_3p.is_none()
+        {
             return Ok(None);
         }
-        let split = DriverTrafficSplit::new(
+        let split = DriverTrafficSplit::with_agy_3p(
             self.grok.unwrap_or(0),
             self.claude.unwrap_or(0),
             self.codex.unwrap_or(0),
             self.agy.unwrap_or(0),
+            self.agy_3p.unwrap_or(0),
         );
         split.validate()?;
         Ok(Some(split))
@@ -42,12 +50,15 @@ impl TrafficSplitArgs {
 fn parse_set_spec(spec: &str) -> Result<DriverTrafficSplit> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
-        bail!("--set requires comma-separated driver=percentage pairs (e.g. grok=10,claude=60,codex=30,agy=0)");
+        bail!(
+            "--set requires comma-separated driver=percentage pairs (e.g. grok=10,claude=60,codex=30,agy=0,agy-3p=0)"
+        );
     }
     let mut grok: Option<u8> = None;
     let mut claude: Option<u8> = None;
     let mut codex: Option<u8> = None;
     let mut agy: Option<u8> = None;
+    let mut agy_3p: Option<u8> = None;
     for entry in trimmed.split(',') {
         let Some((raw_driver, raw_pct)) = entry.split_once('=') else {
             bail!("invalid driver share '{entry}'; expected driver=percentage");
@@ -62,18 +73,20 @@ fn parse_set_spec(spec: &str) -> Result<DriverTrafficSplit> {
             DRIVER_SLUG_CLAUDE => &mut claude,
             DRIVER_SLUG_CODEX => &mut codex,
             DRIVER_SLUG_AGY => &mut agy,
-            _ => bail!("unknown driver '{driver}'; expected one of grok, claude, codex, agy"),
+            DRIVER_SLUG_AGY_3P => &mut agy_3p,
+            _ => bail!("unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p"),
         };
         if slot.is_some() {
             bail!("duplicate driver '{driver}' in --set");
         }
         *slot = Some(pct);
     }
-    Ok(DriverTrafficSplit::new(
+    Ok(DriverTrafficSplit::with_agy_3p(
         grok.unwrap_or(0),
         claude.unwrap_or(0),
         codex.unwrap_or(0),
         agy.unwrap_or(0),
+        agy_3p.unwrap_or(0),
     ))
 }
 
@@ -188,7 +201,9 @@ mod tests {
         let split = DriverTrafficSplit::new(54, 16, 30, 0);
         let text = render(&configured_view(split), false).unwrap();
         assert!(text.contains("agy: 0%"));
+        assert!(text.contains("agy-3p: 0%"));
         assert!(text.contains("agy excluded: 0% share"));
+        assert!(text.contains("agy-3p excluded: 0% share"));
         assert!(text.contains("Configured driver traffic split"));
         let json: serde_json::Value = serde_json::from_str(&render(&configured_view(split), true).unwrap()).unwrap();
         assert_eq!(json["agy"], 0);
@@ -252,12 +267,13 @@ mod tests {
                     claude: None,
                     codex: None,
                     agy: None,
+                    agy_3p: None,
                 }
             }
         ));
         let split = DriverTrafficSplit::new(0, 30, 70, 0);
         let rendered = render(&configured_view(split), false).unwrap();
-        for (driver, share) in [("grok", 0), ("claude", 30), ("codex", 70), ("agy", 0)] {
+        for (driver, share) in [("grok", 0), ("claude", 30), ("codex", 70), ("agy", 0), ("agy-3p", 0)] {
             assert!(rendered.contains(&format!("{driver}: {share}%")));
         }
         assert_eq!(
@@ -284,6 +300,7 @@ mod tests {
                     claude,
                     codex,
                     agy,
+                    agy_3p,
                 },
         } = cli.command
         else {
@@ -296,6 +313,7 @@ mod tests {
                 claude,
                 codex,
                 agy,
+                agy_3p,
             }
             .into_target_split()
             .unwrap(),
@@ -320,6 +338,7 @@ mod tests {
                     claude,
                     codex,
                     agy,
+                    agy_3p,
                 },
         } = cli.command
         else {
@@ -332,10 +351,49 @@ mod tests {
                 claude,
                 codex,
                 agy,
+                agy_3p,
             }
             .into_target_split()
             .unwrap(),
             Some(DriverTrafficSplit::new(0, 30, 70, 0))
+        );
+
+        let cli = crate::Cli::try_parse_from(["bossctl", "dispatch", "traffic-split", "--agy-3p", "100"]).unwrap();
+        let crate::Command::Dispatch {
+            action:
+                crate::DispatchAction::TrafficSplit {
+                    set,
+                    grok,
+                    claude,
+                    codex,
+                    agy,
+                    agy_3p,
+                },
+        } = cli.command
+        else {
+            panic!("unexpected command");
+        };
+        assert_eq!(
+            TrafficSplitArgs {
+                set,
+                grok,
+                claude,
+                codex,
+                agy,
+                agy_3p,
+            }
+            .into_target_split()
+            .unwrap(),
+            Some(DriverTrafficSplit::with_agy_3p(0, 0, 0, 0, 100))
+        );
+        assert_eq!(
+            TrafficSplitArgs {
+                set: Some("grok=10,claude=20,codex=30,agy=35,agy-3p=5".to_owned()),
+                ..Default::default()
+            }
+            .into_target_split()
+            .unwrap(),
+            Some(DriverTrafficSplit::with_agy_3p(10, 20, 30, 35, 5))
         );
 
         // Mixing --set and per-driver flags is rejected by clap.
@@ -374,6 +432,7 @@ mod tests {
             claude: Some(50),
             codex: Some(50),
             agy: Some(0),
+            agy_3p: Some(0),
             set: None,
         }
         .into_target_split()

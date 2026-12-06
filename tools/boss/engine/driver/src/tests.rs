@@ -197,16 +197,17 @@ fn ordinary_execution_kinds_do_not_require_strict_command_outcome_observation() 
     }
 }
 
-/// Codex, Grok, and Agy fail the dispatch gate for conflict resolution / CI
-/// remediation because none of them declares `CommandOutcomeObservation`;
-/// Claude, which does declare it, clears the gate. This is the actual
-/// mechanism behind PR #2625's fix — allocation and spawn both go through
-/// `check_dispatch`, so proving it here proves both call sites.
+/// Codex, Grok, Agy, and `agy-3p` fail the dispatch gate for conflict
+/// resolution / CI remediation because none of them declares
+/// `CommandOutcomeObservation`; Claude, which does declare it, clears the
+/// gate. This is the actual mechanism behind PR #2625's fix — allocation and
+/// spawn both go through `check_dispatch`, so proving it here proves both
+/// call sites. `agy-3p` shares the Antigravity capability set.
 #[test]
 fn codex_grok_and_agy_refuse_conflict_resolution_and_ci_remediation() {
     let registry = crate::registry::DriverRegistry::default();
     for execution_kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
-        for slug in ["codex", "grok", "agy"] {
+        for slug in ["codex", "grok", "agy", "agy-3p"] {
             let err = registry
                 .resolver(slug)
                 .unwrap()

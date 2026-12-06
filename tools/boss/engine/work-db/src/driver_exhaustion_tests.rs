@@ -1046,7 +1046,7 @@ fn availability_names_the_all_drivers_unavailable_case() {
     let availability = db.driver_availability().unwrap();
     assert!(availability.all_unavailable);
     assert_eq!(availability.effective, None);
-    assert_eq!(availability.blocked.len(), 4);
+    assert_eq!(availability.blocked.len(), 5);
     assert_eq!(
         availability.configured,
         boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25)

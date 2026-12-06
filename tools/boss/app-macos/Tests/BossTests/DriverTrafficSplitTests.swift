@@ -10,7 +10,7 @@ import XCTest
 /// through it without passing through a rejected intermediate.
 final class DriverTrafficSplitTests: XCTestCase {
     @MainActor
-    func testSettingsRowHasFourSteppersNoTogglesAndUpdatesSnapshot() throws {
+    func testSettingsRowHasFiveSteppersNoTogglesAndUpdatesSnapshot() throws {
         let firstSplit = DriverTrafficSplit(grok: 35, claude: 10, codex: 20, agy: 35)
         let firstPng = try renderAndAssertStructure(
             split: firstSplit,
@@ -122,7 +122,7 @@ final class DriverTrafficSplitTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         let height = host.fittingSize.height
         XCTAssertGreaterThan(height, 120)
-        XCTAssertLessThan(height, 360)
+        XCTAssertLessThan(height, 440)
         host.frame.size.height = height
         host.layoutSubtreeIfNeeded()
 
@@ -140,7 +140,7 @@ final class DriverTrafficSplitTests: XCTestCase {
         }
         walkViews(host)
         XCTAssertEqual(toggleCount, 0, "DriverTrafficSplitRow must have no launch-flag toggles")
-        XCTAssertEqual(stepperCount, 4, "DriverTrafficSplitRow must render one stepper per driver")
+        XCTAssertEqual(stepperCount, 5, "DriverTrafficSplitRow must render one stepper per driver")
 
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
@@ -157,6 +157,7 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertEqual(split.claude, 100)
         XCTAssertEqual(split.codex, 0)
         XCTAssertEqual(split.agy, 0, "Antigravity must receive no traffic by default")
+        XCTAssertEqual(split.agy3p, 0, "Antigravity Claude/GPT must receive no traffic by default")
         XCTAssertTrue(split.isValid)
     }
 
@@ -185,7 +186,7 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertEqual(start.adjusting(.claude, to: 0), DriverTrafficSplit(grok: 40, claude: 0, codex: 60, agy: 0))
     }
 
-    /// A driver can be taken to 100, zeroing the other three in one edit.
+    /// A driver can be taken to 100, zeroing the other four in one edit.
     func testRaisingToOneHundredZeroesTheOthers() {
         for driver in DriverSlug.allCases {
             let split = DriverTrafficSplit(grok: 33, claude: 33, codex: 34, agy: 0).adjusting(driver, to: 100)
@@ -198,20 +199,27 @@ final class DriverTrafficSplitTests: XCTestCase {
     }
 
     /// Every valid split is reachable, and no step along the way is invalid.
-    /// Three single-share edits are enough for any target: Claude takes the
-    /// remainder after setting Grok, Antigravity, and Codex.
+    /// Four single-share edits are enough for any target: Claude takes the
+    /// remainder after setting Grok, both Antigravity shares, and Codex.
     func testEveryValidSplitIsReachableWithoutAnInvalidIntermediate() {
-        for grok in stride(from: 0, through: 100, by: 5) {
-            for claude in stride(from: 0, through: 100 - grok, by: 5) {
-                for agy in stride(from: 0, through: 100 - grok - claude, by: 5) {
-                    let codex = 100 - grok - claude - agy
-                    let first = DriverTrafficSplit.engineDefault.adjusting(.grok, to: grok)
-                    XCTAssertTrue(first.isValid, "intermediate \(first) is invalid")
-                    let second = first.adjusting(.agy, to: agy)
-                    XCTAssertTrue(second.isValid, "intermediate \(second) is invalid")
-                    let third = second.adjusting(.codex, to: codex)
-                    XCTAssertTrue(third.isValid, "intermediate \(third) is invalid")
-                    XCTAssertEqual(third, DriverTrafficSplit(grok: grok, claude: claude, codex: codex, agy: agy))
+        for grok in stride(from: 0, through: 100, by: 10) {
+            for agy in stride(from: 0, through: 100 - grok, by: 10) {
+                for agy3p in stride(from: 0, through: 100 - grok - agy, by: 10) {
+                    for claude in stride(from: 0, through: 100 - grok - agy - agy3p, by: 10) {
+                        let codex = 100 - grok - agy - agy3p - claude
+                        let first = DriverTrafficSplit.engineDefault.adjusting(.grok, to: grok)
+                        XCTAssertTrue(first.isValid, "intermediate \(first) is invalid")
+                        let second = first.adjusting(.agy, to: agy)
+                        XCTAssertTrue(second.isValid, "intermediate \(second) is invalid")
+                        let third = second.adjusting(.agy3p, to: agy3p)
+                        XCTAssertTrue(third.isValid, "intermediate \(third) is invalid")
+                        let fourth = third.adjusting(.codex, to: codex)
+                        XCTAssertTrue(fourth.isValid, "intermediate \(fourth) is invalid")
+                        XCTAssertEqual(
+                            fourth,
+                            DriverTrafficSplit(grok: grok, claude: claude, codex: codex, agy: agy, agy3p: agy3p)
+                        )
+                    }
                 }
             }
         }
@@ -235,7 +243,7 @@ final class DriverTrafficSplitTests: XCTestCase {
 
     /// The bar and stepper list render in the engine's bucket-line order.
     func testDriverOrderMatchesTheEngineBucketLine() {
-        XCTAssertEqual(DriverSlug.allCases, [.codex, .claude, .grok, .agy])
+        XCTAssertEqual(DriverSlug.allCases, [.codex, .claude, .grok, .agy, .agy3p])
     }
 
     func testAntigravityOnlyReceivesTrafficWhenExplicitlyRaised() {
@@ -250,9 +258,41 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertEqual(start.adjusting(.grok, to: 100), DriverTrafficSplit(grok: 100, claude: 0, codex: 0, agy: 0))
     }
 
-    func testValidationIncludesFourthShareAndRejectsOutOfRangeShares() {
+    func testAgy3pOnlyReceivesTrafficWhenExplicitlyRaised() {
+        for driver in DriverSlug.allCases where driver != .agy3p {
+            for target in 0...100 {
+                XCTAssertEqual(DriverTrafficSplit.engineDefault.adjusting(driver, to: target).agy3p, 0)
+            }
+        }
+        let start = DriverTrafficSplit(grok: 20, claude: 30, codex: 40, agy: 0, agy3p: 10)
+        XCTAssertEqual(
+            start.adjusting(.agy3p, to: 90),
+            DriverTrafficSplit(grok: 10, claude: 0, codex: 0, agy: 0, agy3p: 90)
+        )
+        XCTAssertEqual(
+            start.adjusting(.agy3p, to: 0),
+            DriverTrafficSplit(grok: 20, claude: 40, codex: 40, agy: 0, agy3p: 0)
+        )
+    }
+
+    func testValidationIncludesFifthShareAndRejectsOutOfRangeShares() {
         XCTAssertTrue(DriverTrafficSplit(grok: 0, claude: 0, codex: 0, agy: 100).isValid)
+        XCTAssertTrue(DriverTrafficSplit(grok: 0, claude: 0, codex: 0, agy: 0, agy3p: 100).isValid)
         XCTAssertFalse(DriverTrafficSplit(grok: 0, claude: 100, codex: 0, agy: 1).isValid)
         XCTAssertFalse(DriverTrafficSplit(grok: 0, claude: 101, codex: 0, agy: -1).isValid)
+        XCTAssertFalse(DriverTrafficSplit(grok: 0, claude: 100, codex: 0, agy: 0, agy3p: 1).isValid)
+    }
+
+    func testDecodeDefaultsMissingAgy3pAndAcceptsFiveSharePayloads() {
+        XCTAssertEqual(
+            DriverTrafficSplit.decode(["grok": 10, "claude": 20, "codex": 30, "agy": 40]),
+            DriverTrafficSplit(grok: 10, claude: 20, codex: 30, agy: 40, agy3p: 0)
+        )
+        XCTAssertEqual(
+            DriverTrafficSplit.decode(["grok": 10, "claude": 20, "codex": 30, "agy": 35, "agy-3p": 5]),
+            DriverTrafficSplit(grok: 10, claude: 20, codex: 30, agy: 35, agy3p: 5)
+        )
+        XCTAssertNil(DriverTrafficSplit.decode(["grok": 10, "claude": 20, "codex": 30]))
+        XCTAssertNil(DriverTrafficSplit.decode(["grok": 10, "claude": 20, "codex": 30, "agy": 40, "agy-3p": "nope"]))
     }
 }

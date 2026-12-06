@@ -41,12 +41,11 @@ fn third_party_descriptor_is_inert_and_shares_the_harness() {
         AgyDriver::default().capabilities().provided
     );
     let registry = crate::DriverRegistry::default();
-    assert!(registry.get(DRIVER_SLUG_AGY_3P).is_none());
-    assert!(registry.get_for_guard(DRIVER_SLUG_AGY_3P).is_none());
-    assert!(
-        boss_protocol::DriverTrafficSplit::default()
-            .share_for(DRIVER_SLUG_AGY_3P)
-            .is_none()
+    assert!(registry.get(DRIVER_SLUG_AGY_3P).is_some());
+    assert_eq!(
+        boss_protocol::DriverTrafficSplit::default().share_for(DRIVER_SLUG_AGY_3P),
+        Some(0),
+        "agy-3p ships at 0% allocated traffic",
     );
 }
 

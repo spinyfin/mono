@@ -1,10 +1,10 @@
-//! Four-way driver traffic allocation (experiment, configured through Settings).
+//! Five-way driver traffic allocation (experiment, configured through Settings).
 //!
-//! One persisted [`DriverTrafficSplit`] — four shares summing to exactly
+//! One persisted [`DriverTrafficSplit`] — five shares summing to exactly
 //! 100 — decides how work that dispatches on its own row's driver is divided
-//! between the `grok`, `claude`, `codex`, and `agy` drivers. This generalises the
+//! between the `grok`, `claude`, `codex`, `agy`, and `agy-3p` drivers. This generalises the
 //! earlier single Codex percentage; see [`boss_protocol::DriverTrafficSplit`]
-//! for why the split is modelled as four explicit integers with a hard sum
+//! for why the split is modelled as explicit integers with a hard sum
 //! constraint rather than an implied remainder or normalised weights.
 //!
 //! **Which work that is, is mostly not decided here.** Allocation asks
@@ -12,7 +12,7 @@
 //! dispatch capability gate, `CapabilityResolver::check_dispatch`, resolving
 //! the row's `TaskKind` **and** the execution's own `ExecutionKind` (see
 //! [`eligible_drivers_for`]) against each driver's declared `CapabilitySet` —
-//! which of the four drivers may run a work item of that kind, then keeps
+//! which of the five drivers may run a work item of that kind, then keeps
 //! only drivers whose `launch_implemented()` bit is set, then renormalises
 //! over that subset ([`DriverTrafficSplit::driver_for_bucket_among`]).
 //! Eligibility is the capability gate ∩ `launch_implemented()`. A share of
@@ -29,7 +29,7 @@
 //! *which driver*. The one policy exception is the dedicated
 //! design/investigation tier: original designs and `reasoning = investigation`
 //! rows are allocated only among drivers that declare a dedicated
-//! design/investigation model (`claude`, `codex`, and `agy`, excluding `grok`).
+//! design/investigation model (`claude`, `codex`, and `agy`; `grok` and `agy-3p` do not).
 //! A `DesignPostmortem` is excluded by its distinct kind and remains ordinary
 //! traffic-split work.
 //!
@@ -104,7 +104,7 @@ pub(super) mod traffic_split_migration;
 /// revalidated before dispatch and launch. Already-running workers retain
 /// their recorded routing for hook decoding.
 ///
-/// Deliberately ONE row holding the whole split rather than four rows: an
+/// Deliberately ONE row holding the whole split rather than one row per driver: an
 /// operator edit is a single atomic write, so a concurrent dispatch can
 /// never read a half-applied edit that transits through an invalid split.
 const METADATA_KEY_DRIVER_TRAFFIC_SPLIT: &str = "driver_traffic_split";

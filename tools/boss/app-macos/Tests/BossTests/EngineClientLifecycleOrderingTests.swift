@@ -36,7 +36,7 @@ final class EngineClientLifecycleOrderingTests: XCTestCase {
         let payload = try XCTUnwrap(envelope["payload"] as? [String: Any])
         XCTAssertEqual(payload["type"] as? String, "set_driver_traffic_split")
         let sent = try XCTUnwrap(payload["split"] as? [String: Any])
-        for (driver, share) in ["grok": 10, "claude": 20, "codex": 30, "agy": 40] {
+        for (driver, share) in ["grok": 10, "claude": 20, "codex": 30, "agy": 40, "agy-3p": 0] {
             XCTAssertEqual(sent[driver] as? Int, share)
         }
         XCTAssertNil(sent["launch_enabled"])

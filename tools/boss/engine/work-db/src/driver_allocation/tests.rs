@@ -1,4 +1,4 @@
-//! Tests for four-way driver traffic allocation.
+//! Tests for five-way driver traffic allocation.
 //!
 //! The end-to-end cases deliberately go through `create_ready_chore_execution`
 //! (which funnels into `insert_execution`) rather than calling
@@ -9,8 +9,8 @@
 use super::*;
 use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
 use boss_protocol::{
-    CreateExecutionInput, DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, ExecutionStatus,
-    WorkItemPatch,
+    CreateExecutionInput, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
+    ExecutionStatus, WorkItemPatch,
 };
 
 /// Rewrite a work item's `kind` in place.
@@ -66,6 +66,7 @@ fn split_defaults_to_all_claude_and_persists_across_get() {
     assert_eq!(default, DriverTrafficSplit::new(0, 100, 0, 0));
     assert_eq!(default.grok, 0, "grok must ship at 0");
     assert_eq!(default.agy, 0, "agy must ship at 0");
+    assert_eq!(default.agy_3p, 0, "agy-3p must ship at 0");
     assert_eq!(
         boss_engine_effort::ENGINE_DEFAULT_DRIVER,
         DRIVER_SLUG_CLAUDE,
@@ -157,13 +158,16 @@ fn eligibility_requires_the_capability_gate_and_launch_implemented() {
 
 #[test]
 fn unpinned_model_overrides_exclude_hosted_alternatives() {
-    use boss_engine_driver::{AgyDriver, DriverRegistry, agy::AgyQuotaGroup};
-    let registry =
-        DriverRegistry::default().with_driver("agy-3p", std::sync::Arc::new(AgyDriver::new(AgyQuotaGroup::ThirdParty)));
+    let registry = boss_engine_driver::DriverRegistry::default();
     let eligible = |model| {
         eligible_drivers_for_in(
             &registry,
-            &["agy-3p", "claude", "codex", "agy"],
+            &[
+                DRIVER_SLUG_AGY_3P,
+                DRIVER_SLUG_CLAUDE,
+                DRIVER_SLUG_CODEX,
+                DRIVER_SLUG_AGY,
+            ],
             &TaskKind::Chore,
             &ExecutionKind::ChoreImplementation,
             model,
@@ -337,11 +341,9 @@ fn pr_review_executions_record_the_pool_driver_over_a_row_pin() {
 /// Conflict resolution and CI remediation ARE still allocated (unlike a
 /// review, they are not pool-pinned) but the capability gate restricts them
 /// to `claude`: `KindRequirements::for_kind` marks `CommandOutcomeObservation`
-/// required-strict for these two execution kinds, and neither codex nor grok
-/// declares it (mirrors the still-unmet "review and conflict resolution"
-/// Phase 3 in the Codex/Grok driver design docs). Even a split that routes
-/// everything else almost entirely away from claude must still land these on
-/// claude, never codex or grok.
+/// required-strict for these two execution kinds, and neither codex, grok,
+/// agy, nor agy-3p declares it. Even a split that routes everything else
+/// almost entirely away from claude must still land these on claude.
 #[test]
 fn conflict_resolution_and_ci_remediation_stay_on_claude_regardless_of_the_split() {
     let (_dir, db) = open_db();
@@ -371,6 +373,69 @@ fn conflict_resolution_and_ci_remediation_stay_on_claude_regardless_of_the_split
             decision.driver.as_deref(),
             Some(DRIVER_SLUG_CLAUDE),
             "{kind} must be capability-gated to claude even though claude is the minority share",
+        );
+    }
+}
+
+/// A funded `agy-3p` share cannot take conflict resolution or CI remediation:
+/// the harness lacks CommandOutcomeObservation, so those kinds stay Claude-only.
+#[test]
+fn conflict_resolution_and_ci_remediation_stay_on_claude_when_agy_3p_is_funded() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(DriverTrafficSplit::with_agy_3p(0, 30, 0, 0, 70))
+        .unwrap();
+    let product = create_test_product(&db);
+    for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
+        let chore = create_test_chore(&db, &product.id, format!("{kind} agy-3p share"));
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(kind.clone())
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+        assert_eq!(decision.reason, REASON_ALLOCATION);
+        assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+    }
+}
+
+/// A live `tasks.driver = agy-3p` pin must yield for ConflictResolution /
+/// CiRemediation rather than record an explicit decision the spawn path
+/// would then hard-fail on.
+#[test]
+fn conflict_resolution_and_ci_remediation_yield_an_agy_3p_task_pin_to_claude() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(DriverTrafficSplit::with_agy_3p(0, 20, 0, 0, 80))
+        .unwrap();
+    let product = create_test_product(&db);
+    for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
+        let chore = create_test_chore(&db, &product.id, format!("{kind} agy-3p pinned"));
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                driver: Some(DRIVER_SLUG_AGY_3P.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(kind.clone())
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+        assert_eq!(decision.reason, REASON_ALLOCATION);
+        assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+        assert_eq!(
+            db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
+            Some(DRIVER_SLUG_CLAUDE),
         );
     }
 }
@@ -828,6 +893,8 @@ fn conflict_resolution_and_ci_remediation_fail_loudly_when_claude_is_at_zero_eve
     for split in [
         DriverTrafficSplit::new(0, 0, 90, 10),
         DriverTrafficSplit::new(0, 0, 100, 0),
+        DriverTrafficSplit::with_agy_3p(0, 0, 0, 0, 100),
+        DriverTrafficSplit::with_agy_3p(0, 0, 50, 0, 50),
     ] {
         let (_dir, db) = open_db();
         db.set_driver_traffic_split(split).unwrap();
@@ -915,6 +982,33 @@ fn agy_at_zero_is_unreachable_unless_pinned() {
     assert_eq!(pinned.driver.as_deref(), Some("agy"));
 }
 
+/// agy-3p at 0% is unreachable through allocation; pinning it still works.
+#[test]
+fn agy_3p_at_zero_is_unreachable_unless_pinned() {
+    assert!(
+        boss_engine_driver::DriverRegistry::default()
+            .get(DRIVER_SLUG_AGY_3P)
+            .is_some(),
+        "agy-3p must be registered so a pin can reach it at 0%",
+    );
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(DriverTrafficSplit::new(0, 50, 50, 0))
+        .unwrap();
+    let product = create_test_product(&db);
+    let chore = crate::test_support::create_test_chore_manual(&db, &product.id, "agy-3p at zero");
+    let decision =
+        decide_execution_driver(&db.connect().unwrap(), &chore.id, ExecutionKind::ChoreImplementation).unwrap();
+    assert_ne!(decision.driver.as_deref(), Some(DRIVER_SLUG_AGY_3P));
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver='agy-3p' WHERE id=?1", [&chore.id])
+        .unwrap();
+    let pinned =
+        decide_execution_driver(&db.connect().unwrap(), &chore.id, ExecutionKind::ChoreImplementation).unwrap();
+    assert_eq!(pinned.reason, REASON_EXPLICIT);
+    assert_eq!(pinned.driver.as_deref(), Some(DRIVER_SLUG_AGY_3P));
+}
+
 /// Restricting to a subset keeps allocation inside that subset for every
 /// bucket, and keeps it deterministic — the same row, split and eligible
 /// set always give the same answer.
@@ -942,9 +1036,11 @@ fn allocation_stays_inside_a_restricted_eligible_set() {
 fn a_driver_at_zero_receives_no_rows_end_to_end() {
     for (split, zeroed) in [
         (DriverTrafficSplit::new(20, 50, 30, 0), DRIVER_SLUG_AGY),
+        (DriverTrafficSplit::new(20, 50, 30, 0), DRIVER_SLUG_AGY_3P),
         (DriverTrafficSplit::new(0, 50, 50, 0), DRIVER_SLUG_GROK),
         (DriverTrafficSplit::new(50, 0, 50, 0), DRIVER_SLUG_CLAUDE),
         (DriverTrafficSplit::new(50, 50, 0, 0), DRIVER_SLUG_CODEX),
+        (DriverTrafficSplit::with_agy_3p(20, 30, 30, 20, 0), DRIVER_SLUG_AGY_3P),
     ] {
         let (_dir, db) = open_db();
         db.set_driver_traffic_split(split).unwrap();
@@ -959,7 +1055,7 @@ fn a_driver_at_zero_receives_no_rows_end_to_end() {
     }
 }
 
-/// Three of four at zero: every eligible row goes to the funded registered driver.
+/// Four of five at zero: every eligible row goes to the funded registered driver.
 #[test]
 fn sole_funded_driver_receives_every_allocated_row() {
     for (split, expected) in [
@@ -967,6 +1063,7 @@ fn sole_funded_driver_receives_every_allocated_row() {
         (DriverTrafficSplit::new(0, 100, 0, 0), DRIVER_SLUG_CLAUDE),
         (DriverTrafficSplit::new(0, 0, 100, 0), DRIVER_SLUG_CODEX),
         (DriverTrafficSplit::new(0, 0, 0, 100), DRIVER_SLUG_AGY),
+        (DriverTrafficSplit::with_agy_3p(0, 0, 0, 0, 100), DRIVER_SLUG_AGY_3P),
     ] {
         let (_dir, db) = open_db();
         let product = create_test_product(&db);

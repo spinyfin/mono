@@ -221,7 +221,7 @@ fn every_agy_harness_driver_in_registry_resolves_harness_behaviours() {
     );
     assert_eq!(
         with_second_slug.slugs_for_harness(HARNESS_AGY),
-        vec!["agy", "agy-harness-alias"],
+        vec!["agy", "agy-3p", "agy-harness-alias"],
     );
     assert_every_agy_harness_driver_resolves_harness_behaviours(&with_second_slug);
 }

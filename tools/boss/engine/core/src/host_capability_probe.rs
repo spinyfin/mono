@@ -393,6 +393,7 @@ mod tests {
         let pairs = registered_driver_binaries();
         let slugs: Vec<&str> = pairs.iter().map(|(s, _)| *s).collect();
         assert!(slugs.contains(&"agy"));
+        assert!(slugs.contains(&"agy-3p"));
         assert!(slugs.contains(&"claude"));
         assert!(slugs.contains(&"codex"));
         assert!(slugs.contains(&"grok"));

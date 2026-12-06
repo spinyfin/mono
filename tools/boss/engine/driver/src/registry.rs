@@ -55,6 +55,10 @@ impl Default for DriverRegistry {
         drivers.insert("codex", Arc::new(CodexDriver::default()));
         drivers.insert("grok", Arc::new(GrokDriver::default()));
         drivers.insert("agy", Arc::new(AgyDriver::default()));
+        drivers.insert(
+            "agy-3p",
+            Arc::new(AgyDriver::new(crate::agy::AgyQuotaGroup::ThirdParty)),
+        );
         let mut guard_only_drivers: HashMap<&'static str, Arc<dyn AgentDriver>> = HashMap::new();
         // Kiro stays at 0% dispatch traffic until driver registration lands;
         // remove this guard-only entry when `"kiro"` is inserted into `drivers`.
@@ -348,10 +352,7 @@ mod tests {
 
     #[test]
     fn hosted_models_do_not_claim_native_ownership() {
-        let registry = default_registry().with_driver(
-            "agy-3p",
-            Arc::new(crate::AgyDriver::new(crate::agy::AgyQuotaGroup::ThirdParty)),
-        );
+        let registry = default_registry();
         let hosted = registry.require("agy-3p").unwrap();
         for model in ["opus", "sonnet", "claude-opus-5-5-high", "claude-sonnet-5-5-low"] {
             assert!(hosted.descriptor().model_menu.accepts_model(model));
@@ -370,7 +371,7 @@ mod tests {
     fn ingress_kind_agrees_with_wiring_for_every_builtin_driver() {
         let reg = DriverRegistry::default();
         let tmp = std::env::temp_dir();
-        for slug in ["claude", "codex", "grok", "agy"] {
+        for slug in ["claude", "codex", "grok", "agy", "agy-3p"] {
             let driver = reg.require(slug).unwrap();
             let config = crate::ProgressObservationConfig {
                 events_socket_path: tmp.join("events.sock"),
@@ -760,7 +761,7 @@ mod tests {
         use boss_protocol::{ExecutionKind, TaskKind};
 
         let reg = default_registry();
-        let candidates = ["codex", "claude", "grok", "agy"];
+        let candidates = ["codex", "claude", "grok", "agy", "agy-3p"];
         for execution_kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
             // The underlying task row can be any ordinary implementation
             // kind — the point is that the escalation comes from the
@@ -773,15 +774,15 @@ mod tests {
             );
         }
         // The same task kind with no execution context (or an execution kind
-        // that carries no escalation) is unaffected — codex/grok/agy still
+        // that carries no escalation) is unaffected — codex/grok/agy/agy-3p still
         // clear an ordinary chore.
         assert_eq!(
             reg.eligible_drivers_for_kind(&TaskKind::Chore, None, &candidates),
-            vec!["codex", "claude", "grok", "agy"],
+            vec!["codex", "claude", "grok", "agy", "agy-3p"],
         );
         assert_eq!(
             reg.eligible_drivers_for_kind(&TaskKind::Chore, Some(&ExecutionKind::ChoreImplementation), &candidates),
-            vec!["codex", "claude", "grok", "agy"],
+            vec!["codex", "claude", "grok", "agy", "agy-3p"],
         );
     }
 
@@ -790,7 +791,7 @@ mod tests {
         let reg = default_registry();
         let mut slugs: Vec<&str> = reg.slugs().collect();
         slugs.sort_unstable();
-        assert_eq!(slugs, vec!["agy", "claude", "codex", "grok"]);
+        assert_eq!(slugs, vec!["agy", "agy-3p", "claude", "codex", "grok"]);
         for slug in reg.slugs() {
             assert!(reg.require(slug).is_ok(), "enumerated slug must resolve: {slug}");
         }
@@ -830,6 +831,15 @@ mod tests {
         let reg = default_registry();
         assert!(reg.resolver("agy").is_some());
         assert!(reg.require("agy").is_ok());
+    }
+
+    #[test]
+    fn resolver_for_agy_3p_succeeds() {
+        let reg = default_registry();
+        assert!(reg.resolver("agy-3p").is_some());
+        assert!(reg.require("agy-3p").is_ok());
+        assert_eq!(reg.require("agy-3p").unwrap().descriptor().harness, crate::HARNESS_AGY);
+        assert_eq!(reg.require("agy-3p").unwrap().descriptor().name, "agy-3p");
     }
 
     /// Acceptance for the call-site cutover: a second registered driver
@@ -925,6 +935,7 @@ mod tests {
             ("codex", crate::HARNESS_CODEX),
             ("grok", crate::HARNESS_GROK),
             ("agy", crate::HARNESS_AGY),
+            ("agy-3p", crate::HARNESS_AGY),
         ] {
             let driver = reg.require(slug).unwrap_or_else(|e| panic!("{slug}: {e}"));
             let descriptor = driver.descriptor();
@@ -936,7 +947,7 @@ mod tests {
                 "{slug}"
             );
         }
-        assert_eq!(reg.slugs_for_harness(crate::HARNESS_AGY), vec!["agy"]);
+        assert_eq!(reg.slugs_for_harness(crate::HARNESS_AGY), vec!["agy", "agy-3p"]);
     }
 
     #[test]
@@ -946,7 +957,7 @@ mod tests {
             Arc::new(crate::test_support::AgyHarnessAliasDriver::new("agy-harness-alias")),
         );
         let agy_slugs = reg.slugs_for_harness(crate::HARNESS_AGY);
-        assert_eq!(agy_slugs, vec!["agy", "agy-harness-alias"]);
+        assert_eq!(agy_slugs, vec!["agy", "agy-3p", "agy-harness-alias"]);
         let tmp = tempfile::tempdir().unwrap();
         let homes = tmp.path().join("boss-agy-homes");
         let _env = crate::agy::test_environment::env_for_provision(&homes);

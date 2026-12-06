@@ -821,14 +821,14 @@ async fn compose_terse_kind(
     .unwrap()
 }
 
-/// Every registered driver (`claude`, `codex`, `grok`, `agy`) keeps today's
-/// prompt byte-for-byte in control, stopped, and unrecorded launches. A treated
-/// launch on a driver with an instruction channel (`claude`, `codex`, `grok`)
-/// also keeps the prompt body unchanged, because the directive rides the launch
-/// line (see `launch_options_tests` in `pane_spawn`); only `agy`, which has no
-/// such channel, gets it at the top of the prompt. Each treated run records
-/// which channel carried the rule, and runs recorded under the retired
-/// prompt-placement key treat nothing.
+/// Every registered driver (`claude`, `codex`, `grok`, `agy`, `agy-3p`) keeps
+/// today's prompt byte-for-byte in control, stopped, and unrecorded launches. A
+/// treated launch on a driver with an instruction channel (`claude`, `codex`,
+/// `grok`) also keeps the prompt body unchanged, because the directive rides the
+/// launch line (see `launch_options_tests` in `pane_spawn`); drivers on the
+/// Antigravity harness (`agy`, `agy-3p`), which have no such channel, get it at
+/// the top of the prompt. Each treated run records which channel carried the
+/// rule, and runs recorded under the retired prompt-placement key treat nothing.
 #[tokio::test]
 async fn terse_worker_output_instructions_reach_every_registered_driver_through_its_channel() {
     use crate::effort::{WORKER_OUTPUT_CHANNEL_INSTRUCTIONS, WORKER_OUTPUT_CHANNEL_PROMPT};
@@ -838,7 +838,7 @@ async fn terse_worker_output_instructions_reach_every_registered_driver_through_
     let registry = crate::driver::DriverRegistry::default();
     let mut slugs: Vec<&'static str> = registry.slugs().collect();
     slugs.sort_unstable();
-    assert_eq!(slugs, ["agy", "claude", "codex", "grok"]);
+    assert_eq!(slugs, ["agy", "agy-3p", "claude", "codex", "grok"]);
 
     for slug in slugs {
         let untreated = compose_terse_for_driver(slug, None, workspace.path()).await;
@@ -851,7 +851,7 @@ async fn terse_worker_output_instructions_reach_every_registered_driver_through_
         treated_arms.insert(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
         let treated = compose_terse_for_driver(slug, Some(treated_arms), workspace.path()).await;
         assert_eq!(treated.spawn_config.driver, slug);
-        let has_channel = slug != "agy";
+        let has_channel = crate::runner::prompt::driver_has_worker_instruction_channel_in(&registry, slug);
         assert_eq!(
             treated.prompt_text.matches(TERSE_RULE).count(),
             usize::from(!has_channel),

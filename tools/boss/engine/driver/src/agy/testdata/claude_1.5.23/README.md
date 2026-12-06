@@ -50,4 +50,4 @@ interactive prompt delivery, interrupted/background/child Stop parity, provider
 quota/throttle/overload wording, or quota-consumption independence. No provider
 error was induced by exhausting the account. The broader admission ledger in
 `docs/investigations/agy-claude-model-qualification.md` still governs dispatch
-qualification; `agy-3p` is absent from both registry maps and cannot dispatch.
+qualification. `agy-3p` is a registered traffic share at 0%; allocated work stays off until the share is funded.

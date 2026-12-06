@@ -766,8 +766,8 @@ pub enum FrontendRequest {
         refresh: bool,
     },
 
-    /// Query the current driver traffic split (the four-way `grok` /
-    /// `claude` / `codex` / `agy` allocation of eligible `standard`-reasoning
+    /// Query the current driver traffic split (the five-way `grok` /
+    /// `claude` / `codex` / `agy` / `agy-3p` allocation of eligible
     /// implementation work) without changing it. Replies with
     /// [`FrontendEvent::DriverTrafficSplitResult`].
     GetDriverTrafficSplit,
@@ -2411,7 +2411,7 @@ pub enum FrontendRequest {
         budget: Option<i64>,
     },
 
-    /// Human engine setting, independent of the four-way driver allocation.
+    /// Human engine setting, independent of the five-way driver allocation.
     SetCodexSolPercentage {
         percentage: u8,
     },
@@ -2501,13 +2501,13 @@ pub enum FrontendRequest {
 
     /// Set the driver traffic split: how eligible `standard`-reasoning
     /// implementation work (`task_implementation`, `chore_implementation`,
-    /// `revision_implementation`) is allocated four ways between the
-    /// `grok`, `claude`, `codex`, and `agy` drivers.
+    /// `revision_implementation`) is allocated five ways between the
+    /// `grok`, `claude`, `codex`, `agy`, and `agy-3p` drivers.
     ///
-    /// The four shares must sum to exactly 100. A split that does not is
+    /// The five shares must sum to exactly 100. A split that does not is
     /// **rejected** with [`FrontendEvent::WorkError`] — never clamped,
-    /// redistributed, or normalised into something valid-looking. Any one,
-    /// two, or three shares may be `0`, and a share of `0` sends that driver
+    /// redistributed, or normalised into something valid-looking. Up to four
+    /// shares may be `0`, and a share of `0` sends that driver
     /// literally nothing — 0% is off for allocated work. Explicit per-item
     /// or product pins still route to a driver at 0%.
     ///

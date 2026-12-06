@@ -1424,7 +1424,7 @@ pub enum FrontendEvent {
     /// [`FrontendRequest::GetDriverTrafficSplit`], and published on
     /// `TOPIC_DRIVER_TRAFFIC_SPLIT` to subscribed sessions whenever the
     /// configured split or quota availability changes (a set that changes
-    /// nothing publishes nothing). `split` is the stored configured split; its four shares sum to
+    /// nothing publishes nothing). `split` is the stored configured split; its five shares sum to
     /// exactly 100 and a 0% share is off. Flattened [`DriverEffectiveRouting`]
     /// fields are additive: older payloads omit them.
     #[worker(passthrough)]
