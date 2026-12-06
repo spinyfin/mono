@@ -33,6 +33,16 @@
 #     is not a restart. The rule also fires when `top` gave no memory
 #     footprint for a running fseventsd (fseventsd_monitor_footprint_up is
 #     0), since the footprint alert would otherwise stay silent.
+#   - Watchdog rate-limited: fseventsd_watchdog.py restarts fseventsd when
+#     its footprint exceeds the configured threshold (default 512 MiB), at
+#     most once per rate-limit window (default 30 min). If the threshold is
+#     exceeded again inside that window, the watchdog suppresses the restart
+#     to avoid looping, sets fseventsd_watchdog_rate_limited to 1, and
+#     increments fseventsd_watchdog_rate_limited_total. Firing on either the
+#     active gauge or an increase over the last hour surfaces a fast runaway
+#     immediately (even on the first scrape after exporter start) and keeps
+#     the alert visible after the cooldown expires. `noDataState: OK` avoids
+#     false alerts on hosts where the watchdog is not yet installed.
 apiVersion: 1
 groups:
   - orgId: 1
@@ -233,5 +243,69 @@ groups:
             ~/Library/Logs/fseventsd-monitor/exporter.log on the host.
         labels:
           severity: warning
+          service: mac-ci
+        isPaused: false
+      - uid: mac-fseventsd-watchdog-rate-limited
+        title: Mac fseventsd watchdog rate-limited
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: PBFA97CFB590B2093
+            model:
+              expr: >-
+                max by (instance) (
+                  label_replace(fseventsd_watchdog_rate_limited > bool 0.5, "check", "active", "", "")
+                  or label_replace(increase(fseventsd_watchdog_rate_limited_total[1h]) > bool 0.5, "check", "recent", "", "")
+                )
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.5
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - B
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: threshold
+        dashboardUid: mac-fseventsd
+        panelId: 30
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: "fseventsd watchdog on {{ $labels.instance }} suppressed a restart because the rate limit was hit"
+          description: >-
+            fseventsd on {{ $labels.instance }} exceeded the watchdog footprint
+            threshold again within the rate-limit window after a recent restart,
+            so the watchdog suppressed the restart instead of looping. Check
+            /private/var/log/fseventsd-watchdog.log on the host and the Mac
+            fseventsd dashboard for a fast runaway leak.
+        labels:
+          severity: critical
           service: mac-ci
         isPaused: false

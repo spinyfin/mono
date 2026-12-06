@@ -582,6 +582,247 @@
     },
     {
       "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "description": "Watchdog-initiated restarts and rate-limit suppressions from fseventsd_watchdog.py. Rate-limited hits mean fseventsd crossed the watchdog threshold again inside the cooldown window and the watchdog alerted instead of looping.",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "min": 0,
+          "unit": "short"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 34
+      },
+      "id": 30,
+      "options": {
+        "legend": {
+          "calcs": ["lastNotNull", "max"],
+          "displayMode": "table",
+          "placement": "right"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "increase(fseventsd_watchdog_restarts_total{instance=~\"$instance\"}[1h])",
+          "instant": false,
+          "legendFormat": "{{instance}} restarts (1h)",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "expr": "fseventsd_watchdog_rate_limited{instance=~\"$instance\"}",
+          "instant": false,
+          "legendFormat": "{{instance}} rate-limited",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "expr": "increase(fseventsd_watchdog_rate_limited_total{instance=~\"$instance\"}[1h])",
+          "instant": false,
+          "legendFormat": "{{instance}} rate-limited hits (1h)",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Watchdog restarts and rate-limit suppressions",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "description": "Per-host watchdog state from fseventsd_watchdog.py, served by fseventsd_exporter.py. Empty on hosts where the watchdog is not yet installed.",
+      "fieldConfig": {
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Watchdog restarts"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Last restart"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dateTimeFromNow"
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "options": {
+                      "0": {
+                        "text": "Never"
+                      }
+                    },
+                    "type": "value"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Rate-limited hits"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Restart failures"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Threshold"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 34
+      },
+      "id": 31,
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "desc": true,
+            "displayName": "Watchdog restarts"
+          }
+        ]
+      },
+      "targets": [
+        {
+          "expr": "max by (instance) (fseventsd_watchdog_restarts_total{instance=~\"$instance\"})",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        },
+        {
+          "expr": "max by (instance) (1000 * fseventsd_watchdog_last_restart_timestamp_seconds{instance=~\"$instance\"})",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "B"
+        },
+        {
+          "expr": "max by (instance) (fseventsd_watchdog_rate_limited_total{instance=~\"$instance\"})",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "C"
+        },
+        {
+          "expr": "max by (instance) (fseventsd_watchdog_restart_failures_total{instance=~\"$instance\"})",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "D"
+        },
+        {
+          "expr": "max by (instance) (fseventsd_watchdog_threshold_bytes{instance=~\"$instance\"})",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "E"
+        }
+      ],
+      "title": "Watchdog restarts and last restart, by host",
+      "transformations": [
+        {
+          "id": "merge"
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "Value #A": 1,
+              "Value #B": 2,
+              "Value #C": 3,
+              "Value #D": 4,
+              "Value #E": 5,
+              "instance": 0
+            },
+            "renameByName": {
+              "Value #A": "Watchdog restarts",
+              "Value #B": "Last restart",
+              "Value #C": "Rate-limited hits",
+              "Value #D": "Restart failures",
+              "Value #E": "Threshold",
+              "instance": "Host"
+            }
+          }
+        }
+      ],
+      "type": "table"
+    },
+    {
+      "datasource": {
         "type": "grafana",
         "uid": "-- Grafana --"
       },
@@ -589,7 +830,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 34
+        "y": 42
       },
       "id": 10,
       "title": "File-event volume and where it comes from",
@@ -611,7 +852,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 35
+        "y": 43
       },
       "id": 11,
       "options": {
@@ -653,7 +894,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 35
+        "y": 43
       },
       "id": 12,
       "options": {
@@ -709,7 +950,7 @@
         "h": 10,
         "w": 24,
         "x": 0,
-        "y": 43
+        "y": 51
       },
       "id": 13,
       "options": {
@@ -778,7 +1019,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 53
+        "y": 61
       },
       "id": 14,
       "maxPerRow": 2,
@@ -823,7 +1064,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 80
+        "y": 88
       },
       "id": 15,
       "options": {
@@ -865,7 +1106,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 80
+        "y": 88
       },
       "id": 16,
       "options": {
@@ -900,7 +1141,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 88
+        "y": 96
       },
       "id": 17,
       "title": "fseventsd activity",
@@ -922,7 +1163,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 89
+        "y": 97
       },
       "id": 18,
       "options": {
@@ -964,7 +1205,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 89
+        "y": 97
       },
       "id": 19,
       "options": {
@@ -1006,7 +1247,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 89
+        "y": 97
       },
       "id": 20,
       "options": {
@@ -1048,7 +1289,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 97
+        "y": 105
       },
       "id": 21,
       "title": "What fseventsd logs, and who holds event streams",
@@ -1074,7 +1315,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 98
+        "y": 106
       },
       "id": 28,
       "options": {
@@ -1116,7 +1357,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 98
+        "y": 106
       },
       "id": 29,
       "options": {
@@ -1204,7 +1445,7 @@
         "h": 9,
         "w": 24,
         "x": 0,
-        "y": 106
+        "y": 114
       },
       "id": 22,
       "options": {
@@ -1278,7 +1519,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 115
+        "y": 123
       },
       "id": 23,
       "title": "The exporter itself",
@@ -1300,7 +1541,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 116
+        "y": 124
       },
       "id": 24,
       "options": {
@@ -1342,7 +1583,7 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 116
+        "y": 124
       },
       "id": 25,
       "options": {
@@ -1384,7 +1625,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 116
+        "y": 124
       },
       "id": 26,
       "options": {
@@ -1426,7 +1667,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 116
+        "y": 124
       },
       "id": 27,
       "options": {

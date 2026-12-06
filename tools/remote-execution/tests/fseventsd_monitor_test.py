@@ -45,7 +45,9 @@ def load(relative, name, **modules):
 
 exporter = load("fseventsd/fseventsd_exporter.py", "fseventsd_exporter")
 clients = load("fseventsd/fseventsd_clients.py", "fseventsd_clients")
+watchdog = load("fseventsd/fseventsd_watchdog.py", "fseventsd_watchdog")
 installer = load("fseventsd/install-fseventsd-monitor.py", "install_fseventsd_monitor")
+watchdog_installer = load("fseventsd/install-fseventsd-watchdog.py", "install_fseventsd_watchdog")
 yaml_stub = types.SimpleNamespace(safe_load=None, safe_dump=None)
 scrape = load("nativelink/volume-scrape-config.py", "scrape_config", yaml=yaml_stub)
 # The preview imports the shared Grafana client from its own directory.
@@ -132,7 +134,11 @@ class FakeStream:
 
 def monitor(config=None, sample=lambda: None, now=None):
     clock = (lambda: now[0]) if now else time.time
-    return exporter.Monitor(dict({"clients_file": "/nonexistent/clients.json"}, **(config or {})),
+    defaults = {
+        "clients_file": "/nonexistent/clients.json",
+        "watchdog_file": "/nonexistent/watchdog.json",
+    }
+    return exporter.Monitor(dict(defaults, **(config or {})),
                             stream_class=FakeStream, sample=sample, clock=clock)
 
 
@@ -725,6 +731,284 @@ class ClientsTest(unittest.TestCase):
         self.assertEqual(exporter.DEFAULTS["clients_file"], clients.OUTPUT)
 
 
+class WatchdogTest(unittest.TestCase):
+    MIB = 1 << 20
+
+    def test_footprint_measurement_matches_exporter(self):
+        self.assertEqual(watchdog.parse_top(TOP_OUTPUT)["phys_footprint_bytes"],
+                         exporter.parse_top(TOP_OUTPUT)["phys_footprint_bytes"])
+        self.assertEqual(watchdog.parse_top(TOP_OUTPUT)["compressed_bytes"],
+                         exporter.parse_top(TOP_OUTPUT)["compressed_bytes"])
+        for text in ("0B", "4032K", "27M", "512M", "19G", "1376K+", "N/A", ""):
+            self.assertEqual(watchdog.parse_size(text), exporter.parse_size(text), text)
+        calls = []
+
+        def run(argv):
+            calls.append(argv)
+            return {"pgrep": "103\n", "top": TOP_OUTPUT}[os.path.basename(argv[0])]
+
+        got = watchdog.sample_process(run)
+        self.assertEqual(got, {"pid": 103, "phys_footprint_bytes": 27 * self.MIB,
+                               "compressed_bytes": 22 * self.MIB})
+        self.assertEqual([os.path.basename(argv[0]) for argv in calls], ["pgrep", "top"])
+        self.assertIsNone(watchdog.sample_process(lambda argv: ""))
+
+    def test_under_or_at_threshold_does_not_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = os.path.join(directory, "state.json")
+            kills = []
+            logs = []
+            config = {"threshold_bytes": 512 * self.MIB, "min_restart_interval_seconds": 1800,
+                      "state_file": state_path}
+            for footprint in (37 * self.MIB, 512 * self.MIB):
+                result = watchdog.run_once(
+                    config,
+                    sample=lambda fp=footprint: {"pid": 103, "phys_footprint_bytes": fp},
+                    kill=lambda: kills.append(1) or (0, ""),
+                    clock=lambda: 1796100000.0,
+                    log=logs.append,
+                )
+                self.assertEqual(result["action"], "ok")
+                self.assertEqual(result["state"]["restarts_total"], 0)
+                self.assertEqual(result["state"]["rate_limited"], 0)
+            self.assertEqual(kills, [])
+            self.assertEqual(logs, [])
+            self.assertEqual(os.stat(state_path).st_mode & 0o777, 0o644)
+
+    def test_over_threshold_restarts_verifies_recovery_and_logs_before_after(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = os.path.join(directory, "state.json")
+            samples_seq = iter([
+                {"pid": 103, "phys_footprint_bytes": 600 * self.MIB},
+                # Still exiting on first poll, then absent, then relaunched with new PID.
+                {"pid": 103, "phys_footprint_bytes": 600 * self.MIB},
+                None,
+                {"pid": 4821, "phys_footprint_bytes": 6 * self.MIB},
+            ])
+            kills = []
+            logs = []
+            mono = [0.0]
+
+            def fake_sleep(seconds):
+                mono[0] += seconds
+
+            config = {"threshold_bytes": 512 * self.MIB, "min_restart_interval_seconds": 1800,
+                      "verify_timeout_seconds": 5.0, "verify_poll_seconds": 0.25,
+                      "state_file": state_path}
+            result = watchdog.run_once(
+                config,
+                sample=lambda: next(samples_seq),
+                kill=lambda: kills.append("killall") or (0, ""),
+                clock=lambda: 1796100000.0,
+                mono=lambda: mono[0],
+                sleep=fake_sleep,
+                log=logs.append,
+            )
+            self.assertEqual(result["action"], "restarted")
+            self.assertEqual(kills, ["killall"])
+            state = result["state"]
+            self.assertEqual(state["restarts_total"], 1)
+            self.assertEqual(state["last_restart_timestamp_seconds"], 1796100000.0)
+            self.assertEqual(state["last_restart_before_bytes"], 600 * self.MIB)
+            self.assertEqual(state["last_restart_after_bytes"], 6 * self.MIB)
+            self.assertEqual(state["rate_limited"], 0)
+            self.assertEqual(state["rate_limited_total"], 0)
+            self.assertEqual(len(logs), 1)
+            self.assertIn("pid 103 -> 4821", logs[0])
+            self.assertIn("600.0 MiB", logs[0])
+            self.assertIn("6.0 MiB", logs[0])
+            self.assertIn("512.0 MiB", logs[0])
+
+    def test_repeated_breaches_within_rate_limit_window_alert_without_looping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = os.path.join(directory, "state.json")
+            now = [1796100000.0]
+            kills = []
+            logs = []
+            config = {"threshold_bytes": 512 * self.MIB, "min_restart_interval_seconds": 1800,
+                      "verify_timeout_seconds": 5.0, "verify_poll_seconds": 0.25,
+                      "state_file": state_path}
+
+            # 1. First breach triggers a restart.
+            first_seq = iter([
+                {"pid": 103, "phys_footprint_bytes": 600 * self.MIB},
+                {"pid": 204, "phys_footprint_bytes": 5 * self.MIB},
+            ])
+            first = watchdog.run_once(
+                config, sample=lambda: next(first_seq),
+                kill=lambda: kills.append(now[0]) or (0, ""),
+                clock=lambda: now[0], log=logs.append,
+            )
+            self.assertEqual(first["action"], "restarted")
+            self.assertEqual(len(kills), 1)
+
+            # 2. Breach 3 minutes later is suppressed and raises an alert.
+            now[0] += 180
+            second = watchdog.run_once(
+                config, sample=lambda: {"pid": 204, "phys_footprint_bytes": 550 * self.MIB},
+                kill=lambda: kills.append(now[0]) or (0, ""),
+                clock=lambda: now[0], log=logs.append,
+            )
+            self.assertEqual(second["action"], "rate_limited")
+            self.assertEqual(len(kills), 1)
+            self.assertEqual(second["state"]["restarts_total"], 1)
+            self.assertEqual(second["state"]["rate_limited"], 1)
+            self.assertEqual(second["state"]["rate_limited_total"], 1)
+            self.assertEqual(second["state"]["last_rate_limited_timestamp_seconds"], now[0])
+            self.assertIn("ALERT:", logs[-1])
+            self.assertIn("rate-limited", logs[-1])
+
+            # 3. Another breach 3 minutes after that still does not loop.
+            now[0] += 180
+            third = watchdog.run_once(
+                config, sample=lambda: {"pid": 204, "phys_footprint_bytes": 700 * self.MIB},
+                kill=lambda: kills.append(now[0]) or (0, ""),
+                clock=lambda: now[0], log=logs.append,
+            )
+            self.assertEqual(third["action"], "rate_limited")
+            self.assertEqual(len(kills), 1)
+            self.assertEqual(third["state"]["restarts_total"], 1)
+            self.assertEqual(third["state"]["rate_limited"], 1)
+            self.assertEqual(third["state"]["rate_limited_total"], 2)
+
+            # 4. A healthy check clears the active gauge while keeping the counter.
+            now[0] += 180
+            healthy = watchdog.run_once(
+                config, sample=lambda: {"pid": 204, "phys_footprint_bytes": 30 * self.MIB},
+                kill=lambda: kills.append(now[0]) or (0, ""),
+                clock=lambda: now[0], log=logs.append,
+            )
+            self.assertEqual(healthy["action"], "ok")
+            self.assertEqual(healthy["state"]["rate_limited"], 0)
+            self.assertEqual(healthy["state"]["rate_limited_total"], 2)
+
+            # 5. Once the 30-minute window has elapsed, another breach restarts cleanly.
+            now[0] = 1796100000.0 + 1800
+            again_seq = iter([
+                {"pid": 204, "phys_footprint_bytes": 580 * self.MIB},
+                {"pid": 309, "phys_footprint_bytes": 6 * self.MIB},
+            ])
+            again = watchdog.run_once(
+                config, sample=lambda: next(again_seq),
+                kill=lambda: kills.append(now[0]) or (0, ""),
+                clock=lambda: now[0], log=logs.append,
+            )
+            self.assertEqual(again["action"], "restarted")
+            self.assertEqual(len(kills), 2)
+            self.assertEqual(again["state"]["restarts_total"], 2)
+            self.assertEqual(again["state"]["rate_limited"], 0)
+            self.assertEqual(again["state"]["rate_limited_total"], 2)
+
+    def test_restart_failure_records_error_and_prevents_spin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = os.path.join(directory, "state.json")
+            logs = []
+            mono = [0.0]
+            config = {"threshold_bytes": 512 * self.MIB, "min_restart_interval_seconds": 1800,
+                      "verify_timeout_seconds": 1.0, "verify_poll_seconds": 0.5,
+                      "state_file": state_path}
+            # fseventsd never comes back with a new PID.
+            result = watchdog.run_once(
+                config,
+                sample=lambda: {"pid": 103, "phys_footprint_bytes": 600 * self.MIB},
+                kill=lambda: (0, ""),
+                clock=lambda: 1796100000.0,
+                mono=lambda: mono[0],
+                sleep=lambda s: mono.__setitem__(0, mono[0] + s),
+                log=logs.append,
+            )
+            self.assertEqual(result["action"], "restart_failed")
+            self.assertEqual(result["state"]["restarts_total"], 0)
+            self.assertEqual(result["state"]["restart_failures_total"], 1)
+            self.assertEqual(result["state"]["last_restart_timestamp_seconds"], 1796100000.0)
+            self.assertIn("ERROR:", logs[-1])
+
+            # Non-zero killall exit also records a failure without crashing.
+            state_path2 = os.path.join(directory, "state2.json")
+            config2 = dict(config, state_file=state_path2)
+            result2 = watchdog.run_once(
+                config2,
+                sample=lambda: {"pid": 103, "phys_footprint_bytes": 600 * self.MIB},
+                kill=lambda: (1, "No matching processes"),
+                clock=lambda: 1796100000.0,
+                log=logs.append,
+            )
+            self.assertEqual(result2["action"], "restart_failed")
+            self.assertEqual(result2["state"]["restart_failures_total"], 1)
+            self.assertIn("killall fseventsd failed", logs[-1])
+
+    def test_missing_process_or_footprint_and_dry_run_take_no_destructive_action(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = os.path.join(directory, "state.json")
+            kills = []
+            logs = []
+            config = {"threshold_bytes": 512 * self.MIB, "min_restart_interval_seconds": 1800,
+                      "state_file": state_path}
+            for sample_value in (None, {"pid": 103}):
+                result = watchdog.run_once(
+                    config, sample=lambda v=sample_value: v,
+                    kill=lambda: kills.append(1) or (0, ""),
+                    clock=lambda: 1796100000.0, log=logs.append,
+                )
+                self.assertEqual(result["action"], "unavailable")
+            self.assertEqual(kills, [])
+
+            dry_state = os.path.join(directory, "dry.json")
+            dry = watchdog.run_once(
+                dict(config, state_file=dry_state),
+                sample=lambda: {"pid": 103, "phys_footprint_bytes": 900 * self.MIB},
+                kill=lambda: kills.append(1) or (0, ""),
+                clock=lambda: 1796100000.0, dry_run=True, log=logs.append,
+            )
+            self.assertEqual(dry["action"], "restart")
+            self.assertEqual(kills, [])
+            self.assertFalse(os.path.exists(dry_state))
+            self.assertIn("DRY RUN:", logs[-1])
+
+    def test_watchdog_state_feeds_exporter_and_corrupt_state_is_tolerated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = os.path.join(directory, "state.json")
+            config = {"threshold_bytes": 512 * self.MIB, "min_restart_interval_seconds": 1800,
+                      "state_file": state_path}
+            # Absent state file: exporter omits watchdog metrics cleanly.
+            watched = monitor({"watchdog_file": state_path})
+            self.assertNotIn("fseventsd_watchdog_restarts_total", watched.metrics())
+
+            # After a restart and a rate-limited breach, exporter serves every metric.
+            seq = iter([
+                {"pid": 103, "phys_footprint_bytes": 600 * self.MIB},
+                {"pid": 204, "phys_footprint_bytes": 5 * self.MIB},
+            ])
+            watchdog.run_once(config, sample=lambda: next(seq), kill=lambda: (0, ""),
+                              clock=lambda: 1796100000.0, log=lambda _: None)
+            watchdog.run_once(config, sample=lambda: {"pid": 204, "phys_footprint_bytes": 550 * self.MIB},
+                              kill=lambda: (0, ""), clock=lambda: 1796100180.0, log=lambda _: None)
+            got = samples(watched.metrics())
+            self.assertEqual(got["fseventsd_watchdog_restarts_total"], 1)
+            self.assertEqual(got["fseventsd_watchdog_last_restart_timestamp_seconds"], 1796100000.0)
+            self.assertEqual(got["fseventsd_watchdog_rate_limited"], 1)
+            self.assertEqual(got["fseventsd_watchdog_rate_limited_total"], 1)
+            self.assertEqual(got["fseventsd_watchdog_restart_failures_total"], 0)
+            self.assertEqual(got["fseventsd_watchdog_last_check_timestamp_seconds"], 1796100180.0)
+            self.assertEqual(got["fseventsd_watchdog_threshold_bytes"], 512 * self.MIB)
+
+            # Corrupt JSON is ignored by the exporter and recovered on the next watchdog check.
+            for broken in ("", "[]", '{"restarts_total": "many"}'):
+                Path(state_path).write_text(broken)
+                self.assertNotIn("fseventsd_watchdog_restarts_total", watched.metrics())
+            recovered = watchdog.run_once(
+                config, sample=lambda: {"pid": 204, "phys_footprint_bytes": 30 * self.MIB},
+                kill=lambda: (0, ""), clock=lambda: 1796100360.0, log=lambda _: None)
+            self.assertEqual(recovered["action"], "ok")
+            self.assertEqual(samples(watched.metrics())["fseventsd_watchdog_restarts_total"], 0)
+
+    def test_watchdog_is_root_only_and_matches_exporter_state_path(self):
+        text = (ROOT / "fseventsd/fseventsd_watchdog.py").read_text()
+        self.assertTrue(text.split('"""')[1].startswith("ROOT ONLY"))
+        self.assertIn("os.geteuid() != 0", text)
+        self.assertEqual(exporter.DEFAULTS["watchdog_file"], watchdog.DEFAULT_STATE_FILE)
+
+
 class DeploymentTest(unittest.TestCase):
     def test_the_install_plan_keeps_everything_under_the_home_directory(self):
         home = Path("/Users/ci")
@@ -760,6 +1044,42 @@ class DeploymentTest(unittest.TestCase):
         # The exporter must not call a census stale between two runs.
         self.assertGreater(exporter.DEFAULTS["clients_max_age"], 2 * job["StartInterval"])
 
+    def test_the_watchdog_install_plan_uses_root_owned_system_paths(self):
+        steps = watchdog_installer.plan()
+        self.assertEqual(steps["script_path"], Path("/usr/local/libexec/fseventsd-monitor/fseventsd_watchdog.py"))
+        self.assertEqual(steps["config_path"], Path("/usr/local/libexec/fseventsd-monitor/fseventsd-watchdog.json"))
+        self.assertEqual(steps["plist_path"], Path("/Library/LaunchDaemons/com.brianduff.fseventsd-watchdog.plist"))
+        self.assertEqual(steps["state_file"], Path(watchdog.DEFAULT_STATE_FILE))
+        self.assertEqual(steps["config"], {
+            "threshold_bytes": 512 << 20,
+            "min_restart_interval_seconds": 1800,
+            "state_file": watchdog.DEFAULT_STATE_FILE,
+        })
+        job = steps["job"]
+        self.assertEqual(job["Label"], "com.brianduff.fseventsd-watchdog")
+        self.assertEqual(job["ProgramArguments"], [
+            "/usr/bin/python3",
+            "/usr/local/libexec/fseventsd-monitor/fseventsd_watchdog.py",
+            "/usr/local/libexec/fseventsd-monitor/fseventsd-watchdog.json",
+        ])
+        self.assertTrue(job["RunAtLoad"])
+        self.assertEqual(job["StartInterval"], 180)
+        self.assertEqual(job["StandardErrorPath"], "/private/var/log/fseventsd-watchdog.log")
+        plistlib.loads(plistlib.dumps(job))
+        self.assertLessEqual(set(steps["config"]), set(watchdog.DEFAULTS))
+
+        custom = watchdog_installer.plan(threshold_mb=768, min_restart_interval_minutes=45,
+                                         check_interval_seconds=300)
+        self.assertEqual(custom["config"]["threshold_bytes"], 768 << 20)
+        self.assertEqual(custom["config"]["min_restart_interval_seconds"], 2700)
+        self.assertEqual(custom["job"]["StartInterval"], 300)
+        for bad in ({"threshold_mb": 0}, {"min_restart_interval_minutes": -1}, {"check_interval_seconds": 30}):
+            with self.assertRaises(ValueError):
+                watchdog_installer.plan(**bad)
+        text = (ROOT / "fseventsd/install-fseventsd-watchdog.py").read_text()
+        self.assertTrue(text.split('"""')[1].startswith("ROOT ONLY"))
+        self.assertIn("os.geteuid() != 0", text)
+
     def test_the_scrape_job_follows_the_mac_inventory(self):
         config = {"global": {"scrape_interval": "15s"}, "scrape_configs": [
             {"job_name": "node", "static_configs": [
@@ -792,11 +1112,14 @@ def emitted_metrics():
     """Every metric name the exporter can emit."""
     now = [100.0]
     with tempfile.TemporaryDirectory() as directory:
-        path = os.path.join(directory, "clients.json")
-        Path(path).write_text(json.dumps(
+        clients_path = os.path.join(directory, "clients.json")
+        Path(clients_path).write_text(json.dumps(
             {"timestamp": 100.0, "clients": {"x": {"processes": 1, "ports": 1, "queued": 0}}}))
+        watchdog_path = os.path.join(directory, "watchdog.json")
+        Path(watchdog_path).write_text(json.dumps(watchdog.empty_state(watchdog.DEFAULTS)))
         figures = dict(exporter.parse_ps(PS_OUTPUT), pid=103, **exporter.parse_top(TOP_OUTPUT))
-        watched = monitor({"clients_file": path}, sample=lambda: figures, now=now)
+        watched = monitor({"clients_file": clients_path, "watchdog_file": watchdog_path},
+                          sample=lambda: figures, now=now)
         watched.tick()
         return set(re.findall(r"^# TYPE (\S+)", watched.metrics(), re.M))
 
@@ -822,6 +1145,10 @@ class GrafanaTest(unittest.TestCase):
         # The panel set the monitoring exists for.
         for needed in ("fseventsd_phys_footprint_bytes", "fseventsd_compressed_bytes",
                        "fseventsd_resident_bytes", "changes(fseventsd_start_time_seconds",
+                       "fseventsd_watchdog_restarts_total",
+                       "fseventsd_watchdog_last_restart_timestamp_seconds",
+                       "fseventsd_watchdog_rate_limited",
+                       "fseventsd_watchdog_rate_limited_total",
                        "fseventsd_monitor_events_total", "fseventsd_event_ids_total",
                        "fseventsd_client_ports", "fseventsd_client_queued_messages",
                        "fseventsd_monitor_cpu_seconds_total",
@@ -846,15 +1173,16 @@ class GrafanaTest(unittest.TestCase):
         self.assertNotIn("executionErrorState", self.alerts)
         uids = re.findall(r"^\s+- uid: (\S+)", self.alerts, re.M)
         self.assertEqual(uids, ["mac-fseventsd-footprint-high", "mac-fseventsd-event-table-overflow",
-                                "mac-fseventsd-monitor-missing"])
-        self.assertEqual(re.findall(r"^\s+execErrState:\s*(\S+)", self.alerts, re.M), ["Alerting"] * 3)
+                                "mac-fseventsd-monitor-missing", "mac-fseventsd-watchdog-rate-limited"])
+        self.assertEqual(re.findall(r"^\s+execErrState:\s*(\S+)", self.alerts, re.M), ["Alerting"] * 4)
         # A host with no data is the monitoring rule's business.
         self.assertEqual(re.findall(r"^\s+noDataState:\s*(\S+)", self.alerts, re.M),
-                         ["OK", "OK", "Alerting"])
+                         ["OK", "OK", "Alerting", "OK"])
         # The overflow rule reads the counter the exporter keeps for that one message.
         self.assertIn('fseventsd_log_events_total{event="event_table_too_large"}', self.alerts)
         self.assertIn("event_table_too_large", dict(exporter.LOG_EVENTS))
         self.assertIn(preview.OVERFLOW_SERIES, self.alerts)
+        self.assertIn(preview.WATCHDOG_RATE_LIMITED_SERIES, self.alerts)
         self.assertEqual(set(re.findall(r"dashboardUid: (\S+)", self.alerts)), {"mac-fseventsd"})
         panels = {panel["id"]: panel for panel in self.dashboard["panels"]}
         for panel_id in re.findall(r"panelId: (\d+)", self.alerts):
@@ -868,13 +1196,13 @@ class GrafanaTest(unittest.TestCase):
     def test_the_preview_replaces_every_source_series(self):
         expressions = [" ".join(block.split()) for block in
                        re.findall(r"expr: >-\n((?:\s{16,}.*\n)+)", self.alerts)]
-        self.assertEqual(len(expressions), 3)
+        self.assertEqual(len(expressions), 4)
         rules = {uid: {"data": [{"model": {"expr": expr}}]} for uid, expr in zip(
             ("mac-fseventsd-footprint-high", "mac-fseventsd-event-table-overflow",
-             "mac-fseventsd-monitor-missing"), expressions)}
+             "mac-fseventsd-monitor-missing", "mac-fseventsd-watchdog-rate-limited"), expressions)}
         cases = list(preview.cases(rules))
         self.assertEqual(len(cases), len(preview.FOOTPRINT_CASES) + len(preview.OVERFLOW_CASES)
-                         + len(preview.MONITOR_CASES))
+                         + len(preview.MONITOR_CASES) + len(preview.WATCHDOG_RATE_LIMITED_CASES))
         for _rule, name, expr, _expected in cases:
             # Nothing of the live series is left: the preview cannot read production.
             self.assertNotRegex(expr, r"\bfseventsd_(?!preview_absent)", name)
@@ -887,6 +1215,9 @@ class GrafanaTest(unittest.TestCase):
         self.assertEqual(outcomes["healthy"], 0)
         self.assertEqual(outcomes["scrape failed"], 1)
         self.assertEqual(outcomes["exporter scrapeable and sampling, but top gave no footprint"], 1)
+        self.assertEqual(outcomes["watchdog healthy, no rate-limit hits"], 0)
+        self.assertEqual(outcomes["watchdog currently suppressing a restart"], 1)
+        self.assertEqual(outcomes["watchdog suppressed a restart in the last hour"], 1)
         self.assertEqual(preview.synthetic("fseventsd_up == bool 0", {"fseventsd_up": "vector(0)"}),
                          "vector(0) == bool 0")
 
@@ -914,7 +1245,14 @@ class GrafanaTest(unittest.TestCase):
                 "sudo install -o root -g wheel -m 755",
                 "/usr/local/libexec/fseventsd-monitor/fseventsd_clients.py",
                 "sudo launchctl bootstrap system /Library/LaunchDaemons/com.brianduff.fseventsd-clients.plist",
-                "fseventsd_clients.py --print"):
+                "fseventsd_clients.py --print",
+                # The root-only watchdog: install, dry-run, verify, disable, and open root cause.
+                "install-fseventsd-watchdog.py",
+                "com.brianduff.fseventsd-watchdog",
+                'fseventsd_watchdog.py" --dry-run',
+                "/private/var/db/fseventsd-watchdog/state.json",
+                "sudo launchctl bootout system/com.brianduff.fseventsd-watchdog",
+                "mac-fseventsd-watchdog-rate-limited"):
             self.assertIn(needed, self.readme)
         for name in sorted(path.name for path in (ROOT / "fseventsd").iterdir() if path.is_file()):
             self.assertIn(f"`fseventsd/{name}`", self.readme, name)

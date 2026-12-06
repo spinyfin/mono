@@ -25,7 +25,9 @@ records what is needed to find out why, without root:
 Which processes hold streams right now, and whether one has stopped reading
 its stream, cannot be read without root. A separate root-only collector
 (fseventsd_clients.py) writes that to a file this exporter serves when it is
-present and fresh.
+present and fresh. Similarly, the separate root-only watchdog
+(fseventsd_watchdog.py) writes its restart counter, last-restart timestamp and
+rate-limit state to a root-owned file this exporter serves when present.
 
 The exporter never touches the directories it counts: paths are only ever
 strings from the event stream. It only reads; it never signals fseventsd.
@@ -86,6 +88,7 @@ DEFAULTS = {
     "log_stream": True,
     "clients_file": "/private/var/run/fseventsd-clients.json",
     "clients_max_age": 1800,
+    "watchdog_file": "/private/var/db/fseventsd-watchdog/state.json",
 }
 
 TOP_STATS = "pid,mem,cmprs,threads,ports,faults,pageins,msgsent,msgrecv"
@@ -655,6 +658,25 @@ class Monitor:
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
+    def watchdog(self):
+        """The root-only watchdog's latest state, or None if absent or unreadable."""
+        try:
+            with open(self.config["watchdog_file"]) as source:
+                state = json.load(source)
+            if not isinstance(state, dict):
+                return None
+            return {
+                "timestamp": float(state["timestamp"]),
+                "threshold_bytes": int(state["threshold_bytes"]),
+                "restarts_total": int(state["restarts_total"]),
+                "last_restart_timestamp_seconds": float(state["last_restart_timestamp_seconds"]),
+                "rate_limited_total": int(state.get("rate_limited_total", 0)),
+                "rate_limited": 1 if int(state.get("rate_limited", 0)) else 0,
+                "restart_failures_total": int(state.get("restart_failures_total", 0)),
+            }
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
     def metrics(self):
         with self.lock:
             process, event_id, last_sample = self.process, self.current_event_id, self.last_sample
@@ -737,6 +759,29 @@ class Monitor:
                 suffix = "queued_messages" if key == "queued" else key
                 out.add(f"fseventsd_client_{suffix}", "gauge", help_text,
                         {(("process", name),): row[key] for name, row in ranked[:MAX_CLIENT_NAMES]})
+        wd = self.watchdog()
+        if wd:
+            out.add("fseventsd_watchdog_restarts_total", "counter",
+                    "Times the fseventsd watchdog restarted fseventsd after its footprint exceeded the threshold.",
+                    wd["restarts_total"])
+            out.add("fseventsd_watchdog_last_restart_timestamp_seconds", "gauge",
+                    "Unix time of the last watchdog-initiated fseventsd restart (0 if none).",
+                    round(wd["last_restart_timestamp_seconds"], 3))
+            out.add("fseventsd_watchdog_rate_limited_total", "counter",
+                    "Times the fseventsd watchdog suppressed a restart because the threshold was exceeded again within the rate-limit window.",
+                    wd["rate_limited_total"])
+            out.add("fseventsd_watchdog_rate_limited", "gauge",
+                    "1 if the watchdog's last check saw a threshold breach suppressed by the rate limit; 0 otherwise.",
+                    wd["rate_limited"])
+            out.add("fseventsd_watchdog_restart_failures_total", "counter",
+                    "Times the watchdog tried to restart fseventsd and the restart or recovery verification failed.",
+                    wd["restart_failures_total"])
+            out.add("fseventsd_watchdog_last_check_timestamp_seconds", "gauge",
+                    "Unix time of the last fseventsd watchdog check.",
+                    round(wd["timestamp"], 3))
+            out.add("fseventsd_watchdog_threshold_bytes", "gauge",
+                    "Configured physical footprint threshold in bytes at which the watchdog restarts fseventsd.",
+                    wd["threshold_bytes"])
         return out.text()
 
 
