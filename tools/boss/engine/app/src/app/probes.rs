@@ -535,6 +535,13 @@ pub(super) struct ProbeRecord {
     /// probe, the displacing probe id. Distinguishes engine-initiated
     /// displacement from an unreachable pane in [`ServerStateProbeQueuer::nudge_delivery`].
     pub(super) displaced_by_probe: Option<String>,
+    /// Current delivery deadline (refreshed when reserved after waiting behind
+    /// another in-flight probe, bounded by `max_deadline`).
+    pub(super) deadline: Option<tokio::time::Instant>,
+    /// Hard upper bound on delivery lifetime from acceptance.
+    pub(super) max_deadline: Option<tokio::time::Instant>,
+    /// Active budget duration reported if the deadline expires.
+    pub(super) deadline_budget: Option<Duration>,
 }
 
 /// States of a probe whose text was written into the pane and which only
@@ -1032,7 +1039,10 @@ impl ServerState {
             return Some(TaskUpdateQueued::Cancelled(probe_id));
         }
         let text = edit.notice_text()?;
-        let deadline = tokio::time::Instant::now() + super::probe_deadline::PROBE_DELIVERY_TIMEOUT;
+        let now = tokio::time::Instant::now();
+        let budget = super::probe_deadline::NON_INTERRUPTING_QUEUE_TIMEOUT;
+        let deadline = now + budget;
+        let max_deadline = now + super::probe_deadline::PROBE_MAX_DELIVERY_LIFETIME;
         let probe_id = self.allocate_probe_id();
         // The record must exist before the probe is visible to a dispatcher.
         self.probe_lifecycle
@@ -1044,6 +1054,9 @@ impl ServerState {
                     .run_id(run_id)
                     .urgent(false)
                     .state(ProbeDeliveryState::Queued)
+                    .deadline(deadline)
+                    .max_deadline(max_deadline)
+                    .deadline_budget(budget)
                     .build(),
             );
         pending.entry(run_id.to_owned()).or_default().push_back(PendingProbe {
@@ -1093,7 +1106,14 @@ impl ServerState {
         origin: ProbeOrigin,
         interrupt: bool,
     ) -> String {
-        let deadline = tokio::time::Instant::now() + super::probe_deadline::PROBE_DELIVERY_TIMEOUT;
+        let now = tokio::time::Instant::now();
+        let budget = if interrupt {
+            super::probe_deadline::PROBE_DELIVERY_TIMEOUT
+        } else {
+            super::probe_deadline::NON_INTERRUPTING_QUEUE_TIMEOUT
+        };
+        let deadline = now + budget;
+        let max_deadline = now + super::probe_deadline::PROBE_MAX_DELIVERY_LIFETIME;
         let probe_id = self.allocate_probe_id();
         let probe = PendingProbe {
             probe_id: probe_id.clone(),
@@ -1116,6 +1136,9 @@ impl ServerState {
                     .run_id(run_id.clone())
                     .urgent(urgent)
                     .state(ProbeDeliveryState::Queued)
+                    .deadline(deadline)
+                    .max_deadline(max_deadline)
+                    .deadline_budget(budget)
                     .build(),
             );
         // Tag for worker-signal resolution BEFORE the probe is inserted into
@@ -1318,6 +1341,26 @@ impl ServerState {
     ///
     /// Lock order is `in_flight_probes` → `pending_probes`; no other path
     /// holds both, so there is nothing to deadlock against.
+    /// Start (or refresh) the active delivery budget once `probe` claims the
+    /// delivery slot, bounded by its overall acceptance lifetime. Returns a
+    /// tighter deadline to watch when the active budget expires earlier than
+    /// the watcher scheduled at acceptance (e.g. a non-interrupting probe with
+    /// a longer queue wait budget that is now actively being delivered).
+    fn refresh_reserved_probe_deadline(&self, probe: &mut PendingProbe) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        let mut records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let record = records.get_mut(&probe.probe_id)?;
+        let previous_deadline = record.deadline.unwrap_or(probe.deadline);
+        let max_deadline = record
+            .max_deadline
+            .unwrap_or(now + super::probe_deadline::PROBE_MAX_DELIVERY_LIFETIME);
+        let refreshed = (now + super::probe_deadline::PROBE_DELIVERY_TIMEOUT).min(max_deadline);
+        record.deadline = Some(refreshed);
+        record.deadline_budget = Some(super::probe_deadline::PROBE_DELIVERY_TIMEOUT);
+        probe.deadline = refreshed;
+        (refreshed < previous_deadline).then_some(refreshed)
+    }
+
     pub(super) fn try_reserve_probe_for_delivery(
         &self,
         run_id: &str,
@@ -1330,10 +1373,11 @@ impl ServerState {
         }
         let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
         let queue = pending.get_mut(run_id)?;
-        let probe = queue.pop_front()?;
+        let mut probe = queue.pop_front()?;
         if queue.is_empty() {
             pending.remove(run_id);
         }
+        let tighter_deadline = self.refresh_reserved_probe_deadline(&mut probe);
         in_flight.insert(
             run_id.to_owned(),
             InFlightProbe::builder()
@@ -1342,6 +1386,11 @@ impl ServerState {
                 .offset_bytes(offset_bytes)
                 .build(),
         );
+        drop(pending);
+        drop(in_flight);
+        if let Some(deadline) = tighter_deadline {
+            self.watch_probe_deadline(run_id, &probe.probe_id, deadline);
+        }
         Some(probe)
     }
 
@@ -1391,22 +1440,32 @@ impl ServerState {
     ) -> Option<PendingProbe> {
         let mut in_flight = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
         if let Some(held) = in_flight.get(run_id) {
-            let yields_to_the_holder = self
+            let (yields_to_the_holder, incoming_interrupts) = self
                 .pending_probes
                 .lock()
                 .expect("pending_probes mutex poisoned")
                 .get(run_id)
                 .and_then(|queue| queue.iter().find(|probe| probe.probe_id == probe_id))
-                .is_some_and(|probe| probe.origin.is_engine_originated());
+                .map_or((false, false), |probe| {
+                    (probe.origin.is_engine_originated(), probe.interrupt)
+                });
             if yields_to_the_holder {
                 return None;
             }
             let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
             let record = records.get(&held.probe_id)?;
-            if held.awaiting_turn_start
-                || held.writing_after_interrupt
-                || !awaits_reply_after_submission(record.state)
-                || record.submitted == Some(false)
+            // A requested interrupting probe may proceed past a non-interrupting
+            // `Buffered` holder so buffered notices cannot starve an urgent
+            // interrupt; active writes (`writing_after_interrupt`) and unconfirmed
+            // parked writes (`Injected` / `awaiting_turn_start` non-buffered)
+            // still keep the slot until they settle or expire.
+            let can_displace_buffered =
+                incoming_interrupts && record.state == ProbeDeliveryState::Buffered && !held.writing_after_interrupt;
+            if !can_displace_buffered
+                && (held.awaiting_turn_start
+                    || held.writing_after_interrupt
+                    || !awaits_reply_after_submission(record.state)
+                    || record.submitted == Some(false))
             {
                 return None;
             }
@@ -1425,10 +1484,11 @@ impl ServerState {
         {
             return None;
         }
-        let probe = queue.remove(position)?;
+        let mut probe = queue.remove(position)?;
         if queue.is_empty() {
             pending.remove(run_id);
         }
+        let tighter_deadline = self.refresh_reserved_probe_deadline(&mut probe);
         let previous_reply = in_flight.remove(run_id).map(Box::new);
         in_flight.insert(
             run_id.to_owned(),
@@ -1441,6 +1501,9 @@ impl ServerState {
         );
         drop(pending);
         drop(in_flight);
+        if let Some(deadline) = tighter_deadline {
+            self.watch_probe_deadline(run_id, &probe.probe_id, deadline);
+        }
         Some(probe)
     }
 
@@ -2047,8 +2110,13 @@ impl ServerState {
             if let Some(record) = records.get_mut(&reply.probe_id)
                 && record.state != ProbeDeliveryState::Replied
             {
+                let was_buffered = record.state == ProbeDeliveryState::Buffered;
                 record.state = ProbeDeliveryState::Orphaned;
-                record.detail = Some(format!("reply turn interrupted by probe {probe_id}"));
+                record.detail = Some(if was_buffered {
+                    format!("buffered input displaced by interrupting probe {probe_id}")
+                } else {
+                    format!("reply turn interrupted by probe {probe_id}")
+                });
                 record.displaced_by_probe = Some(probe_id.to_owned());
                 ids.push(reply.probe_id);
             }

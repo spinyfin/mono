@@ -2,6 +2,30 @@
 
 use super::*;
 
+enum InterruptSpawn {
+    Spawned(ProbeDispatchOutcome),
+    Direct(Box<super::probes::PendingProbe>),
+}
+
+fn spawn_reserved_interrupt_if_needed(
+    server_state: &Arc<ServerState>,
+    run_id: &str,
+    slot_id: u8,
+    posture: PaneInputPosture,
+    probe: super::probes::PendingProbe,
+) -> InterruptSpawn {
+    if probe.interrupt && posture != PaneInputPosture::Parked {
+        server_state.mark_in_flight_probe_interrupting(run_id, &probe.probe_id);
+        let server = server_state.clone();
+        let run = run_id.to_owned();
+        boss_task_scope::spawn(super::probe_interrupt::reserved_interrupt_task(
+            server, run, slot_id, probe,
+        ));
+        return InterruptSpawn::Spawned(ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Injected));
+    }
+    InterruptSpawn::Direct(Box::new(probe))
+}
+
 pub(super) async fn write_claimed_probe(
     server_state: &Arc<ServerState>,
     run_id: &str,
@@ -10,15 +34,10 @@ pub(super) async fn write_claimed_probe(
     probe: super::probes::PendingProbe,
     success_message: &'static str,
 ) -> ProbeDispatchOutcome {
-    if probe.interrupt && posture != PaneInputPosture::Parked {
-        server_state.mark_in_flight_probe_interrupting(run_id, &probe.probe_id);
-        let server = server_state.clone();
-        let run = run_id.to_owned();
-        boss_task_scope::spawn(super::probe_interrupt::reserved_interrupt_task(
-            server, run, slot_id, probe,
-        ));
-        return ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Injected);
-    }
+    let probe = match spawn_reserved_interrupt_if_needed(server_state, run_id, slot_id, posture, probe) {
+        InterruptSpawn::Spawned(outcome) => return outcome,
+        InterruptSpawn::Direct(probe) => *probe,
+    };
     let probe_id = probe.probe_id.clone();
     // Out of the queue means out of `Queued` — before the first `.await`, so
     // the lifecycle table can never claim a delivery is still pending for a
@@ -247,15 +266,10 @@ pub(super) async fn inject_claimed_probe(
     probe: super::probes::PendingProbe,
 ) -> ProbeDispatchOutcome {
     let (transcript_path, offset_bytes) = server_state.in_flight_probe_snapshot(run_id, &probe.probe_id);
-    if probe.interrupt && posture != PaneInputPosture::Parked {
-        server_state.mark_in_flight_probe_interrupting(run_id, &probe.probe_id);
-        let server = server_state.clone();
-        let run = run_id.to_owned();
-        boss_task_scope::spawn(super::probe_interrupt::reserved_interrupt_task(
-            server, run, slot_id, probe,
-        ));
-        return ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Injected);
-    }
+    let probe = match spawn_reserved_interrupt_if_needed(server_state, run_id, slot_id, posture, probe) {
+        InterruptSpawn::Spawned(outcome) => return outcome,
+        InterruptSpawn::Direct(probe) => *probe,
+    };
     let marked_text = format!("{} {}", super::probe_interrupt::NUDGE_NOTICE, probe.text);
     let probe_id = probe.probe_id.clone();
     // Lifecycle `Injected` only after the posture guard has passed and the

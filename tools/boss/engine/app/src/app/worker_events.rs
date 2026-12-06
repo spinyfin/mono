@@ -1753,6 +1753,16 @@ pub(super) async fn dispatch_post_hoc_interception_on_post_tool_use(
 /// was queued and could not be delivered", which are different bugs. The
 /// returned [`ProbeDispatchOutcome`] names the branch taken so tests can
 /// assert on it without scraping log output.
+/// Whether the current `(activity, driver)` posture blocks dispatching the next
+/// queued probe. A non-interrupting probe requires a write-permitting posture;
+/// an interrupting probe can still proceed against a `Working` pane by running
+/// the driver's interrupt plan first.
+fn posture_blocks_probe(server_state: &ServerState, run_id: &str, slot_id: u8, posture: PaneInputPosture) -> bool {
+    !posture.permits_write()
+        && !(server_state.next_probe_interrupts(run_id)
+            && server_state.pane_typed_input_activity(slot_id) == Some(boss_protocol::WorkerActivity::Working))
+}
+
 pub(super) async fn dispatch_probe_on_stop(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
@@ -1805,10 +1815,7 @@ pub(super) async fn dispatch_probe_on_stop(
     // bytes to the pane. Captured once so the recorded delivery state below
     // can tell a parked write from a mid-turn buffered one.
     let posture = server_state.pane_input_posture_for_run(run_id, slot_id);
-    if !posture.permits_write()
-        && !(server_state.next_probe_interrupts(run_id)
-            && server_state.pane_typed_input_activity(slot_id) == Some(boss_protocol::WorkerActivity::Working))
-    {
+    if posture_blocks_probe(server_state, run_id, slot_id, posture) {
         tracing::warn!(
             run_id,
             slot_id,
@@ -1948,10 +1955,7 @@ pub(super) async fn dispatch_probe_on_post_tool_use(
     // mid-turn stdin. A refusal defers silently to Stop rather than
     // escalating once per tool call.
     let posture = server_state.pane_input_posture_for_run(run_id, slot_id);
-    if !posture.permits_write()
-        && !(server_state.next_probe_interrupts(run_id)
-            && server_state.pane_typed_input_activity(slot_id) == Some(boss_protocol::WorkerActivity::Working))
-    {
+    if posture_blocks_probe(server_state, run_id, slot_id, posture) {
         tracing::debug!(
             run_id,
             slot_id,
@@ -2087,10 +2091,7 @@ pub(super) async fn dispatch_probe_now(server_state: &Arc<ServerState>, run_id: 
         return ProbeDispatchOutcome::AlreadyInFlight;
     }
     let posture = server_state.pane_input_posture_for_run(run_id, slot_id);
-    if !posture.permits_write()
-        && !(server_state.next_probe_interrupts(run_id)
-            && server_state.pane_typed_input_activity(slot_id) == Some(boss_protocol::WorkerActivity::Working))
-    {
+    if posture_blocks_probe(server_state, run_id, slot_id, posture) {
         tracing::debug!(
             run_id,
             slot_id,

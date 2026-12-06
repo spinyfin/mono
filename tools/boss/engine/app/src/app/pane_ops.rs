@@ -347,7 +347,7 @@ impl ServerState {
                 true,
             );
             let delivery = super::probe_interrupt::deliver_probe_interrupting(self, run_id, &probe_id).await;
-            if delivery.state.is_delivered() && delivery.state != boss_protocol::ProbeDeliveryState::Buffered {
+            if delivery.state.is_delivered() {
                 return Ok((slot_id, Some(probe_id)));
             }
             return Err(SendInputError::NudgeDelivery {

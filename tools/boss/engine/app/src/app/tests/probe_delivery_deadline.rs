@@ -56,8 +56,9 @@ async fn boundary_dispatch_preserves_interrupt_contract_for_pane_drivers() {
         let probe = server.queue_probe_resolving_worker_signal(run.clone(), "re-read the plan".into(), false, true);
         let parker = park_once_interrupted(&server, &runner, 3);
 
-        // Force the tool-boundary path to claim before the RPC's interrupt path.
-        // Previously this wrote straight into agy's input queue without Escape.
+        // Claim through the tool-boundary dispatcher and require it to follow
+        // the probe's interrupt policy (Escape before writing) rather than
+        // writing straight into the composer.
         assert_eq!(
             dispatch_probe_on_post_tool_use(&server, &tool_boundary(&run)).await,
             ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Injected),
@@ -182,7 +183,7 @@ async fn agy_buffered_probe_expires_and_later_interrupting_probe_drains() {
 async fn queued_probe_expires_without_a_worker_boundary() {
     let (server, _dir) = test_server_state();
     let run = register_working_worker_with_driver(&server, 3, Some("agy"));
-    let probe = server.queue_probe(run.clone(), "waiting".into(), false);
+    let probe = server.queue_probe_resolving_worker_signal(run.clone(), "waiting".into(), false, true);
     tokio::time::advance(super::super::probe_deadline::PROBE_DELIVERY_TIMEOUT).await;
     for _ in 0..100 {
         if server.probe_lifecycle_state(&probe) == Some(ProbeDeliveryState::Undeliverable) {
@@ -304,4 +305,415 @@ async fn an_unconfirmed_write_also_expires() {
         Some(ProbeDeliveryState::Undeliverable)
     );
     assert!(!server.has_in_flight_probe(&run));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unverified_post_interrupt_write_stays_non_delivered_and_expires_while_working() {
+    use crate::app::probe_interrupt::settle_unconfirmed_write;
+    use boss_protocol::ProbeInterruptOutcome;
+
+    let (server, _dir) = test_server_state();
+    let run = register_working_worker_with_driver(&server, 3, Some("agy"));
+    let _runner = tmux_hosted(&server, &run, 3);
+    let probe_id = server.queue_probe_resolving_worker_signal(run.clone(), "redirect now".into(), false, true);
+    let probe = server
+        .try_reserve_specific_probe_for_delivery(&run, &probe_id, None, 0)
+        .unwrap();
+    server.mark_in_flight_probe_interrupting(&run, &probe_id);
+    server.begin_post_interrupt_probe_write(&run, &probe_id);
+
+    let delivery = settle_unconfirmed_write(
+        &server,
+        &run,
+        3,
+        &probe,
+        "submitted=true; resumed=unconfirmed (no matching prompt hook or transcript yet)",
+        ProbeInterruptOutcome::Interrupted,
+        1,
+    )
+    .await;
+    server.finish_post_interrupt_probe_write(&run, &probe_id, false);
+
+    assert_eq!(delivery.state, ProbeDeliveryState::Injected);
+    assert!(
+        !delivery.state.is_delivered(),
+        "an unverified post-interrupt write must not report delivered"
+    );
+    let record = server.probe_record(&probe_id).unwrap();
+    assert_eq!(record.submitted, Some(true));
+    assert_eq!(record.resumed, Some(ProbeResumeEvidence::Unconfirmed));
+
+    // Keep the pane Working past the delivery deadline: the parked-delivery
+    // watch extends its own Return timer while busy, so the deadline watcher
+    // must expire this unverified write and release the slot.
+    tokio::time::advance(super::super::probe_deadline::PROBE_DELIVERY_TIMEOUT + Duration::from_secs(1)).await;
+    for _ in 0..100 {
+        if server.probe_lifecycle_state(&probe_id) == Some(ProbeDeliveryState::Undeliverable) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        server.probe_lifecycle_state(&probe_id),
+        Some(ProbeDeliveryState::Undeliverable),
+        "unverified post-interrupt write must expire when no receipt arrives"
+    );
+    assert!(
+        !server.has_in_flight_probe(&run),
+        "expiry must release the delivery slot"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_queued_shortly_after_stuck_delivery_gets_fresh_budget_and_reaches_consumed() {
+    let (server, _dir) = test_server_state();
+    let run = register_working_worker_with_driver(&server, 3, Some("agy"));
+    let runner = tmux_hosted(&server, &run, 3);
+
+    let first = server.queue_probe(run.clone(), "stuck buffered".into(), false);
+    server.try_reserve_probe_for_delivery(&run, None, 0).unwrap();
+    server.mark_in_flight_probe_awaiting_turn_start(&run, &first, "stuck buffered");
+    server.set_probe_lifecycle(&first, ProbeDeliveryState::Buffered);
+
+    // Queue the second probe only 10 seconds after the stuck one.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let later = server.queue_probe_resolving_worker_signal(run.clone(), "follow-up".into(), false, true);
+
+    // Advance past the first probe's 5-minute deadline so it expires and
+    // releases the slot. Even if the worker takes 20 seconds to settle (past
+    // `later`'s original acceptance + 5m mark), `later` has a fresh delivery
+    // budget and reaches Consumed.
+    let parker = {
+        let server = server.clone();
+        let runner = runner.clone();
+        tokio::spawn(async move {
+            loop {
+                if runner.escape_presses() > 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    server.live_worker_states.apply_event(
+                        3,
+                        &WorkerEvent::Stop {
+                            session_id: "test-sess".into(),
+                            stop_hook_active: false,
+                            stop_reason: boss_protocol::StopReason::Completed,
+                        },
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    tokio::time::advance(super::super::probe_deadline::PROBE_DELIVERY_TIMEOUT - Duration::from_secs(9)).await;
+    // Wait past `later`'s original acceptance + 5m mark (10s after `first`
+    // expired) before confirming the prompt, proving `later`'s deadline was
+    // refreshed on reservation.
+    for _ in 0..400 {
+        if runner.return_presses() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(runner.return_presses() > 0, "later probe should have been written");
+    tokio::time::advance(Duration::from_secs(15)).await;
+    confirm_after_return(&server, &runner, &run, &later).await;
+    parker.await.unwrap();
+
+    assert_eq!(
+        server.probe_lifecycle_state(&first),
+        Some(ProbeDeliveryState::Undeliverable)
+    );
+    assert_eq!(server.probe_lifecycle_state(&later), Some(ProbeDeliveryState::Consumed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn requested_interrupting_probe_displaces_buffered_notice_on_agy() {
+    let (server, _dir) = test_server_state();
+    let run = register_working_worker_with_driver(&server, 3, Some("agy"));
+    let runner = tmux_hosted(&server, &run, 3);
+
+    // Queue a non-interrupting task-update notice and dispatch it mid-turn so
+    // it sits Buffered in agy's composer.
+    let edit = crate::app::task_update_notice::TaskEdit {
+        from: crate::app::task_update_notice::TaskSpec {
+            name: "task".into(),
+            description: "old".into(),
+        },
+        to: crate::app::task_update_notice::TaskSpec {
+            name: "task".into(),
+            description: "new".into(),
+        },
+    };
+    let Some(crate::app::probes::TaskUpdateQueued::Queued(notice_id)) =
+        server.queue_task_update_probe(&run, edit, true)
+    else {
+        panic!("expected task-update notice to queue");
+    };
+    assert_eq!(
+        dispatch_probe_on_post_tool_use(&server, &tool_boundary(&run)).await,
+        ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Buffered),
+    );
+    assert_eq!(runner.escape_presses(), 0);
+    assert_eq!(server.in_flight_probe_id(&run), Some(notice_id.clone()));
+
+    // A requested interrupting probe must proceed immediately instead of
+    // waiting up to 5 minutes for the buffered notice to expire.
+    let parker = park_once_interrupted(&server, &runner, 3);
+    let confirmer = {
+        let server = server.clone();
+        let runner = runner.clone();
+        let run = run.clone();
+        tokio::spawn(async move {
+            for _ in 0..4000 {
+                if runner.text_writes().len() >= 2 && runner.return_presses() >= 2 {
+                    dispatch_live_worker_state(
+                        &server,
+                        &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+                            WorkerEvent::UserPromptSubmit {
+                                session_id: "test-sess".into(),
+                                prompt: runner.last_paste(),
+                            },
+                            Some(run.clone()),
+                            None,
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            panic!("interrupting probe write never landed");
+        })
+    };
+
+    let sink = make_session_sink();
+    executions::handle_probe_run(
+        dispatch_for(&server, &sink),
+        FrontendRequest::ProbeRun {
+            run_id: run.clone(),
+            text: "stop and check the failing build".into(),
+            urgent: false,
+            interrupt: true,
+        },
+    )
+    .await;
+    parker.await.unwrap();
+    confirmer.await.unwrap();
+
+    let urgent_probe_id = match sole_response(&sink).await {
+        FrontendEvent::ProbeDelivered {
+            probe_id,
+            state,
+            interrupt,
+            ..
+        } => {
+            assert_eq!(state, ProbeDeliveryState::Consumed);
+            assert_eq!(interrupt, boss_protocol::ProbeInterruptOutcome::Interrupted);
+            probe_id
+        }
+        other => panic!("expected ProbeDelivered, got {other:?}"),
+    };
+    assert_eq!(runner.escape_presses(), 1);
+    let notice_record = server.probe_record(&notice_id).unwrap();
+    assert_eq!(
+        notice_record.state,
+        ProbeDeliveryState::Orphaned,
+        "displaced buffered notice must not be marked delivered without evidence"
+    );
+    assert!(!notice_record.state.is_delivered());
+    assert_eq!(
+        notice_record.displaced_by_probe.as_deref(),
+        Some(urgent_probe_id.as_str())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tight_deadline_skips_escape_and_post_escape_write_gets_its_own_budget() {
+    use boss_protocol::ProbeInterruptOutcome;
+
+    // Part A: insufficient budget before Escape refuses to interrupt and
+    // expires without sending Escape or text.
+    {
+        let (server, _dir) = test_server_state();
+        let run = register_working_worker_with_driver(&server, 3, Some("claude"));
+        let runner = tmux_hosted(&server, &run, 3);
+        let probe_id = server.queue_probe_resolving_worker_signal(run.clone(), "too late".into(), false, true);
+        let mut probe = server
+            .try_reserve_specific_probe_for_delivery(&run, &probe_id, None, 0)
+            .unwrap();
+        probe.deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+
+        let delivery =
+            super::super::probe_interrupt::deliver_reserved_probe_interrupting(&server, &run, 3, probe).await;
+        assert_eq!(delivery.state, ProbeDeliveryState::Undeliverable);
+        assert_eq!(delivery.interrupt, ProbeInterruptOutcome::DeadlineExceeded);
+        assert_eq!(
+            runner.escape_presses(),
+            0,
+            "must not send Escape when budget is too small"
+        );
+        assert!(!runner.wrote_text());
+        assert!(!server.has_in_flight_probe(&run));
+    }
+
+    // Part B: once Escape has interrupted the turn right near the original
+    // deadline, the write phase gets its own bounded budget and delivers.
+    {
+        let (server, _dir) = test_server_state();
+        let run = register_working_worker_with_driver(&server, 3, Some("claude"));
+        let runner = tmux_hosted(&server, &run, 3);
+        let probe_id =
+            server.queue_probe_resolving_worker_signal(run.clone(), "deliver after escape".into(), false, true);
+        let mut probe = server
+            .try_reserve_specific_probe_for_delivery(&run, &probe_id, None, 0)
+            .unwrap();
+        let confirm_window = server.interrupt_plan_for_run(&run).unwrap().confirm_window;
+        probe.deadline = tokio::time::Instant::now() + confirm_window + Duration::from_millis(500);
+
+        let parker = {
+            let server = server.clone();
+            let runner = runner.clone();
+            tokio::spawn(async move {
+                while runner.escape_presses() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                // Let the turn end right near the original deadline.
+                tokio::time::sleep(confirm_window - Duration::from_millis(100)).await;
+                server.live_worker_states.apply_event(
+                    3,
+                    &WorkerEvent::Stop {
+                        session_id: "test-sess".into(),
+                        stop_hook_active: false,
+                        stop_reason: boss_protocol::StopReason::Completed,
+                    },
+                );
+            })
+        };
+        let confirmer = {
+            let server = server.clone();
+            let runner = runner.clone();
+            let run = run.clone();
+            tokio::spawn(async move {
+                while runner.return_presses() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                // Confirm 1s after the write (past the original probe.deadline,
+                // well within POST_INTERRUPT_WRITE_BUDGET).
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                dispatch_live_worker_state(
+                    &server,
+                    &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+                        WorkerEvent::UserPromptSubmit {
+                            session_id: "test-sess".into(),
+                            prompt: runner.last_paste(),
+                        },
+                        Some(run),
+                        None,
+                    ),
+                )
+                .await;
+            })
+        };
+
+        let delivery =
+            super::super::probe_interrupt::deliver_reserved_probe_interrupting(&server, &run, 3, probe).await;
+        parker.await.unwrap();
+        confirmer.await.unwrap();
+        assert_eq!(delivery.interrupt, ProbeInterruptOutcome::Interrupted);
+        assert_eq!(delivery.state, ProbeDeliveryState::Consumed);
+        assert_eq!(runner.escape_presses(), 1);
+        assert_eq!(runner.text_writes().len(), 1);
+    }
+
+    // Part C: a post-Escape write that is genuinely stuck still expires at
+    // POST_INTERRUPT_WRITE_BUDGET and releases the claim.
+    {
+        let (server, _dir) = test_server_state();
+        let run = register_working_worker_with_driver(&server, 3, Some("claude"));
+        tmux_hosted(&server, &run, 3);
+        let pause = Arc::new(super::tmux_stub::ProbePause::default());
+        let runner = Arc::new(
+            RecordingPaneRunner::with_identity("boss-probe-interrupt", "probe-interrupt-test-token")
+                .pause_capture(pause.clone()),
+        );
+        *server.pane_delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
+        let probe_id = server.queue_probe_resolving_worker_signal(run.clone(), "stuck write".into(), false, true);
+        let probe = server
+            .try_reserve_specific_probe_for_delivery(&run, &probe_id, None, 0)
+            .unwrap();
+        let parker = park_once_interrupted(&server, &runner, 3);
+        let delivery_task = {
+            let server = server.clone();
+            let run = run.clone();
+            tokio::spawn(async move {
+                super::super::probe_interrupt::deliver_reserved_probe_interrupting(&server, &run, 3, probe).await
+            })
+        };
+        // First capture is the blocking-dialog guard before Escape: let it pass
+        // so Escape is sent and the worker parks.
+        pause.entered.notified().await;
+        pause.resume.notify_one();
+        parker.await.unwrap();
+        // Next capture is inside the post-Escape write: keep it paused past the
+        // write budget so the bounded write timeout fires and releases the claim.
+        pause.entered.notified().await;
+        tokio::time::advance(super::super::probe_deadline::PROBE_DELIVERY_TIMEOUT + Duration::from_secs(1)).await;
+        let delivery = delivery_task.await.unwrap();
+        assert_eq!(delivery.state, ProbeDeliveryState::Undeliverable);
+        assert!(!server.has_in_flight_probe(&run));
+        pause.resume.notify_one();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_interrupting_probe_survives_long_turn_on_boundary_driver_and_still_bounds_wait() {
+    let (server, _dir) = test_server_state();
+    let run = register_working_worker_with_driver(&server, 3, Some("grok"));
+    let runner = tmux_hosted(&server, &run, 3);
+
+    // A non-interrupting probe on a boundary-only driver (grok) must survive a
+    // turn longer than the 5-minute interrupting budget and deliver at Stop.
+    let probe = server.queue_probe(run.clone(), "wait for next turn boundary".into(), false);
+    tokio::time::advance(super::super::probe_deadline::PROBE_DELIVERY_TIMEOUT + Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        server.probe_lifecycle_state(&probe),
+        Some(ProbeDeliveryState::Queued),
+        "non-interrupting probe must not expire during a 6-minute turn before any delivery opportunity"
+    );
+
+    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        WorkerEvent::Stop {
+            session_id: "test-sess".into(),
+            stop_hook_active: false,
+            stop_reason: boss_protocol::StopReason::Completed,
+        },
+        Some(run.clone()),
+        None,
+    );
+    server.live_worker_states.apply_event(3, &stop.event);
+    assert_eq!(
+        dispatch_probe_on_stop(&server, &stop).await,
+        ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Injected),
+    );
+    confirm_after_return(&server, &runner, &run, &probe).await;
+    assert_eq!(server.probe_lifecycle_state(&probe), Some(ProbeDeliveryState::Consumed));
+
+    // Without any turn boundary, a non-interrupting probe is still bounded and
+    // expires to Undeliverable at NON_INTERRUPTING_QUEUE_TIMEOUT.
+    let (server2, _dir2) = test_server_state();
+    let run2 = register_working_worker_with_driver(&server2, 4, Some("grok"));
+    let bounded = server2.queue_probe(run2.clone(), "never gets a boundary".into(), false);
+    tokio::time::advance(super::super::probe_deadline::NON_INTERRUPTING_QUEUE_TIMEOUT).await;
+    for _ in 0..100 {
+        if server2.probe_lifecycle_state(&bounded) == Some(ProbeDeliveryState::Undeliverable) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        server2.probe_lifecycle_state(&bounded),
+        Some(ProbeDeliveryState::Undeliverable)
+    );
+    assert_eq!(server2.pending_probe_count(&run2), 0);
 }

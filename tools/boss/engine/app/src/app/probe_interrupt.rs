@@ -82,6 +82,12 @@ const PANE_TEXT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// presses Return again, or settles the write Unconfirmed.
 const POST_INTERRUPT_VERIFY_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// Dedicated bounded budget for writing and verifying the prompt once Escape
+/// has already cut the worker's turn short, so a tight acceptance deadline
+/// cannot cancel delivery after interrupting and leave the worker with no
+/// message while still bounding a genuinely stuck write.
+pub(super) const POST_INTERRUPT_WRITE_BUDGET: Duration = Duration::from_secs(30);
+
 /// How long to wait for another dispatcher that already claimed this probe
 /// (or the run's single in-flight slot) to record an outcome, before
 /// reporting whatever state it has so far. Sized just past the mid-turn
@@ -222,44 +228,44 @@ pub(super) async fn deliver_reserved_probe_interrupting(
 ) -> InterruptingDelivery {
     let probe_id = probe.probe_id.clone();
     let deadline = probe.deadline;
-    let mut progress = (ProbeInterruptOutcome::DeadlineExceeded, 0);
-    match tokio::time::timeout_at(
-        deadline,
-        deliver_reserved_probe_inner(server_state, run_id, slot_id, probe, &mut progress),
-    )
-    .await
-    {
-        Ok(delivery) => delivery,
-        Err(_) => InterruptingDelivery {
+    if tokio::time::Instant::now() >= deadline {
+        return InterruptingDelivery {
             state: server_state.expire_probe_after_operation(run_id, &probe_id).await,
-            interrupt: progress.0,
-            attempts: progress.1,
+            interrupt: ProbeInterruptOutcome::DeadlineExceeded,
+            attempts: 0,
             detail: server_state.probe_record(&probe_id).and_then(|record| record.detail),
-        },
+        };
     }
-}
+    server_state.mark_in_flight_probe_interrupting(run_id, &probe_id);
 
-async fn deliver_reserved_probe_inner(
-    server_state: &ServerState,
-    run_id: &str,
-    slot_id: u8,
-    probe: PendingProbe,
-    progress: &mut (ProbeInterruptOutcome, u8),
-) -> InterruptingDelivery {
-    let probe_id = probe.probe_id.as_str();
-    server_state.mark_in_flight_probe_interrupting(run_id, probe_id);
+    let (interrupt, attempts) =
+        match tokio::time::timeout_at(deadline, interrupt_and_confirm(server_state, run_id, slot_id, deadline)).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(failure)) if failure.deadline_exceeded => {
+                return InterruptingDelivery {
+                    state: server_state.expire_probe_after_operation(run_id, &probe_id).await,
+                    interrupt: ProbeInterruptOutcome::DeadlineExceeded,
+                    attempts: failure.attempts,
+                    detail: server_state.probe_record(&probe_id).and_then(|record| record.detail),
+                };
+            }
+            Ok(Err(failure)) => return settle_interrupt_failure(server_state, run_id, probe, failure).await,
+            Err(_) => {
+                return InterruptingDelivery {
+                    state: server_state.expire_probe_after_operation(run_id, &probe_id).await,
+                    interrupt: ProbeInterruptOutcome::DeadlineExceeded,
+                    attempts: 0,
+                    detail: server_state.probe_record(&probe_id).and_then(|record| record.detail),
+                };
+            }
+        };
 
-    let (interrupt, attempts) = match interrupt_and_confirm(server_state, run_id, slot_id).await {
-        Ok(result) => result,
-        Err(failure) => return settle_interrupt_failure(server_state, run_id, probe, failure).await,
-    };
-    *progress = (interrupt, attempts);
     if interrupt == ProbeInterruptOutcome::NotNeeded {
-        server_state.clear_in_flight_probe_interrupt_boundary_pending(run_id, probe_id);
+        server_state.clear_in_flight_probe_interrupt_boundary_pending(run_id, &probe_id);
     }
 
     if interrupt == ProbeInterruptOutcome::Interrupted {
-        for displaced in server_state.settle_interrupted_probe_reply(run_id, probe_id) {
+        for displaced in server_state.settle_interrupted_probe_reply(run_id, &probe_id) {
             server_state
                 .topic_broker
                 .publish(
@@ -273,7 +279,32 @@ async fn deliver_reserved_probe_inner(
                 .await;
         }
     }
-    inject_after_interrupt(server_state, run_id, slot_id, probe, interrupt, attempts).await
+
+    // Once Escape has interrupted the worker's turn, give the write phase its
+    // own bounded budget so a tight acceptance deadline cannot leave the worker
+    // interrupted with no message, while still bounding a stuck write.
+    let write_deadline = if interrupt == ProbeInterruptOutcome::Interrupted {
+        let write_deadline = deadline.max(tokio::time::Instant::now() + POST_INTERRUPT_WRITE_BUDGET);
+        server_state.extend_probe_deadline(&probe_id, write_deadline);
+        write_deadline
+    } else {
+        deadline
+    };
+
+    match tokio::time::timeout_at(
+        write_deadline,
+        inject_after_interrupt(server_state, run_id, slot_id, probe, interrupt, attempts),
+    )
+    .await
+    {
+        Ok(delivery) => delivery,
+        Err(_) => InterruptingDelivery {
+            state: server_state.expire_probe_after_operation(run_id, &probe_id).await,
+            interrupt,
+            attempts,
+            detail: server_state.probe_record(&probe_id).and_then(|record| record.detail),
+        },
+    }
 }
 
 /// How the interrupt phase failed, before any text was written.
@@ -288,6 +319,10 @@ struct InterruptFailure {
     /// abandoned run is nobody's fault and a wedged interrupt is a capability
     /// gap worth an operator's attention.
     worker_gone: bool,
+    /// True when the remaining delivery budget was too small to start another
+    /// interrupt attempt safely, so the probe should expire as `Undeliverable`
+    /// without sending Escape.
+    deadline_exceeded: bool,
 }
 
 /// Fail before any keystroke if the subsequent pane write cannot land.
@@ -303,6 +338,7 @@ fn refuse_if_write_transport_not_ready(server_state: &ServerState, run_id: &str)
             attempts: 0,
             detail: format!("the pane write cannot land ({detail}); the worker's turn was not interrupted"),
             worker_gone: false,
+            deadline_exceeded: false,
         }
     })
 }
@@ -314,9 +350,25 @@ async fn interrupt_and_confirm(
     server_state: &ServerState,
     run_id: &str,
     slot_id: u8,
+    deadline: tokio::time::Instant,
 ) -> Result<(ProbeInterruptOutcome, u8), InterruptFailure> {
     if let Some(control) = server_state.boundary_control_for_run(run_id) {
         refuse_if_write_transport_not_ready(server_state, run_id)?;
+        let min_window = server_state
+            .pane_input_driver(run_id)
+            .ok()
+            .and_then(|d| d.interrupt_plan())
+            .map_or(Duration::ZERO, |p| p.confirm_window);
+        let settled = control.interrupt_settled().unwrap_or(false);
+        if !settled && deadline.saturating_duration_since(tokio::time::Instant::now()) < min_window {
+            return Err(InterruptFailure {
+                outcome: ProbeInterruptOutcome::DeadlineExceeded,
+                attempts: 0,
+                detail: "delivery deadline too close to start an interrupt attempt safely".to_owned(),
+                worker_gone: false,
+                deadline_exceeded: true,
+            });
+        }
         return server_state
             .interrupt_at_native_boundary(run_id, control.as_ref())
             .await
@@ -339,6 +391,7 @@ async fn interrupt_and_confirm(
                     .map_or(0, |p| p.max_attempts),
                 detail: error.to_string(),
                 worker_gone: false,
+                deadline_exceeded: false,
             });
     }
     match server_state.pane_typed_input_activity(slot_id) {
@@ -364,6 +417,7 @@ async fn interrupt_and_confirm(
                     other.map(WorkerActivity::as_str).unwrap_or("unknown"),
                 ),
                 worker_gone: true,
+                deadline_exceeded: false,
             });
         }
     }
@@ -381,6 +435,7 @@ async fn interrupt_and_confirm(
                      cannot be cut short; nothing was written into the pane"
                 ),
                 worker_gone: false,
+                deadline_exceeded: false,
             });
         }
         // Distinct from the above: no driver resolved at all (missing
@@ -398,6 +453,7 @@ async fn interrupt_and_confirm(
                      could be chosen; nothing was written into the pane"
                 ),
                 worker_gone: false,
+                deadline_exceeded: false,
             });
         }
     };
@@ -436,8 +492,27 @@ async fn interrupt_and_confirm(
                         other.map(WorkerActivity::as_str).unwrap_or("untracked"),
                     ),
                     worker_gone: true,
+                    deadline_exceeded: false,
                 });
             }
+        }
+
+        // Do not send Escape if there is not enough remaining budget to wait
+        // out even this attempt's confirm window: interrupting only to cancel
+        // before writing leaves the worker cut short with no message.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining < plan.confirm_window {
+            return Err(InterruptFailure {
+                outcome: ProbeInterruptOutcome::DeadlineExceeded,
+                attempts,
+                detail: format!(
+                    "only {:?} remained before the delivery deadline (need at least {:?} to confirm an \
+                     interrupt); did not interrupt the worker's turn",
+                    remaining, plan.confirm_window,
+                ),
+                worker_gone: false,
+                deadline_exceeded: true,
+            });
         }
 
         if let Err(err) = server_state.deliver_interrupt_gesture(run_id, Some(&plan)).await {
@@ -451,6 +526,7 @@ async fn interrupt_and_confirm(
                 attempts,
                 detail: format!("the interrupt keystroke could not be delivered to the worker's pane: {err}"),
                 worker_gone,
+                deadline_exceeded: false,
             });
         }
         attempts = attempt;
@@ -476,6 +552,7 @@ async fn interrupt_and_confirm(
                     attempts,
                     detail: "the run's pane was released while its turn was being interrupted".to_owned(),
                     worker_gone: true,
+                    deadline_exceeded: false,
                 });
             }
             TurnEndWait::StillWorking => {
@@ -507,6 +584,7 @@ async fn interrupt_and_confirm(
             plan.gesture.presses, plan.gesture.key, plan.confirm_window,
         ),
         worker_gone: false,
+        deadline_exceeded: false,
     })
 }
 
@@ -805,16 +883,16 @@ async fn inject_after_interrupt(
     delivery
 }
 
-/// Settle a post-interrupt write that was issued but not positively confirmed
-/// as a prompt. The text did reach the pane, so `submitted` is recorded true
-/// with `resumed=unconfirmed` regardless of whether the liveness recheck in
-/// [`super::probe_dispatch::record_pane_write_outcome`] then downgrades the
-/// state to `Orphaned`. The returned `detail` is read back from the stored
-/// record, so the synchronous reply always matches `probe-status`.
+/// Record a post-interrupt write that reached the pane without prompt or
+/// transcript confirmation yet. Keeps the probe in [`ProbeDeliveryState::Injected`]
+/// (in-progress, non-delivered, and still eligible for the delivery deadline)
+/// with `submitted=true` and `resumed=unconfirmed`, unless liveness downgrades
+/// it to `Orphaned` or concurrent evidence already advanced it to `Consumed`.
 ///
-/// The answer given here is provisional in one direction: the write is
-/// watched for the turn it should start ([`super::parked_delivery`]), and a
-/// write that starts none is taken back to `Unconfirmed` and surfaced.
+/// The write is watched for the turn it should start ([`super::parked_delivery`]):
+/// real receipt advances it to `Consumed`, a parked worker that never starts a
+/// turn settles `Unconfirmed`, and a worker that stays busy past the deadline
+/// expires to `Undeliverable` and releases the delivery slot.
 pub(super) async fn settle_unconfirmed_write(
     server_state: &ServerState,
     run_id: &str,
@@ -831,12 +909,12 @@ pub(super) async fn settle_unconfirmed_write(
         run_id,
         slot_id,
         probe_id,
-        ProbeDeliveryState::Consumed,
+        ProbeDeliveryState::Injected,
         success_message,
     )
     .await;
     server_state.set_probe_submission(probe_id, true, Some(ProbeResumeEvidence::Unconfirmed));
-    if state == ProbeDeliveryState::Consumed
+    if state == ProbeDeliveryState::Injected
         && let Some(server) = server_state._self_weak.upgrade()
     {
         super::parked_delivery::watch_parked_write(&server, run_id, slot_id, probe_id, probe.text.clone());

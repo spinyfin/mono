@@ -3,31 +3,63 @@
 use super::*;
 
 pub(super) const PROBE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Queue wait budget for non-interrupting probes (task-update notices,
+/// `--no-interrupt` sends, and boundary-only nudges) so a long autonomous turn
+/// does not expire them before their first turn boundary while still keeping a
+/// bounded terminal state.
+pub(super) const NON_INTERRUPTING_QUEUE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Hard upper bound on a probe's lifetime from acceptance, even when queued
+/// behind earlier stuck deliveries.
+pub(super) const PROBE_MAX_DELIVERY_LIFETIME: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpireStep {
+    Expired,
+    Done,
+    WaitUntil(tokio::time::Instant),
+    RetryLater,
+}
 
 impl ServerState {
-    pub(super) fn watch_probe_deadline(&self, run_id: &str, probe_id: &str, deadline: tokio::time::Instant) {
+    pub(super) fn watch_probe_deadline(&self, run_id: &str, probe_id: &str, mut deadline: tokio::time::Instant) {
         let server = self._self_weak.clone();
         let run_id = run_id.to_owned();
         let probe_id = probe_id.to_owned();
         boss_task_scope::spawn(async move {
-            tokio::time::sleep_until(deadline).await;
-            let Some(server) = server.upgrade() else { return };
             loop {
-                if server.expire_probe_delivery(&run_id, &probe_id).await {
-                    break;
+                tokio::time::sleep_until(deadline).await;
+                let Some(server) = server.upgrade() else { return };
+                match server.expire_probe_delivery_inner(&run_id, &probe_id, false).await {
+                    ExpireStep::Expired | ExpireStep::Done => return,
+                    ExpireStep::WaitUntil(next) => deadline = next,
+                    ExpireStep::RetryLater => {
+                        // A bounded interrupt/write owns its claim until it settles.
+                        // Never release the slot while bytes are actively being sent.
+                        deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+                    }
                 }
-                if !server.probe_lifecycle_state(&probe_id).is_some_and(awaits_receipt) {
-                    return;
-                }
-                // A bounded interrupt/write owns its claim until it settles.
-                // Never release the slot while bytes are actively being sent.
-                tokio::time::sleep(Duration::from_millis(150)).await;
             }
         });
     }
 
+    pub(super) fn extend_probe_deadline(&self, probe_id: &str, deadline: tokio::time::Instant) {
+        if let Some(record) = self
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned")
+            .get_mut(probe_id)
+            && record.deadline.is_none_or(|current| deadline > current)
+        {
+            record.deadline = Some(deadline);
+        }
+    }
+
+    #[cfg(test)]
     pub(super) async fn expire_probe_delivery(&self, run_id: &str, probe_id: &str) -> bool {
-        self.expire_probe_delivery_inner(run_id, probe_id, false).await
+        matches!(
+            self.expire_probe_delivery_inner(run_id, probe_id, false).await,
+            ExpireStep::Expired
+        )
     }
 
     /// The transport future has been cancelled before releasing its claim.
@@ -37,13 +69,8 @@ impl ServerState {
             .unwrap_or(ProbeDeliveryState::Undeliverable)
     }
 
-    async fn expire_probe_delivery_inner(&self, run_id: &str, probe_id: &str, operation_ended: bool) -> bool {
-        let detail = format!(
-            "delivery deadline exceeded after {}s without confirmed model receipt; released the delivery slot. \
-             Text already written may remain in the CLI input queue and arrive later; inspect the transcript \
-             before reissuing to avoid a duplicate instruction",
-            PROBE_DELIVERY_TIMEOUT.as_secs(),
-        );
+    async fn expire_probe_delivery_inner(&self, run_id: &str, probe_id: &str, operation_ended: bool) -> ExpireStep {
+        let detail;
         let mut deferred_completion = false;
         {
             // Match the dispatch lock order. Expiry and confirmation cannot
@@ -52,19 +79,39 @@ impl ServerState {
             let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
             let mut records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
             let Some(record) = records.get_mut(probe_id).filter(|record| record.run_id == run_id) else {
-                return false;
+                return ExpireStep::Done;
             };
             if !awaits_receipt(record.state) || record.resumed == Some(ProbeResumeEvidence::Confirmed) {
-                return false;
+                return ExpireStep::Done;
             }
-            if !operation_ended
-                && let Some(claim) = claims.get(run_id).filter(|claim| claim.probe_id == probe_id)
-                && (claim.writing_after_interrupt
-                    || record.state == ProbeDeliveryState::Queued
-                    || (record.state == ProbeDeliveryState::Injected && record.submitted != Some(true)))
-            {
-                return false;
+            if !operation_ended {
+                let now = tokio::time::Instant::now();
+                if let Some(deadline) = record.deadline
+                    && now < deadline
+                {
+                    return ExpireStep::WaitUntil(deadline);
+                }
+                if record.state == ProbeDeliveryState::Queued
+                    && claims.get(run_id).is_some_and(|claim| claim.probe_id != probe_id)
+                    && let Some(max_deadline) = record.max_deadline
+                    && now < max_deadline
+                {
+                    return ExpireStep::WaitUntil((now + Duration::from_secs(1)).min(max_deadline));
+                }
+                if let Some(claim) = claims.get(run_id).filter(|claim| claim.probe_id == probe_id)
+                    && (claim.writing_after_interrupt
+                        || record.state == ProbeDeliveryState::Queued
+                        || (record.state == ProbeDeliveryState::Injected && record.submitted != Some(true)))
+                {
+                    return ExpireStep::RetryLater;
+                }
             }
+            let timeout_secs = record.deadline_budget.unwrap_or(PROBE_DELIVERY_TIMEOUT).as_secs();
+            detail = format!(
+                "delivery deadline exceeded after {timeout_secs}s without confirmed model receipt; released the delivery slot. \
+                 Text already written may remain in the CLI input queue and arrive later; inspect the transcript \
+                 before reissuing to avoid a duplicate instruction",
+            );
             record.state = ProbeDeliveryState::Undeliverable;
             record.detail = Some(detail.clone());
             if let Some(queue) = pending.get_mut(run_id) {
@@ -92,7 +139,7 @@ impl ServerState {
         if let Some(server) = self._self_weak.upgrade() {
             boss_task_scope::spawn(resume_probe_queue(server, run_id.to_owned(), deferred_completion));
         }
-        true
+        ExpireStep::Expired
     }
 }
 

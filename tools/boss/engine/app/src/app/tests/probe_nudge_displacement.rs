@@ -448,7 +448,17 @@ async fn task_update_edits_and_interrupting_probes_reproduce_incident_without_fa
 
         let probe_id = match sole_response(&sink).await {
             FrontendEvent::ProbeDelivered { probe_id, state, .. } => {
-                assert_eq!(state, ProbeDeliveryState::Consumed, "round {round}: probe delivered");
+                let expected = if matches!(stop, InterruptedStop::NoBoundaryLatePrompt) {
+                    ProbeDeliveryState::Injected
+                } else {
+                    ProbeDeliveryState::Consumed
+                };
+                assert_eq!(state, expected, "round {round}: probe state");
+                assert_eq!(
+                    server_state.probe_lifecycle_state(&probe_id),
+                    Some(ProbeDeliveryState::Consumed),
+                    "round {round}: probe confirmed after driver prompt",
+                );
                 probe_id
             }
             other => panic!("round {round}: expected ProbeDelivered, got {other:?}"),

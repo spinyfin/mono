@@ -1403,13 +1403,12 @@ async fn pane_text_uses_recorded_launch_stamp_over_live_policy() {
 
 // ── Confirmation must not report a landed write as "NOT delivered" ──────────
 
-/// The production failure: interrupt a mid-tool-call worker, the write
-/// reaches the parked pane, and no `UserPromptSubmit` hook (or transcript
-/// match) arrives inside the verification window. Before the fix this
-/// settled `Unconfirmed` and `bossctl probe` printed "NOT delivered" for a
-/// probe the worker had in fact received. After: the parked-write contract
-/// records `Consumed` — the same evidence the Stop-boundary path already
-/// used — so the RPC reports a delivery.
+/// Interrupt a mid-tool-call worker where the write reaches the parked pane and
+/// no `UserPromptSubmit` hook (or transcript match) arrives inside the
+/// verification window. The write stays `Injected` (in-progress, non-delivered,
+/// and eligible for the delivery deadline) with `submitted=true` and
+/// `resumed=unconfirmed` until real receipt evidence arrives or the watch /
+/// deadline settles it.
 #[tokio::test(start_paused = true)]
 async fn interrupting_a_busy_worker_reports_delivered_without_a_prompt_submit_hook() {
     let (server_state, _dir) = test_server_state();
@@ -1436,19 +1435,18 @@ async fn interrupting_a_busy_worker_reports_delivered_without_a_prompt_submit_ho
         } => {
             assert_eq!(
                 state,
-                ProbeDeliveryState::Consumed,
-                "a successful write into a parked pane after interrupt is a delivery, even when \
-                 UserPromptSubmit never fires; got {state:?}",
+                ProbeDeliveryState::Injected,
+                "a write into a parked pane after interrupt without receipt evidence stays Injected; got {state:?}",
             );
             assert!(
-                state.is_delivered(),
-                "bossctl probe keys off is_delivered(); Unconfirmed would still print NOT delivered"
+                state.is_in_progress() && !state.is_delivered(),
+                "unverified post-interrupt write must stay in progress and not report delivered"
             );
             assert_eq!(interrupt, ProbeInterruptOutcome::Interrupted);
             assert_eq!(interrupt_attempts, 1);
             assert_eq!(
                 server_state.probe_lifecycle_state(&probe_id),
-                Some(ProbeDeliveryState::Consumed),
+                Some(ProbeDeliveryState::Injected),
             );
             let detail = server_state.probe_record(&probe_id).unwrap().detail.unwrap();
             assert!(detail.contains("submitted=true"));
@@ -1463,10 +1461,9 @@ async fn interrupting_a_busy_worker_reports_delivered_without_a_prompt_submit_ho
     );
 }
 
-/// The answer above is given on the strength of the write alone, so the write
-/// is watched for the turn it should start. One that starts none is retried
-/// with Return, then taken back to `Unconfirmed` and its delivery slot freed:
-/// a probe nobody will answer must not read as delivered, nor hold up every
+/// An unverified post-interrupt write is watched for the turn it should start.
+/// One that starts none is retried with Return, then settled `Unconfirmed` and
+/// its delivery slot freed: a probe nobody will answer must not hold up every
 /// later probe for the run.
 #[tokio::test(start_paused = true)]
 async fn a_write_after_an_interrupt_that_starts_no_turn_is_taken_back() {
@@ -1486,7 +1483,7 @@ async fn a_write_after_an_interrupt_that_starts_no_turn_is_taken_back() {
     let FrontendEvent::ProbeDelivered { probe_id, state, .. } = sole_response(&sink).await else {
         panic!("expected ProbeDelivered");
     };
-    assert_eq!(state, ProbeDeliveryState::Consumed);
+    assert_eq!(state, ProbeDeliveryState::Injected);
     assert_eq!(runner.return_presses(), 1);
 
     tokio::time::sleep(TURN_START_CONFIRM_TIMEOUT * (RETURN_RETRIES + 1) + Duration::from_secs(5)).await;
