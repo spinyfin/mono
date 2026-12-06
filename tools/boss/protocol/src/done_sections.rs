@@ -55,15 +55,16 @@ pub struct DoneSectionSelection {
 
 impl DoneSectionSelection {
     /// Validate that bucket ids are non-empty, unique, do not collide with
-    /// `"merging"`, have well-ordered bounds, and include a catch-all lower
-    /// bound (`start_epoch_secs: None`).
+    /// `"merging"`, and form a contiguous, non-overlapping newest-to-oldest
+    /// partition of `(-∞, +∞)` (open upper bound on the newest bucket, open
+    /// catch-all lower bound on the oldest bucket).
     pub fn validate(&self) -> Result<(), String> {
         if self.recency_buckets.is_empty() {
             return Err("done_sections.recency_buckets must not be empty".into());
         }
         let mut seen = BTreeSet::new();
-        let mut has_unbounded_lower = false;
-        for bucket in &self.recency_buckets {
+        let last_idx = self.recency_buckets.len() - 1;
+        for (idx, bucket) in self.recency_buckets.iter().enumerate() {
             if bucket.id.is_empty() {
                 return Err("done_sections.recency_buckets contains an empty bucket id".into());
             }
@@ -84,14 +85,46 @@ impl DoneSectionSelection {
                     bucket.id
                 ));
             }
-            if bucket.start_epoch_secs.is_none() {
-                has_unbounded_lower = true;
+            if idx == 0 && bucket.end_epoch_secs.is_some() {
+                return Err(format!(
+                    "done_sections newest bucket '{}' must have end_epoch_secs: null",
+                    bucket.id
+                ));
             }
-        }
-        if !has_unbounded_lower {
-            return Err(
-                "done_sections.recency_buckets must include a catch-all bucket with start_epoch_secs: null".into(),
-            );
+            if idx > 0 && bucket.end_epoch_secs.is_none() {
+                return Err(format!(
+                    "done_sections bucket '{}' must specify end_epoch_secs (only the newest bucket may be unbounded above)",
+                    bucket.id
+                ));
+            }
+            if idx < last_idx && bucket.start_epoch_secs.is_none() {
+                return Err(format!(
+                    "done_sections bucket '{}' must specify start_epoch_secs (only the oldest catch-all bucket may be unbounded below)",
+                    bucket.id
+                ));
+            }
+            if idx == last_idx && bucket.start_epoch_secs.is_some() {
+                return Err(
+                    "done_sections.recency_buckets must end with a catch-all bucket with start_epoch_secs: null".into(),
+                );
+            }
+            if idx > 0 {
+                let prev = &self.recency_buckets[idx - 1];
+                let prev_start = prev.start_epoch_secs.expect("checked non-last start_epoch_secs");
+                let curr_end = bucket.end_epoch_secs.expect("checked non-first end_epoch_secs");
+                if curr_end > prev_start {
+                    return Err(format!(
+                        "done_sections buckets '{}' and '{}' overlap or are unordered (prev start={prev_start}, next end={curr_end})",
+                        prev.id, bucket.id
+                    ));
+                }
+                if curr_end < prev_start {
+                    return Err(format!(
+                        "done_sections buckets '{}' and '{}' have a gap (prev start={prev_start}, next end={curr_end})",
+                        prev.id, bucket.id
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -181,10 +214,11 @@ impl DoneSectionSelection {
                 });
             }
         }
+        let last_week_end = start_of_week.min(yesterday_start);
         recency_buckets.push(DoneRecencyBucketBoundary {
             id: DONE_BUCKET_LAST_WEEK.into(),
             start_epoch_secs: Some(start_of_last_week),
-            end_epoch_secs: Some(start_of_week),
+            end_epoch_secs: Some(last_week_end),
         });
         recency_buckets.push(DoneRecencyBucketBoundary {
             id: DONE_BUCKET_EARLIER.into(),
@@ -259,123 +293,16 @@ pub struct WorkItemReference {
     pub parent_task_id: Option<String>,
 }
 
-/// Parse a task `completed_at` / `updated_at` timestamp string into UTC epoch
-/// seconds. Accepts all-digit Unix epoch seconds as well as RFC 3339 /
-/// ISO 8601 (`YYYY-MM-DD[T ]HH:MM:SS[.frac][Z|±HH:MM]`).
-pub fn parse_done_timestamp_secs(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return trimmed.parse::<i64>().ok();
-    }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 19 {
-        return None;
-    }
-    if bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !matches!(bytes[10], b'T' | b't' | b' ')
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
-        return None;
-    }
-    let year: i64 = trimmed.get(0..4)?.parse().ok()?;
-    let month: u32 = trimmed.get(5..7)?.parse().ok()?;
-    let day: u32 = trimmed.get(8..10)?.parse().ok()?;
-    let hour: i64 = trimmed.get(11..13)?.parse().ok()?;
-    let minute: i64 = trimmed.get(14..16)?.parse().ok()?;
-    let second: i64 = trimmed.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-    let mut rest = trimmed.get(19..)?;
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if frac_len == 0 {
-            return None;
-        }
-        rest = &after_dot[frac_len..];
-    }
-    let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
-        0
-    } else {
-        let sign = rest.bytes().next().filter(|b| matches!(b, b'+' | b'-'))?;
-        let tz = &rest[1..];
-        let (tz_h, tz_m) = if tz.len() == 5 && tz.as_bytes()[2] == b':' {
-            (tz[0..2].parse::<i64>().ok()?, tz[3..5].parse::<i64>().ok()?)
-        } else if tz.len() == 4 {
-            (tz[0..2].parse::<i64>().ok()?, tz[2..4].parse::<i64>().ok()?)
-        } else {
-            return None;
-        };
-        if tz_h > 23 || tz_m > 59 {
-            return None;
-        }
-        let secs = tz_h * 3600 + tz_m * 60;
-        if sign == b'+' { secs } else { -secs }
-    };
-    let days = days_from_civil(year, month, day)?;
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second.min(59) - tz_offset_secs)
-}
-
-/// Howard Hinnant's civil-date to days-since-Unix-epoch conversion, with
-/// calendar day validation.
-fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if leap {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return None,
-    };
-    if day < 1 || day > max_day {
-        return None;
-    }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let m = u64::from(month);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe as i64 - 719_468)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parse_done_timestamp_handles_rfc3339_offsets_and_unix_seconds() {
-        assert_eq!(parse_done_timestamp_secs("1700000000"), Some(1_700_000_000));
-        assert_eq!(parse_done_timestamp_secs("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(
-            parse_done_timestamp_secs("2026-03-15T12:30:45.123456Z"),
-            Some(1_773_577_845)
-        );
-        assert_eq!(
-            parse_done_timestamp_secs("2026-03-15T07:30:45-05:00"),
-            Some(1_773_577_845)
-        );
-        assert_eq!(parse_done_timestamp_secs("2026-03-15 12:30:45"), Some(1_773_577_845));
-        assert_eq!(parse_done_timestamp_secs("not-a-date"), None);
-        assert_eq!(parse_done_timestamp_secs("2025-02-29T00:00:00Z"), None);
-        assert!(parse_done_timestamp_secs("2024-02-29T00:00:00Z").is_some());
-    }
-
-    #[test]
     fn for_local_day_respects_timezone_and_week_start_and_rollover() {
-        // 2026-04-08T01:30:00Z is Wednesday in UTC, but Tuesday 20:30 in UTC-5.
-        let now_utc = parse_done_timestamp_secs("2026-04-08T01:30:00Z").unwrap();
+        // 2026-04-08T01:30:00Z (1_775_611_800) is Wednesday in UTC, Tuesday 20:30 in UTC-5.
+        let now_utc = 1_775_611_800i64;
         let utc_sun = DoneSectionSelection::for_local_day(now_utc, 0, 1, ["today".into()]);
+        assert!(utc_sun.validate().is_ok());
         let ids_utc: Vec<_> = utc_sun.recency_buckets.iter().map(|b| b.id.as_str()).collect();
         // Wednesday with Sunday week start => today (Wed), yesterday (Tue), weekday-2 (Mon), weekday-3 (Sun), last-week, earlier
         assert_eq!(
@@ -384,21 +311,39 @@ mod tests {
         );
 
         let utc_mon = DoneSectionSelection::for_local_day(now_utc, 0, 2, ["today".into()]);
+        assert!(utc_mon.validate().is_ok());
         let ids_mon: Vec<_> = utc_mon.recency_buckets.iter().map(|b| b.id.as_str()).collect();
         // Wednesday with Monday week start => today (Wed), yesterday (Tue), weekday-2 (Mon), last-week, earlier
         assert_eq!(ids_mon, ["today", "yesterday", "weekday-2", "last-week", "earlier"]);
 
         let minus5_sun = DoneSectionSelection::for_local_day(now_utc, -5 * 3600, 1, ["today".into()]);
+        assert!(minus5_sun.validate().is_ok());
         let ids_m5: Vec<_> = minus5_sun.recency_buckets.iter().map(|b| b.id.as_str()).collect();
         // Tuesday in UTC-5 with Sunday week start => today (Tue), yesterday (Mon), weekday-2 (Sun), last-week, earlier
         assert_eq!(ids_m5, ["today", "yesterday", "weekday-2", "last-week", "earlier"]);
 
-        // 2026-04-08T00:30:00Z is "today" in UTC, and still "today" in UTC-5 (Tuesday 19:30).
-        // 2026-04-07T23:30:00Z is "yesterday" in UTC, but "today" in UTC-5 (Tuesday 18:30)!
-        let ts = parse_done_timestamp_secs("2026-04-07T23:30:00Z").unwrap();
+        // 2026-04-07T23:30:00Z (1_775_604_600) is "yesterday" in UTC, "today" in UTC-5 (Tuesday 18:30).
+        let ts = 1_775_604_600i64;
         assert_eq!(utc_sun.classify_completed_timestamp(Some(ts)), "yesterday");
         assert_eq!(minus5_sun.classify_completed_timestamp(Some(ts)), "today");
         assert_eq!(utc_sun.classify_completed_timestamp(None), "earlier");
+
+        // Every day of the week and every first_weekday produces a valid contiguous partition.
+        for day_offset in 0..7 {
+            for first_weekday in 1..=7 {
+                let sel = DoneSectionSelection::for_local_day(
+                    now_utc + day_offset * 86_400,
+                    0,
+                    first_weekday,
+                    ["today".into()],
+                );
+                assert!(
+                    sel.validate().is_ok(),
+                    "day_offset={day_offset}, first_weekday={first_weekday}: {:?}",
+                    sel.validate()
+                );
+            }
+        }
     }
 
     #[test]
@@ -428,5 +373,98 @@ mod tests {
             }],
         };
         assert!(no_catch_all.validate().is_err());
+
+        // Overlapping adjacent buckets: today [100, inf), earlier (-inf, 150)
+        let overlapping = DoneSectionSelection {
+            expanded_buckets: BTreeSet::new(),
+            recency_buckets: vec![
+                DoneRecencyBucketBoundary {
+                    id: "today".into(),
+                    start_epoch_secs: Some(100),
+                    end_epoch_secs: None,
+                },
+                DoneRecencyBucketBoundary {
+                    id: "earlier".into(),
+                    start_epoch_secs: None,
+                    end_epoch_secs: Some(150),
+                },
+            ],
+        };
+        assert!(overlapping.validate().unwrap_err().contains("overlap"));
+
+        // Gapped adjacent buckets: today [200, inf), earlier (-inf, 100)
+        let gapped = DoneSectionSelection {
+            expanded_buckets: BTreeSet::new(),
+            recency_buckets: vec![
+                DoneRecencyBucketBoundary {
+                    id: "today".into(),
+                    start_epoch_secs: Some(200),
+                    end_epoch_secs: None,
+                },
+                DoneRecencyBucketBoundary {
+                    id: "earlier".into(),
+                    start_epoch_secs: None,
+                    end_epoch_secs: Some(100),
+                },
+            ],
+        };
+        assert!(gapped.validate().unwrap_err().contains("gap"));
+
+        // Unordered buckets (oldest before newest)
+        let unordered = DoneSectionSelection {
+            expanded_buckets: BTreeSet::new(),
+            recency_buckets: vec![
+                DoneRecencyBucketBoundary {
+                    id: "earlier".into(),
+                    start_epoch_secs: None,
+                    end_epoch_secs: Some(100),
+                },
+                DoneRecencyBucketBoundary {
+                    id: "today".into(),
+                    start_epoch_secs: Some(100),
+                    end_epoch_secs: None,
+                },
+            ],
+        };
+        assert!(unordered.validate().is_err());
+
+        // Unordered middle buckets: today [300, inf), last-week [100, 200), yesterday [200, 300), earlier (-inf, 100)
+        let unordered_middle = DoneSectionSelection {
+            expanded_buckets: BTreeSet::new(),
+            recency_buckets: vec![
+                DoneRecencyBucketBoundary {
+                    id: "today".into(),
+                    start_epoch_secs: Some(300),
+                    end_epoch_secs: None,
+                },
+                DoneRecencyBucketBoundary {
+                    id: "last-week".into(),
+                    start_epoch_secs: Some(100),
+                    end_epoch_secs: Some(200),
+                },
+                DoneRecencyBucketBoundary {
+                    id: "yesterday".into(),
+                    start_epoch_secs: Some(200),
+                    end_epoch_secs: Some(300),
+                },
+                DoneRecencyBucketBoundary {
+                    id: "earlier".into(),
+                    start_epoch_secs: None,
+                    end_epoch_secs: Some(100),
+                },
+            ],
+        };
+        assert!(unordered_middle.validate().is_err());
+
+        // Single catch-all bucket is valid.
+        let single = DoneSectionSelection {
+            expanded_buckets: BTreeSet::new(),
+            recency_buckets: vec![DoneRecencyBucketBoundary {
+                id: "earlier".into(),
+                start_epoch_secs: None,
+                end_epoch_secs: None,
+            }],
+        };
+        assert!(single.validate().is_ok());
     }
 }

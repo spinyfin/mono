@@ -19,6 +19,14 @@ impl BoardViewKey {
     }
 }
 
+const MAX_RETAINED_PRODUCTS: usize = 4;
+const MAX_VIEWS_PER_PRODUCT: usize = 2;
+
+struct ProductProjections {
+    last_accessed: std::time::Instant,
+    views: HashMap<Option<boss_protocol::DoneSectionSelection>, (std::time::Instant, BoardSlot)>,
+}
+
 #[derive(Default)]
 pub(super) struct WorkTreeLoads {
     flights: boss_single_flight::SingleFlight<BoardViewKey, (u64, i64), (u64, boss_protocol::WorkTree)>,
@@ -29,9 +37,11 @@ pub(super) struct WorkTreeLoads {
     // product's assembly, validated against per-item epochs in each load's
     // own snapshot (see `board_runtime_cache` and `board_review_cache`).
     caches: boss_work_db::board_caches::BoardCaches,
-    // At most four retained views, each capped by the database adapter.
+    // At most `MAX_RETAINED_PRODUCTS` retained products, each with at most
+    // `MAX_VIEWS_PER_PRODUCT` selection variants so section toggles and day
+    // rollovers on one product never evict other products' warm projections.
     // Individual locks preserve parallel reads for different products/views.
-    projections: StdMutex<HashMap<BoardViewKey, (std::time::Instant, BoardSlot)>>,
+    projections: StdMutex<HashMap<String, ProductProjections>>,
 }
 
 impl WorkTreeLoads {
@@ -94,23 +104,51 @@ impl WorkTreeLoads {
     }
 
     fn projection(&self, key: &BoardViewKey) -> BoardSlot {
+        let now = std::time::Instant::now();
         let mut projections = self.projections.lock().expect("board projections poisoned");
-        if let Some((accessed, slot)) = projections.get_mut(key) {
-            *accessed = std::time::Instant::now();
-            return slot.clone();
+        if let Some(product_entry) = projections.get_mut(&key.product_id) {
+            product_entry.last_accessed = now;
+            if let Some((accessed, slot)) = product_entry.views.get_mut(&key.done_sections) {
+                *accessed = now;
+                return slot.clone();
+            }
+            if product_entry.views.len() >= MAX_VIEWS_PER_PRODUCT {
+                // Evict only this product's oldest selection variant so
+                // toggles and local-day rollovers never evict other products.
+                let victim = product_entry
+                    .views
+                    .iter()
+                    .min_by_key(|(_, (accessed, _))| *accessed)
+                    .map(|(sel, _)| sel.clone())
+                    .unwrap();
+                product_entry.views.remove(&victim);
+            }
+            let slot = Arc::new(StdMutex::new(None));
+            product_entry
+                .views
+                .insert(key.done_sections.clone(), (now, slot.clone()));
+            return slot;
         }
-        if projections.len() >= 4 {
+        if projections.len() >= MAX_RETAINED_PRODUCTS {
             // Eviction affects reuse only. An in-flight reader owns its Arc,
             // and a later request starts from a fresh database snapshot.
             let victim = projections
                 .iter()
-                .min_by_key(|(_, (accessed, _))| *accessed)
+                .min_by_key(|(_, entry)| entry.last_accessed)
                 .map(|(id, _)| id.clone())
                 .unwrap();
             projections.remove(&victim);
         }
         let slot = Arc::new(StdMutex::new(None));
-        projections.insert(key.clone(), (std::time::Instant::now(), slot.clone()));
+        let mut views = HashMap::new();
+        views.insert(key.done_sections.clone(), (now, slot.clone()));
+        projections.insert(
+            key.product_id.clone(),
+            ProductProjections {
+                last_accessed: now,
+                views,
+            },
+        );
         slot
     }
     // Both fences are database-wide: unrelated writes may conservatively

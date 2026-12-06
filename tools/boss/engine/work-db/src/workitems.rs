@@ -1330,9 +1330,10 @@ impl WorkDb {
         now: i64,
         validity: Option<&mut HashMap<String, (bool, Option<i64>)>>,
     ) -> Result<WorkTree> {
-        Self::assemble_work_tree_with_selection(conn, product_id, trace, caches, now, validity, None)
+        Self::assemble_work_tree_with_selection(conn, product_id, trace, caches, now, validity, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn assemble_work_tree_with_selection(
         conn: &Connection,
         product_id: &str,
@@ -1341,6 +1342,7 @@ impl WorkDb {
         now: i64,
         validity: Option<&mut HashMap<String, (bool, Option<i64>)>>,
         done_sections_selection: Option<&boss_protocol::DoneSectionSelection>,
+        selective_index_out: Option<&mut Option<super::done_sections::SelectiveIndex>>,
     ) -> Result<WorkTree> {
         let runtime_cache = caches.map(|caches| &caches.runtimes);
         let review_cache = caches.map(|caches| &caches.reviews);
@@ -1364,20 +1366,23 @@ impl WorkDb {
         };
         trace.record_query(segment::DB_PROJECTS, elapsed_ms(t), projects.len());
 
-        let (tasks, mut chores, done_sections, selective_visible_ids) = if let Some(selection) = done_sections_selection
-        {
+        let (tasks, mut chores, done_sections, selective_index) = if let Some(selection) = done_sections_selection {
             let parked_projects: std::collections::HashSet<&str> = projects
                 .iter()
                 .filter(|p| p.parked_at.is_some())
                 .map(|p| p.id.as_str())
                 .collect();
+            trace.enter_stage("db.done_sections.classify");
+            let t_classify = Instant::now();
+            let index = super::done_sections::classify_board(conn, product_id, &parked_projects, selection)?;
+            trace.record_query("db.done_sections.classify", elapsed_ms(t_classify), index.row_count());
+
             trace.enter_stage(segment::DB_TASKS);
-            let t = Instant::now();
-            let plan = super::done_sections::classify_board(conn, product_id, &parked_projects, selection)?;
-            let (tasks, chores) = super::board_patch::read_lanes_for_ids(conn, product_id, &plan.visible_ids)?;
-            trace.record_query(segment::DB_TASKS, elapsed_ms(t), tasks.len());
-            trace.record_query(segment::DB_CHORES, 0.0, chores.len());
-            (tasks, chores, plan.done_sections, Some(plan.visible_ids))
+            let t_read = Instant::now();
+            let (tasks, chores) = super::board_patch::read_lanes_for_ids(conn, product_id, &index.visible_ids)?;
+            trace.record_query(segment::DB_TASKS, elapsed_ms(t_read), tasks.len() + chores.len());
+            let summaries = index.done_sections.clone();
+            (tasks, chores, summaries, Some(index))
         } else {
             trace.enter_stage(segment::DB_TASKS);
             let t = Instant::now();
@@ -1426,9 +1431,16 @@ impl WorkDb {
         trace.enter_stage(segment::DB_DEPENDENCIES);
         let t = Instant::now();
         let dependencies = collect_product_dependencies(conn, product_id)?;
-        let dependency_refs = if let Some(visible_ids) = &selective_visible_ids {
+        let dependency_refs = if let Some(index) = &selective_index {
             let project_ids: std::collections::HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
-            super::done_sections::collect_hidden_dependency_refs(conn, visible_ids, &project_ids, &dependencies)?
+            super::done_sections::collect_hidden_dependency_refs(
+                conn,
+                product_id,
+                &index.visible_ids,
+                &index.rows,
+                &project_ids,
+                &dependencies,
+            )?
         } else {
             Vec::new()
         };
@@ -1439,11 +1451,14 @@ impl WorkDb {
         // card is the card this tree would have produced.
         let runtime_index: HashMap<&str, &TaskRuntime> =
             task_runtimes.iter().map(|r| (r.work_item_id.as_str(), r)).collect();
-        let card_scope = if selective_visible_ids.is_some() {
+        let card_scope = if selective_index.is_some() {
             board_patch::CardScope::Subset
         } else {
             board_patch::CardScope::WholeProduct
         };
+        if let Some(out) = selective_index_out {
+            *out = selective_index;
+        }
         let mut tasks = super::board_patch::attach_board_derivations(
             conn,
             tasks,

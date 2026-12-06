@@ -16,6 +16,7 @@ pub struct CachedProjection {
     model: Projection,
     validity: HashMap<String, (bool, Option<i64>)>,
     selection: Option<boss_protocol::DoneSectionSelection>,
+    selective_index: Option<super::done_sections::SelectiveIndex>,
     pub retained_bytes: usize,
 }
 
@@ -88,6 +89,7 @@ impl WorkDb {
             trace.begin_cold_build();
         }
         let mut validity = HashMap::new();
+        let mut selective_index = None;
         let tree = Self::assemble_work_tree_with_selection(
             &conn,
             product,
@@ -96,6 +98,7 @@ impl WorkDb {
             now,
             Some(&mut validity),
             done_sections,
+            Some(&mut selective_index),
         )?;
         // Bound retained state by both cardinality and encoded size. Oversized
         // products still work through the existing snapshot path.
@@ -108,6 +111,7 @@ impl WorkDb {
                 model: Projection::snapshot(revision, tree.clone()),
                 validity,
                 selection: done_sections.cloned(),
+                selective_index,
                 retained_bytes,
             })
         } else {
@@ -175,6 +179,9 @@ fn incremental(
     let product = model.tree().product.id.clone();
     let dependencies = collect_product_dependencies(conn, &product)?;
     let (read_ids, next_done_sections, next_dependency_refs) = if let Some(selection) = cached.selection.as_ref() {
+        let Some(index) = cached.selective_index.as_mut() else {
+            return Ok(Err("selective_index_missing"));
+        };
         let parked_projects: std::collections::HashSet<&str> = model
             .tree()
             .projects
@@ -184,15 +191,32 @@ fn incremental(
             .collect();
         let project_ids: std::collections::HashSet<&str> =
             model.tree().projects.iter().map(|p| p.id.as_str()).collect();
-        let plan = super::done_sections::classify_board(conn, &product, &parked_projects, selection)?;
+        let visibility_changed = index.apply_affected(conn, &product, &parked_projects, selection, &affected)?;
         let visible_affected: BTreeSet<String> = affected
             .iter()
-            .filter(|id| plan.visible_ids.contains(id.as_str()))
+            .filter(|id| index.visible_ids.contains(id.as_str()))
             .cloned()
             .collect();
-        let dependency_refs =
-            super::done_sections::collect_hidden_dependency_refs(conn, &plan.visible_ids, &project_ids, &dependencies)?;
-        (visible_affected, Some(plan.done_sections), Some(dependency_refs))
+        let needs_dep_refs_refresh = visibility_changed
+            || dependencies != model.tree().dependencies
+            || model
+                .tree()
+                .dependency_refs
+                .iter()
+                .any(|dep_ref| affected.contains(&dep_ref.id));
+        let dependency_refs = if needs_dep_refs_refresh {
+            Some(super::done_sections::collect_hidden_dependency_refs(
+                conn,
+                &product,
+                &index.visible_ids,
+                &index.rows,
+                &project_ids,
+                &dependencies,
+            )?)
+        } else {
+            None
+        };
+        (visible_affected, Some(index.done_sections.clone()), dependency_refs)
     } else {
         (affected.clone(), None, None)
     };

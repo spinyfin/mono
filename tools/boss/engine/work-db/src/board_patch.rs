@@ -163,10 +163,24 @@ pub(super) fn attach_board_derivations(
 ) -> Vec<Task> {
     // Compute revision projections (revision_seq, revision_parent_pr_url)
     // for every `kind = 'revision'` task. These are derived fields —
-    // not stored columns — so they are calculated fresh here.
+    // not stored columns — so they are calculated fresh here. On subset
+    // reads, load compact chain-root and sibling metadata so visible
+    // revisions whose root is in a collapsed bucket keep identical
+    // projections to the full tree.
     trace.enter_stage(segment::ASSEMBLE);
     let t = Instant::now();
-    let mut tasks = attach_revision_projections(tasks, chores);
+    let revision_context = if matches!(scope, CardScope::Subset) {
+        match revision_helpers::load_revision_chain_context(conn, product_id, &tasks, chores) {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(?err, "{caller}: failed to load revision chain context; ignoring");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let mut tasks = revision_helpers::attach_revision_projections_with_context(tasks, chores, &revision_context);
     // Compute has_in_progress_revision for every chain-root task that
     // has at least one descendant revision that
     // `TaskStatus::can_still_change_pr`.
@@ -268,7 +282,8 @@ pub(super) fn attach_board_derivations(
     // statements, including probes without pointers.
     trace.enter_stage(segment::DB_DOC_POINTERS);
     let t = Instant::now();
-    let (resolved, doc_pointer_queries) = if matches!(scope, CardScope::WholeProduct) {
+    let (resolved, doc_pointer_queries) = if matches!(scope, CardScope::WholeProduct) || tasks.len() + chores.len() > 1
+    {
         attach_task_doc_link_states_for_groups(conn, &mut [&mut tasks[..], &mut chores[..]], caller, product_id)
     } else {
         let mut queries = 0;

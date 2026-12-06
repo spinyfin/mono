@@ -96,17 +96,13 @@ fn diff(old: &Value, next: &Value) -> Value {
         }
         changes.insert(field.clone(), patch);
     }
-    // Optional collections serialized with `skip_serializing_if = "Vec::is_empty"`
+    // Optional keyed collections serialized with `skip_serializing_if = "Vec::is_empty"`
     // disappear from `next_obj` when they become empty; emit an empty order so
-    // the client tombstones any previously held rows.
-    for field in old_obj.keys() {
-        if next_obj.contains_key(field) {
-            continue;
-        }
-        if collection_key(field).is_some() {
-            changes.insert(field.clone(), json!({"upserts": [], "order": []}));
-        } else {
-            changes.insert(field.clone(), json!({"replace": Value::Null}));
+    // the client tombstones any previously held rows. Restricted to the new
+    // selective-Done fields so existing top-level fields never gain null replaces.
+    for field in ["done_sections", "dependency_refs"] {
+        if old_obj.contains_key(field) && !next_obj.contains_key(field) {
+            changes.insert(field.to_owned(), json!({"upserts": [], "order": []}));
         }
     }
     Value::Object(changes)
@@ -174,5 +170,28 @@ mod tests {
         );
         assert!(patch.changes["done_sections"].get("order").is_none());
         assert_eq!(patch.changes["dependency_refs"], json!({"upserts": [], "order": []}));
+    }
+
+    #[test]
+    fn disappearing_non_done_optional_field_does_not_emit_null_replace() {
+        let mut cache = WorkTreeCache::default();
+        let first = json!({
+            "product": {"id": "p1"},
+            "tasks": [{"id": "t1"}],
+            "legacy_optional": "present"
+        });
+        assert!(cache.update_value(first).base_sequence.is_none());
+
+        let second = json!({
+            "product": {"id": "p1"},
+            "tasks": [{"id": "t1"}]
+        });
+        let patch = cache.update_value(second);
+        assert_eq!(patch.base_sequence, Some(1));
+        assert!(
+            patch.changes.get("legacy_optional").is_none(),
+            "existing optional fields must not receive null replace: {:?}",
+            patch.changes
+        );
     }
 }

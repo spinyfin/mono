@@ -124,9 +124,19 @@ pub fn parse_iso8601_lenient(s: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.timestamp())
 }
 
-/// Parse a stored timestamp in either Unix seconds or RFC 3339 format.
+/// Parse a stored timestamp in Unix seconds, RFC 3339, or legacy SQLite UTC
+/// naive datetime (`YYYY-MM-DD HH:MM:SS[.fff]`) format.
 pub fn parse_stored_timestamp(value: &str) -> Option<i64> {
-    value.parse::<i64>().ok().or_else(|| parse_iso8601_lenient(value))
+    let trimmed = value.trim();
+    trimmed
+        .parse::<i64>()
+        .ok()
+        .or_else(|| parse_iso8601_lenient(trimmed))
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f")
+                .ok()
+                .map(|naive| naive.and_utc().timestamp())
+        })
 }
 
 #[cfg(test)]
@@ -135,12 +145,19 @@ mod tests {
 
     #[test]
     fn stored_timestamps_accept_epochs_and_rfc3339() {
-        for value in ["100", "1970-01-01T00:01:40Z", "1970-01-01T01:01:40.999+01:00"] {
-            assert_eq!(parse_stored_timestamp(value), Some(100));
+        for value in [
+            "100",
+            " 100 ",
+            "1970-01-01T00:01:40Z",
+            "1970-01-01T01:01:40.999+01:00",
+            "1970-01-01 00:01:40",
+            "1970-01-01 00:01:40.500",
+        ] {
+            assert_eq!(parse_stored_timestamp(value), Some(100), "value={value}");
         }
         assert_eq!(parse_stored_timestamp("-1"), Some(-1));
-        for value in ["", "invalid", "9223372036854775808"] {
-            assert_eq!(parse_stored_timestamp(value), None);
+        for value in ["", "invalid", "9223372036854775808", "2025-02-29 00:00:00"] {
+            assert_eq!(parse_stored_timestamp(value), None, "value={value}");
         }
     }
 

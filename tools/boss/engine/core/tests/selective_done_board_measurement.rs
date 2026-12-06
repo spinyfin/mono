@@ -24,14 +24,14 @@ use anyhow::{Result, anyhow};
 use boss_client::BossClient;
 use boss_protocol::{
     AddDependencyInput, CreateProductInput, CreateProjectInput, DONE_BUCKET_EARLIER, DONE_BUCKET_MERGING,
-    DONE_BUCKET_TODAY, DoneSectionSelection, FrontendEvent, FrontendRequest, WorkItem, parse_done_timestamp_secs,
+    DONE_BUCKET_TODAY, DoneSectionSelection, FrontendEvent, FrontendRequest, WorkItem,
 };
 
 mod common;
 use common::{TestEngine, TestEngineOptions};
 
 /// Reference local-day timestamp: Wednesday 2026-04-08T12:00:00Z (UTC, Sun week start).
-const REFERENCE_NOW_RFC3339: &str = "2026-04-08T12:00:00Z";
+const REFERENCE_NOW_EPOCH_SECS: i64 = 1_775_649_600;
 
 #[tokio::test]
 async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
@@ -197,7 +197,7 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
         })
         .await?;
 
-    let now_secs = parse_done_timestamp_secs(REFERENCE_NOW_RFC3339).unwrap();
+    let now_secs = REFERENCE_NOW_EPOCH_SECS;
 
     // 1. Measure legacy full GetWorkTree (`done_sections: None`).
     let t_full = Instant::now();
@@ -312,6 +312,7 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
             DONE_BUCKET_EARLIER.into(),
         ],
     );
+    let t_exp = Instant::now();
     let expanded_reply = client
         .send_request(&FrontendRequest::GetWorkTree {
             product_id: product.id.clone(),
@@ -320,6 +321,7 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
             done_sections: Some(sel_with_earlier),
         })
         .await?;
+    let exp_ms = t_exp.elapsed().as_secs_f64() * 1000.0;
     let FrontendEvent::WorkTree {
         tasks: exp_tasks,
         chores: exp_chores,
@@ -335,7 +337,8 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
         "selective_done_board_measurement (2700 done rows): \
          full={{cards={full_cards}, bytes={full_bytes}, ms={full_ms:.1}}} \
          selective={{cards={sel_cards}, bytes={sel_bytes}, ms={sel_ms:.1}, reduction={reduction_pct:.1}%}} \
-         collapsed_move_delta={{bytes={delta_bytes}, ms={delta_ms:.1}}}"
+         collapsed_move_delta={{bytes={delta_bytes}, ms={delta_ms:.1}}} \
+         expanded_earlier={{cards=2541, ms={exp_ms:.1}}}"
     );
     Ok(())
 }

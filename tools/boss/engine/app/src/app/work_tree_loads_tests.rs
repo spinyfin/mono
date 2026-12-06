@@ -125,12 +125,8 @@ fn done_section_selection_and_boundaries_separate_projection_cache_slots() {
 
     let full = loads.projection(&BoardViewKey::new("p1", None));
     let sel_day1 = loads.projection(&BoardViewKey::new("p1", Some(day1.clone())));
-    let sel_day1_more = loads.projection(&BoardViewKey::new("p1", Some(day1_more)));
-    let sel_day2 = loads.projection(&BoardViewKey::new("p1", Some(day2)));
-
     assert!(!Arc::ptr_eq(&full, &sel_day1));
-    assert!(!Arc::ptr_eq(&sel_day1, &sel_day1_more));
-    assert!(!Arc::ptr_eq(&sel_day1, &sel_day2));
+
     // Same canonical selection reuses the same slot even if unknown bucket ids were included.
     let mut with_stale = day1.clone();
     with_stale.expanded_buckets.insert("weekday-99".into());
@@ -138,4 +134,55 @@ fn done_section_selection_and_boundaries_separate_projection_cache_slots() {
         &sel_day1,
         &loads.projection(&BoardViewKey::new("p1", Some(with_stale)))
     ));
+
+    let sel_day1_more = loads.projection(&BoardViewKey::new("p1", Some(day1_more)));
+    let sel_day2 = loads.projection(&BoardViewKey::new("p1", Some(day2)));
+    assert!(!Arc::ptr_eq(&sel_day1, &sel_day1_more));
+    assert!(!Arc::ptr_eq(&sel_day1, &sel_day2));
+}
+
+#[test]
+fn repeated_toggles_and_rollover_do_not_evict_other_products() {
+    let loads = WorkTreeLoads::default();
+    let base_day = 1_775_611_800i64;
+    let p2_slot = loads.projection(&BoardViewKey::new("p2", None));
+    let p3_slot = loads.projection(&BoardViewKey::new("p3", None));
+    let p4_slot = loads.projection(&BoardViewKey::new("p4", None));
+
+    // Repeatedly toggle expanded buckets and roll over days on p1.
+    let first_p1 = loads.projection(&BoardViewKey::new(
+        "p1",
+        Some(boss_protocol::DoneSectionSelection::for_local_day(
+            base_day,
+            0,
+            1,
+            ["today".into()],
+        )),
+    ));
+    for day in 1..=5 {
+        let sel = boss_protocol::DoneSectionSelection::for_local_day(
+            base_day + day * 86_400,
+            0,
+            1,
+            ["today".into(), "earlier".into()],
+        );
+        loads.projection(&BoardViewKey::new("p1", Some(sel)));
+    }
+
+    // p1's oldest view was evicted within p1's own per-product cap.
+    let reloaded_first_p1 = loads.projection(&BoardViewKey::new(
+        "p1",
+        Some(boss_protocol::DoneSectionSelection::for_local_day(
+            base_day,
+            0,
+            1,
+            ["today".into()],
+        )),
+    ));
+    assert!(!Arc::ptr_eq(&first_p1, &reloaded_first_p1));
+
+    // Other products' warm projections remain completely intact.
+    assert!(Arc::ptr_eq(&p2_slot, &loads.projection(&BoardViewKey::new("p2", None))));
+    assert!(Arc::ptr_eq(&p3_slot, &loads.projection(&BoardViewKey::new("p3", None))));
+    assert!(Arc::ptr_eq(&p4_slot, &loads.projection(&BoardViewKey::new("p4", None))));
 }

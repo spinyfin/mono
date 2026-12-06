@@ -578,30 +578,42 @@ fn resolving_revision_detail(existing: Option<&str>) -> String {
     detail.to_string()
 }
 
+/// Scalar task fields needed to decide whether a board card belongs in the
+/// Merging section (either directly via `merge_queue_state` or via a handed-off
+/// conflict-resolution revision on an active merge intent).
+#[derive(bon::Builder)]
+pub(crate) struct MergingCandidate<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) status: TaskStatus,
+    pub(crate) merge_queue_state: Option<&'a str>,
+    pub(crate) blocked_reason: Option<&'a str>,
+    pub(crate) pr_url: Option<&'a str>,
+    pub(crate) pr_mergeable_state: Option<&'a str>,
+    pub(crate) has_active_merge_intent: bool,
+}
+
 /// A handed-off repair belongs to this active request only while its conflict
 /// revision is queued or running and the conflict has not cleared.
 /// Succeeded, failed or abandoned attempts, finished or blocked revisions,
 /// and attempts from earlier requests do not count. A newer failed or
 /// abandoned attempt on the same request also ends the handoff, except
 /// speculative predictions and CI merge-rebase events.
-fn has_handed_off_conflict_for_intent(conn: &Connection, task: &Task) -> bool {
-    let Some(pr_url) = task.pr_url.as_deref() else {
-        return false;
+pub(crate) fn has_handed_off_conflict_for_intent(conn: &Connection, candidate: &MergingCandidate<'_>) -> Result<bool> {
+    let Some(pr_url) = candidate.pr_url else {
+        return Ok(false);
     };
-    let pr_mergeable = task.pr_mergeable_state.as_deref() == Some("mergeable");
-    let conflict_blocked = task.blocked_reason.as_deref() == Some("merge_conflict");
+    let pr_mergeable = candidate.pr_mergeable_state == Some("mergeable");
+    let conflict_blocked = candidate.blocked_reason == Some("merge_conflict");
     let has_github_conflict_eviction = conn
         .query_row(
             "SELECT COALESCE(github_dequeue_reason = 'merge_conflict', 0)
              FROM tasks WHERE id = ?1 AND (github_dequeue_pr_url IS NULL OR github_dequeue_pr_url = ?2)",
-            params![task.id, pr_url],
+            params![candidate.id, pr_url],
             |row| row.get::<_, bool>(0),
         )
-        .optional()
-        .ok()
-        .flatten()
+        .optional()?
         .unwrap_or(false);
-    conn.query_row(
+    Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM conflict_resolutions a
          JOIN merge_intents i ON i.work_item_id = a.work_item_id AND i.pr_url = a.pr_url AND i.status = 'active'
          JOIN tasks rt ON rt.id = a.revision_task_id
@@ -628,18 +640,44 @@ fn has_handed_off_conflict_for_intent(conn: &Connection, task: &Task) -> bool {
                                    OR (newer.created_at = a.created_at AND newer.rowid > a.rowid)))
            AND CAST(a.created_at AS INTEGER) >= CAST(i.created_at AS INTEGER))",
         params![
-            task.id,
+            candidate.id,
             pr_url,
             i32::from(pr_mergeable && !conflict_blocked),
             i32::from(has_github_conflict_eviction),
             crate::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE
         ],
         |row| row.get(0),
-    )
-    .unwrap_or_else(|err| {
-        tracing::warn!(?err, task_id = %task.id, "merge conflict projection: lifecycle lookup failed; ignoring");
-        false
-    })
+    )?)
+}
+
+/// Whether `candidate` has no persisted `merge_queue_state` yet should project
+/// into `resolving_conflicts` because it has an active merge intent with a
+/// live handed-off conflict-resolution revision.
+pub(crate) fn is_resolving_with_active_intent(conn: &Connection, candidate: &MergingCandidate<'_>) -> Result<bool> {
+    let conflict_blocked =
+        candidate.status == TaskStatus::Blocked && candidate.blocked_reason == Some("merge_conflict");
+    if candidate.merge_queue_state.is_none()
+        && (conflict_blocked || (candidate.status == TaskStatus::InReview && candidate.blocked_reason.is_none()))
+        && candidate.has_active_merge_intent
+    {
+        has_handed_off_conflict_for_intent(conn, candidate)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Authoritative Merging-section membership predicate shared by card
+/// projection (`project`) and selective Done-section classification.
+pub(crate) fn is_in_merging_section(conn: &Connection, candidate: &MergingCandidate<'_>) -> Result<bool> {
+    if candidate.status == TaskStatus::InReview && candidate.merge_queue_state.is_some() {
+        return Ok(true);
+    }
+    let conflict_blocked =
+        candidate.status == TaskStatus::Blocked && candidate.blocked_reason == Some("merge_conflict");
+    if conflict_blocked && candidate.merge_queue_state == Some(RESOLVING_MERGE_CONFLICT) {
+        return Ok(true);
+    }
+    is_resolving_with_active_intent(conn, candidate)
 }
 
 /// Keep resolver bookkeeping blocked internally while reporting the ongoing
@@ -662,13 +700,23 @@ pub(crate) fn project(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]
         }
         let conflict_blocked =
             task.status == TaskStatus::Blocked && task.blocked_reason.as_deref() == Some("merge_conflict");
-        let resolving_with_active_intent = task.merge_queue_state.is_none()
-            && (conflict_blocked || (task.status == TaskStatus::InReview && task.blocked_reason.is_none()))
-            && task
-                .merge_intent
-                .as_ref()
-                .is_some_and(|intent| intent.status == boss_protocol::MERGE_INTENT_ACTIVE)
-            && has_handed_off_conflict_for_intent(conn, task);
+        let candidate = MergingCandidate::builder()
+            .id(&task.id)
+            .status(task.status.clone())
+            .maybe_merge_queue_state(task.merge_queue_state.as_deref())
+            .maybe_blocked_reason(task.blocked_reason.as_deref())
+            .maybe_pr_url(task.pr_url.as_deref())
+            .maybe_pr_mergeable_state(task.pr_mergeable_state.as_deref())
+            .has_active_merge_intent(
+                task.merge_intent
+                    .as_ref()
+                    .is_some_and(|intent| intent.status == boss_protocol::MERGE_INTENT_ACTIVE),
+            )
+            .build();
+        let resolving_with_active_intent = is_resolving_with_active_intent(conn, &candidate).unwrap_or_else(|err| {
+            tracing::warn!(?err, task_id = %task.id, "merge conflict projection: lifecycle lookup failed; ignoring");
+            false
+        });
         if task.merge_queue_state.as_deref() == Some(RESOLVING_MERGE_CONFLICT) && conflict_blocked {
             task.status = TaskStatus::InReview;
             task.blocked_reason = None;

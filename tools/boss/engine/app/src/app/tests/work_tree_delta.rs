@@ -612,7 +612,7 @@ async fn selective_done_sections_collapse_expand_deltas_deps_and_rollover() {
         .unwrap();
 
     // Reference time: Wednesday 2026-04-08T12:00:00Z (UTC, Sunday week-start).
-    let now_utc = boss_protocol::parse_done_timestamp_secs("2026-04-08T12:00:00Z").unwrap();
+    let now_utc = boss_engine_utils::iso8601::parse_stored_timestamp("2026-04-08T12:00:00Z").unwrap();
 
     let open_task = db
         .create_task(
@@ -824,7 +824,7 @@ async fn selective_done_sections_collapse_expand_deltas_deps_and_rollover() {
     // 5. Timezone difference & day/week rollover:
     // yesterday_task was completed at 2026-04-07T23:30:00Z.
     // At 2026-04-08T01:30:00Z in UTC-5 (Tuesday 20:30 local), it is "today" (expanded)!
-    let tz_now = boss_protocol::parse_done_timestamp_secs("2026-04-08T01:30:00Z").unwrap();
+    let tz_now = boss_engine_utils::iso8601::parse_stored_timestamp("2026-04-08T01:30:00Z").unwrap();
     let sel_minus5 = boss_protocol::DoneSectionSelection::for_local_day(
         tz_now,
         -5 * 3600,

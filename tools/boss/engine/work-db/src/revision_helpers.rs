@@ -390,15 +390,112 @@ pub(crate) fn resolve_task_id_from_selector(conn: &Connection, selector: &str) -
 ///    `revision_parent_pr_url` from the chain root's `pr_url`.
 ///
 /// Capped at a chain depth of 20 to protect against cycles in corrupt data.
-pub(crate) fn attach_revision_projections(mut tasks: Vec<Task>, chores: &[Task]) -> Vec<Task> {
+/// Minimal chain-root and sibling metadata needed by
+/// [`attach_revision_projections_with_context`] when deriving `revision_seq`
+/// and `revision_parent_pr_url` for a subset of board cards whose chain root
+/// or folded predecessor revisions are omitted (e.g. in a collapsed Done
+/// bucket).
+#[derive(Debug, Clone)]
+pub(crate) struct RevisionChainRow {
+    pub(crate) id: String,
+    pub(crate) kind: TaskKind,
+    pub(crate) parent_task_id: Option<String>,
+    pub(crate) pr_url: Option<String>,
+    pub(crate) created_at: String,
+}
+
+/// Load compact ancestor and sibling rows for every revision in `tasks` whose
+/// chain may extend outside `tasks`/`chores`. Returns immediately with zero
+/// SQL queries when `tasks` contains no revisions.
+pub(crate) fn load_revision_chain_context(
+    conn: &Connection,
+    product_id: &str,
+    tasks: &[Task],
+    chores: &[Task],
+) -> Result<Vec<RevisionChainRow>> {
+    let rev_ids: Vec<&str> = tasks
+        .iter()
+        .filter(|t| t.kind == TaskKind::Revision)
+        .map(|t| t.id.as_str())
+        .collect();
+    if rev_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let present: HashSet<&str> = tasks.iter().chain(chores.iter()).map(|t| t.id.as_str()).collect();
+    let rev_ids_json = serde_json::to_string(&rev_ids)?;
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE
+           ancestors(id, parent_task_id, depth) AS (
+             SELECT id, parent_task_id, 0 FROM tasks
+              WHERE product_id = ?1 AND deleted_at IS NULL AND status != 'archived'
+                AND id IN (SELECT value FROM json_each(?2))
+             UNION
+             SELECT t.id, t.parent_task_id, a.depth + 1
+               FROM tasks t
+               JOIN ancestors a ON t.id = a.parent_task_id
+              WHERE t.product_id = ?1 AND t.deleted_at IS NULL AND t.status != 'archived'
+                AND a.depth < 20
+           ),
+           family(id, depth) AS (
+             SELECT id, 0 FROM ancestors
+             UNION
+             SELECT t.id, f.depth + 1
+               FROM tasks t
+               JOIN family f ON t.parent_task_id = f.id
+              WHERE t.product_id = ?1 AND t.deleted_at IS NULL AND t.status != 'archived'
+                AND f.depth < 20
+           )
+         SELECT t.id, t.kind, t.parent_task_id, t.pr_url, t.created_at
+           FROM tasks t
+           JOIN (SELECT DISTINCT id FROM family) f ON f.id = t.id
+          WHERE t.product_id = ?1 AND t.deleted_at IS NULL AND t.status != 'archived'",
+    )?;
+    let rows = collect_rows(stmt.query_map(params![product_id, rev_ids_json], |row| {
+        let kind_raw: String = row.get(1)?;
+        Ok(RevisionChainRow {
+            id: row.get(0)?,
+            kind: parse_text_column::<TaskKind>(1, &kind_raw)?,
+            parent_task_id: row.get(2)?,
+            pr_url: row.get(3)?,
+            created_at: row.get(4)?,
+        })
+    })?)?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| !present.contains(row.id.as_str()))
+        .collect())
+}
+
+pub(crate) fn attach_revision_projections(tasks: Vec<Task>, chores: &[Task]) -> Vec<Task> {
+    attach_revision_projections_with_context(tasks, chores, &[])
+}
+
+pub(crate) fn attach_revision_projections_with_context(
+    mut tasks: Vec<Task>,
+    chores: &[Task],
+    extra_context: &[RevisionChainRow],
+) -> Vec<Task> {
     // Compact lookup: id → (kind, parent_task_id, pr_url)
     type Entry = (TaskKind, Option<String>, Option<String>);
     let mut lookup: std::collections::HashMap<String, Entry> = std::collections::HashMap::new();
-    for t in tasks.iter().chain(chores.iter()) {
+    let mut visible_task_ids: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(tasks.len());
+    for t in tasks.iter() {
+        visible_task_ids.insert(t.id.clone());
         lookup.insert(
             t.id.clone(),
             (t.kind.clone(), t.parent_task_id.clone(), t.pr_url.clone()),
         );
+    }
+    for t in chores.iter() {
+        lookup.insert(
+            t.id.clone(),
+            (t.kind.clone(), t.parent_task_id.clone(), t.pr_url.clone()),
+        );
+    }
+    for row in extra_context {
+        lookup
+            .entry(row.id.clone())
+            .or_insert_with(|| (row.kind.clone(), row.parent_task_id.clone(), row.pr_url.clone()));
     }
 
     /// Walk parent_task_id links to the first non-revision ancestor.
@@ -432,8 +529,10 @@ pub(crate) fn attach_revision_projections(mut tasks: Vec<Task>, chores: &[Task])
         .collect();
 
     // Group revision indices by root_id, sorted by created_at.
-    // Key: root_id → Vec<(created_at, index)> sorted by created_at.
-    let mut by_root: std::collections::HashMap<String, Vec<(String, usize)>> = std::collections::HashMap::new();
+    // Key: root_id → Vec<(created_at, Option<index into tasks>)> sorted by created_at.
+    // `None` entries represent hidden sibling revisions from `extra_context` so
+    // visible revisions retain the exact same 1-based `revision_seq` as the full tree.
+    let mut by_root: std::collections::HashMap<String, Vec<(String, Option<usize>)>> = std::collections::HashMap::new();
     for (idx, t) in tasks.iter().enumerate() {
         if t.kind == TaskKind::Revision
             && let Some((root_id, _)) = &root_info[idx]
@@ -441,7 +540,15 @@ pub(crate) fn attach_revision_projections(mut tasks: Vec<Task>, chores: &[Task])
             by_root
                 .entry(root_id.clone())
                 .or_default()
-                .push((t.created_at.clone(), idx));
+                .push((t.created_at.clone(), Some(idx)));
+        }
+    }
+    for row in extra_context {
+        if row.kind == TaskKind::Revision
+            && !visible_task_ids.contains(&row.id)
+            && let Some((root_id, _)) = chain_root(&row.id, &lookup)
+        {
+            by_root.entry(root_id).or_default().push((row.created_at.clone(), None));
         }
     }
     for entries in by_root.values_mut() {
@@ -451,8 +558,10 @@ pub(crate) fn attach_revision_projections(mut tasks: Vec<Task>, chores: &[Task])
     // Build seq map: task index → 1-based sequence number.
     let mut seq_map: std::collections::HashMap<usize, i64> = std::collections::HashMap::new();
     for entries in by_root.values() {
-        for (seq_0, (_, idx)) in entries.iter().enumerate() {
-            seq_map.insert(*idx, (seq_0 + 1) as i64);
+        for (seq_0, (_, maybe_idx)) in entries.iter().enumerate() {
+            if let Some(idx) = maybe_idx {
+                seq_map.insert(*idx, (seq_0 + 1) as i64);
+            }
         }
     }
 
