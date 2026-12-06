@@ -5,6 +5,8 @@ use serde_json::json;
 
 const GROK: &str = include_str!("testdata/grok_turns.jsonl");
 const AGY: &str = include_str!("testdata/agy_planner.jsonl");
+const KIRO: &str = include_str!("testdata/kiro.jsonl");
+const KIRO_NATIVE: &str = include_str!("testdata/kiro_native.jsonl");
 
 fn parse(text: &str) -> RunCostSnapshot {
     let mut accumulator = CostAccumulator::default();
@@ -449,4 +451,493 @@ async fn model_less_agy_snapshots_keep_the_launch_model_until_observed_or_mixed(
         .await
         .unwrap();
     assert_eq!(model_of_report(&db).0, None);
+}
+
+#[tokio::test]
+async fn captured_kiro_fixture_folds_overlapping_records_across_resume_and_replay_with_null_tokens() {
+    use boss_engine_storage_values::provider_credits::{
+        ProviderCreditBasis, ProviderCreditPortion, ProviderCreditSource, ProviderCreditUnit,
+    };
+
+    let (_db_dir, db) = open_db();
+    let product = create_product(&db);
+    let chore = create_test_chore(&db, &product, "kiro captured credits");
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    db.record_execution_launch_config(
+        &execution.id,
+        "kiro",
+        "claude-sonnet-5.5",
+        Some(boss_protocol::EffortLevel::Small),
+    )
+    .unwrap();
+    let (_, run) = db
+        .start_execution_run(&execution.id, "w", "repo", "l", "ws", "/tmp/ws")
+        .unwrap();
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let session_dir = dir.path().join("sessions").join("ws-key").join("kiro-sess-1");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let path = session_dir.join("messages.jsonl");
+    let lines: Vec<&str> = KIRO.lines().collect();
+
+    let capture = RunCostCapture::new();
+
+    // Turn 1 only, before any cumulative session_usage: overlapping
+    // turn_completion + metadata.meteringUsage + usage_summary fold to one turn.
+    std::fs::write(&path, format!("{}\n", lines[..4].join("\n"))).unwrap();
+    assert!(
+        capture
+            .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+            .await
+            .unwrap()
+    );
+    let after_turn1 = db.run_provider_credits(&run.id).unwrap().unwrap();
+    assert_eq!(after_turn1.unit, ProviderCreditUnit::KiroCredit);
+    assert!((after_turn1.main.unwrap() - 0.05240020187396351).abs() < 1e-12);
+    assert_eq!(after_turn1.auxiliary, None, "unrecorded portions stay unknown");
+    assert_eq!(after_turn1.delegated, None, "unrecorded portions stay unknown");
+    assert_eq!(after_turn1.basis, Some(ProviderCreditBasis::TurnSum));
+    let rows_turn1 = db.provider_credit_rows(&run.id).unwrap();
+    assert_eq!(rows_turn1.len(), 1);
+    assert_eq!(rows_turn1[0].entry.source, ProviderCreditSource::UsageSummary);
+    assert_eq!(rows_turn1[0].cli_version.as_deref(), Some("3.8.1"));
+
+    // Resume through turn 2 (with 1-ULP float difference + cumulative session_usage).
+    std::fs::write(&path, format!("{}\n", lines[..8].join("\n"))).unwrap();
+    capture
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap();
+    let after_turn2 = db.run_provider_credits(&run.id).unwrap().unwrap();
+    assert!((after_turn2.main.unwrap() - 0.06481525749585405).abs() < 1e-12);
+    assert_eq!(after_turn2.basis, Some(ProviderCreditBasis::SessionCumulative));
+    assert_eq!(after_turn2.auxiliary, None);
+
+    // Append turn 3 + creditSplit cumulative breakdown.
+    std::fs::write(&path, KIRO).unwrap();
+    capture
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap();
+    let after_turn3 = db.run_provider_credits(&run.id).unwrap().unwrap();
+    assert!((after_turn3.main.unwrap() - 0.0891193294527363).abs() < 1e-12);
+    assert!((after_turn3.auxiliary.unwrap() - 0.0058450264013267).abs() < 1e-12);
+    assert_eq!(after_turn3.delegated, Some(0.0));
+    assert_eq!(after_turn3.basis, Some(ProviderCreditBasis::SessionCumulative));
+
+    // Engine restart replay: forgetting the in-memory tail and re-ingesting the
+    // entire transcript must be idempotent and keep every token column NULL.
+    capture.forget(&execution.id);
+    capture
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(db.run_provider_credits(&run.id).unwrap().unwrap(), after_turn3);
+
+    let stored_rows = db.provider_credit_rows(&run.id).unwrap();
+    // 3 cumulative portions (main, auxiliary, delegated) + 3 distinct turns.
+    assert_eq!(stored_rows.len(), 6);
+    assert!(
+        stored_rows
+            .iter()
+            .filter(|row| row.turn_id.is_none())
+            .all(|row| row.entry.source == ProviderCreditSource::CreditSplit
+                && row.cli_version.as_deref() == Some("3.8.1"))
+    );
+    assert!(
+        stored_rows
+            .iter()
+            .filter(|row| row.turn_id.is_some())
+            .all(|row| row.entry.source == ProviderCreditSource::UsageSummary
+                && row.entry.portion == ProviderCreditPortion::Main)
+    );
+
+    let cost_records = db.cost_records_for_work_item(&chore.id).unwrap();
+    assert_eq!(cost_records.len(), 1);
+    let record = &cost_records[0];
+    assert_eq!(record.model.as_deref(), Some("claude-sonnet-5.5"));
+    assert_eq!(
+        (
+            record.input_tokens,
+            record.output_tokens,
+            record.cache_creation_tokens,
+            record.cache_read_tokens
+        ),
+        (None, None, None, None),
+        "token classes must stay SQL NULL (unknown), never 0 or context estimates"
+    );
+    assert_eq!(record.provider_credits.as_ref(), Some(&after_turn3));
+
+    // Truncation replaces obsolete rows instead of keeping stale creditSplit data.
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n",
+            json!({
+                "id": "truncated-usage",
+                "payload": {
+                    "type": "usage_summary",
+                    "sessionId": "kiro-sess-1",
+                    "turnId": "turn-fresh",
+                    "promptTurnSummaries": [{"unit": "credit", "usage": 0.015}]
+                }
+            })
+        ),
+    )
+    .unwrap();
+    capture
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap();
+    let after_truncation = db.run_provider_credits(&run.id).unwrap().unwrap();
+    assert!((after_truncation.main.unwrap() - 0.015).abs() < 1e-12);
+    assert_eq!(after_truncation.auxiliary, None);
+    assert_eq!(after_truncation.delegated, None);
+    assert_eq!(after_truncation.basis, Some(ProviderCreditBasis::TurnSum));
+    assert_eq!(db.provider_credit_rows(&run.id).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn kiro_partial_portions_and_sibling_session_json_stay_separate_and_contained() {
+    use boss_engine_storage_values::provider_credits::{ProviderCreditPortion, ProviderCreditSource};
+
+    let (_db_dir, db) = open_db();
+    let product = create_product(&db);
+    let chore = create_test_chore(&db, &product, "kiro partial portions");
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    let (_, run) = db
+        .start_execution_run(&execution.id, "w", "repo", "l", "ws", "/tmp/ws")
+        .unwrap();
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let session_dir = dir.path().join("sessions").join("ws-key").join("sess-partial");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    std::fs::write(
+        session_dir.join("session.json"),
+        serde_json::to_string(&json!({
+            "sessionId": "sess-partial",
+            "modelId": "claude-opus-5.5",
+            "_meta": {"kiro": {"cliVersion": "3.8.1"}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let path = session_dir.join("messages.jsonl");
+    // Only auxiliary and delegated recorded (main absent/null): main stays None.
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n",
+            json!({
+                "id": "partial-split",
+                "payload": {
+                    "type": "session_metadata",
+                    "key": "creditSplit",
+                    "value": {"main": null, "auxiliary": 0.0042, "delegated": 0.011}
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let capture = RunCostCapture::new();
+    capture
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap();
+
+    let credits = db.run_provider_credits(&run.id).unwrap().unwrap();
+    assert_eq!(credits.main, None);
+    assert_eq!(credits.basis, None);
+    assert!((credits.auxiliary.unwrap() - 0.0042).abs() < 1e-12);
+    assert!((credits.delegated.unwrap() - 0.011).abs() < 1e-12);
+
+    let rows = db.provider_credit_rows(&run.id).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.session_id == "sess-partial"
+        && row.cli_version.as_deref() == Some("3.8.1")
+        && row.entry.source == ProviderCreditSource::CreditSplit));
+    assert!(
+        rows.iter()
+            .any(|row| row.entry.portion == ProviderCreditPortion::Auxiliary)
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.entry.portion == ProviderCreditPortion::Delegated)
+    );
+
+    let cost_records = db.cost_records_for_work_item(&chore.id).unwrap();
+    assert_eq!(cost_records[0].model.as_deref(), Some("claude-opus-5.5"));
+    assert_eq!(cost_records[0].input_tokens, None);
+}
+
+#[tokio::test]
+async fn kiro_verbatim_native_fixture_derives_session_id_from_transcript_path() {
+    use boss_engine_storage_values::provider_credits::{ProviderCreditBasis, ProviderCreditSource, ProviderCreditUnit};
+
+    let (_db_dir, db) = open_db();
+    let product = create_product(&db);
+    let chore = create_test_chore(&db, &product, "kiro verbatim native");
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    let (_, run) = db
+        .start_execution_run(&execution.id, "w", "repo", "l", "ws", "/tmp/ws")
+        .unwrap();
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let session_dir = dir.path().join("sessions").join("ws-key").join("path-derived-sess");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let path = session_dir.join("messages.jsonl");
+    std::fs::write(&path, KIRO_NATIVE).unwrap();
+
+    let capture = RunCostCapture::new();
+    capture
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap();
+
+    let credits = db.run_provider_credits(&run.id).unwrap().unwrap();
+    assert_eq!(credits.unit, ProviderCreditUnit::KiroCredit);
+    assert!((credits.main.unwrap() - 0.0891193294527363).abs() < 1e-12);
+    assert!((credits.auxiliary.unwrap() - 0.0058450264013267).abs() < 1e-12);
+    assert_eq!(credits.delegated, Some(0.0));
+    assert_eq!(credits.basis, Some(ProviderCreditBasis::SessionCumulative));
+
+    let rows = db.provider_credit_rows(&run.id).unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(
+        rows.iter().all(|row| row.session_id == "path-derived-sess"),
+        "all rows must inherit session id from parent directory of messages.jsonl: {rows:?}"
+    );
+    assert!(rows.iter().any(
+        |row| row.turn_id.as_deref() == Some("turn-read") && row.entry.source == ProviderCreditSource::UsageSummary
+    ));
+}
+
+#[test]
+fn kiro_turn_completion_without_turn_id_does_not_double_count_usage_summary() {
+    let mut accumulator = CostAccumulator::default();
+    let path = Path::new("/tmp/sessions/ws/kiro-sess/messages.jsonl");
+    // Envelope `id` is a per-record event id, not a turn identity; lacking
+    // turnId/executionId/promptId it must be skipped rather than keyed by `id`.
+    accumulator.ingest(
+        path,
+        &json!({
+            "id": "event-stream-1",
+            "payload": {
+                "type": "turn_completion",
+                "credits": 0.05
+            }
+        }),
+        false,
+    );
+    accumulator.ingest(
+        path,
+        &json!({
+            "id": "event-summary-1",
+            "payload": {
+                "type": "usage_summary",
+                "turnId": "turn-1",
+                "promptTurnSummaries": [{"unit": "credit", "usage": 0.05}]
+            }
+        }),
+        false,
+    );
+    let records = accumulator.provider_credit_records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].turn_id.as_deref(), Some("turn-1"));
+    assert_eq!(records[0].amounts.len(), 1);
+    assert!((records[0].amounts[0].amount - 0.05).abs() < 1e-12);
+}
+
+#[test]
+fn kiro_credit_parser_rejects_unmeasured_shapes_and_unitless_usage() {
+    let mut accumulator = CostAccumulator::default();
+    let path = Path::new("/tmp/sessions/ws/kiro-sess/messages.jsonl");
+    for record in [
+        json!({"id": "u1", "payload": {"type": "usage_summary", "turnId": "t1", "usage": 42}}),
+        json!({"id": "u2", "payload": {"type": "usage_summary", "turnId": "t1", "credits": 42}}),
+        json!({"id": "u3", "payload": {"type": "usage_summary", "turnId": "t1", "promptTurnSummaries": [{"unit": "tokens", "usage": 42}]}}),
+        json!({"id": "u4", "payload": {"type": "usage_summary", "turnId": "t1", "promptTurnSummaries": [{"unit": "kiro_credit", "usage": 42}]}}),
+        json!({"id": "u5", "payload": {"type": "usage_summary", "turnId": "t1", "promptTurnSummaries": [{"unit": "credit", "amount": 42}]}}),
+        json!({"id": "u6", "payload": {"type": "turn_completion", "turnId": "t1", "usage": 42}}),
+        json!({"id": "u7", "payload": {"type": "turn_completion", "turnId": "t1", "credit_split": {"main": 1.0}}}),
+        json!({"id": "u8", "payload": {"type": "turn_completion", "turnId": "t1", "split": {"main": 1.0}}}),
+        json!({"id": "u9", "payload": {"type": "turn_completion", "turnId": "t1", "totalCredits": 1.0}}),
+        json!({"id": "u10", "payload": {"type": "session_usage", "credits": {"amount": 1.0}}}),
+        json!({"id": "u11", "payload": {"type": "metadata", "turnId": "t1", "meteringUsage": [{"unit": "percent", "usage": 57.7}]}}),
+        json!({"id": "u12", "payload": {"type": "metadata", "turnId": "t1", "meteringUsage": [{"unit": "credit", "value": 1.0}]}}),
+    ] {
+        accumulator.ingest(path, &record, false);
+    }
+    assert!(
+        accumulator.provider_credit_records().is_empty(),
+        "unmeasured shapes and unit-less usage must not be parsed as credits"
+    );
+}
+
+#[tokio::test]
+async fn kiro_credit_replacement_survives_restart_for_truncated_and_empty_transcripts() {
+    use boss_engine_storage_values::provider_credits::ProviderCreditBasis;
+
+    let (_db_dir, db) = open_db();
+    let product = create_product(&db);
+    let chore = create_test_chore(&db, &product, "kiro restart replacement");
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    let (_, run) = db
+        .start_execution_run(&execution.id, "w", "repo", "l", "ws", "/tmp/ws")
+        .unwrap();
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let session_dir = dir.path().join("sessions").join("ws-key").join("kiro-sess-1");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let path = session_dir.join("messages.jsonl");
+    std::fs::write(&path, KIRO).unwrap();
+
+    // Initial full capture.
+    let capture = RunCostCapture::new();
+    capture
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(db.provider_credit_rows(&run.id).unwrap().len(), 6);
+
+    // Simulate engine restart (fresh RunCostCapture) after transcript truncation
+    // to a smaller non-empty transcript: stale cumulative/aux/delegated rows
+    // must be removed, matching live truncation.
+    let restarted = RunCostCapture::new();
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n",
+            json!({
+                "id": "truncated-usage",
+                "payload": {
+                    "type": "usage_summary",
+                    "sessionId": "kiro-sess-1",
+                    "turnId": "turn-fresh",
+                    "promptTurnSummaries": [{"unit": "credit", "usage": 0.015}]
+                }
+            })
+        ),
+    )
+    .unwrap();
+    restarted
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap();
+    let after_restart_truncate = db.run_provider_credits(&run.id).unwrap().unwrap();
+    assert!((after_restart_truncate.main.unwrap() - 0.015).abs() < 1e-12);
+    assert_eq!(after_restart_truncate.auxiliary, None);
+    assert_eq!(after_restart_truncate.delegated, None);
+    assert_eq!(after_restart_truncate.basis, Some(ProviderCreditBasis::TurnSum));
+    assert_eq!(db.provider_credit_rows(&run.id).unwrap().len(), 1);
+
+    // An unreadable/missing transcript on a fresh tail must NEVER clear
+    // persisted credits.
+    let restarted_unreadable = RunCostCapture::new();
+    let missing = session_dir.join("missing.jsonl");
+    assert!(
+        restarted_unreadable
+            .capture_and_persist(&db, &execution.id, &missing, Some(dir.path()))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.run_provider_credits(&run.id).unwrap().unwrap(),
+        after_restart_truncate
+    );
+
+    // Simulate engine restart after truncation to a verified-empty transcript:
+    // persisted credit rows and headline columns must be cleared.
+    let restarted_empty = RunCostCapture::new();
+    std::fs::write(&path, "").unwrap();
+    restarted_empty
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(db.run_provider_credits(&run.id).unwrap(), None);
+    assert!(db.provider_credit_rows(&run.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn kiro_credit_replacement_survives_transient_db_failure_for_nonempty_and_empty_truncation() {
+    use boss_engine_storage_values::provider_credits::ProviderCreditBasis;
+
+    let (_db_dir, db) = open_db();
+    let product = create_product(&db);
+    let chore = create_test_chore(&db, &product, "kiro transient retry");
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    let (_, run) = db
+        .start_execution_run(&execution.id, "w", "repo", "l", "ws", "/tmp/ws")
+        .unwrap();
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let session_dir = dir.path().join("sessions").join("ws-key").join("kiro-sess-1");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let path = session_dir.join("messages.jsonl");
+    std::fs::write(&path, KIRO).unwrap();
+
+    let capture = RunCostCapture::new();
+    capture
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(db.provider_credit_rows(&run.id).unwrap().len(), 6);
+
+    // 1. Non-empty truncation + transient DB failure after poll detected truncation.
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n",
+            json!({
+                "id": "truncated-usage",
+                "payload": {
+                    "type": "usage_summary",
+                    "sessionId": "kiro-sess-1",
+                    "turnId": "turn-retry",
+                    "promptTurnSummaries": [{"unit": "credit", "usage": 0.022}]
+                }
+            })
+        ),
+    )
+    .unwrap();
+    capture.set_credit_sync_blocked_for_test(true);
+    let err = capture
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap_err();
+    assert!(err.is_transient(), "expected transient error, got {err}");
+    // Stale rows are still present until retry commits.
+    assert_eq!(db.provider_credit_rows(&run.id).unwrap().len(), 6);
+
+    // Retry with no new file change: pending replacement must still flush.
+    capture.set_credit_sync_blocked_for_test(false);
+    capture
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap();
+    let after_retry = db.run_provider_credits(&run.id).unwrap().unwrap();
+    assert!((after_retry.main.unwrap() - 0.022).abs() < 1e-12);
+    assert_eq!(after_retry.auxiliary, None);
+    assert_eq!(after_retry.delegated, None);
+    assert_eq!(after_retry.basis, Some(ProviderCreditBasis::TurnSum));
+    assert_eq!(db.provider_credit_rows(&run.id).unwrap().len(), 1);
+
+    // 2. Empty truncation + transient DB failure after poll detected truncation.
+    std::fs::write(&path, "").unwrap();
+    capture.set_credit_sync_blocked_for_test(true);
+    let err = capture
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap_err();
+    assert!(err.is_transient(), "expected transient error, got {err}");
+    assert_eq!(db.provider_credit_rows(&run.id).unwrap().len(), 1);
+
+    capture.set_credit_sync_blocked_for_test(false);
+    capture
+        .capture_and_persist(&db, &execution.id, &path, Some(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(db.run_provider_credits(&run.id).unwrap(), None);
+    assert!(db.provider_credit_rows(&run.id).unwrap().is_empty());
 }

@@ -136,6 +136,7 @@ pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> 
         compactions: row.get(25)?,
         execution_model: row.get(26)?,
         pipeline_stage: None,
+        provider_credits: None,
     })
 }
 
@@ -312,6 +313,7 @@ fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         compactions: row.get(31)?,
         inbound_turns: None,
         tool_calls_json: row.get(35)?,
+        provider_credits: None,
         experiment_arms: row.get(32)?,
         review_member_role: row.get(33)?,
         owning_task_id: row.get(34)?,
@@ -444,6 +446,7 @@ fn cost_records_for_task_ids(conn: &Connection, task_ids: &[impl AsRef<str>]) ->
     for row in rows {
         out.push(row?);
     }
+    crate::provider_credits::attach_cost_record_credits(conn, &mut out)?;
     Ok(out)
 }
 
@@ -808,6 +811,7 @@ impl WorkDb {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             fill_execution_peers(&tx, &mut runs)?;
             fill_review_guide_families(&tx, &mut runs)?;
+            crate::provider_credits::attach_usage_record_credits(&tx, &mut runs)?;
             tx.commit()?;
         }
         let mut resolved: HashMap<String, Option<String>> = HashMap::new();
@@ -1065,6 +1069,7 @@ impl WorkDb {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             fill_execution_peers(&tx, &mut runs)?;
             fill_review_guide_families(&tx, &mut runs)?;
+            crate::provider_credits::attach_usage_record_credits(&tx, &mut runs)?;
             tx.commit()?;
         }
         let mut resolved: HashMap<String, Option<String>> = HashMap::new();
@@ -1110,6 +1115,7 @@ impl WorkDb {
             since_epoch_s,
             until_epoch_s,
         )?);
+        crate::provider_credits::attach_cost_record_credits(&tx, &mut out)?;
         tx.commit()?;
         out.sort_by(|a, b| {
             a.created_at_epoch_s

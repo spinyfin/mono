@@ -417,10 +417,7 @@ impl CostAccumulator {
     }
 
     fn snapshot(&self) -> Option<RunCostSnapshot> {
-        let tool_calls_json = self
-            .native
-            .snapshot()
-            .is_none()
+        let tool_calls_json = (!self.native.has_kiro_credits() && self.native.snapshot().is_none())
             .then(|| self.tool_calls.snapshot_json())
             .flatten();
         let mut snapshot = match self.usage_snapshot() {
@@ -493,6 +490,10 @@ impl CostAccumulator {
             agent_active_ms: self.active_time.total(),
             ..Default::default()
         })
+    }
+
+    fn provider_credit_records(&self) -> Vec<boss_engine_storage_values::provider_credits::ProviderCreditRecord> {
+        self.native.provider_credit_records()
     }
 
     fn merge_from(&mut self, other: &Self) {
@@ -660,6 +661,7 @@ struct TranscriptCostTail {
     containment_root: Option<PathBuf>,
     accumulator: CostAccumulator,
     accumulator_generation: u64,
+    initial_poll_succeeded: bool,
 }
 
 impl TranscriptCostTail {
@@ -673,17 +675,28 @@ impl TranscriptCostTail {
             containment_root: containment_root.map(Path::to_owned),
             accumulator: CostAccumulator::default(),
             accumulator_generation: 0,
+            initial_poll_succeeded: false,
         })
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, bon::Builder)]
 struct RunCostTail {
     tails: BTreeMap<PathBuf, TranscriptCostTail>,
     parent_path: Option<PathBuf>,
     subagents_unreadable_reason: Option<String>,
     warned_subagents_reason: Option<String>,
     capture_provider_usage: Option<bool>,
+    /// Set whenever a transcript is reconstructed from scratch (first
+    /// successful poll after engine start/`forget`, containment reset, or
+    /// detected truncation) and cleared only after `sync_provider_credits`
+    /// commits, so stale rows cannot survive restarts or transient DB failures.
+    pending_credit_replacement: bool,
+}
+
+struct PollFileOutcome {
+    full_replacement: bool,
+    credit_reconcile: bool,
 }
 
 impl RunCostTail {
@@ -693,7 +706,7 @@ impl RunCostTail {
         containment_root: Option<&Path>,
         capture_provider_usage: bool,
         limit: u64,
-    ) -> Result<bool, CaptureError> {
+    ) -> Result<PollFileOutcome, CaptureError> {
         let replace = match self.tails.get(path) {
             Some(state)
                 if state.containment_root.is_some() && state.containment_root.as_deref() != containment_root =>
@@ -715,6 +728,8 @@ impl RunCostTail {
             .get_mut(path)
             .expect("transcript cost tail was just inserted");
         let values = state.tail.poll_through(limit).await?;
+        let is_initial = !state.initial_poll_succeeded;
+        state.initial_poll_succeeded = true;
         let mut full_replacement = replace;
         if state.tail.generation() != state.accumulator_generation {
             state.accumulator = CostAccumulator::default();
@@ -724,7 +739,13 @@ impl RunCostTail {
         for value in values {
             state.accumulator.ingest(path, &value, capture_provider_usage);
         }
-        Ok(full_replacement)
+        if let Some(session_json) = read_kiro_session_json(path, containment_root).await {
+            state.accumulator.native.observe_kiro_session_json(path, &session_json);
+        }
+        Ok(PollFileOutcome {
+            full_replacement,
+            credit_reconcile: full_replacement || is_initial,
+        })
     }
 
     async fn poll(
@@ -736,9 +757,13 @@ impl RunCostTail {
         subagent_source: SubagentSource,
     ) -> Result<bool, CaptureError> {
         self.parent_path = Some(transcript_path.to_owned());
-        let mut full_replacement = self
+        let parent_outcome = self
             .poll_file(transcript_path, containment_root, capture_provider_usage, limit)
             .await?;
+        let mut full_replacement = parent_outcome.full_replacement;
+        if parent_outcome.credit_reconcile {
+            self.pending_credit_replacement = true;
+        }
 
         let mut unreadable_reason = None;
         // Only Claude parents have sidechain transcripts; Claude assistant
@@ -776,7 +801,12 @@ impl RunCostTail {
                 .poll_file(&subagent_path, containment_root, capture_provider_usage, u64::MAX)
                 .await
             {
-                Ok(replaced) => full_replacement |= replaced,
+                Ok(outcome) => {
+                    full_replacement |= outcome.full_replacement;
+                    if outcome.credit_reconcile {
+                        self.pending_credit_replacement = true;
+                    }
+                }
                 Err(error) => {
                     if unreadable_reason.is_none() {
                         unreadable_reason = Some(format!(
@@ -795,7 +825,7 @@ impl RunCostTail {
         self.subagents_unreadable_reason.as_deref()
     }
 
-    fn snapshot(&self) -> Option<RunCostSnapshot> {
+    fn combined_accumulator(&self) -> CostAccumulator {
         let mut combined = CostAccumulator::default();
         // Fold subagent tails first and the parent tail last so the parent's
         // observed model wins deterministically over any subagent model.
@@ -814,6 +844,11 @@ impl RunCostTail {
             // become the run's first call or peak.
             combined.context = parent_state.accumulator.context.clone();
         }
+        combined
+    }
+
+    fn snapshot(&self) -> Option<RunCostSnapshot> {
+        let combined = self.combined_accumulator();
         let mut snapshot = combined.snapshot();
         if let Some(reason) = &self.subagents_unreadable_reason {
             let snap = snapshot.get_or_insert_with(RunCostSnapshot::default);
@@ -823,6 +858,33 @@ impl RunCostTail {
         }
         snapshot
     }
+
+    fn provider_credit_records(&self) -> Vec<boss_engine_storage_values::provider_credits::ProviderCreditRecord> {
+        self.combined_accumulator().provider_credit_records()
+    }
+}
+
+/// Best-effort read of Kiro's sibling `session.json` beside `messages.jsonl`
+/// for observed `modelId` and optional CLI version, refusing symlinks or paths
+/// outside `containment_root`.
+async fn read_kiro_session_json(transcript_path: &Path, containment_root: Option<&Path>) -> Option<Value> {
+    if transcript_path.file_name().and_then(|name| name.to_str()) != Some("messages.jsonl") {
+        return None;
+    }
+    let session_json = transcript_path.parent()?.join("session.json");
+    let meta = tokio::fs::symlink_metadata(&session_json).await.ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    if let Some(root) = containment_root {
+        let canonical_root = tokio::fs::canonicalize(root).await.ok()?;
+        let canonical_file = tokio::fs::canonicalize(&session_json).await.ok()?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return None;
+        }
+    }
+    let bytes = tokio::fs::read(&session_json).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn subagents_dir_for_transcript(transcript_path: &Path) -> Option<PathBuf> {
@@ -871,6 +933,8 @@ pub struct RunCostCapture {
     inner: StdMutex<HashMap<String, Arc<Mutex<RunCostTail>>>>,
     #[cfg(any(test, feature = "test-support"))]
     persist_blocked: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    credit_sync_blocked: AtomicBool,
 }
 
 /// Check a hub transcript against custody before opening it. Local paths have
@@ -893,6 +957,15 @@ impl RunCostCapture {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_persist_blocked_for_test(&self, blocked: bool) {
         self.persist_blocked.store(blocked, Ordering::SeqCst);
+    }
+
+    /// Hold [`Self::capture_and_persist`] in the transient-failure path *after*
+    /// polling the transcript (advancing the tail generation) and right before
+    /// `sync_provider_credits` commits, so tests can verify pending credit
+    /// replacement survives transient DB failures.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_credit_sync_blocked_for_test(&self, blocked: bool) {
+        self.credit_sync_blocked.store(blocked, Ordering::SeqCst);
     }
 
     pub async fn capture_and_persist(
@@ -973,17 +1046,33 @@ impl RunCostCapture {
             }
             state.warned_subagents_reason = current_reason;
         }
-        let mut snapshot = match state.snapshot() {
-            Some(snapshot) => snapshot,
-            None if full_replacement => RunCostSnapshot::default(),
-            None => return Ok(false),
-        };
-        snapshot.full_replacement |= full_replacement;
-        // Keep the per-execution lock through the DB assignment so two hooks
-        // cannot persist cumulative snapshots out of order.
-        work_db
-            .set_run_cost_snapshot(execution_id, snapshot)
-            .map_err(|error| CaptureError::Transient(error.to_string()))
+        let credit_records = state.provider_credit_records();
+        let credit_full_replacement = full_replacement || state.pending_credit_replacement;
+        let sync_credits = !credit_records.is_empty() || credit_full_replacement;
+        let mut wrote = false;
+        if let Some(mut snapshot) = match state.snapshot() {
+            Some(snapshot) => Some(snapshot),
+            None if full_replacement => Some(RunCostSnapshot::default()),
+            None => None,
+        } {
+            snapshot.full_replacement |= full_replacement;
+            // Keep the per-execution lock through the DB assignment so two hooks
+            // cannot persist cumulative snapshots out of order.
+            wrote |= work_db
+                .set_run_cost_snapshot(execution_id, snapshot)
+                .map_err(|error| CaptureError::Transient(error.to_string()))?;
+        }
+        if sync_credits {
+            #[cfg(any(test, feature = "test-support"))]
+            if self.credit_sync_blocked.load(Ordering::SeqCst) {
+                return Err(CaptureError::Transient("credit sync blocked for test".to_owned()));
+            }
+            wrote |= work_db
+                .sync_provider_credits(execution_id, &credit_records, credit_full_replacement)
+                .map_err(|error| CaptureError::Transient(error.to_string()))?;
+            state.pending_credit_replacement = false;
+        }
+        Ok(wrote)
     }
 
     pub fn forget(&self, execution_id: &str) {

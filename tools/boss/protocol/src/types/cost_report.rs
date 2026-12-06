@@ -23,6 +23,14 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Canonical driver slug for Kiro (`kiro-cli`). Kept alongside the cost wire
+/// types until production model registration lands so capture, reporting and
+/// exclusions share one constant without registering production allocation.
+pub const DRIVER_SLUG_KIRO: &str = "kiro";
+
+/// Canonical credit unit string for Kiro runs.
+pub const PROVIDER_CREDIT_UNIT_KIRO: &str = "kiro_credit";
+
 fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
@@ -31,19 +39,95 @@ fn is_unknown_input_convention(value: &crate::InputConvention) -> bool {
     *value == crate::InputConvention::Unknown
 }
 
+/// Per-run provider credits stored in a non-token unit (for example Kiro
+/// credits). Main, auxiliary and delegated portions stay separate; an
+/// unrecorded portion is `None` (unknown, never zero).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct RunProviderCredits {
+    /// Canonical unit identifier (e.g. `"kiro_credit"`).
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auxiliary: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated: Option<f64>,
+    /// How the headline `main` amount was assembled (`"session_cumulative"`,
+    /// `"turn_sum"`, or `"mixed"`), when `main` is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<String>,
+}
+
+/// Credit-only aggregate in one provider unit across a set of runs.
+///
+/// Main, auxiliary and delegated portions are summed independently and never
+/// combined with each other, with tokens, or with dollars. A portion with no
+/// recorded value on any run stays `None` (unknown, never zero). When only a
+/// subset of credited runs reported a portion, its sum is kept alongside the
+/// exact run count (`runs_with_*`) so callers present it as a floor rather than
+/// a complete sum.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ProviderCreditTotals {
+    /// Canonical unit identifier (e.g. `"kiro_credit"`).
+    pub unit: String,
+    /// Runs that recorded at least one credit portion in this unit.
+    pub runs_with_credits: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<f64>,
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_with_main: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auxiliary: Option<f64>,
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_with_auxiliary: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated: Option<f64>,
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_with_delegated: u32,
+}
+
+impl ProviderCreditTotals {
+    pub fn main_partial(&self) -> bool {
+        self.runs_with_main > 0 && self.runs_with_main < self.runs_with_credits
+    }
+
+    pub fn auxiliary_partial(&self) -> bool {
+        self.runs_with_auxiliary > 0 && self.runs_with_auxiliary < self.runs_with_credits
+    }
+
+    pub fn delegated_partial(&self) -> bool {
+        self.runs_with_delegated > 0 && self.runs_with_delegated < self.runs_with_credits
+    }
+}
+
+/// How many runs folded into a measurement were intentionally unpriced under
+/// a named cause when a USD estimate was requested (for example
+/// `subscription_unpriced` or `credit_billed_unpriced`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnpricedCauseCount {
+    pub cause: String,
+    pub runs: u32,
+}
+
 /// Aggregate token/cost figures for a set of `work_runs` rows. Shared
 /// shape used at every granularity — a single bucket, a task's
 /// overall total, a report's grand total.
 ///
-/// `runs_total == runs_measured + runs_unmeasured`. `runs_zero` is a
-/// subset of `runs_measured` (a measured run whose recorded tokens
-/// happen to be exactly zero, e.g. a run that failed before calling
-/// a model). A run is measured when any token category is present.
-/// Unmeasured runs are excluded from category sums and do not make a
-/// measured category unknown. A category is NULL when no run was
-/// measured, or when any measured run lacks that category.
-/// `total_tokens` sums available categories on measured runs; when
-/// `tokens_partial` is true it is a lower bound, not a complete total.
+/// `runs_total == runs_measured + runs_unmeasured + runs_excluded_credit_billed`.
+/// `runs_zero` is a subset of `runs_measured` (a measured run whose recorded
+/// tokens happen to be exactly zero, e.g. a run that failed before calling a
+/// model). A run is measured when any token category is present. Unmeasured and
+/// credit-billed runs are excluded from token category sums and do not make a
+/// measured category unknown. Provider credits are aggregated separately per
+/// unit in `provider_credits` and are never combined with tokens or dollars.
+/// A category is NULL when no run was measured, or when any measured run lacks
+/// that category. `total_tokens` sums available categories on measured runs;
+/// when `tokens_partial` is true it is a lower bound, not a complete total.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CostMeasurement {
@@ -109,6 +193,24 @@ pub struct CostMeasurement {
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     #[builder(default)]
     pub unsplit_cache_write_runs: u32,
+    /// Credit-billed runs (for example Kiro) folded into this measurement:
+    /// excluded from every token total (never counted as zero tokens) and
+    /// aggregated separately by unit in [`Self::provider_credits`].
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[builder(default)]
+    pub runs_excluded_credit_billed: u32,
+    /// Credit-only totals grouped by provider credit unit (e.g. `kiro_credit`).
+    /// Distinct units are never summed together, and credits are never combined
+    /// with tokens or dollars.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub provider_credits: Vec<ProviderCreditTotals>,
+    /// Named causes explaining runs deliberately left unpriced when a USD
+    /// estimate was requested (e.g. `credit_billed_unpriced`,
+    /// `subscription_unpriced`). Empty when USD was not requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub unpriced_causes: Vec<UnpricedCauseCount>,
 }
 
 /// One labelled slice of a [`WindowCostReport`] breakdown (by
@@ -279,6 +381,38 @@ pub struct UnmeasuredKindCount {
     pub kind: String,
     pub count: u32,
 }
+/// One credit-billed run listed beside the token ranking in `boss cost top`.
+/// Kept out of [`TopCostReport::rows`] so credits are never mixed with or
+/// ranked alongside tokens.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CostCreditTopRow {
+    pub execution_id: String,
+    pub run_id: String,
+    pub work_item_id: String,
+    pub short_id: Option<i64>,
+    pub kind: String,
+    pub name: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_epoch_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_credits: Option<RunProviderCredits>,
+    /// Named cause explaining why no USD estimate is reported when USD was
+    /// requested (e.g. `credit_billed_unpriced`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpriceable_cause: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub caveats: Vec<crate::UsageCaveat>,
+}
+
 /// Output shape for `boss cost top` — the highest-token-cost runs
 /// recorded in `[since_epoch_s, until_epoch_s)`, ranked descending by
 /// `total_tokens`.
@@ -291,6 +425,26 @@ pub struct TopCostReport {
     /// rather than sorted as if they cost zero. Counted here so the
     /// omission is visible instead of silent.
     pub excluded_unmeasured_count: u32,
+    /// Credit-billed runs (for example Kiro) in the window left out of the
+    /// token ranking (`rows`) instead of being scored as zero tokens.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[builder(default)]
+    pub excluded_credit_billed_count: u32,
+    /// Top credit-billed runs ranked separately by recorded credit amount,
+    /// capped at `limit`. Never combined with `rows`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub credit_rows: Vec<CostCreditTopRow>,
+    /// `true` when more credit-billed runs matched the window than `limit`
+    /// allowed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub credit_rows_truncated: bool,
+    /// Credit-only totals across all credit-billed runs in the window, grouped
+    /// by unit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub credit_totals: Vec<ProviderCreditTotals>,
     /// Coordinator sessions in the window whose usage is unknown (also
     /// counted in `excluded_unmeasured_count`), so an unreadable coordinator
     /// is shown as unknown rather than silently missing.

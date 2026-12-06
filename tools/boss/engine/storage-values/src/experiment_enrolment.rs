@@ -1,3 +1,5 @@
+use boss_protocol::DRIVER_SLUG_KIRO;
+
 use crate::RecordedLaunchArm;
 
 const STOPPED: &str = "stopped";
@@ -42,6 +44,12 @@ pub fn experiment_enrolment<'a>(
         }
         return Enrolment::NotRecorded;
     };
+    if first_driver == Some(DRIVER_SLUG_KIRO) {
+        // Credit-billed Kiro families expose credits rather than exact token
+        // classes and are never applicable to token experiments, even if an
+        // experiment names `kiro` in `applicable_drivers`.
+        return Enrolment::NotApplicable;
+    }
     if let Some(drivers) = applicable_drivers {
         let applicable = first_driver.is_some_and(|driver| drivers.contains(&driver));
         if !applicable {
@@ -70,5 +78,27 @@ pub fn experiment_enrolment<'a>(
         Enrolment::Arm(first)
     } else {
         Enrolment::Mixed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kiro_is_not_applicable_even_when_explicitly_listed() {
+        let arms = [RecordedLaunchArm::Arm("treatment".to_owned())];
+        assert_eq!(
+            experiment_enrolment(&arms, Some(DRIVER_SLUG_KIRO), None),
+            Enrolment::NotApplicable
+        );
+        assert_eq!(
+            experiment_enrolment(&arms, Some(DRIVER_SLUG_KIRO), Some(&[DRIVER_SLUG_KIRO])),
+            Enrolment::NotApplicable
+        );
+        assert_eq!(
+            experiment_enrolment(&arms, Some("claude"), Some(&["claude", DRIVER_SLUG_KIRO])),
+            Enrolment::Arm("treatment")
+        );
     }
 }

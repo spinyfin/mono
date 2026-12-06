@@ -586,37 +586,6 @@ fn format_top_row_usd(row: &boss_protocol::CostTopRow) -> String {
     }
 }
 
-fn print_measurement_summary(m: &CostMeasurement) {
-    if m.runs_measured == 0 && m.runs_unmeasured > 0 {
-        println!(
-            "  Total tokens: unknown — none of the {} run(s) here have recorded token data",
-            m.runs_total
-        );
-    } else {
-        println!("  Total tokens: {}", format_tokens(m.total_tokens));
-        println!(
-            "    input={} output={} cache_write={} cache_read={}",
-            format_optional_tokens(m.input_tokens),
-            format_optional_tokens(m.output_tokens),
-            format_optional_tokens(m.cache_creation_tokens),
-            format_optional_tokens(m.cache_read_tokens),
-        );
-    }
-    if m.tokens_partial {
-        println!("  Token totals are a lower bound; unknown categories are not counted.");
-    }
-    for reason in &m.usage_unavailable {
-        println!("  usage_unavailable: {reason}");
-    }
-    println!(
-        "  Runs: {} measured, {} unmeasured (no token data recorded), {} recorded zero",
-        m.runs_measured, m.runs_unmeasured, m.runs_zero,
-    );
-    if let Some(summary) = format_measurement_usd_summary(m) {
-        println!("  Estimated cost: {summary}");
-    }
-}
-
 fn print_pricing_gaps(gaps: &[String]) {
     if gaps.is_empty() {
         return;
@@ -625,121 +594,6 @@ fn print_pricing_gaps(gaps: &[String]) {
     println!(
         "  USD estimate excludes these models (unverified rates or incomplete usage): {}",
         gaps.join(", ")
-    );
-}
-
-fn print_task_cost_report(report: &TaskCostReport, tz: &DisplayTz) {
-    let label = boss_protocol::short_id_label(report.short_id).unwrap_or_else(|| report.work_item_id.clone());
-    println!("Cost for {label}: {}", report.name);
-    println!(
-        "Generated {} ({})",
-        format_epoch(report.generated_at_epoch_s, tz),
-        tz.label
-    );
-    println!();
-    print_measurement_summary(&report.overall);
-    print_pricing_gaps(&report.pricing_gaps);
-
-    if report.by_execution.is_empty() {
-        println!();
-        println!("  No executions recorded for this work item yet.");
-        return;
-    }
-    println!();
-    let mut table = new_dynamic_table(vec![
-        "EXECUTION",
-        "KIND",
-        "STATUS",
-        "MODEL(S)",
-        "TOKENS",
-        "MEASURED",
-        "UNMEASURED",
-    ]);
-    for row in &report.by_execution {
-        let models = if row.models.is_empty() {
-            "—".to_owned()
-        } else {
-            row.models.join(", ")
-        };
-        table.add_row(vec![
-            row.execution_id.as_str(),
-            row.kind.as_str(),
-            row.status.as_str(),
-            models.as_str(),
-            &format_measurement_tokens(&row.measurement),
-            &row.measurement.runs_measured.to_string(),
-            &row.measurement.runs_unmeasured.to_string(),
-        ]);
-    }
-    print_table(table);
-}
-
-fn print_cost_buckets(title: &str, buckets: &[CostBucket], caveat: Option<&str>) {
-    println!();
-    println!("{title}:");
-    if let Some(caveat) = caveat {
-        println!("  NOTE: {caveat}");
-    }
-    if buckets.is_empty() {
-        println!("  (no runs)");
-        return;
-    }
-    let mut table = new_dynamic_table(vec!["LABEL", "TOKENS", "MEASURED", "UNMEASURED", "ZERO"]);
-    for bucket in buckets {
-        table.add_row(vec![
-            bucket.label.as_str(),
-            &format_measurement_tokens(&bucket.measurement),
-            &bucket.measurement.runs_measured.to_string(),
-            &bucket.measurement.runs_unmeasured.to_string(),
-            &bucket.measurement.runs_zero.to_string(),
-        ]);
-    }
-    print_table(table);
-}
-
-fn print_window_cost_report(report: &WindowCostReport, tz: &DisplayTz) {
-    println!(
-        "Cost from {} to {} ({})",
-        format_epoch(report.since_epoch_s, tz),
-        format_epoch(report.until_epoch_s, tz),
-        tz.label,
-    );
-    if report.spans_capture_boundary {
-        println!();
-        println!(
-            "  WARNING: this window starts before per-run token capture began ({}). Runs before that \
-             instant have no recorded tokens and are excluded from every total below — these figures \
-             are a FLOOR on the window's real spend, not a complete total.",
-            format_epoch(report.capture_start_epoch_s, tz),
-        );
-    } else if report.overall.runs_unmeasured > 0 {
-        println!();
-        println!(
-            "  WARNING: {} run(s) in this window have no recorded tokens and are excluded from every \
-             total below — these figures are a FLOOR on the window's real spend, not a complete total.",
-            report.overall.runs_unmeasured,
-        );
-    }
-    println!();
-    print_measurement_summary(&report.overall);
-    print_pricing_gaps(&report.pricing_gaps);
-
-    print_cost_buckets("BY DRIVER", &report.by_driver, None);
-    print_cost_buckets("BY EXECUTION KIND", &report.by_kind, None);
-    print_cost_buckets("BY MODEL", &report.by_model, None);
-    print_cost_buckets(
-        "BY REASONING MODE",
-        &report.by_reasoning,
-        Some(
-            "these labels reflect each work item's current setting, not necessarily the setting in force when a run executed.",
-        ),
-    );
-    print_cost_buckets(
-        "BY EFFORT LEVEL",
-        &report.by_effort_level,
-        Some(
-            "these labels reflect each work item's current setting, not necessarily the setting in force when a run executed.",
-        ),
     );
 }
 
@@ -778,12 +632,19 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
             println!("    {} x {}: unknown tokens", entry.count, entry.kind);
         }
     }
+    if report.excluded_credit_billed_count > 0 {
+        println!(
+            "  {} credit-billed run(s) left out of token ranking (not scored as zero tokens).",
+            report.excluded_credit_billed_count,
+        );
+    }
     print!("{}", format_unmeasured_coordinators(report));
     print_pricing_gaps(&report.pricing_gaps);
 
     if report.rows.is_empty() {
         println!();
-        println!("  No measured runs in this window.");
+        println!("  No measured token runs in this window.");
+        credits::print_credit_top_section(report, tz);
         return;
     }
     println!();
@@ -831,6 +692,7 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
             report.limit
         );
     }
+    credits::print_credit_top_section(report, tz);
 }
 
 // ── `boss cost rows` ──────────────────────────────────────────────────
@@ -1040,6 +902,12 @@ fn print_usage_coverage(coverage: &boss_protocol::UsageCoverage) {
         "  Coverage: {} complete, {} partial (some token classes unreported), {} recorded zero, {} unmeasured (unknown, not counted as zero)",
         coverage.runs_complete, coverage.runs_partial, coverage.runs_zero, coverage.runs_unmeasured,
     );
+    if coverage.runs_excluded_credit_billed > 0 {
+        println!(
+            "  Credit-billed runs left out of token coverage: {} (reported separately in credits, never counted as zero tokens)",
+            coverage.runs_excluded_credit_billed,
+        );
+    }
     if let Some(priceable) = coverage.runs_priceable {
         println!("  USD estimate covers {priceable} of {} run(s)", coverage.runs_total);
     }
@@ -1069,6 +937,13 @@ fn print_usage_groups(groups: &[boss_protocol::UsageGroup], depth: UsageDepth, u
             group.measurement.runs_measured,
             group.measurement.runs_total,
         );
+        if credits::measurement_has_credits(&group.measurement) {
+            println!(
+                "{}  credits: {}",
+                "  ".repeat(level),
+                credits::format_measurement_credits_cell(&group.measurement)
+            );
+        }
         println!("{}  calls: {}", "  ".repeat(level), format_call_stats(&group.calls));
         println!(
             "{}  tools: {}",
@@ -1089,6 +964,7 @@ fn print_usage_tree(
     depth: UsageDepth,
     usd: bool,
 ) {
+    let show_credits = tree_has_credits(tasks, taskless);
     let rows = usage_tree_rows(tasks, taskless, depth, usd);
     if rows.is_empty() {
         println!("  (no runs)");
@@ -1110,6 +986,9 @@ fn print_usage_tree(
         "POLL/WAIT/CI*",
         "CAVEATS",
     ];
+    if show_credits {
+        headers.push("CREDITS");
+    }
     if usd {
         headers.push("USD (EST)");
     }
@@ -1118,6 +997,19 @@ fn print_usage_tree(
         table.add_row(row);
     }
     print_table(table);
+}
+
+fn tree_has_credits(tasks: &[boss_protocol::TaskUsageNode], taskless: &[boss_protocol::ExecutionUsageNode]) -> bool {
+    tasks.iter().any(task_node_has_credits)
+        || taskless
+            .iter()
+            .any(|e| credits::measurement_has_credits(&e.measurement))
+}
+
+fn task_node_has_credits(task: &boss_protocol::TaskUsageNode) -> bool {
+    credits::measurement_has_credits(&task.direct)
+        || task.inclusive.as_ref().is_some_and(credits::measurement_has_credits)
+        || task.revisions.iter().any(task_node_has_credits)
 }
 
 const NOT_RECORDED: &str = "not recorded";
@@ -1141,20 +1033,14 @@ fn usage_tree_rows(
     depth: UsageDepth,
     usd: bool,
 ) -> Vec<Vec<String>> {
-    fn usd_cell(value: Option<f64>, partial: bool) -> String {
-        match value {
-            Some(usd) if partial => format!("{} (partial)", format_usd_estimate(usd)),
-            Some(usd) => format_usd_estimate(usd),
-            None => "—".to_owned(),
-        }
-    }
-
+    let show_credits = tree_has_credits(tasks, taskless);
     fn push_task(
         rows: &mut Vec<Vec<String>>,
         task: &boss_protocol::TaskUsageNode,
         nested: bool,
         depth: UsageDepth,
         usd: bool,
+        show_credits: bool,
     ) {
         let label = boss_protocol::short_id_label(task.short_id).unwrap_or_else(|| task.task_id.clone());
         let name = format!("{}{label}: {}", if nested { "  ↳ " } else { "" }, task.name);
@@ -1190,17 +1076,20 @@ fn usage_tree_rows(
             poll_wait_ci,
             String::new(),
         ];
+        if show_credits {
+            row.push(credits::format_measurement_credits_cell(&task.direct));
+        }
         if usd {
-            row.push(usd_cell(task.direct.estimated_usd, task.direct.estimated_usd_partial));
+            row.push(credits::measurement_usd_cell(&task.direct, format_usd_estimate));
         }
         rows.push(row);
         if depth != UsageDepth::Task {
             for execution in &task.executions {
-                push_execution(rows, execution, "    ", depth, usd);
+                push_execution(rows, execution, "    ", depth, usd, show_credits);
             }
         }
         for revision in &task.revisions {
-            push_task(rows, revision, true, depth, usd);
+            push_task(rows, revision, true, depth, usd, show_credits);
         }
     }
 
@@ -1210,6 +1099,7 @@ fn usage_tree_rows(
         indent: &str,
         depth: UsageDepth,
         usd: bool,
+        show_credits: bool,
     ) {
         let [rounds, peak, compacted] = if let Some(context) = &execution.coordinator_context {
             let [rounds, ..] = node_call_cells(&execution.calls);
@@ -1238,10 +1128,13 @@ fn usage_tree_rows(
             poll_wait_ci,
             String::new(),
         ];
+        if show_credits {
+            row.push(credits::format_measurement_credits_cell(&execution.measurement));
+        }
         if usd {
-            row.push(usd_cell(
-                execution.measurement.estimated_usd,
-                execution.measurement.estimated_usd_partial,
+            row.push(credits::measurement_usd_cell(
+                &execution.measurement,
+                format_usd_estimate,
             ));
         }
         rows.push(row);
@@ -1263,6 +1156,9 @@ fn usage_tree_rows(
                 String::new(),
                 String::new(),
             ];
+            if show_credits {
+                row.push(String::new());
+            }
             if usd {
                 row.push(String::new());
             }
@@ -1270,8 +1166,11 @@ fn usage_tree_rows(
         }
         if depth == UsageDepth::Run {
             for run in &execution.runs {
+                let credit_billed = execution.driver.as_deref() == Some(boss_protocol::DRIVER_SLUG_KIRO)
+                    || run.provider_credits.is_some();
                 let tokens = match run.total_tokens {
                     Some(total) => format_token_total(total, run.coverage == boss_protocol::RunCoverage::Partial),
+                    None if credit_billed => "— (credit-billed)".to_owned(),
                     None => "unknown".to_owned(),
                 };
                 let caveats: Vec<&str> = run.caveats.iter().map(|caveat| caveat.code.as_str()).collect();
@@ -1293,6 +1192,12 @@ fn usage_tree_rows(
                     poll_wait_ci,
                     caveats.join(","),
                 ];
+                if show_credits {
+                    row.push(credits::format_run_credits_cell(
+                        run.provider_credits.as_ref(),
+                        credit_billed,
+                    ));
+                }
                 if usd {
                     row.push(match (run.estimated_usd, run.unpriceable_cause.as_deref()) {
                         (Some(value), _) => format_usd_estimate(value),
@@ -1307,7 +1212,7 @@ fn usage_tree_rows(
 
     let mut rows = Vec::new();
     for task in tasks {
-        push_task(&mut rows, task, false, depth, usd);
+        push_task(&mut rows, task, false, depth, usd, show_credits);
     }
     for execution in taskless {
         let heading = execution
@@ -1315,12 +1220,9 @@ fn usage_tree_rows(
             .clone()
             .unwrap_or_else(|| format!("(no task) {}", execution.work_item_id));
         let mut row = vec![heading];
-        row.resize(14, String::new());
-        if usd {
-            row.push(String::new());
-        }
+        row.resize(14 + usize::from(show_credits) + usize::from(usd), String::new());
         rows.push(row);
-        push_execution(&mut rows, execution, "  ", depth, usd);
+        push_execution(&mut rows, execution, "  ", depth, usd, show_credits);
     }
     rows
 }
@@ -1580,7 +1482,9 @@ fn format_token_total(value: i64, partial: bool) -> String {
 }
 
 fn format_measurement_tokens(value: &CostMeasurement) -> String {
-    if value.runs_measured == 0 && value.runs_unmeasured > 0 {
+    if value.runs_measured == 0 && value.runs_unmeasured == 0 && value.runs_excluded_credit_billed > 0 {
+        "— (credit-billed)".into()
+    } else if value.runs_measured == 0 && value.runs_unmeasured > 0 {
         "unknown".into()
     } else {
         let mut text = format_token_total(value.total_tokens, value.tokens_partial);
@@ -2132,6 +2036,31 @@ fn print_usage_series_report(report: &boss_protocol::TokenUsageSeriesReport, usd
             );
         } else {
             println!("  NOTE ({}): {}", note.code, note.detail);
+        }
+    }
+    if report.coverage.runs_excluded_credit_billed > 0
+        || report.coverage.executions_excluded_credit_billed > 0
+        || report.coverage.tasks_excluded_credit_billed > 0
+    {
+        let mut parts = Vec::new();
+        if report.coverage.runs_excluded_credit_billed > 0 {
+            parts.push(format!("{} run(s)", report.coverage.runs_excluded_credit_billed));
+        }
+        if report.coverage.executions_excluded_credit_billed > 0 {
+            parts.push(format!(
+                "{} execution(s)",
+                report.coverage.executions_excluded_credit_billed
+            ));
+        }
+        if report.coverage.tasks_excluded_credit_billed > 0 {
+            parts.push(format!("{} task(s)", report.coverage.tasks_excluded_credit_billed));
+        }
+        println!(
+            "  Left out of token series: {} credit-billed (not counted as zero tokens)",
+            parts.join(", "),
+        );
+        for totals in &report.coverage.excluded_credit_totals {
+            println!("    Credits: {}", credits::format_credit_totals_line(totals));
         }
     }
     print_observed_experiments(&report.observed_experiments);
@@ -2948,6 +2877,14 @@ mod experiment_tests;
 #[cfg(test)]
 #[path = "cost_duration_tests.rs"]
 mod duration_tests;
+
+#[path = "cost_credits.rs"]
+mod credits;
+
+#[path = "cost_reports.rs"]
+mod reports;
+
+use reports::{print_measurement_summary, print_task_cost_report, print_window_cost_report};
 
 #[path = "cost_experiment_health.rs"]
 mod experiment_health;

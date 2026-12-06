@@ -8,9 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DriverSource,
-    ExecutionKind, InputConvention, RunCoverage, RunToolCalls, SpendClass, TokenClasses, UsageCaveat, UsageDimension,
-    coordinator_usage_kind_label, is_coordinator_usage_kind,
+    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO,
+    DriverSource, ExecutionKind, InputConvention, RunCoverage, RunToolCalls, SpendClass, TokenClasses, UsageCaveat,
+    UsageDimension, coordinator_usage_kind_label, is_coordinator_usage_kind,
 };
 
 use crate::end_reason::{EndReason, EndReasonInput, classify_end_reason};
@@ -52,6 +52,10 @@ pub mod caveat {
     /// live implementation execution on the same work item. Detail lists the
     /// overlapping execution id(s).
     pub const OVERLAPPING_EXECUTION: &str = "overlapping_execution";
+    /// A credit-billed run (for example Kiro): billed in provider credits
+    /// rather than exact token classes, so token classes stay unknown (NULL)
+    /// and the run is left out of token totals and comparisons.
+    pub const CREDIT_BILLED: &str = "credit_billed";
 }
 
 /// Why a run has no USD estimate. Closed for this engine build.
@@ -62,6 +66,10 @@ pub mod cause {
     /// API list prices do not apply even where a model name matches the rate
     /// table.
     pub const SUBSCRIPTION_UNPRICED: &str = "subscription_unpriced";
+    /// A credit-billed driver (Kiro): billed in provider credits with no
+    /// recorded USD valuation rate, so API list prices never apply even where a
+    /// model name matches the rate table.
+    pub const CREDIT_BILLED_UNPRICED: &str = "credit_billed_unpriced";
     /// No driver recorded, so the input convention is unknown.
     pub const DRIVER_UNKNOWN: &str = "driver_unknown";
     /// Gross `input` already contains the cache reads, so the flat pricing
@@ -71,6 +79,31 @@ pub mod cause {
     pub const TOKENS_INCOMPLETE: &str = "tokens_incomplete";
     /// The observed model is absent or has no complete price in the table.
     pub const UNKNOWN_MODEL: &str = "unknown_model";
+}
+
+pub use boss_protocol::DEFAULT_NO_TOKEN_USAGE_REASON;
+
+/// Whether `driver` is billed in provider credits rather than provider tokens.
+pub fn is_credit_billed_driver(driver: Option<&str>) -> bool {
+    driver == Some(DRIVER_SLUG_KIRO)
+}
+
+/// Whether a run is credit-billed (driver is Kiro, or credits were recorded
+/// without provider token classes).
+pub fn is_credit_billed_run(driver: Option<&str>, tokens: RunTokens, has_provider_credits: bool) -> bool {
+    is_credit_billed_driver(driver) || (has_provider_credits && !tokens.is_measured())
+}
+
+/// Whether a USD unpriceable cause is a deliberate driver-billing exclusion
+/// rather than a missing rate-table entry or incomplete token capture.
+pub fn is_driver_unpriced_cause(cause: &str) -> bool {
+    cause == cause::SUBSCRIPTION_UNPRICED || cause == cause::CREDIT_BILLED_UNPRICED
+}
+
+/// Strips the default token-absence sentinel on credit-billed runs while
+/// preserving real capture errors (e.g. unreadable transcripts).
+pub fn effective_usage_unavailable(usage_unavailable: Option<&str>, credit_billed: bool) -> Option<&str> {
+    usage_unavailable.filter(|reason| !(credit_billed && *reason == DEFAULT_NO_TOKEN_USAGE_REASON))
 }
 
 /// Value used for "no value" in every dimension, so filters can name it.
@@ -156,14 +189,23 @@ impl RunFacts<'_> {
         self
     }
 
+    /// Whether this run is billed in provider credits (for example Kiro) rather
+    /// than provider tokens.
+    pub(crate) fn is_credit_billed(&self) -> bool {
+        is_credit_billed_run(self.driver, run_tokens(self.rec), self.rec.provider_credits.is_some())
+    }
+
     /// This run as the shared accumulator sees it.
     pub(crate) fn sample(&self) -> RunSample<'_> {
+        let credit_billed = self.is_credit_billed();
         RunSample {
             tokens: run_tokens(self.rec),
             agent_active_ms: self.rec.agent_active_ms,
-            usage_unavailable: self.rec.usage_unavailable.as_deref(),
+            usage_unavailable: effective_usage_unavailable(self.rec.usage_unavailable.as_deref(), credit_billed),
             usd: self.usd,
             convention: self.convention,
+            credit_billed,
+            provider_credits: self.rec.provider_credits.as_ref(),
         }
     }
 
@@ -471,6 +513,12 @@ pub(crate) fn priceable_tokens<'a>(
     cache_creation_1h: Option<i64>,
 ) -> Result<(PricedTokens, &'a str), &'static str> {
     // Order matters: the first rule that applies is the reported cause.
+    // Check credit-billed drivers before token coverage: Kiro leaves token
+    // classes NULL by design and must never be priced with API rates even when
+    // its model name matches a priced Claude/OpenAI model.
+    if is_credit_billed_driver(driver) {
+        return Err(cause::CREDIT_BILLED_UNPRICED);
+    }
     if tokens.coverage() == RunCoverage::Unmeasured {
         return Err(cause::UNMEASURED);
     }
@@ -536,9 +584,13 @@ pub fn price_run_tokens(
 }
 
 fn price_run(rec: &UsageRunRecord, driver: Option<&str>, pricer: Option<&dyn UsdEstimator>) -> UsdOutcome {
+    let tokens = run_tokens(rec);
+    if pricer.is_some() && is_credit_billed_run(driver, tokens, rec.provider_credits.is_some()) {
+        return UsdOutcome::Unpriceable(cause::CREDIT_BILLED_UNPRICED);
+    }
     price_run_tokens(
         driver,
-        run_tokens(rec),
+        tokens,
         rec.run_model.as_deref(),
         rec.cache_creation_5m_tokens,
         rec.cache_creation_1h_tokens,
@@ -562,6 +614,9 @@ pub struct CaveatInput<'a> {
     /// Implementation peers whose active interval overlapped this run's.
     /// Empty when the caller has no peer set (cost records do not).
     pub overlapping_executions: Option<&'a [String]>,
+    /// Canonical provider credit unit recorded on this run (e.g. `kiro_credit`),
+    /// when any credit portion was recorded.
+    pub provider_credit_unit: Option<&'a str>,
 }
 
 /// Single source of truth for per-run caveat predicates. Detail strings are
@@ -604,7 +659,12 @@ pub(crate) fn visit_run_caveats(
             Some(format!("not reported: {}", missing.join(", ")))
         });
     }
-    if let Some(reason) = input.usage_unavailable {
+    let credit_billed = is_credit_billed_run(input.driver, input.tokens, input.provider_credit_unit.is_some());
+    if credit_billed {
+        let unit = input.provider_credit_unit;
+        visit(caveat::CREDIT_BILLED, &|| unit.map(str::to_owned));
+    }
+    if let Some(reason) = effective_usage_unavailable(input.usage_unavailable, credit_billed) {
         visit(caveat::USAGE_UNAVAILABLE, &|| Some(reason.to_owned()));
     }
     if !overlapping.is_empty() {
@@ -656,6 +716,7 @@ fn visit_caveats(
             .created_at_epoch_s(rec.run_created_at_epoch_s)
             .capture_start_epoch_s(ctx.capture_start_epoch_s)
             .overlapping_executions(facts.overlapping_executions.as_slice())
+            .maybe_provider_credit_unit(rec.provider_credits.as_ref().map(|credits| credits.unit.as_str()))
             .build(),
         visit,
     );

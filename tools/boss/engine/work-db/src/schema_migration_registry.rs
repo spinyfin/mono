@@ -914,8 +914,12 @@ pub(super) fn all() -> Vec<Migration> {
             legacy_version: None,
             apply: |conn| {
                 if !table_has_column(conn, "work_runs", "usage_unavailable")? {
-                conn.execute_batch("ALTER TABLE work_runs ADD COLUMN usage_unavailable TEXT DEFAULT 'No provider token usage observed';
-                    UPDATE work_runs SET usage_unavailable = NULL WHERE input_tokens IS NOT NULL")?;
+                    let sql = format!(
+                        "ALTER TABLE work_runs ADD COLUMN usage_unavailable TEXT DEFAULT '{}';
+                         UPDATE work_runs SET usage_unavailable = NULL WHERE input_tokens IS NOT NULL",
+                        boss_protocol::DEFAULT_NO_TOKEN_USAGE_REASON
+                    );
+                    conn.execute_batch(&sql)?;
                 }
                 Ok(())
             },

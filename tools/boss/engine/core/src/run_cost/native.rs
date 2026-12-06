@@ -1,10 +1,19 @@
-//! Reported usage in Grok ACP turns and Antigravity planner steps.
-//! Keep optional categories optional; neither captured dialect reports cache writes.
+//! Reported usage in Grok ACP turns, Antigravity planner steps, and Kiro
+//! native credit records.
+//!
+//! Keep optional categories optional: neither Grok nor Antigravity reports
+//! cache writes, and Kiro reports credits (never exact token classes), so a
+//! Kiro transcript leaves every token column unknown (`None`) and folds its
+//! overlapping credit records strictly by `(session_id, turn_id, portion)`
+//! identity — never by comparing floating-point amounts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use boss_engine_storage_values::provider_credits::{
+    ProviderCreditAmount, ProviderCreditPortion, ProviderCreditRecord, ProviderCreditSource, ProviderCreditUnit,
+};
+use serde_json::{Map, Value};
 
 use super::context_shape::CallContext;
 use super::{RunCostSnapshot, nonnegative_i64};
@@ -13,10 +22,12 @@ use super::{RunCostSnapshot, nonnegative_i64};
 pub(super) struct NativeUsage {
     // Step indices and prompt IDs are scoped to a transcript, never the process.
     records: BTreeMap<(PathBuf, String), RunCostSnapshot>,
+    kiro: KiroCredits,
 }
 
 impl NativeUsage {
     pub(super) fn ingest(&mut self, path: &Path, value: &Value) {
+        self.kiro.ingest(path, value);
         let parsed = if value.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE") {
             let Some(index) = planner_step_index(value) else {
                 return;
@@ -38,13 +49,26 @@ impl NativeUsage {
         }
     }
 
+    pub(super) fn observe_kiro_session_json(&mut self, transcript_path: &Path, value: &Value) {
+        self.kiro.observe_session_json(transcript_path, value);
+    }
+
     pub(super) fn merge_from(&mut self, other: &Self) {
         self.records.extend(other.records.clone());
+        self.kiro.merge_from(&other.kiro);
+    }
+
+    pub(super) fn has_kiro_credits(&self) -> bool {
+        !self.kiro.entries.is_empty()
+    }
+
+    pub(super) fn provider_credit_records(&self) -> Vec<ProviderCreditRecord> {
+        self.kiro.records()
     }
 
     pub(super) fn snapshot(&self) -> Option<RunCostSnapshot> {
         if self.records.is_empty() {
-            return None;
+            return self.kiro.snapshot();
         }
         // Missing usage on even one response makes that category incomplete.
         // Do not present the remaining responses as the complete run total.
@@ -53,8 +77,7 @@ impl NativeUsage {
                 .values()
                 .try_fold(0_i64, |total, row| field(row).map(|n| total.saturating_add(n)))
         };
-        let models: std::collections::BTreeSet<_> =
-            self.records.values().filter_map(|row| row.model.as_deref()).collect();
+        let models: BTreeSet<_> = self.records.values().filter_map(|row| row.model.as_deref()).collect();
         // A single-record multi-model turn (Grok `modelUsage` with several keys)
         // carries its own mixed flag because its names are not kept per row.
         let model_mixed = models.len() > 1 || self.records.values().any(|row| row.model_mixed);
@@ -78,6 +101,542 @@ impl NativeUsage {
             ..Default::default()
         })
     }
+}
+
+#[derive(Debug, Clone)]
+struct KiroCreditEntry {
+    amount: f64,
+    source: ProviderCreditSource,
+    cli_version: Option<String>,
+}
+
+/// Folds Kiro's overlapping native credit representations (`turn_completion`,
+/// `metadata.meteringUsage`, `usage_summary`, cumulative `session_usage`, and
+/// cumulative `session_metadata` `creditSplit`) by `(session_id, turn_id,
+/// portion)` identity. Never compares credit amounts and never writes any token
+/// column.
+#[derive(Debug, Default)]
+struct KiroCredits {
+    entries: BTreeMap<(String, Option<String>, ProviderCreditPortion), KiroCreditEntry>,
+    observed_models: BTreeSet<String>,
+    session_cli_versions: BTreeMap<String, String>,
+    path_session_ids: BTreeMap<PathBuf, String>,
+}
+
+impl KiroCredits {
+    fn observe_session_json(&mut self, transcript_path: &Path, value: &Value) {
+        let Some(obj) = value.as_object() else {
+            return;
+        };
+        let session_id = opt_str(obj, "sessionId")
+            .or_else(|| opt_str(obj, "session_id"))
+            .or_else(|| opt_str(obj, "id"))
+            .map(str::to_owned)
+            .or_else(|| path_derived_session_id(transcript_path));
+        if let Some(id) = session_id {
+            self.path_session_ids.insert(transcript_path.to_owned(), id.clone());
+            if let Some(version) = extract_cli_version(obj, None) {
+                self.record_session_cli_version(&id, &version);
+            }
+        }
+        if let Some(model) = extract_kiro_model(obj, None) {
+            self.observed_models.insert(model);
+        }
+    }
+
+    fn ingest(&mut self, path: &Path, value: &Value) {
+        let Some(root) = value.as_object() else {
+            return;
+        };
+        // Skip envelopes owned by other drivers so their payload fields can
+        // never be misread as Kiro records.
+        if let Some(top_type) = opt_str(root, "type")
+            && matches!(
+                top_type,
+                "assistant"
+                    | "system"
+                    | "event_msg"
+                    | "turn_context"
+                    | "response_item"
+                    | "token_usage_record"
+                    | "compacted"
+                    | "PLANNER_RESPONSE"
+            )
+        {
+            return;
+        }
+        let payload = root.get("payload").and_then(Value::as_object);
+        let body = payload.unwrap_or(root);
+        let record_type = opt_str(body, "type");
+
+        let is_kiro_record = matches!(
+            record_type,
+            Some(
+                "usage_summary"
+                    | "session_metadata"
+                    | "turn_completion"
+                    | "session_usage"
+                    | "metadata"
+                    | "turn_start"
+                    | "turn_end"
+            )
+        ) || body.contains_key("meteringUsage")
+            || body
+                .get("metadata")
+                .and_then(Value::as_object)
+                .is_some_and(|meta| meta.contains_key("meteringUsage"));
+        if !is_kiro_record {
+            return;
+        }
+
+        let Some(session_id) = self.resolve_session_id(path, root, body) else {
+            return;
+        };
+        if let Some(model) = extract_kiro_model(body, Some(root)) {
+            self.observed_models.insert(model);
+        }
+        let cli_version = extract_cli_version(body, Some(root));
+        if let Some(version) = cli_version.as_deref() {
+            self.record_session_cli_version(&session_id, version);
+        }
+        let effective_version = cli_version.or_else(|| self.session_cli_versions.get(&session_id).cloned());
+
+        match record_type {
+            Some("usage_summary") => {
+                if let Some(turn_id) = extract_turn_id(body, root)
+                    && let Some(amount) = extract_usage_summary_credits(body)
+                {
+                    self.record_entry(
+                        session_id,
+                        Some(turn_id),
+                        ProviderCreditPortion::Main,
+                        amount,
+                        ProviderCreditSource::UsageSummary,
+                        effective_version,
+                    );
+                }
+            }
+            Some("session_metadata") => {
+                let key = opt_str(body, "key");
+                if key == Some("creditSplit") {
+                    if let Some(split) = body.get("value").and_then(Value::as_object) {
+                        for (portion, amount) in extract_split_portions(split) {
+                            self.record_entry(
+                                session_id.clone(),
+                                None,
+                                portion,
+                                amount,
+                                ProviderCreditSource::CreditSplit,
+                                effective_version.clone(),
+                            );
+                        }
+                    }
+                } else if matches!(key, Some("modelId" | "model"))
+                    && let Some(model) = body.get("value").and_then(Value::as_str).and_then(valid_kiro_model)
+                {
+                    self.observed_models.insert(model.to_owned());
+                } else if matches!(key, Some("cliVersion" | "cli_version"))
+                    && let Some(version) = body.get("value").and_then(Value::as_str).map(str::trim)
+                    && !version.is_empty()
+                {
+                    self.record_session_cli_version(&session_id, version);
+                }
+            }
+            Some("turn_completion") => {
+                if let Some(turn_id) = extract_turn_id(body, root) {
+                    for (portion, amount) in extract_credit_amounts_from_object(body) {
+                        self.record_entry(
+                            session_id.clone(),
+                            Some(turn_id.clone()),
+                            portion,
+                            amount,
+                            ProviderCreditSource::TurnCompletion,
+                            effective_version.clone(),
+                        );
+                    }
+                }
+            }
+            Some("session_usage") => {
+                for (portion, amount) in extract_credit_amounts_from_object(body) {
+                    self.record_entry(
+                        session_id.clone(),
+                        None,
+                        portion,
+                        amount,
+                        ProviderCreditSource::SessionUsage,
+                        effective_version.clone(),
+                    );
+                }
+            }
+            _ => {
+                // `metadata.meteringUsage` (either `type == "metadata"` with a
+                // `meteringUsage` field, or a nested `metadata.meteringUsage`
+                // object on another Kiro record).
+                let meta_obj = body.get("metadata").and_then(Value::as_object);
+                let metering = body
+                    .get("meteringUsage")
+                    .or_else(|| meta_obj.and_then(|meta| meta.get("meteringUsage")));
+                let Some(metering) = metering else {
+                    return;
+                };
+                let amounts = extract_metering_usage(metering);
+                if amounts.is_empty() {
+                    return;
+                }
+                let turn_id =
+                    extract_turn_id(body, root).or_else(|| meta_obj.and_then(|meta| extract_turn_id(meta, root)));
+                let explicit_cumulative = opt_str(body, "scope") == Some("session")
+                    || body.get("cumulative").and_then(Value::as_bool) == Some(true)
+                    || meta_obj.is_some_and(|meta| {
+                        opt_str(meta, "scope") == Some("session")
+                            || meta.get("cumulative").and_then(Value::as_bool) == Some(true)
+                    });
+                let scope_turn_id = match (turn_id, explicit_cumulative) {
+                    (Some(id), false) => Some(id),
+                    (None, true) => None,
+                    _ => return,
+                };
+                for (portion, amount) in amounts {
+                    self.record_entry(
+                        session_id.clone(),
+                        scope_turn_id.clone(),
+                        portion,
+                        amount,
+                        ProviderCreditSource::MeteringUsage,
+                        effective_version.clone(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn resolve_session_id(&self, path: &Path, root: &Map<String, Value>, body: &Map<String, Value>) -> Option<String> {
+        opt_str(body, "sessionId")
+            .or_else(|| opt_str(body, "session_id"))
+            .or_else(|| opt_str(root, "sessionId"))
+            .or_else(|| opt_str(root, "session_id"))
+            .or_else(|| {
+                body.get("metadata")
+                    .and_then(Value::as_object)
+                    .and_then(|meta| opt_str(meta, "sessionId").or_else(|| opt_str(meta, "session_id")))
+            })
+            .map(str::to_owned)
+            .or_else(|| self.path_session_ids.get(path).cloned())
+            .or_else(|| path_derived_session_id(path))
+    }
+
+    fn record_session_cli_version(&mut self, session_id: &str, version: &str) {
+        self.session_cli_versions
+            .insert(session_id.to_owned(), version.to_owned());
+        for ((entry_session, _, _), entry) in &mut self.entries {
+            if entry_session == session_id && entry.cli_version.is_none() {
+                entry.cli_version = Some(version.to_owned());
+            }
+        }
+    }
+
+    fn record_entry(
+        &mut self,
+        session_id: String,
+        turn_id: Option<String>,
+        portion: ProviderCreditPortion,
+        amount: f64,
+        source: ProviderCreditSource,
+        cli_version: Option<String>,
+    ) {
+        let key = (session_id, turn_id, portion);
+        if let Some(existing) = self.entries.get_mut(&key) {
+            let incoming_version = cli_version.or_else(|| existing.cli_version.clone());
+            // Native `usage_summary` is the canonical per-turn source; an
+            // overlapping stream `turn_completion` or `meteringUsage` for the
+            // same `(session_id, turn_id, portion)` never replaces it.
+            if key.1.is_some()
+                && existing.source == ProviderCreditSource::UsageSummary
+                && source != ProviderCreditSource::UsageSummary
+            {
+                existing.cli_version = incoming_version;
+                return;
+            }
+            *existing = KiroCreditEntry {
+                amount,
+                source,
+                cli_version: incoming_version,
+            };
+        } else {
+            self.entries.insert(
+                key,
+                KiroCreditEntry {
+                    amount,
+                    source,
+                    cli_version,
+                },
+            );
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.observed_models.extend(other.observed_models.iter().cloned());
+        self.path_session_ids
+            .extend(other.path_session_ids.iter().map(|(k, v)| (k.clone(), v.clone())));
+        for (session, version) in &other.session_cli_versions {
+            self.record_session_cli_version(session, version);
+        }
+        for ((session_id, turn_id, portion), entry) in &other.entries {
+            self.record_entry(
+                session_id.clone(),
+                turn_id.clone(),
+                *portion,
+                entry.amount,
+                entry.source,
+                entry.cli_version.clone(),
+            );
+        }
+    }
+
+    fn records(&self) -> Vec<ProviderCreditRecord> {
+        #[derive(Default)]
+        struct GroupedCreditRecord {
+            cli_version: Option<String>,
+            amounts: Vec<ProviderCreditAmount>,
+        }
+        let mut grouped: BTreeMap<(&str, Option<&str>), GroupedCreditRecord> = BTreeMap::new();
+        for ((session_id, turn_id, portion), entry) in &self.entries {
+            let slot = grouped.entry((session_id.as_str(), turn_id.as_deref())).or_default();
+            if slot.cli_version.is_none() && entry.cli_version.is_some() {
+                slot.cli_version = entry.cli_version.clone();
+            }
+            slot.amounts.push(ProviderCreditAmount {
+                portion: *portion,
+                amount: entry.amount,
+                source: entry.source,
+            });
+        }
+        grouped
+            .into_iter()
+            .map(|((session_id, turn_id), record)| ProviderCreditRecord {
+                unit: ProviderCreditUnit::KiroCredit,
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.map(str::to_owned),
+                cli_version: record
+                    .cli_version
+                    .or_else(|| self.session_cli_versions.get(session_id).cloned()),
+                amounts: record.amounts,
+            })
+            .collect()
+    }
+
+    /// Kiro reports credits, never exact token classes. Emit a snapshot only to
+    /// propagate observed model identity while keeping every token column
+    /// strictly `None` (SQL `NULL`).
+    fn snapshot(&self) -> Option<RunCostSnapshot> {
+        if self.observed_models.is_empty() {
+            return None;
+        }
+        let model_mixed = self.observed_models.len() > 1;
+        let model = (!model_mixed).then(|| self.observed_models.iter().next().unwrap().clone());
+        Some(RunCostSnapshot {
+            model_mixed,
+            model,
+            ..Default::default()
+        })
+    }
+}
+
+fn opt_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn valid_kiro_model(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && trimmed != "auto" && trimmed != "<synthetic>").then_some(trimmed)
+}
+
+fn extract_kiro_model(primary: &Map<String, Value>, fallback: Option<&Map<String, Value>>) -> Option<String> {
+    for obj in std::iter::once(primary).chain(fallback) {
+        for key in ["modelId", "model_id", "model"] {
+            if let Some(model) = opt_str(obj, key).and_then(valid_kiro_model) {
+                return Some(model.to_owned());
+            }
+        }
+        if let Some(meta) = obj.get("metadata").and_then(Value::as_object) {
+            for key in ["modelId", "model_id", "model"] {
+                if let Some(model) = opt_str(meta, key).and_then(valid_kiro_model) {
+                    return Some(model.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_cli_version(primary: &Map<String, Value>, fallback: Option<&Map<String, Value>>) -> Option<String> {
+    for obj in std::iter::once(primary).chain(fallback) {
+        for key in ["cliVersion", "cli_version"] {
+            if let Some(version) = opt_str(obj, key) {
+                return Some(version.to_owned());
+            }
+        }
+        if let Some(meta) = obj.get("metadata").and_then(Value::as_object) {
+            for key in ["cliVersion", "cli_version"] {
+                if let Some(version) = opt_str(meta, key) {
+                    return Some(version.to_owned());
+                }
+            }
+        }
+        if let Some(version) = obj
+            .get("_meta")
+            .and_then(|meta| {
+                meta.pointer("/kiro/cliVersion")
+                    .or_else(|| meta.pointer("/kiro/cli_version"))
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(version.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_turn_id(body: &Map<String, Value>, root: &Map<String, Value>) -> Option<String> {
+    for key in [
+        "turnId",
+        "turn_id",
+        "executionId",
+        "execution_id",
+        "promptId",
+        "prompt_id",
+    ] {
+        if let Some(id) = opt_str(body, key) {
+            return Some(id.to_owned());
+        }
+    }
+    for key in [
+        "turnId",
+        "turn_id",
+        "executionId",
+        "execution_id",
+        "promptId",
+        "prompt_id",
+    ] {
+        if let Some(id) = opt_str(root, key) {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+fn path_derived_session_id(path: &Path) -> Option<String> {
+    if path.file_name().and_then(|name| name.to_str()) == Some("messages.jsonl")
+        && let Some(parent_name) = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    {
+        return Some(parent_name.to_owned());
+    }
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_owned)
+}
+
+fn nonnegative_f64(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|n| n.is_finite() && *n >= 0.0)
+}
+
+fn is_credit_unit(unit: &str) -> bool {
+    matches!(unit.trim().to_ascii_lowercase().as_str(), "credit" | "credits")
+}
+
+fn parse_portion_name(raw: &str) -> Option<ProviderCreditPortion> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "main" => Some(ProviderCreditPortion::Main),
+        "auxiliary" => Some(ProviderCreditPortion::Auxiliary),
+        "delegated" => Some(ProviderCreditPortion::Delegated),
+        _ => None,
+    }
+}
+
+fn extract_split_portions(obj: &Map<String, Value>) -> Vec<(ProviderCreditPortion, f64)> {
+    let mut out = Vec::new();
+    for (key, portion) in [
+        ("main", ProviderCreditPortion::Main),
+        ("auxiliary", ProviderCreditPortion::Auxiliary),
+        ("delegated", ProviderCreditPortion::Delegated),
+    ] {
+        if let Some(amount) = obj.get(key).and_then(nonnegative_f64) {
+            out.push((portion, amount));
+        }
+    }
+    out
+}
+
+fn extract_usage_summary_credits(body: &Map<String, Value>) -> Option<f64> {
+    let items = body.get("promptTurnSummaries").and_then(Value::as_array)?;
+    let mut total = 0.0;
+    let mut saw_credit = false;
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if opt_str(obj, "unit").is_some_and(is_credit_unit)
+            && let Some(amount) = obj.get("usage").and_then(nonnegative_f64)
+        {
+            total += amount;
+            saw_credit = true;
+        }
+    }
+    saw_credit.then_some(total)
+}
+
+fn extract_metering_usage(value: &Value) -> Vec<(ProviderCreditPortion, f64)> {
+    let Value::Array(items) = value else {
+        return Vec::new();
+    };
+    let mut totals: BTreeMap<ProviderCreditPortion, f64> = BTreeMap::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if !opt_str(obj, "unit").is_some_and(is_credit_unit) {
+            continue;
+        }
+        let Some(amount) = obj.get("usage").and_then(nonnegative_f64) else {
+            continue;
+        };
+        let portion = opt_str(obj, "portion")
+            .and_then(parse_portion_name)
+            .unwrap_or(ProviderCreditPortion::Main);
+        *totals.entry(portion).or_insert(0.0) += amount;
+    }
+    totals.into_iter().collect()
+}
+
+fn extract_credit_amounts_from_object(body: &Map<String, Value>) -> Vec<(ProviderCreditPortion, f64)> {
+    if let Some(split) = body.get("creditSplit").and_then(Value::as_object) {
+        let portions = extract_split_portions(split);
+        if !portions.is_empty() {
+            return portions;
+        }
+    }
+    if let Some(amount) = body.get("credits").and_then(nonnegative_f64) {
+        return vec![(ProviderCreditPortion::Main, amount)];
+    }
+    if let Some(metering) = body.get("meteringUsage") {
+        let amounts = extract_metering_usage(metering);
+        if !amounts.is_empty() {
+            return amounts;
+        }
+    }
+    Vec::new()
 }
 
 fn count(value: &Value, key: &str) -> Option<i64> {

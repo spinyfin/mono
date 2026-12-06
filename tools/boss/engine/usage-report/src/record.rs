@@ -6,7 +6,7 @@
 //! `None` exactly when the column is NULL; nothing here coalesces a NULL to a
 //! default, because a NULL token count means "unknown", never zero.
 
-use boss_protocol::DriverSource;
+use boss_protocol::{DriverSource, RunProviderCredits};
 
 /// Effective driver of an execution and how it was obtained.
 ///
@@ -108,6 +108,9 @@ pub struct UsageRunRecord {
     /// JSON captured from Claude transcripts and Codex rollouts. `None` where
     /// unavailable (Grok, Antigravity, pre-migration runs, coordinator slices).
     pub tool_calls_json: Option<String>,
+    /// Provider credits recorded for this run in a non-token unit (for example
+    /// Kiro credits). `None` when no credits were recorded.
+    pub provider_credits: Option<RunProviderCredits>,
     pub execution_started_at_epoch_s: Option<i64>,
     pub execution_finished_at_epoch_s: Option<i64>,
     pub execution_pr_url: Option<String>,
