@@ -85,11 +85,12 @@ sh_test(
     ],
 )
 
-# fseventsd monitoring on the Macs: the unprivileged exporter (what it reads
-# from ps and top, the bounded path-prefix counter, the CPU bound on its event
-# stream), the root-only census of fseventsd's Mach connections, the
-# installer's plan, the Prometheus scrape job, and that the dashboard, the
-# alert rules and the runbook name only what the exporter emits.
+# fseventsd monitoring and watchdog on the Macs: the unprivileged exporter
+# (what it reads from ps and top, the bounded path-prefix counter, the CPU
+# bound on its event stream, watchdog state exposition), the root-only census
+# of fseventsd's Mach connections, the root-only threshold/rate-limited
+# watchdog, both installers' plans, the Prometheus scrape job, and that the
+# dashboard, the alert rules and the runbook name only what the exporter emits.
 sh_test(
     name = "fseventsd_monitor_test",
     size = "small",
@@ -99,7 +100,9 @@ sh_test(
         "fseventsd/com.brianduff.fseventsd-clients.plist",
         "fseventsd/fseventsd_clients.py",
         "fseventsd/fseventsd_exporter.py",
+        "fseventsd/fseventsd_watchdog.py",
         "fseventsd/install-fseventsd-monitor.py",
+        "fseventsd/install-fseventsd-watchdog.py",
         "nativelink/volume-scrape-config.py",
         "tests/fseventsd_monitor_test.py",
         "//tools/remote-execution/grafana:alert_preview.py",
