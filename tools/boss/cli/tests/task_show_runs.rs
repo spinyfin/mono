@@ -473,3 +473,108 @@ async fn task_show_caps_executions_but_history_lists_all() -> Result<()> {
     assert_eq!(history["executions"].as_array().map(Vec::len), Some(21), "{history}");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_show_and_task_show_surface_background_activity_and_notes() -> Result<()> {
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let product = create_product(&mut client, "Background sync").await?;
+    let chore = create_chore(&mut client, &product.id, "Blocked worker chore").await?;
+    let other = create_chore(&mut client, &product.id, "Unrelated chore").await?;
+    let db = engine.db()?;
+    let execution = db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&chore.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Completed)
+            .build(),
+    )?;
+    db.set_coordinator_handoff("- staging deploy frozen", "interactive-spawn", 1_756_800_000)?;
+    {
+        let conn = db.connect()?;
+        conn.execute(
+            "INSERT INTO gatekeeper_events (
+                id, work_item_id, product_id, execution_id, trigger_kind, original_payload_json,
+                task_snapshot_updated_at, task_description_sha256, state, disposition,
+                decision_summary, coordinator_spawn_token, created_at, started_at, resolved_at
+             ) VALUES (
+                'gk_cli_1', ?1, ?2, ?3, 'declared_blocked', '{}',
+                '1756800000', 'sha', 'resolved', 're_briefed',
+                'Added missing build command to brief', 'bg-secret-token', '1756800010', '1756800015', '1756800030'
+             )",
+            [chore.id.as_str(), product.id.as_str(), execution.id.as_str()],
+        )?;
+        conn.execute(
+            "INSERT INTO gatekeeper_actions (id, gatekeeper_event_id, action_kind, target_id, detail_json, created_at)
+             VALUES ('gka_cli_1', 'gk_cli_1', 'update_brief', ?1, '{\"summary\":\"Updated brief\"}', '1756800025')",
+            [&chore.id],
+        )?;
+        conn.execute(
+            "INSERT INTO metadata (key, value) VALUES ('bg_coordinator.notes', '- Shared test fixture needs refresh')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )?;
+    }
+
+    // `boss handoff show` surfaces the interactive handoff plus background-authored notes and actions.
+    let handoff_json = run_boss(engine.socket_str(), &["handoff", "show"])?;
+    assert_eq!(handoff_json["handoff"]["body"], "- staging deploy frozen");
+    assert_eq!(handoff_json["background_activity"]["authored_by"], "bg_coordinator");
+    assert_eq!(
+        handoff_json["background_activity"]["notes"],
+        "- Shared test fixture needs refresh"
+    );
+    assert_eq!(
+        handoff_json["background_activity"]["events"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert!(!handoff_json.to_string().contains("bg-secret-token"));
+    let handoff_human = run_boss_human(engine.socket_str(), &["handoff", "show"])?;
+    assert!(handoff_human.contains("- staging deploy frozen"), "{handoff_human}");
+    assert!(
+        handoff_human.contains("Background coordinator activity (background-authored"),
+        "{handoff_human}"
+    );
+    assert!(
+        handoff_human.contains("Background coordinator notes (background-authored):"),
+        "{handoff_human}"
+    );
+    assert!(
+        handoff_human.contains("Shared test fixture needs refresh"),
+        "{handoff_human}"
+    );
+    assert!(handoff_human.contains("gk_cli_1"), "{handoff_human}");
+    assert!(handoff_human.contains("update_brief"), "{handoff_human}");
+    assert!(!handoff_human.contains("bg-secret-token"));
+
+    // `boss task show` scopes events to the queried item and renders background-authored notes.
+    let task_json = run_boss(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert_eq!(task_json["background_activity"]["authored_by"], "bg_coordinator");
+    assert_eq!(
+        task_json["background_activity"]["events"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        task_json["background_activity"]["notes"],
+        "- Shared test fixture needs refresh"
+    );
+    assert!(!task_json.to_string().contains("bg-secret-token"));
+    let task_human = run_boss_human(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert!(
+        task_human.contains("Background coordinator activity (background-authored"),
+        "{task_human}"
+    );
+    assert!(
+        task_human.contains("Background coordinator notes (background-authored):"),
+        "{task_human}"
+    );
+    assert!(task_human.contains("gk_cli_1"), "{task_human}");
+    assert!(task_human.contains("update_brief"), "{task_human}");
+
+    let other_json = run_boss(engine.socket_str(), &["task", "show", &other.id])?;
+    assert_eq!(
+        other_json["background_activity"]["events"].as_array().map(Vec::len),
+        Some(0)
+    );
+    Ok(())
+}

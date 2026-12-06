@@ -844,6 +844,8 @@ pub enum FrontendRequest {
 
     GetGatekeeperDigest {
         product_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_item_id: Option<String>,
         #[serde(default)]
         limit: Option<u32>,
     },

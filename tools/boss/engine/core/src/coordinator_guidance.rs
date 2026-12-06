@@ -89,6 +89,39 @@ pub fn guidance_products(work_db: &WorkDb) -> anyhow::Result<Vec<Product>> {
         .collect())
 }
 
+/// Session-start load used by both the interactive coordinator launch and
+/// the background coordinator's first-turn brief. Lists non-archived products
+/// then reads each `BOSS_COORDINATOR.md` under [`SESSION_START_FETCH_BUDGET`].
+/// A product-list failure is returned as an error string so the brief can
+/// say the list was unreadable rather than looking empty.
+pub(crate) async fn load_session_start_guidance(
+    design_docs: &Arc<DesignDocsService>,
+    work_db: &WorkDb,
+    now_epoch_secs: i64,
+) -> (Vec<CoordinatorGuidanceView>, Option<String>) {
+    let products = match guidance_products(work_db) {
+        Ok(products) => products,
+        Err(error) => {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                "coordinator guidance: could not list products"
+            );
+            return (Vec::new(), Some(format!("{error:#}")));
+        }
+    };
+    (
+        load_product_guidance(
+            design_docs,
+            work_db,
+            &products,
+            SESSION_START_FETCH_BUDGET,
+            now_epoch_secs,
+        )
+        .await,
+        None,
+    )
+}
+
 /// Read every product's guidance concurrently, each bounded by `budget`.
 /// Always returns one view per input product, in input order.
 pub async fn load_product_guidance(

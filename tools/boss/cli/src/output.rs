@@ -1290,6 +1290,115 @@ pub(crate) fn print_task_details(title: &str, task: &Task, parent_product: Optio
     }
 }
 
+/// Extract background coordinator activity (`gatekeeper_actions` and
+/// `bg_coordinator.notes`) from a `GetGatekeeperDigest` reply.
+///
+/// Additive for `boss task show` and `boss handoff show`:
+/// - `WorkerTierDenied` / `GatekeeperRejected` degrade silently (workers are
+///   denied gatekeeper reads by design and must still be able to run
+///   `boss task show` cleanly).
+/// - Engine/transport errors degrade with a stderr warning so older engines
+///   do not break `show`.
+pub(crate) fn gatekeeper_activity_from_reply(
+    reply: anyhow::Result<boss_protocol::FrontendEvent>,
+) -> Option<boss_protocol::GatekeeperDigest> {
+    match reply {
+        Ok(boss_protocol::FrontendEvent::GatekeeperDigest { digest }) => Some(digest),
+        Ok(
+            boss_protocol::FrontendEvent::WorkerTierDenied { .. }
+            | boss_protocol::FrontendEvent::GatekeeperRejected { .. },
+        ) => None,
+        Ok(
+            boss_protocol::FrontendEvent::WorkError { message } | boss_protocol::FrontendEvent::Error { message, .. },
+        ) => {
+            eprintln!("warning: background coordinator activity unavailable ({message})");
+            None
+        }
+        Ok(_) => {
+            eprintln!("warning: background coordinator activity unavailable (unexpected engine reply)");
+            None
+        }
+        Err(err) => {
+            eprintln!("warning: background coordinator activity unavailable ({err})");
+            None
+        }
+    }
+}
+
+/// Format recent `gatekeeper_actions` and `bg_coordinator.notes` with explicit
+/// background-authored provenance labels for `boss handoff show` and
+/// `boss task show`. Returns empty when there are neither events nor notes.
+pub(crate) fn format_background_activity_lines(digest: &boss_protocol::GatekeeperDigest) -> Vec<String> {
+    let notes = digest.notes.trim();
+    if digest.events.is_empty() && notes.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    if !digest.events.is_empty() {
+        lines.push(format!(
+            "Background coordinator activity (background-authored; {} recent):",
+            digest.events.len()
+        ));
+        for detail in &digest.events {
+            let event = &detail.event;
+            let ts = format_stored_epoch(event.activity_timestamp());
+            let summary = event
+                .decision_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut headline = format!(
+                "  {} on {} ({}, {}, {})",
+                event.id,
+                event.work_item_id,
+                event.trigger_kind,
+                event.status_label(),
+                ts
+            );
+            if let Some(summary) = summary {
+                headline.push_str(&format!(": {summary}"));
+            }
+            lines.push(headline);
+            for action in &detail.actions {
+                let mut action_line = format!("    - {} on {}", action.action_kind, action.target_id);
+                if let Some(note) = action.detail_summary() {
+                    action_line.push_str(&format!(" — {note}"));
+                }
+                lines.push(action_line);
+            }
+        }
+    }
+    if !notes.is_empty() {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("Background coordinator notes (background-authored):".to_owned());
+        for line in notes.lines() {
+            lines.push(format!("  {line}"));
+        }
+    }
+    lines
+}
+
+pub(crate) fn print_background_activity_section(digest: &boss_protocol::GatekeeperDigest) {
+    let lines = format_background_activity_lines(digest);
+    if lines.is_empty() {
+        return;
+    }
+    println!();
+    for line in lines {
+        println!("{line}");
+    }
+}
+
+pub(crate) fn background_activity_json(digest: &boss_protocol::GatekeeperDigest) -> serde_json::Value {
+    serde_json::json!({
+        "authored_by": "bg_coordinator",
+        "notes": digest.notes,
+        "events": digest.events,
+    })
+}
+
 pub(crate) fn resolve_install_root() -> Result<PathBuf, CliError> {
     if let Ok(root) = std::env::var("BOSS_INSTALL_ROOT") {
         return Ok(PathBuf::from(root));
@@ -2093,5 +2202,101 @@ mod project_list_filter_tests {
 
         let visible = apply_project_list_filters(rows(), ProjectListCriteria::builder().build(), None, None);
         assert_eq!(visible.len(), 2);
+    }
+
+    #[test]
+    fn background_activity_formatter_labels_provenance_and_handles_worker_denial_silently() {
+        let empty = boss_protocol::GatekeeperDigest {
+            events: vec![],
+            notes: "   ".to_owned(),
+        };
+        assert!(format_background_activity_lines(&empty).is_empty());
+
+        let digest = boss_protocol::GatekeeperDigest {
+            notes: "- Watch shared Bazel macro breakage".to_owned(),
+            events: vec![boss_protocol::GatekeeperEventDetail {
+                event: boss_protocol::GatekeeperEvent::builder()
+                    .id("gk_9")
+                    .work_item_id("task_9")
+                    .product_id("prod_1")
+                    .execution_id("exec_9")
+                    .created_at("1756800000")
+                    .original_payload_json("{}")
+                    .state(boss_protocol::GatekeeperEventState::Resolved)
+                    .disposition(boss_protocol::GatekeeperDisposition::ReBriefed)
+                    .decision_summary("Repaired brief with cached logs")
+                    .resolved_at("1756800060")
+                    .task_description_sha256("sha")
+                    .task_snapshot_updated_at("1756800000")
+                    .trigger_kind(boss_protocol::GatekeeperTriggerKind::OperatorQuestion)
+                    .build(),
+                actions: vec![
+                    boss_protocol::GatekeeperAction::builder()
+                        .id("gka_1")
+                        .gatekeeper_event_id("gk_9")
+                        .action_kind(boss_protocol::GatekeeperActionKind::UpdateBrief)
+                        .target_id("task_9")
+                        .detail_json(r#"{"summary":"Updated task brief"}"#)
+                        .created_at("1756800030")
+                        .build(),
+                    boss_protocol::GatekeeperAction::builder()
+                        .id("gka_2")
+                        .gatekeeper_event_id("gk_9")
+                        .action_kind(boss_protocol::GatekeeperActionKind::WriteNotes)
+                        .target_id("task_9")
+                        .detail_json(r#"{"body":"long note body"}"#)
+                        .created_at("1756800040")
+                        .build(),
+                ],
+            }],
+        };
+        let rendered = format_background_activity_lines(&digest).join("\n");
+        assert!(
+            rendered.contains("Background coordinator activity (background-authored"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Background coordinator notes (background-authored):"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Watch shared Bazel macro breakage"), "{rendered}");
+        assert!(rendered.contains("gk_9 on task_9"), "{rendered}");
+        assert!(rendered.contains("update_brief on task_9"), "{rendered}");
+        assert!(
+            rendered.contains("updated bg_coordinator.notes (14 bytes)"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("long note body"), "{rendered}");
+
+        let json = background_activity_json(&digest);
+        assert_eq!(json["authored_by"], "bg_coordinator");
+        assert_eq!(json["notes"], "- Watch shared Bazel macro breakage");
+        assert_eq!(json["events"].as_array().unwrap().len(), 1);
+
+        // Worker / gatekeeper denials degrade silently to None so workers can
+        // run `boss task show` without errors.
+        assert!(
+            gatekeeper_activity_from_reply(Ok(boss_protocol::FrontendEvent::GatekeeperRejected {
+                event_id: None,
+                reason: boss_protocol::GatekeeperRefusal::HumanOnly,
+                message: "denied".into(),
+            }))
+            .is_none()
+        );
+        assert!(
+            gatekeeper_activity_from_reply(Ok(boss_protocol::FrontendEvent::WorkerTierDenied {
+                denial: boss_protocol::WorkerTierDenial::closed(
+                    "GetGatekeeperDigest",
+                    boss_protocol::WorkerTierDenialReason::CoordinatorOnly,
+                ),
+            }))
+            .is_none()
+        );
+        assert!(
+            gatekeeper_activity_from_reply(Ok(boss_protocol::FrontendEvent::GatekeeperDigest {
+                digest: digest.clone(),
+            }))
+            .is_some()
+        );
     }
 }

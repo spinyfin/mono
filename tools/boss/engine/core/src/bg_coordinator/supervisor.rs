@@ -34,6 +34,7 @@ pub struct Supervisor {
     pub host: Host,
     pub feature_flags: Arc<FeatureFlagsStore>,
     pub publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>,
+    pub design_docs: Arc<boss_engine_design_docs::DesignDocsService>,
     #[builder(default = POLL)]
     pub poll_interval: Duration,
 }
@@ -59,12 +60,13 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                 }))
                 .build(),
         );
-        let dispatcher = BgCoordinatorDispatcher {
-            db: supervisor.host.db.clone(),
-            observer: supervisor.host.observer.clone(),
-            generations: supervisor.host.paths.generations.clone(),
-            sweep: sweep.clone(),
-        };
+        let dispatcher = BgCoordinatorDispatcher::builder()
+            .db(supervisor.host.db.clone())
+            .observer(supervisor.host.observer.clone())
+            .generations(supervisor.host.paths.generations.clone())
+            .sweep(sweep.clone())
+            .design_docs(supervisor.design_docs.clone())
+            .build();
         let mut session = None;
         let mut failures = CoordinatorRestartFailures::new();
         let mut retry_at = Instant::now();

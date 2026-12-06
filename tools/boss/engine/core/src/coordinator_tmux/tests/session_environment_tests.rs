@@ -1,5 +1,47 @@
 use super::*;
 
+#[test]
+fn prepare_session_start_brief_writes_gatekeeper_digest_into_handoff_brief() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    db.record_coordinator_tmux_spawn_intent("boss-coordinator", "brief-token", "opus", None)
+        .unwrap();
+    let product = crate::test_support::create_product(&db);
+    let task = crate::test_support::create_active_chore(&db, &product, "Worker question");
+    let execution = crate::test_support::create_execution_started_now(&db, &task);
+    db.enqueue_gatekeeper_live_signal(
+        &execution,
+        boss_protocol::GatekeeperTriggerKind::LiveBlocked,
+        "blocked on bazel",
+    )
+    .unwrap();
+    db.set_metadata("bg_coordinator.notes", "- Shared Bazel macro is broken")
+        .unwrap();
+
+    let _prompt = prepare_session_start_brief(
+        &db,
+        dir.path(),
+        None,
+        CoordinatorStartReason::FirstCreation,
+        &[],
+        None,
+        "brief-token",
+    );
+    let written = start_brief(dir.path());
+    assert!(
+        written.contains("Background coordinator activity (background-authored"),
+        "{written}"
+    );
+    assert!(written.contains("Shared Bazel macro is broken"), "{written}");
+    assert!(written.contains("<bg-coordinator-notes nonce=\""), "{written}");
+    assert!(written.contains(&task), "{written}");
+    let events = db
+        .gatekeeper_digest(None, coordinator_handoff::START_BRIEF_GATEKEEPER_LIMIT)
+        .unwrap();
+    assert_eq!(events.events.len(), 1);
+    assert!(written.contains(&events.events[0].event.id), "{written}");
+}
+
 async fn new_session_args(socket: Option<&Path>) -> Vec<String> {
     let (db, tmux, server, dir) = fixture(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));
     db.record_coordinator_tmux_spawn_intent(COORDINATOR_SESSION_NAME, "token", "opus", None)

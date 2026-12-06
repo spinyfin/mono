@@ -1585,13 +1585,13 @@ mod tests {
 
     #[test]
     fn bg_coordinator_live_record_maps_spawn_identity_fields() {
-        let record = boss_work_db::bg_coordinator::BgCoordinatorRecord {
-            spawn_token: "bg-tok-42".into(),
-            generation_id: "gen-99".into(),
-            model: "claude-opus-4-6".into(),
-            pane_id: Some("%7".into()),
-            started_at: 1_795_600_800,
-        };
+        let record = boss_work_db::bg_coordinator::BgCoordinatorRecord::builder()
+            .spawn_token("bg-tok-42")
+            .generation_id("gen-99")
+            .model("claude-opus-4-6")
+            .pane_id("%7")
+            .started_at(1_795_600_800)
+            .build();
         let mapped = bg_coordinator_live_record(record);
         assert_eq!(
             mapped.session_name,

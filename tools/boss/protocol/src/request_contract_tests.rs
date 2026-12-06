@@ -9,6 +9,7 @@ fn gatekeeper_requests_are_coordinator_only_and_writes_are_not_replayed() {
     let reads = [
         FrontendRequest::GetGatekeeperDigest {
             product_id: None,
+            work_item_id: None,
             limit: None,
         },
         FrontendRequest::GetGatekeeperEvent {

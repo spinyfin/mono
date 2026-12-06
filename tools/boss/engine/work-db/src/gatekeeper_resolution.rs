@@ -128,6 +128,21 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
     Ok(())
 }
 
+/// Maximum size in bytes of the background coordinator's rolling scratchpad
+/// (`metadata["bg_coordinator.notes"]`).
+pub const MAX_GATEKEEPER_NOTES_BYTES: usize = 8 * 1024;
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        acc |= x ^ y;
+    }
+    acc == 0
+}
+
 impl WorkDb {
     pub fn gatekeeper_event_detail(&self, event_id: &str) -> Result<GatekeeperEventDetail> {
         let mut event = self
@@ -142,14 +157,33 @@ impl WorkDb {
     }
 
     pub fn gatekeeper_digest(&self, product_id: Option<&str>, limit: u32) -> Result<GatekeeperDigest> {
+        self.gatekeeper_digest_filtered(product_id, None, limit)
+    }
+
+    pub fn gatekeeper_digest_filtered(
+        &self,
+        product_id: Option<&str>,
+        work_item_id: Option<&str>,
+        limit: u32,
+    ) -> Result<GatekeeperDigest> {
         let (ids, notes) = {
             let conn = self.connect()?;
             let mut statement = conn.prepare(
-                "SELECT id FROM gatekeeper_events WHERE (?1 IS NULL OR product_id = ?1)
-                ORDER BY CAST(created_at AS INTEGER) DESC, id DESC LIMIT ?2",
+                "SELECT id FROM gatekeeper_events e
+                 WHERE (?1 IS NULL OR e.product_id = ?1)
+                   AND (?2 IS NULL
+                        OR e.work_item_id = ?2
+                        OR EXISTS (
+                            SELECT 1 FROM gatekeeper_actions a
+                            WHERE a.gatekeeper_event_id = e.id AND a.target_id = ?2
+                        ))
+                 ORDER BY CAST(e.created_at AS INTEGER) DESC, e.id DESC
+                 LIMIT ?3",
             )?;
             let ids = statement
-                .query_map(params![product_id, limit.clamp(1, 100)], |row| row.get::<_, String>(0))?
+                .query_map(params![product_id, work_item_id, limit.clamp(1, 100)], |row| {
+                    row.get::<_, String>(0)
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let notes = conn
                 .query_row(
@@ -169,11 +203,13 @@ impl WorkDb {
     }
 
     pub fn write_gatekeeper_notes(&self, binding: &GatekeeperBinding, credential: &str, body: &str) -> Result<()> {
-        if credential != binding.spawn_token || body.len() > 8192 {
-            return Err(refuse(
-                Refusal::Scope,
-                "Notes require the current session credential and at most 8 KiB.",
-            ));
+        let credential_ok =
+            !binding.spawn_token.is_empty() && constant_time_eq(binding.spawn_token.as_bytes(), credential.as_bytes());
+        if !credential_ok {
+            return Err(refuse(Refusal::Scope, "Notes require the current session credential."));
+        }
+        if body.len() > MAX_GATEKEEPER_NOTES_BYTES {
+            return Err(refuse(Refusal::Scope, "Notes are at most 8 KiB."));
         }
         self.gatekeeper_transaction(binding, |tx, _, event| {
             tx.execute(

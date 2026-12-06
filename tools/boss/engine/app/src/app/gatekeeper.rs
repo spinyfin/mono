@@ -66,9 +66,13 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         return;
     }
     let read = match &request {
-        FrontendRequest::GetGatekeeperDigest { product_id, limit } => Some(
+        FrontendRequest::GetGatekeeperDigest {
+            product_id,
+            work_item_id,
+            limit,
+        } => Some(
             ctx.work_db
-                .gatekeeper_digest(product_id.as_deref(), limit.unwrap_or(20))
+                .gatekeeper_digest_filtered(product_id.as_deref(), work_item_id.as_deref(), limit.unwrap_or(20))
                 .map(|digest| FrontendEvent::GatekeeperDigest { digest }),
         ),
         FrontendRequest::GetGatekeeperEvent { event_id } => Some(
@@ -152,10 +156,32 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             .work_db
             .resolve_gatekeeper_event(&binding, &decision_summary, resolution)
             .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
-        FrontendRequest::WriteGatekeeperNotes { spawn_token, body, .. } => ctx
-            .work_db
-            .write_gatekeeper_notes(&binding, &spawn_token, &body)
-            .map(|()| FrontendEvent::GatekeeperNotesWritten),
+        FrontendRequest::WriteGatekeeperNotes { spawn_token, body, .. } => {
+            let result = ctx
+                .work_db
+                .write_gatekeeper_notes(&binding, &spawn_token, &body)
+                .map(|()| FrontendEvent::GatekeeperNotesWritten);
+            match &result {
+                Ok(_) => boss_engine_runtime::audit::record_event(
+                    "bg_coordinator_notes_written",
+                    &serde_json::json!({
+                        "event_id": binding.event_id,
+                        "bytes": body.len(),
+                        "pid": ctx.peer_pid,
+                    }),
+                ),
+                Err(error) => boss_engine_runtime::audit::record_event(
+                    "bg_coordinator_notes_rejected",
+                    &serde_json::json!({
+                        "event_id": binding.event_id,
+                        "bytes": body.len(),
+                        "pid": ctx.peer_pid,
+                        "reason": format!("{error:#}"),
+                    }),
+                ),
+            }
+            result
+        }
         request => ctx
             .work_db
             .apply_gatekeeper_mutation(&binding, request, |id| {
