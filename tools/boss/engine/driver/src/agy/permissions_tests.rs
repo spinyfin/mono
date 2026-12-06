@@ -338,8 +338,16 @@ fn allow_by_default_kinds_have_no_command_grants() {
 }
 
 #[test]
-fn answer_agent_may_read_its_workspace_and_post_one_reply_only() {
-    assert_eq!(command_grants(WorkerKind::AnswerAgent).unwrap(), ["boss comment reply"]);
+fn answer_agent_may_reply_and_request_effort_review() {
+    assert_eq!(
+        command_grants(WorkerKind::AnswerAgent).unwrap(),
+        [
+            "boss comment reply",
+            "boss propose effort-escalation --level",
+            r#""$BOSS_BIN" propose effort-escalation --level"#,
+            r#""${BOSS_BIN}" propose effort-escalation --level"#
+        ]
+    );
 }
 
 #[test]

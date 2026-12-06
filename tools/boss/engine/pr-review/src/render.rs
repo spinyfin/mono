@@ -577,7 +577,7 @@ pub fn render_reviewer_claude_md(
                this does NOT include the `\"$BOSS_BIN\" propose review-report` or\n\
                `\"$BOSS_BIN\" propose review-verdict` call named below, which is not\n\
                a Boss PR helper: it reports findings, it does not touch the PR.",
-            permitted_write_section: "**The one permitted write** is whichever single delivery your task\n\
+            permitted_write_section: "**The permitted review delivery** is whichever single delivery your task\n\
              prompt actually names:\n\
              \n\
              - If it names an engine-owned `ReviewResult` artifact path\n\
@@ -596,7 +596,7 @@ pub fn render_reviewer_claude_md(
              a write to the PR or repo. Each path is OUTSIDE every worker workspace,\n\
              so making that one write (or write-then-submit) does not violate the\n\
              read-only mandate. Do not write anywhere else, and do not use any other\n\
-             Boss PR helper.\n\
+             Boss PR helper. Effort-escalation proposals are also permitted.\n\
              \n\
              Anything you would \"fix\", describe as a finding in that output\n\
              instead. Your feedback stays inside Boss — **it is never posted to\n\
@@ -796,8 +796,8 @@ pub fn render_reviewer_initial_prompt(
          PR and produce a single structured `ReviewResult` JSON. You MUST NOT \
          change the PR in any way: no commits, no pushes, no `gh` writes, no \
          edits to repo files or branches, no comments on GitHub. You operate \
-         **read-only** on the PR. The ONE write you make is your `ReviewResult` \
-         JSON, to the engine-owned artifact path below (outside the repo). \
+         **read-only** on the PR. Your file write is your `ReviewResult` \
+         JSON, to the engine-owned artifact path below (outside the repo). Effort-escalation proposals are also permitted. \
          Anything you would \"fix\" you instead describe as a \
          finding. Posting to GitHub is prohibited — your feedback stays inside \
          Boss as an internal revision.\n\

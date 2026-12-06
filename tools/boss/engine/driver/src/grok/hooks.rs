@@ -144,6 +144,7 @@ pub fn forwarder_hooks_map(config: &ProgressObservationConfig) -> serde_json::Ma
 pub(super) const VARIABLE_BOSS_PROGRAM_GUARD_COMMAND: &str = concat!(
     "python3 -c \"\n",
     "import json,re,sys\n",
+    crate::render_review_guide_guard!("", ""),
     "def emit(d):\n",
     "    print(json.dumps(d))\n",
     "    sys.exit(0)\n",
@@ -151,6 +152,8 @@ pub(super) const VARIABLE_BOSS_PROGRAM_GUARD_COMMAND: &str = concat!(
     "    cmd=json.load(sys.stdin)['tool_input']['command']\n",
     "except Exception:\n",
     "    emit({'decision':'approve'})\n",
+    "if isinstance(cmd,str) and effort_escalation_attempt(cmd) and effort_escalation_masked_command(cmd) is None:\n",
+    "    emit({'decision':'block','reason':'Effort escalation requires one literal command with --level and --reason; no chaining or expansion.'})\n",
     "d=chr(36)\n",
     "if not isinstance(cmd,str) or not re.search(re.escape(d)+r'(BOSS_BIN\\b|[{]BOSS_BIN[}])',cmd):\n",
     "    emit({'decision':'approve'})\n",
@@ -891,6 +894,20 @@ mod tests {
             assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
             serde_json::from_str(&stdout).unwrap_or_else(|error| panic!("{error}: {stdout} {stderr}"))
         };
+
+        for command in [
+            "boss propose effort-escalation --level large --reason 'x'; true",
+            "boss propose effort-escalation --level large --reason 'x' --run-id other",
+            "boss propose effort-escalation --level large --reason \"$(id)\"",
+        ] {
+            assert_eq!(decide(json!(command))["decision"], "deny");
+        }
+        assert_eq!(
+            decide(json!(
+                "boss propose effort-escalation --level large --reason 'needs more analysis'"
+            ))["decision"],
+            "allow"
+        );
 
         for refused in [
             "\"$BOSS_BIN\" task show abc",

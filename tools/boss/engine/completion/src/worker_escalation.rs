@@ -1,50 +1,37 @@
-//! Worker Stop-boundary blocker detection and leftover effort-escalation marker
-//! recognition.
+//! Worker Stop-boundary escalation/blocker signal detection.
 //!
-//! Background: incident 2026-07-02 (`exec_18b5243e65ff188_2d`) — a
-//! worker hit a bazel blocker, did exactly the right thing (stopped,
-//! emitted an `[effort-escalation]` marker, refused to push unvalidated
-//! code, asked for guidance), and the system did nothing with it. Nothing
-//! scanned worker Stop payloads for the marker, so the coordinator only
-//! found out because a human happened to read the transcript. Meanwhile the
-//! engine's "produce a PR" auto-nudge kept firing at the parked worker.
+//! Effort escalation uses `boss propose effort-escalation --level <level> --reason "<why>"`.
+//! Submission synchronously files an attention item for the originating work item.
+//! Legacy effort markers still file attention items at Stop; they are not corrective-only.
+//! Effort changes and run release are not automatic.
 //!
-//! Effort escalation has since moved onto the synchronous proposal command
-//! `boss propose effort-escalation --level <trivial|small|medium|large|max> --reason "<why>"`,
-//! which the engine applies synchronously under the `auto_apply_effort_escalation`
-//! feature flag (default ON; kill switch falls back to filing a `worker_escalation`
-//! attention item and pausing auto-nudges until acknowledged).
+//! This module defines the two legacy markers a worker may emit on its
+//! Stop boundary when it cannot proceed unassisted, and the parser
+//! [`crate::WorkerCompletionHandler`] uses to detect them:
 //!
-//! This module defines the two line prefixes [`crate::WorkerCompletionHandler`]
-//! recognizes on a worker's Stop boundary:
+//! - **`[effort-escalation]`** — the assigned work is bigger than it was
+//!   classified at. Legacy transcripts remain supported; new workers use
+//!   the synchronous proposal command.
+//! - **`[blocked]`** — the worker needs a human/coordinator
+//!   decision before it can continue (a build failure it can't resolve, an
+//!   ambiguous requirement, conflicting instructions, a missing credential).
 //!
-//! - **`[effort-escalation]`** — retired text marker, recognized for
-//!   **corrective-only** handling. When a worker prints leftover
-//!   `[effort-escalation]` marker text without having submitted an
-//!   `effort_escalation` proposal, Stop-boundary handling does not parse,
-//!   apply, or file an attention item from the marker; it sends a corrective
-//!   nudge telling the worker the text marker is unsupported and instructing
-//!   it to call `boss propose effort-escalation --level … --reason "…"`.
-//! - **`[blocked]`** — retained bootstrap fallback when `boss propose blocked`
-//!   is unreachable (the worker needs a human/coordinator decision before it
-//!   can continue: a build failure it can't resolve, an ambiguous requirement,
-//!   conflicting instructions, a missing credential).
-//!
-//! Matching mirrors [`crate::automation_triage`]'s marker parsers: a line whose
-//! trimmed content starts with the marker prefix (case-sensitive, brackets
+//! Detection is best-effort and permissive: a marker that is missing or
+//! malforms its fields is still a signal (surfaced to the coordinator with
+//! a parse warning) rather than being silently dropped — an operator
+//! reading a garbled escalation is much better than the engine pretending
+//! nothing happened, which is exactly the failure mode this module fixes.
+//! The matching discipline mirrors [`crate::automation_triage`]'s marker parsers: a line whose trimmed
+//! content starts with the marker prefix (case-sensitive, brackets
 //! included), not a substring scan — prose that merely *mentions* the
-//! protocol must not trip it. For `[blocked]`, detection is permissive so a
-//! malformed marker is still surfaced with a parse warning rather than
-//! silently dropped.
+//! protocol must not trip it.
 
 use boss_engine_utils::quoted_field::extract_quoted;
 
-/// Retired `[effort-escalation]` marker prefix recognized for corrective-only
-/// handling (instructing the worker to use `boss propose effort-escalation`).
+/// `[effort-escalation]` marker prefix (design `effort-and-model-estimation.md`).
 pub const EFFORT_ESCALATION_MARKER: &str = "[effort-escalation]";
 
-/// `[blocked]` marker prefix — retained as the bootstrap fallback when
-/// `boss propose blocked` is unreachable. Documented for workers in
+/// `[blocked]` marker prefix for workers awaiting a decision. Documented for workers in
 /// `runner::prompt::worker_escalation_protocol_directive`.
 pub const BLOCKED_MARKER: &str = "[blocked]";
 
@@ -52,8 +39,7 @@ pub use boss_engine_storage_values::attention_kinds::WORKER_ESCALATION_ATTENTION
 
 pub use boss_engine_storage_values::attention_kinds::WORKER_BLOCKED_ATTENTION_KIND;
 
-/// Which of the two Stop-boundary prefixes a [`WorkerSignal`] matched
-/// (retired corrective-only `[effort-escalation]` text or `[blocked]` fallback).
+/// Which of the two sanctioned markers a [`WorkerSignal`] was parsed from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerSignalKind {
     EffortEscalation,
@@ -144,11 +130,10 @@ pub fn detect_heuristic_blocker(text: &str) -> Option<WorkerSignal> {
     })
 }
 
-/// Legacy field check for leftover `[effort-escalation]` marker lines
-/// (`requested_level=<trivial|small|medium|large|max>` and double-quoted
-/// `reason="…"`). Effort escalation itself uses `boss propose effort-escalation`
-/// (auto-applied under `auto_apply_effort_escalation`); leftover marker lines
-/// are handled corrective-only at Stop rather than applied.
+/// `[effort-escalation]` is well-formed when the same line carries
+/// `requested_level=<trivial|small|medium|large|max>` (bareword) and a
+/// double-quoted `reason="…"`. Mirrors the coordinator's documented parsing
+/// contract (`BossPaneModel.swift`, "Worker effort escalation" § Parsing).
 fn validate_effort_escalation_fields(rest: &str) -> Option<String> {
     let level_ok = extract_bareword(rest, "requested_level")
         .is_some_and(|v| matches!(v, "trivial" | "small" | "medium" | "large" | "max"));

@@ -34,7 +34,7 @@ fn conflict_prompt_names_refactors_as_normal_work_and_sets_a_high_bar_for_a_mism
         "every commit of the PR conflicting",
         "never grounds to stop",
         "Effort is not a reason to stop",
-        "effort-escalation marker",
+        "effort-escalation proposal command",
     ] {
         assert!(prompt.contains(normal_work), "missing `{normal_work}`:\n{prompt}");
     }

@@ -2068,9 +2068,6 @@ pub async fn compose_worker_spawn(
 }
 
 fn append_effort_escalation_directive(prompt: String) -> String {
-    if prompt.contains("propose effort-escalation --level") {
-        return prompt;
-    }
     let mut out = prompt;
     if !out.ends_with('\n') {
         out.push('\n');

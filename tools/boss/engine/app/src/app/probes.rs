@@ -1626,11 +1626,7 @@ impl ServerState {
     /// Drop every not-yet-delivered probe queued for `run_id`. Used by
     /// the completion handler to discard a stale nudge (e.g. one
     /// requeued for retry after a failed pane write) once a Stop
-    /// reveals an unresolved blocker/escalation attention (from
-    /// `boss propose blocked` / `[blocked]` fallback, or
-    /// `boss propose effort-escalation` when `auto_apply_effort_escalation` is
-    /// off or on a non-task item; leftover `[effort-escalation]` marker text
-    /// is handled corrective-only and never suppresses nudges) —
+    /// reveals a blocker/escalation attention from a proposal or legacy marker —
     /// otherwise `dispatch_probe_on_stop` would pop and deliver it
     /// regardless of that Stop's own (suppressed) completion outcome.
     ///

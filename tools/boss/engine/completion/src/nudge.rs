@@ -47,11 +47,7 @@ impl WorkerCompletionHandler {
     /// the "produce a PR" one. It is also the suppression point for
     /// worker-declared escalations/blockers (below): before touching the
     /// circuit breaker at all, refuse to nudge an execution that has an
-    /// unresolved `worker_blocked` or `worker_escalation` attention item
-    /// (filed via `boss propose blocked` / `[blocked]` bootstrap fallback, or
-    /// `boss propose effort-escalation` when `auto_apply_effort_escalation` is
-    /// off or the work item is non-task; leftover `[effort-escalation]` text
-    /// markers are handled corrective-only and never file an attention) —
+    /// unresolved blocker/escalation attention item from a proposal or legacy marker —
     /// dogging a worker that just told the coordinator it's stuck awaiting
     /// direction is exactly the failure this exists to prevent (incident
     /// 2026-07-02, exec_18b5243e65ff188_2d).
@@ -100,14 +96,12 @@ impl WorkerCompletionHandler {
                 .await;
             return StopOutcome::Held { reason: record.reason };
         }
-        // Unresolved `propose blocked` (or `propose effort-escalation` when
-        // `auto_apply_effort_escalation` is off or on non-task items) holds
-        // the slot: lease, pane, and `waiting_human` stay attached until a
-        // coordinator resolves the attention item. Leftover `[effort-escalation]`
-        // text markers are handled corrective-only and do not hold the slot.
-        // No time bound, and the circuit breaker is not consulted — that is
-        // the AGENTS.md mandated-stop keep-alive. A vague blocker can occupy
-        // the slot indefinitely; the attention item is the operator surface.
+        // Unresolved `propose blocked` / `[effort-escalation]` holds the
+        // slot: lease, pane, and `waiting_human` stay attached until a
+        // coordinator resolves the attention item. No time bound, and the
+        // circuit breaker is not consulted — that is the AGENTS.md
+        // mandated-stop keep-alive. A vague blocker can occupy the slot
+        // indefinitely; the attention item is the operator surface.
         if let Some(reason) = self.unresolved_worker_signal_reason(execution) {
             tracing::info!(
                 execution_id = %execution.id,

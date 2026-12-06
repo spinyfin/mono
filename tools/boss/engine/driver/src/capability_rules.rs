@@ -21,7 +21,7 @@ pub fn forced_permission_mode(worker_kind: crate::WorkerKind) -> Option<&'static
     }
 }
 
-/// The one state-mutating command the answer agent may run: posting its
+/// The thread-reply command the answer agent may run: posting its
 /// thread reply. Shared by the answer-agent allowlist
 /// ([`answer_agent_allow_rules`]) and the reply handler and prompt in
 /// `execution-runner` (which re-exports it as `THREAD_REPLY_COMMAND`), so
@@ -35,17 +35,27 @@ pub const ANSWER_AGENT_THREAD_REPLY_COMMAND: &str = "boss comment reply";
 /// non-read-only actions the answer agent can take. It deliberately holds
 /// only the read-only inspection tools (`Read`/`Grep`/`Glob`, which must be
 /// listed because `dontAsk` only auto-approves read-only *Bash*) and the
-/// single reply command ([`ANSWER_AGENT_THREAD_REPLY_COMMAND`]).
+/// reply command ([`ANSWER_AGENT_THREAD_REPLY_COMMAND`]) plus effort requests.
 ///
-/// Every entry MUST be read-only or the single reply command. Adding a
+/// Every entry MUST be read-only, a reply, or an effort request. Adding a
 /// mutating entry is a capability escalation and must be reviewed as such.
 pub fn answer_agent_allow_rules() -> Vec<String> {
-    vec![
+    let mut rules = vec![
         "Read".to_owned(),
         "Grep".to_owned(),
         "Glob".to_owned(),
         format!("Bash({ANSWER_AGENT_THREAD_REPLY_COMMAND}:*)"),
-    ]
+    ];
+    rules.extend(effort_escalation_allow_rules());
+    rules
+}
+
+/// Effort requests are narrowed to literal arguments by the shared command guard.
+pub fn effort_escalation_allow_rules() -> Vec<String> {
+    ["boss", r#""$BOSS_BIN""#, r#""${BOSS_BIN}""#]
+        .into_iter()
+        .map(|bin| format!("Bash({bin} propose effort-escalation --level:*)"))
+        .collect()
 }
 
 /// Defense-in-depth deny belt for [`crate::WorkerKind::AnswerAgent`].

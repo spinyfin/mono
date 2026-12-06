@@ -5,7 +5,7 @@ mod reads;
 
 /// Claude/Grok capability allowlist, narrowed by the shared command guard.
 pub fn review_guide_allow_rules() -> Vec<String> {
-    vec![
+    let mut rules = vec![
         "Read".to_owned(),
         "Grep".to_owned(),
         "Glob".to_owned(),
@@ -31,7 +31,9 @@ pub fn review_guide_allow_rules() -> Vec<String> {
         // deny-by-default launch also admits the bare PATH spelling the
         // variable-program guard redirects to.
         "Bash(boss propose review-guide:*)".to_owned(),
-    ]
+    ];
+    rules.extend(crate::capability_rules::effort_escalation_allow_rules());
+    rules
 }
 
 /// Configuration-level defense against mutating and program-execution options.
@@ -99,7 +101,26 @@ macro_rules! render_review_guide_guard {
     ($before:expr, $after:expr) => {
         concat!(
             $before,
-            r#"def review_guide_masked_command(command):
+            r#"def effort_escalation_attempt(command):
+    return bool(re.match(r'^(?:boss|'+chr(34)+re.escape(chr(36))+r'(?:BOSS_BIN|[{]BOSS_BIN[}])'+chr(34)+r')\s+propose\s+effort-escalation(?:\s|\Z)',command.strip()))
+
+def effort_escalation_masked_command(command):
+    if not isinstance(command,str):
+        return None
+    q=chr(39)
+    dq=chr(34)
+    dl=chr(36)
+    bs=chr(92)
+    prefixes=(dq+dl+'BOSS_BIN'+dq,dq+dl+'{BOSS_BIN}'+dq,'boss')
+    literal=q+'[^'+q+']+'+q+'|'+dq+'[^'+dq+dl+chr(96)+bs+bs+']+'+dq
+    for prefix in prefixes:
+        pattern=re.escape(prefix)+r' propose effort-escalation --level (trivial|small|medium|large|max) --reason ('+literal+r')[ \t]*'
+        match=re.fullmatch(pattern,command)
+        if match and match.group(2)[1:-1].strip():
+            return prefix+' propose effort-escalation --level '+match.group(1)+' --reason '+q+'literal'+q
+    return None
+
+def review_guide_masked_command(command):
     if not isinstance(command,str):
         return None
     q=chr(39)
@@ -138,6 +159,8 @@ def allowed(payload):
     command = tool_input.get("command")
     if guide_shell_read(payload):
         return True
+    if effort_escalation_masked_command(command) is not None:
+        return True
     masked = review_guide_masked_command(command)
     if masked is None:
         return False
@@ -175,6 +198,40 @@ mod tests {
             "rg --pre",
         ] {
             assert!(deny.contains(&format!("Bash({command}:*)")));
+        }
+    }
+
+    #[test]
+    fn effort_requests_require_one_literal_scoped_command() {
+        for bin in ["boss", r#""$BOSS_BIN""#, r#""${BOSS_BIN}""#] {
+            for level in ["trivial", "small", "medium", "large", "max"] {
+                for reason in ["'needs more analysis'", "\"needs more analysis\""] {
+                    let command = format!("{bin} propose effort-escalation --level {level} --reason {reason}");
+                    assert_eq!(
+                        decide(serde_json::json!({"tool_name":"Bash", "tool_input":{"command":command}})).0,
+                        "approve"
+                    );
+                }
+            }
+        }
+        for tail in [
+            "--level large --reason 'x'; touch /tmp/x",
+            "--level large --reason 'x' && boss propose done",
+            "--level large --reason 'x' > /tmp/x",
+            "--level large --reason \"$(touch /tmp/x)\"",
+            "--level large --reason \"$SECRET\"",
+            "--level large --reason ''",
+            "--level large --reason '   '",
+            "--level invalid --reason 'x'",
+            "--level large",
+            "--level large --reason 'x' --run-id other",
+        ] {
+            let command = format!("boss propose effort-escalation {tail}");
+            assert_eq!(
+                decide(serde_json::json!({"tool_name":"Bash", "tool_input":{"command":command}})).0,
+                "block",
+                "{command}"
+            );
         }
     }
 

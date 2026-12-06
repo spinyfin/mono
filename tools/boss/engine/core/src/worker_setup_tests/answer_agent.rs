@@ -81,7 +81,7 @@ fn answer_agent_allow_list_is_exactly_the_reduced_table() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    // Exactly the read-only tools plus the single thread-reply command —
+    // Exactly the read-only tools, thread reply, and effort requests —
     // nothing else. A change here is a capability change and must be reviewed.
     assert_eq!(
         allow,
@@ -90,6 +90,9 @@ fn answer_agent_allow_list_is_exactly_the_reduced_table() {
             "Grep",
             "Glob",
             &format!("Bash({}:*)", crate::answer_agent::THREAD_REPLY_COMMAND),
+            "Bash(boss propose effort-escalation --level:*)",
+            r#"Bash("$BOSS_BIN" propose effort-escalation --level:*)"#,
+            r#"Bash("${BOSS_BIN}" propose effort-escalation --level:*)"#,
         ],
     );
     // Crucially, bare `Bash` is NOT allowlisted — that would grant arbitrary

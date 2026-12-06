@@ -7,22 +7,22 @@ pub const RANK: u32 = 160;
 
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: "worker_signal_proposals_seam",
-    description: "Read worker_proposals rows before falling back to the legacy [blocked] marker \
-         parser in detect_and_file_worker_signals (design: \
-         worker-proposal-api-replace-fragile-worker-to-engine-seams.md — the first seam migration, \
-         establishing the recipe later seams follow). Effort escalation uses \
-         `boss propose effort-escalation --level <level> --reason \"<why>\"` unconditionally, \
-         auto-applied synchronously under the `auto_apply_effort_escalation` flag (default ON; \
-         kill switch falls back to a `worker_escalation` attention item), and leftover \
-         `[effort-escalation]` marker text is handled corrective-only (replied to with a nudge \
-         directing the worker to the proposal command, never parsed or applied). For `blocked`, \
-         when this flag is on, an execution that already carries a matching `blocked` proposal \
-         skips the legacy `[blocked]` marker parser because SubmitProposal's synchronous apply \
-         pipeline already filed the attention item; when no matching proposal exists, the \
-         `[blocked]` parser still runs as the retained bootstrap fallback of last resort and \
-         increments worker_proposals.fallback_hit.blocked with a WARN log. DEFAULT OFF: enable \
-         per operator once the blocked proposal path is validated in staging. Kill switch: set \
-         false to restore marker-only `[blocked]` detection.",
+    description: "Read worker_proposals rows before falling back to the legacy [effort-escalation]/ \
+         [blocked] marker parsers in detect_and_file_worker_signals (design: \
+         worker-proposal-api-replace-fragile-worker-to-engine-seams.md — the seam migration for \
+         effort-escalation + blocked signals — the first seam migration, establishing the recipe later \
+         seams follow). When on, an execution that already carries a worker_proposals row for a given \
+         kind (effort_escalation or blocked) skips that kind's legacy marker parser entirely — \
+         SubmitProposal's synchronous apply pipeline already filed the attention item at submission \
+         time, so re-parsing would just re-file the same event. When no such proposal exists, the \
+         legacy parser still runs exactly as before, and every time it does the matching \
+         worker_proposals.fallback_hit.{effort_escalation,blocked} counter increments and a WARN logs \
+         — the counter is this seam's explicit exit criterion for eventually deleting the marker \
+         parser. The [blocked] marker itself is never deleted (bootstrap fallback of last resort); only \
+         its role as the *primary* channel goes away once this flag is on and fallback goes quiet. \
+         New prompts teach the effort proposal command regardless of this read-side flag. \
+         DEFAULT OFF: enable per operator once the proposal path is validated in staging. Kill switch: \
+         set false to restore the pre-migration marker-only detection exactly.",
     category: "completion",
     default_enabled: false,
     capability_id: None,

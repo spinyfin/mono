@@ -2459,3 +2459,10 @@ fn rebased_amended_merged_or_unreadable_history_is_rewritten() {
     assert_eq!(classify_delta_history("ahead"), DeltaHistory::Rewritten);
     assert_eq!(classify_delta_history("ahead\tmany"), DeltaHistory::Rewritten);
 }
+#[test]
+fn source_mention_does_not_replace_effort_instructions() {
+    let prompt =
+        super::append_effort_escalation_directive("Source mentions propose effort-escalation --level large".into());
+    assert!(prompt.contains("## If the work is bigger than estimated"));
+    assert!(prompt.contains("Submission does not change effort or release the run"));
+}
