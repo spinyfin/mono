@@ -1,4 +1,4 @@
-"""Regression coverage for preserving APFS store capacity and concurrency."""
+"""Regression coverage for splitting the store envelope while preserving concurrency."""
 
 import copy
 from pathlib import Path
@@ -22,14 +22,15 @@ class BudgetTests(unittest.TestCase):
             (ROOT / "nativelink/com.brianduff.nativelink.plist").read_bytes())
         self.env = self.plist["EnvironmentVariables"]
         self.env["NL_WORKER_NAME"] = "rascal"
-        # The live pre-fix plist: 40 GB content and ten actions.
+        # Existing host plist: 40 GB store and ten actions.
+        self.env.pop("NL_WORKER_CONTENT_MAX_BYTES")
         self.env["NL_WORKER_SLOTS"] = "10"
 
-    def test_rascal_preserves_content_cap_and_ten_slots(self):
+    def test_rascal_splits_store_and_preserves_ten_slots(self):
         before = copy.deepcopy(self.plist)
         configured = configure(self.plist)
         env = configured["EnvironmentVariables"]
-        self.assertNotIn("NL_WORKER_CONTENT_MAX_BYTES", env)
+        self.assertEqual(env["NL_WORKER_CONTENT_MAX_BYTES"], "18000000000")
         self.assertEqual(env["NL_WORKER_SLOTS"], "10")
         self.assertEqual(env["NL_WORKER_STORE_MAX_BYTES"], "40000000000")
         self.assertEqual(self.plist, before)
@@ -40,7 +41,7 @@ class BudgetTests(unittest.TestCase):
                     "NL_HUB_WORKER_ADDRESS", "PATH"):
             self.assertEqual(env[key], self.env[key])
 
-    def test_all_hosts_fit_envelope_and_render_idempotently(self):
+    def test_all_hosts_split_envelope_and_render_idempotently(self):
         for host, store_gb in STORE_GB.items():
             with self.subTest(host=host):
                 self.env["NL_WORKER_NAME"] = host
@@ -49,7 +50,11 @@ class BudgetTests(unittest.TestCase):
                 env = result["EnvironmentVariables"]
                 self.assertEqual(int(env["NL_WORKER_STORE_MAX_BYTES"]), store_gb * GB)
                 self.assertEqual(env["NL_WORKER_SLOTS"], self.env["NL_WORKER_SLOTS"])
-                self.assertNotIn("NL_WORKER_CONTENT_MAX_BYTES", env)
+                expected_content = 10_500_000_000 if host == "zakalwe" else 18 * GB
+                self.assertEqual(int(env["NL_WORKER_CONTENT_MAX_BYTES"]), expected_content)
+                for key, value in self.env.items():
+                    if key != "NL_WORKER_STORE_MAX_BYTES":
+                        self.assertEqual(env[key], value)
                 self.assertEqual(configure(result), result)
 
     def test_smaller_existing_limits_are_preserved(self):
@@ -58,10 +63,12 @@ class BudgetTests(unittest.TestCase):
         result = configure(self.plist)["EnvironmentVariables"]
         self.assertEqual(result["NL_WORKER_SLOTS"], "2")
         self.assertEqual(result["NL_WORKER_STORE_MAX_BYTES"], str(10 * GB))
+        self.assertEqual(result["NL_WORKER_CONTENT_MAX_BYTES"], str(3 * GB))
 
     def test_unknown_host_and_invalid_limits_are_rejected(self):
         for field, value in (("NL_WORKER_NAME", "unbudgeted"),
                              ("NL_WORKER_STORE_MAX_BYTES", "0"),
+                             ("NL_WORKER_STORE_MAX_BYTES", str(4 * GB)),
                              ("NL_WORKER_SLOTS", "0"),
                              ("NL_WORKER_CONTENT_MAX_BYTES", "-1")):
             with self.subTest(field=field):
@@ -81,16 +88,16 @@ class BudgetTests(unittest.TestCase):
             self.assertEqual(plistlib.loads(result.stdout), configure(self.plist))
             self.assertEqual(path.read_bytes(), original)
 
-    def test_legacy_split_migrates_without_increasing_a_lower_cap(self):
-        self.env["NL_WORKER_CONTENT_MAX_BYTES"] = str(18 * GB)
+    def test_existing_lower_content_cap_is_preserved(self):
+        self.env["NL_WORKER_CONTENT_MAX_BYTES"] = str(8 * GB)
         result = configure(self.plist)["EnvironmentVariables"]
-        self.assertEqual(result["NL_WORKER_STORE_MAX_BYTES"], str(18 * GB))
-        self.assertNotIn("NL_WORKER_CONTENT_MAX_BYTES", result)
+        self.assertEqual(result["NL_WORKER_STORE_MAX_BYTES"], str(40 * GB))
+        self.assertEqual(result["NL_WORKER_CONTENT_MAX_BYTES"], str(8 * GB))
 
-    def test_config_passes_store_cap_to_eviction(self):
+    def test_config_passes_content_cap_to_eviction(self):
         worker = (ROOT / "nativelink/worker-macos.json5").read_text()
-        self.assertIn('max_bytes: "${NL_WORKER_STORE_MAX_BYTES}"', worker)
-        self.assertNotIn("NL_WORKER_CONTENT_MAX_BYTES", worker)
+        self.assertIn('max_bytes: "${NL_WORKER_CONTENT_MAX_BYTES}"', worker)
+        self.assertNotIn('max_bytes: "${NL_WORKER_STORE_MAX_BYTES}"', worker)
 
 
 class UsageTests(unittest.TestCase):

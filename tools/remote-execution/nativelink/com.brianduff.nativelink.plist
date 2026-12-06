@@ -9,8 +9,8 @@
 
   The placeholders are the only things to edit after copying the file:
   USER_HOME (launchd does not expand ~ or $HOME in a plist), WORKER_NAME,
-  HUB_HOST. Then run worker_disk_budget.py to set the host's slots and content
-  cap from the runbook's deployment budget. worker-macos.json5 describes them.
+  HUB_HOST. Preserve the host's slots, then run worker_disk_budget.py to set its store
+  budget from the runbook's deployment budget. worker-macos.json5 describes them.
 
   launchd runs the nativelink binary directly, with no wrapper script, so that
   macOS attributes permissions to nativelink itself. It needs "Developer Tools"
@@ -52,11 +52,13 @@
          one is left alone until there is no going back to it. -->
     <key>NL_WORKER_DATA</key>
     <string>USER_HOME/nativelink/v1.8</string>
-    <!-- Preserve each host's existing slots and indexed content cap.
-         APFS executable variants share blocks with content; transient writes
-         and work need separate headroom (../disk-budget.md). -->
+    <!-- Preserve each host's existing slots. Split the store envelope between
+         content, executable variants and transient writes; active work needs
+         separate headroom (../disk-budget.md). -->
     <key>NL_WORKER_SLOTS</key>
     <string>10</string>
+    <key>NL_WORKER_CONTENT_MAX_BYTES</key>
+    <string>18000000000</string>
     <key>NL_WORKER_STORE_MAX_BYTES</key>
     <string>40000000000</string>
   </dict>
