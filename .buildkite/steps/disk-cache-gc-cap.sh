@@ -20,17 +20,33 @@
 #   the Bazel output bases (~10 GB each, one per agent) and the repository
 #   cache share it. Reserving 20% leaves headroom while letting the 3.6 TB
 #   office disks retain more build outputs.
-# - Darwin: CI_DISK_CACHE_GC_PERCENT_DARWIN (10%) of the host's APFS
-#   *container* (`diskutil info /`, "Container Total Space"), not of
-#   `df /Volumes/ssd`. `/Volumes/ssd` is a case-sensitive APFS volume in the
-#   same container as macOS, the output bases
-#   (`/private/var/tmp/bazel_darwin_ci_output_base`), and everything else, so
-#   `df` reports the container's capacity. 80% of that is ~196 GB on a 256 GB
-#   Mac and never fires. Measured 2026-12-05, the 245 GB-container hosts were
-#   already full with a 20 GB disk cache + ~17 GB repo cache + ~28 GB output
-#   base (rascal: 3.9 GB free); 10% of 245 GB is 22G, just above that working
-#   set. The 494 GB-container hosts had 155-182 GB free and get 46G — twice
-#   the 256 GB cap, so they are not clipped to protect the smaller disks.
+# - Darwin: a container-size tier of the host's APFS *container*
+#   (`diskutil info /`, "Container Total Space"), not of `df /Volumes/ssd`.
+#   `/Volumes/ssd` is a case-sensitive APFS volume in the same container as
+#   macOS, the output bases (`/private/var/tmp/bazel_darwin_ci_output_base`),
+#   and everything else, so `df` reports the container's capacity. 80% of
+#   that is ~196 GB on a 256 GB Mac and never fires.
+#
+#   The cap is a reclamation target: Bazel evicts the disk cache down to it
+#   once the server is idle. It is not only a runaway-growth ceiling.
+#
+#   Arithmetic (rascal, 2026-12-05, 245 GB SI container; diskutil logs that
+#   as 228 GB because the log line prints GiB):
+#     disk cache 20 GB + repo cache ~17 GB + output base ~28 GB, 3.9 GB free.
+#     Non-cache usage = 245 - 20 - 3.9 = 221 GB (macOS, the unbounded repo
+#     cache, output bases, and everything else).
+#     Remaining for (disk cache + free-space reserve) = 24 GB.
+#     Explicit free-space reserve = 13 GB → disk-cache budget = 11 GB.
+#     11 / 245 ≈ 4.5%, rounded up to CI_DISK_CACHE_GC_PERCENT_DARWIN_SMALL
+#     (5%) so 245e9 bytes / 1024 = 239257812 KB → 11G. That is below the
+#     20 GB cache that filled the host, so idle GC evicts ~9 GB and restores
+#     ~13 GB free. 10% would be 22G, above the measured cache, so GC would
+#     reclaim nothing and the cache could still grow ~2 GB.
+#
+#   Containers larger than CI_DISK_CACHE_DARWIN_SMALL_MAX_KB (~350 GB SI)
+#   use CI_DISK_CACHE_GC_PERCENT_DARWIN_LARGE (10%): the 494 GB hosts get
+#   46G. Those hosts had 155-182 GB free and are not clipped to the 256 GB
+#   Macs' 11G budget.
 #
 # GC only runs once the server has been idle for
 # --experimental_disk_cache_gc_idle_delay (1m in .ci.bazelrc). That delay
@@ -58,7 +74,15 @@
 # OS-independent. ci-env.sh overwrites this from ci_disk_cache_gc_percent
 # before computing the cap.
 CI_DISK_CACHE_GC_PERCENT_LINUX=80
-CI_DISK_CACHE_GC_PERCENT_DARWIN=10
+# 5% of a 245 GB (SI) container is 11G: below the 20 GB cache measured on
+# rascal, so idle GC actually evicts. See the Darwin comment above.
+CI_DISK_CACHE_GC_PERCENT_DARWIN_SMALL=5
+# 10% of a 494 GB (SI) container is 46G. Those hosts had 155-182 GB free.
+CI_DISK_CACHE_GC_PERCENT_DARWIN_LARGE=10
+# Containers at or below this many 1024-byte blocks use the small percent.
+# 350e9 bytes / 1024 = 341796875 KB, between the 245 GB and 494 GB fleet
+# containers measured 2026-12-05.
+CI_DISK_CACHE_DARWIN_SMALL_MAX_KB=341796875
 CI_DISK_CACHE_GC_PERCENT="$CI_DISK_CACHE_GC_PERCENT_LINUX"
 
 # Path `diskutil info` is asked about for the Darwin container size. Tests
@@ -281,17 +305,27 @@ ci_disk_cache_fs_total_kb() {
   printf '%s\n' "$total"
 }
 
-# ci_disk_cache_gc_percent <os_type>
+# ci_disk_cache_gc_percent <os_type> [total_kb]
 #
 # Prints the percentage of the OS's budget that becomes the GC cap.
+# Linux: CI_DISK_CACHE_GC_PERCENT_LINUX. Darwin: the small or large
+# container tier; [total_kb] is required (the APFS container size).
 ci_disk_cache_gc_percent() {
-  local os_type="$1"
+  local os_type="$1" total_kb="${2:-}"
   case "$os_type" in
     linux)
       printf '%s\n' "$CI_DISK_CACHE_GC_PERCENT_LINUX"
       ;;
     darwin)
-      printf '%s\n' "$CI_DISK_CACHE_GC_PERCENT_DARWIN"
+      if [[ -z "$total_kb" || ! "$total_kb" =~ ^[0-9]+$ ]]; then
+        _ci_disk_cache_err "darwin disk-cache GC percent needs the APFS container size in 1024-byte blocks"
+        return 1
+      fi
+      if [[ "$total_kb" -le "$CI_DISK_CACHE_DARWIN_SMALL_MAX_KB" ]]; then
+        printf '%s\n' "$CI_DISK_CACHE_GC_PERCENT_DARWIN_SMALL"
+      else
+        printf '%s\n' "$CI_DISK_CACHE_GC_PERCENT_DARWIN_LARGE"
+      fi
       ;;
     *)
       _ci_disk_cache_err "no disk-cache GC percent for os '${os_type}'"
@@ -378,13 +412,30 @@ ci_disk_cache_gc_cap_from_total_kb() {
   local total_kb="$1"
   local cap_gb
   if [[ ! "$total_kb" =~ ^[0-9]+$ ]]; then
-    _ci_disk_cache_err "filesystem size '${total_kb}' is not a whole number of 1024-byte blocks"
+    _ci_disk_cache_err "budget size '${total_kb}' is not a whole number of 1024-byte blocks"
     return 1
   fi
   cap_gb=$((total_kb * CI_DISK_CACHE_GC_PERCENT / 100 / 1048576))
   if [[ "$cap_gb" -lt 1 ]]; then
-    _ci_disk_cache_err "filesystem of ${total_kb} KB is too small to host a CI disk cache (${CI_DISK_CACHE_GC_PERCENT}% of it is under 1 GB)"
+    _ci_disk_cache_err "budget of ${total_kb} KB is too small to host a CI disk cache (${CI_DISK_CACHE_GC_PERCENT}% of it is under 1 GB)"
     return 1
   fi
   printf '%sG\n' "$cap_gb"
+}
+
+# ci_disk_cache_gc_configure <os_type> <ci_bazelrc>
+#
+# The composition ci-env.sh uses: resolve the cache path, refuse an unmounted
+# Darwin volume, compute the OS budget and GC percent, derive the cap, print
+# the Buildkite log line, and set the CI_DISK_CACHE_* variables the caller
+# interpolates into CI_BAZEL_FLAGS. Prints the log line on stdout.
+ci_disk_cache_gc_configure() {
+  local os_type="$1" rcfile="$2"
+  CI_DISK_CACHE_DIR="$(ci_disk_cache_path "$os_type" "$rcfile")" || return 1
+  ci_disk_cache_ensure_dir "$CI_DISK_CACHE_DIR" || return 1
+  CI_DISK_CACHE_BUDGET_TOTAL_KB="$(ci_disk_cache_budget_total_kb "$os_type" "$CI_DISK_CACHE_DIR")" || return 1
+  CI_DISK_CACHE_GC_PERCENT="$(ci_disk_cache_gc_percent "$os_type" "$CI_DISK_CACHE_BUDGET_TOTAL_KB")" || return 1
+  CI_DISK_CACHE_GC_MAX_SIZE="$(ci_disk_cache_gc_cap_from_total_kb "$CI_DISK_CACHE_BUDGET_TOTAL_KB")" || return 1
+  ci_disk_cache_gc_cap_log_line "$os_type" "$CI_DISK_CACHE_DIR" \
+    "$CI_DISK_CACHE_BUDGET_TOTAL_KB" "$CI_DISK_CACHE_GC_MAX_SIZE" "$CI_DISK_CACHE_GC_PERCENT"
 }

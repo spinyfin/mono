@@ -23,27 +23,24 @@ OS_TYPE=$(uname -s | tr '[:upper:]' '[:lower:]')
 # is passed on the command line after --config=ci-<os>, which is where bazel
 # lets it override the rc file's value. Nothing here falls back to the 3T
 # value: if the cache's filesystem cannot be determined, the step fails.
-# Linux: 80% of the filesystem holding the cache. Darwin: 10% of the APFS
-# container (`diskutil info /`), not `df` of /Volumes/ssd — that volume shares
-# the container with macOS and the output bases, so 80% of df never fires and
-# the 256 GB Macs fill up. On Darwin the cache is on an external volume; if
-# that volume is not mounted the step fails immediately and never tries to
-# mkdir the mount point under /Volumes.
+# Linux: 80% of the filesystem holding the cache. Darwin: 5% of the APFS
+# container (`diskutil info /`) on the ~245 GB (256 GB Mac) hosts and 10%
+# on larger containers, not `df` of /Volumes/ssd — that volume shares the
+# container with macOS and the output bases, so 80% of df never fires and
+# the 256 GB Macs fill up. 5% of 245 GB is 11G, below the 20 GB cache
+# measured when rascal ran out of space, so idle GC actually evicts. On
+# Darwin the cache is on an external volume; if that volume is not mounted
+# the step fails immediately and never tries to mkdir the mount point
+# under /Volumes.
 # shellcheck source=disk-cache-gc-cap.sh
 source "$(dirname "${BASH_SOURCE[0]}")/disk-cache-gc-cap.sh"
 
 CI_BAZELRC=".ci.bazelrc"
-if ! CI_DISK_CACHE_DIR="$(ci_disk_cache_path "$OS_TYPE" "$CI_BAZELRC")" \
-  || ! ci_disk_cache_ensure_dir "$CI_DISK_CACHE_DIR" \
-  || ! CI_DISK_CACHE_GC_PERCENT="$(ci_disk_cache_gc_percent "$OS_TYPE")" \
-  || ! CI_DISK_CACHE_FS_TOTAL_KB="$(ci_disk_cache_budget_total_kb "$OS_TYPE" "$CI_DISK_CACHE_DIR")" \
-  || ! CI_DISK_CACHE_GC_MAX_SIZE="$(ci_disk_cache_gc_cap_from_total_kb "$CI_DISK_CACHE_FS_TOTAL_KB")"; then
+if ! ci_disk_cache_gc_configure "$OS_TYPE" "$CI_BAZELRC"; then
   echo "^^^ +++"
   echo "[ci-env] error: could not size the Bazel disk-cache GC cap for this host (see above). Refusing to run bazel with .ci.bazelrc's fleet-wide 3T cap: on a smaller disk it never fires and the cache fills the disk." >&2
   exit 1
 fi
-ci_disk_cache_gc_cap_log_line "$OS_TYPE" "$CI_DISK_CACHE_DIR" \
-  "$CI_DISK_CACHE_FS_TOTAL_KB" "$CI_DISK_CACHE_GC_MAX_SIZE" "$CI_DISK_CACHE_GC_PERCENT"
 
 # Decide whether this step's bazel actions execute on remote workers or on
 # this agent. The conditions (the step opted in with

@@ -5,9 +5,10 @@
 # Every CI step sources .buildkite/steps/ci-env.sh, which computes a per-host
 # cap and passes it on the command line after --config=ci-<os>, where it
 # overrides this value. Linux: 80% of the filesystem holding the cache.
-# Darwin: 10% of the APFS container (`diskutil info /`), because /Volumes/ssd
-# shares that container with macOS and the output bases. 3T only ever fitted
-# the 3.6 TB office Linux hosts: on a smaller disk the size-based GC never
+# Darwin: 5% of the APFS container on the 256 GB Macs and 10% on the 512 GB
+# Macs (`diskutil info /`), because /Volumes/ssd shares that container with
+# macOS and the output bases. 3T only ever fitted the 3.6 TB office Linux
+# hosts: on a smaller disk the size-based GC never
 # fires and the cache fills the disk, and an agent on a full disk stays
 # connected and accepts jobs it never runs. 3T is kept rather than lowered
 # because a hand-run command that evicts nothing is harmless, whereas a small

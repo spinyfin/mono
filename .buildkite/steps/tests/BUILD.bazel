@@ -38,10 +38,12 @@ sh_test(
 )
 
 # Script-level test for the per-host Bazel disk-cache GC cap that ci-env.sh
-# computes: known filesystem (Linux) and APFS-container (Darwin) sizes map
-# to the expected cap, and an unresolvable cache directory, unusable df or
-# diskutil output, missing rc line, or unmounted Darwin cache volume fails
-# loudly instead of falling back to .ci.bazelrc's fleet-wide value.
+# computes: known filesystem (Linux) and APFS-container (Darwin, 5%/10% by
+# container size) sizes map to the expected cap, Darwin configure() wires
+# percent, container size, cap, log line and CI_BAZEL_FLAGS, and an
+# unresolvable cache directory, unusable df or diskutil output, missing rc
+# line, or unmounted Darwin cache volume fails loudly instead of falling
+# back to .ci.bazelrc's fleet-wide value.
 sh_test(
     name = "disk_cache_gc_cap_test",
     size = "small",
