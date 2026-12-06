@@ -568,7 +568,27 @@ pub(super) fn inherit_force_launch_continuation(
     asking_execution_id: &str,
     suppress_start: bool,
 ) -> Result<Option<String>> {
-    if !super::dispatch::execution_force_launched_in(tx, asking_execution_id)? {
+    let lineage_execution_id = match (!asking_execution_id.is_empty())
+        .then(|| query_execution(tx, asking_execution_id))
+        .transpose()?
+        .flatten()
+    {
+        Some(asking) if asking.kind != ExecutionKind::Progression => Some(asking.id),
+        _ => tx
+            .query_row(
+                "SELECT id FROM work_executions
+                 WHERE work_item_id = ?1 AND kind <> 'progression'
+                   AND status IN ('failed', 'completed', 'abandoned', 'cancelled', 'orphaned')
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [task_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?,
+    };
+    let Some(lineage_id) = lineage_execution_id else {
+        return Ok(None);
+    };
+    if !super::dispatch::execution_force_launched_in(tx, &lineage_id)? {
         return Ok(None);
     }
     // Resolve the continuation once so the lineage stamp and the operator-forced
@@ -606,14 +626,19 @@ pub(super) fn continue_after_answer(
     // release its same-chain dependents before the reopen.
     let task = query_task(tx, &task.id).require("task", &task.id)?;
     if !suppress_start {
-        let asking = query_execution(tx, &question.execution_id).require("execution", &question.execution_id)?;
+        let preferred_workspace_id = (!question.execution_id.is_empty())
+            .then(|| query_execution(tx, &question.execution_id))
+            .transpose()?
+            .flatten()
+            .filter(|asking| asking.work_item_id == task.id)
+            .and_then(|asking| asking.preferred_workspace_id);
         tx.execute_batch("SAVEPOINT answer_explicit_start")?;
         let started = request_execution_in_tx_with_live_check(
             pending,
             tx,
             RequestExecutionInput::builder()
                 .work_item_id(&task.id)
-                .maybe_preferred_workspace_id(asking.preferred_workspace_id)
+                .maybe_preferred_workspace_id(preferred_workspace_id)
                 .entry_point(boss_protocol::DispatchAdmissionEntryPoint::OperatorAnswer)
                 .explicit_start(true)
                 .audit_actor(actor)
@@ -735,9 +760,17 @@ fn queue_continuation_execution(
     if query_latest_execution_for_work_item(conn, &task.id)?.is_some_and(|execution| !execution.status.is_terminal()) {
         return Ok(());
     }
-    let preferred = query_execution(conn, &question.execution_id)?
+    let preferred = match (!question.execution_id.is_empty())
+        .then(|| query_execution(conn, &question.execution_id))
+        .transpose()?
+        .flatten()
         .filter(|asking| asking.work_item_id == task.id)
-        .and_then(|asking| asking.preferred_workspace_id);
+        .and_then(|asking| asking.preferred_workspace_id)
+    {
+        Some(ws) => Some(ws),
+        None => blocked_workspace::blocked_workspace_predecessor(conn, &task.id, "")?
+            .and_then(|prior| prior.preferred_workspace_id),
+    };
     insert_execution(
         conn,
         CreateExecutionInput::builder()

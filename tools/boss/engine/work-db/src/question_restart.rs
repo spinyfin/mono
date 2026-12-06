@@ -165,7 +165,16 @@ pub(crate) fn restart_after_answer_from(
         maybe_engine_block_dependent(pending, tx, &task.id, now)?;
         let task = query_task(tx, &task.id).require("task", &task.id)?;
         if task.kind == TaskKind::Revision {
-            reconcile_revision_execution(pending, tx, &mut ExecutionReconcileResult::default(), &task)?;
+            if !suppress_start
+                && !background_admission
+                && let Some(retired) = retired_spawning_attempt(tx, &task)?
+                && conflict_attempt_preempting_ci_reopen(tx, &retired)?.is_none()
+            {
+                reopen_retired_spawning_attempt(tx, &task)?;
+            }
+            if retired_spawning_attempt(tx, &task)?.is_none() {
+                reconcile_revision_execution(pending, tx, &mut ExecutionReconcileResult::default(), &task)?;
+            }
         } else {
             super::super::prerequisite_question::queue_gated_execution(tx, &task, question)?;
         }

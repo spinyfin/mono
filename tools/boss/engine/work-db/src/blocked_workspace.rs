@@ -99,7 +99,7 @@ pub(super) fn blocked_workspace_predecessor(
 ) -> Result<Option<WorkExecution>> {
     let id: Option<String> = conn
         .query_row(
-            "SELECT id FROM work_executions WHERE work_item_id = ?1 AND id != ?2
+            "SELECT id FROM work_executions WHERE work_item_id = ?1 AND id != ?2 AND kind <> 'progression'
          ORDER BY created_at DESC, id DESC LIMIT 1",
             params![work_item_id, exclude_execution_id],
             |row| row.get(0),

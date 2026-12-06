@@ -1049,11 +1049,16 @@ pub(super) fn apply_item_answer_in_tx(
         }
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. }) => {
             let block = choice_block(&question.question, value, &timestamp);
+            // `ctx.disposition` gates owner-only actions (`archive` / `park`);
+            // resolve `resume` directly from the chosen option's structured
+            // metadata so coordinator CLI answers (`actor = "boss"`) also start
+            // the item instead of restoring `worker_failed`.
+            let choice_disposition = question.question.answer_type.choice_disposition(value);
             let resume_by_disposition = crate::answer_actions::resume_disposition_starts_item(
                 tx,
                 proposal_id,
                 &question.question,
-                ctx.disposition,
+                choice_disposition,
             )?;
             let restart = restart_after_answer_from(
                 pending,

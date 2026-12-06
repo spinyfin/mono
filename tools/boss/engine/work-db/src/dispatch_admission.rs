@@ -158,12 +158,15 @@ pub fn work_item_is_deliberately_parked(conn: &Connection, work_item_id: &str) -
     })
 }
 
-/// SQL scalar: the id of `item`'s latest execution, the row
-/// [`work_item_is_deliberately_parked`] keys on.
+/// SQL scalar: the id of `item`'s latest non-progression execution, the row
+/// [`work_item_is_deliberately_parked`] keys on. Progression runs end
+/// `completed` with `run_done_outcome = 'blocked'` when they ask a question and
+/// are never worker deliberate parks.
 fn latest_execution_id_sql(item: &str) -> String {
     format!(
         "(SELECT latest.id FROM work_executions latest
           WHERE latest.work_item_id = {item}
+            AND latest.kind <> 'progression'
           ORDER BY latest.created_at DESC, latest.id DESC
           LIMIT 1)"
     )
@@ -807,6 +810,39 @@ mod deliberate_parked_fact_tests {
 
         let facts = db.dispatch_admission_facts(&work_item_id).unwrap();
         assert!(!facts.deliberate_parked);
+    }
+
+    #[test]
+    fn false_when_latest_row_is_completed_progression_question_after_failed_worker() {
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let work_item_id = create_active_chore(&db, &product_id, "test chore");
+        let worker = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&work_item_id)
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(ExecutionStatus::Failed)
+                    .build(),
+            )
+            .unwrap();
+        stamp_run_done_outcome(&db, &worker.id, RunDoneOutcome::Blocked.as_str());
+        let prog = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&work_item_id)
+                    .kind(ExecutionKind::Progression)
+                    .status(ExecutionStatus::Completed)
+                    .build(),
+            )
+            .unwrap();
+        stamp_run_done_outcome(&db, &prog.id, RunDoneOutcome::Blocked.as_str());
+
+        let facts = db.dispatch_admission_facts(&work_item_id).unwrap();
+        assert!(
+            !facts.deliberate_parked,
+            "a completed progression question run must not mark the work item deliberately parked"
+        );
     }
 }
 
