@@ -16,7 +16,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
     }
 
     func testLayoutGrowthAndComposerResizeNeverUnpin() {
-        var follow = CoordinatorChatFollowState()
+        let follow = CoordinatorChatFollowState()
         follow.geometryChanged(geometry(600))
         follow.pinToBottom()
         // Send, streamed deltas, tool output, and turn end all grow the document
@@ -30,7 +30,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
     }
 
     func testScrollUpDuringStreamStaysUnpinnedUntilSendOrJump() {
-        var follow = CoordinatorChatFollowState()
+        let follow = CoordinatorChatFollowState()
         follow.geometryChanged(geometry(600))
         follow.phaseChanged(.interacting, geometry: geometry(600))
         follow.geometryChanged(geometry(400))
@@ -49,7 +49,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
     }
 
     func testScrollingDownWhileContentGrowsDoesNotUnpin() {
-        var follow = CoordinatorChatFollowState()
+        let follow = CoordinatorChatFollowState()
         follow.geometryChanged(geometry(600))
         follow.phaseChanged(.interacting, geometry: geometry(600))
         follow.geometryChanged(geometry(600, height: 1200))
@@ -59,7 +59,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
     }
 
     func testExplicitPinSupersedesAnActiveGesture() {
-        var follow = CoordinatorChatFollowState()
+        let follow = CoordinatorChatFollowState()
         follow.geometryChanged(geometry(600))
         follow.phaseChanged(.interacting, geometry: geometry(400))
         XCTAssertFalse(follow.isFollowing)
@@ -70,7 +70,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
     }
 
     func testLayoutDuringGestureAndProgrammaticScrollingDoNotUnpin() {
-        var follow = CoordinatorChatFollowState()
+        let follow = CoordinatorChatFollowState()
         follow.geometryChanged(geometry(600))
         follow.phaseChanged(.interacting, geometry: geometry(600))
         follow.geometryChanged(geometry(700, height: 1200))
@@ -83,7 +83,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
     }
 
     func testScrollingBackToBottomRepinsIncludingFinalPhaseMovement() {
-        var follow = CoordinatorChatFollowState()
+        let follow = CoordinatorChatFollowState()
         follow.geometryChanged(geometry(600))
         follow.phaseChanged(.interacting, geometry: geometry(400))
         XCTAssertFalse(follow.isFollowing)

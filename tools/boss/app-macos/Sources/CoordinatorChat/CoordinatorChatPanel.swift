@@ -14,6 +14,7 @@ import SwiftUI
 /// by the conversation (pending, queued, failed), a status row with context
 /// usage and Stop, and the composer.
 struct CoordinatorChatPanel: View {
+    @Environment(\.coordinatorChatRenderProbe) private var renderProbe
     @ObservedObject var model: CoordinatorChatModel
 
     @State private var follow = CoordinatorChatFollowState()
@@ -21,6 +22,7 @@ struct CoordinatorChatPanel: View {
     private static let bottomAnchorID = "coordinator-chat-bottom"
 
     var body: some View {
+        let _ = renderProbe.map { $0.panelEvaluations += 1 }
         VStack(spacing: 0) {
             if model.revealErrorMessage != nil || !model.revealChoices.isEmpty {
                 revealErrorBanner
@@ -65,6 +67,10 @@ struct CoordinatorChatPanel: View {
 
     private var conversationList: some View {
         let waitingAgentIds = Set(model.waitingAgents.map(\.sessionId))
+        // Read visual intent here, in the panel's observation scope, rather
+        // than depending on observation inside ScrollViewReader's closure.
+        let shouldFollowLayout = follow.shouldFollowLayout
+        let isFollowing = follow.isFollowing
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
@@ -110,14 +116,16 @@ struct CoordinatorChatPanel: View {
 
                         Color.clear
                             .frame(height: 1)
-                            .id(Self.bottomAnchorID)
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    // Target the measured stack edge, not a lazy child whose
+                    // cached position can lag behind newly measured rows.
+                    .id(Self.bottomAnchorID)
                 }
                 .textSelection(.enabled)
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
-                .defaultScrollAnchor(follow.shouldFollowLayout ? .bottom : nil, for: .sizeChanges)
+                .defaultScrollAnchor(shouldFollowLayout ? .bottom : nil, for: .sizeChanges)
                 .onScrollGeometryChange(for: CoordinatorChatScrollGeometry.self) {
                     CoordinatorChatScrollGeometry($0)
                 } action: { previous, geometry in
@@ -130,6 +138,7 @@ struct CoordinatorChatPanel: View {
                     }
                 }
                 .onScrollPhaseChange { _, phase, context in
+                    renderProbe?.scrollPhase = phase
                     let geometry = CoordinatorChatScrollGeometry(context.geometry)
                     follow.phaseChanged(phase, geometry: geometry)
                     // Content may have grown while a gesture paused following.
@@ -146,7 +155,7 @@ struct CoordinatorChatPanel: View {
                     proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
                 }
 
-                if !follow.isFollowing {
+                if !isFollowing {
                     Button {
                         follow.pinToBottom()
                         proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)

@@ -10,17 +10,23 @@ import UniformTypeIdentifiers
 /// collapsed (the panel is unmounted then) and the app reconnecting.
 struct CoordinatorChatComposer: View {
     @ObservedObject var model: CoordinatorChatModel
+    @ObservedObject private var draft: CoordinatorChatDraft
+
+    init(model: CoordinatorChatModel) {
+        self.model = model
+        self.draft = model.composerDraft
+    }
 
     private static let placeholder = "Message the coordinator…"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Divider()
-            CoordinatorChatAttachmentChipStrip(attachments: model.draftAttachments) { id in
+            CoordinatorChatAttachmentChipStrip(attachments: draft.attachments) { id in
                 model.removeDraftAttachment(id: id)
             }
             .padding(.horizontal, 10)
-            .padding(.top, model.draftAttachments.isEmpty ? 0 : 8)
+            .padding(.top, draft.attachments.isEmpty ? 0 : 8)
             if let message = model.draftAttachmentLimitMessage {
                 Text(message)
                     .font(.caption)
@@ -35,7 +41,7 @@ struct CoordinatorChatComposer: View {
                         onStop: { model.requestStop() },
                         onImages: { model.addDraftAttachments(from: $0) }
                     )
-                    if model.draft.isEmpty {
+                    if draft.text.isEmpty {
                         Text(Self.placeholder)
                             .font(.system(size: 13))
                             .foregroundStyle(.tertiary)
