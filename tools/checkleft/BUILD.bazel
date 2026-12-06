@@ -6,7 +6,7 @@ load("//tools/checkleft/tests/fixtures/aspect_owners:query.bzl", "OWNER_QUERY")
 load("//tools/checkleft/wasm:defs.bzl", "precompiled_cwasm_dir")
 load("//tools/test-sandbox:defs.bzl", "twin_test")
 load(":opt_transition.bzl", "opt_binary")
-load(":opt_transition_test.bzl", "checkleft_opt_config_test")
+load(":opt_transition_test.bzl", "checkleft_opt_config_test", "checkleft_opt_materialized_test")
 
 exports_files(["Cargo.toml"])
 
@@ -160,6 +160,11 @@ checkleft_opt_config_test(
     name = "checkleft_opt_config_test",
     opt_pipelined = ":checkleft",
     opt_unpipelined = ":checkleft",
+    target_under_test = ":checkleft_opt",
+)
+
+checkleft_opt_materialized_test(
+    name = "checkleft_opt_materialized_test",
     target_under_test = ":checkleft_opt",
 )
 
