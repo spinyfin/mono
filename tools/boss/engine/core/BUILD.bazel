@@ -476,7 +476,10 @@ rust_test(
     deps = [
         ":engine_lib",
         "//tools/boss/client",
+        "//tools/boss/engine/coordinator-chat",
+        "//tools/boss/engine/coordinator-chat:mock_host",
         "//tools/boss/protocol",
+        "//tools/boss/tmux",
     ] + all_crate_deps(
         normal = True,
         normal_dev = True,

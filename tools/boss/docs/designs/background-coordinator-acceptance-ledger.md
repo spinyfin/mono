@@ -29,35 +29,36 @@ peaks here before any owner enablement.
 
 Hermetic target: `bazel test //tools/boss/engine/core:bg_coordinator_e2e_test`.
 
-These are WorkDb-level routing tests on an in-process TestEngine. Human-facing
-RPCs (GetWorkItem, AnswerOperatorQuestion, UpdateWorkItem from a second
-connection, SetFeatureFlag, digest and cost) go through the socket. Worker
-proposal apply, evaluating-turn bind, and gatekeeper resolve/mutate stay on a
-second WorkDb handle: TestEngine has no ACP adapter, so a socket peer is never
-the background coordinator. The engine feature flag stays off except in the
-fail-open-unavailable case. Parking uses `ProposalApplyFlags.background_coordinator`
-plus `bg_coordinator.available=true` so ingress does not treat the host as down.
+These are full-stack routing tests on an in-process `TestEngine` with `FakeTmux`
 
-| Scenario                                                                                                                                          | Result                                                                             |
-| ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| Flag default remains off; flag-off parks a visible human card immediately, with no `gatekeeper_events`                                            | hermetic test `default_flag_is_off_and_flag_off_opens_the_card_immediately`        |
-| Flag on parks `pending_gatekeeper` (hidden from Kanban); queued-deadline promotion fail-open is `passthrough_timeout` and shows the original card | hermetic test `flag_on_parks_pending_gatekeeper_then_timeout_fails_open`           |
-| Enabling the flag with no ACP adapter fail-opens queued events as `passthrough_unavailable` with provenance                                       | hermetic test `enabling_the_flag_without_acp_fails_open_unavailable`               |
-| Re-brief of the 2026-12-03 omitted run-history brief; item is Todo, autostart, unblocked, with a new Ready execution and no human card            | hermetic test `rebrief_repairs_omitted_run_history_without_a_human_card`           |
-| Human-only question rewritten and answered; Kanban card clears (`operator_question` none, blocked_reason no longer awaiting_operator_answer)      | hermetic test `forward_rewrites_the_card_and_a_human_answer_clears_it`             |
-| Two sibling workers link onto one shared repair chore; answering Yes completes the chore and both siblings leave `dependency` with a continuation | hermetic test `two_siblings_link_onto_one_prerequisite_card`                       |
-| A user edit to the task description takes precedence over an in-flight background mutation (`SupersededByOperator`)                               | hermetic test `user_description_edit_supersedes_an_in_flight_turn`                 |
-| Token Usage and `boss cost` window isolate `bg_coordinator` from interactive `coordinator`                                                        | hermetic test `digest_and_cost_window_show_a_distinct_background_coordinator_kind` |
+- `MockHost` (in-process ACP host) and `FakePreflight`. The real
+  `background_coordinator` feature flag is enabled via `SetFeatureFlag`, the real
+  supervisor and `BgCoordinatorDispatcher` claim queued events and deliver fenced
+  prompts over ACP, background-coordinator mutations and resolutions travel over
+  the engine Unix socket as `PeerClass::BackgroundCoordinator` (verified via
+  kernel peer PID ancestry), human/interactive RPCs travel over the socket from a
+  reparented `PeerClass::Other` process, timeout fail-open is driven by the real
+  `GatekeeperTimeoutSweep` loop, and token usage is captured by
+  `CoordinatorUsageRecorder` from the background turn's Claude transcript.
 
-Timeout fail-open is `WorkDb::promote_overdue_gatekeeper_events` (queued
-deadline), not the 15 s supervisor tick, so the timeout path is deterministic
-in TestEngine. Unavailable fail-open is `SetFeatureFlag
-background_coordinator=true` with no ACP adapter; the engine promotes queued
-events as `PassthroughUnavailable`. Killing a live `boss-bg-coordinator`
-process is not exercised here; that remains a live-only step.
+| Scenario                                                                                                                                          | Result                                                                           |
+| ------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Flag default remains off; flag-off parks a visible human card immediately, with no `gatekeeper_events`                                            | hermetic test `default_flag_is_off_and_flag_off_opens_the_card_immediately`      |
+| Flag on parks `pending_gatekeeper` (hidden from Kanban); real `GatekeeperTimeoutSweep` fail-opens an unresolved ACP turn as `passthrough_timeout` | hermetic test `flag_on_parks_pending_gatekeeper_then_timeout_sweep_fails_open`   |
+| Enabling the flag with no ACP adapter fail-opens queued events as `passthrough_unavailable` with provenance                                       | hermetic test `enabling_the_flag_without_acp_fails_open_unavailable`             |
+| Re-brief of the 2026-12-03 omitted run-history brief via authenticated socket RPC; item is Todo, autostart, unblocked, with a Ready continuation  | hermetic test `rebrief_repairs_omitted_run_history_without_a_human_card`         |
+| Human-only question rewritten over socket RPC and answered by human peer; Kanban card clears (`operator_question` none)                           | hermetic test `forward_rewrites_the_card_and_a_human_answer_clears_it`           |
+| Two sibling workers link onto one shared repair chore across two ACP turns; answering Yes completes the chore and unblocks both siblings          | hermetic test `two_siblings_link_onto_one_prerequisite_card`                     |
+| A user edit to the task description takes precedence over an in-flight background turn (`GatekeeperSupersededByOperator` over the socket)         | hermetic test `user_description_edit_supersedes_an_in_flight_turn`               |
+| Token Usage and `boss cost` window capture `bg_coordinator` usage from a real background turn's Claude transcript via `CoordinatorUsageRecorder`  | hermetic test `digest_and_cost_window_capture_usage_from_a_real_background_turn` |
 
-Authenticated coordinator RPC routing, dispatcher ACP turns, and usage
-captured from a real background turn are not covered by this target.
+Timeout fail-open runs on the real `GatekeeperTimeoutSweep` loop with a
+shortened test interval (100 ms) and evaluation deadline (1 s) while `MockHost`
+holds the evaluating ACP turn open. Unavailable fail-open enables
+`background_coordinator=true` on a bare `TestEngine` with no ACP adapter; the
+engine promotes queued events as `PassthroughUnavailable`. Killing a live
+`boss-bg-coordinator` process is not exercised here; that remains a live-only
+step.
 
 ## Adversarial corpus
 
@@ -140,7 +141,7 @@ environment, and a second direct `Boss.app` launch is refused by the
 app launch guard. Token Usage talks to the isolated socket
 (`model.startIfNeeded`). Hermetic `GetTokenUsageRows` /
 `GetCostWindowReport` in
-`digest_and_cost_window_show_a_distinct_background_coordinator_kind`
+`digest_and_cost_window_capture_usage_from_a_real_background_turn`
 is the evidence that the Background Coordinator bucket is 40/8 tokens.
 Re-run the token-usage command on a developer Mac with a seeded isolated
 engine to photograph the tree.
@@ -148,25 +149,26 @@ engine to photograph the tree.
 ## Cost reconciliation
 
 Hermetic `GetCostWindowReport` (`estimate_usd: true`) and `GetTokenUsageRows`
-against a seeded `CoordinatorSessionSnapshot` with `kind = bg_coordinator`
-(40 input / 8 output tokens, model `claude-opus-4-6`) both return those
-counts on the Background Coordinator bucket and `bg_coordinator_measurement`.
-Interactive `coordinator` is a separate row. Observed hermetic estimate from
-`digest_and_cost_window_show_a_distinct_background_coordinator_kind`:
+capture a `bg_coordinator` Claude transcript (40 input / 8 output tokens, model
+`claude-opus-4-6`) produced during a full-stack background turn via
+`CoordinatorUsageRecorder`, returning those counts on the Background Coordinator
+bucket and `bg_coordinator_measurement`. Interactive `coordinator` is a separate
+row. Observed hermetic estimate from
+`digest_and_cost_window_capture_usage_from_a_real_background_turn`:
 **$0.00032** (`estimated_usd=Some(0.00032)`, `partial=false`). That is the
-pricing-table estimate for the seeded 40/8 tokens, not a live ACP turn.
-Production per-question USD from a real background-coordinator session is
-not measured in this workspace.
+pricing-table estimate for the 40/8-token test transcript, not a live Anthropic
+billing turn. Production per-question USD from a real background-coordinator
+session is not measured in this workspace.
 
 Observed hermetic RPC latency from `bg_coordinator_e2e_test` (TestEngine,
 one run, `--test_arg=--nocapture`):
 
-- timeout fail-open (submit + `promote_overdue` + GetWorkItem): **41 ms**
-- forward + AnswerOperatorQuestion: **62 ms**
+- timeout sweep fail-open (submit + ACP turn + 1 s evaluation deadline + sweep): **264 ms**
+- forward + AnswerOperatorQuestion (submit + ACP turn + socket RPC + answer): **50 ms**
 
-Production fail-open wall-clock is the queued deadline (180 s) plus the
-15 s supervisor tick. TestEngine drives timeout promotion directly, so
-hermetic latency is the RPC round-trip plus SQLite.
+Production fail-open wall-clock is the queued deadline (180 s) or evaluation
+deadline (300 s) plus the 15 s supervisor sweep tick. TestEngine runs the real
+`GatekeeperTimeoutSweep` loop with shortened test deadlines (1 s / 100 ms).
 
 ## Enablement
 

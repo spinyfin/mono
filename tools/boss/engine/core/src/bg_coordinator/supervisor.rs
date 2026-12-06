@@ -37,6 +37,12 @@ pub struct Supervisor {
     pub design_docs: Arc<boss_engine_design_docs::DesignDocsService>,
     #[builder(default = POLL)]
     pub poll_interval: Duration,
+    #[builder(default = Duration::from_secs(boss_protocol::GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS))]
+    pub sweep_interval: Duration,
+    #[builder(default = crate::work::GATEKEEPER_QUEUED_DEADLINE_SECS)]
+    pub queued_deadline_secs: i64,
+    #[builder(default = crate::work::GATEKEEPER_EVALUATION_DEADLINE_SECS)]
+    pub evaluation_deadline_secs: i64,
 }
 
 /// Dropping/sending shutdown detaches the service but leaves tmux alive for
@@ -53,6 +59,8 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
             GatekeeperTimeoutSweep::builder()
                 .work_db(supervisor.host.db.clone())
                 .feature_flags(supervisor.feature_flags.clone())
+                .queued_deadline_secs(supervisor.queued_deadline_secs)
+                .evaluation_deadline_secs(supervisor.evaluation_deadline_secs)
                 .publisher(supervisor.publisher.clone())
                 .is_available(Arc::new(move || probe.load(Ordering::Acquire)))
                 .on_cancel(Arc::new(move |summary| {
@@ -80,7 +88,8 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
             .await;
         let poll = supervisor.poll_interval;
         // Timeout promotion runs independently even when an ACP setup stalls.
-        let timeout_task = crate::gatekeeper_timeout_sweep::spawn_loop(sweep.clone());
+        let timeout_task =
+            crate::gatekeeper_timeout_sweep::spawn_loop_with_interval(sweep.clone(), supervisor.sweep_interval);
         loop {
             let enabled = supervisor.feature_flags.is_enabled("background_coordinator");
             if !enabled {

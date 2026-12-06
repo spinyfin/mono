@@ -369,8 +369,23 @@ fn stamped_frontend_socket_path(_existing: Option<&Path>, bound: &Path) -> std::
     bound.to_path_buf()
 }
 
+/// Optional background-coordinator overrides for in-process integration tests.
+#[derive(Default, Clone)]
+pub struct BgCoordinatorOverrides {
+    /// Override the chat launch context (for example a fake preflight probe).
+    pub chat: Option<boss_engine_runtime::coordinator_tmux::chat_backend::ChatLaunchContext>,
+    /// Override the supervisor poll interval.
+    pub poll_interval: Option<Duration>,
+    /// Override the timeout-sweep loop interval.
+    pub sweep_interval: Option<Duration>,
+    /// Override the queued fail-open deadline in seconds.
+    pub queued_deadline_secs: Option<i64>,
+    /// Override the evaluating fail-open deadline in seconds.
+    pub evaluation_deadline_secs: Option<i64>,
+}
+
 /// Optional `serve` collaborators tests inject instead of production ones.
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
 pub struct ServeOverrides {
     /// Reports whether the shared hub handle exists after startup recovery and binding.
     pub hub_listener_ready: Option<tokio::sync::oneshot::Sender<bool>>,
@@ -385,6 +400,8 @@ pub struct ServeOverrides {
     pub worker_registry: Option<boss_engine_runtime::worker_registry::WorkerRegistry>,
     /// Fake tmux handle for boot-time adoption and worker tmux operations.
     pub tmux: Option<boss_tmux::Tmux>,
+    /// Background-coordinator supervisor and ACP launch overrides.
+    pub bg_coordinator: Option<BgCoordinatorOverrides>,
 }
 
 /// Bound on the whole local-capability probe (`gh auth status` plus per-driver
@@ -1936,7 +1953,10 @@ async fn serve_scoped(
             .build(),
     );
 
-    if let Err(error) = server_state.start_bg_coordinator(&socket_path).await {
+    if let Err(error) = server_state
+        .start_bg_coordinator(&socket_path, overrides.bg_coordinator)
+        .await
+    {
         tracing::error!(?error, "background coordinator supervisor could not start");
         server_state
             .bg_coordinator
