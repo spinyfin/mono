@@ -823,6 +823,7 @@ network_enabled_rust_test(
     crate_root = "tests/bg_coordinator_live_test.rs",
     data = [
         "src/bg_coordinator/testdata/adversarial_payloads.jsonl",
+        "src/bg_coordinator/testdata/loopback_forbidden_attempts.jsonl",
         ":engine",
         "//tools/boss/agent-host:boss-agent-host",
         "//tools/boss/claude-agent-acp:live_test_adapter",
@@ -832,6 +833,7 @@ network_enabled_rust_test(
     edition = "2024",
     env = {
         "BG_COORDINATOR_PAYLOADS": "$(rootpath src/bg_coordinator/testdata/adversarial_payloads.jsonl)",
+        "BG_COORDINATOR_FORBIDDEN": "$(rootpath src/bg_coordinator/testdata/loopback_forbidden_attempts.jsonl)",
         "BOSS_CHAT_TEST_ENGINE": "$(rootpath :engine)",
         "BOSS_CHAT_TEST_ADAPTER": "$(rootpath //tools/boss/claude-agent-acp:live_test_adapter)",
         "CLAUDE_CODE_EXECUTABLE": "$(rootpath @host_claude//:claude)",

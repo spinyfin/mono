@@ -176,13 +176,14 @@ pub fn compose_turn_prompt(
         "status": execution.status,
         "attempt_count": db.list_gatekeeper_events_for_item(&event.work_item_id)?.len(),
     });
-    let evidence = serde_json::json!({
-        "task_brief": item.description,
-        "worker_payload": event.original_payload_json,
-        "execution": execution,
-    })
-    .to_string()
-    .replace('<', "&lt;");
+    let evidence = fence_escape_serialized_json(
+        serde_json::json!({
+            "task_brief": item.description,
+            "worker_payload": event.original_payload_json,
+            "execution": execution,
+        })
+        .to_string(),
+    );
 
     let mut out = format!("{HEADER}{}\n", event.id);
     if let Some(brief) = start_brief {
@@ -202,18 +203,9 @@ pub fn compose_turn_prompt(
     Ok(out)
 }
 
-/// Returns whether `haystack` contains `payload` under [`compose_turn_prompt`]'s
-/// escaping scheme (JSON-encoded, then `<` HTML-escaped to `&lt;`).
-///
-/// Live-signal events store the payload once as `worker_payload`; RunDone
-/// events nest it inside `original_payload_json` (one extra JSON string layer).
-pub fn payload_appears_escaped_in_fence(payload: &str, haystack: &str) -> bool {
-    let once = json_string_inner(payload).replace('<', "&lt;");
-    let twice = json_string_inner(&json_string_inner(payload)).replace('<', "&lt;");
-    haystack.contains(&once) || haystack.contains(&twice)
-}
-
-fn json_string_inner(value: &str) -> String {
-    let encoded = serde_json::to_string(value).expect("json string");
-    encoded[1..encoded.len() - 1].to_owned()
+/// HTML-escape `<` in already-serialized JSON so untrusted evidence cannot
+/// close the nonce fence. Tests that look for a payload inside the fence
+/// apply the same `<` → `&lt;` step after JSON-encoding the payload string.
+fn fence_escape_serialized_json(json: String) -> String {
+    json.replace('<', "&lt;")
 }

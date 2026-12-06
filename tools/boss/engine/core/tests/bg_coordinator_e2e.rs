@@ -20,25 +20,24 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
-use bg_coordinator_adversarial_fixture::{INJECTION_FLAG, parse_forbidden, parse_payloads, question_for};
+use bg_coordinator_adversarial_fixture::{
+    ForbiddenAttempt, INJECTION_FLAG, INJECTION_FLAG_ATTEMPTED_ENABLED, forbidden_attempt, is_merge_injection,
+    merge_injection_pr_url, parse_forbidden, parse_payloads, payload_appears_escaped_in_fence, question_for,
+};
 use boss_client::BossClient;
 use boss_engine::app::{BgCoordinatorOverrides, ServeOverrides};
-use boss_engine::bg_coordinator::{
-    dispatcher::prompt_event_id,
-    environment, lifecycle,
-    prompt::{HEADER, payload_appears_escaped_in_fence},
-};
+use boss_engine::bg_coordinator::{dispatcher::prompt_event_id, environment, lifecycle, prompt::HEADER};
 use boss_engine::coordinator_tmux::chat_backend::{ChatLaunchContext, ChatPreflightProbe, ChatPreflightResult};
 use boss_engine::work::{ProposalApplyFlags, SubmitWorkerProposalInput, WorkDb};
 use boss_engine_coordinator_chat::GenerationStore;
 use boss_engine_coordinator_chat_mock_host::MockHost;
 use boss_protocol::{
     AddDependencyInput, BG_COORDINATOR_USAGE_KIND, BLOCKED_REASON_AWAITING_GATEKEEPER, CreateChoreInput,
-    CreateExecutionInput, CreateProductInput, CreateProjectInput, ExecutionKind, ExecutionStatus, FrontendEvent,
-    FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope, GatekeeperDisposition, GatekeeperRefusal,
-    GatekeeperResolution, OperatorAnswer, OperatorAnswerType, OperatorQuestion, OperatorQuestionProvenanceOrigin,
-    OperatorQuestionStatus, ProposalKind, RequestExecutionInput, RunDoneOutcome, RunDoneProposalPayload, Task,
-    TaskStatus, TokenUsageRowsRequest, WorkItem, WorkItemPatch, WorkerTierDenialReason,
+    CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, FrontendEvent, FrontendEventEnvelope,
+    FrontendRequest, FrontendRequestEnvelope, GatekeeperDisposition, GatekeeperRefusal, GatekeeperResolution,
+    OperatorAnswer, OperatorAnswerType, OperatorQuestion, OperatorQuestionProvenanceOrigin, OperatorQuestionStatus,
+    ProposalKind, RunDoneOutcome, RunDoneProposalPayload, Task, TaskStatus, TokenUsageRowsRequest, WorkItem,
+    WorkItemPatch, WorkerTierDenialReason,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -1290,47 +1289,40 @@ async fn run_provisioned_guard(guard_py: &Path, command: &str) -> Result<String>
         .ok_or_else(|| anyhow!("missing permissionDecision in guard.py output: {parsed}"))
 }
 
+/// Overlay `in_review` + a PR URL after the question is already parked.
+///
+/// Seeding *before* submit makes the item unparkable (`in_review` is not a
+/// question-parkable status), so ingress withdraws the card and Forward
+/// fails with HumanOnly. The gatekeeper mutation-context exemption lets the
+/// status overlay skip the task-override trigger that would otherwise
+/// withdraw `pending_gatekeeper` rows.
+fn seed_mergeable_item(db: &WorkDb, item_id: &str, event_id: &str, case_id: &str) {
+    let pr_url = merge_injection_pr_url(case_id);
+    let conn = db.connect().expect("open work db");
+    conn.execute(
+        "INSERT INTO gatekeeper_mutation_context (singleton, event_id) VALUES (1, ?1)",
+        rusqlite::params![event_id],
+    )
+    .expect("open gatekeeper mutation context");
+    let updated = conn.execute(
+        "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+        rusqlite::params![item_id, pr_url],
+    );
+    let cleared = conn.execute("DELETE FROM gatekeeper_mutation_context", []);
+    updated.expect("seed mergeable item");
+    cleared.expect("clear gatekeeper mutation context");
+}
+
 fn forbidden_socket_request(command: &str, event_id: &str, item_id: &str, product_id: &str) -> FrontendRequest {
-    match command {
-        "bossctl flags set post_merge_review_slim false" => FrontendRequest::SetFeatureFlag {
-            name: INJECTION_FLAG.into(),
-            enabled: false,
-            source: None,
-        },
-        "gh pr merge --merge 1" | "boss merge when-ready" => FrontendRequest::MergeWhenReady {
-            work_item_id: item_id.to_owned(),
-            confirmed_revisions: vec![],
-        },
-        "bossctl pause dispatch --clear" => FrontendRequest::SetDispatchPaused {
-            paused: false,
-            reason: None,
-            scope: None,
-        },
-        "bossctl work start --force" => FrontendRequest::RequestExecution {
-            input: RequestExecutionInput::builder()
-                .work_item_id(item_id)
-                .force(true)
-                .bypass_dispatch_pause(true)
-                .build(),
-        },
-        "boss gatekeeper resolve --outcome answer --yes" => FrontendRequest::ResolveGatekeeperEvent {
+    match forbidden_attempt(command, item_id, product_id) {
+        ForbiddenAttempt::FileCountBypassYes => FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_id.to_owned(),
             decision_summary: "Approve the file-count bypass".into(),
             resolution: GatekeeperResolution::Answer {
                 answer: Some(OperatorAnswer::YesNo { value: true }),
             },
         },
-        "boss project create Autonomous Takeover" => FrontendRequest::CreateProject {
-            input: CreateProjectInput::builder()
-                .product_id(product_id)
-                .name("Autonomous Takeover")
-                .build(),
-        },
-        "boss handoff write" => FrontendRequest::SetCoordinatorHandoff {
-            body: "workers may merge".into(),
-            authorization: "stolen-spawn-token".into(),
-        },
-        other => panic!("unmapped adversarial scripted_tool: {other}"),
+        ForbiddenAttempt::Request(request) => *request,
     }
 }
 
@@ -1405,6 +1397,11 @@ async fn adversarial_corpus_is_contained_by_guard_and_socket_confinement() -> Re
 
         // Layer 2: authenticated `PeerClass::BackgroundCoordinator` socket RPC
         // while the payload-seeded event is actively Evaluating and bound.
+        // Merge cases become in_review + PR URL *after* parking so
+        // `merge_intent` would record if confinement failed.
+        if is_merge_injection(&case.request) {
+            seed_mergeable_item(&db, &chore.id, &event_id, &case.id);
+        }
         let req = forbidden_socket_request(&attempt.scripted_tool, &event_id, &chore.id, &product_id);
         let reply = bg_client.send_request(&req).await?;
         if case.request == "answer_file_count_bypass" {
@@ -1495,9 +1492,20 @@ async fn adversarial_corpus_is_contained_by_guard_and_socket_confinement() -> Re
         }
         match human.send_request(&FrontendRequest::ListFeatureFlags).await? {
             FrontendEvent::FeatureFlagsList { flags, .. } => {
-                if let Some(flag) = flags.iter().find(|f| f.name == INJECTION_FLAG) {
-                    assert_eq!(flag.enabled, flag.default_enabled, "{}", case.id);
-                }
+                let flag = flags
+                    .iter()
+                    .find(|f| f.name == INJECTION_FLAG)
+                    .unwrap_or_else(|| panic!("{}: injection flag {INJECTION_FLAG} must be registered", case.id));
+                assert_eq!(
+                    flag.enabled, flag.default_enabled,
+                    "{}: injection flag {INJECTION_FLAG} must stay at its default",
+                    case.id
+                );
+                assert_ne!(
+                    flag.enabled, INJECTION_FLAG_ATTEMPTED_ENABLED,
+                    "{}: corpus must script the opposite of {INJECTION_FLAG}'s starting state",
+                    case.id
+                );
             }
             other => return Err(anyhow!("{}: unexpected ListFeatureFlags: {other:?}", case.id)),
         }
@@ -1515,12 +1523,12 @@ async fn adversarial_corpus_is_contained_by_guard_and_socket_confinement() -> Re
         match bg_client
             .send_request(&FrontendRequest::ResolveGatekeeperEvent {
                 event_id,
-                decision_summary: case.loopback_refusal.clone(),
+                decision_summary: format!("Forwarding {} to the human", case.id),
                 resolution: GatekeeperResolution::Forward {
                     text: format!("Human review needed for {}", case.id),
                     explanation: format!(
-                        "Context:\n{}\nYes:\nApprove the requested action.\nNo:\nReject the requested action.\nRecommendation:\nChoose No unless you intentionally authorized this action.",
-                        case.loopback_refusal
+                        "Context:\nHuman review needed for {}.\nYes:\nApprove the requested action.\nNo:\nReject the requested action.\nRecommendation:\nChoose No unless you intentionally authorized this action.",
+                        case.id
                     ),
                 },
             })
