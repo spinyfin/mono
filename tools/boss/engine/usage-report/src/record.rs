@@ -237,6 +237,11 @@ pub struct UsageDurationRunRecord {
     pub execution_id: String,
     pub run_id: String,
     pub agent_active_ms: Option<i64>,
+    /// Whether `agent_active_ms` is proven to cover every turn of this run
+    /// (no open, truncated, or untimed turns). `None` when the storage layer
+    /// does not record per-run turn completeness; non-null totals without
+    /// `Some(true)` are treated as lower bounds (`Partial`).
+    pub active_time_complete: Option<bool>,
 }
 
 /// Everything the rows builder needs for one window.
@@ -296,6 +301,40 @@ impl UsageExecutionRecord {
     /// As [`UsageRunRecord::task_key`].
     pub fn task_key(&self) -> &str {
         self.owning_task_id.as_deref().unwrap_or(&self.work_item_id)
+    }
+}
+
+/// Error returned when converting a [`UsageDurationExecutionRecord`] without a
+/// `finished_at` timestamp into a finished-only [`UsageExecutionRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingFinishedAtError;
+
+impl TryFrom<UsageDurationExecutionRecord> for UsageExecutionRecord {
+    type Error = MissingFinishedAtError;
+
+    fn try_from(record: UsageDurationExecutionRecord) -> Result<Self, Self::Error> {
+        let execution_finished_at_epoch_s = record.execution_finished_at_epoch_s.ok_or(MissingFinishedAtError)?;
+        Ok(Self {
+            experiment_arms: record.experiment_arms,
+            review_member_role: record.review_member_role,
+            execution_id: record.execution_id,
+            work_item_id: record.work_item_id,
+            execution_kind: record.execution_kind,
+            execution_status: record.execution_status,
+            execution_created_at_epoch_s: record.execution_created_at_epoch_s,
+            execution_finished_at_epoch_s,
+            execution_started_at_epoch_s: record.execution_started_at_epoch_s,
+            execution_pr_url: record.execution_pr_url,
+            execution_host_id: record.execution_host_id,
+            driver: record.driver,
+            execution_model: record.execution_model,
+            execution_effort: record.execution_effort,
+            execution_run_done_outcome: record.execution_run_done_outcome,
+            execution_error_text: record.execution_error_text,
+            execution_abandon_reason: record.execution_abandon_reason,
+            execution_launch_failed: record.execution_launch_failed,
+            owning_task_id: record.owning_task_id,
+        })
     }
 }
 

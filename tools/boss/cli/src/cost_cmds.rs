@@ -937,28 +937,62 @@ pub(crate) fn format_duration_report(report: &boss_protocol::ExecutionDurationRe
         "    {}\n",
         format_duration_coverage(&report.complete_active.coverage)
     ));
-    if report.censored_age.coverage.measured > 0 || report.censored_age.coverage.censored > 0 {
+    if report.wall.coverage.censored > 0 || report.censored_age.coverage.eligible > 0 {
         out.push_str(&format!(
-            "  Censored age (still running): {}\n",
-            format_duration_stat(&report.censored_age)
+            "  Censored age (still running): {} ({} measured / {} running, {} invalid)\n",
+            format_duration_stat(&report.censored_age),
+            report.censored_age.coverage.measured,
+            report.censored_age.coverage.eligible,
+            report.censored_age.coverage.invalid,
         ));
     }
     out.push_str("  Wall, excluding host sleep: not reported (no host-timing evidence)\n");
     for caveat in &report.caveats {
-        out.push_str(&format!("  Caveat {}: {} execution(s)\n", caveat.code, caveat.runs));
+        out.push_str(&format!(
+            "  Caveat {}: {} execution(s)\n",
+            caveat.code, caveat.executions
+        ));
+    }
+    if !report.outcomes.is_empty() {
+        out.push_str("  By outcome:\n");
+        for outcome in &report.outcomes {
+            out.push_str(&format!(
+                "    {} ({}): {} exec(s); wall {} ({})\n",
+                outcome.end_reason,
+                outcome.end_reason_label,
+                outcome.executions,
+                format_duration_stat(&outcome.wall),
+                format_duration_coverage(&outcome.wall.coverage),
+            ));
+        }
     }
     if !report.groups.is_empty() {
         out.push_str("  By launch driver × stage × kind × arm:\n");
         for group in &report.groups {
-            let driver = group.driver_label.as_deref().unwrap_or(&group.driver);
+            let driver = group.driver_label.as_deref().unwrap_or(match group.driver_source {
+                boss_protocol::DriverSource::Resolved => "not recorded (inferred from routing)",
+                boss_protocol::DriverSource::Unknown => "not recorded (unknown)",
+                boss_protocol::DriverSource::LaunchTuple => group.driver.as_str(),
+            });
             out.push_str(&format!(
-                "    {driver} / {} / {} / {}: wall {}; active {}\n",
+                "    {driver} / {} / {} / {}:\n      wall: {} ({})\n      active: {} ({})\n",
                 group.pipeline_stage,
                 group.execution_kind,
                 group.experiment_arm,
                 format_duration_stat(&group.wall),
+                format_duration_coverage(&group.wall.coverage),
                 format_duration_stat(&group.complete_active),
+                format_duration_coverage(&group.complete_active.coverage),
             ));
+            for outcome in &group.outcomes {
+                out.push_str(&format!(
+                    "      outcome {}: {} exec(s); wall {} ({})\n",
+                    outcome.end_reason,
+                    outcome.executions,
+                    format_duration_stat(&outcome.wall),
+                    format_duration_coverage(&outcome.wall.coverage),
+                ));
+            }
         }
     }
     for note in &report.notes {
@@ -981,7 +1015,7 @@ fn format_duration_stat(stat: &boss_protocol::DurationStatistic) -> String {
 
 fn format_duration_coverage(coverage: &boss_protocol::DurationCoverage) -> String {
     format!(
-        "{} measured / {} eligible; {} missing, {} partial, {} unsupported, {} invalid; {} censored, {} never started",
+        "{} measured / {} eligible; {} missing, {} partial, {} unsupported, {} invalid; {} censored, {} never started, {} pending",
         coverage.measured,
         coverage.eligible,
         coverage.missing,
@@ -990,6 +1024,7 @@ fn format_duration_coverage(coverage: &boss_protocol::DurationCoverage) -> Strin
         coverage.invalid,
         coverage.censored,
         coverage.never_started,
+        coverage.pending,
     )
 }
 

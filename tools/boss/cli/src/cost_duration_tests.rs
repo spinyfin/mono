@@ -1,7 +1,8 @@
 use super::*;
 use boss_protocol::{
-    DriverSource, DurationCoverage, DurationMetric, DurationSampleUnit, DurationStatistic, DurationWindowBasis,
-    ExecutionDurationGroup, ExecutionDurationReport, UsageCaveatCount, UsageNote,
+    DriverSource, DurationCaveatCount, DurationCoverage, DurationMetric, DurationSampleUnit, DurationStatistic,
+    DurationWindowBasis, ExecutionDurationGroup, ExecutionDurationOutcome, ExecutionDurationReport, FrontendEvent,
+    UsageNote,
 };
 
 fn coverage(measured: u32, eligible: u32) -> DurationCoverage {
@@ -46,9 +47,9 @@ fn report() -> ExecutionDurationReport {
             code: "sleep_correction_unavailable".into(),
             detail: "host-timing evidence is not recorded".into(),
         }])
-        .caveats(vec![UsageCaveatCount {
+        .caveats(vec![DurationCaveatCount {
             code: "driver_inferred".into(),
-            runs: 1,
+            executions: 1,
         }])
         .build()
 }
@@ -95,4 +96,160 @@ fn empty_measured_set_prints_no_measured_samples_not_zero() {
     assert!(text.contains("Complete active: no measured samples"));
     assert!(text.contains("0 measured / 0 eligible"));
     assert!(!text.contains("median 0s"));
+}
+
+#[test]
+fn per_group_lines_render_coverage_and_distinguish_resolved_from_unknown_drivers() {
+    let report = ExecutionDurationReport::builder()
+        .as_of_epoch_s(3_000)
+        .complete_active(stat(DurationMetric::CompleteActive, None, 0, 50))
+        .sample_unit(DurationSampleUnit::Execution)
+        .wall(stat(DurationMetric::RawWall, Some(60_000.0), 11, 50))
+        .window_basis(DurationWindowBasis::ExecutionFirstStart)
+        .censored_age(stat(DurationMetric::CensoredAge, None, 0, 0))
+        .outcomes(vec![
+            ExecutionDurationOutcome::builder()
+                .end_reason("completed:delivered")
+                .end_reason_label("Completed: delivered")
+                .status("completed")
+                .executions(10)
+                .wall(stat(DurationMetric::RawWall, Some(60_000.0), 10, 10))
+                .build(),
+            ExecutionDurationOutcome::builder()
+                .end_reason("failed:pre_start")
+                .end_reason_label("Failed: pre-start")
+                .status("failed")
+                .executions(2)
+                .wall(
+                    DurationStatistic::builder()
+                        .coverage(DurationCoverage::builder().never_started(2).build())
+                        .metric(DurationMetric::RawWall)
+                        .build(),
+                )
+                .build(),
+        ])
+        .groups(vec![
+            ExecutionDurationGroup::builder()
+                .complete_active(stat(DurationMetric::CompleteActive, None, 0, 40))
+                .driver("claude")
+                .driver_source(DriverSource::LaunchTuple)
+                .execution_kind("task_implementation")
+                .experiment_arm("not_recorded")
+                .pipeline_stage("filed_work")
+                .wall(stat(DurationMetric::RawWall, Some(30_000.0), 1, 40))
+                .driver_label("claude")
+                .build(),
+            ExecutionDurationGroup::builder()
+                .complete_active(stat(DurationMetric::CompleteActive, Some(5_000.0), 10, 10))
+                .driver("codex")
+                .driver_source(DriverSource::LaunchTuple)
+                .execution_kind("task_implementation")
+                .experiment_arm("not_recorded")
+                .pipeline_stage("filed_work")
+                .wall(stat(DurationMetric::RawWall, Some(120_000.0), 10, 10))
+                .driver_label("codex")
+                .build(),
+            ExecutionDurationGroup::builder()
+                .complete_active(stat(DurationMetric::CompleteActive, None, 0, 3))
+                .driver("(none)")
+                .driver_source(DriverSource::Resolved)
+                .execution_kind("task_implementation")
+                .experiment_arm("not_recorded")
+                .pipeline_stage("filed_work")
+                .wall(stat(DurationMetric::RawWall, Some(45_000.0), 3, 3))
+                .driver_label("not recorded (inferred from routing)")
+                .build(),
+            ExecutionDurationGroup::builder()
+                .complete_active(stat(DurationMetric::CompleteActive, None, 0, 2))
+                .driver("(none)")
+                .driver_source(DriverSource::Unknown)
+                .execution_kind("task_implementation")
+                .experiment_arm("not_recorded")
+                .pipeline_stage("filed_work")
+                .wall(stat(DurationMetric::RawWall, Some(90_000.0), 2, 2))
+                .driver_label("not recorded (unknown)")
+                .build(),
+        ])
+        .build();
+
+    let text = format_duration_report(&report);
+    assert!(text.contains("By outcome:"));
+    assert!(text.contains("completed:delivered (Completed: delivered): 10 exec(s)"));
+    assert!(text.contains("failed:pre_start (Failed: pre-start): 2 exec(s)"));
+
+    let claude_pos = text.find("claude / filed_work").expect("claude group");
+    let codex_pos = text.find("codex / filed_work").expect("codex group");
+    let resolved_pos = text
+        .find("not recorded (inferred from routing) / filed_work")
+        .expect("resolved group");
+    let unknown_pos = text.find("not recorded (unknown) / filed_work").expect("unknown group");
+    assert!(text[claude_pos..codex_pos].contains("1 measured / 40 eligible"));
+    assert!(text[codex_pos..resolved_pos].contains("10 measured / 10 eligible"));
+    assert!(text[resolved_pos..unknown_pos].contains("3 measured / 3 eligible"));
+    assert!(text[unknown_pos..].contains("2 measured / 2 eligible"));
+}
+
+#[test]
+fn censored_age_line_renders_when_all_running_executions_have_invalid_age() {
+    let report = ExecutionDurationReport::builder()
+        .as_of_epoch_s(1_000)
+        .complete_active(stat(DurationMetric::CompleteActive, None, 0, 0))
+        .sample_unit(DurationSampleUnit::Execution)
+        .wall(
+            DurationStatistic::builder()
+                .coverage(DurationCoverage::builder().censored(2).build())
+                .metric(DurationMetric::RawWall)
+                .build(),
+        )
+        .window_basis(DurationWindowBasis::ExecutionFirstStart)
+        .censored_age(
+            DurationStatistic::builder()
+                .coverage(DurationCoverage::builder().eligible(2).censored(2).invalid(2).build())
+                .metric(DurationMetric::CensoredAge)
+                .build(),
+        )
+        .build();
+    let text = format_duration_report(&report);
+    assert!(text.contains("Censored age (still running): no measured samples (0 measured / 2 running, 2 invalid)"));
+}
+
+#[test]
+fn wire_token_usage_rows_event_round_trips_duration_into_cli_formatter() {
+    let report = boss_protocol::TokenUsageRowsReport::builder()
+        .capture_start_epoch_s(0)
+        .coverage(
+            boss_protocol::UsageCoverage::builder()
+                .runs_complete(0)
+                .runs_partial(0)
+                .runs_total(0)
+                .runs_unmeasured(0)
+                .runs_zero(0)
+                .build(),
+        )
+        .generated_at_epoch_s(3_000)
+        .overall(
+            boss_protocol::CostMeasurement::builder()
+                .estimated_usd_partial(false)
+                .runs_measured(0)
+                .runs_total(0)
+                .runs_unmeasured(0)
+                .runs_zero(0)
+                .total_tokens(0)
+                .build(),
+        )
+        .run_cap(10_000)
+        .since_epoch_s(1_000)
+        .spans_capture_boundary(false)
+        .truncated(false)
+        .until_epoch_s(2_000)
+        .duration(report())
+        .build();
+    let wire = serde_json::to_string(&FrontendEvent::TokenUsageRows { report }).unwrap();
+    let decoded: FrontendEvent = serde_json::from_str(&wire).unwrap();
+    let FrontendEvent::TokenUsageRows { report: decoded } = decoded else {
+        panic!("expected TokenUsageRows");
+    };
+    let text = format_duration_report(decoded.duration.as_ref().expect("duration decoded"));
+    assert!(text.contains("Raw wall: median 1m"));
+    assert!(text.contains("Caveat driver_inferred: 1 execution(s)"));
 }

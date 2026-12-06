@@ -5,7 +5,9 @@ use boss_protocol::{
 };
 
 use super::*;
-use crate::duration::{CAVEAT_DRIVER_INFERRED, duration_unavailable_reason, note, quantiles};
+use crate::duration::{
+    CAVEAT_DRIVER_INFERRED, CAVEAT_DRIVER_INFERRED_EXCLUDED, duration_unavailable_reason, note, quantiles,
+};
 
 const SINCE: i64 = 1_000;
 const UNTIL: i64 = 2_000;
@@ -46,6 +48,21 @@ fn run(execution_id: &str, run_id: &str, active: Option<i64>) -> UsageDurationRu
         .execution_id(execution_id)
         .run_id(run_id)
         .maybe_agent_active_ms(active)
+        .maybe_active_time_complete(active.map(|_| true))
+        .build()
+}
+
+fn run_with_completeness(
+    execution_id: &str,
+    run_id: &str,
+    active: Option<i64>,
+    complete: Option<bool>,
+) -> UsageDurationRunRecord {
+    UsageDurationRunRecord::builder()
+        .execution_id(execution_id)
+        .run_id(run_id)
+        .maybe_agent_active_ms(active)
+        .maybe_active_time_complete(complete)
         .build()
 }
 
@@ -360,8 +377,12 @@ fn resolved_driver_is_not_a_launch_tuple() {
     assert_eq!(report.groups.len(), 1);
     assert_eq!(report.groups[0].driver, "(none)");
     assert_eq!(report.groups[0].driver_source, DriverSource::Resolved);
+    assert_eq!(
+        report.groups[0].driver_label.as_deref(),
+        Some("not recorded (inferred from routing)")
+    );
     assert_eq!(report.caveats[0].code, CAVEAT_DRIVER_INFERRED);
-    assert_eq!(report.caveats[0].runs, 1);
+    assert_eq!(report.caveats[0].executions, 1);
 }
 
 #[test]
@@ -494,6 +515,264 @@ fn driver_filter_uses_the_launch_tuple_not_resolved_routing() {
     );
     assert_eq!(report.wall.coverage.measured, 1);
     assert_eq!(report.groups[0].driver, "claude");
+    assert_eq!(report.caveats.len(), 1);
+    assert_eq!(report.caveats[0].code, CAVEAT_DRIVER_INFERRED_EXCLUDED);
+    assert_eq!(report.caveats[0].executions, 1);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.code == note::DRIVER_FILTER_EXCLUDED_INFERRED && n.detail.contains("1 execution(s)"))
+    );
+}
+
+#[test]
+fn unproven_or_incomplete_active_time_is_partial_not_measured() {
+    let report = report_of(
+        vec![
+            exec(
+                "unproven",
+                "task_implementation",
+                "completed",
+                Some(1_100),
+                Some(1_200),
+                launch("claude"),
+            ),
+            exec(
+                "incomplete",
+                "task_implementation",
+                "completed",
+                Some(1_200),
+                Some(1_300),
+                launch("claude"),
+            ),
+        ],
+        vec![
+            run_with_completeness("unproven", "r1", Some(4_000), None),
+            run_with_completeness("incomplete", "r2", Some(3_000), Some(false)),
+        ],
+    );
+    assert_eq!(report.complete_active.coverage.eligible, 2);
+    assert_eq!(report.complete_active.coverage.measured, 0);
+    assert_eq!(report.complete_active.coverage.partial, 2);
+    assert!(report.complete_active.median_ms.is_none());
+    assert_eq!(report.complete_active.partial_sum_ms, Some(7_000));
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.code == note::ACTIVE_COMPLETENESS_UNPROVEN && n.detail.contains("1 execution(s)"))
+    );
+}
+
+#[test]
+fn outcome_breakdown_tracks_mixed_outcomes_including_no_run_and_never_started_failures() {
+    let mut never_started_fail = exec(
+        "fail_never",
+        "task_implementation",
+        "failed",
+        None,
+        None,
+        launch("claude"),
+    );
+    never_started_fail.execution_launch_failed = true;
+    let report = report_of(
+        vec![
+            exec(
+                "ok",
+                "task_implementation",
+                "completed",
+                Some(1_100),
+                Some(1_160),
+                launch("claude"),
+            ),
+            exec(
+                "fail_no_run",
+                "task_implementation",
+                "failed",
+                Some(1_100),
+                Some(1_110),
+                launch("claude"),
+            ),
+            never_started_fail,
+            exec(
+                "cancel",
+                "task_implementation",
+                "cancelled",
+                Some(1_100),
+                Some(1_120),
+                launch("claude"),
+            ),
+            exec(
+                "reap",
+                "task_implementation",
+                "orphaned",
+                Some(1_100),
+                Some(1_140),
+                launch("claude"),
+            ),
+        ],
+        vec![run("ok", "r1", Some(5_000))],
+    );
+    assert_eq!(report.outcomes.len(), 5);
+    let by_reason: std::collections::HashMap<&str, &boss_protocol::ExecutionDurationOutcome> =
+        report.outcomes.iter().map(|o| (o.end_reason.as_str(), o)).collect();
+    let ok = by_reason["completed:undeclared"];
+    assert_eq!(ok.executions, 1);
+    assert_eq!(ok.wall.coverage.eligible, 1);
+    assert_eq!(ok.wall.coverage.measured, 1);
+    assert_eq!(ok.wall.median_ms, Some(60_000.0));
+
+    let fail_started = by_reason["failed:other"];
+    assert_eq!(fail_started.executions, 1);
+    assert_eq!(fail_started.wall.coverage.eligible, 1);
+    assert_eq!(fail_started.wall.median_ms, Some(10_000.0));
+
+    let fail_never = by_reason["failed:pre_start"];
+    assert_eq!(fail_never.executions, 1);
+    assert_eq!(fail_never.wall.coverage.eligible, 0);
+    assert_eq!(fail_never.wall.coverage.never_started, 1);
+    assert!(fail_never.wall.median_ms.is_none());
+
+    let cancel = by_reason["cancelled:other"];
+    assert_eq!(cancel.executions, 1);
+    assert_eq!(cancel.wall.median_ms, Some(20_000.0));
+
+    let reap = by_reason["orphaned:other"];
+    assert_eq!(reap.executions, 1);
+    assert_eq!(reap.wall.median_ms, Some(40_000.0));
+
+    // Per-group outcomes match for the single group.
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].outcomes, report.outcomes);
+}
+
+#[test]
+fn resolved_and_unknown_driver_groups_have_distinct_labels() {
+    let report = report_of(
+        vec![
+            exec(
+                "res",
+                "task_implementation",
+                "completed",
+                Some(1_100),
+                Some(1_120),
+                RecordedDriver::Resolved("claude".into()),
+            ),
+            exec(
+                "unk",
+                "task_implementation",
+                "completed",
+                Some(1_100),
+                Some(1_140),
+                RecordedDriver::Unknown,
+            ),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(report.groups.len(), 2);
+    assert_eq!(report.groups[0].driver_source, DriverSource::Resolved);
+    assert_eq!(
+        report.groups[0].driver_label.as_deref(),
+        Some("not recorded (inferred from routing)")
+    );
+    assert_eq!(report.groups[1].driver_source, DriverSource::Unknown);
+    assert_eq!(report.groups[1].driver_label.as_deref(), Some("not recorded (unknown)"));
+    assert_ne!(report.groups[0].driver_label, report.groups[1].driver_label);
+}
+
+#[test]
+fn pending_executions_are_distinct_from_terminal_never_started() {
+    let report = report_of(
+        vec![
+            exec("queued", "task_implementation", "queued", None, None, launch("claude")),
+            exec(
+                "failed_pre_start",
+                "task_implementation",
+                "failed",
+                None,
+                None,
+                launch("claude"),
+            ),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(report.wall.coverage.eligible, 0);
+    assert_eq!(report.wall.coverage.pending, 1);
+    assert_eq!(report.wall.coverage.never_started, 1);
+    assert_eq!(report.complete_active.coverage.pending, 1);
+    assert_eq!(report.complete_active.coverage.never_started, 1);
+}
+
+#[test]
+fn invalid_censored_age_still_sets_censored_count_on_censored_age_coverage() {
+    let mut q = query();
+    q.generated_at_epoch_s = 1_000;
+    let report = build_execution_duration_report(
+        &q,
+        &records(
+            vec![exec(
+                "live_future",
+                "task_implementation",
+                "running",
+                Some(1_500),
+                None,
+                launch("claude"),
+            )],
+            Vec::new(),
+        ),
+    );
+    assert_eq!(report.wall.coverage.censored, 1);
+    assert_eq!(report.censored_age.coverage.eligible, 1);
+    assert_eq!(report.censored_age.coverage.censored, 1);
+    assert_eq!(report.censored_age.coverage.invalid, 1);
+    assert_eq!(report.censored_age.coverage.measured, 0);
+}
+
+#[test]
+fn driver_filter_exclusion_note_ignores_other_drivers_and_other_filter_mismatches() {
+    let mut q = query();
+    q.filters = vec![
+        UsageFilter {
+            dimension: UsageDimension::Driver,
+            values: vec!["claude".into()],
+        },
+        UsageFilter {
+            dimension: UsageDimension::ExecutionKind,
+            values: vec!["task_implementation".into()],
+        },
+    ];
+    let report = build_execution_duration_report(
+        &q,
+        &records(
+            vec![
+                exec(
+                    "other_driver",
+                    "task_implementation",
+                    "completed",
+                    Some(1_100),
+                    Some(1_200),
+                    RecordedDriver::Resolved("codex".into()),
+                ),
+                exec(
+                    "other_kind",
+                    "pr_review",
+                    "completed",
+                    Some(1_100),
+                    Some(1_200),
+                    RecordedDriver::Resolved("claude".into()),
+                ),
+            ],
+            Vec::new(),
+        ),
+    );
+    assert!(report.caveats.is_empty());
+    assert!(
+        report
+            .notes
+            .iter()
+            .all(|n| n.code != note::DRIVER_FILTER_EXCLUDED_INFERRED)
+    );
 }
 
 #[test]

@@ -991,6 +991,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: recurring_read_indexes::migrate_periodic_sweep,
         },
         Migration {
+            id: cost_report_db::DURATION_WINDOW_INDEX_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: cost_report_db::migrate_duration_window_index,
+        },
+        Migration {
             id: "20261029_0735_work_executions_item_kind_status_finished_idx".into(),
             legacy_version: None,
             apply: |conn| {

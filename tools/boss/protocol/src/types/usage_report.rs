@@ -1072,9 +1072,15 @@ impl DurationMetric {
 
 /// Mutually exclusive eligibility counts for one duration metric.
 ///
+/// For `RawWall` and `CompleteActive`:
 /// `measured + missing + partial + unsupported + invalid == eligible`.
-/// `eligible` is the terminal, started population. `censored` and
-/// `never_started` sit outside that denominator.
+/// `eligible` is the terminal, started population. `censored` (started,
+/// non-terminal), `never_started` (terminal, unstarted), and `pending`
+/// (non-terminal, unstarted) sit outside that denominator.
+///
+/// For `CensoredAge`: `eligible` is the still-running (right-censored)
+/// started population (`measured + invalid == eligible`), and `censored`
+/// equals that same running count.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct DurationCoverage {
     #[serde(default)]
@@ -1092,15 +1098,46 @@ pub struct DurationCoverage {
     #[serde(default)]
     #[builder(default)]
     pub missing: u32,
+    /// Terminal executions with `started_at IS NULL` (ended without ever starting).
     #[serde(default)]
     #[builder(default)]
     pub never_started: u32,
     #[serde(default)]
     #[builder(default)]
     pub partial: u32,
+    /// Non-terminal executions with `started_at IS NULL` (queued, ready, claimed,
+    /// waiting on dependency, etc.) — distinct from `never_started`.
+    #[serde(default)]
+    #[builder(default)]
+    pub pending: u32,
     #[serde(default)]
     #[builder(default)]
     pub unsupported: u32,
+}
+
+/// How many executions carry one duration caveat code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurationCaveatCount {
+    pub code: String,
+    pub executions: u32,
+}
+
+/// Execution count and raw-wall statistic for one execution outcome
+/// (`end_reason` / status) within a duration cohort.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ExecutionDurationOutcome {
+    /// Stable end-reason machine value (e.g. `completed:delivered`,
+    /// `failed:pane_death`, `orphaned:stale_worker_auto_reap`, `cancelled:explicit`).
+    pub end_reason: String,
+    /// Human-readable label for `end_reason`.
+    pub end_reason_label: String,
+    /// Execution status (`completed`, `failed`, `orphaned`, `cancelled`, `abandoned`, etc.).
+    pub status: String,
+    /// Total executions in this outcome across eligible, censored, never-started, and pending states.
+    pub executions: u32,
+    /// Raw-wall statistic and coverage for executions in this outcome.
+    pub wall: DurationStatistic,
 }
 
 /// Mean, median and p90 over measured samples of one duration metric.
@@ -1128,7 +1165,8 @@ pub struct DurationStatistic {
 /// One driver × pipeline stage × execution kind × experiment arm cell.
 ///
 /// Driver is the execution's recorded launch tuple. Current-routing inference
-/// is not a launch driver and is grouped with unknown.
+/// is not a launch driver and is kept distinct from unknown via `driver_source`
+/// and `driver_label`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ExecutionDurationGroup {
@@ -1141,6 +1179,10 @@ pub struct ExecutionDurationGroup {
     pub wall: DurationStatistic,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_label: Option<String>,
+    /// Execution counts and raw-wall statistics broken down by `end_reason` / status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub outcomes: Vec<ExecutionDurationOutcome>,
 }
 
 /// Execution-duration section of [`TokenUsageRowsReport`].
@@ -1158,7 +1200,9 @@ pub struct ExecutionDurationReport {
     pub window_basis: DurationWindowBasis,
     #[serde(default)]
     #[builder(default)]
-    pub caveats: Vec<UsageCaveatCount>,
+    pub caveats: Vec<DurationCaveatCount>,
+    /// Age of still-running (right-censored) started executions at `as_of_epoch_s`.
+    /// Its `coverage.eligible` and `coverage.censored` both count that running population.
     pub censored_age: DurationStatistic,
     #[serde(default)]
     #[builder(default)]
@@ -1166,6 +1210,11 @@ pub struct ExecutionDurationReport {
     #[serde(default)]
     #[builder(default)]
     pub notes: Vec<UsageNote>,
+    /// Execution counts and raw-wall statistics broken down by `end_reason` / status
+    /// across the selected cohort.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub outcomes: Vec<ExecutionDurationOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
     /// Sleep-excluded wall. Absent until host-timing evidence exists.

@@ -167,6 +167,18 @@ pub(super) fn migrate_usage_window_index(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Migration id for [`DURATION_WINDOW_INDEX_SQL`].
+pub(super) const DURATION_WINDOW_INDEX_MIGRATION_ID: &str = "20261206_0415_work_executions_duration_window_idx";
+
+/// Lets [`duration_window_sql`] seek `work_executions` by first start (or
+/// `created_at` when never started) without scanning the table.
+pub(super) const DURATION_WINDOW_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS work_executions_duration_window_idx ON work_executions(CAST(COALESCE(started_at, created_at) AS INTEGER))";
+
+pub(super) fn migrate_duration_window_index(conn: &Connection) -> Result<()> {
+    conn.execute_batch(DURATION_WINDOW_INDEX_SQL)?;
+    Ok(())
+}
+
 /// Migration id for [`migrate_execution_owner_task`].
 pub(super) const OWNER_TASK_MIGRATION_ID: &str = "20261127_2130_execution_owner_task";
 
@@ -253,11 +265,13 @@ static USAGE_RUN_COLUMNS: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+fn map_launch_driver(raw: Option<String>) -> RecordedDriver {
+    raw.filter(|slug| !slug.is_empty())
+        .map_or(RecordedDriver::Unknown, RecordedDriver::LaunchTuple)
+}
+
 fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
-    let driver = row
-        .get::<_, Option<String>>(25)?
-        .filter(|slug| !slug.is_empty())
-        .map_or(RecordedDriver::Unknown, RecordedDriver::LaunchTuple);
+    let driver = map_launch_driver(row.get(25)?);
     Ok(UsageRunRecord {
         execution_peers: Vec::new(),
         run_id: row.get(0)?,
@@ -472,10 +486,7 @@ static USAGE_EXECUTION_COLUMNS: LazyLock<String> = LazyLock::new(|| {
 });
 
 fn map_duration_execution_record(row: &Row) -> rusqlite::Result<UsageDurationExecutionRecord> {
-    let driver = row
-        .get::<_, Option<String>>(9)?
-        .filter(|slug| !slug.is_empty())
-        .map_or(RecordedDriver::Unknown, RecordedDriver::LaunchTuple);
+    let driver = map_launch_driver(row.get(9)?);
     Ok(UsageDurationExecutionRecord {
         execution_id: row.get(0)?,
         work_item_id: row.get(1)?,
@@ -504,53 +515,24 @@ fn map_duration_run_record(row: &Row) -> rusqlite::Result<UsageDurationRunRecord
         execution_id: row.get(0)?,
         run_id: row.get(1)?,
         agent_active_ms: row.get(2)?,
+        active_time_complete: None,
     })
 }
 
-fn duration_window_sql() -> String {
+pub(crate) fn duration_window_sql() -> String {
     format!(
         "SELECT {execution_columns}
          FROM work_executions we
-         WHERE (
-                we.started_at IS NOT NULL
-                AND CAST(we.started_at AS INTEGER) >= ?1
-                AND CAST(we.started_at AS INTEGER) < ?2
-             ) OR (
-                we.started_at IS NULL
-                AND CAST(we.created_at AS INTEGER) >= ?1
-                AND CAST(we.created_at AS INTEGER) < ?2
-             )
-         ORDER BY COALESCE(CAST(we.started_at AS INTEGER), CAST(we.created_at AS INTEGER)) ASC, we.id ASC",
+         WHERE CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) >= ?1
+           AND CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) < ?2
+         ORDER BY CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) ASC, we.id ASC",
         execution_columns = *USAGE_EXECUTION_COLUMNS
     )
 }
 
 fn map_usage_execution_record(row: &Row) -> rusqlite::Result<UsageExecutionRecord> {
-    let driver = row
-        .get::<_, Option<String>>(9)?
-        .filter(|slug| !slug.is_empty())
-        .map_or(RecordedDriver::Unknown, RecordedDriver::LaunchTuple);
-    Ok(UsageExecutionRecord {
-        execution_id: row.get(0)?,
-        work_item_id: row.get(1)?,
-        execution_kind: row.get(2)?,
-        execution_status: row.get(3)?,
-        execution_created_at_epoch_s: row.get(4)?,
-        execution_finished_at_epoch_s: row.get(5)?,
-        execution_started_at_epoch_s: row.get(6)?,
-        execution_pr_url: row.get(7)?,
-        execution_host_id: row.get(8)?,
-        driver,
-        execution_model: row.get(10)?,
-        execution_effort: row.get(11)?,
-        execution_run_done_outcome: row.get(15)?,
-        execution_error_text: row.get(16)?,
-        execution_abandon_reason: row.get(17)?,
-        execution_launch_failed: row.get::<_, i64>(18)? != 0,
-        experiment_arms: row.get(12)?,
-        review_member_role: row.get(13)?,
-        owning_task_id: row.get(14)?,
-    })
+    UsageExecutionRecord::try_from(map_duration_execution_record(row)?)
+        .map_err(|_| rusqlite::Error::InvalidColumnType(5, "finished_at".to_owned(), rusqlite::types::Type::Null))
 }
 
 /// Lean task projection for the series builder: omits the per-task all-time

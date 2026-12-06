@@ -11,14 +11,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_GROK, DriverSource, DurationCoverage, DurationMetric,
-    DurationSampleUnit, DurationStatistic, DurationWindowBasis, ExecutionDurationGroup, ExecutionDurationReport,
-    ExecutionStatus, UsageCaveatCount, UsageDimension, UsageFilter, UsageNote,
+    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_GROK, DriverSource, DurationCaveatCount, DurationCoverage,
+    DurationMetric, DurationSampleUnit, DurationStatistic, DurationWindowBasis, ExecutionDurationGroup,
+    ExecutionDurationOutcome, ExecutionDurationReport, ExecutionStatus, UsageDimension, UsageFilter, UsageNote,
 };
 
 use crate::classify::{DimensionSource, NONE_VALUE, dimension_value_of, spend_class};
 use crate::dimensions::{experiment_value, pipeline_stage};
-use crate::end_reason::{EndReasonInput, classify_end_reason};
+use crate::end_reason::{EndReason, EndReasonInput, classify_end_reason};
 use crate::record::{
     RecordedDriver, UsageDurationExecutionRecord, UsageDurationRunRecord, UsageTaskRecord, UsageWindowRecords,
 };
@@ -28,11 +28,20 @@ use crate::rows::UsageRowsQuery;
 pub mod note {
     /// Sleep-excluded wall is not computed: no host-timing ledger exists yet.
     pub const SLEEP_CORRECTION_UNAVAILABLE: &str = "sleep_correction_unavailable";
+    /// Non-null `agent_active_ms` without per-run turn-completeness evidence is
+    /// classified as partial (lower bound) rather than complete-active.
+    pub const ACTIVE_COMPLETENESS_UNPROVEN: &str = "active_completeness_unproven";
+    /// Driver filter excluded executions whose driver came only from current-routing inference.
+    pub const DRIVER_FILTER_EXCLUDED_INFERRED: &str = "driver_filter_excluded_inferred";
 }
 
 /// Executions whose driver was filled from current routing rather than the
 /// launch tuple. Orthogonal to eligibility counts.
 pub const CAVEAT_DRIVER_INFERRED: &str = "driver_inferred";
+
+/// Executions excluded by a `driver` filter because their slug came only from
+/// current-routing inference rather than a recorded launch tuple.
+pub const CAVEAT_DRIVER_INFERRED_EXCLUDED: &str = "driver_inferred_excluded";
 
 /// Why a model or coverage filter cannot select an execution cohort.
 pub fn duration_unavailable_reason(filters: &[UsageFilter]) -> Option<&'static str> {
@@ -62,7 +71,7 @@ pub fn build_execution_duration_report(
     query: &UsageRowsQuery,
     records: &UsageWindowRecords,
 ) -> ExecutionDurationReport {
-    let notes = vec![UsageNote {
+    let mut notes = vec![UsageNote {
         code: note::SLEEP_CORRECTION_UNAVAILABLE.to_owned(),
         detail: "Wall, excluding host sleep is not reported: host-timing evidence is not recorded. Raw wall includes host sleep.".into(),
     }];
@@ -87,26 +96,64 @@ pub fn build_execution_duration_report(
     let mut overall = Acc::default();
     let mut groups: BTreeMap<GroupKey, Acc> = BTreeMap::new();
     let mut inferred_driver = 0_u32;
+    let mut inferred_driver_excluded = 0_u32;
+    let mut unproven_active_executions = 0_u32;
 
     for exec in &records.duration_executions {
         let task = tasks.get(exec.task_key()).copied();
         let sample = Sample::from_execution(exec, task, query.experiment.as_deref(), &runs_by_execution);
         if !sample.passes(&compiled_filters) {
+            if sample.excluded_only_because_driver_inferred(&compiled_filters) {
+                inferred_driver_excluded += 1;
+            }
             continue;
         }
         if sample.driver_source == DriverSource::Resolved {
             inferred_driver += 1;
         }
         let classified = sample.classify(query.generated_at_epoch_s);
-        overall.add(&classified);
-        groups.entry(sample.group_key()).or_default().add(&classified);
+        if matches!(
+            classified,
+            Classified::Eligible {
+                active_completeness_unproven: true,
+                ..
+            }
+        ) {
+            unproven_active_executions += 1;
+        }
+        overall.add(&classified, &sample.exec.execution_status, sample.end_reason);
+        groups.entry(sample.group_key()).or_default().add(
+            &classified,
+            &sample.exec.execution_status,
+            sample.end_reason,
+        );
     }
 
     let mut caveats = Vec::new();
     if inferred_driver > 0 {
-        caveats.push(UsageCaveatCount {
+        caveats.push(DurationCaveatCount {
             code: CAVEAT_DRIVER_INFERRED.to_owned(),
-            runs: inferred_driver,
+            executions: inferred_driver,
+        });
+    }
+    if inferred_driver_excluded > 0 {
+        caveats.push(DurationCaveatCount {
+            code: CAVEAT_DRIVER_INFERRED_EXCLUDED.to_owned(),
+            executions: inferred_driver_excluded,
+        });
+        notes.push(UsageNote {
+            code: note::DRIVER_FILTER_EXCLUDED_INFERRED.to_owned(),
+            detail: format!(
+                "{inferred_driver_excluded} execution(s) matched the driver filter only via current-routing inference (not launch tuple) and were excluded from duration statistics."
+            ),
+        });
+    }
+    if unproven_active_executions > 0 {
+        notes.push(UsageNote {
+            code: note::ACTIVE_COMPLETENESS_UNPROVEN.to_owned(),
+            detail: format!(
+                "{unproven_active_executions} execution(s) have non-null agent_active_ms without per-run turn-completeness evidence (a non-null total can omit open, truncated, or untimed turns); they are classified as partial lower bounds rather than complete-active."
+            ),
         });
     }
 
@@ -120,6 +167,7 @@ pub fn build_execution_duration_report(
         .censored_age(overall.censored_age.finish(DurationMetric::CensoredAge))
         .groups(groups.into_iter().map(|(key, acc)| key.into_group(acc)).collect())
         .notes(notes)
+        .outcomes(finish_outcomes(overall.outcomes))
         .build()
 }
 
@@ -190,8 +238,8 @@ struct Sample<'a> {
     experiment_arm: String,
     launch_slug: Option<&'a str>,
     driver_source: DriverSource,
-    end_reason: crate::end_reason::EndReason,
-    run_active_ms: Vec<Option<i64>>,
+    end_reason: EndReason,
+    run_active: Vec<(Option<i64>, Option<bool>)>,
 }
 
 impl<'a> Sample<'a> {
@@ -202,9 +250,13 @@ impl<'a> Sample<'a> {
         runs_by_execution: &HashMap<&str, Vec<&'a UsageDurationRunRecord>>,
     ) -> Self {
         let (launch_slug, driver_source) = launch_driver(&exec.driver);
-        let run_active_ms = runs_by_execution
+        let run_active = runs_by_execution
             .get(exec.execution_id.as_str())
-            .map(|runs| runs.iter().map(|run| run.agent_active_ms).collect())
+            .map(|runs| {
+                runs.iter()
+                    .map(|run| (run.agent_active_ms, run.active_time_complete))
+                    .collect()
+            })
             .unwrap_or_default();
         Self {
             pipeline_stage: pipeline_stage(&exec.execution_kind, exec.review_member_role.as_deref(), task),
@@ -221,7 +273,7 @@ impl<'a> Sample<'a> {
             task,
             launch_slug,
             driver_source,
-            run_active_ms,
+            run_active,
         }
     }
 
@@ -252,17 +304,45 @@ impl<'a> Sample<'a> {
         })
     }
 
+    /// True when this execution failed the filter ONLY because a `driver`
+    /// filter matched its routing-inferred slug while launch-tuple attribution
+    /// withheld it.
+    fn excluded_only_because_driver_inferred(&self, filters: &[(UsageDimension, HashSet<&str>)]) -> bool {
+        if self.driver_source != DriverSource::Resolved {
+            return false;
+        }
+        let Some(resolved_slug) = self.exec.driver.slug() else {
+            return false;
+        };
+        let mut matched_driver_filter = false;
+        let src = self.dimension_source();
+        for (dimension, values) in filters {
+            if *dimension == UsageDimension::Driver {
+                if !values.contains(resolved_slug) {
+                    return false;
+                }
+                matched_driver_filter = true;
+            } else {
+                let (value, _) = dimension_value_of(&src, *dimension);
+                if !values.contains(value) {
+                    return false;
+                }
+            }
+        }
+        matched_driver_filter
+    }
+
     fn group_key(&self) -> GroupKey {
         let (driver, driver_label, driver_source_rank) = match self.launch_slug {
             Some(slug) => (slug.to_owned(), slug.to_owned(), 0),
-            None => (
-                NONE_VALUE.to_owned(),
-                "not recorded".to_owned(),
-                match self.driver_source {
-                    DriverSource::Resolved => 1,
-                    _ => 2,
-                },
-            ),
+            None => match self.driver_source {
+                DriverSource::Resolved => (
+                    NONE_VALUE.to_owned(),
+                    "not recorded (inferred from routing)".to_owned(),
+                    1,
+                ),
+                _ => (NONE_VALUE.to_owned(), "not recorded (unknown)".to_owned(), 2),
+            },
         };
         GroupKey {
             driver,
@@ -279,7 +359,8 @@ impl<'a> Sample<'a> {
         let finished = self.exec.execution_finished_at_epoch_s;
         let terminal = is_terminal_status(&self.exec.execution_status, finished);
         match started {
-            None => Classified::never_started(),
+            None if terminal => Classified::never_started(),
+            None => Classified::pending(),
             Some(started) if !terminal => Classified::censored(started, as_of_epoch_s),
             Some(started) => {
                 let wall = match finished {
@@ -289,8 +370,9 @@ impl<'a> Sample<'a> {
                         None => WallClass::Invalid,
                     },
                 };
-                let active = classify_complete_active(self.launch_slug, &self.run_active_ms);
-                Classified::eligible(wall, active)
+                let (active, active_completeness_unproven) =
+                    classify_complete_active(self.launch_slug, &self.run_active);
+                Classified::eligible(wall, active, active_completeness_unproven)
             }
         }
     }
@@ -310,60 +392,67 @@ enum ActiveClass {
     Invalid,
 }
 
-fn classify_complete_active(driver: Option<&str>, runs: &[Option<i64>]) -> ActiveClass {
-    if runs.iter().any(|value| matches!(value, Some(ms) if *ms < 0)) {
-        return ActiveClass::Invalid;
+fn classify_complete_active(driver: Option<&str>, runs: &[(Option<i64>, Option<bool>)]) -> (ActiveClass, bool) {
+    if runs.iter().any(|(value, _)| matches!(value, Some(ms) if *ms < 0)) {
+        return (ActiveClass::Invalid, false);
     }
-    let measured: Vec<i64> = runs.iter().copied().flatten().collect();
-    if !runs.is_empty() && measured.len() == runs.len() {
-        return ActiveClass::Measured(measured.iter().copied().sum());
+    let measured_sum: i64 = runs
+        .iter()
+        .filter_map(|(value, _)| *value)
+        .fold(0_i64, i64::saturating_add);
+    let measured_count = runs.iter().filter(|(value, _)| value.is_some()).count();
+    let all_proven_complete =
+        !runs.is_empty() && measured_count == runs.len() && runs.iter().all(|(_, complete)| *complete == Some(true));
+    if all_proven_complete {
+        return (ActiveClass::Measured(measured_sum), false);
     }
-    if !measured.is_empty() {
-        return ActiveClass::Partial(measured.iter().copied().sum());
+    if measured_count > 0 {
+        let unproven = runs
+            .iter()
+            .any(|(value, complete)| value.is_some() && complete.is_none());
+        return (ActiveClass::Partial(measured_sum), unproven);
     }
-    if active_unsupported(driver) {
+    let class = if active_unsupported(driver) {
         ActiveClass::Unsupported
     } else {
         ActiveClass::Missing
-    }
+    };
+    (class, false)
 }
 
-struct Classified {
-    wall: Option<WallClass>,
-    active: Option<ActiveClass>,
-    censored_age_ms: Option<i64>,
-    never_started: bool,
-    censored: bool,
+enum Classified {
+    NeverStarted,
+    Pending,
+    Censored {
+        age_ms: Option<i64>,
+    },
+    Eligible {
+        wall: WallClass,
+        active: ActiveClass,
+        active_completeness_unproven: bool,
+    },
 }
 
 impl Classified {
     fn never_started() -> Self {
-        Self {
-            wall: None,
-            active: None,
-            censored_age_ms: None,
-            never_started: true,
-            censored: false,
-        }
+        Self::NeverStarted
+    }
+
+    fn pending() -> Self {
+        Self::Pending
     }
 
     fn censored(started: i64, as_of_epoch_s: i64) -> Self {
-        Self {
-            wall: None,
-            active: None,
-            censored_age_ms: wall_ms(started, as_of_epoch_s),
-            never_started: false,
-            censored: true,
+        Self::Censored {
+            age_ms: wall_ms(started, as_of_epoch_s),
         }
     }
 
-    fn eligible(wall: WallClass, active: ActiveClass) -> Self {
-        Self {
-            wall: Some(wall),
-            active: Some(active),
-            censored_age_ms: None,
-            never_started: false,
-            censored: false,
+    fn eligible(wall: WallClass, active: ActiveClass, active_completeness_unproven: bool) -> Self {
+        Self::Eligible {
+            wall,
+            active,
+            active_completeness_unproven,
         }
     }
 }
@@ -379,11 +468,31 @@ struct MetricAcc {
     invalid: u32,
     censored: u32,
     never_started: u32,
+    pending: u32,
     partial_sum: i64,
     partial_count: u32,
 }
 
 impl MetricAcc {
+    fn add_wall(&mut self, classified: &Classified) {
+        match classified {
+            Classified::NeverStarted => self.never_started += 1,
+            Classified::Pending => self.pending += 1,
+            Classified::Censored { .. } => self.censored += 1,
+            Classified::Eligible { wall, .. } => {
+                self.eligible += 1;
+                match wall {
+                    WallClass::Measured(ms) => {
+                        self.measured += 1;
+                        self.samples.push(*ms);
+                    }
+                    WallClass::Missing => self.missing += 1,
+                    WallClass::Invalid => self.invalid += 1,
+                }
+            }
+        }
+    }
+
     fn finish(mut self, metric: DurationMetric) -> DurationStatistic {
         let (mean_ms, median_ms, p90_ms, sum_ms) = quantiles(&mut self.samples);
         DurationStatistic::builder()
@@ -396,6 +505,7 @@ impl MetricAcc {
                     .missing(self.missing)
                     .never_started(self.never_started)
                     .partial(self.partial)
+                    .pending(self.pending)
                     .unsupported(self.unsupported)
                     .build(),
             )
@@ -411,21 +521,43 @@ impl MetricAcc {
 
 /// Mean, median (middle pair averaged), p90 (nearest-rank `ceil(0.9 * n)`), sum.
 pub fn quantiles(samples: &mut [i64]) -> (Option<f64>, Option<f64>, Option<f64>, Option<i64>) {
-    if samples.is_empty() {
+    let Some(median) = crate::fold::median(samples) else {
         return (None, None, None, None);
-    }
-    samples.sort_unstable();
+    };
     let n = samples.len();
     let sum: i64 = samples.iter().copied().sum();
     let mean = sum as f64 / n as f64;
-    let median = if n % 2 == 1 {
-        samples[n / 2] as f64
-    } else {
-        (samples[n / 2 - 1] as f64 + samples[n / 2] as f64) / 2.0
-    };
     let rank = ((0.9 * n as f64).ceil() as usize).clamp(1, n);
     let p90 = samples[rank - 1] as f64;
     (Some(mean), Some(median), Some(p90), Some(sum))
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct OutcomeKey {
+    status: String,
+    end_reason: &'static str,
+    end_reason_label: &'static str,
+}
+
+#[derive(Default)]
+struct OutcomeAcc {
+    executions: u32,
+    wall: MetricAcc,
+}
+
+fn finish_outcomes(outcomes: BTreeMap<OutcomeKey, OutcomeAcc>) -> Vec<ExecutionDurationOutcome> {
+    outcomes
+        .into_iter()
+        .map(|(key, acc)| {
+            ExecutionDurationOutcome::builder()
+                .end_reason(key.end_reason)
+                .end_reason_label(key.end_reason_label)
+                .status(key.status)
+                .executions(acc.executions)
+                .wall(acc.wall.finish(DurationMetric::RawWall))
+                .build()
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -433,51 +565,59 @@ struct Acc {
     wall: MetricAcc,
     complete_active: MetricAcc,
     censored_age: MetricAcc,
+    outcomes: BTreeMap<OutcomeKey, OutcomeAcc>,
 }
 
 impl Acc {
-    fn add(&mut self, classified: &Classified) {
-        if classified.never_started {
-            self.wall.never_started += 1;
-            self.complete_active.never_started += 1;
-            return;
-        }
-        if classified.censored {
-            self.wall.censored += 1;
-            self.complete_active.censored += 1;
-            self.censored_age.eligible += 1;
-            match classified.censored_age_ms {
-                Some(ms) => {
-                    self.censored_age.measured += 1;
-                    self.censored_age.samples.push(ms);
+    fn add(&mut self, classified: &Classified, status: &str, end_reason: EndReason) {
+        let outcome = self
+            .outcomes
+            .entry(OutcomeKey {
+                status: status.to_owned(),
+                end_reason: end_reason.value,
+                end_reason_label: end_reason.label,
+            })
+            .or_default();
+        outcome.executions += 1;
+        outcome.wall.add_wall(classified);
+
+        self.wall.add_wall(classified);
+        match classified {
+            Classified::NeverStarted => {
+                self.complete_active.never_started += 1;
+            }
+            Classified::Pending => {
+                self.complete_active.pending += 1;
+            }
+            Classified::Censored { age_ms } => {
+                self.complete_active.censored += 1;
+                self.censored_age.eligible += 1;
+                self.censored_age.censored += 1;
+                match age_ms {
+                    Some(ms) => {
+                        self.censored_age.measured += 1;
+                        self.censored_age.samples.push(*ms);
+                    }
+                    None => self.censored_age.invalid += 1,
                 }
-                None => self.censored_age.invalid += 1,
             }
-            return;
-        }
-        self.wall.eligible += 1;
-        self.complete_active.eligible += 1;
-        match classified.wall {
-            Some(WallClass::Measured(ms)) => {
-                self.wall.measured += 1;
-                self.wall.samples.push(ms);
+            Classified::Eligible { active, .. } => {
+                self.complete_active.eligible += 1;
+                match active {
+                    ActiveClass::Measured(ms) => {
+                        self.complete_active.measured += 1;
+                        self.complete_active.samples.push(*ms);
+                    }
+                    ActiveClass::Partial(ms) => {
+                        self.complete_active.partial += 1;
+                        self.complete_active.partial_sum = self.complete_active.partial_sum.saturating_add(*ms);
+                        self.complete_active.partial_count += 1;
+                    }
+                    ActiveClass::Missing => self.complete_active.missing += 1,
+                    ActiveClass::Unsupported => self.complete_active.unsupported += 1,
+                    ActiveClass::Invalid => self.complete_active.invalid += 1,
+                }
             }
-            Some(WallClass::Missing) => self.wall.missing += 1,
-            Some(WallClass::Invalid) | None => self.wall.invalid += 1,
-        }
-        match classified.active {
-            Some(ActiveClass::Measured(ms)) => {
-                self.complete_active.measured += 1;
-                self.complete_active.samples.push(ms);
-            }
-            Some(ActiveClass::Partial(ms)) => {
-                self.complete_active.partial += 1;
-                self.complete_active.partial_sum = self.complete_active.partial_sum.saturating_add(ms);
-                self.complete_active.partial_count += 1;
-            }
-            Some(ActiveClass::Missing) => self.complete_active.missing += 1,
-            Some(ActiveClass::Unsupported) => self.complete_active.unsupported += 1,
-            Some(ActiveClass::Invalid) | None => self.complete_active.invalid += 1,
         }
     }
 }
@@ -509,6 +649,7 @@ impl GroupKey {
             .pipeline_stage(&self.pipeline_stage)
             .wall(acc.wall.finish(DurationMetric::RawWall))
             .driver_label(&self.driver_label)
+            .outcomes(finish_outcomes(acc.outcomes))
             .build()
     }
 }
