@@ -85,6 +85,43 @@ pub(super) fn read_lane(conn: &Connection, product_id: &str, lane: Lane) -> Resu
     Ok(cards)
 }
 
+/// The subset of `product_id`'s cards whose ids appear in `visible_ids`, split
+/// into `(tasks, chores)` in board order. Used by selective Done-section loads
+/// so collapsed Done buckets never read or materialize full row payloads.
+pub(super) fn read_lanes_for_ids(
+    conn: &Connection,
+    product_id: &str,
+    visible_ids: &std::collections::HashSet<String>,
+) -> Result<(Vec<Task>, Vec<Task>)> {
+    if visible_ids.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let ids_json = serde_json::to_string(&visible_ids.iter().collect::<Vec<_>>())?;
+    let sql = format!(
+        "SELECT {BOARD_TASK_COLUMNS} FROM tasks
+         WHERE product_id = ?1 AND {BOARD_LIVE}
+           AND id IN (SELECT value FROM json_each(?2))"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![product_id, ids_json],
+        map_task_with_external_ref_parent_source_and_provenance,
+    )?;
+    let cards = collect_rows(rows)?;
+    let mut tasks = Vec::new();
+    let mut chores = Vec::new();
+    for card in cards {
+        if boss_board_projection::is_chore(&card) {
+            chores.push(card);
+        } else {
+            tasks.push(card);
+        }
+    }
+    tasks.sort_unstable_by(Lane::Tasks.order());
+    chores.sort_unstable_by(Lane::Chores.order());
+    Ok((tasks, chores))
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum CardScope {
     WholeProduct,

@@ -15,6 +15,7 @@ pub enum Refresh {
 pub struct CachedProjection {
     model: Projection,
     validity: HashMap<String, (bool, Option<i64>)>,
+    selection: Option<boss_protocol::DoneSectionSelection>,
     pub retained_bytes: usize,
 }
 
@@ -35,6 +36,18 @@ impl WorkDb {
         caches: &board_caches::BoardCaches,
         now: i64,
     ) -> Result<(WorkTree, Refresh)> {
+        self.refresh_board_projection_for_selection(product, projection, trace, caches, now, None)
+    }
+
+    pub fn refresh_board_projection_for_selection(
+        &self,
+        product: &str,
+        projection: &mut Option<CachedProjection>,
+        trace: &mut PopulationTrace,
+        caches: &board_caches::BoardCaches,
+        now: i64,
+        done_sections: Option<&boss_protocol::DoneSectionSelection>,
+    ) -> Result<(WorkTree, Refresh)> {
         // Everything before the board's own queries: the connection, and the
         // first read, which is what pins this transaction's snapshot. A wait
         // for the connection or for a database lock is spent here, so it is
@@ -52,6 +65,7 @@ impl WorkDb {
         let reason = match projection.as_mut() {
             None => "cold",
             Some(model) if model.tree().product.id != product => "product",
+            Some(model) if model.selection.as_ref() != done_sections => "selection",
             Some(model) if model.model.revision() > revision || model.model.revision() + 1 < first => "journal_gap",
             Some(model) => match incremental(&conn, model, revision, now)? {
                 Ok(count) => {
@@ -74,7 +88,15 @@ impl WorkDb {
             trace.begin_cold_build();
         }
         let mut validity = HashMap::new();
-        let tree = Self::assemble_work_tree_in(&conn, product, trace, Some(caches), now, Some(&mut validity))?;
+        let tree = Self::assemble_work_tree_with_selection(
+            &conn,
+            product,
+            trace,
+            Some(caches),
+            now,
+            Some(&mut validity),
+            done_sections,
+        )?;
         // Bound retained state by both cardinality and encoded size. Oversized
         // products still work through the existing snapshot path.
         // Three bytes cover the changing comma counts in tasks, chores and
@@ -85,6 +107,7 @@ impl WorkDb {
             Some(CachedProjection {
                 model: Projection::snapshot(revision, tree.clone()),
                 validity,
+                selection: done_sections.cloned(),
                 retained_bytes,
             })
         } else {
@@ -149,10 +172,38 @@ fn incremental(
         }
         seeds = current;
     };
-    let product = &model.tree().product.id;
-    let patch = board_patch::read_cards(conn, product, &affected, &[], now)?;
-    let dependencies = collect_product_dependencies(conn, product)?;
-    let mut removed_bytes = serde_json::to_vec(&model.tree().dependencies)?.len();
+    let product = model.tree().product.id.clone();
+    let dependencies = collect_product_dependencies(conn, &product)?;
+    let (read_ids, next_done_sections, next_dependency_refs) = if let Some(selection) = cached.selection.as_ref() {
+        let parked_projects: std::collections::HashSet<&str> = model
+            .tree()
+            .projects
+            .iter()
+            .filter(|p| p.parked_at.is_some())
+            .map(|p| p.id.as_str())
+            .collect();
+        let project_ids: std::collections::HashSet<&str> =
+            model.tree().projects.iter().map(|p| p.id.as_str()).collect();
+        let plan = super::done_sections::classify_board(conn, &product, &parked_projects, selection)?;
+        let visible_affected: BTreeSet<String> = affected
+            .iter()
+            .filter(|id| plan.visible_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let dependency_refs =
+            super::done_sections::collect_hidden_dependency_refs(conn, &plan.visible_ids, &project_ids, &dependencies)?;
+        (visible_affected, Some(plan.done_sections), Some(dependency_refs))
+    } else {
+        (affected.clone(), None, None)
+    };
+    let patch = if read_ids.is_empty() {
+        board_patch::WorkRuntimePatch::default()
+    } else {
+        board_patch::read_cards(conn, &product, &read_ids, &[], now)?
+    };
+    let mut removed_bytes = serde_json::to_vec(&model.tree().dependencies)?.len()
+        + serde_json::to_vec(&model.tree().done_sections)?.len()
+        + serde_json::to_vec(&model.tree().dependency_refs)?.len();
     for task in model.tree().tasks.iter().chain(&model.tree().chores) {
         if affected.contains(&task.id) {
             removed_bytes += record_bytes(task)?;
@@ -163,7 +214,9 @@ fn incremental(
             removed_bytes += record_bytes(runtime)?;
         }
     }
-    let mut added_bytes = serde_json::to_vec(&dependencies)?.len();
+    let mut added_bytes = serde_json::to_vec(&dependencies)?.len()
+        + serde_json::to_vec(next_done_sections.as_deref().unwrap_or(&model.tree().done_sections))?.len()
+        + serde_json::to_vec(next_dependency_refs.as_deref().unwrap_or(&model.tree().dependency_refs))?.len();
     for entry in &patch.items {
         let task = match &entry.item {
             WorkItem::Task(task) | WorkItem::Chore(task) => task,
@@ -195,6 +248,12 @@ fn incremental(
         })
         .expect("bounded change against the locked projection");
     model.set_dependencies(dependencies);
-    cached.retained_bytes = cached.retained_bytes - removed_bytes + added_bytes;
+    if let Some(done_sections) = next_done_sections {
+        model.set_done_sections(done_sections);
+    }
+    if let Some(dependency_refs) = next_dependency_refs {
+        model.set_dependency_refs(dependency_refs);
+    }
+    cached.retained_bytes = cached.retained_bytes.saturating_sub(removed_bytes) + added_bytes;
     Ok(Ok(count))
 }

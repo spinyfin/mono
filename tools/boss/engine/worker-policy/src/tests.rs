@@ -824,6 +824,8 @@ fn work_tree_strips_ideas_for_workers() {
         task_runtimes: vec![],
         dependencies: vec![],
         ideas: vec![idea_with_body()],
+        done_sections: vec![],
+        dependency_refs: vec![],
     };
     let mut expected = serde_json::to_value(&before).unwrap();
     expected["ideas"] = json!([]);
@@ -900,5 +902,6 @@ fn idea_verbs_stay_closed_and_get_work_tree_stays_allowed() {
         delta: false,
         product_id: "prod_1".into(),
         fetch_seq: None,
+        done_sections: None,
     });
 }

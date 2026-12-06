@@ -1,0 +1,341 @@
+//! Integration test and reproducible 2,700-done-row board fixture comparing
+//! full (`done_sections: None`) vs selective (`done_sections: Some(...)`)
+//! `GetWorkTree` payloads over a real isolated engine socket.
+//!
+//! Fixture recipe (preserved for subsequent app before/after measurements):
+//! - 1 product, 3 projects, product-level chores
+//! - 20 open/review cards + 5 Merging cards
+//! - 2,700 Done cards:
+//!   - 15 Today
+//!   - 20 Yesterday
+//!   - 40 earlier this week (`weekday-2`, `weekday-3`)
+//!   - 125 Last Week
+//!   - 2,500 Earlier
+//! - Realistic ~600-byte descriptions per card + dependencies from open cards
+//!   to hidden Earlier prerequisites.
+//!
+//! Run with `--test_output=all` to inspect the measured payload sizes and
+//! latencies:
+//!   bazel test //tools/boss/engine/core:selective_done_board_measurement_test --test_output=all
+
+use std::time::Instant;
+
+use anyhow::{Result, anyhow};
+use boss_client::BossClient;
+use boss_protocol::{
+    AddDependencyInput, CreateProductInput, CreateProjectInput, DONE_BUCKET_EARLIER, DONE_BUCKET_MERGING,
+    DONE_BUCKET_TODAY, DoneSectionSelection, FrontendEvent, FrontendRequest, WorkItem, parse_done_timestamp_secs,
+};
+
+mod common;
+use common::{TestEngine, TestEngineOptions};
+
+/// Reference local-day timestamp: Wednesday 2026-04-08T12:00:00Z (UTC, Sun week start).
+const REFERENCE_NOW_RFC3339: &str = "2026-04-08T12:00:00Z";
+
+#[tokio::test]
+async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
+    let engine = TestEngine::spawn_with(TestEngineOptions {
+        on_disk_db: true,
+        ..TestEngineOptions::default()
+    })
+    .await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+
+    let product = match client
+        .send_request(&FrontendRequest::CreateProduct {
+            input: CreateProductInput::builder()
+                .name("Selective Done Measurement")
+                .repo_remote_url("git@example.com:boss/selective-done.git")
+                .build(),
+        })
+        .await?
+    {
+        FrontendEvent::WorkItemCreated {
+            item: WorkItem::Product(p),
+        } => p,
+        other => return Err(anyhow!("unexpected create_product reply: {other:?}")),
+    };
+
+    let mut project_ids = Vec::new();
+    for name in ["Core", "App", "Infra"] {
+        let project = match client
+            .send_request(&FrontendRequest::CreateProject {
+                input: CreateProjectInput {
+                    product_id: product.id.clone(),
+                    name: name.to_owned(),
+                    description: None,
+                    goal: None,
+                    autostart: false,
+                    no_design_task: true,
+                    design_reasoning_effort_xhigh: false,
+                },
+            })
+            .await?
+        {
+            FrontendEvent::WorkItemCreated {
+                item: WorkItem::Project(p),
+            } => p,
+            other => return Err(anyhow!("unexpected create_project reply: {other:?}")),
+        };
+        project_ids.push(project.id);
+    }
+
+    // Seed 20 open + 5 merging + 2,700 done rows directly into the isolated
+    // test fixture DB in one transaction so seeding stays fast and repeatable.
+    let db_path = engine.db_path.clone();
+    let product_id = product.id.clone();
+    let proj_ids_clone = project_ids.clone();
+    let (open_ids, last_week_sample_id, earlier_prereq_id) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut conn = rusqlite::Connection::open(&db_path)?;
+        let tx = conn.transaction()?;
+        let body = "Realistic task description with implementation notes, acceptance criteria, and context. ".repeat(7);
+        let mut next_short_id = 100i64;
+        let mut insert_row = |id: &str,
+                              project_id: Option<&str>,
+                              kind: &str,
+                              status: &str,
+                              merge_queue_state: Option<&str>,
+                              completed_at: Option<&str>,
+                              updated_at: &str|
+         -> Result<()> {
+            next_short_id += 1;
+            tx.execute(
+                "INSERT INTO tasks (
+                    id, product_id, project_id, kind, name, description, status,
+                    created_at, updated_at, autostart, last_status_actor, priority,
+                    created_via, short_id, merge_queue_state, completed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 'human', 'medium', 'manual', ?10, ?11, ?12)",
+                rusqlite::params![
+                    id,
+                    product_id,
+                    project_id,
+                    kind,
+                    format!("Card {id}"),
+                    &body,
+                    status,
+                    updated_at,
+                    updated_at,
+                    next_short_id,
+                    merge_queue_state,
+                    completed_at,
+                ],
+            )?;
+            Ok(())
+        };
+
+        let mut open_ids = Vec::new();
+        for i in 0..20 {
+            let id = format!("task_open_{i:04}");
+            let pid = proj_ids_clone[i % proj_ids_clone.len()].as_str();
+            insert_row(
+                &id,
+                Some(pid),
+                "project_task",
+                "todo",
+                None,
+                None,
+                "2026-04-08T10:00:00Z",
+            )?;
+            open_ids.push(id);
+        }
+        for i in 0..5 {
+            let id = format!("task_merging_{i:04}");
+            let pid = proj_ids_clone[i % proj_ids_clone.len()].as_str();
+            insert_row(
+                &id,
+                Some(pid),
+                "project_task",
+                "in_review",
+                Some("queued"),
+                None,
+                "2026-04-08T11:00:00Z",
+            )?;
+        }
+
+        // 2,700 Done rows across recency buckets:
+        // 15 Today, 20 Yesterday, 40 weekday-2/3, 125 Last Week, 2,500 Earlier.
+        let buckets: &[(&str, usize, &str)] = &[
+            ("today", 15, "2026-04-08T08:00:00Z"),
+            ("yesterday", 20, "2026-04-07T15:00:00Z"),
+            ("weekday", 40, "2026-04-06T15:00:00Z"),
+            ("lastweek", 125, "2026-04-01T15:00:00Z"),
+            ("earlier", 2500, "2026-02-15T15:00:00Z"),
+        ];
+        let mut last_week_sample_id = String::new();
+        let mut earlier_prereq_id = String::new();
+        for &(tag, count, ts) in buckets {
+            for i in 0..count {
+                let id = format!("task_done_{tag}_{i:04}");
+                let (pid, kind) = if i % 4 == 0 {
+                    (None, "chore")
+                } else {
+                    (Some(proj_ids_clone[i % proj_ids_clone.len()].as_str()), "project_task")
+                };
+                insert_row(&id, pid, kind, "done", None, Some(ts), ts)?;
+                if tag == "lastweek" && i == 0 {
+                    last_week_sample_id = id.clone();
+                }
+                if tag == "earlier" && i == 0 {
+                    earlier_prereq_id = id;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((open_ids, last_week_sample_id, earlier_prereq_id))
+    })
+    .await??;
+
+    // Add a dependency from an open task to a hidden Earlier prerequisite.
+    client
+        .send_request(&FrontendRequest::AddDependency {
+            input: AddDependencyInput {
+                dependent: open_ids[0].clone(),
+                prerequisite: earlier_prereq_id.clone(),
+                relation: Some("blocks".into()),
+            },
+        })
+        .await?;
+
+    let now_secs = parse_done_timestamp_secs(REFERENCE_NOW_RFC3339).unwrap();
+
+    // 1. Measure legacy full GetWorkTree (`done_sections: None`).
+    let t_full = Instant::now();
+    let full_reply = client
+        .send_request(&FrontendRequest::GetWorkTree {
+            product_id: product.id.clone(),
+            fetch_seq: Some(1),
+            delta: false,
+            done_sections: None,
+        })
+        .await?;
+    let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+    let full_bytes = serde_json::to_vec(&full_reply)?.len();
+    let FrontendEvent::WorkTree {
+        tasks: full_tasks,
+        chores: full_chores,
+        ..
+    } = full_reply
+    else {
+        return Err(anyhow!("expected full WorkTree"));
+    };
+    let full_cards = full_tasks.len() + full_chores.len();
+    assert_eq!(full_cards, 2_725);
+
+    // 2. Measure selective GetWorkTree (default expanded: Merging + Today; collapsed: Yesterday, weekday-*, Last Week, Earlier).
+    let sel_default =
+        DoneSectionSelection::for_local_day(now_secs, 0, 1, [DONE_BUCKET_MERGING.into(), DONE_BUCKET_TODAY.into()]);
+    let t_sel = Instant::now();
+    let sel_reply = client
+        .send_request(&FrontendRequest::GetWorkTree {
+            product_id: product.id.clone(),
+            fetch_seq: Some(2),
+            delta: false,
+            done_sections: Some(sel_default.clone()),
+        })
+        .await?;
+    let sel_ms = t_sel.elapsed().as_secs_f64() * 1000.0;
+    let sel_bytes = serde_json::to_vec(&sel_reply)?.len();
+    let FrontendEvent::WorkTree {
+        tasks: sel_tasks,
+        chores: sel_chores,
+        done_sections,
+        dependency_refs,
+        ..
+    } = sel_reply
+    else {
+        return Err(anyhow!("expected selective WorkTree"));
+    };
+    let sel_cards = sel_tasks.len() + sel_chores.len();
+    // 20 open + 5 merging + 15 today = 40 cards (instead of 2,725!)
+    assert_eq!(sel_cards, 40);
+    assert_eq!(dependency_refs.len(), 1);
+    assert_eq!(dependency_refs[0].id, earlier_prereq_id);
+    assert_eq!(
+        done_sections
+            .iter()
+            .find(|s| s.id == DONE_BUCKET_EARLIER)
+            .unwrap()
+            .total_count,
+        2_500
+    );
+    assert!(
+        sel_bytes * 10 < full_bytes,
+        "selective payload ({sel_bytes} B) should be >90% smaller than full ({full_bytes} B)"
+    );
+
+    // 3. Establish delta base on selective view, then move a collapsed Last Week row to Earlier.
+    let _base = client
+        .send_request(&FrontendRequest::GetWorkTree {
+            product_id: product.id.clone(),
+            fetch_seq: Some(3),
+            delta: true,
+            done_sections: Some(sel_default.clone()),
+        })
+        .await?;
+    let db_path = engine.db_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute(
+            "UPDATE tasks SET completed_at = '2026-01-10T12:00:00Z', updated_at = '2026-01-10T12:00:00Z' WHERE id = ?1",
+            [&last_week_sample_id],
+        )?;
+        Ok(())
+    })
+    .await??;
+    let t_delta = Instant::now();
+    let delta_reply = client
+        .send_request(&FrontendRequest::GetWorkTree {
+            product_id: product.id.clone(),
+            fetch_seq: Some(4),
+            delta: true,
+            done_sections: Some(sel_default),
+        })
+        .await?;
+    let delta_ms = t_delta.elapsed().as_secs_f64() * 1000.0;
+    let delta_bytes = serde_json::to_vec(&delta_reply)?.len();
+    let FrontendEvent::WorkTreeUpdate { update } = delta_reply else {
+        return Err(anyhow!("expected WorkTreeUpdate"));
+    };
+    assert!(update.changes.get("tasks").is_none());
+    assert!(update.changes.get("chores").is_none());
+    assert!(update.changes.get("task_runtimes").is_none());
+
+    // 4. Expand Earlier: verify all 2,501 Earlier rows are reachable (no history cap).
+    let sel_with_earlier = DoneSectionSelection::for_local_day(
+        now_secs,
+        0,
+        1,
+        [
+            DONE_BUCKET_MERGING.into(),
+            DONE_BUCKET_TODAY.into(),
+            DONE_BUCKET_EARLIER.into(),
+        ],
+    );
+    let expanded_reply = client
+        .send_request(&FrontendRequest::GetWorkTree {
+            product_id: product.id.clone(),
+            fetch_seq: Some(5),
+            delta: false,
+            done_sections: Some(sel_with_earlier),
+        })
+        .await?;
+    let FrontendEvent::WorkTree {
+        tasks: exp_tasks,
+        chores: exp_chores,
+        ..
+    } = expanded_reply
+    else {
+        return Err(anyhow!("expected expanded WorkTree"));
+    };
+    assert_eq!(exp_tasks.len() + exp_chores.len(), 2_541);
+
+    let reduction_pct = (1.0 - (sel_bytes as f64 / full_bytes as f64)) * 100.0;
+    eprintln!(
+        "selective_done_board_measurement (2700 done rows): \
+         full={{cards={full_cards}, bytes={full_bytes}, ms={full_ms:.1}}} \
+         selective={{cards={sel_cards}, bytes={sel_bytes}, ms={sel_ms:.1}, reduction={reduction_pct:.1}%}} \
+         collapsed_move_delta={{bytes={delta_bytes}, ms={delta_ms:.1}}}"
+    );
+    Ok(())
+}

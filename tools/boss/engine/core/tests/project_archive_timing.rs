@@ -129,6 +129,7 @@ async fn fetch_work_tree(client: &mut BossClient, product_id: &str) -> Result<(D
             product_id: product_id.to_owned(),
             fetch_seq: None,
             delta: false,
+            done_sections: None,
         })
         .await?;
     let elapsed = started.elapsed();

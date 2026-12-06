@@ -119,6 +119,10 @@ pub enum FrontendEvent {
         attention_members: Vec<Attention>,
         #[serde(default)]
         planner_runs: Vec<crate::PlannerRunSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        done_sections: Vec<crate::DoneSectionSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dependency_refs: Vec<crate::WorkItemReference>,
     },
     #[worker(passthrough)]
     WorkItemResult { item: WorkItem },

@@ -262,6 +262,8 @@ fn tag_cases() -> Vec<TagCase> {
                 attention_groups: vec![],
                 attention_members: vec![],
                 planner_runs: vec![],
+                done_sections: vec![],
+                dependency_refs: vec![],
             },
             expected_tag: "work_tree",
         },

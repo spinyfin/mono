@@ -177,12 +177,30 @@ async fn active_permits_do_not_expire_after_the_admission_deadline() {
 #[test]
 fn execution_options_do_not_change_diagnostic_view_identity() {
     use boss_protocol::FrontendRequest as R;
-    let tree = |delta, fetch_seq| R::GetWorkTree {
+    let tree = |delta, fetch_seq, done_sections| R::GetWorkTree {
         product_id: "a".into(),
         delta,
         fetch_seq,
+        done_sections,
     };
-    assert_eq!(key_id(&tree(false, None)), key_id(&tree(true, Some(2))));
+    assert_eq!(key_id(&tree(false, None, None)), key_id(&tree(true, Some(2), None)));
+    let sel_today = boss_protocol::DoneSectionSelection::for_local_day(1_775_611_800, 0, 1, ["today".into()]);
+    let sel_more =
+        boss_protocol::DoneSectionSelection::for_local_day(1_775_611_800, 0, 1, ["today".into(), "yesterday".into()]);
+    let sel_next_day =
+        boss_protocol::DoneSectionSelection::for_local_day(1_775_611_800 + 86_400, 0, 1, ["today".into()]);
+    assert_ne!(
+        key_id(&tree(false, None, None)),
+        key_id(&tree(false, None, Some(sel_today.clone())))
+    );
+    assert_ne!(
+        key_id(&tree(false, None, Some(sel_today.clone()))),
+        key_id(&tree(false, None, Some(sel_more)))
+    );
+    assert_ne!(
+        key_id(&tree(false, None, Some(sel_today))),
+        key_id(&tree(false, None, Some(sel_next_day)))
+    );
     assert_eq!(
         key_id(&R::GetDriverQuotaUsage { refresh: false }),
         key_id(&R::GetDriverQuotaUsage { refresh: true })

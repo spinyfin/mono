@@ -9,6 +9,7 @@ mod boothby;
 pub mod dedup;
 mod dispatch_focus;
 mod doing_section;
+mod done_sections;
 mod engine_app;
 mod execution_experiments;
 pub use execution_experiments::*;
@@ -38,6 +39,7 @@ pub use dedup::{
 };
 pub use dispatch_focus::*;
 pub use doing_section::*;
+pub use done_sections::*;
 pub use engine_app::*;
 pub use health_wire::*;
 pub use host_registry_wire::*;

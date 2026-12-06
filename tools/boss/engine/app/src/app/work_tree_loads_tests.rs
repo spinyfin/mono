@@ -20,7 +20,7 @@ fn committed_write_before_publication_cannot_join_the_old_tree() {
             loads
                 .flights
                 .run(
-                    product.id.clone(),
+                    BoardViewKey::new(&product.id, None),
                     || loads.freshness(&db, &revision),
                     || {
                         let tree = db.reader().unwrap().get_work_tree(&product.id).unwrap();
@@ -42,7 +42,7 @@ fn committed_write_before_publication_cannot_join_the_old_tree() {
             loads
                 .flights
                 .run(
-                    product.id.clone(),
+                    BoardViewKey::new(&product.id, None),
                     || {
                         let stamp = loads.freshness(&db, &revision);
                         joining.send(()).unwrap();
@@ -93,6 +93,7 @@ fn freshness_probe_and_tree_read_do_not_wait_for_an_uncommitted_writer() {
             &AtomicU64::new(0),
             &boss_metrics::Registry::new(),
             &product.id,
+            None,
             &mut boss_metrics::population_timing::PopulationTrace::disabled(),
         )
         .unwrap();
@@ -103,12 +104,38 @@ fn freshness_probe_and_tree_read_do_not_wait_for_an_uncommitted_writer() {
 #[test]
 fn projection_retention_evicts_the_least_recently_read_product() {
     let loads = WorkTreeLoads::default();
-    let hot = loads.projection("hot");
-    let cold = loads.projection("cold");
-    loads.projection("third");
-    loads.projection("fourth");
-    assert!(Arc::ptr_eq(&hot, &loads.projection("hot")));
-    loads.projection("fifth");
-    assert!(Arc::ptr_eq(&hot, &loads.projection("hot")));
-    assert!(!Arc::ptr_eq(&cold, &loads.projection("cold")));
+    let k = |name: &str| BoardViewKey::new(name, None);
+    let hot = loads.projection(&k("hot"));
+    let cold = loads.projection(&k("cold"));
+    loads.projection(&k("third"));
+    loads.projection(&k("fourth"));
+    assert!(Arc::ptr_eq(&hot, &loads.projection(&k("hot"))));
+    loads.projection(&k("fifth"));
+    assert!(Arc::ptr_eq(&hot, &loads.projection(&k("hot"))));
+    assert!(!Arc::ptr_eq(&cold, &loads.projection(&k("cold"))));
+}
+
+#[test]
+fn done_section_selection_and_boundaries_separate_projection_cache_slots() {
+    let loads = WorkTreeLoads::default();
+    let day1 = boss_protocol::DoneSectionSelection::for_local_day(1_775_611_800, 0, 1, ["today".into()]);
+    let day1_more =
+        boss_protocol::DoneSectionSelection::for_local_day(1_775_611_800, 0, 1, ["today".into(), "yesterday".into()]);
+    let day2 = boss_protocol::DoneSectionSelection::for_local_day(1_775_611_800 + 86_400, 0, 1, ["today".into()]);
+
+    let full = loads.projection(&BoardViewKey::new("p1", None));
+    let sel_day1 = loads.projection(&BoardViewKey::new("p1", Some(day1.clone())));
+    let sel_day1_more = loads.projection(&BoardViewKey::new("p1", Some(day1_more)));
+    let sel_day2 = loads.projection(&BoardViewKey::new("p1", Some(day2)));
+
+    assert!(!Arc::ptr_eq(&full, &sel_day1));
+    assert!(!Arc::ptr_eq(&sel_day1, &sel_day1_more));
+    assert!(!Arc::ptr_eq(&sel_day1, &sel_day2));
+    // Same canonical selection reuses the same slot even if unknown bucket ids were included.
+    let mut with_stale = day1.clone();
+    with_stale.expanded_buckets.insert("weekday-99".into());
+    assert!(Arc::ptr_eq(
+        &sel_day1,
+        &loads.projection(&BoardViewKey::new("p1", Some(with_stale)))
+    ));
 }

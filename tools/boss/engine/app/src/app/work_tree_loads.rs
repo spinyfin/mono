@@ -1,12 +1,27 @@
-//! Engine-wide board loads. The only query parameter today is product_id;
-//! fetch_seq is correlation and delta is a per-session encoding choice.
+//! Engine-wide board loads keyed by `(product_id, done_sections)`.
+//! `fetch_seq` is correlation and `delta` is a per-session encoding choice.
 use super::*;
 
 type BoardSlot = Arc<StdMutex<Option<boss_work_db::board_projection::CachedProjection>>>;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct BoardViewKey {
+    pub(super) product_id: String,
+    pub(super) done_sections: Option<boss_protocol::DoneSectionSelection>,
+}
+
+impl BoardViewKey {
+    pub(super) fn new(product_id: &str, done_sections: Option<boss_protocol::DoneSectionSelection>) -> Self {
+        Self {
+            product_id: product_id.to_owned(),
+            done_sections: done_sections.map(|sel| sel.canonicalized()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WorkTreeLoads {
-    flights: boss_single_flight::SingleFlight<String, (u64, i64), (u64, boss_protocol::WorkTree)>,
+    flights: boss_single_flight::SingleFlight<BoardViewKey, (u64, i64), (u64, boss_protocol::WorkTree)>,
     // data_version is comparable only on the SAME connection. This dedicated
     // reader holds no transaction and never acquires the writer connection.
     probe: StdMutex<Option<WorkDb>>,
@@ -14,9 +29,9 @@ pub(super) struct WorkTreeLoads {
     // product's assembly, validated against per-item epochs in each load's
     // own snapshot (see `board_runtime_cache` and `board_review_cache`).
     caches: boss_work_db::board_caches::BoardCaches,
-    // At most four retained products, each capped by the database adapter.
-    // Individual locks preserve parallel reads for different products.
-    projections: StdMutex<HashMap<String, (std::time::Instant, BoardSlot)>>,
+    // At most four retained views, each capped by the database adapter.
+    // Individual locks preserve parallel reads for different products/views.
+    projections: StdMutex<HashMap<BoardViewKey, (std::time::Instant, BoardSlot)>>,
 }
 
 impl WorkTreeLoads {
@@ -26,25 +41,29 @@ impl WorkTreeLoads {
         revision: &AtomicU64,
         metrics: &boss_metrics::Registry,
         product_id: &str,
+        done_sections: Option<&boss_protocol::DoneSectionSelection>,
         trace: &mut boss_metrics::population_timing::PopulationTrace,
     ) -> Result<Arc<boss_single_flight::Loaded<(u64, boss_protocol::WorkTree)>>, String> {
+        let key = BoardViewKey::new(product_id, done_sections.cloned());
+        let selection = key.done_sections.clone();
         self.flights.run(
-            product_id.to_owned(),
+            key.clone(),
             || self.freshness(db, revision),
             || {
                 // Dispatch supplied this request's independent read-only
                 // connection. Only the batch owner scans it (with Deferred).
                 // The detached spawn_blocking job survives client disconnects.
                 let snapshot_revision = revision.load(Ordering::SeqCst);
-                let slot = self.projection(product_id);
+                let slot = self.projection(&key);
                 let mut projection = slot.lock().expect("board projection poisoned");
                 let (tree, refresh) = db
-                    .refresh_board_projection(
+                    .refresh_board_projection_for_selection(
                         product_id,
                         &mut projection,
                         trace,
                         &self.caches,
                         boss_engine_utils::epoch_time::now_epoch_secs(),
+                        selection.as_ref(),
                     )
                     .map_err(|err| err.to_string())?;
                 match refresh {
@@ -74,9 +93,9 @@ impl WorkTreeLoads {
         )
     }
 
-    fn projection(&self, product: &str) -> BoardSlot {
+    fn projection(&self, key: &BoardViewKey) -> BoardSlot {
         let mut projections = self.projections.lock().expect("board projections poisoned");
-        if let Some((accessed, slot)) = projections.get_mut(product) {
+        if let Some((accessed, slot)) = projections.get_mut(key) {
             *accessed = std::time::Instant::now();
             return slot.clone();
         }
@@ -91,7 +110,7 @@ impl WorkTreeLoads {
             projections.remove(&victim);
         }
         let slot = Arc::new(StdMutex::new(None));
-        projections.insert(product.to_owned(), (std::time::Instant::now(), slot.clone()));
+        projections.insert(key.clone(), (std::time::Instant::now(), slot.clone()));
         slot
     }
     // Both fences are database-wide: unrelated writes may conservatively
