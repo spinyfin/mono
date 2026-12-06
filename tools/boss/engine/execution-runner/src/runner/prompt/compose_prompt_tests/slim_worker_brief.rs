@@ -263,8 +263,10 @@ fn every_control_rule_appears_exactly_once_in_treated_rules_plus_brief_across_ki
     let registry = DriverRegistry::default();
     let drivers: Vec<&str> = registry.slugs().collect();
     assert!(
-        ["claude", "codex", "grok", "agy"].iter().all(|d| drivers.contains(d)),
-        "expected all four drivers in registry, got {drivers:?}"
+        ["claude", "codex", "grok", "agy", "agy-3p"]
+            .iter()
+            .all(|d| drivers.contains(d)),
+        "expected all registered drivers in registry, got {drivers:?}"
     );
 
     for case in standard_cases() {

@@ -489,10 +489,10 @@ enum LiveStatusAction {
 
 #[derive(Subcommand, Debug)]
 enum DispatchAction {
-    /// Show or set the four-way driver traffic split. 0% is off for allocated work.
+    /// Show or set the five-way driver traffic split. 0% is off for allocated work.
     TrafficSplit {
-        /// Set the four-way split, e.g. `--set grok=10,claude=60,codex=30,agy=0`.
-        #[arg(long, value_name = "DRIVER=PCT,...", conflicts_with_all = ["grok", "claude", "codex", "agy"])]
+        /// Set the five-way split, e.g. `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0`.
+        #[arg(long, value_name = "DRIVER=PCT,...", conflicts_with_all = ["grok", "claude", "codex", "agy", "agy_3p"])]
         set: Option<String>,
         /// Set the Grok share percentage (omitted drivers default to 0).
         #[arg(long)]
@@ -503,9 +503,12 @@ enum DispatchAction {
         /// Set the Codex share percentage (omitted drivers default to 0).
         #[arg(long)]
         codex: Option<u8>,
-        /// Set the Antigravity share percentage (omitted drivers default to 0).
+        /// Set the Antigravity Gemini share percentage (omitted drivers default to 0).
         #[arg(long)]
         agy: Option<u8>,
+        /// Set the Antigravity Claude/GPT share percentage (omitted drivers default to 0).
+        #[arg(long = "agy-3p")]
+        agy_3p: Option<u8>,
     },
     /// Items without live work, grouped by the reason they are waiting.
     Stuck {
@@ -1594,18 +1597,20 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     claude,
                     codex,
                     agy,
+                    agy_3p,
                 },
         } => {
             traffic_split::run(
                 &cli.socket_path,
                 cli.json,
-                traffic_split::TrafficSplitArgs {
-                    set,
-                    grok,
-                    claude,
-                    codex,
-                    agy,
-                },
+                traffic_split::TrafficSplitArgs::builder()
+                    .maybe_set(set)
+                    .maybe_grok(grok)
+                    .maybe_claude(claude)
+                    .maybe_codex(codex)
+                    .maybe_agy(agy)
+                    .maybe_agy_3p(agy_3p)
+                    .build(),
             )
             .await
         }

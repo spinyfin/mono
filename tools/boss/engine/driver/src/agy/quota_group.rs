@@ -21,7 +21,7 @@ impl AgyQuotaGroup {
     }
 }
 
-// This descriptor is intentionally absent from the production registry.
+// Registered in `DriverRegistry::default` as the `agy-3p` traffic share.
 static AGY_3P_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: boss_protocol::DRIVER_SLUG_AGY_3P,
     label: "Antigravity (Claude/GPT)",

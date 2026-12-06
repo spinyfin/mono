@@ -814,6 +814,7 @@ fn log_driver_traffic_split(split: DriverTrafficSplit, err: Option<&dyn std::fmt
             claude = split.claude,
             codex = split.codex,
             agy = split.agy,
+            agy_3p = split.agy_3p,
             zero_share_exclusions = ?split.zero_share_exclusions(),
             %err,
             "driver_traffic_split: rejected",
@@ -824,6 +825,7 @@ fn log_driver_traffic_split(split: DriverTrafficSplit, err: Option<&dyn std::fmt
             claude = split.claude,
             codex = split.codex,
             agy = split.agy,
+            agy_3p = split.agy_3p,
             zero_share_exclusions = ?split.zero_share_exclusions(),
             "driver_traffic_split: updated",
         );

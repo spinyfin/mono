@@ -393,6 +393,7 @@ extension DriverSlug {
         case .claude: return .accentColor
         case .grok: return .orange
         case .agy: return .green
+        case .agy3p: return .teal
         }
     }
 }

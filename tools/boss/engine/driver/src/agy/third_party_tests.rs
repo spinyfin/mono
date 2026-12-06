@@ -25,7 +25,7 @@ fn rows(text: &str) -> impl Iterator<Item = Value> + '_ {
 }
 
 #[test]
-fn third_party_descriptor_is_inert_and_shares_the_harness() {
+fn third_party_descriptor_is_registered_at_zero_share_and_shares_the_harness() {
     let driver = driver();
     let descriptor = driver.descriptor();
     assert_eq!(descriptor.name, DRIVER_SLUG_AGY_3P);
@@ -41,12 +41,11 @@ fn third_party_descriptor_is_inert_and_shares_the_harness() {
         AgyDriver::default().capabilities().provided
     );
     let registry = crate::DriverRegistry::default();
-    assert!(registry.get(DRIVER_SLUG_AGY_3P).is_none());
-    assert!(registry.get_for_guard(DRIVER_SLUG_AGY_3P).is_none());
-    assert!(
-        boss_protocol::DriverTrafficSplit::default()
-            .share_for(DRIVER_SLUG_AGY_3P)
-            .is_none()
+    assert!(registry.get(DRIVER_SLUG_AGY_3P).is_some());
+    assert_eq!(
+        boss_protocol::DriverTrafficSplit::default().share_for(DRIVER_SLUG_AGY_3P),
+        Some(0),
+        "agy-3p ships at 0% allocated traffic",
     );
 }
 

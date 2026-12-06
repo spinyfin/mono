@@ -5,15 +5,15 @@ document is where the detail that used to live in those captions moved to.
 
 ## Driver traffic split
 
-The four shares (Codex / Claude / Grok / Antigravity) control what
-percentage of new work is sent to each driver. They always sum to 100%.
-**0% is off** for allocated work: that driver receives none. Any share
+The five shares (Codex / Claude / Grok / Antigravity / Antigravity Claude/GPT)
+control what percentage of new work is sent to each driver. They always sum
+to 100%. **0% is off** for allocated work: that driver receives none. Any share
 above 0 is eligible in proportion to its share. Work-kind and model
 restrictions can narrow the eligible set further. The split survives
 restarts and applies to new and queued allocations; explicit pins remain
 available for a driver at 0%.
 
-`bossctl dispatch traffic-split` shows and sets the percentages (with `--set grok=10,claude=60,codex=30,agy=0` or per-driver `--grok`/`--claude`/`--codex`/`--agy` flags, plus `--json`). Connected sessions receive the updated split. Allocation snapshots in
+`bossctl dispatch traffic-split` shows and sets the percentages (with `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0` or per-driver `--grok`/`--claude`/`--codex`/`--agy`/`--agy-3p` flags, plus `--json`). Connected sessions receive the updated split. Allocation snapshots in
 `execution_driver_decisions.split_at_decision` include an `exclusions` array
 such as `agy excluded: 0% share` when a driver holds no share, including when
 allocation is refused because every eligible driver is at 0%.
@@ -34,13 +34,13 @@ allocation is refused because every eligible driver is at 0%.
 - **Allocation is deterministic per work item** — the same row under the
   same split always lands on the same driver.
 - **Raising a share drains Claude first, then Codex, then Grok, then
-  Antigravity, each only as far as zero; lowering a share hands the whole
-  surplus to Claude (or to Codex when Claude itself is lowered).** The four
+  Antigravity, then Antigravity Claude/GPT, each only as far as zero; lowering a share hands the whole
+  surplus to Claude (or to Codex when Claude itself is lowered).** The five
   shares therefore always sum to 100% at every intermediate step, so the
   split is never in a state the engine would reject mid-edit.
-- **Up to three drivers may sit at 0%.** A driver at zero receives no work
+- **Up to four drivers may sit at 0%.** A driver at zero receives no work
   at all, and every such state is reachable by repeated single-share edits.
-  Fresh installations start Antigravity at 0%. If every eligible driver is
+  Fresh installations start both Antigravity shares at 0%. If every eligible driver is
   at 0%, allocation fails visibly rather than selecting a driver at zero.
 
 ## Quota exhaustion and effective routing
@@ -48,7 +48,7 @@ allocation is refused because every eligible driver is at 0%.
 When a driver reports quota exhaustion, the engine withholds it from
 allocated work until the provider reset (or a short re-probe hold). The
 configured split in Settings and `bossctl dispatch traffic-split` is
-unchanged. Allocation renormalises those same four shares over the
+unchanged. Allocation renormalises those same five shares over the
 drivers that remain available, using the same cumulative-flooring rule
 already used when a work-kind cannot run on every driver. That
 renormalised split is the **effective** routing shown beside the
