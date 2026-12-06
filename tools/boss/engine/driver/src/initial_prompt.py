@@ -307,6 +307,12 @@ class BriefDropped(RuntimeError):
 # reported within seconds; later output is the turn itself.
 POST_SUBMIT_WATCH = 30
 
+# After the brief is delivered, drain at most this many extra already-queued
+# output chunks before forwarding typed keys. A menu sitting in the PTY must
+# still reach the screen view first; a TUI that keeps emitting (idle redraw,
+# spinner) must not hold those keys indefinitely.
+POST_DELIVERY_DRAIN_LIMIT = 4
+
 
 def _squash(text):
     return b" ".join(text.split())
@@ -881,6 +887,7 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
     submit_rows = set()
     guard_enabled = True
     payload_squashed = _squash(prompt)
+    post_delivery_drains = 0
     try:
         if outer_tty:
             tty.setraw(0, termios.TCSANOW)
@@ -1032,12 +1039,16 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
             if master in writable:
                 # Drain already available output before checking the current screen.
                 # A dialog may have appeared after readiness or during the paste.
-                # After delivery the same drain applies whenever the pending bytes
-                # are anything but terminal-query replies: a menu already queued
-                # on the master must reach the screen view before user bytes
-                # are forwarded to it.
-                if (not delivered or has_user_bytes(pending)) and select.select([master], [], [], 0)[0]:
+                # After delivery drain a bounded burst so a menu already queued
+                # on the master reaches the screen view before user bytes are
+                # forwarded, without letting a chatty idle TUI starve those keys.
+                queued = select.select([master], [], [], 0)[0]
+                starve = (not delivered or has_user_bytes(pending)) and queued
+                if starve and (not delivered or post_delivery_drains < POST_DELIVERY_DRAIN_LIMIT):
+                    if delivered:
+                        post_delivery_drains += 1
                     continue
+                post_delivery_drains = 0
                 if not delivered:
                     check_blocking_dialog(view, blocking_dialog_markers, prompt if paste_started else b"")
                 elif guard_enabled:
