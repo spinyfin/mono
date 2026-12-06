@@ -580,12 +580,22 @@ async fn settle(
                 return Ok(Some(Settled::ReviewProgress));
             }
             if !facts.can_remerge {
-                // Comparison passed; this product does not merge through GitHub.
-                // `intent` is the pre-assess snapshot, so a newly recorded
-                // equivalent repair still refreshes the card once.
-                return Ok(
-                    (intent.decided_head_sha.as_deref() != Some(head.as_str())).then_some(Settled::ReviewProgress)
-                );
+                if parked_trunk.is_some() {
+                    db.mark_active_trunk_intent_awaiting_resubmit(
+                        &candidate.work_item_id,
+                        &[crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT],
+                    )?;
+                    let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json();
+                    db.set_task_merge_queue_state(&candidate.work_item_id, Some("queued"), Some(&detail))?;
+                    return Ok(Some(Settled::RecoveredParkedResubmit));
+                }
+                let end = MergeIntentEnd {
+                    status: MERGE_INTENT_LAPSED,
+                    reason: MERGE_INTENT_REASON_ATTEMPT_ENDED,
+                    detail: Some("Merge again to retry: the repair preserves the approved changes, but no queue submission remains.".into()),
+                    decided_head_sha: Some(head),
+                };
+                return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
             }
             remerge(db, candidate, executor, &intent, head, basis).await
         }

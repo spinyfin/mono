@@ -275,7 +275,7 @@ fn authored_file_changes(comparison: &RangeDiff) -> Vec<String> {
 }
 
 fn with_changed_files(detail: String, files: &[String]) -> String {
-    if files.is_empty() || files.iter().all(|file| detail.contains(file)) {
+    if files.is_empty() {
         return detail;
     }
     format!("{detail} ({})", files.join(", "))
@@ -318,7 +318,10 @@ fn parse_decision(reply: &Reply, comparison: &RangeDiff) -> Result<Decision, Str
     let detail = format!("{summary} ({})", reply.files.join(", "));
     Ok(match reply.decision {
         Verdict::Equivalent => Decision::Equivalent(detail),
-        Verdict::NeedsReview => Decision::NeedsReview(detail),
+        Verdict::NeedsReview => Decision::NeedsReview(with_changed_files(
+            summary.to_owned(),
+            &authored_file_changes(comparison),
+        )),
     })
 }
 

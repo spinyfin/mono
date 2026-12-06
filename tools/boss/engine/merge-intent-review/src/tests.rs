@@ -184,8 +184,8 @@ async fn comparison_failure_needs_review_and_says_why() {
         Ok(Decision::NeedsReview(detail)) if detail.contains("merge base")
     ));
     assert!(matches!(
-        from_source_error(SourceError::Incomplete("failed to fetch the approved head".into())),
-        Ok(Decision::NeedsReview(detail)) if detail.contains("failed to fetch")
+        from_source_error(SourceError::Fetch("failed to fetch the approved head".into())),
+        Err(TransientFailure(detail)) if detail.contains("failed to fetch")
     ));
 }
 
@@ -663,5 +663,33 @@ async fn patchless_renames_require_review_even_with_matching_blob_identity() {
             source::parse_diff(&after, "repaired"),
             Err(SourceError::Incomplete(_))
         ));
+    }
+}
+
+#[tokio::test]
+async fn needs_review_uses_all_authored_changes_despite_model_file_selection() {
+    let before = files_diff(
+        "base",
+        &[
+            ("src/first.rs", "@@ -1 +1 @@\n-old\n+approved"),
+            ("src/second.rs", "@@ -1 +1 @@\n-old\n+approved"),
+            ("src/unchanged.rs", "@@ -1 +1 @@\n-old\n+same"),
+            ("Cargo.lock", "@@ -1 +1 @@\n-old\n+lock"),
+        ],
+    );
+    let mut after = before.clone();
+    for file in after["files"].as_array_mut().unwrap().iter_mut().take(2) {
+        file["patch"] = json!("@@ -1 +1 @@\n-old\n+changed");
+    }
+    let comparison = RangeDiff {
+        before: source::parse_diff(&before, "approved").unwrap(),
+        after: source::parse_diff(&after, "repaired").unwrap(),
+    };
+    for selection in ["src/unchanged.rs", "Cargo.lock", "src/first.rs"] {
+        let model = reviewer("needs_review", "Behavior changed", &[selection]);
+        assert_eq!(
+            assess_comparison(&comparison, &model).await.unwrap(),
+            Decision::NeedsReview("Behavior changed (src/first.rs, src/second.rs)".into())
+        );
     }
 }

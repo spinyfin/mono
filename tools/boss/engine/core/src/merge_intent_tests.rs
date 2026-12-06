@@ -1989,25 +1989,63 @@ async fn a_trunk_product_is_never_merged_through_github() {
 }
 
 #[tokio::test]
-async fn a_trunk_conflict_fix_with_equivalent_authored_lines_does_not_need_review() {
-    let f = fixture(APPROVED);
-    f.db.set_product_merge_mechanism(&f.candidate.product_id, Some("trunk_queue"))
-        .unwrap();
-    f.request_accepted(APPROVED);
-    f.attempt_ended();
-    let repair = conflict_attempt(&f, APPROVED, "base");
-    f.db.mark_conflict_resolution_succeeded(&repair, Some(FIXED)).unwrap();
-    f.probe(FIXED, "success");
-    f.settle().await;
-    assert!(f.github.merges().is_empty(), "Trunk does not merge through GitHub");
-    let shown = f.on_card().unwrap();
-    assert_eq!(shown.status, MERGE_INTENT_ACTIVE);
-    assert_eq!(shown.decided_head_sha.as_deref(), Some(FIXED));
-    assert!(
-        shown.detail.as_deref().unwrap().contains("Same behavior"),
-        "{}",
-        shown.detail.unwrap()
-    );
+async fn equivalent_trunk_conflict_repair_resumes_parked_submission_or_lapses_without_one() {
+    for parked in [false, true] {
+        let f = fixture(APPROVED);
+        f.db.set_product_merge_mechanism(&f.candidate.product_id, Some("trunk_queue"))
+            .unwrap();
+        f.request_accepted(APPROVED);
+        f.attempt_ended();
+        let repair = conflict_attempt(&f, APPROVED, "base");
+        f.db.mark_conflict_resolution_succeeded(&repair, Some(FIXED)).unwrap();
+        if parked {
+            f.db.insert_trunk_merge_intent(
+                crate::work::TrunkMergeIntentInsertInput::builder()
+                    .work_item_id(&f.candidate.work_item_id)
+                    .pr_url(PR)
+                    .pr_number(42)
+                    .repo("example/repo")
+                    .target_branch("main")
+                    .initial_trunk_state(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+                    .build(),
+            )
+            .unwrap()
+            .expect("parked submission");
+        }
+        f.probe(FIXED, "success");
+        assert!(
+            settle(&f.db, &f.candidate, &f.github, &EquivalentReview)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        for _ in 0..2 {
+            let shown = f.on_card().unwrap();
+            assert_eq!(shown.decided_head_sha.as_deref(), Some(FIXED));
+            if parked {
+                assert_eq!(shown.status, MERGE_INTENT_ACTIVE);
+                let trunk =
+                    f.db.get_active_trunk_merge_intent(&f.candidate.work_item_id)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(
+                    trunk.last_trunk_state.as_deref(),
+                    Some(crate::work::TRUNK_INTENT_AWAITING_RESUBMIT)
+                );
+            } else {
+                assert_eq!(shown.status, MERGE_INTENT_LAPSED);
+                assert!(shown.detail.unwrap().contains("Merge again to retry"));
+                assert!(f.standing().is_none());
+            }
+            assert!(
+                settle(&f.db, &f.candidate, &f.github, &EquivalentReview)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(f.github.merges().is_empty());
+        }
+    }
 }
 
 #[tokio::test]
@@ -2091,7 +2129,7 @@ impl boss_engine_merge_intent_review::RepairReview for FailingReview {
     ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(boss_engine_merge_intent_review::TransientFailure(
-            "provider unavailable".into(),
+            "failed to fetch the approved head".into(),
         ))
     }
 }
@@ -2128,7 +2166,14 @@ async fn repair_review_failure_backs_off_and_ends_after_three_attempts() {
     }
     assert!(f.github.merges().is_empty());
     assert!(f.standing().is_none());
-    assert!(f.on_card().unwrap().detail.unwrap().contains("failed three times"));
+    let shown = f.on_card().unwrap();
+    assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
+    let detail = shown.detail.unwrap();
+    assert!(detail.contains("failed three times"));
+    assert!(detail.contains("failed to fetch the approved head"));
+    assert!(settle(&f.db, &f.candidate, &f.github, &review).await.unwrap().is_none());
+    assert!(f.github.merges().is_empty());
+    assert_eq!(review.0.load(std::sync::atomic::Ordering::SeqCst), 3);
     let row: (i64, String) =
         f.db.connect()
             .unwrap()
