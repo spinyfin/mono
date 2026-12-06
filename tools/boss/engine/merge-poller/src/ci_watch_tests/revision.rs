@@ -539,7 +539,7 @@ async fn grant_ci_fix_attempt_records_extra_attempt_and_seeds_brief() {
     let (product, chore) = make_in_review(&db, "C-grant-extra", pr);
     seed_exhausted_ci(&db, &product, &chore, pr);
     let pub_ = Arc::new(RecordingPublisher::default());
-    let note = "Linux-only panic; none of the automatic attempts diagnosed it.";
+    let note = "  Linux-only panic; none of the automatic attempts diagnosed it.  ";
 
     let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, Some(note))
         .await
@@ -559,8 +559,22 @@ async fn grant_ci_fix_attempt_records_extra_attempt_and_seeds_brief() {
     assert_eq!(revision.kind, TaskKind::Revision);
     assert!(
         revision.description.contains(note),
-        "brief must contain the owner note verbatim: {}",
+        "brief must contain the owner note verbatim, including surrounding whitespace: {}",
         revision.description
+    );
+    let stored_note: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT operator_note FROM ci_remediations WHERE id = ?1",
+            rusqlite::params![&granted.attempt.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stored_note.as_deref(),
+        Some(note),
+        "grant request stores the owner note unchanged"
     );
     assert!(
         revision.description.contains(GRANTED_LOG_EXCERPT),
@@ -656,4 +670,144 @@ async fn grant_ci_fix_attempt_refuses_when_pr_is_closed() {
         err.to_string().contains("closed"),
         "refusal must name the closed PR: {err:#}"
     );
+}
+
+const CURRENT_HEAD_B: &str = "head-B-current";
+const HEAD_B_PANIC: &str = "thread 'linux_host' panicked at unique-b-panic-marker";
+const HEAD_B_FAILED_CHECKS: &str = r#"[{"name":"linux-host-test","conclusion":"FAILURE","target_url":"https://buildkite.com/foo/bar/builds/99#job-b","provider":"buildkite","provider_job_id":"job-b"}]"#;
+
+fn head_b_log_reader(
+    _provider: crate::ci_log_reader::CiProvider,
+    _target_url: &str,
+) -> Box<dyn crate::ci_log_reader::CiLogReader> {
+    Box::new(crate::ci_log_reader::FixedContentLogReader::new(HEAD_B_PANIC))
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_targets_current_head_not_last_recorded_attempt() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("boss.db");
+    let db = WorkDb::open(db_path).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4342";
+    let (product, chore) = make_in_review(&db, "C-grant-current-head", pr);
+    seed_exhausted_ci(&db, &product, &chore, pr);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, ci_required_state = 'fail', ci_required_detail = ?3 WHERE id = ?1",
+            rusqlite::params![&chore, CURRENT_HEAD_B, HEAD_B_FAILED_CHECKS],
+        )
+        .unwrap();
+    crate::ci_watch::ci_log_reader_hooks::set_factory(Some(head_b_log_reader));
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None)
+        .await
+        .expect("grant on current head");
+    crate::ci_watch::ci_log_reader_hooks::reset();
+
+    assert_eq!(
+        granted.attempt.head_sha_at_trigger, CURRENT_HEAD_B,
+        "granted attempt must target the PR's current head, not the last recorded attempt"
+    );
+    assert!(
+        granted.attempt.failed_checks.contains("linux-host-test"),
+        "granted attempt must carry the current failing check: {}",
+        granted.attempt.failed_checks
+    );
+    let revision = match db.get_work_item(&granted.revision_task_id).unwrap() {
+        WorkItem::Task(t) => t,
+        other => panic!("expected revision task, got {other:?}"),
+    };
+    assert!(
+        revision.description.contains(HEAD_B_PANIC),
+        "brief must contain the current head's failure excerpt: {}",
+        revision.description
+    );
+    assert!(
+        !revision.description.contains(GRANTED_LOG_EXCERPT),
+        "brief must not reuse the previous attempt's excerpt: {}",
+        revision.description
+    );
+    let tree = db.get_work_tree(&product).unwrap();
+    let parent = tree
+        .chores
+        .iter()
+        .find(|item| item.id == chore)
+        .expect("parent chore on work tree");
+    assert!(
+        parent.has_in_progress_ci_fix_revision,
+        "grant targeting the current head must count as an in-progress CI-fix revision"
+    );
+}
+
+struct HangTailLogReader;
+
+#[async_trait::async_trait]
+impl crate::ci_log_reader::CiLogReader for HangTailLogReader {
+    async fn read_log_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+    async fn read_log_full(&self, _: &str) -> anyhow::Result<String> {
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+    async fn retrigger(&self, _: &str) -> anyhow::Result<String> {
+        unreachable!()
+    }
+    fn worker_cli_invocation_hint(&self, _: &str) -> String {
+        String::new()
+    }
+}
+
+fn hang_tail_factory(_: crate::ci_log_reader::CiProvider, _: &str) -> Box<dyn crate::ci_log_reader::CiLogReader> {
+    Box::new(HangTailLogReader)
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_refuses_second_grant_while_first_is_gathering() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("boss.db");
+    let db = WorkDb::open(db_path).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4343";
+    let (product, chore) = make_in_review(&db, "C-grant-atomic", pr);
+    seed_exhausted_ci(&db, &product, &chore, pr);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, ci_required_state = 'fail', ci_required_detail = ?3 WHERE id = ?1",
+            rusqlite::params![&chore, CURRENT_HEAD_B, HEAD_B_FAILED_CHECKS],
+        )
+        .unwrap();
+    crate::ci_watch::ci_log_reader_hooks::set_factory(Some(hang_tail_factory));
+    let pub_ = Arc::new(RecordingPublisher::default());
+    let grant1 = tokio::spawn({
+        let db = db.clone();
+        let pub_ = Arc::clone(&pub_);
+        let chore = chore.clone();
+        async move { grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None).await }
+    });
+    let mut inserted = false;
+    for _ in 0..10_000 {
+        tokio::task::yield_now().await;
+        let rows = db.list_ci_remediations(None, &[], Some(&chore), None).unwrap();
+        if rows.len() >= 4 {
+            inserted = true;
+            break;
+        }
+    }
+    assert!(
+        inserted,
+        "first grant must insert a pending row before hanging on log fetch"
+    );
+    let err = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, Some("second"))
+        .await
+        .expect_err("second grant while the first is gathering");
+    assert!(
+        err.to_string().contains("already queued or running"),
+        "concurrent grant must refuse: {err:#}"
+    );
+    grant1.abort();
+    crate::ci_watch::ci_log_reader_hooks::reset();
 }

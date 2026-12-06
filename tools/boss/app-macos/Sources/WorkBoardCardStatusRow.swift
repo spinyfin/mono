@@ -119,6 +119,7 @@ struct WorkCardStatusPopoverContent: View {
     var onRevealRevision: (() -> Void)? = nil
     var onGrantCiFixAttempt: ((String, String?) -> Void)? = nil
     @State private var grantNote = ""
+    @State private var grantStarted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -175,12 +176,16 @@ struct WorkCardStatusPopoverContent: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Button("Try again") {}
                         .disabled(true)
+                } else if grantStarted {
+                    Button("Starting…") {}
+                        .disabled(true)
                 } else {
                     TextField("Optional note", text: $grantNote)
                         .textFieldStyle(.roundedBorder)
                     Button("Try again") {
+                        grantStarted = true
                         let trimmed = grantNote.trimmingCharacters(in: .whitespacesAndNewlines)
-                        onGrantCiFixAttempt?(workItemID, trimmed.isEmpty ? nil : trimmed)
+                        onGrantCiFixAttempt?(workItemID, trimmed.isEmpty ? nil : grantNote)
                     }
                 }
             } else if let revisionStatus = status.ciFixRevisionStatus, !revisionStatus.isEmpty {

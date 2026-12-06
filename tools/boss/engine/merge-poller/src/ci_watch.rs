@@ -2710,6 +2710,39 @@ pub(crate) fn encode_failed_checks(failures: &[RequiredCheckFailure]) -> String 
     serde_json::to_string(&records).unwrap_or_else(|_| "[]".to_owned())
 }
 
+pub(crate) fn decode_failed_checks(json: &str) -> Vec<RequiredCheckFailure> {
+    let Ok(records) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
+        return Vec::new();
+    };
+    records
+        .into_iter()
+        .map(|r| {
+            let str_field = |key: &str| r.get(key).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            let nonempty = |key: &str| {
+                r.get(key)
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
+            let target_url = str_field("target_url");
+            let provider = match r.get("provider").and_then(|v| v.as_str()) {
+                Some("github_actions") => crate::CiProvider::GithubActions,
+                Some("other") => crate::CiProvider::Other,
+                Some("buildkite") => crate::CiProvider::Buildkite,
+                _ => boss_github::provider_for_url(&target_url),
+            };
+            RequiredCheckFailure {
+                job_key: nonempty("job_key"),
+                name: str_field("name"),
+                conclusion: str_field("conclusion"),
+                target_url,
+                provider,
+                provider_job_id: nonempty("provider_job_id"),
+            }
+        })
+        .collect()
+}
+
 fn provider_str(p: crate::CiProvider) -> &'static str {
     use crate::CiProvider::*;
     match p {

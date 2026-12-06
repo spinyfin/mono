@@ -1459,4 +1459,23 @@ fn encode_failed_checks_round_trip() {
     assert_eq!(item["name"], "ci/test");
     assert_eq!(item["provider"], "github_actions");
     assert_eq!(item["provider_job_id"], "2");
+    let decoded = decode_failed_checks(&json);
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].name, "ci/test");
+    assert_eq!(decoded[0].provider, CiProvider::GithubActions);
+    assert_eq!(decoded[0].provider_job_id.as_deref(), Some("2"));
+    assert_eq!(decoded[0].target_url, "https://github.com/foo/bar/actions/runs/1/job/2");
+
+    let missing_provider = decode_failed_checks(
+        r#"[{"name":"bk-job","conclusion":"FAILURE","target_url":"https://buildkite.com/foo/bar/builds/9#job"}]"#,
+    );
+    assert_eq!(missing_provider.len(), 1);
+    assert_eq!(missing_provider[0].provider, CiProvider::Buildkite);
+    assert_eq!(missing_provider[0].name, "bk-job");
+
+    let unknown_provider = decode_failed_checks(
+        r#"[{"name":"other-job","conclusion":"FAILURE","target_url":"https://example.test/jobs/1","provider":"mystery"}]"#,
+    );
+    assert_eq!(unknown_provider.len(), 1);
+    assert_eq!(unknown_provider[0].provider, CiProvider::Other);
 }

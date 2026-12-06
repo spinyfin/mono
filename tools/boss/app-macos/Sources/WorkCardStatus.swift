@@ -203,6 +203,21 @@ struct WorkCardStatus: Equatable, Identifiable {
                 let needsAttention = exhausted || stopped || (queueFailure && !repairing)
                 result = Self(id: .ci, tone: needsAttention ? .attention : .pending, symbol: "xmark.circle.fill",
                               summary: repairing ? "CI: failed, repair in progress" : stopped ? "CI: failed, automatic repair stopped" : exhausted ? "CI: failed, automatic repair exhausted" : queueFailure ? "CI: failed, needs attention" : "CI: failed, repair eligibility unknown; awaiting diagnosis")
+                if let badge = context.ciFailureBadge {
+                    let count: String
+                    if badge.attemptsGranted > 0 {
+                        count = "\(badge.attemptsUsed) (\(badge.attemptsGranted) granted)"
+                    } else if badge.state == .inFlight, badge.budget > 0 {
+                        count = "\(badge.attemptsUsed)/\(badge.budget)"
+                    } else if badge.attemptsUsed > 0 {
+                        count = "\(badge.attemptsUsed)"
+                    } else {
+                        count = ""
+                    }
+                    if !count.isEmpty {
+                        result.summary += " · \(count)"
+                    }
+                }
                 if exhausted {
                     result.grantCiFixWorkItemID = task.id
                     if task.status == "done" {

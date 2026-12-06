@@ -4,12 +4,15 @@ use anyhow::{Context, Result, bail};
 use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::TaskStatus;
 
-use super::{ci_revision_description, maybe_spawn_ci_revision};
+use super::{
+    ci_revision_description, decode_failed_checks, encode_failed_checks, fetch_and_store_log_excerpt,
+    maybe_spawn_ci_revision, resolve_ci_log_reader_factory,
+};
 use crate::blocking_signal::{self, SignalKind};
 use crate::work::{
     CiRemediation, CiRemediationInsertInput, PendingMergeCheck, PrOpenState, PrStateChecker, WorkDb, WorkItem,
 };
-use crate::{CiProvider, RequiredCheckFailure};
+use crate::{RequiredCheckFailure, stored_pr_number};
 
 /// Outcome of a human-granted extra CI-fix attempt.
 #[derive(Debug, Clone)]
@@ -21,10 +24,10 @@ pub struct GrantedCiFixAttempt {
 /// Grant one extra CI-fix revision after automatic repair is exhausted.
 ///
 /// Records the attempt as human-granted (the automatic budget is unchanged),
-/// copies the latest failure excerpt and previous-attempt outcomes into the
-/// revision brief along with the owner's note, and reuses
-/// [`maybe_spawn_ci_revision`]. Refuses when a CI-fix revision is already
-/// live, the parent is not exhausted, or the PR is no longer revisable.
+/// seeds the attempt from the PR's current head and failing checks, copies
+/// previous-attempt outcomes and the owner's note into the revision brief,
+/// and reuses [`maybe_spawn_ci_revision`]. Refuses when a CI-fix revision is
+/// already live, the parent is not exhausted, or the PR is no longer revisable.
 pub async fn grant_ci_fix_attempt(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -63,42 +66,81 @@ pub async fn grant_ci_fix_attempt(
     }
 
     let previous = work_db.list_ci_remediations(None, &[], Some(work_item_id), None)?;
-    let latest = previous
-        .first()
+    let latest = previous.first();
+    let stored_head: Option<String> = work_db.connect()?.query_row(
+        "SELECT NULLIF(TRIM(pr_head_sha), '') FROM tasks WHERE id = ?1",
+        [work_item_id],
+        |row| row.get(0),
+    )?;
+    let current_head = stored_head
+        .or_else(|| latest.map(|row| row.head_sha_at_trigger.clone()))
+        .ok_or_else(|| anyhow::anyhow!("no CI failure is recorded for this pull request"))?;
+    let same_head = latest.is_some_and(|row| row.head_sha_at_trigger == current_head);
+
+    let mut failures = current_failing_checks(task.ci_required_detail.as_deref());
+    if failures.is_empty() && same_head {
+        if let Some(row) = latest {
+            failures = decode_failed_checks(&row.failed_checks);
+        }
+    }
+    if failures_need_log_identity(&failures)
+        && let Some(owner_repo) = boss_github::pr_url::repo_from_pr_url(&pr_url)
+    {
+        let fetched = boss_github::fetch_failing_checks_for_commit(&owner_repo, &current_head).await;
+        if !fetched.is_empty() {
+            failures = fetched;
+        }
+    }
+    if failures.is_empty() && same_head {
+        if let Some(row) = latest {
+            failures = decode_failed_checks(&row.failed_checks);
+        }
+    }
+    if failures.is_empty() && latest.is_none() {
+        bail!("no CI failure is recorded for this pull request");
+    }
+
+    let latest_row = latest
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("no CI failure is recorded for this pull request"))?;
-
     let input = CiRemediationInsertInput {
         product_id: task.product_id.clone(),
         work_item_id: work_item_id.to_owned(),
         pr_url: pr_url.clone(),
-        pr_number: latest.pr_number,
-        head_branch: latest.head_branch.clone(),
-        head_sha_at_trigger: latest.head_sha_at_trigger.clone(),
+        pr_number: stored_pr_number(&pr_url).unwrap_or(latest_row.pr_number),
+        head_branch: latest_row.head_branch.clone(),
+        head_sha_at_trigger: current_head,
         attempt_kind: "fix".into(),
         consumes_budget: 1,
-        failed_checks: latest.failed_checks.clone(),
-        failure_kind: latest.failure_kind.clone().unwrap_or_else(|| "pr_branch_ci".into()),
-        before_commit_sha: latest.before_commit_sha.clone(),
+        failed_checks: encode_failed_checks(&failures),
+        failure_kind: latest_row.failure_kind.clone().unwrap_or_else(|| "pr_branch_ci".into()),
+        before_commit_sha: latest_row.before_commit_sha.clone(),
     };
-    let attempt = work_db.insert_granted_ci_remediation(input, note)?;
-    if let Some(excerpt) = latest.log_excerpt.as_deref().filter(|s| !s.is_empty())
-        && let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, excerpt)
-    {
-        tracing::debug!(attempt_id = %attempt.id, ?err, "grant_ci_fix_attempt: could not copy log excerpt");
+    let mut attempt = work_db.insert_granted_ci_remediation(input, note)?;
+    if same_head {
+        if let Some(excerpt) = latest_row.log_excerpt.as_deref().filter(|s| !s.is_empty())
+            && let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, excerpt)
+        {
+            tracing::debug!(attempt_id = %attempt.id, ?err, "grant_ci_fix_attempt: could not copy log excerpt");
+        }
+        if let Some(detail) = latest_row.failure_detail.as_deref().filter(|s| !s.is_empty())
+            && let Err(err) = work_db.set_ci_remediation_failure_detail(&attempt.id, detail)
+        {
+            tracing::debug!(attempt_id = %attempt.id, ?err, "grant_ci_fix_attempt: could not copy failure detail");
+        }
     }
-    if let Some(detail) = latest.failure_detail.as_deref().filter(|s| !s.is_empty())
-        && let Err(err) = work_db.set_ci_remediation_failure_detail(&attempt.id, detail)
-    {
-        tracing::debug!(attempt_id = %attempt.id, ?err, "grant_ci_fix_attempt: could not copy failure detail");
+    if attempt.log_excerpt.as_deref().is_none_or(|s| s.is_empty()) {
+        fetch_and_store_log_excerpt(work_db, &attempt, &failures, resolve_ci_log_reader_factory()).await;
+        if let Ok(Some(updated)) = work_db.get_ci_remediation(&attempt.id) {
+            attempt = updated;
+        }
     }
 
-    let failures = decode_failed_checks(&attempt.failed_checks);
-    let description = granted_ci_revision_description(&failures, &previous, latest.log_excerpt.as_deref(), note);
+    let description = granted_ci_revision_description(&failures, &previous, attempt.log_excerpt.as_deref(), note);
     let candidate = PendingMergeCheck {
         work_item_id: work_item_id.to_owned(),
         product_id: task.product_id.clone(),
-        pr_url,
+        pr_url: pr_url.clone(),
     };
     let revision = maybe_spawn_ci_revision(
         work_db,
@@ -112,10 +154,30 @@ pub async fn grant_ci_fix_attempt(
     .await?;
     blocking_signal::unblock_for_revision(work_db, SignalKind::CiFailure, &candidate, &attempt.id);
     let attempt = work_db.get_ci_remediation(&attempt.id)?.unwrap_or(attempt);
+    publisher
+        .publish_frontend_event_on_product(
+            &task.product_id,
+            crate::remediation_push::ci_detected(work_db, &attempt),
+        )
+        .await;
     Ok(GrantedCiFixAttempt {
         attempt,
         revision_task_id: revision.id,
     })
+}
+
+fn current_failing_checks(ci_required_detail: Option<&str>) -> Vec<RequiredCheckFailure> {
+    decode_failed_checks(ci_required_detail.unwrap_or("[]"))
+        .into_iter()
+        .filter(|f| boss_github::is_failure_conclusion(&f.conclusion))
+        .collect()
+}
+
+fn failures_need_log_identity(failures: &[RequiredCheckFailure]) -> bool {
+    failures.is_empty()
+        || failures
+            .iter()
+            .all(|f| f.target_url.is_empty() || f.provider_job_id.as_deref().is_none_or(str::is_empty))
 }
 
 fn granted_ci_revision_description(
@@ -126,7 +188,7 @@ fn granted_ci_revision_description(
 ) -> String {
     let mut out = ci_revision_description(failures, None);
     out.push_str("\n\nThis is a human-granted extra CI-fix attempt after automatic repair was exhausted.\n");
-    if let Some(note) = note.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(note) = note.filter(|s| !s.trim().is_empty()) {
         out.push_str("\nOwner note:\n");
         out.push_str(note);
         out.push('\n');
@@ -146,40 +208,10 @@ fn granted_ci_revision_description(
             ));
         }
     }
-    if let Some(excerpt) = log_excerpt.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(excerpt) = log_excerpt.filter(|s| !s.trim().is_empty()) {
         out.push_str("\nLatest failure excerpt:\n");
         out.push_str(excerpt);
         out.push('\n');
     }
     out
-}
-
-fn decode_failed_checks(json: &str) -> Vec<RequiredCheckFailure> {
-    let Ok(records) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
-        return Vec::new();
-    };
-    records
-        .into_iter()
-        .map(|r| {
-            let str_field = |key: &str| r.get(key).and_then(|v| v.as_str()).unwrap_or("").to_owned();
-            let opt_field = |key: &str| {
-                r.get(key)
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            };
-            RequiredCheckFailure {
-                job_key: opt_field("job_key"),
-                name: str_field("name"),
-                conclusion: str_field("conclusion"),
-                target_url: str_field("target_url"),
-                provider: match r.get("provider").and_then(|v| v.as_str()) {
-                    Some("github_actions") => CiProvider::GithubActions,
-                    Some("other") => CiProvider::Other,
-                    _ => CiProvider::Buildkite,
-                },
-                provider_job_id: opt_field("provider_job_id"),
-            }
-        })
-        .collect()
 }

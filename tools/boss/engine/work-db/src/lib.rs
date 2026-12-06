@@ -897,6 +897,7 @@ mod auto_stop_notice;
 mod automations;
 mod blocked_workspace;
 mod blocking;
+mod ci_remediation_insert;
 mod signal_retirement;
 pub use signal_retirement::{ClearResolvedSignal, SignalRetirement};
 pub use trunk_merge_intents::{

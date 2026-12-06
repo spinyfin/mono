@@ -719,14 +719,19 @@ fn insert_granted_ci_remediation_records_note_and_distinct_failure_check() {
     db.insert_ci_remediation(input.clone())
         .unwrap()
         .expect("automatic insert");
-    let granted = db
-        .insert_granted_ci_remediation(input.clone(), Some("linux panic, try again"))
-        .unwrap();
-    let second = db.insert_granted_ci_remediation(input, Some("second grant")).unwrap();
+    let note = "  linux panic, try again  ";
+    let granted = db.insert_granted_ci_remediation(input.clone(), Some(note)).unwrap();
+    let refused = db
+        .insert_granted_ci_remediation(input.clone(), Some("second grant"))
+        .expect_err("pending unstamped grant must refuse a second insert");
+    assert!(
+        refused.to_string().contains("already queued or running"),
+        "refusal must name the live grant: {refused:#}"
+    );
 
     {
         let conn = db.connect().unwrap();
-        let (human_granted, note, failure_check): (i64, Option<String>, String) = conn
+        let (human_granted, stored_note, failure_check): (i64, Option<String>, String) = conn
             .query_row(
                 "SELECT human_granted, operator_note, failure_check FROM ci_remediations WHERE id = ?1",
                 rusqlite::params![granted.id],
@@ -734,17 +739,8 @@ fn insert_granted_ci_remediation_records_note_and_distinct_failure_check() {
             )
             .unwrap();
         assert_eq!(human_granted, 1);
-        assert_eq!(note.as_deref(), Some("linux panic, try again"));
+        assert_eq!(stored_note.as_deref(), Some(note), "owner note is stored verbatim");
         assert_eq!(failure_check, "human-granted:1");
-
-        let second_check: String = conn
-            .query_row(
-                "SELECT failure_check FROM ci_remediations WHERE id = ?1",
-                rusqlite::params![second.id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(second_check, "human-granted:2");
     }
     assert_eq!(
         db.count_granted_ci_attempts(&chore.id).unwrap(),
@@ -756,4 +752,18 @@ fn insert_granted_ci_remediation_records_note_and_distinct_failure_check() {
         .unwrap()
         .expect("stamp");
     assert_eq!(db.count_granted_ci_attempts(&chore.id).unwrap(), 1);
+
+    let second = db
+        .insert_granted_ci_remediation(input, Some("second grant"))
+        .expect("a later grant is allowed after the first revision is stamped");
+    let second_check: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT failure_check FROM ci_remediations WHERE id = ?1",
+            rusqlite::params![second.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(second_check, "human-granted:2");
 }

@@ -179,6 +179,16 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(closed.grantCiFixDisabledReason, "This pull request is closed")
     }
 
+    func testGrantedAttemptCountAppearsOnCIStatus() {
+        var task = task()
+        task.ciRequiredState = "fail"
+        task.blockedReason = "ci_failure_exhausted"
+        let badge = CiFailureBadge(state: .exhausted, attemptsUsed: 4, budget: 3, attemptsGranted: 1)
+        let granted = status(task, .ci, context: .init(column: .review, ciFailureBadge: badge))
+        XCTAssertTrue(granted.summary.contains("4 (1 granted)"))
+        XCTAssertEqual(granted.grantCiFixWorkItemID, task.id)
+    }
+
     func testWireParserReadsHasInProgressCiFixRevision() {
         let client = EngineClient(socketPath: "/tmp/work-card-status-test.sock")
         var payload: [String: Any] = [
