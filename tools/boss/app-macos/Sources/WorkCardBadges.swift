@@ -139,23 +139,13 @@ struct CIAutoFixedBadge: View {
 struct CIFailureChip: View {
     let badge: CiFailureBadge
 
-    private var attemptCount: String {
-        if badge.attemptsGranted > 0 {
-            return "\(badge.attemptsUsed) (\(badge.attemptsGranted) granted)"
-        }
-        if badge.state == .inFlight, badge.budget > 0 {
-            return "\(badge.attemptsUsed)/\(badge.budget)"
-        }
-        return ""
-    }
-
     private var label: String {
         switch badge.state {
         case .inFlight:
-            let count = attemptCount
+            let count = badge.attemptCountLabel
             return count.isEmpty ? "ci failing" : "ci failing (\(count))"
         case .exhausted:
-            let count = attemptCount
+            let count = badge.attemptCountLabel
             return count.isEmpty ? "ci failing (exhausted)" : "ci failing (\(count))"
         }
     }

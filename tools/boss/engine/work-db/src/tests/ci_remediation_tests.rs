@@ -767,3 +767,55 @@ fn insert_granted_ci_remediation_records_note_and_distinct_failure_check() {
         .unwrap();
     assert_eq!(second_check, "human-granted:2");
 }
+
+#[test]
+fn insert_granted_ci_remediation_abandons_stale_unstamped_grant() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let product = create_test_product_with_repo(&db, "P-grant-stale", Some("git@github.com:foo/bar.git"));
+    let chore = create_test_chore_manual(&db, product.id.clone(), "chore-grant-stale");
+    let input = CiRemediationInsertInput {
+        product_id: product.id.clone(),
+        work_item_id: chore.id.clone(),
+        pr_url: "https://github.com/foo/bar/pull/4350".into(),
+        pr_number: 4350,
+        head_branch: "feature".into(),
+        head_sha_at_trigger: "head-same".into(),
+        attempt_kind: "fix".into(),
+        consumes_budget: 1,
+        failed_checks: r#"[{"name":"ci/test","conclusion":"FAILURE"}]"#.into(),
+        failure_kind: "pr_branch_ci".into(),
+        before_commit_sha: None,
+    };
+    let first = db.insert_granted_ci_remediation(input.clone(), Some("first")).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE ci_remediations SET created_at = CAST(CAST(created_at AS INTEGER) - 46 AS TEXT) WHERE id = ?1",
+            rusqlite::params![first.id],
+        )
+        .unwrap();
+    let second = db
+        .insert_granted_ci_remediation(input, Some("after stale"))
+        .expect("stale unstamped grant must be abandoned so a new grant can insert");
+    let first_status: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT status FROM ci_remediations WHERE id = ?1",
+            rusqlite::params![first.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let first_reason: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT failure_reason FROM ci_remediations WHERE id = ?1",
+            rusqlite::params![first.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(first_status, "abandoned");
+    assert_eq!(first_reason.as_deref(), Some("grant_interrupted"));
+    assert_eq!(second.status, "pending");
+}

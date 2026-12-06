@@ -119,7 +119,6 @@ struct WorkCardStatusPopoverContent: View {
     var onRevealRevision: (() -> Void)? = nil
     var onGrantCiFixAttempt: ((String, String?) -> Void)? = nil
     @State private var grantNote = ""
-    @State private var grantStarted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -169,6 +168,12 @@ struct WorkCardStatusPopoverContent: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if let error = status.grantCiFixError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let reason = status.grantCiFixDisabledReason {
                     Text(reason)
                         .font(.caption)
@@ -176,14 +181,13 @@ struct WorkCardStatusPopoverContent: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Button("Try again") {}
                         .disabled(true)
-                } else if grantStarted {
+                } else if status.grantCiFixPending {
                     Button("Starting…") {}
                         .disabled(true)
                 } else {
                     TextField("Optional note", text: $grantNote)
                         .textFieldStyle(.roundedBorder)
                     Button("Try again") {
-                        grantStarted = true
                         let trimmed = grantNote.trimmingCharacters(in: .whitespacesAndNewlines)
                         onGrantCiFixAttempt?(workItemID, trimmed.isEmpty ? nil : grantNote)
                     }
@@ -197,6 +201,16 @@ struct WorkCardStatusPopoverContent: View {
         }
         .padding(14)
         .frame(width: status.findingDetails.isEmpty ? 320 : 420, alignment: .leading)
+        .onAppear {
+            if grantNote.isEmpty, let note = status.grantCiFixNote {
+                grantNote = note
+            }
+        }
+        .onChange(of: status.grantCiFixNote) { _, note in
+            if grantNote.isEmpty, let note {
+                grantNote = note
+            }
+        }
     }
 }
 

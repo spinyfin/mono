@@ -695,15 +695,28 @@ async fn grant_ci_fix_attempt_targets_current_head_not_last_recorded_attempt() {
         .unwrap()
         .execute(
             "UPDATE tasks SET pr_head_sha = ?2, ci_required_state = 'fail', ci_required_detail = ?3 WHERE id = ?1",
-            rusqlite::params![&chore, CURRENT_HEAD_B, HEAD_B_FAILED_CHECKS],
+            rusqlite::params![
+                &chore,
+                CURRENT_HEAD_B,
+                r#"[{"name":"linux-host-test","conclusion":"FAILURE"}]"#
+            ],
         )
         .unwrap();
+    crate::ci_watch::failing_checks_hooks::set_commit_failures(Some(vec![crate::RequiredCheckFailure {
+        job_key: None,
+        name: "linux-host-test".into(),
+        conclusion: "FAILURE".into(),
+        target_url: "https://buildkite.com/foo/bar/builds/99#job-b".into(),
+        provider: crate::CiProvider::Buildkite,
+        provider_job_id: Some("job-b".into()),
+    }]));
     crate::ci_watch::ci_log_reader_hooks::set_factory(Some(head_b_log_reader));
     let pub_ = Arc::new(RecordingPublisher::default());
 
     let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None)
         .await
         .expect("grant on current head");
+    crate::ci_watch::failing_checks_hooks::reset();
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert_eq!(
@@ -809,5 +822,149 @@ async fn grant_ci_fix_attempt_refuses_second_grant_while_first_is_gathering() {
         "concurrent grant must refuse: {err:#}"
     );
     grant1.abort();
+    let _ = grant1.await;
     crate::ci_watch::ci_log_reader_hooks::reset();
+    let recovered = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, Some("after interrupt"))
+        .await
+        .expect("grant after the interrupted gather is abandoned");
+    assert!(
+        recovered.attempt.revision_task_id.is_some(),
+        "recovery must stamp a revision on the new grant"
+    );
+}
+
+const REQUIRED_NAME_ONLY: &str = r#"[{"name":"buildkite/mono/bazel-build-test","conclusion":"FAILURE"}]"#;
+const OPTIONAL_GHA_FAILURE: &str = "optional-gha-lint";
+const REQUIRED_BK_FAILURE: &str = "buildkite/mono/bazel-build-test";
+
+fn optional_and_required_fetched() -> Vec<crate::RequiredCheckFailure> {
+    vec![
+        crate::RequiredCheckFailure {
+            job_key: None,
+            name: OPTIONAL_GHA_FAILURE.into(),
+            conclusion: "FAILURE".into(),
+            target_url: "https://github.com/spinyfin/mono/actions/runs/1/job/optional".into(),
+            provider: crate::CiProvider::GithubActions,
+            provider_job_id: Some("optional".into()),
+        },
+        crate::RequiredCheckFailure {
+            job_key: None,
+            name: REQUIRED_BK_FAILURE.into(),
+            conclusion: "FAILURE".into(),
+            target_url: "https://buildkite.com/foo/bar/builds/42#job-required".into(),
+            provider: crate::CiProvider::Buildkite,
+            provider_job_id: Some("job-required".into()),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_enriches_required_failures_without_optional_checks() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4344";
+    let (product, chore) = make_in_review(&db, "C-grant-required-only", pr);
+    seed_exhausted_ci(&db, &product, &chore, pr);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, ci_required_state = 'fail', ci_required_detail = ?3 WHERE id = ?1",
+            rusqlite::params![&chore, CURRENT_HEAD_B, REQUIRED_NAME_ONLY],
+        )
+        .unwrap();
+    crate::ci_watch::failing_checks_hooks::set_commit_failures(Some(optional_and_required_fetched()));
+    crate::ci_watch::ci_log_reader_hooks::set_factory(Some(head_b_log_reader));
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None)
+        .await
+        .expect("grant");
+    crate::ci_watch::failing_checks_hooks::reset();
+    crate::ci_watch::ci_log_reader_hooks::reset();
+
+    assert!(
+        granted.attempt.failed_checks.contains(REQUIRED_BK_FAILURE),
+        "required check must stay selected: {}",
+        granted.attempt.failed_checks
+    );
+    assert!(
+        granted.attempt.failed_checks.contains("job-required"),
+        "fetched identity must enrich the required check: {}",
+        granted.attempt.failed_checks
+    );
+    assert!(
+        !granted.attempt.failed_checks.contains(OPTIONAL_GHA_FAILURE),
+        "optional failing checks must not replace the required set: {}",
+        granted.attempt.failed_checks
+    );
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_falls_back_to_ledger_identity_when_fetch_is_empty() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4345";
+    let (product, chore) = make_in_review(&db, "C-grant-ledger-fallback", pr);
+    seed_exhausted_ci(&db, &product, &chore, pr);
+    let last_head = "head-3";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, ci_required_state = 'fail', ci_required_detail = ?3 WHERE id = ?1",
+            rusqlite::params![&chore, last_head, REQUIRED_NAME_ONLY],
+        )
+        .unwrap();
+    crate::ci_watch::failing_checks_hooks::set_commit_failures(Some(Vec::new()));
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None)
+        .await
+        .expect("grant");
+    crate::ci_watch::failing_checks_hooks::reset();
+
+    assert!(
+        granted.attempt.failed_checks.contains("job"),
+        "same-head fallback must restore ledger job identity: {}",
+        granted.attempt.failed_checks
+    );
+    assert_eq!(
+        granted.attempt.log_excerpt.as_deref(),
+        Some(GRANTED_LOG_EXCERPT),
+        "same-head fallback must keep the ledger excerpt"
+    );
+}
+
+#[tokio::test]
+async fn grant_ci_fix_attempt_works_with_zero_automatic_budget_and_no_prior_row() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4346";
+    let (_product, chore) = make_in_review(&db, "C-grant-zero-budget", pr);
+    db.set_ci_attempt_budget(&chore, Some(0)).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, ci_required_state = 'fail', ci_required_detail = ?3 WHERE id = ?1",
+            rusqlite::params![&chore, CURRENT_HEAD_B, REQUIRED_NAME_ONLY],
+        )
+        .unwrap();
+    db.mark_chore_blocked_ci_failure_exhausted(&chore, pr)
+        .unwrap()
+        .expect("flip to exhausted");
+    crate::ci_watch::failing_checks_hooks::set_commit_failures(Some(optional_and_required_fetched()));
+    crate::ci_watch::ci_log_reader_hooks::set_factory(Some(head_b_log_reader));
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore, None)
+        .await
+        .expect("grant with zero automatic budget");
+    crate::ci_watch::failing_checks_hooks::reset();
+    crate::ci_watch::ci_log_reader_hooks::reset();
+
+    assert_eq!(db.get_ci_attempts_used(&chore).unwrap(), 1);
+    assert_eq!(db.count_granted_ci_attempts(&chore).unwrap(), 1);
+    let snap = db.ci_budget_snapshot(&chore).unwrap().expect("snapshot");
+    assert_eq!(snap.effective, 0);
+    assert_eq!(snap.per_pr_override, Some(0));
+    assert!(granted.attempt.revision_task_id.is_some());
 }

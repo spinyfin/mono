@@ -1198,6 +1198,8 @@ async fn maybe_spawn_ci_revision(
 
 #[path = "ci_watch_grant.rs"]
 mod grant;
+#[cfg(test)]
+pub(crate) use grant::failing_checks_hooks;
 pub use grant::{GrantedCiFixAttempt, grant_ci_fix_attempt};
 
 /// Resolve the [`crate::ci_log_reader::CiLogReaderFactory`] used by the

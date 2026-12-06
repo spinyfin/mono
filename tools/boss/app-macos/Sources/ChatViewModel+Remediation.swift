@@ -148,6 +148,50 @@ extension ChatViewModel {
     }
 
     func grantCiFixAttempt(workItemID: String, note: String?) {
-        engine.sendGrantCiFixAttempt(workItemID: workItemID, note: note)
+        let prURL = grantBadgeKey(forWorkItemID: workItemID)
+        var badge = ciFailureBadges[prURL] ?? CiFailureBadge(state: .exhausted, attemptsUsed: 0, budget: 0)
+        badge.grantWorkItemID = workItemID
+        badge.grantNote = note
+        if let requestID = engine.sendGrantCiFixAttempt(workItemID: workItemID, note: note) {
+            badge.grantRequestID = requestID
+            badge.grantError = nil
+        } else {
+            badge.grantRequestID = nil
+            badge.grantError = "Could not send the extra CI-fix attempt. Reconnect and try again."
+        }
+        ciFailureBadges[prURL] = badge
+    }
+
+    func settleGrantCiFixWorkError(message: String, requestId: String?) -> Bool {
+        guard let requestId,
+              let prURL = ciFailureBadges.first(where: { $0.value.grantRequestID == requestId })?.key
+        else { return false }
+        failGrantCiFixBadge(prURL: prURL, message: message)
+        return true
+    }
+
+    func failPendingGrantCiFixAttempts(message: String) {
+        for (prURL, badge) in ciFailureBadges where badge.grantIsPending {
+            failGrantCiFixBadge(prURL: prURL, message: message)
+        }
+    }
+
+    func hasPendingGrantCiFixAttempt() -> Bool {
+        ciFailureBadges.values.contains { $0.grantRequestID != nil }
+    }
+
+    private func grantBadgeKey(forWorkItemID workItemID: String) -> String {
+        if let url = task(withID: workItemID)?.prURL { return url }
+        if let url = ciFailureBadges.first(where: { $0.value.grantWorkItemID == workItemID })?.key {
+            return url
+        }
+        return workItemID
+    }
+
+    private func failGrantCiFixBadge(prURL: String, message: String) {
+        var badge = ciFailureBadges[prURL] ?? CiFailureBadge(state: .exhausted, attemptsUsed: 0, budget: 0)
+        badge.grantRequestID = nil
+        badge.grantError = message
+        ciFailureBadges[prURL] = badge
     }
 }

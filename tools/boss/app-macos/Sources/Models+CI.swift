@@ -63,6 +63,32 @@ struct CiFailureBadge: Equatable, Hashable {
     var budget: Int
     /// Human-granted extra attempts that spawned a revision. Zero when none.
     var attemptsGranted: Int = 0
+    /// Work item the in-flight extra grant was sent for, when any.
+    var grantWorkItemID: String? = nil
+    var grantRequestID: String? = nil
+    var grantNote: String? = nil
+    var grantError: String? = nil
+
+    var grantIsPending: Bool { grantRequestID != nil && grantError == nil }
+
+    /// Compact used / granted count for the CI status line and chip.
+    var attemptCountLabel: String {
+        if attemptsGranted > 0 {
+            return "\(attemptsUsed) (\(attemptsGranted) granted)"
+        }
+        if state == .inFlight, budget > 0 {
+            return "\(attemptsUsed)/\(budget)"
+        }
+        if attemptsUsed > 0 {
+            return "\(attemptsUsed)"
+        }
+        return ""
+    }
+
+    mutating func clearGrantPending() {
+        grantRequestID = nil
+        grantError = nil
+    }
 }
 
 /// Swift mirror of `boss_protocol::CiRemediation`. One engine attempt

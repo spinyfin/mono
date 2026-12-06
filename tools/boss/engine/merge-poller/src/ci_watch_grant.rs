@@ -1,5 +1,7 @@
 //! Human-granted extra CI-fix attempt after automatic repair is exhausted.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
 use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::TaskStatus;
@@ -9,10 +11,17 @@ use super::{
     maybe_spawn_ci_revision, resolve_ci_log_reader_factory,
 };
 use crate::blocking_signal::{self, SignalKind};
+#[cfg(not(test))]
+use crate::probe::MergeProbe;
 use crate::work::{
     CiRemediation, CiRemediationInsertInput, PendingMergeCheck, PrOpenState, PrStateChecker, WorkDb, WorkItem,
 };
+#[cfg(not(test))]
+use crate::{OpenPrCiStatus, PrLifecycleState};
 use crate::{RequiredCheckFailure, stored_pr_number};
+
+/// Matches the pre-spawn detailed-gather timeout in `maybe_spawn_ci_revision`.
+const GRANT_GATHER_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Outcome of a human-granted extra CI-fix attempt.
 #[derive(Debug, Clone)]
@@ -49,7 +58,8 @@ pub async fn grant_ci_fix_attempt(
     if task.status == TaskStatus::Done {
         bail!("this pull request has merged");
     }
-    match pr_checker.check(&pr_url)? {
+    let inspect = pr_checker.inspect(&pr_url)?;
+    match inspect.open_state {
         PrOpenState::Merged => bail!("this pull request has merged"),
         PrOpenState::ClosedUnmerged => bail!("this pull request is closed"),
         PrOpenState::Open => {}
@@ -73,53 +83,48 @@ pub async fn grant_ci_fix_attempt(
         |row| row.get(0),
     )?;
     let current_head = stored_head
+        .or(inspect.head_sha)
         .or_else(|| latest.map(|row| row.head_sha_at_trigger.clone()))
         .ok_or_else(|| anyhow::anyhow!("no CI failure is recorded for this pull request"))?;
     let same_head = latest.is_some_and(|row| row.head_sha_at_trigger == current_head);
 
-    let mut failures = current_failing_checks(task.ci_required_detail.as_deref());
-    if failures.is_empty()
-        && same_head
-        && let Some(row) = latest
-    {
-        failures = decode_failed_checks(&row.failed_checks);
-    }
-    if failures_need_log_identity(&failures)
-        && let Some(owner_repo) = boss_github::pr_url::repo_from_pr_url(&pr_url)
-    {
-        let fetched = boss_github::fetch_failing_checks_for_commit(owner_repo, &current_head).await;
-        if !fetched.is_empty() {
-            failures = fetched;
-        }
-    }
-    if failures.is_empty()
-        && same_head
-        && let Some(row) = latest
-    {
-        failures = decode_failed_checks(&row.failed_checks);
-    }
-    if failures.is_empty() && latest.is_none() {
-        bail!("no CI failure is recorded for this pull request");
-    }
+    let failures = resolve_granted_failures(
+        task.ci_required_detail.as_deref(),
+        &pr_url,
+        &current_head,
+        same_head,
+        latest,
+    )
+    .await;
 
-    let latest_row = latest
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("no CI failure is recorded for this pull request"))?;
+    let head_branch = latest
+        .map(|row| row.head_branch.clone())
+        .or(inspect.head_ref_name)
+        .unwrap_or_default();
     let input = CiRemediationInsertInput {
         product_id: task.product_id.clone(),
         work_item_id: work_item_id.to_owned(),
         pr_url: pr_url.clone(),
-        pr_number: stored_pr_number(&pr_url).unwrap_or(latest_row.pr_number),
-        head_branch: latest_row.head_branch.clone(),
+        pr_number: stored_pr_number(&pr_url)
+            .or_else(|| latest.map(|row| row.pr_number))
+            .unwrap_or(0),
+        head_branch,
         head_sha_at_trigger: current_head,
         attempt_kind: "fix".into(),
         consumes_budget: 1,
         failed_checks: encode_failed_checks(&failures),
-        failure_kind: latest_row.failure_kind.clone().unwrap_or_else(|| "pr_branch_ci".into()),
-        before_commit_sha: latest_row.before_commit_sha.clone(),
+        failure_kind: latest
+            .and_then(|row| row.failure_kind.clone())
+            .unwrap_or_else(|| "pr_branch_ci".into()),
+        before_commit_sha: latest.and_then(|row| row.before_commit_sha.clone()),
     };
     let mut attempt = work_db.insert_granted_ci_remediation(input, note)?;
-    if same_head {
+    let mut spawn_guard = AbandonUnstampedGrantOnDrop {
+        work_db: work_db.clone(),
+        attempt_id: attempt.id.clone(),
+        disarmed: false,
+    };
+    if same_head && let Some(latest_row) = latest {
         if let Some(excerpt) = latest_row.log_excerpt.as_deref().filter(|s| !s.is_empty())
             && let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, excerpt)
         {
@@ -132,7 +137,11 @@ pub async fn grant_ci_fix_attempt(
         }
     }
     if attempt.log_excerpt.as_deref().is_none_or(|s| s.is_empty()) {
-        fetch_and_store_log_excerpt(work_db, &attempt, &failures, resolve_ci_log_reader_factory()).await;
+        let _ = tokio::time::timeout(
+            GRANT_GATHER_TIMEOUT,
+            fetch_and_store_log_excerpt(work_db, &attempt, &failures, resolve_ci_log_reader_factory()),
+        )
+        .await;
         if let Ok(Some(updated)) = work_db.get_ci_remediation(&attempt.id) {
             attempt = updated;
         }
@@ -154,6 +163,7 @@ pub async fn grant_ci_fix_attempt(
         Some(description),
     )
     .await?;
+    spawn_guard.disarmed = true;
     blocking_signal::unblock_for_revision(work_db, SignalKind::CiFailure, &candidate, &attempt.id);
     let attempt = work_db.get_ci_remediation(&attempt.id)?.unwrap_or(attempt);
     publisher
@@ -168,6 +178,69 @@ pub async fn grant_ci_fix_attempt(
     })
 }
 
+struct AbandonUnstampedGrantOnDrop {
+    work_db: WorkDb,
+    attempt_id: String,
+    disarmed: bool,
+}
+
+impl Drop for AbandonUnstampedGrantOnDrop {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Err(err) = self
+            .work_db
+            .abandon_unstamped_granted_ci_remediation(&self.attempt_id, "grant_interrupted")
+        {
+            tracing::warn!(
+                attempt_id = %self.attempt_id,
+                ?err,
+                "grant_ci_fix_attempt: failed to abandon interrupted grant",
+            );
+        }
+    }
+}
+
+async fn resolve_granted_failures(
+    ci_required_detail: Option<&str>,
+    pr_url: &str,
+    current_head: &str,
+    same_head: bool,
+    latest: Option<&CiRemediation>,
+) -> Vec<RequiredCheckFailure> {
+    let mut failures = current_failing_checks(ci_required_detail);
+    if failures.is_empty() {
+        failures = required_failing_checks_from_pr_probe(pr_url).await;
+    }
+    if failures.is_empty()
+        && same_head
+        && let Some(row) = latest
+    {
+        failures = decode_failed_checks(&row.failed_checks);
+    }
+    if failures_need_log_identity(&failures)
+        && let Some(owner_repo) = boss_github::pr_url::repo_from_pr_url(pr_url)
+    {
+        let fetched = fetch_commit_failures(owner_repo, current_head).await;
+        if !fetched.is_empty() && !failures.is_empty() {
+            failures = enrich_required_failures(failures, &fetched);
+        }
+    }
+    if failures_need_log_identity(&failures)
+        && same_head
+        && let Some(row) = latest
+    {
+        let ledger = decode_failed_checks(&row.failed_checks);
+        if failures.is_empty() {
+            failures = ledger;
+        } else {
+            failures = enrich_required_failures(failures, &ledger);
+        }
+    }
+    failures
+}
+
 fn current_failing_checks(ci_required_detail: Option<&str>) -> Vec<RequiredCheckFailure> {
     decode_failed_checks(ci_required_detail.unwrap_or("[]"))
         .into_iter()
@@ -180,6 +253,68 @@ fn failures_need_log_identity(failures: &[RequiredCheckFailure]) -> bool {
         || failures
             .iter()
             .all(|f| f.target_url.is_empty() || f.provider_job_id.as_deref().is_none_or(str::is_empty))
+}
+
+fn enrich_required_failures(
+    required: Vec<RequiredCheckFailure>,
+    extras: &[RequiredCheckFailure],
+) -> Vec<RequiredCheckFailure> {
+    required
+        .into_iter()
+        .map(|mut req| {
+            if let Some(hit) = extras.iter().find(|f| f.name == req.name) {
+                if req.target_url.is_empty() {
+                    req.target_url = hit.target_url.clone();
+                }
+                if req.provider_job_id.as_deref().is_none_or(str::is_empty) {
+                    req.provider_job_id = hit.provider_job_id.clone();
+                }
+                if req.job_key.is_none() {
+                    req.job_key = hit.job_key.clone();
+                }
+                if req.conclusion.is_empty() {
+                    req.conclusion = hit.conclusion.clone();
+                }
+                req.provider = hit.provider;
+            }
+            req
+        })
+        .collect()
+}
+
+async fn fetch_commit_failures(owner_repo: &str, commit_sha: &str) -> Vec<RequiredCheckFailure> {
+    #[cfg(test)]
+    if let Some(hooked) = failing_checks_hooks::commit_failures() {
+        return hooked;
+    }
+    tokio::time::timeout(
+        GRANT_GATHER_TIMEOUT,
+        boss_github::fetch_failing_checks_for_commit(owner_repo, commit_sha),
+    )
+    .await
+    .unwrap_or_default()
+}
+
+async fn required_failing_checks_from_pr_probe(pr_url: &str) -> Vec<RequiredCheckFailure> {
+    #[cfg(test)]
+    {
+        let _ = pr_url;
+        failing_checks_hooks::required_pr_failures().unwrap_or_default()
+    }
+    #[cfg(not(test))]
+    match crate::probe::CommandMergeProbe::new().probe(pr_url).await {
+        Ok(probe) => match probe.state {
+            PrLifecycleState::Open(open) => match open.ci {
+                OpenPrCiStatus::Failing { failures } => failures,
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        },
+        Err(err) => {
+            tracing::debug!(?err, "grant_ci_fix_attempt: required-check probe failed");
+            Vec::new()
+        }
+    }
 }
 
 fn granted_ci_revision_description(
@@ -216,4 +351,38 @@ fn granted_ci_revision_description(
         out.push('\n');
     }
     out
+}
+
+/// Test-only hooks for commit-check fetch and the PR required-check probe.
+#[cfg(test)]
+pub(crate) mod failing_checks_hooks {
+    use std::cell::RefCell;
+
+    use crate::RequiredCheckFailure;
+
+    thread_local! {
+        static COMMIT: RefCell<Option<Vec<RequiredCheckFailure>>> = const { RefCell::new(None) };
+        static REQUIRED_PR: RefCell<Option<Vec<RequiredCheckFailure>>> = const { RefCell::new(None) };
+    }
+
+    pub fn set_commit_failures(failures: Option<Vec<RequiredCheckFailure>>) {
+        COMMIT.with(|c| *c.borrow_mut() = failures);
+    }
+
+    pub fn set_required_pr_failures(failures: Option<Vec<RequiredCheckFailure>>) {
+        REQUIRED_PR.with(|c| *c.borrow_mut() = failures);
+    }
+
+    pub fn reset() {
+        set_commit_failures(None);
+        set_required_pr_failures(None);
+    }
+
+    pub(super) fn commit_failures() -> Option<Vec<RequiredCheckFailure>> {
+        COMMIT.with(|c| c.borrow().clone())
+    }
+
+    pub(super) fn required_pr_failures() -> Option<Vec<RequiredCheckFailure>> {
+        REQUIRED_PR.with(|c| c.borrow().clone())
+    }
 }

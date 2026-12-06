@@ -159,6 +159,12 @@ struct WorkCardStatus: Equatable, Identifiable {
     var grantCiFixDisabledReason: String? = nil
     /// Live CI-fix revision status shown after a grant (or while one is queued).
     var ciFixRevisionStatus: String? = nil
+    /// True while the extra CI-fix grant request is in flight.
+    var grantCiFixPending: Bool = false
+    /// Engine or send failure for the last Try again press; shown inline.
+    var grantCiFixError: String? = nil
+    /// Note the owner typed, restored after a refused grant.
+    var grantCiFixNote: String? = nil
 
     private struct ResolvedReview {
         let status: WorkCardStatus
@@ -204,16 +210,7 @@ struct WorkCardStatus: Equatable, Identifiable {
                 result = Self(id: .ci, tone: needsAttention ? .attention : .pending, symbol: "xmark.circle.fill",
                               summary: repairing ? "CI: failed, repair in progress" : stopped ? "CI: failed, automatic repair stopped" : exhausted ? "CI: failed, automatic repair exhausted" : queueFailure ? "CI: failed, needs attention" : "CI: failed, repair eligibility unknown; awaiting diagnosis")
                 if let badge = context.ciFailureBadge {
-                    let count: String
-                    if badge.attemptsGranted > 0 {
-                        count = "\(badge.attemptsUsed) (\(badge.attemptsGranted) granted)"
-                    } else if badge.state == .inFlight, badge.budget > 0 {
-                        count = "\(badge.attemptsUsed)/\(badge.budget)"
-                    } else if badge.attemptsUsed > 0 {
-                        count = "\(badge.attemptsUsed)"
-                    } else {
-                        count = ""
-                    }
+                    let count = badge.attemptCountLabel
                     if !count.isEmpty {
                         result.summary += " · \(count)"
                     }
@@ -264,6 +261,11 @@ struct WorkCardStatus: Equatable, Identifiable {
             detailLines.append("CI was automatically fixed.")
         }
         result.detail = detailLines.uniquedLines().joined(separator: "\n")
+        if let badge = context.ciFailureBadge {
+            result.grantCiFixPending = badge.grantIsPending
+            result.grantCiFixError = badge.grantError
+            result.grantCiFixNote = badge.grantNote
+        }
         return result
     }
 

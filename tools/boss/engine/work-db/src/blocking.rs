@@ -5,6 +5,9 @@ use crate::ci_remediation_insert::{CiRemediationInsertKind, insert_ci_remediatio
 /// `(per_pr_override, product_default, attempts_used, status, blocked_reason)`.
 type CiBudgetRow = (Option<i64>, i64, i64, Option<String>, Option<String>);
 
+/// Unstamped granted rows older than this are retired as `grant_interrupted`.
+pub const GRANT_CI_FIX_GATHER_BUDGET_SECS: i64 = 45;
+
 /// The head a fix's revision pushed, read from the revision's own executions
 /// (`work_executions.pr_head_after`, the commit GitHub confirmed for that
 /// revision run), when the attempt's `head_sha_after` is still unset.
@@ -89,6 +92,22 @@ pub(crate) fn log_ci_remediation_abandoned(attempt: &CiRemediation, reason: &str
         failure_kind = attempt.failure_kind.as_deref().unwrap_or(""),
         "ci_remediations: attempt abandoned",
     );
+}
+
+fn abandon_stale_unstamped_granted_in_tx(conn: &Connection, work_item_id: Option<&str>) -> Result<usize> {
+    let now = now_string();
+    Ok(conn.execute(
+        "UPDATE ci_remediations
+            SET status         = 'abandoned',
+                failure_reason = 'grant_interrupted',
+                finished_at    = COALESCE(finished_at, ?2)
+          WHERE human_granted = 1
+            AND revision_task_id IS NULL
+            AND status IN ('pending', 'running')
+            AND CAST(created_at AS INTEGER) <= CAST(?2 AS INTEGER) - ?3
+            AND (?1 IS NULL OR work_item_id = ?1)",
+        params![work_item_id, now, GRANT_CI_FIX_GATHER_BUDGET_SECS],
+    )?)
 }
 
 pub(crate) fn abandon_active_ci_remediations_for_work_item_in_tx(
@@ -1159,6 +1178,7 @@ impl WorkDb {
     /// Refuses inside the Immediate transaction when another granted row for
     /// this work item is still pending without a revision, or a live CI-fix
     /// revision already exists, so two concurrent grants cannot both queue.
+    /// Stale unstamped granted rows are retired first (`grant_interrupted`).
     pub fn insert_granted_ci_remediation(
         &self,
         input: CiRemediationInsertInput,
@@ -1166,6 +1186,7 @@ impl WorkDb {
     ) -> Result<CiRemediation> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        abandon_stale_unstamped_granted_in_tx(&tx, Some(&input.work_item_id))?;
         let pending_grant: i64 = tx.query_row(
             "SELECT COUNT(*) FROM ci_remediations
               WHERE work_item_id = ?1
@@ -1212,6 +1233,45 @@ impl WorkDb {
         .context("granted ci_remediation insert returned no row")?;
         tx.commit()?;
         Ok(inserted)
+    }
+
+    /// Abandon an unstamped human-granted row so a dropped gather can be
+    /// retried. No-ops when the row already has a revision or is terminal.
+    pub fn abandon_unstamped_granted_ci_remediation(
+        &self,
+        attempt_id: &str,
+        reason: &str,
+    ) -> Result<Option<CiRemediation>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_string();
+        let rows = tx.execute(
+            "UPDATE ci_remediations
+                SET status         = 'abandoned',
+                    failure_reason = ?2,
+                    finished_at    = COALESCE(finished_at, ?3)
+              WHERE id = ?1
+                AND human_granted = 1
+                AND revision_task_id IS NULL
+                AND status IN ('pending', 'running')",
+            params![attempt_id, reason, now],
+        )?;
+        let abandoned = finish_attempt_update(tx, rows, attempt_id, query_ci_remediation)?;
+        if let Some(attempt) = abandoned.as_ref() {
+            log_ci_remediation_abandoned(attempt, reason);
+        }
+        Ok(abandoned)
+    }
+
+    /// Abandon unstamped human-granted rows older than the gather budget.
+    /// The merge poller calls this each pass so a crash mid-grant cannot
+    /// wedge Try again until the next insert.
+    pub fn abandon_stale_unstamped_granted_ci_remediations(&self) -> Result<usize> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = abandon_stale_unstamped_granted_in_tx(&tx, None)?;
+        tx.commit()?;
+        Ok(n)
     }
 
     /// Human-granted CI-fix attempts that actually spawned a revision.
