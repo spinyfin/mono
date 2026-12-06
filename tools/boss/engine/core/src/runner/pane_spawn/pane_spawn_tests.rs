@@ -707,65 +707,8 @@ async fn terse_worker_output_records_applied_and_persists_prompt_placement() {
     );
 }
 
-fn split_shell_words(input: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut in_word = false;
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            ' ' | '\t' | '\n' | '\r' => {
-                if in_word {
-                    words.push(std::mem::take(&mut current));
-                    in_word = false;
-                }
-            }
-            '\'' => {
-                in_word = true;
-                for c in chars.by_ref() {
-                    if c == '\'' {
-                        break;
-                    }
-                    current.push(c);
-                }
-            }
-            '"' => {
-                in_word = true;
-                while let Some(c) = chars.next() {
-                    if c == '"' {
-                        break;
-                    }
-                    if c == '\\'
-                        && chars
-                            .peek()
-                            .is_some_and(|next| matches!(next, '"' | '\\' | '$' | '`' | '\n'))
-                    {
-                        current.push(chars.next().unwrap());
-                        continue;
-                    }
-                    current.push(c);
-                }
-            }
-            '\\' => {
-                in_word = true;
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
-            }
-            other => {
-                in_word = true;
-                current.push(other);
-            }
-        }
-    }
-    if in_word {
-        words.push(current);
-    }
-    words
-}
-
 fn extract_launch_flag_value(script: &str, flag: &str) -> Option<String> {
-    let args = split_shell_words(script);
+    let args = shlex::split(script).expect("launch script must be POSIX-quotable");
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == flag {

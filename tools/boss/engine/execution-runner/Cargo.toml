@@ -52,5 +52,6 @@ tracing = { workspace = true }
 rusqlite = { workspace = true }
 boss-work-db = { path = "../work-db", features = ["test-support"] }
 boss-prose-vocabulary = { path = "../prose-vocabulary" }
+shlex = { workspace = true }
 tempfile = { workspace = true }
 wiremock = { workspace = true }
