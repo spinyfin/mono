@@ -181,9 +181,9 @@ pub(super) fn for_execution_naming(
             Ok(DispatchWait::named(reason))
         }
         ExecutionStatus::WaitingDependency => for_gated(conn, execution, walk),
-        ExecutionStatus::Ready | ExecutionStatus::Queued => for_ready(conn, execution, now),
+        ExecutionStatus::Ready | ExecutionStatus::Queued => for_ready(conn, execution, now, walk),
         ExecutionStatus::WaitingReview if review == ReviewNaming::Deferred => Ok(DispatchWait::default()),
-        ExecutionStatus::WaitingReview => review_wait(conn, &execution.work_item_id),
+        ExecutionStatus::WaitingReview => review_wait(conn, &execution.work_item_id, walk),
         // The set-based pass that names review cards also says when a merge
         // wait hides a deferred conflict; a single-item read asks here.
         ExecutionStatus::WaitingMerge if review == ReviewNaming::Deferred => {
@@ -251,7 +251,7 @@ fn is_startup_phase_code(reason: &str) -> bool {
 
 /// A `ready` row waits out a dispatch deadline, sits behind a hold the
 /// scheduler recorded on its last pass, or has not been reached by a pass yet.
-fn for_ready(conn: &Connection, execution: &WorkExecution, now: i64) -> Result<DispatchWait> {
+fn for_ready(conn: &Connection, execution: &WorkExecution, now: i64, walk: RootWalk) -> Result<DispatchWait> {
     if let Some(epoch) = execution
         .dispatch_not_before
         .as_deref()
@@ -282,7 +282,7 @@ fn for_ready(conn: &Connection, execution: &WorkExecution, now: i64) -> Result<D
                 wait.reads_other_items = true;
                 return Ok(wait);
             }
-            None => return recorded_ready(conn, execution, reason),
+            None => return recorded_ready(conn, execution, reason, walk),
         }
     }
     Ok(unheld(execution))
@@ -291,12 +291,12 @@ fn for_ready(conn: &Connection, execution: &WorkExecution, now: i64) -> Result<D
 /// A recorded hold, with a composed caption when a pending PR review is held
 /// by dispatch focus. The reason stays the scheduler's own code; the phrase
 /// names that hold (and outstanding CI) for the card.
-fn recorded_ready(conn: &Connection, execution: &WorkExecution, reason: &str) -> Result<DispatchWait> {
+fn recorded_ready(conn: &Connection, execution: &WorkExecution, reason: &str, walk: RootWalk) -> Result<DispatchWait> {
     if execution.kind == ExecutionKind::PrReview && reason == DISPATCH_WAIT_REASON_FOCUS_MODE {
         // These fallbacks read task, batch, verdict and focus state that the
         // board runtime epoch does not version, so the result must not be cached.
         if unscheduled_wait::review_targets_earlier_pre_merge_head(conn, execution)? {
-            let mut wait = review_wait(conn, &execution.work_item_id)?;
+            let mut wait = review_wait(conn, &execution.work_item_id, walk)?;
             wait.reads_other_items = true;
             return Ok(wait);
         }
@@ -407,13 +407,19 @@ fn not_before_wait(conn: &Connection, execution: &WorkExecution) -> Result<Dispa
             .reads_other_items(true)
             .build());
     }
-    Ok(DispatchWait::named(
-        if source.as_deref() == Some(DISPATCH_WAIT_REASON_HOST_LEASE_PARK) {
-            DISPATCH_WAIT_REASON_HOST_LEASE_PARK
-        } else {
-            DISPATCH_WAIT_REASON_NOT_BEFORE
-        },
-    ))
+    Ok(DispatchWait::named(not_before_reason(source.as_deref())))
+}
+
+/// Classify a future dispatch hold from the scheduler's source, shared with
+/// batched wait-root classification.
+pub(super) fn not_before_reason(source: Option<&str>) -> &'static str {
+    match source {
+        Some(DISPATCH_WAIT_REASON_DRIVER_QUOTA) => DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+        Some(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT) => DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
+        Some(DISPATCH_WAIT_REASON_FAILURE_BACKOFF) => DISPATCH_WAIT_REASON_FAILURE_BACKOFF,
+        Some(DISPATCH_WAIT_REASON_HOST_LEASE_PARK) => DISPATCH_WAIT_REASON_HOST_LEASE_PARK,
+        _ => DISPATCH_WAIT_REASON_NOT_BEFORE,
+    }
 }
 
 fn nonempty_text(value: Option<String>) -> Option<String> {
@@ -588,14 +594,15 @@ pub(super) fn for_unscheduled(
             execution_id,
         }],
         None,
+        RootWalk::Apply,
     )?;
     Ok(waits.remove(&task.id))
 }
 
 /// The wait of a run parked waiting for review, named from its item's row.
-fn review_wait(conn: &Connection, id: &str) -> Result<DispatchWait> {
+fn review_wait(conn: &Connection, id: &str, walk: RootWalk) -> Result<DispatchWait> {
     match query_task(conn, id)? {
-        Some(task) => unscheduled_wait::review_wait(conn, &task),
+        Some(task) => unscheduled_wait::review_wait(conn, &task, walk),
         None => Ok(DispatchWait::named(DISPATCH_WAIT_REASON_UNCLASSIFIED)),
     }
 }
@@ -633,7 +640,7 @@ pub(super) fn annotate_unscheduled_many<'a>(
                 execution_id: runtime.execution_id.as_deref(),
             })
             .collect();
-        unscheduled_wait::classify(conn, &candidates, counter)?
+        unscheduled_wait::classify(conn, &candidates, counter, RootWalk::Apply)?
     };
     for (task, runtime) in &mut cards {
         if let Some(wait) = waits.remove(&task.id) {
@@ -803,7 +810,8 @@ impl WorkDb {
         parked.sort_unstable();
         parked.dedup();
         let parked_tasks = query_tasks(&conn, &parked)?;
-        let parked_waits = unscheduled_wait::review_waits(&conn, &parked_tasks.iter().collect::<Vec<_>>())?;
+        let parked_waits =
+            unscheduled_wait::review_waits(&conn, &parked_tasks.iter().collect::<Vec<_>>(), RootWalk::Skip)?;
         let pending_count = pending.len();
         for execution in pending {
             let reason = if execution.status == ExecutionStatus::WaitingReview {
@@ -888,7 +896,7 @@ impl WorkDb {
                 execution_id: execution_id.as_deref(),
             })
             .collect();
-        let (classified, cost) = unscheduled_wait::classify(&conn, &candidates, Some(&counter))?;
+        let (classified, cost) = unscheduled_wait::classify(&conn, &candidates, Some(&counter), RootWalk::Skip)?;
         for (task, _, _) in &unscheduled {
             if classified.get(&task.id).is_some_and(DispatchWait::is_unclassified) {
                 waits.push(UnexplainedWait {

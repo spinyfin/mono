@@ -810,3 +810,248 @@ fn dangling_prerequisite_gates_but_is_not_a_named_root() {
         assert!(resolved.caption().is_empty());
     }
 }
+
+#[test]
+fn non_owner_review_card_walks_its_siblings_external_prerequisite() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Revision card");
+    let owner = chore(&db, &product_id, "Owner");
+    set_in_review(
+        &db,
+        &owner.id,
+        "https://github.com/spinyfin/mono/pull/4401",
+        "success",
+        "mergeable",
+    );
+    let card = revision(&db, &owner.id, "Finished revision");
+    set_in_review(
+        &db,
+        &card.id,
+        "https://github.com/spinyfin/mono/pull/4401",
+        "success",
+        "mergeable",
+    );
+    let sibling = revision(&db, &owner.id, "Outstanding revision");
+    let external = chore(&db, &product_id, "External prerequisite");
+    set_in_review(
+        &db,
+        &external.id,
+        "https://github.com/spinyfin/mono/pull/4402",
+        "success",
+        "mergeable",
+    );
+    block_on(&db, &sibling.id, &external.id);
+    findings_verdict(&db, &owner.id, &sibling.id);
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let runtime = runtime_of(&tree, &card.id);
+    assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some("revision_pending"));
+    assert!(runtime.dispatch_wait_label.as_deref().unwrap().contains("mono#4402"));
+    assert_eq!(
+        runtime.dispatch_wait_blocker.as_ref().unwrap().work_item_id,
+        external.id
+    );
+}
+
+#[test]
+fn idle_root_holds_use_the_dispatch_classifier() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Idle holds");
+    let waiting = chore(&db, &product_id, "Waiting");
+    let held = chore(&db, &product_id, "Held");
+    block_on(&db, &waiting.id, &held.id);
+    for (column, value, expected) in [
+        ("human_driven", "1", "human"),
+        ("parked_at", "'1'", "parked"),
+        ("dispatch_failed_reason", "'failed'", "dispatch"),
+        ("deferred", "1", "deferred"),
+    ] {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            &format!("UPDATE tasks SET status = 'active', {column} = {value} WHERE id = ?1"),
+            [&held.id],
+        )
+        .unwrap();
+        let resolved = wait_root::resolve(&conn, &waiting.id).unwrap();
+        let root = resolved.roots.first().unwrap();
+        assert_eq!(root.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+        assert!(
+            root.state_label.to_lowercase().contains(expected),
+            "{}",
+            root.state_label
+        );
+        conn.execute(
+            &format!(
+                "UPDATE tasks SET {column} = {} WHERE id = ?1",
+                if matches!(column, "human_driven" | "deferred") {
+                    "0"
+                } else {
+                    "NULL"
+                }
+            ),
+            [&held.id],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn todo_root_with_dispatch_pause_and_future_host_lease_names_the_hold() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Queued holds");
+    let waiting = chore(&db, &product_id, "Waiting");
+    let held = chore(&db, &product_id, "Held");
+    block_on(&db, &waiting.id, &held.id);
+    hold_ready(&db, &held.id, "dispatch_paused", "dispatch_paused", 0);
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE tasks SET autostart = 1 WHERE id = ?1", [&held.id])
+        .unwrap();
+    let resolved = wait_root::resolve(&conn, &waiting.id).unwrap();
+    let root = resolved.roots.first().unwrap();
+    assert_eq!(root.state_label, "dispatch paused");
+    assert_eq!(root.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+    conn.execute("UPDATE work_executions SET dispatch_wait_reason = NULL, dispatch_not_before = '9999999999', dispatch_not_before_source = 'host_lease_park' WHERE work_item_id = ?1", [&held.id]).unwrap();
+    let resolved = wait_root::resolve(&conn, &waiting.id).unwrap();
+    let root = resolved.roots.first().unwrap();
+    assert_eq!(root.next_actor.as_deref(), Some(NEXT_ACTOR_EXTERNAL));
+    assert_eq!(
+        root.state_label,
+        boss_engine_storage_values::dispatch_wait::dispatch_wait_phrase("host_lease_park")
+    );
+}
+
+#[test]
+fn todo_root_paused_before_minting_an_execution_is_your_move() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Pause before dispatch");
+    let waiting = chore(&db, &product_id, "Waiting");
+    let held = chore(&db, &product_id, "Held");
+    block_on(&db, &waiting.id, &held.id);
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE tasks SET autostart = 1 WHERE id = ?1", [&held.id])
+        .unwrap();
+    conn.execute("INSERT INTO metadata(key, value) VALUES ('dispatch_paused', '1'), ('dispatch_paused_origin', 'operator'), ('dispatch_paused_scope', 'new_work')", []).unwrap();
+    let resolved = wait_root::resolve(&conn, &waiting.id).unwrap();
+    let root = resolved.roots.first().unwrap();
+    assert_eq!(root.state_label, "dispatch paused");
+    assert_eq!(root.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+}
+
+#[test]
+fn blocked_root_ci_labels_and_actors_share_status_reason() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Blocked CI");
+    let waiting = chore(&db, &product_id, "Waiting");
+    let held = chore(&db, &product_id, "CI blocker");
+    block_on(&db, &waiting.id, &held.id);
+    for (reason, label, actor) in [
+        (
+            "ci_flaky_retriggered",
+            "CI re-run after flaky failure",
+            NEXT_ACTOR_EXTERNAL,
+        ),
+        ("ci_failure_exhausted", "CI auto-fix exhausted", NEXT_ACTOR_HUMAN),
+        ("ci_failure", "CI failure repair in progress", NEXT_ACTOR_BOSS),
+    ] {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = ?2 WHERE id = ?1",
+            rusqlite::params![held.id, reason],
+        )
+        .unwrap();
+        let resolved = wait_root::resolve(&conn, &waiting.id).unwrap();
+        let root = resolved.roots.first().unwrap();
+        assert_eq!(root.state_label, label);
+        assert_eq!(root.next_actor.as_deref(), Some(actor));
+    }
+}
+
+#[test]
+fn stale_dependency_execution_does_not_overlay_a_running_card() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Stale dependency");
+    let task = chore(&db, &product_id, "Running task");
+    let prerequisite = chore(&db, &product_id, "Old prerequisite");
+    block_on(&db, &task.id, &prerequisite.id);
+    let stale = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&task.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.connect().unwrap().execute("UPDATE work_executions SET status = 'waiting_dependency', dispatch_wait_reason = 'waiting_dependency' WHERE id = ?1", [&stale.id]).unwrap();
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&task.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Running)
+            .build(),
+    )
+    .unwrap();
+    let direct = db.get_task_runtime(&task.id).unwrap();
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let board = runtime_of(&tree, &task.id);
+    assert_eq!(board.execution_status, Some(ExecutionStatus::Running));
+    assert_eq!(board.dispatch_wait_label, direct.dispatch_wait_label);
+    assert!(board.dispatch_wait_blocker.is_none());
+    assert!(board.wait_chain.is_empty());
+}
+
+#[test]
+fn heartbeat_revision_pending_statements_do_not_grow_with_walk_depth() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Heartbeat revision pending");
+    let owner = chore(&db, &product_id, "Owner");
+    set_in_review(
+        &db,
+        &owner.id,
+        "https://github.com/spinyfin/mono/pull/4401",
+        "success",
+        "mergeable",
+    );
+    let findings = revision(&db, &owner.id, "Findings");
+    let prerequisite = chore(&db, &product_id, "Prerequisite");
+    block_on(&db, &findings.id, &prerequisite.id);
+    findings_verdict(&db, &owner.id, &findings.id);
+    let (_, before) = db.list_unexplained_dispatch_waits_measured().unwrap();
+    let mut tail = prerequisite.id;
+    for index in 0..8 {
+        let next = chore(&db, &product_id, &format!("Prerequisite {index}"));
+        block_on(&db, &tail, &next.id);
+        tail = next.id;
+    }
+    let (_, after) = db.list_unexplained_dispatch_waits_measured().unwrap();
+    assert!(before.classified.review.cards > 0);
+    assert_eq!(before.statements, after.statements);
+    assert_eq!(before.classified.review.statements, after.classified.review.statements);
+}
+
+#[test]
+fn active_project_root_does_not_claim_to_be_awaiting_dispatch() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Project prerequisite");
+    let project = db
+        .create_project(CreateProjectInput {
+            product_id: product_id.clone(),
+            name: "Project".into(),
+            description: None,
+            goal: None,
+            autostart: true,
+            no_design_task: false,
+            design_reasoning_effort_xhigh: false,
+        })
+        .unwrap();
+    let waiting = chore(&db, &product_id, "Waiting");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE projects SET status = 'active' WHERE id = ?1", [&project.id])
+        .unwrap();
+    block_on(&db, &waiting.id, &project.id);
+    let conn = db.connect().unwrap();
+    let resolved = wait_root::resolve(&conn, &waiting.id).unwrap();
+    let root = resolved.roots.first().unwrap();
+    assert_eq!(root.state_label, "active");
+    assert_eq!(root.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+}

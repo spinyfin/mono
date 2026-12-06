@@ -823,7 +823,7 @@ mod tests {
         let card_wait = || -> String {
             let conn = db.connect().unwrap();
             let task = query_task(&conn, &item).unwrap().unwrap();
-            crate::unscheduled_wait::review_wait(&conn, &task)
+            crate::unscheduled_wait::review_wait(&conn, &task, crate::queued_wait::RootWalk::Apply)
                 .unwrap()
                 .label
                 .unwrap()

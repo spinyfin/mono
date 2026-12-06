@@ -28,6 +28,8 @@ use boss_protocol::{
 use super::wait_root::{WaitRoot, resolve_among};
 
 use super::*;
+use boss_engine_storage_values::dispatch_wait::{DISPATCH_WAIT_REASON_HUMAN_REVIEW, dispatch_wait_phrase};
+use boss_protocol::{NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL, NEXT_ACTOR_HUMAN};
 
 /// How long one unknown-block-reason anomaly stays suppressed in logs so
 /// repeated board reads do not spam while persistent gaps still resurface.
@@ -57,22 +59,40 @@ struct BlockerRow {
 impl BlockerRow {
     fn state_label(&self) -> String {
         match self.status.as_str() {
-            "in_review" => pr_state_label(
-                self.merge_queue_state.as_deref(),
-                self.merge_queue_detail.as_deref(),
-                self.pr_mergeable_state.as_deref(),
-                self.ci_required_state.as_deref(),
-                self.review_required_state.as_deref(),
-            ),
-            "blocked" => match self.blocked_reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(reason) => format!("blocked: {}", short_blocked_label(reason)),
-                None => "blocked: reason unknown".to_owned(),
-            },
+            "in_review" => {
+                review_state(
+                    self.merge_queue_state.as_deref(),
+                    self.merge_queue_detail.as_deref(),
+                    self.pr_mergeable_state.as_deref(),
+                    self.ci_required_state.as_deref(),
+                    self.review_required_state.as_deref(),
+                )
+                .0
+            }
+            "blocked" => blocked_state(self.blocked_reason.as_deref()).0,
             "active" => "in progress".to_owned(),
             "todo" => "queued".to_owned(),
             "done" => "done".to_owned(),
             "archived" => "archived".to_owned(),
             other => other.replace('_', " "),
+        }
+    }
+
+    fn next_actor(&self) -> &'static str {
+        match self.status.as_str() {
+            "in_review" => {
+                review_state(
+                    self.merge_queue_state.as_deref(),
+                    self.merge_queue_detail.as_deref(),
+                    self.pr_mergeable_state.as_deref(),
+                    self.ci_required_state.as_deref(),
+                    self.review_required_state.as_deref(),
+                )
+                .1
+            }
+            "blocked" => blocked_state(self.blocked_reason.as_deref()).1,
+            "active" | "todo" if self.kind != "project" => NEXT_ACTOR_BOSS,
+            _ => NEXT_ACTOR_HUMAN,
         }
     }
 
@@ -94,6 +114,7 @@ impl BlockerRow {
             .maybe_pr_url(pr_url)
             .maybe_pr_label(pr_label)
             .state_label(self.state_label())
+            .next_actor(self.next_actor())
             .build()
     }
 
@@ -114,42 +135,67 @@ impl BlockerRow {
             .maybe_pr_url(pr_url)
             .maybe_pr_label(pr_label)
             .state_label(self.state_label())
+            .next_actor(self.next_actor())
             .build()
     }
 }
 
-fn pr_state_label(
+pub(super) fn review_state(
     merge_queue_state: Option<&str>,
     merge_queue_detail: Option<&str>,
     pr_mergeable_state: Option<&str>,
     ci_required_state: Option<&str>,
     review_required_state: Option<&str>,
-) -> String {
+) -> (String, &'static str) {
     if merge_queue_state == Some("queued") {
         if let Some(pos) = merge_queue_detail
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
             .and_then(|val| val.get("position").and_then(|p| p.as_i64()))
         {
-            return format!("in merge queue, position {pos}");
+            return (format!("in merge queue, position {pos}"), NEXT_ACTOR_EXTERNAL);
         }
-        return "in merge queue".to_owned();
+        return ("in merge queue".to_owned(), NEXT_ACTOR_EXTERNAL);
     }
     if merge_queue_state == Some("auto_merge_enabled") {
-        return "merge requested".to_owned();
+        return ("merge requested".to_owned(), NEXT_ACTOR_EXTERNAL);
     }
     if pr_mergeable_state == Some("conflicting") {
-        return "merge conflict".to_owned();
+        return ("merge conflict".to_owned(), NEXT_ACTOR_HUMAN);
     }
     if ci_required_state == Some("fail") {
-        return "CI failed".to_owned();
+        return ("CI failed".to_owned(), NEXT_ACTOR_HUMAN);
     }
-    if ci_required_state == Some("in_progress") {
-        return "CI running".to_owned();
+    if matches!(ci_required_state, Some("in_progress" | "pending")) {
+        return ("CI running".to_owned(), NEXT_ACTOR_EXTERNAL);
     }
     if review_required_state == Some("changes_requested") {
-        return "changes requested".to_owned();
+        return ("changes requested".to_owned(), NEXT_ACTOR_HUMAN);
     }
-    "in review".to_owned()
+    if matches!(review_required_state, Some("required" | "review_required")) {
+        return (
+            dispatch_wait_phrase(DISPATCH_WAIT_REASON_HUMAN_REVIEW),
+            NEXT_ACTOR_HUMAN,
+        );
+    }
+    let mergeable = pr_mergeable_state == Some("mergeable");
+    let ci_ok = ci_required_state == Some("success");
+    if mergeable && ci_ok {
+        return ("ready to merge".to_owned(), NEXT_ACTOR_HUMAN);
+    }
+    ("in review".to_owned(), NEXT_ACTOR_HUMAN)
+}
+
+pub(super) fn blocked_state(reason: Option<&str>) -> (String, &'static str) {
+    let reason = reason.map(str::trim).filter(|s| !s.is_empty());
+    let label = reason
+        .map(short_blocked_label)
+        .unwrap_or_else(|| "blocked: reason unknown".to_owned());
+    let actor = match reason {
+        Some(BLOCKED_REASON_CI_FLAKY_RETRIGGERED) => NEXT_ACTOR_EXTERNAL,
+        Some("ci_failure" | "dependency") => NEXT_ACTOR_BOSS,
+        _ => NEXT_ACTOR_HUMAN,
+    };
+    (label, actor)
 }
 
 /// Build an enriched [`DispatchWaitBlocker`] for a single work item or project

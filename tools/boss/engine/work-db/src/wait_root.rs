@@ -198,6 +198,7 @@ struct NodeRow {
     pr_mergeable_state: Option<String>,
     review_required_state: Option<String>,
     deleted: bool,
+    wait: Option<super::queued_wait::DispatchWait>,
 }
 
 /// A live or pending execution used to classify a hop.
@@ -584,9 +585,25 @@ fn classify_state(node: &NodeRow, live: Option<&LiveExec>) -> (String, &'static 
     if let Some(live) = live {
         return classify_live(live);
     }
+    if node.hop.kind == "project" {
+        return (node.hop.status.replace('_', " "), NEXT_ACTOR_HUMAN);
+    }
+    if let Some(wait) = &node.wait {
+        let reason = wait.reason.as_deref().unwrap_or_default();
+        return (
+            wait.label.clone().unwrap_or_else(|| dispatch_wait_phrase(reason)),
+            actor_for_wait_reason(reason),
+        );
+    }
     match node.hop.status.as_str() {
-        "in_review" => in_review_state(node),
-        "blocked" => blocked_state(node),
+        "in_review" => super::status_reason::review_state(
+            node.merge_queue_state.as_deref(),
+            node.merge_queue_detail.as_deref(),
+            node.pr_mergeable_state.as_deref(),
+            node.ci_required_state.as_deref(),
+            node.review_required_state.as_deref(),
+        ),
+        "blocked" => super::status_reason::blocked_state(node.blocked_reason.as_deref()),
         "active" => (
             dispatch_wait_phrase(DISPATCH_WAIT_REASON_AWAITING_REDISPATCH),
             NEXT_ACTOR_BOSS,
@@ -617,17 +634,9 @@ fn classify_ready_live(live: &LiveExec) -> (String, &'static str) {
         .as_deref()
         .and_then(|raw| raw.parse::<i64>().ok())
         .is_some_and(|epoch| epoch > now);
-    if future
-        && matches!(
-            live.not_before_source.as_deref(),
-            Some(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT | DISPATCH_WAIT_REASON_DRIVER_QUOTA)
-        )
-    {
-        let source = live
-            .not_before_source
-            .as_deref()
-            .unwrap_or(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT);
-        return (dispatch_wait_phrase(source), NEXT_ACTOR_EXTERNAL);
+    if future {
+        let reason = super::queued_wait::not_before_reason(live.not_before_source.as_deref());
+        return (dispatch_wait_phrase(reason), actor_for_wait_reason(reason));
     }
     if let Some(reason) = live.wait_reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return (dispatch_wait_phrase(reason), actor_for_wait_reason(reason));
@@ -650,68 +659,12 @@ fn actor_for_wait_reason(reason: &str) -> &'static str {
         | DISPATCH_WAIT_REASON_RECOVERY_ATTENTION
         | DISPATCH_WAIT_REASON_DELIBERATE_PARK
         | DISPATCH_WAIT_REASON_HUMAN_REVIEW
-        | DISPATCH_WAIT_REASON_AUTOMATION_PAUSED => NEXT_ACTOR_HUMAN,
-        _ => NEXT_ACTOR_BOSS,
-    }
-}
-
-fn in_review_state(node: &NodeRow) -> (String, &'static str) {
-    if node.merge_queue_state.as_deref() == Some("queued") {
-        if let Some(pos) = node
-            .merge_queue_detail
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .and_then(|val| val.get("position").and_then(|p| p.as_i64()))
-        {
-            return (format!("in merge queue, position {pos}"), NEXT_ACTOR_EXTERNAL);
+        | DISPATCH_WAIT_REASON_AUTOMATION_PAUSED
+        | boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DISPATCH_FAILED
+        | boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED => {
+            NEXT_ACTOR_HUMAN
         }
-        return ("in merge queue".to_owned(), NEXT_ACTOR_EXTERNAL);
-    }
-    if node.merge_queue_state.as_deref() == Some("auto_merge_enabled") {
-        return ("merge requested".to_owned(), NEXT_ACTOR_EXTERNAL);
-    }
-    if node.pr_mergeable_state.as_deref() == Some("conflicting") {
-        return ("merge conflict".to_owned(), NEXT_ACTOR_HUMAN);
-    }
-    if node.ci_required_state.as_deref() == Some("fail") {
-        return ("CI failed".to_owned(), NEXT_ACTOR_HUMAN);
-    }
-    if matches!(node.ci_required_state.as_deref(), Some("in_progress" | "pending")) {
-        return ("CI running".to_owned(), NEXT_ACTOR_EXTERNAL);
-    }
-    if node.review_required_state.as_deref() == Some("changes_requested") {
-        return ("changes requested".to_owned(), NEXT_ACTOR_HUMAN);
-    }
-    if matches!(
-        node.review_required_state.as_deref(),
-        Some("required" | "review_required")
-    ) {
-        return (
-            dispatch_wait_phrase(DISPATCH_WAIT_REASON_HUMAN_REVIEW),
-            NEXT_ACTOR_HUMAN,
-        );
-    }
-    let mergeable = node.pr_mergeable_state.as_deref() == Some("mergeable");
-    let ci_ok = node.ci_required_state.as_deref() == Some("success");
-    if mergeable && ci_ok {
-        return ("ready to merge".to_owned(), NEXT_ACTOR_HUMAN);
-    }
-    ("in review".to_owned(), NEXT_ACTOR_HUMAN)
-}
-
-fn blocked_state(node: &NodeRow) -> (String, &'static str) {
-    match node.blocked_reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some("awaiting_operator_answer") => ("awaiting your answer".to_owned(), NEXT_ACTOR_HUMAN),
-        Some("awaiting_gatekeeper") => ("awaiting gatekeeper decision".to_owned(), NEXT_ACTOR_HUMAN),
-        Some("human") => ("needs human action".to_owned(), NEXT_ACTOR_HUMAN),
-        Some("review_feedback") => ("reviewer requested changes".to_owned(), NEXT_ACTOR_HUMAN),
-        Some("merge_conflict") => ("merge conflict".to_owned(), NEXT_ACTOR_HUMAN),
-        Some("worker_failed") => ("worker failed".to_owned(), NEXT_ACTOR_HUMAN),
-        Some("dispatch_failed") => ("dispatch failed".to_owned(), NEXT_ACTOR_HUMAN),
-        Some("deletion_signoff") => ("awaiting deletion sign-off".to_owned(), NEXT_ACTOR_HUMAN),
-        Some("dependency") => ("waiting on dependency".to_owned(), NEXT_ACTOR_HUMAN),
-        Some(reason) => (format!("blocked: {reason}"), NEXT_ACTOR_HUMAN),
-        None => ("blocked: reason unknown".to_owned(), NEXT_ACTOR_HUMAN),
+        _ => NEXT_ACTOR_BOSS,
     }
 }
 
@@ -760,6 +713,7 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
                 blocked_reason: row.get(11)?,
                 autostart: row.get::<_, i64>(12)? != 0,
                 deleted: row.get(13)?,
+                wait: None,
             },
         ))
     })?;
@@ -768,6 +722,46 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
         rows.insert(id, node);
     }
 
+    let tasks = super::query_ensure::query_tasks(conn, ids)?;
+    let idle: Vec<_> = tasks
+        .iter()
+        .filter(|task| matches!(task.status, TaskStatus::Todo | TaskStatus::Active))
+        .collect();
+    let candidates: Vec<_> = idle
+        .iter()
+        .map(|task| super::unscheduled_wait::Candidate {
+            task,
+            latest: None,
+            execution_id: None,
+        })
+        .collect();
+    let (mut waits, _) =
+        super::unscheduled_wait::classify(conn, &candidates, None, super::queued_wait::RootWalk::Skip)?;
+    // A todo row can be paused before a pending execution has been minted.
+    // Use the scheduler's batched pause evaluator, including its exemptions.
+    let queued: Vec<_> = idle
+        .iter()
+        .copied()
+        .filter(|task| task.status == TaskStatus::Todo && task.autostart)
+        .collect();
+    if !queued.is_empty()
+        && let Some(pause) = super::dispatch_admission::PersistedPause::load(conn)?
+    {
+        for id in pause.held_among(conn, &queued)? {
+            let wait = waits.entry(id).or_default();
+            if matches!(
+                wait.reason.as_deref(),
+                None | Some("unclassified" | "awaiting_dispatch")
+            ) {
+                *wait = super::queued_wait::DispatchWait::named(DISPATCH_WAIT_REASON_DISPATCH_PAUSED);
+            }
+        }
+    }
+    for task in idle {
+        if let Some(node) = rows.get_mut(&task.id) {
+            node.wait = waits.remove(&task.id);
+        }
+    }
     let missing: Vec<&str> = ids.iter().copied().filter(|id| !rows.contains_key(*id)).collect();
     if missing.is_empty() {
         return Ok(rows);
@@ -802,6 +796,7 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
                 pr_mergeable_state: None,
                 review_required_state: None,
                 deleted: false,
+                wait: None,
             },
         ))
     })?;
@@ -875,7 +870,8 @@ fn load_outstanding_revisions(conn: &Connection, owners: &[String]) -> Result<Ha
     Ok(by_owner)
 }
 
-/// Work items among `ids` whose latest pending execution is `waiting_dependency`.
+/// Work items among `ids` with a `waiting_dependency` execution. The runtime
+/// overlay still checks the selected execution before applying a walked caption.
 pub(super) fn waiting_dependency_ids(conn: &Connection, ids: &[&str]) -> Result<Vec<String>> {
     if ids.is_empty() {
         return Ok(Vec::new());

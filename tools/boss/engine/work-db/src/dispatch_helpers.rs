@@ -675,7 +675,10 @@ pub(crate) fn compute_task_runtime_with_walk(
         }
     };
     let mut wait = super::queued_wait::for_execution_naming(conn, execution.as_ref(), now, review, walk)?;
-    if let Some(root) = precomputed {
+    if wait.reason.as_deref()
+        == Some(boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_WAITING_DEPENDENCY)
+        && let Some(root) = precomputed
+    {
         wait.apply_root(root);
     }
     let mut display_expires_at = None;

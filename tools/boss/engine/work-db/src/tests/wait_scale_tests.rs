@@ -56,7 +56,8 @@ fn classify_all(conn: &Connection) -> BTreeMap<String, String> {
             }
         })
         .collect();
-    let (classified, _) = unscheduled_wait::classify(conn, &candidates, None).unwrap();
+    let (classified, _) =
+        unscheduled_wait::classify(conn, &candidates, None, crate::queued_wait::RootWalk::Skip).unwrap();
     tasks
         .iter()
         .map(|task| {
@@ -297,7 +298,8 @@ fn classify_cost(conn: &Connection, tasks: &[&Task]) -> unscheduled_wait::Classi
         })
         .collect();
     let counter = StatementCounter::install(conn);
-    let (_, cost) = unscheduled_wait::classify(conn, &candidates, Some(&counter)).unwrap();
+    let (_, cost) =
+        unscheduled_wait::classify(conn, &candidates, Some(&counter), crate::queued_wait::RootWalk::Skip).unwrap();
     cost
 }
 
@@ -411,7 +413,8 @@ fn pause_exemptions_are_read_for_the_whole_set() {
                 }
             })
             .collect();
-        let (classified, _) = unscheduled_wait::classify(&conn, &candidates, None).unwrap();
+        let (classified, _) =
+            unscheduled_wait::classify(&conn, &candidates, None, crate::queued_wait::RootWalk::Skip).unwrap();
         classified
             .into_iter()
             .filter_map(|(id, wait)| wait.reason.map(|reason| (id, reason)))
