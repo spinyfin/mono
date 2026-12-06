@@ -1,15 +1,15 @@
 //! Deadlines for native tool approvals, correlated by parent turn and call.
 //!
 //! A `pending_interaction` of type `tool_approval` is a permission-relay
-//! failure in progress. The native record is the trigger; pane text such as
-//! "requires approval" only corroborates. An adapter report through
-//! `boss-event` (persisted as [`RELAY_FAILURE_FILENAME`]) fails immediately
+//! failure in progress. It is never reported as a worker awaiting input.
+//! The native record is the trigger; pane text such as "requires approval"
+//! only corroborates. An adapter report through `boss-event` (with
+//! [`RELAY_FAILURE_FILENAME`] as a durable fallback) fails immediately
 //! instead of waiting for [`KIRO_UNANSWERED_APPROVAL_DEADLINE_SECS`].
 
 use super::home;
 use super::profile::{KIRO_UNANSWERED_APPROVAL_DEADLINE_SECS, QUALIFIED_KIRO_TOOL_SPECS};
 use anyhow::{Context, ensure};
-#[cfg(test)]
 use boss_engine_utils::atomic_blob::write_blob_atomic_with_mode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-/// Control-dir sidecar written when the PermissionRequest adapter reports that
-/// it could not answer an approval. Presence shortens the unanswered wait.
+/// Control-dir sidecar written as a durable fallback when the PermissionRequest
+/// adapter reports that it could not answer an approval.
 pub(super) const RELAY_FAILURE_FILENAME: &str = "permission-relay-failure.json";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,7 +27,6 @@ pub enum PermissionRelayCause {
     #[default]
     UnansweredDeadline,
     AdapterReported,
-    Unanswerable,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
@@ -43,7 +42,7 @@ pub struct PermissionRelayFailure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_class: Option<String>,
+    pub run_id: Option<String>,
 }
 
 impl PermissionRelayFailure {
@@ -55,11 +54,10 @@ impl PermissionRelayFailure {
             capability,
             cause: PermissionRelayCause::UnansweredDeadline,
             detail: None,
-            prompt_class: None,
+            run_id: None,
         }
     }
 
-    #[cfg(test)]
     pub(super) fn adapter_reported(
         turn: String,
         call: String,
@@ -74,19 +72,7 @@ impl PermissionRelayFailure {
             capability,
             cause: PermissionRelayCause::AdapterReported,
             detail: Some(detail),
-            prompt_class: None,
-        }
-    }
-
-    fn unanswerable(turn: String, call: String, tool: String, capability: String, prompt_class: String) -> Self {
-        Self {
-            turn,
-            call,
-            tool,
-            capability,
-            cause: PermissionRelayCause::Unanswerable,
-            detail: None,
-            prompt_class: Some(prompt_class),
+            run_id: None,
         }
     }
 }
@@ -111,15 +97,6 @@ impl std::fmt::Display for PermissionRelayFailure {
                     .filter(|detail| !detail.is_empty())
                     .map(|detail| format!(": {detail}"))
                     .unwrap_or_default()
-            ),
-            PermissionRelayCause::Unanswerable => write!(
-                f,
-                "Kiro permission relay failed: approval for {} ({}), turn {}, call {} was never answered (unanswerable {} prompt)",
-                self.tool,
-                self.capability,
-                self.turn,
-                self.call,
-                self.prompt_class.as_deref().unwrap_or("protected-path")
             ),
         }
     }
@@ -164,12 +141,7 @@ impl ApprovalWatch {
                     .or_else(|| p["toolName"].as_str().map(str::to_owned))
                     .unwrap_or_else(|| "unknown tool".to_owned());
                 let capability = capability_for(&tool);
-                let failure = match unanswerable_class(p) {
-                    Some(class) => {
-                        PermissionRelayFailure::unanswerable(turn.into(), call.into(), tool, capability, class)
-                    }
-                    None => PermissionRelayFailure::deadline(turn.into(), call.into(), tool, capability),
-                };
+                let failure = PermissionRelayFailure::deadline(turn.into(), call.into(), tool, capability);
                 let deadline_ms = timestamp_ms(raw)? + KIRO_UNANSWERED_APPROVAL_DEADLINE_SECS as i64 * 1000;
                 self.pending
                     .entry(key)
@@ -193,43 +165,22 @@ impl ApprovalWatch {
     }
 
     /// Ingest a PermissionRequest adapter report forwarded through `boss-event`.
-    /// A failure report fails the watch immediately and does not wait for the
-    /// native deadline. Production shortens the wait via [`load_recorded_failure`].
-    #[cfg(test)]
-    pub fn observe_hook(&mut self, payload: &Value) {
+    /// A failure report fails the watch immediately without waiting for the
+    /// native deadline.
+    pub fn observe_hook(&mut self, payload: &Value) -> Option<PermissionRelayFailure> {
         if !adapter_reported_failure(payload) {
-            return;
+            return None;
         }
-        let tool = payload["tool_name"]
-            .as_str()
-            .filter(|name| !name.is_empty())
-            .unwrap_or("unknown tool")
-            .to_owned();
-        let capability = payload["permission"]["capability"]
-            .as_str()
-            .filter(|cap| !cap.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| capability_for(&tool));
-        let turn = payload["turnId"]
-            .as_str()
-            .or_else(|| payload["turn_id"].as_str())
-            .or_else(|| payload["executionId"].as_str())
-            .or_else(|| payload["session_id"].as_str())
-            .unwrap_or("unknown turn")
-            .to_owned();
-        let call = payload["toolCallId"]
-            .as_str()
-            .or_else(|| payload["tool_call_id"].as_str())
-            .unwrap_or("unknown call")
-            .to_owned();
-        let detail = payload["detail"]
-            .as_str()
-            .or_else(|| payload["reason"].as_str())
-            .unwrap_or("permission adapter reported failure")
-            .to_owned();
-        self.failed.get_or_insert(PermissionRelayFailure::adapter_reported(
-            turn, call, tool, capability, detail,
-        ));
+        let failure = failure_from_hook(payload);
+        Some(self.failed.get_or_insert(failure).clone())
+    }
+
+    pub(super) fn failed(&self) -> Option<&PermissionRelayFailure> {
+        self.failed.as_ref()
+    }
+
+    pub(super) fn record_failure(&mut self, failure: PermissionRelayFailure) {
+        self.failed.get_or_insert(failure);
     }
 
     pub fn check(&self, now_ms: i64) -> anyhow::Result<()> {
@@ -245,17 +196,71 @@ impl ApprovalWatch {
     }
 }
 
-pub(super) fn load_recorded_failure(control: &Path) -> anyhow::Result<Option<PermissionRelayFailure>> {
+pub(super) fn failure_from_hook(payload: &Value) -> PermissionRelayFailure {
+    let tool = payload["tool_name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("unknown tool")
+        .to_owned();
+    let capability = payload["permission"]["capability"]
+        .as_str()
+        .filter(|cap| !cap.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| capability_for(&tool));
+    let turn = payload["turnId"]
+        .as_str()
+        .or_else(|| payload["turn_id"].as_str())
+        .or_else(|| payload["executionId"].as_str())
+        .or_else(|| payload["session_id"].as_str())
+        .unwrap_or("unknown turn")
+        .to_owned();
+    let call = payload["toolCallId"]
+        .as_str()
+        .or_else(|| payload["tool_call_id"].as_str())
+        .unwrap_or("unknown call")
+        .to_owned();
+    let detail = payload["detail"]
+        .as_str()
+        .or_else(|| payload["reason"].as_str())
+        .unwrap_or("permission adapter reported failure")
+        .to_owned();
+    let mut failure = PermissionRelayFailure::adapter_reported(turn, call, tool, capability, detail);
+    failure.run_id = payload["run_id"]
+        .as_str()
+        .or_else(|| payload["_boss_run_id"].as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    failure
+}
+
+pub(super) fn load_recorded_failure(
+    control: &Path,
+    expected_run_id: &str,
+) -> anyhow::Result<Option<PermissionRelayFailure>> {
     home::check_private_entry(control)?;
     let path = control.join(RELAY_FAILURE_FILENAME);
     home::check_private_entry(&path)?;
     if !path.exists() {
         return Ok(None);
     }
-    Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
+    let parsed = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<PermissionRelayFailure>(&bytes).ok());
+    let Some(failure) = parsed else {
+        return Ok(Some(PermissionRelayFailure::adapter_reported(
+            "unknown turn".into(),
+            "unknown call".into(),
+            "unknown tool".into(),
+            "unknown capability".into(),
+            format!("unreadable {RELAY_FAILURE_FILENAME}"),
+        )));
+    };
+    if failure.run_id.as_deref().is_some_and(|id| id != expected_run_id) {
+        return Ok(None);
+    }
+    Ok(Some(failure))
 }
 
-#[cfg(test)]
 pub(super) fn record_adapter_failure(control: &Path, failure: &PermissionRelayFailure) -> anyhow::Result<()> {
     home::check_private_entry(control)?;
     write_blob_atomic_with_mode(
@@ -273,8 +278,7 @@ pub(super) fn pane_text_corroborates_approval_prompt(text: &str) -> bool {
     lower.contains("requires approval") && lower.contains("allow once")
 }
 
-#[cfg(test)]
-fn adapter_reported_failure(payload: &Value) -> bool {
+pub(super) fn adapter_reported_failure(payload: &Value) -> bool {
     payload["hook_event_name"] == "PermissionRelayFailure" || payload["permission_relay_failed"] == true
 }
 
@@ -284,29 +288,6 @@ fn capability_for(tool: &str) -> String {
         .find(|(name, _, _)| *name == tool)
         .map(|(_, cap, _)| (*cap).to_owned())
         .unwrap_or_else(|| "unknown capability".to_owned())
-}
-
-fn unanswerable_class(payload: &Value) -> Option<String> {
-    const KEYS: [&str; 5] = ["promptClass", "interactionSubtype", "promptType", "reason", "cause"];
-    for key in KEYS {
-        let Some(raw) = payload[key].as_str() else {
-            continue;
-        };
-        let lower = raw.to_ascii_lowercase();
-        if lower.contains("protected") {
-            return Some("protected-path".into());
-        }
-        if lower.contains("organization") {
-            return Some("organization".into());
-        }
-        if lower.contains("administration") || lower.contains("admin") {
-            return Some("administration".into());
-        }
-        if lower.contains("changed") && lower.contains("input") {
-            return Some("changed-input".into());
-        }
-    }
-    None
 }
 
 fn timestamp_ms(raw: &Value) -> anyhow::Result<i64> {

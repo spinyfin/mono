@@ -93,7 +93,7 @@ impl BoundaryControl for KiroControl {
 
     fn check_health(&self) -> anyhow::Result<()> {
         let control = home::control_dir_for_run(&self.0)?;
-        if let Some(failure) = approval_watch::load_recorded_failure(&control)? {
+        if let Some(failure) = approval_watch::load_recorded_failure(&control, &self.0)? {
             return Err(failure.into());
         }
         let turns = native_records::read(&self.0, |records, _| {

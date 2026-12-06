@@ -458,12 +458,6 @@ impl AgentDriver for KiroDriver {
         ]
     }
 
-    fn approval_prompt_reported(&self, _event: &WorkerEvent) -> bool {
-        // A Kiro `pending_interaction` of type `tool_approval` is a permission-relay
-        // failure in progress. It is never a worker awaiting input.
-        false
-    }
-
     fn settings_log_check(&self) -> Option<SettingsLogCheckSpec> {
         Some(SettingsLogCheckSpec {
             verify: integrity::verify_runtime_state,
@@ -702,6 +696,18 @@ impl AgentDriver for KiroDriver {
 }
 
 fn normalize_kiro_progress_event(raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
+    if approval_watch::adapter_reported_failure(raw) {
+        let failure = approval_watch::failure_from_hook(raw);
+        let session_id = raw["session_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .unwrap_or("unknown")
+            .to_owned();
+        return Ok(WorkerEvent::Notification {
+            session_id,
+            message: failure.to_string(),
+        });
+    }
     let Some(obj) = raw.as_object() else {
         return boss_protocol::normalize_hook_event(raw);
     };

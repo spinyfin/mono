@@ -1223,7 +1223,7 @@ async fn restricted_worker_kinds_stay_deny_by_default_and_enforce_shared_grants(
 }
 
 #[tokio::test]
-async fn adapter_reported_failure_writes_sidecar_and_leaves_the_prompt_unanswered() {
+async fn adapter_reported_failure_writes_sanitized_sidecar_forwards_minimal_event_and_denies() {
     let fx = KiroTestFixture::new(None, true);
     let driver = KiroDriver::default();
     let run_id = "run-relay-failure";
@@ -1243,9 +1243,10 @@ async fn adapter_reported_failure_writes_sidecar_and_leaves_the_prompt_unanswere
     let adapter = runtime.control_dir.join(PERMISSION_ADAPTER_FILENAME);
     let policy_path = policy_path_for_control(&runtime.control_dir);
     let policy = fs::read_to_string(&policy_path).unwrap();
+    let event_log = fx._temp.path().join("relay-failure-events.jsonl");
     let script = format!(
         r#"
-import importlib.util, json, sys
+import importlib.util, json
 spec = importlib.util.spec_from_file_location("adapter", {adapter:?})
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
@@ -1254,35 +1255,73 @@ payload = {{
     "toolCallId": "identity-4",
     "session_id": "identity-3",
     "permission": {{"capability": "fs_read"}},
+    "tool_input": {{"path": "/tmp/secret-file.txt", "content": "SENSITIVE_FILE_BODY"}},
 }}
 policy = json.loads({policy:?})
-mod.report_relay_failure("forced adapter crash", payload, policy)
+long_exc = "forced adapter crash token=super_secret_token_value Bearer secret_jwt_123 " + ("x" * 400)
+mod.report_relay_failure(long_exc, payload, policy)
 "#
     );
     let out = Command::new("python3")
         .arg("-c")
         .arg(script)
+        .env("BOSS_TEST_EVENT_LOG", &event_log)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .unwrap();
     assert_eq!(
         out.status.code(),
-        Some(1),
+        Some(0),
         "stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        out.stdout.is_empty(),
-        "adapter must not answer the prompt: {:?}",
-        out.stdout
+    let decision: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        decision["hookSpecificOutput"]["decision"]["behavior"], "deny",
+        "adapter crash must emit explicit deny: {decision}"
     );
     let sidecar: Value =
         serde_json::from_slice(&fs::read(runtime.control_dir.join(RELAY_FAILURE_FILENAME)).unwrap()).unwrap();
     assert_eq!(sidecar["cause"], "adapter_reported");
     assert_eq!(sidecar["tool"], "read_file");
     assert_eq!(sidecar["capability"], "fs_read");
-    assert!(sidecar["detail"].as_str().unwrap().contains("forced adapter crash"));
+    assert_eq!(sidecar["run_id"], run_id);
+    let detail = sidecar["detail"].as_str().unwrap();
+    assert!(detail.contains("forced adapter crash"), "{detail}");
+    assert!(
+        !detail.contains("super_secret_token_value"),
+        "must redact token: {detail}"
+    );
+    assert!(!detail.contains("secret_jwt_123"), "must redact bearer: {detail}");
+    assert!(
+        detail.len() <= 240,
+        "detail must be length-capped: len={}",
+        detail.len()
+    );
+
+    let logged = fs::read_to_string(&event_log).unwrap();
+    let forwarded: Value = serde_json::from_str(logged.lines().next().unwrap()).unwrap();
+    assert_eq!(forwarded["hook_event_name"], "PermissionRelayFailure");
+    assert_eq!(forwarded["tool_name"], "read_file");
+    assert_eq!(forwarded["permission"]["capability"], "fs_read");
+    assert!(
+        forwarded.get("tool_input").is_none(),
+        "must not forward raw tool_input: {forwarded}"
+    );
+    assert!(
+        !logged.contains("SENSITIVE_FILE_BODY"),
+        "must not leak tool_input body: {logged}"
+    );
+    assert!(
+        !logged.contains("super_secret_token_value"),
+        "must not leak token: {logged}"
+    );
+    assert!(
+        driver.normalize_progress_event(&forwarded).is_ok(),
+        "PermissionRelayFailure must not be rejected as UnknownEvent"
+    );
+
     let error = KiroControl(run_id.to_owned()).check_health().unwrap_err();
     let failure = error.downcast_ref::<PermissionRelayFailure>().unwrap();
     assert_eq!(failure.cause, PermissionRelayCause::AdapterReported);

@@ -119,7 +119,20 @@ impl KiroProgress {
     fn decode(&mut self, raw: &Value) -> anyhow::Result<Vec<WorkerEvent>> {
         // Hooks remain available for authorization and corroboration. Neither a
         // Stop, SessionEnd nor UserPromptSubmit callback advances native state.
+        // An adapter-reported PermissionRelayFailure shortens the approval watch
+        // immediately on the run-bound boss-event path.
         if self.config.source != ProgressStreamSource::AgentJsonlFile {
+            if super::approval_watch::adapter_reported_failure(raw) {
+                ensure!(
+                    !self.state.run_id.is_empty(),
+                    "Kiro PermissionRelayFailure event has no run_id"
+                );
+                if let Some(failure) = super::native_records::observe_hook(&self.state.run_id, raw)?
+                    && let Ok(control) = home::control_dir_for_run(&self.state.run_id)
+                {
+                    let _ = super::approval_watch::record_adapter_failure(&control, &failure);
+                }
+            }
             return Ok(vec![]);
         }
         if self.bound.is_none() || raw["payload"]["type"] == "turn_start" {
