@@ -678,13 +678,14 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(optimisticStatus.secondaryLinkTitle, "Open merge queue")
         XCTAssertEqual(optimisticStatus.secondaryLink?.absoluteString, "https://github.com/spinyfin/mono/queue/main")
 
-        // 3. Trunk-queued PR before any Trunk check run has appeared (engine emits fallback URL).
+        // 3. Trunk-queued PR before any Trunk check run has appeared: the
+        //    engine omits `queue_url` rather than linking to app.trunk.io.
         var trunkNoCheckRun = task()
         trunkNoCheckRun.mergeQueueState = "queued"
-        trunkNoCheckRun.mergeQueueDetail = #"{"source":"trunk","state":"pending","queue_url":"https://app.trunk.io"}"#
-        let trunkFallbackStatus = status(trunkNoCheckRun, .merge)
-        XCTAssertEqual(trunkFallbackStatus.secondaryLinkTitle, "Open merge queue")
-        XCTAssertEqual(trunkFallbackStatus.secondaryLink?.absoluteString, "https://app.trunk.io")
+        trunkNoCheckRun.mergeQueueDetail = #"{"source":"trunk","state":"pending"}"#
+        let trunkNoUrlStatus = status(trunkNoCheckRun, .merge)
+        XCTAssertNil(trunkNoUrlStatus.secondaryLink)
+        XCTAssertNil(trunkNoUrlStatus.secondaryLinkTitle)
     }
 
     func testFormatPopoverTimestampUsesLocalTimeAndRelative() {

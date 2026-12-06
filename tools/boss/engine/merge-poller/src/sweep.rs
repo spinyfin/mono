@@ -2095,9 +2095,23 @@ pub async fn update_pr_poll_state(
     } else {
         None
     };
-    if let Some(url) = github_queue_url.as_deref() {
-        let _ = work_db.record_github_queue_url(&candidate.product_id, &candidate.work_item_id, url);
-    }
+    // CI-fail demotion of an auto-merge-armed PR yields `(None, None)` on
+    // purpose. Do not write a pending GitHub blob there: it has no
+    // `section_order` and can survive `reassert_github_merge_queue_if_cleared`.
+    let ci_fail_demoted = ci_state == "fail" && raw_merge_queue_state == Some("auto_merge_enabled");
+    let active_github_intent = match work_db.get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+    {
+        Ok(intent) => intent,
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                ?err,
+                "merge poller: failed to inspect GitHub merge intent; treating empty probe as unprotected",
+            );
+            None
+        }
+    };
     // While a GitHub merge request is waiting locally for checks (an active
     // `merge_intent` with neither `in_merge_queue` nor `auto_merge_enabled`
     // true yet), keep `merge_queue_state = None` so the card stays out of the
@@ -2105,18 +2119,14 @@ pub async fn update_pr_poll_state(
     // `merge_queue_detail` so the popover renders "Open merge queue".
     if !preserve_trunk_merge_queue_state
         && merge_queue_detail.is_none()
+        && !ci_fail_demoted
+        && active_github_intent.is_none()
         && matches!(
             work_db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url),
             Ok(Some(_))
         )
     {
-        let pending_url = github_queue_url.clone().or_else(|| {
-            work_db
-                .get_github_queue_url(&candidate.product_id, &candidate.work_item_id)
-                .ok()
-                .flatten()
-        });
-        if let Some(url) = pending_url.as_deref() {
+        if let Some(url) = github_queue_url.as_deref() {
             merge_queue_detail = Some(boss_engine_storage_values::merge_queue_section::pending_github_detail(
                 url,
             ));
@@ -2139,8 +2149,8 @@ pub async fn update_pr_poll_state(
     // intent's projection) must stay queued through a transient required-
     // check failure, matching `renumber_merge_queue`'s membership invariant.
     let preserve_github_merge_queue_state = raw_merge_queue_state.is_none()
-        && match work_db.get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url) {
-            Ok(Some(intent)) => match probe.head_ref_oid.as_deref() {
+        && match active_github_intent.as_ref() {
+            Some(intent) => match probe.head_ref_oid.as_deref() {
                 None => true,
                 Some(sha) if sha == intent.head_sha => true,
                 Some(sha) => {
@@ -2174,30 +2184,15 @@ pub async fn update_pr_poll_state(
                     }
                 }
             },
-            Ok(None) => false,
-            Err(err) => {
-                tracing::warn!(
-                    work_item_id = %candidate.work_item_id,
-                    pr_url = %candidate.pr_url,
-                    ?err,
-                    "merge poller: failed to inspect GitHub merge intent; treating empty probe as unprotected",
-                );
-                false
-            }
+            None => false,
         };
     if preserve_github_merge_queue_state {
         // A prior poll may already have written NULL (the old CI-fail gate).
         // Re-assert `'queued'` so recovery does not depend on GitHub's
         // projection having materialized; preserve then keeps the restored
         // row (or the original queued detail) untouched.
-        let fallback_url = github_queue_url.clone().or_else(|| {
-            work_db
-                .get_github_queue_url(&candidate.product_id, &candidate.work_item_id)
-                .ok()
-                .flatten()
-        });
         let detail = boss_engine_storage_values::merge_queue_section::queued_no_position_detail_with_url(
-            fallback_url.as_deref(),
+            github_queue_url.as_deref(),
         );
         match work_db.reassert_github_merge_queue_if_cleared(&candidate.work_item_id, &detail) {
             Ok(true) => {
@@ -2281,10 +2276,13 @@ pub async fn update_pr_poll_state(
     }
 
     if preserve_trunk_merge_queue_state {
+        let repo = boss_github::pr_url::repo_from_pr_url(&candidate.pr_url);
         if let Some(details_url) = probe.trunk_queue_details_url.as_deref()
             && let Some(queue_url) = crate::merge_queue::trunk_merge_queue_url_from_details_url(details_url)
         {
-            let _ = work_db.record_trunk_queue_url(&candidate.product_id, probe.base_ref_name.as_deref(), &queue_url);
+            if let (Some(repo), Some(branch)) = (repo, probe.base_ref_name.as_deref()) {
+                let _ = work_db.record_trunk_queue_url(repo, branch, &queue_url);
+            }
             attach_trunk_queue_url(
                 work_db,
                 publisher,
@@ -2294,13 +2292,12 @@ pub async fn update_pr_poll_state(
                 &queue_url,
             )
             .await;
-        } else {
-            let resolved_url = crate::trunk_merge::resolve_trunk_queue_url(
-                work_db,
-                &candidate.product_id,
-                &candidate.work_item_id,
-                probe.base_ref_name.as_deref(),
-            );
+        } else if let Some(resolved_url) = crate::trunk_merge::resolve_trunk_queue_url(
+            work_db,
+            &candidate.work_item_id,
+            repo,
+            probe.base_ref_name.as_deref(),
+        ) {
             attach_trunk_queue_url(
                 work_db,
                 publisher,
@@ -2310,6 +2307,14 @@ pub async fn update_pr_poll_state(
                 &resolved_url,
             )
             .await;
+        }
+        let no_trunk_intent = matches!(work_db.get_active_trunk_merge_intent(&candidate.work_item_id), Ok(None));
+        let no_local_intent = matches!(
+            work_db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url),
+            Ok(None)
+        );
+        if no_trunk_intent && no_local_intent {
+            let _ = work_db.clear_minimal_trunk_pending_merge_queue_detail(&candidate.work_item_id);
         }
     }
 

@@ -1086,26 +1086,33 @@ async fn write_live_entry(
         .and_then(|json| parse_stored_trunk_queue_detail(Some(json)));
     let previous_section_order = previous_detail.as_ref().and_then(|detail| detail.section_order);
     let previous_queue_url = previous_detail.as_ref().and_then(|detail| detail.queue_url.as_deref());
-    let cached_queue_url = if previous_queue_url.is_some_and(crate::trunk_merge::is_specific_trunk_queue_url) {
-        None
-    } else {
-        ctx.work_db
-            .get_trunk_queue_url(&member.product_id, Some(&member.intent.target_branch))
-            .ok()
-            .flatten()
-    };
-    let resolved_queue_url = previous_queue_url
+    let previous_identity_matches = previous_detail.as_ref().is_some_and(|detail| {
+        detail
+            .repo
+            .as_deref()
+            .is_none_or(|repo| repo.eq_ignore_ascii_case(&member.intent.repo))
+            && detail
+                .target_branch
+                .as_deref()
+                .is_none_or(|branch| branch == member.intent.target_branch)
+    });
+    let cached_queue_url = ctx
+        .work_db
+        .get_trunk_queue_url(&member.intent.repo, &member.intent.target_branch)
+        .ok()
+        .flatten()
+        .filter(|url| crate::trunk_merge::is_specific_trunk_queue_url(url));
+    let previous_specific = previous_queue_url
         .filter(|url| crate::trunk_merge::is_specific_trunk_queue_url(url))
-        .or(cached_queue_url.as_deref())
-        .or(previous_queue_url)
-        .unwrap_or(crate::trunk_merge::TRUNK_APP_FALLBACK_QUEUE_URL);
+        .filter(|_| previous_identity_matches);
+    let resolved_queue_url = cached_queue_url.as_deref().or(previous_specific);
     let detail = live_entry_detail_json(
         member,
         &state,
         position,
         queue_state,
         previous_section_order,
-        Some(resolved_queue_url),
+        resolved_queue_url,
     );
     match ctx.work_db.set_task_merge_queue_state(
         &member.intent.work_item_id,
@@ -1371,7 +1378,7 @@ async fn resolve_missing_entry(
 /// sentinel (so the live-tracking arm in [`TrunkQueueProbe::probe_queue`]
 /// picks the entry back up once the next `getQueue` reports it), and
 /// optimistically moves the card back into the Merging lane ahead of that
-/// probe, via the same [`crate::trunk_merge::optimistic_pending_detail_json`]
+/// probe, via the same [`crate::trunk_merge::optimistic_pending_detail_json_for_task`]
 /// shape `app::review::handle_merge_when_ready`'s initial-submit optimistic
 /// write uses. On failure, the sentinel is left in place so the next
 /// due cycle retries; Trunk's documented lack of rate limits is what makes
@@ -1403,8 +1410,8 @@ async fn resubmit_intent(
             }
             let detail = crate::trunk_merge::optimistic_pending_detail_json_for_task(
                 ctx.work_db,
-                &member.product_id,
                 &member.intent.work_item_id,
+                Some(&member.intent.repo),
                 Some(&member.intent.target_branch),
             );
             match ctx.work_db.set_task_merge_queue_state(

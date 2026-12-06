@@ -7,39 +7,20 @@
 /// real numbered position but above the merge-when-ready bucket.
 pub const QUEUED_NO_POSITION_SECTION_ORDER: i64 = 500_000;
 
-/// Escape a string as a JSON string literal (including surrounding quotes).
-fn json_string_literal(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// The `merge_queue_detail` JSON for a freshly recorded GitHub merge request
 /// whose queue position GitHub has not reported yet, optionally carrying the
 /// derived GitHub merge-queue URL (`https://github.com/<owner>/<repo>/queue/<base>`).
 pub fn queued_no_position_detail_with_url(queue_url: Option<&str>) -> String {
-    let url_json = match queue_url.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(url) => json_string_literal(url),
-        None => "null".to_owned(),
-    };
-    format!(
-        "{{\"source\":\"github\",\"position\":null,\"state\":null,\"enqueued_at\":null,\"section_order\":{QUEUED_NO_POSITION_SECTION_ORDER},\"queue_url\":{url_json}}}"
-    )
+    let queue_url = queue_url.map(str::trim).filter(|s| !s.is_empty());
+    serde_json::json!({
+        "source": "github",
+        "position": null,
+        "state": null,
+        "enqueued_at": null,
+        "section_order": QUEUED_NO_POSITION_SECTION_ORDER,
+        "queue_url": queue_url,
+    })
+    .to_string()
 }
 
 /// The `merge_queue_detail` JSON for a freshly recorded merge request whose
@@ -54,8 +35,22 @@ pub fn queued_no_position_detail() -> String {
 /// `queue_url` so the card stays out of the Merging lane while the popover can
 /// still render the `"Open merge queue"` link.
 pub fn pending_github_detail(queue_url: &str) -> String {
-    let url_json = json_string_literal(queue_url.trim());
-    format!("{{\"source\":\"github\",\"queue_url\":{url_json}}}")
+    serde_json::json!({
+        "source": "github",
+        "queue_url": queue_url.trim(),
+    })
+    .to_string()
+}
+
+/// Whether `raw` is a GitHub `merge_queue_detail` blob that has no
+/// `section_order` (the locally-pending shape). Used when restoring a
+/// `'queued'` lane so a pending blob is not kept via `COALESCE`.
+pub fn github_detail_lacks_section_order(raw: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    parsed.get("source").and_then(|v| v.as_str()) == Some("github")
+        && parsed.get("section_order").and_then(|v| v.as_i64()).is_none()
 }
 
 #[cfg(test)]
@@ -95,5 +90,27 @@ mod tests {
         );
         assert!(parsed.get("position").is_none());
         assert!(parsed.get("section_order").is_none());
+    }
+
+    #[test]
+    fn pending_github_detail_escapes_quotes_in_the_url() {
+        let detail = pending_github_detail(r#"https://github.com/acme/"quoted"/queue/main"#);
+        let parsed: serde_json::Value = serde_json::from_str(&detail).expect("valid JSON");
+        assert_eq!(
+            parsed["queue_url"],
+            serde_json::json!(r#"https://github.com/acme/"quoted"/queue/main"#)
+        );
+    }
+
+    #[test]
+    fn github_detail_lacks_section_order_detects_pending_shape() {
+        assert!(github_detail_lacks_section_order(
+            r#"{"source":"github","queue_url":"https://github.com/acme/widgets/queue/main"}"#
+        ));
+        assert!(!github_detail_lacks_section_order(&queued_no_position_detail()));
+        assert!(!github_detail_lacks_section_order(
+            r#"{"source":"trunk","queue_url":"https://app.trunk.io/x/merge-queue/y"}"#
+        ));
+        assert!(!github_detail_lacks_section_order("not-json"));
     }
 }

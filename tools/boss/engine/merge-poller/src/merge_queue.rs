@@ -848,6 +848,9 @@ pub(crate) async fn attach_trunk_queue_url(
     pr_url: &str,
     queue_url: &str,
 ) {
+    if !crate::trunk_merge::is_specific_trunk_queue_url(queue_url) {
+        return;
+    }
     match work_db.get_task_merge_queue_detail(work_item_id) {
         Ok(Some(raw)) => {
             let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else {
@@ -860,7 +863,8 @@ pub(crate) async fn attach_trunk_queue_url(
             if existing == Some(queue_url) {
                 return;
             }
-            // Never downgrade a specific `/merge-queue/<uuid>` URL to the generic fallback.
+            // Never replace a specific `/merge-queue/<uuid>` URL with a
+            // different non-specific value (callers already skip those).
             if existing.is_some_and(crate::trunk_merge::is_specific_trunk_queue_url)
                 && !crate::trunk_merge::is_specific_trunk_queue_url(queue_url)
             {

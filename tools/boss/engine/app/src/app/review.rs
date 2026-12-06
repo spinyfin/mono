@@ -575,8 +575,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             // otherwise.
             let queue_url = after_rebase
                 .as_ref()
-                .and_then(|after| boss_engine_merge_poller::github_merge_queue_url(&pr_url, Some(&after.base_branch)))
-                .or_else(|| work_db.get_github_queue_url(&product_id, &work_item_id).ok().flatten());
+                .and_then(|after| boss_engine_merge_poller::github_merge_queue_url(&pr_url, Some(&after.base_branch)));
             let detail = boss_engine_storage_values::merge_queue_section::queued_no_position_detail_with_url(
                 queue_url.as_deref(),
             );
@@ -685,6 +684,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 (&sink, &request_id),
                 (head_sha, &confirmation),
                 reply_already_sent,
+                after_rebase.as_ref().map(|after| after.base_branch.as_str()),
             )
             .await;
         }
@@ -1102,6 +1102,7 @@ pub(super) async fn handle_trunk_queue_merge(
         "merge_when_ready: submitting PR to Trunk merge queue",
     );
     boss_task_scope::spawn(async move {
+        let repo_slug = format!("{}/{}", coords.owner, coords.repo);
         let request = boss_trunk_client::SubmitPullRequestRequest::builder()
             .repo(boss_trunk_client::TrunkRepoRef::new(
                 boss_engine_merge_poller::trunk_merge::TRUNK_REPO_HOST,
@@ -1130,8 +1131,8 @@ pub(super) async fn handle_trunk_queue_merge(
                 // write.
                 let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json_for_task(
                     &work_db,
-                    &product_id,
                     &work_item_id,
+                    Some(&repo_slug),
                     Some(&target_branch),
                 );
                 let recorded = work_db.set_task_merge_queue_state(&work_item_id, Some("queued"), Some(&detail));

@@ -473,8 +473,8 @@ async fn settle(
             );
             let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json_for_task(
                 db,
-                &candidate.product_id,
                 &candidate.work_item_id,
+                Some(&trunk.repo),
                 Some(&trunk.target_branch),
             );
             if let Err(err) = db.set_task_merge_queue_state(&candidate.work_item_id, Some("queued"), Some(&detail)) {
@@ -592,8 +592,8 @@ async fn settle(
                     )?;
                     let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json_for_task(
                         db,
-                        &candidate.product_id,
                         &candidate.work_item_id,
+                        Some(&trunk.repo),
                         Some(&trunk.target_branch),
                     );
                     db.set_task_merge_queue_state(&candidate.work_item_id, Some("queued"), Some(&detail))?;

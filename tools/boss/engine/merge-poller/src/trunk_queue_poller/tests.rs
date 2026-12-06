@@ -2689,9 +2689,9 @@ async fn trunk_poller_populates_queue_url_without_check_run_and_renumber_preserv
         task.id
     };
 
-    // Pre-seed cached Trunk queue URL for (product, main) as if an earlier PR observed the check run.
+    // Pre-seed cached Trunk queue URL for (repo, main) as if an earlier PR observed the check run.
     let cached_url = "https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e";
-    db.record_trunk_queue_url(&product_id, Some("main"), cached_url)
+    db.record_trunk_queue_url("brianduff/flunge", "main", cached_url)
         .unwrap();
 
     // Neither task has a merge_queue_detail yet; the Trunk poller runs without any check run on these PRs.

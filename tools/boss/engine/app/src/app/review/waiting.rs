@@ -9,17 +9,17 @@ pub(super) async fn accept(
     reply: (&Arc<SessionSink>, &str),
     (head_sha, confirmation): (&str, &str),
     reply_already_sent: bool,
+    base_branch: Option<&str>,
 ) {
     let (product_id, work_item_id, pr_url) = identity;
     let (sink, request_id) = reply;
     match work_db.record_confirmed_waiting_merge_intent(work_item_id, pr_url, head_sha, confirmation) {
         Ok(_) => {
-            // If we already know the GitHub merge-queue URL for this PR from a
-            // prior poll, attach a minimal pending detail immediately so the
-            // popover can show "Open merge queue" before `PrReconcileRequested`
-            // finishes its fresh probe.
+            // Derive the GitHub merge-queue URL from this PR's repo and base
+            // branch so the popover can show "Open merge queue" before
+            // `PrReconcileRequested` finishes its fresh probe.
             if matches!(work_db.get_task_merge_queue_detail(work_item_id), Ok(None))
-                && let Ok(Some(queue_url)) = work_db.get_github_queue_url(product_id, work_item_id)
+                && let Some(queue_url) = boss_engine_merge_poller::github_merge_queue_url(pr_url, base_branch)
             {
                 let detail = boss_engine_storage_values::merge_queue_section::pending_github_detail(&queue_url);
                 let _ = work_db.update_task_pending_merge_queue_detail(work_item_id, &detail);
