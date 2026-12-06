@@ -1541,3 +1541,39 @@ impl WorkDb {
             .map_err(Into::into)
     }
 }
+
+#[cfg(test)]
+mod scoped_notes_tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_clears_legacy_shared_notes_once_without_erasing_new_session_notes() {
+        let (_dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        db.set_metadata(BG_COORDINATOR_NOTES_KEY, "Mixed legacy observations")
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "DELETE FROM schema_migrations WHERE id = '20261206_1919_gatekeeper_scoped_notes'",
+                [],
+            )
+            .unwrap();
+        drop(db);
+        let db = WorkDb::open(path.clone()).unwrap();
+        assert_eq!(db.gatekeeper_notes().unwrap(), "");
+        db.set_metadata(BG_COORDINATOR_NOTES_KEY, "New cross-cutting state")
+            .unwrap();
+        drop(db);
+        let db = WorkDb::open(path).unwrap();
+        assert_eq!(db.gatekeeper_notes().unwrap(), "New cross-cutting state");
+        assert_eq!(db.gatekeeper_digest(None, 10).unwrap().notes, "New cross-cutting state");
+        assert!(db.gatekeeper_digest(Some("product"), 10).unwrap().notes.is_empty());
+        assert!(
+            db.gatekeeper_digest_filtered(None, Some("item"), 10)
+                .unwrap()
+                .notes
+                .is_empty()
+        );
+    }
+}
