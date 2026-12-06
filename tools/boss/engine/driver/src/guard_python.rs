@@ -891,9 +891,10 @@ def _shell_nested_bodies_base(group):
     if base in UNINSPECTABLE_CONTROL_WORDS:
         return [], "unsupported shell control or dynamic execution"
     if base in SHELL_PROGRAMS:
-        for index, arg in enumerate(rest[1:], 1):
-            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", arg) and index + 1 < len(rest):
-                return [rest[index + 1]], None
+        for index in range(1, len(rest)):
+            body, _width = _command_option_body(rest, index)
+            if body is not None:
+                return [body], None
         return [], "shell stdin or script execution cannot be inspected"
     if base == "find":
         bodies = []
@@ -2197,6 +2198,11 @@ assert not group_is_scratch_safe(['script', '-q', '-c', 'sh m.sh', 'out'])
 assert not group_is_scratch_safe(['su', '-c', 'sh m.sh'])
 assert shell_nested_bodies(['flock', '-c', 'sh m.sh', 'lk'])[0] == ['sh m.sh']
 assert shell_nested_bodies(['script', '-q', '--command=sh m.sh', 'out'])[0] == ['sh m.sh']
+assert shell_nested_bodies(['bash', '-c', 'gh run watch'])[0] == ['gh run watch']
+assert shell_nested_bodies(['dash', '-c', 'gh run watch'])[0] == ['gh run watch']
+assert shell_nested_bodies(['ksh', '-c', 'echo hi'])[0] == ['echo hi']
+assert shell_nested_bodies(['bash', '-cgh pr checks --watch'])[0] == ['gh pr checks --watch']
+assert shell_nested_bodies(['bash', '--command', 'gh run watch'])[0] == ['gh run watch']
 assert group_is_scratch_safe(['sed', '-n', '-e', 'p', '/etc/hosts'])
 assert not group_is_scratch_safe(['sed', '-n', 'p', '-e', '1e m.sh', '/etc/hosts'])
 assert not group_is_scratch_safe(['sed', '-n', '--e=1e sh m.sh', 'f'])

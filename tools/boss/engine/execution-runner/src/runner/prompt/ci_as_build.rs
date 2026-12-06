@@ -9,6 +9,8 @@
 
 use std::path::Path;
 
+use crate::work::{TreatmentApplication, TreatmentApplications};
+
 /// The one command a treated worker waits on CI with. This is the wait
 /// method the CI-remediation brief already teaches, so the experiment does
 /// not depend on any other command that a separate experiment may block.
@@ -20,6 +22,16 @@ pub(super) const CI_WAIT_COMMAND: &str = "gh pr checks <pr-number> --watch";
 /// from here, so it keeps today's gate.
 pub(super) fn eligible(workspace_path: &Path, bazel_workspace: Option<bool>, remote_workspace: bool) -> bool {
     bazel_workspace == Some(true) && !remote_workspace && workspace_path.join(".buildkite").is_dir()
+}
+
+/// Whether prompt composition applied the `ci_as_build` treatment to this run.
+/// Reading the recorded decision instead of re-probing the workspace at pane
+/// spawn keeps the prompt's "wait on CI" section and the CI-watch guard
+/// exemption on the same fact.
+pub(crate) fn applied(applications: &TreatmentApplications) -> bool {
+    applications
+        .get(crate::feature_flags::CI_AS_BUILD_EXPERIMENT)
+        .is_some_and(TreatmentApplication::is_applied)
 }
 
 /// The sentence of the workspace rules file that tells a worker not to wait on

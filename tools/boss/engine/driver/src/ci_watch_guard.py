@@ -7,8 +7,9 @@ a worker that sits in `gh pr checks --watch` or `gh run watch` burns turns,
 and holds its session open, for nothing. This hook refuses those two commands
 and points at the rule.
 
-CI-remediation workers are never armed with this hook: their brief instructs
-`gh pr checks --watch`, so the engine leaves the hook out of their settings.
+CI-remediation workers, and runs treated by `ci_as_build` or `ci_as_checkleft`,
+are never armed with this hook: their brief instructs `gh pr checks --watch`,
+so the engine leaves the hook out of their settings.
 
 The PreToolUse payload arrives as JSON on stdin; a decision JSON is written to
 stdout. Unlike the Boss safety guards this one fails OPEN: an unparseable
@@ -22,11 +23,10 @@ import shlex
 import sys
 
 # COMMAND_TOKENIZER_FRAGMENT
+# NESTED_SHELL_BODIES_FRAGMENT
 
 # `gh` global flags that take a value as a separate token.
 GH_VALUE_FLAGS = {"-R", "--repo", "--hostname"}
-
-SHELLS = {"sh", "bash", "zsh"}
 
 MAX_DEPTH = 3
 
@@ -50,16 +50,25 @@ def emit(decision, reason=None):
 def watch_command(group, depth=0):
     """The offending command text when `group` waits on CI, else None."""
     rest = strip_prefixes(group)
-    if not rest:
+    # flock/script/su -c consume the whole group as a wrapper prefix, so rest
+    # is empty even though the -c body is a watch. Nested bodies still need a
+    # look in that case.
+    if rest:
+        found = watch_gh(rest)
+        if found:
+            return found
+    if depth >= MAX_DEPTH:
         return None
-    prog = os.path.basename(rest[0])
-    if prog in SHELLS and depth < MAX_DEPTH:
-        for j in range(1, len(rest) - 1):
-            flag = rest[j]
-            if flag.startswith("-") and not flag.startswith("--") and "c" in flag[1:]:
-                return inspect_shell_body(rest[j + 1], depth)
-        return None
-    if prog != "gh":
+    bodies, _reason = shell_nested_bodies(group)
+    for body in bodies:
+        found = inspect_shell_body(body, depth)
+        if found:
+            return found
+    return None
+
+
+def watch_gh(rest):
+    if os.path.basename(rest[0]) != "gh":
         return None
     args = rest[1:]
     positional = []
