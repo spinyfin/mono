@@ -107,13 +107,15 @@ pub struct Project {
 }
 
 /// Metadata and summary of the already-merged original PR that triggered a
-/// post-merge review.
+/// post-merge review. Title and summary come from the original PR's recorded
+/// source capture (or are omitted when that metadata is missing) — never from
+/// the origin task's name or description.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct OriginMergedPr {
     pub pr_number: Option<i64>,
     pub pr_url: Option<String>,
-    pub title: String,
+    pub title: Option<String>,
     pub summary: Option<String>,
     /// Date the original PR merged (`YYYY-MM-DD` UTC), if recorded.
     pub merged_date: Option<String>,
@@ -291,10 +293,29 @@ fn render_post_merge_followup(out: &mut String, followup: &PostMergeReviewFollow
                 }
                 None => out.push_str("- Merged date: not recorded\n"),
             }
-            let _ = writeln!(out, "- Original PR title: {}", one_line(&origin.title));
-            out.push_str("- Original PR summary:\n\n");
-            out.push_str(&quote_description(origin.summary.as_deref()));
-            out.push('\n');
+            match origin.title.as_deref().map(str::trim).filter(|title| !title.is_empty()) {
+                Some(title) => {
+                    let _ = writeln!(out, "- Original PR title: {}", one_line(title));
+                }
+                None => out.push_str(
+                    "- Original PR title: missing from engine records. State in one line that the original PR title is unavailable rather than guessing.\n",
+                ),
+            }
+            match origin
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|summary| !summary.is_empty())
+            {
+                Some(_) => {
+                    out.push_str("- Original PR summary:\n\n");
+                    out.push_str(&quote_description(origin.summary.as_deref()));
+                    out.push('\n');
+                }
+                None => out.push_str(
+                    "- Original PR summary: missing from engine records. State in one line that the original PR summary is unavailable rather than guessing.\n\n",
+                ),
+            }
         }
     }
 
@@ -563,6 +584,7 @@ mod tests {
         assert!(rendered.contains("- Merged date: 2026-12-01"));
         assert!(rendered.contains("- Original PR title: Preserve background coordinator context"));
         assert!(rendered.contains("> Kept coordinator state alive across background reloads."));
+        assert!(!rendered.contains("Original PR title: missing from engine records"));
         assert!(
             rendered.contains("[high / bug] Missing lock release on error — src/coordinator.rs (line 88) [id: f-1]")
         );
@@ -581,5 +603,42 @@ mod tests {
         );
         assert!(rendered.contains("Merged original PR: missing from engine records."));
         assert!(rendered.contains("Post-merge review findings: missing from engine records."));
+    }
+
+    #[test]
+    fn post_merge_followup_omitted_when_absent() {
+        let rendered = render_guide_context(&GuideContext::builder().root(root()).build());
+        assert!(!rendered.contains("Post-merge review follow-up origin"));
+        assert!(!rendered.contains("The original change (#"));
+    }
+
+    #[test]
+    fn origin_pr_without_title_or_summary_states_the_gap() {
+        let followup = PostMergeReviewFollowup::builder()
+            .origin_pr(
+                OriginMergedPr::builder()
+                    .pr_number(4238)
+                    .pr_url("https://github.com/acme/widget/pull/4238")
+                    .build(),
+            )
+            .build();
+        let rendered = render_guide_context(
+            &GuideContext::builder()
+                .root(root())
+                .post_merge_review_followup(followup)
+                .build(),
+        );
+        assert!(rendered.contains("- Merged original PR: #4238 (https://github.com/acme/widget/pull/4238)"));
+        assert!(rendered.contains("Original PR title: missing from engine records."));
+        assert!(rendered.contains("Original PR summary: missing from engine records."));
+        let origin_block = rendered
+            .split("#### Post-merge review follow-up origin")
+            .nth(1)
+            .unwrap()
+            .split("#### Revisions filed against this PR")
+            .next()
+            .unwrap();
+        assert!(!origin_block.contains("Add retry backoff"));
+        assert!(!origin_block.contains("Retries should back off"));
     }
 }

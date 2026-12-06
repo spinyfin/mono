@@ -1057,6 +1057,27 @@ mod tests {
     }
 
     #[test]
+    fn prompt_requires_post_merge_followup_opening_block() {
+        assert_eq!(PROMPT_VERSION, "review-guide-v13");
+        assert!(PROMPT_TEMPLATE.contains("The original change (#"));
+        assert!(PROMPT_TEMPLATE.contains("A post-merge review found these issues:"));
+        assert!(PROMPT_TEMPLATE.contains("This PR addresses them by:"));
+        assert!(
+            PROMPT_TEMPLATE.contains(
+                "When the Task context has no `Post-merge review follow-up origin` section, omit this block."
+            )
+        );
+    }
+
+    #[test]
+    fn ordinary_pr_context_omits_post_merge_followup_origin() {
+        let rendered = render_guide_context(&primary_context());
+        assert!(!rendered.contains("Post-merge review follow-up origin"));
+        assert!(!rendered.contains("The original change (#"));
+        assert!(!rendered.contains("A post-merge review found these issues:"));
+    }
+
+    #[test]
     fn prompt_directs_the_model_to_its_pinned_workspace() {
         assert_eq!(PROMPT_VERSION, "review-guide-v13");
         assert!(PROMPT_TEMPLATE.contains("read-only checkout of the repository"));

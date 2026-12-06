@@ -626,6 +626,10 @@ fn question_explanation(finding_count: usize) -> String {
 
 /// Title of the PR as last recorded at the start of a run on the review
 /// target or the cycle root, if any run captured one.
+pub(crate) fn recorded_pr_title_for_ids(conn: &Connection, work_item_ids: &[&str]) -> Result<Option<String>> {
+    recorded_pr_title(conn, work_item_ids)
+}
+
 fn recorded_pr_title(conn: &Connection, work_item_ids: &[&str]) -> Result<Option<String>> {
     for id in work_item_ids {
         let title: Option<String> = conn
@@ -731,6 +735,10 @@ fn decision_label_for_answer(answer: &str) -> &'static str {
         ANSWER_IN_SCOPE => "In scope: revision pending",
         _ => "Awaiting decision",
     }
+}
+
+pub(crate) fn live_task_name_for_created_via(conn: &Connection, created_via: &str) -> Result<Option<String>> {
+    Ok(live_task_for_created_via(conn, created_via)?.map(|task| task.name))
 }
 
 fn live_task_for_created_via(conn: &Connection, created_via: &str) -> Result<Option<Task>> {
@@ -860,6 +868,44 @@ pub(crate) fn suppressed_keys_for_cycle(
         keys.insert(row?);
     }
     Ok(keys)
+}
+
+/// Latest recorded scope-gate answer per finding identity for this cycle,
+/// including the originating proposal's own rows. Guide generation reads this
+/// so exclusion copy names the actual disposition instead of
+/// [`suppressed_keys_for_cycle`], which skips the current proposal for
+/// verdict-application retry semantics.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedScopeAnswer {
+    pub answer: String,
+    pub proposal_id: String,
+}
+
+pub(crate) fn recorded_scope_answers_for_cycle(
+    conn: &Connection,
+    cycle_root_id: &str,
+) -> Result<HashMap<String, RecordedScopeAnswer>> {
+    let mut stmt = conn.prepare(
+        "SELECT finding_key, answer, proposal_id
+         FROM pr_review_scope_decisions
+         WHERE work_item_id = ?1
+         ORDER BY COALESCE(answered_at, 0) DESC, raised_at DESC, id DESC",
+    )?;
+    let rows = stmt.query_map(params![cycle_root_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut answers = HashMap::new();
+    for row in rows {
+        let (key, answer, proposal_id) = row?;
+        answers
+            .entry(key)
+            .or_insert(RecordedScopeAnswer { answer, proposal_id });
+    }
+    Ok(answers)
 }
 
 /// Prior scope-gate decisions to inject into later review briefs for this PR:
