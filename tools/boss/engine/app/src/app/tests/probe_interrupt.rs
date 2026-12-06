@@ -2057,10 +2057,87 @@ async fn kiro_native_permission_watch_fails_unresolved_and_late_approvals_after_
                 state.work_db.get_execution(&run).unwrap().status,
                 boss_protocol::ExecutionStatus::Failed
             );
+            let last_error = state
+                .work_db
+                .get_execution(&run)
+                .unwrap()
+                .last_error
+                .unwrap_or_default();
+            assert!(
+                last_error.to_ascii_lowercase().contains("permission relay"),
+                "{last_error}"
+            );
+            assert!(last_error.contains("read_file"), "{last_error}");
+            assert!(last_error.contains("fs_read"), "{last_error}");
+            assert!(!last_error.to_ascii_lowercase().contains("waiting"), "{last_error}");
             let admission: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(fixture.control.join("input-admission.json")).unwrap()).unwrap();
             assert_eq!(admission["stopped"], true);
+            let messages = std::fs::read_to_string(&fixture.messages).unwrap();
+            assert!(
+                !messages.contains("tool_result"),
+                "unanswered approval must not run the tool: {messages}"
+            );
         }
         assert!(runner.stdin().is_empty(), "failure teardown must never select allow");
     }
+}
+
+#[tokio::test]
+async fn kiro_native_adapter_reported_failure_fails_before_deadline_and_never_runs_tool() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let runner = tmux_hosted(&state, &run, 3);
+    let fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+    let future = "2099-01-01T00:00:00Z";
+    let row = |kind: &str| {
+        serde_json::json!({"id":format!("{kind}-{future}"),
+        "timestamp":future, "payload":{"type":kind, "turnId":"first", "executionId":"first",
+            "toolCallId":"read", "toolName":"read_file", "interactionType":"tool_approval"}})
+    };
+    use std::io::Write;
+    let mut native = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.messages)
+        .unwrap();
+    writeln!(native, "{}", row("tool_call")).unwrap();
+    writeln!(native, "{}", row("pending_interaction")).unwrap();
+    drop(native);
+    std::fs::write(
+        fixture.control.join("permission-relay-failure.json"),
+        serde_json::json!({
+            "turn": "first",
+            "call": "read",
+            "tool": "read_file",
+            "capability": "fs_read",
+            "cause": "adapter_reported",
+            "detail": "hook crashed",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    state.start_native_control_watch(&run);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.work_db.get_execution(&run).unwrap().status.is_terminal() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let execution = state.work_db.get_execution(&run).unwrap();
+    assert_eq!(execution.status, boss_protocol::ExecutionStatus::Failed);
+    let last_error = execution.last_error.unwrap_or_default();
+    assert!(
+        last_error.to_ascii_lowercase().contains("permission relay"),
+        "{last_error}"
+    );
+    assert!(last_error.contains("read_file"), "{last_error}");
+    assert!(last_error.contains("fs_read"), "{last_error}");
+    assert!(last_error.contains("permission adapter reported"), "{last_error}");
+    assert!(runner.stdin().is_empty(), "failure teardown must never select allow");
+    let messages = std::fs::read_to_string(&fixture.messages).unwrap();
+    assert!(
+        !messages.contains("tool_result"),
+        "adapter-reported failure must not run the tool: {messages}"
+    );
 }

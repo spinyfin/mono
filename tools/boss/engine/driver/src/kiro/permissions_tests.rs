@@ -16,6 +16,7 @@ use boss_protocol::WorkerEvent;
 use serde_json::{Value, json};
 
 use super::KiroDriver;
+use super::approval_watch::{PermissionRelayCause, PermissionRelayFailure, RELAY_FAILURE_FILENAME};
 use super::home::{KiroRuntimeState, control_dir_for_run, kiro_home_for_run, kiro_homes_root};
 use super::integrity::{
     AUTH_POLICY_FILENAME, BOUND_SESSION_FILENAME, INTEGRITY_MANIFEST_FILENAME, PERMISSION_ADAPTER_FILENAME,
@@ -28,7 +29,8 @@ use super::profile::{
     parse_and_validate_agent_profile_with_permission, render_mediated_agent_profile,
 };
 use super::tests::KiroTestFixture;
-use crate::{AgentDriver, Capability, PermissionInput, WorkerKind, initial_prompt};
+use super::turn_end_recovery::KiroControl;
+use crate::{AgentDriver, BoundaryControl, Capability, PermissionInput, WorkerKind, initial_prompt};
 
 fn invoke_adapter(control_dir: &Path, stdin_raw: &str, extra_env: &[(&str, &str)]) -> (Option<i32>, String, String) {
     let policy: Value = serde_json::from_slice(&fs::read(policy_path_for_control(control_dir)).unwrap()).unwrap();
@@ -1218,4 +1220,73 @@ async fn restricted_worker_kinds_stay_deny_by_default_and_enforce_shared_grants(
     }
 
     let _ = PERMISSION_ADAPTER_FILENAME;
+}
+
+#[tokio::test]
+async fn adapter_reported_failure_writes_sidecar_and_leaves_the_prompt_unanswered() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let run_id = "run-relay-failure";
+    let state = driver
+        .provision_workspace(&fx.workspace, "brief", run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+    let adapter = runtime.control_dir.join(PERMISSION_ADAPTER_FILENAME);
+    let policy_path = policy_path_for_control(&runtime.control_dir);
+    let policy = fs::read_to_string(&policy_path).unwrap();
+    let script = format!(
+        r#"
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("adapter", {adapter:?})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+payload = {{
+    "tool_name": "read_file",
+    "toolCallId": "identity-4",
+    "session_id": "identity-3",
+    "permission": {{"capability": "fs_read"}},
+}}
+policy = json.loads({policy:?})
+mod.report_relay_failure("forced adapter crash", payload, policy)
+"#
+    );
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "adapter must not answer the prompt: {:?}",
+        out.stdout
+    );
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(runtime.control_dir.join(RELAY_FAILURE_FILENAME)).unwrap()).unwrap();
+    assert_eq!(sidecar["cause"], "adapter_reported");
+    assert_eq!(sidecar["tool"], "read_file");
+    assert_eq!(sidecar["capability"], "fs_read");
+    assert!(sidecar["detail"].as_str().unwrap().contains("forced adapter crash"));
+    let error = KiroControl(run_id.to_owned()).check_health().unwrap_err();
+    let failure = error.downcast_ref::<PermissionRelayFailure>().unwrap();
+    assert_eq!(failure.cause, PermissionRelayCause::AdapterReported);
+    assert_eq!(failure.tool, "read_file");
+    assert_eq!(failure.capability, "fs_read");
+    assert!(failure.to_string().contains("never answered"));
 }

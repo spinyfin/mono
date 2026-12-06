@@ -315,6 +315,7 @@ pub(super) fn classify_kiro_error(raw: &str) -> WorkerErrorClass {
             "prompt is too long",
             "context window exceeded",
             "configuration integrity",
+            "kiro permission relay failed",
         ],
     ) || ["400", "401", "403"].iter().any(|code| has_status(code))
     {
@@ -345,4 +346,25 @@ pub(super) fn classify_kiro_error(raw: &str) -> WorkerErrorClass {
     }
 
     WorkerErrorClass::Indeterminate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_relay_failure_is_a_permanent_driver_error() {
+        assert_eq!(
+            classify_kiro_error(
+                "Kiro permission relay failed: approval for read_file (fs_read), turn identity-3, call identity-4 was never answered within 45 seconds"
+            ),
+            WorkerErrorClass::Permanent
+        );
+        assert_eq!(
+            classify_kiro_error(
+                "Kiro permission relay failed: approval for execute_bash (shell), turn first, call call was never answered; the permission adapter reported its own failure: hook crashed"
+            ),
+            WorkerErrorClass::Permanent
+        );
+    }
 }

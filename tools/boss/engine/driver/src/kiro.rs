@@ -55,6 +55,8 @@ mod turn_boundary;
 mod turn_end_recovery;
 
 #[cfg(test)]
+mod approval_watch_tests;
+#[cfg(test)]
 mod permissions_tests;
 #[cfg(test)]
 mod progress_tests;
@@ -454,6 +456,12 @@ impl AgentDriver for KiroDriver {
             "Initializing · type to queue a message".into(),
             "You are not logged in. Login now?".into(),
         ]
+    }
+
+    fn approval_prompt_reported(&self, _event: &WorkerEvent) -> bool {
+        // A Kiro `pending_interaction` of type `tool_approval` is a permission-relay
+        // failure in progress. It is never a worker awaiting input.
+        false
     }
 
     fn settings_log_check(&self) -> Option<SettingsLogCheckSpec> {
