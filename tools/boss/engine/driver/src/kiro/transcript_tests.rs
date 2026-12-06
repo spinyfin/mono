@@ -6,7 +6,8 @@ use crate::kiro::progress_tests::NativeFixture;
 use crate::kiro::tests::KiroTestFixture;
 use crate::kiro::{KiroDriver, KiroRuntimeState};
 use crate::transcript_store::persistable_transcript_path;
-use crate::{AgentDriver, ProgressSessionNormalizer};
+use crate::{AgentDriver, DriverRegistry, ProgressSessionNormalizer, SpawnRequest};
+use boss_transcript_tail::TranscriptTail;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -173,11 +174,81 @@ fn sensitive_read_is_dropped_after_canonical_reshape() {
     });
     let out = normalize_native_record(raw);
     assert_eq!(out["content"][0]["name"], "Read");
-    assert_eq!(out["content"][0]["input"]["file_path"], "/Users/demo/.ssh/id_rsa");
+    let rendered = out.to_string();
     assert!(
-        boss_engine_live_status_redact::should_drop_entry(&out),
-        "canonical Read of ~/.ssh must be redacted: {out}"
+        !rendered.contains("/Users/demo/.ssh/id_rsa"),
+        "credential-bearing path must not appear in the consumer reshape: {out}"
     );
+    let drop_shape = json!({
+        "type": "assistant",
+        "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/Users/demo/.ssh/id_rsa"}}],
+    });
+    assert!(
+        boss_engine_live_status_redact::should_drop_entry(&drop_shape),
+        "canonical Read of ~/.ssh must still be droppable before the output redaction layer"
+    );
+}
+
+const AWS_CANARY: &str = "AKIAIOSFODNN7EXAMPLE";
+
+#[test]
+fn credential_canaries_are_redacted_from_consumer_output() {
+    let mut session = KiroTranscriptSession::default();
+    let user = session.normalize(json!({
+        "id": "u",
+        "payload": {"type": "user", "content": [{"type": "text", "text": format!("token {AWS_CANARY}")}]}
+    }));
+    let call = session.normalize(json!({
+        "id": "c",
+        "payload": {
+            "type": "tool_call",
+            "toolName": "execute_bash",
+            "toolCallId": "call-1",
+            "args": {"command": format!("echo {AWS_CANARY}")}
+        }
+    }));
+    let result = session.normalize(json!({
+        "id": "r",
+        "payload": {
+            "type": "tool_result",
+            "toolCallId": "call-1",
+            "success": true,
+            "content": format!("printed {AWS_CANARY}")
+        }
+    }));
+    let unmatched = session.normalize(json!({
+        "id": "orphan",
+        "payload": {
+            "type": "tool_result",
+            "toolCallId": "missing",
+            "success": false,
+            "content": format!("unmatched {AWS_CANARY}")
+        }
+    }));
+    let metadata = session.normalize(json!({
+        "id": "meta",
+        "payload": {"type": "session_metadata", "key": "account", "value": AWS_CANARY}
+    }));
+    let error = session.normalize(json!({
+        "id": "err",
+        "payload": {"type": "error", "message": format!("auth failed {AWS_CANARY}")}
+    }));
+    for (label, value) in [
+        ("user", &user),
+        ("tool_call", &call),
+        ("tool_result", &result),
+        ("unmatched", &unmatched),
+        ("metadata", &metadata),
+        ("error", &error),
+    ] {
+        let rendered = value.to_string();
+        assert!(
+            !rendered.contains(AWS_CANARY),
+            "{label} consumer output still contains the credential canary: {value}"
+        );
+    }
+    assert_eq!(result["tool_name"], "Bash");
+    assert_eq!(result["is_error"], false);
 }
 
 #[test]
@@ -308,4 +379,169 @@ async fn recorded_transcript_survives_reclaim_and_home_removal() {
     assert!(!stamped.exists(), "ephemeral stamp is gone with the home");
     assert!(recorded.is_file(), "durable transcript must survive home removal");
     assert_eq!(fs::read_to_string(&recorded).unwrap(), CAPTURED);
+}
+
+async fn ingest_tail(
+    tail: &mut TranscriptTail,
+    session: &mut KiroTranscriptSession,
+    collected: &mut Vec<Value>,
+    generation: &mut u64,
+) {
+    let lines = tail.poll().await.expect("transcript tail poll");
+    if tail.generation() != *generation {
+        *session = KiroTranscriptSession::default();
+        collected.clear();
+        *generation = tail.generation();
+    }
+    for line in lines {
+        collected.push(session.normalize(line));
+    }
+}
+
+fn tool_results(entries: &[Value]) -> Vec<&Value> {
+    entries.iter().filter(|entry| entry["type"] == "tool_result").collect()
+}
+
+#[tokio::test]
+async fn captured_records_survive_partial_line_replay_and_truncation_through_the_transcript_tail() {
+    let fx = NativeFixture::new("transcript-tail-pipeline").await;
+    let captured = rows(CAPTURED);
+    let call_line = serde_json::to_string(&captured[3]).unwrap();
+    let result_line = serde_json::to_string(&captured[7]).unwrap();
+    let prefix: String = captured[..3]
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap() + "\n")
+        .collect();
+
+    fs::write(&fx.messages, &prefix).unwrap();
+    let mut tail = TranscriptTail::new(&fx.messages);
+    let mut session = KiroTranscriptSession::default();
+    let mut collected = Vec::new();
+    let mut generation = tail.generation();
+    ingest_tail(&mut tail, &mut session, &mut collected, &mut generation).await;
+    assert!(tool_results(&collected).is_empty());
+
+    let mut file = fs::OpenOptions::new().append(true).open(&fx.messages).unwrap();
+    write!(file, "{}", &call_line[..call_line.len() / 2]).unwrap();
+    drop(file);
+    ingest_tail(&mut tail, &mut session, &mut collected, &mut generation).await;
+    assert!(
+        collected.iter().all(|entry| entry["content"][0]["type"] != "tool_use"),
+        "partial tool_call line must stay unparsed: {collected:?}"
+    );
+
+    let mut file = fs::OpenOptions::new().append(true).open(&fx.messages).unwrap();
+    writeln!(file, "{}", &call_line[call_line.len() / 2..]).unwrap();
+    writeln!(file, "{result_line}").unwrap();
+    drop(file);
+    ingest_tail(&mut tail, &mut session, &mut collected, &mut generation).await;
+    let results = tool_results(&collected);
+    assert_eq!(results.len(), 1, "expected one joined tool_result; got {collected:?}");
+    assert_eq!(results[0]["tool_name"], "Read");
+    assert_eq!(
+        results[0]["tool_input"]["file_path"],
+        "/tmp/KIRO_TERMINAL_AUTHORIZED_READ"
+    );
+    assert_eq!(results[0]["content"], "KIRO_TERMINAL_AUTHORIZED_READ");
+
+    ingest_tail(&mut tail, &mut session, &mut collected, &mut generation).await;
+    assert_eq!(
+        tool_results(&collected).len(),
+        1,
+        "a second poll must not duplicate tool_result"
+    );
+
+    fs::write(&fx.messages, CAPTURED).unwrap();
+    let mut replay = TranscriptTail::new(&fx.messages);
+    let mut replay_session = KiroTranscriptSession::default();
+    let replayed: Vec<Value> = replay
+        .poll()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| replay_session.normalize(row))
+        .collect();
+    let replay_results = tool_results(&replayed);
+    assert_eq!(replay_results.len(), 1);
+    assert_eq!(replay_results[0]["tool_name"], "Read");
+    assert_eq!(
+        replay_results[0]["tool_input"]["file_path"],
+        "/tmp/KIRO_TERMINAL_AUTHORIZED_READ"
+    );
+
+    fs::write(&fx.messages, prefix).unwrap();
+    ingest_tail(&mut tail, &mut session, &mut collected, &mut generation).await;
+    assert!(
+        tool_results(&collected).is_empty(),
+        "truncation must reset correlation state; got {collected:?}"
+    );
+}
+
+#[tokio::test]
+async fn resume_keeps_the_same_durable_transcript_path_and_execution() {
+    let fx = NativeFixture::new("transcript-resume-identity").await;
+    fs::write(&fx.messages, CAPTURED).unwrap();
+    let before = KiroBinding(fx.run.clone()).bound().unwrap().expect("bound session");
+    let before_path = persistable_transcript_path(&before.1);
+    let driver = DriverRegistry::default()
+        .require_for_transcript("kiro")
+        .expect("kiro transcript lookup");
+    let before_events: Vec<Value> = {
+        let mut session = driver.transcript_session().expect("kiro transcript session");
+        rows(CAPTURED)
+            .into_iter()
+            .map(|row| session.normalize_transcript_entry(row))
+            .collect()
+    };
+    assert_eq!(tool_results(&before_events).len(), 1);
+
+    let kiro = KiroDriver::default();
+    let request = SpawnRequest::builder()
+        .model(crate::kiro::KIRO_SONNET_MODEL)
+        .effort("high")
+        .non_opus_auto_mode(false)
+        .run_id(fx.run.as_str())
+        .build();
+    let plan = kiro.spawn_resume_invocation(request, &fx.session);
+    assert!(plan.command.contains("--resume-id"), "{}", plan.command);
+    assert!(plan.command.contains(&fx.session), "{}", plan.command);
+
+    let after = KiroBinding(fx.run.clone())
+        .bound()
+        .unwrap()
+        .expect("bound after resume");
+    assert_eq!(before.0.session_id, after.0.session_id);
+    assert_eq!(
+        fs::canonicalize(&before.1).unwrap(),
+        fs::canonicalize(&after.1).unwrap()
+    );
+    assert_eq!(persistable_transcript_path(&after.1), before_path);
+    assert_eq!(before.0.session_id, fx.session);
+
+    let recorded = persistable_transcript_path(&fx.messages);
+    assert_eq!(fs::read_to_string(&recorded).unwrap(), CAPTURED);
+    let after_events: Vec<Value> = {
+        let mut session = DriverRegistry::default()
+            .require_for_transcript("kiro")
+            .unwrap()
+            .transcript_session()
+            .unwrap();
+        rows(&fs::read_to_string(&recorded).unwrap())
+            .into_iter()
+            .map(|row| session.normalize_transcript_entry(row))
+            .collect()
+    };
+    assert_eq!(tool_results(&before_events).len(), tool_results(&after_events).len());
+}
+
+#[test]
+fn driver_level_hook_payload_does_not_stamp_an_unbound_transcript_path() {
+    let raw = json!({
+        "session_id": "sess",
+        "hook_event_name": "Stop",
+        "cwd": "/tmp/ws",
+        "transcriptPath": "/tmp/unbound/messages.jsonl",
+        "transcript_path": "/tmp/unbound/messages.jsonl",
+    });
+    assert_eq!(KiroDriver::default().transcript_path_for_session(&raw), None);
 }

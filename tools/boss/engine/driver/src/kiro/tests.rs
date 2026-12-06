@@ -21,7 +21,8 @@ use super::environment::{
 };
 use super::home::{
     KIRO_AUTH_DB_FILENAME, KIRO_AUTH_DIR_ENV, KIRO_HOMES_ENV_TEST_LOCK, KIRO_HOMES_ROOT_ENV, KiroRuntimeState,
-    control_dir_for_run, dump_dir_for_run, kiro_home_for_run, provision_kiro_home_with_kind, reclaim_kiro_run,
+    control_dir_for_run, dump_dir_for_run, kiro_home_for_run, kiro_run_container_for_run, process_home_for_run,
+    provision_kiro_home_with_kind, reclaim_kiro_run, validate_private_layout,
 };
 use super::integrity::{
     INTEGRITY_MANIFEST_FILENAME, read_manifest, verify_merged_configuration_dump, verify_on_disk_scopes,
@@ -1687,5 +1688,81 @@ async fn post_handshake_verifier_requires_hook_attestation_and_zero_turn_starts(
     assert_eq!(
         verify_post_handshake(&manifest).unwrap(),
         SettingsLogCheck::ConsistentSoFar
+    );
+}
+
+#[tokio::test]
+async fn sessions_link_to_another_run_is_rejected() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    driver
+        .provision_workspace(&fx.workspace, "brief", "run-sessions-a")
+        .await
+        .unwrap();
+    driver
+        .provision_workspace(&fx.workspace, "brief", "run-sessions-b")
+        .await
+        .unwrap();
+    let home_a = kiro_home_for_run("run-sessions-a").unwrap();
+    let home_b = kiro_home_for_run("run-sessions-b").unwrap();
+    let sessions_a = home_a.join("sessions");
+    let target_b = fs::canonicalize(home_b.join("sessions")).unwrap();
+    fs::remove_file(&sessions_a).unwrap();
+    std::os::unix::fs::symlink(&target_b, &sessions_a).unwrap();
+
+    let err = validate_private_layout(
+        &kiro_run_container_for_run("run-sessions-a").unwrap(),
+        &process_home_for_run("run-sessions-a").unwrap(),
+        &home_a,
+        "run-sessions-a",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("expected"),
+        "cross-run sessions link must fail verified_durable_link: {err:#}"
+    );
+
+    let control = control_dir_for_run("run-sessions-a").unwrap();
+    let manifest = read_manifest(&control.join(INTEGRITY_MANIFEST_FILENAME)).unwrap();
+    assert_python_gate_rejects(&control, &manifest, "expected");
+}
+
+#[tokio::test]
+async fn inner_session_json_symlink_is_rejected() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let run_id = "run-session-json-link";
+    driver
+        .provision_workspace(&fx.workspace, "brief", run_id)
+        .await
+        .unwrap();
+    populate_ready_session_artifacts(run_id, KIRO_SONNET_MODEL, Some("high"));
+    let kiro_home = kiro_home_for_run(run_id).unwrap();
+    let control = control_dir_for_run(run_id).unwrap();
+    let manifest = read_manifest(&control.join(INTEGRITY_MANIFEST_FILENAME)).unwrap();
+    let session_json = kiro_home
+        .join("sessions")
+        .join(&manifest.workspace_key)
+        .join("sess_unit_001")
+        .join("session.json");
+    let outside = fx._temp.path().join("foreign-session.json");
+    fs::rename(&session_json, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &session_json).unwrap();
+
+    let err = validate_private_layout(
+        &kiro_run_container_for_run(run_id).unwrap(),
+        &process_home_for_run(run_id).unwrap(),
+        &kiro_home,
+        run_id,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("symlink or shared hard link"),
+        "linked session.json must be rejected: {err:#}"
+    );
+    assert_python_gate_rejects(
+        &control,
+        &read_manifest(&control.join(INTEGRITY_MANIFEST_FILENAME)).unwrap(),
+        "symlink",
     );
 }

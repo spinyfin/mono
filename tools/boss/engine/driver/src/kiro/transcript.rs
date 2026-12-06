@@ -299,6 +299,30 @@ fn stamp(mut out: Value, raw: &Value) -> Value {
     out
 }
 
+/// Credential-redact the consumer-facing reshape. The native `messages.jsonl`
+/// row is left untouched so resume can reread the source file.
+fn redact_canonical(mut value: Value) -> Value {
+    redact_value(&mut value);
+    value
+}
+
+fn redact_value(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = boss_engine_live_status_redact::redact_text(text),
+        Value::Object(map) => {
+            for nested in map.values_mut() {
+                redact_value(nested);
+            }
+        }
+        Value::Array(items) => {
+            for nested in items {
+                redact_value(nested);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Per-tail correlation state for one Kiro transcript tail.
 ///
 /// A registry driver may be shared by concurrent readers; this type is not
@@ -345,7 +369,7 @@ impl KiroTranscriptSession {
     pub(super) fn normalize(&mut self, raw: Value) -> Value {
         let parsed = parse_native_payload(&raw);
         let out = match parsed {
-            NativePayload::Canonical => return raw,
+            NativePayload::Canonical => return redact_canonical(raw),
             NativePayload::User { text } => user_text(&text),
             NativePayload::Assistant { text } => assistant_text(&text),
             NativePayload::ToolCall {
@@ -503,10 +527,10 @@ impl KiroTranscriptSession {
                     payload_type = kind,
                     "kiro messages.jsonl: passing through unrecognised payload type"
                 );
-                return raw;
+                return redact_canonical(raw);
             }
         };
-        stamp(out, &raw)
+        redact_canonical(stamp(out, &raw))
     }
 }
 

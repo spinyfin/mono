@@ -22,8 +22,7 @@
 //! transcript store. [`KiroTranscriptSession`] normalises the native
 //! `{id, timestamp, payload}` `messages.jsonl` dialect. Kept unregistered in
 //! `DriverRegistry::default()` so production Kiro traffic remains 0% until
-//! approval mediation, turn lifecycle, durable transcripts, credit reporting,
-//! and registration land.
+//! credit reporting and registration land.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,7 +42,7 @@ use super::{
     ToolUseInterceptionConfig, ToolUseInterceptionWiring, TranscriptSessionNormalizer, TurnEnd, WorkerErrorClass,
 };
 
-use crate::transcript_store::{durable_transcript_containment_root, persistable_transcript_path};
+use crate::transcript_store::durable_transcript_containment_root;
 
 mod approval_watch;
 pub mod classify_error;
@@ -271,7 +270,7 @@ impl KiroDriver {
             );
         }
 
-        if let Err(err) = home::validate_private_layout(&container, &process_home, &kiro_home) {
+        if let Err(err) = home::validate_private_layout(&container, &process_home, &kiro_home, run_id) {
             return refuse_kiro_plan(
                 Vec::new(),
                 &format!("kiro spawn refused: private layout check failed: {err:#}"),
@@ -655,16 +654,11 @@ impl AgentDriver for KiroDriver {
         })
     }
 
-    fn transcript_path_for_session(&self, raw: &serde_json::Value) -> Option<String> {
-        let s = raw
-            .get("transcriptPath")
-            .or_else(|| raw.get("transcript_path"))
-            .and_then(|v| v.as_str())?;
-        if s.is_empty() {
-            None
-        } else {
-            Some(persistable_transcript_path(Path::new(s)).to_string_lossy().into_owned())
-        }
+    fn transcript_path_for_session(&self, _raw: &serde_json::Value) -> Option<String> {
+        // Measured kiro-cli 3.8.1 hook stdin is `{session_id, hook_event_name, cwd}`
+        // and carries no transcript path. The progress session's bound-session
+        // `messages.jsonl` is the sole source.
+        None
     }
 
     fn transcript_session(&self) -> Option<Box<dyn TranscriptSessionNormalizer>> {

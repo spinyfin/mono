@@ -1049,6 +1049,38 @@ fn parse_transcript_tail_events_errors_when_driver_slug_is_unknown() {
     assert!(err.to_string().contains("rendering transcript"));
 }
 
+#[test]
+fn parse_transcript_tail_events_falls_back_to_unregistered_kiro() {
+    let jsonl = concat!(
+        r#"{"id":"u","timestamp":"2026-12-03T17:31:13.158Z","payload":{"type":"user","content":[{"type":"text","text":"do the work"}]}}"#,
+        "\n",
+        r#"{"id":"call","timestamp":"2026-12-03T17:31:14.341Z","payload":{"type":"tool_call","toolName":"read_file","toolCallId":"c1","args":{"path":"/tmp/marker"}}}"#,
+        "\n",
+        r#"{"id":"result","timestamp":"2026-12-03T17:31:20.457Z","payload":{"type":"tool_result","success":true,"toolCallId":"c1","content":"marker"}}"#,
+        "\n",
+        r#"{"id":"a","timestamp":"2026-12-03T17:31:21.609Z","payload":{"type":"assistant","content":[{"type":"text","text":"[blocked] reason=\"needs a coordinator decision\""}]}}"#,
+        "\n",
+    );
+    assert!(
+        boss_engine::transcript_markdown::parse_transcript_checked(jsonl).is_err(),
+        "raw kiro messages.jsonl must not match the Claude/Codex schema directly"
+    );
+    let events = parse_transcript_tail_events(jsonl, Some("kiro"), "/tmp/t.jsonl").expect("kiro driver must normalize");
+    assert!(
+        assistant_texts(&events)
+            .iter()
+            .any(|text| text.contains("[blocked] reason=\"needs a coordinator decision\"")),
+        "kiro assistant prose must survive the CLI transcript fallback; got {events:?}",
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            TranscriptEventKind::ToolResult { output, is_error: false } if output == "marker"
+        )),
+        "kiro tool_result must join through the CLI parse path; got {events:?}",
+    );
+}
+
 #[tokio::test]
 async fn launch_retries_only_cap_refusals() {
     use std::cell::Cell;

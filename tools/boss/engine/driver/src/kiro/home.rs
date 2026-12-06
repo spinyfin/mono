@@ -35,7 +35,9 @@ use super::profile::{AGENT_PROFILE_NAME, CLI_SETTINGS_JSON, DEFAULT_PROFILE_MODE
 use crate::ExecutionWorkspaceKind;
 use crate::WorkerKind;
 use crate::scoped_home::{nonempty_env, optional_delegate};
-use crate::transcript_store::provision_durable_sessions;
+use crate::transcript_store::{
+    provision_durable_sessions, transcript_store_root, verified_durable_link, verified_durable_sessions_dir,
+};
 
 /// Process-global lock for tests that override [`KIRO_HOMES_ROOT_ENV`] or `HOME`.
 pub use crate::scoped_home::SCOPED_HOME_ENV_TEST_LOCK as KIRO_HOMES_ENV_TEST_LOCK;
@@ -195,8 +197,15 @@ pub fn resolve_host_kiro_auth_dir() -> Option<PathBuf> {
 /// Validate that `kiro_home` satisfies KAS's `userConfigDir` rules (absolute,
 /// non-root, neither equal to nor an ancestor of `HOME` or host `$HOME`, and
 /// disjoint from `~/.kiro`) and that no private tree contains symlinks or
-/// shared hard links.
-pub fn validate_private_layout(container: &Path, process_home: &Path, kiro_home: &Path) -> anyhow::Result<()> {
+/// shared hard links. `$KIRO_HOME/sessions` must be this run's durable
+/// transcript directory; its target is walked so inner session files stay
+/// regular files.
+pub fn validate_private_layout(
+    container: &Path,
+    process_home: &Path,
+    kiro_home: &Path,
+    run_id: &str,
+) -> anyhow::Result<()> {
     let root = kiro_homes_root();
     if !root.is_absolute() {
         bail!("kiro homes root {} must be an absolute path", root.display());
@@ -245,43 +254,28 @@ pub fn validate_private_layout(container: &Path, process_home: &Path, kiro_home:
         &container.join(DUMP_LEAF),
         &container.join(TMP_LEAF),
     ] {
-        check_private_tree(private_sub)?;
+        check_private_tree(private_sub, run_id)?;
     }
     Ok(())
 }
 
-/// `$KIRO_HOME/sessions` is the one private-tree symlink Boss provisions:
-/// it points at `<state>/executions/<run>/transcripts/kiro/sessions`.
-/// Inner session files remain regular files looked up through that link.
-fn is_durable_sessions_link(path: &Path) -> bool {
-    if path.file_name() != Some(std::ffi::OsStr::new("sessions")) {
-        return false;
-    }
-    if path.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new(KIRO_HOME_LEAF)) {
-        return false;
-    }
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.file_type().is_symlink() {
-        return false;
-    }
-    let Ok(target) = fs::canonicalize(path) else {
-        return false;
-    };
-    let comps: Vec<_> = target.iter().collect();
-    comps.len() >= 3
-        && comps[comps.len() - 3] == "transcripts"
-        && comps[comps.len() - 2] == super::TRANSCRIPT_DRIVER_SLUG
-        && comps[comps.len() - 1] == "sessions"
+fn is_kiro_home_sessions_symlink(path: &Path) -> bool {
+    path.file_name() == Some(std::ffi::OsStr::new("sessions"))
+        && path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new(KIRO_HOME_LEAF))
+        && fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+}
+
+/// Verify `$KIRO_HOME/sessions` is this run's durable transcript directory.
+pub fn verified_sessions_dir(kiro_home: &Path, run_id: &str) -> anyhow::Result<PathBuf> {
+    let store = transcript_store_root()?;
+    verified_durable_sessions_dir(kiro_home, &store, super::TRANSCRIPT_DRIVER_SLUG, run_id)
 }
 
 pub fn check_private_entry(path: &Path) -> anyhow::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            if is_durable_sessions_link(path) {
-                return Ok(());
-            }
             bail!("kiro private path {} is a symlink or shared hard link", path.display());
         }
         Ok(meta) if meta.is_file() && meta.nlink() != 1 => {
@@ -293,19 +287,21 @@ pub fn check_private_entry(path: &Path) -> anyhow::Result<()> {
     }
 }
 
-pub fn check_private_tree(path: &Path) -> anyhow::Result<()> {
+pub fn check_private_tree(path: &Path, run_id: &str) -> anyhow::Result<()> {
+    if is_kiro_home_sessions_symlink(path) {
+        let store = transcript_store_root()?;
+        let verified = verified_durable_link(path, &store, super::TRANSCRIPT_DRIVER_SLUG, run_id)?;
+        return check_private_tree(&verified, run_id);
+    }
     check_private_entry(path)?;
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err).with_context(|| format!("stat private path {}", path.display())),
     };
-    if meta.file_type().is_symlink() {
-        return Ok(());
-    }
     if meta.is_dir() {
         for entry in fs::read_dir(path)? {
-            check_private_tree(&entry?.path())?;
+            check_private_tree(&entry?.path(), run_id)?;
         }
     }
     Ok(())
@@ -484,7 +480,7 @@ pub fn provision_kiro_home_with_kind(
     let runtime_dir = container.join(RUNTIME_LEAF);
     let tmp_dir = container.join(TMP_LEAF);
 
-    validate_private_layout(&container, &process_home, &kiro_home)?;
+    validate_private_layout(&container, &process_home, &kiro_home, run_id)?;
 
     // Clean any stale dump/attestation files from an earlier attempt of the same run_id.
     if dump_dir.exists() {
@@ -579,7 +575,7 @@ pub fn provision_kiro_home_with_kind(
             .build(),
     )?;
 
-    validate_private_layout(&container, &process_home, &kiro_home)?;
+    validate_private_layout(&container, &process_home, &kiro_home, run_id)?;
 
     Ok(KiroRuntimeState::builder()
         .run_id(run_id)

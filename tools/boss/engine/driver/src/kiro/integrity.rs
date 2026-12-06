@@ -97,6 +97,8 @@ pub struct KiroIntegrityManifest {
     pub digests: BTreeMap<String, PathDigestEntry>,
     pub rules_file: PathBuf,
     pub rules_sha256: Option<String>,
+    /// Canonical durable sessions directory `$KIRO_HOME/sessions` must target.
+    pub durable_sessions_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +405,14 @@ pub fn write_integrity_artifacts(input: &KiroIntegrityArtifactsInput<'_>) -> any
         .digests(digests)
         .rules_file(rules_file)
         .maybe_rules_sha256(rules_sha256)
+        .durable_sessions_dir({
+            let destination = crate::transcript_store::durable_sessions_dir(
+                &crate::transcript_store::transcript_store_root()?,
+                super::TRANSCRIPT_DRIVER_SLUG,
+                input.run_id,
+            )?;
+            fs::canonicalize(&destination).unwrap_or(destination)
+        })
         .build();
 
     let manifest_path = input.control_dir.join(INTEGRITY_MANIFEST_FILENAME);
@@ -756,8 +766,8 @@ fn refuse_any_entries_in_scope(dir: &Path, scope_label: &str) -> anyhow::Result<
 }
 
 pub fn verify_on_disk_scopes(manifest: &KiroIntegrityManifest) -> anyhow::Result<()> {
-    check_private_tree(&manifest.kiro_home)?;
-    check_private_tree(&manifest.control_dir)?;
+    check_private_tree(&manifest.kiro_home, &manifest.run_id)?;
+    check_private_tree(&manifest.control_dir, &manifest.run_id)?;
 
     // 1. Workspace scopes (repository root AGENTS.md / CLAUDE.md stay allowed).
     verify_workspace_scopes(&manifest.workspace_path)?;
@@ -960,10 +970,11 @@ fn refuse_recursive_files(path: &Path, scope: &str) -> anyhow::Result<()> {
 /// Inspect `<KIRO_HOME>/sessions/<ws_key>/<session_id>/session.json`.
 /// Returns `Ok(None)` when not yet written or `/effort` has not flushed yet.
 pub fn verify_session_json(manifest: &KiroIntegrityManifest) -> anyhow::Result<Option<BoundSessionRecord>> {
-    let sessions_root = manifest.kiro_home.join("sessions");
-    if !sessions_root.is_dir() {
+    let sessions_link = manifest.kiro_home.join("sessions");
+    if fs::symlink_metadata(&sessions_link).is_err() {
         return Ok(None);
     }
+    let sessions_root = super::home::verified_sessions_dir(&manifest.kiro_home, &manifest.run_id)?;
 
     let mut found = Vec::new();
     for ws_entry in fs::read_dir(&sessions_root)? {
@@ -979,7 +990,8 @@ pub fn verify_session_json(manifest: &KiroIntegrityManifest) -> anyhow::Result<O
                 continue;
             }
             let session_json = sess_entry.path().join("session.json");
-            if session_json.is_file() {
+            if fs::symlink_metadata(&session_json).is_ok() {
+                check_private_entry(&session_json)?;
                 found.push((ws_name.clone(), sess_name, session_json));
             }
         }
@@ -1567,26 +1579,33 @@ class IntegrityError(Exception):
     pass
 
 
+def is_kiro_home_sessions_link(path: Path) -> bool:
+    return path.name == "sessions" and path.parent.name == "kiro-home" and os.path.islink(path)
+
+
 def check_private_entry(path: Path) -> None:
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return
     if os.path.islink(path):
-        # Boss provisions KIRO_HOME/sessions as a link into the durable
-        # per-run transcript store. Inner files stay regular.
-        if path.name == "sessions" and path.parent.name == "kiro-home":
-            return
         raise IntegrityError(f"private path {path} is a symlink or shared hard link")
     if os.path.isfile(path) and st.st_nlink != 1:
         raise IntegrityError(f"private path {path} is a symlink or shared hard link")
 
 
-def check_private_tree(path: Path) -> None:
+def check_private_tree(path: Path, durable_sessions: Path) -> None:
+    if is_kiro_home_sessions_link(path):
+        expected = Path(os.path.realpath(durable_sessions))
+        actual = Path(os.path.realpath(path))
+        if actual != expected:
+            raise IntegrityError(f"sessions link {path} targets {actual}; expected {expected}")
+        check_private_tree(actual, durable_sessions)
+        return
     check_private_entry(path)
     if path.is_dir() and not path.is_symlink():
         for child in path.iterdir():
-            check_private_tree(child)
+            check_private_tree(child, durable_sessions)
 
 
 def sha256_prefixed(path: Path) -> str:
@@ -1726,8 +1745,12 @@ def verify_on_disk_scopes(manifest: dict) -> None:
     workspace = Path(manifest["workspace_path"])
     control_dir = Path(manifest["control_dir"])
 
-    check_private_tree(kiro_home)
-    check_private_tree(control_dir)
+    durable = manifest.get("durable_sessions_dir")
+    if not durable:
+        raise IntegrityError("integrity manifest is missing durable_sessions_dir")
+    durable_sessions = Path(durable)
+    check_private_tree(kiro_home, durable_sessions)
+    check_private_tree(control_dir, durable_sessions)
 
     dot_kiro = workspace / ".kiro"
     if dot_kiro.is_symlink() or dot_kiro.is_file():
@@ -1808,7 +1831,17 @@ def verify_on_disk_scopes(manifest: dict) -> None:
 
 def verify_session_and_logs(manifest: dict) -> tuple[str, str]:
     kiro_home = Path(manifest["kiro_home"])
-    sessions_root = kiro_home / "sessions"
+    durable = manifest.get("durable_sessions_dir")
+    if not durable:
+        raise IntegrityError("integrity manifest is missing durable_sessions_dir")
+    sessions_link = kiro_home / "sessions"
+    if not sessions_link.exists() and not os.path.islink(sessions_link):
+        raise PendingError("waiting for session.json under KIRO_HOME/sessions")
+    expected = Path(os.path.realpath(durable))
+    actual = Path(os.path.realpath(sessions_link))
+    if actual != expected:
+        raise IntegrityError(f"sessions link {sessions_link} targets {actual}; expected {expected}")
+    sessions_root = expected
     if not sessions_root.is_dir():
         raise PendingError("waiting for session.json under KIRO_HOME/sessions")
 
@@ -1820,7 +1853,8 @@ def verify_session_and_logs(manifest: dict) -> tuple[str, str]:
             if sess_dir.name.startswith("."):
                 continue
             sj = sess_dir / "session.json"
-            if sj.is_file():
+            if os.path.lexists(sj):
+                check_private_entry(sj)
                 found.append((ws_dir.name, sess_dir.name, sj))
     if not found:
         raise PendingError("waiting for session.json creation")

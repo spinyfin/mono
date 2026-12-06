@@ -40,7 +40,8 @@ impl KiroBinding {
                 "invalid Kiro bound session component"
             );
         }
-        let root = home::kiro_home_for_run(&self.0)?.join("sessions");
+        let kiro_home = home::kiro_home_for_run(&self.0)?;
+        let root = home::verified_sessions_dir(&kiro_home, &self.0)?;
         let messages = root
             .join(&bound.workspace_key)
             .join(&bound.session_id)
