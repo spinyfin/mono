@@ -3,6 +3,38 @@ use boss_engine_runtime::test_support::create_test_product_with_repo;
 use boss_protocol::{CreateChoreInput, CreateExecutionInput};
 use boss_work_db::DispatchClaimOutcome;
 
+#[test]
+fn credential_banner_requires_sign_in_and_clears_only_after_probe_recovery() {
+    let (state, _dir) = test_server_state();
+    state
+        .work_db
+        .record_driver_credential_failure(&boss_work_db::DriverCredentialsUnavailable::new(
+            "agy",
+            "CLI requested sign-in",
+        ))
+        .unwrap();
+    let issues = state.quota_health_issues();
+    let issue = issues
+        .iter()
+        .find(|issue| issue.kind == "driver_credentials_unavailable")
+        .unwrap();
+    assert!(issue.title.contains("sign in on the host"));
+    assert!(issue.body.contains("automatically after a successful probe"));
+    let generation = state.work_db.driver_credential_failures().unwrap()["agy"]
+        .generation
+        .clone();
+    state
+        .work_db
+        .clear_driver_credential_failure("agy", &generation)
+        .unwrap();
+    assert!(
+        state
+            .quota_health_issues()
+            .iter()
+            .all(|issue| issue.kind != "driver_credentials_unavailable")
+    );
+}
+
 #[tokio::test]
 async fn fresh_quota_windows_update_routing_and_publish_one_shared_notice() {
     let (state, _dir) = test_server_state();
@@ -438,13 +470,16 @@ fn quota_issue_without_a_reported_reset_says_it_will_be_checked_again() {
         effective: Some(boss_protocol::DriverTrafficSplit::new(34, 33, 33, 0)),
         all_unavailable: false,
         exclusions: Vec::new(),
-        blocked: vec![boss_work_db::ActiveDriverBlock {
-            driver: "agy".into(),
-            provider_message: "429".into(),
-            until_epoch_s: now + 900,
-            probing: false,
-            reset_reported: false,
-        }],
+        blocked: vec![
+            boss_work_db::ActiveDriverBlock::builder()
+                .driver("agy")
+                .provider_message("429")
+                .until_epoch_s(now + 900)
+                .probing(false)
+                .credentials(false)
+                .reset_reported(false)
+                .build(),
+        ],
     };
     let issues = super::super::driver_availability::quota_health_issues(&availability, now);
     assert_eq!(issues.len(), 1);

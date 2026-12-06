@@ -12,6 +12,61 @@ use boss_work_db::DriverAvailability;
 
 const RESET_DEADLINE_ID: &str = "driver_availability_reset";
 
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    use boss_engine_driver_quota::{DriverQuotaProbe, QuotaCache};
+    use boss_protocol::{DriverQuotaFailureKind, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Probe(AtomicBool);
+
+    #[async_trait::async_trait]
+    impl DriverQuotaProbe for Probe {
+        fn driver(&self) -> &'static str {
+            "agy"
+        }
+        async fn probe(&self) -> DriverQuotaOutcome {
+            if self.0.load(Ordering::SeqCst) {
+                DriverQuotaOutcome::Reading(DriverQuotaReading {
+                    windows: Vec::new(),
+                    used_percent: 0.0,
+                    window: DriverQuotaWindow::Weekly,
+                    resets_at_epoch_s: None,
+                    resets_at_text: None,
+                    source: "fixture".into(),
+                })
+            } else {
+                DriverQuotaOutcome::Unavailable {
+                    kind: DriverQuotaFailureKind::NotAuthenticated,
+                    reason: "sign in".into(),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn background_recovery_keeps_failed_probes_held_and_restores_a_successful_driver() {
+        let (_dir, db) = boss_work_db::test_support::open_db();
+        let probe = Arc::new(Probe(AtomicBool::new(false)));
+        let quota = QuotaCache::new(vec![probe.clone()]);
+        db.record_driver_credential_failure(&boss_work_db::DriverCredentialsUnavailable::new("agy", "missing"))
+            .unwrap();
+        assert!(!recover_credential_holds(&db, &quota).await.unwrap());
+        assert!(
+            db.driver_availability()
+                .unwrap()
+                .blocked
+                .iter()
+                .any(|block| block.credentials)
+        );
+        probe.0.store(true, Ordering::SeqCst);
+        assert!(recover_credential_holds(&db, &quota).await.unwrap());
+        assert!(db.driver_credential_failures().unwrap().is_empty());
+        assert!(db.driver_availability().unwrap().blocked.is_empty());
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct PublishedAvailability {
     last: StdMutex<Option<AvailabilityFingerprint>>,
@@ -88,6 +143,14 @@ pub(super) fn quota_health_issues(availability: &DriverAvailability, now_epoch_s
         .blocked
         .iter()
         .map(|block| {
+            if block.credentials {
+                return EngineHealthIssue {
+                    kind: "driver_credentials_unavailable".to_owned(),
+                    severity: "error".to_owned(),
+                    title: format!("{} credentials missing; sign in on the host", driver_display_name(&block.driver)),
+                    body: format!("{}\n\nNew dispatch avoids this driver. Sign in to its CLI on this host. Authentication is checked every minute and dispatch resumes automatically after a successful probe. Item retries are unchanged.", block.provider_message),
+                };
+            }
             let when = if block.probing {
                 format!("A re-probe is held {}", boss_engine_utils::epoch_time::due_phrase(block.until_epoch_s, now_epoch_s))
             } else if block.reset_reported {
@@ -147,6 +210,16 @@ fn format_effective(split: Option<&DriverTrafficSplit>) -> String {
     }
 }
 
+async fn recover_credential_holds(work_db: &WorkDb, quota: &boss_engine_driver_quota::QuotaCache) -> Result<bool> {
+    let mut changed = false;
+    for (driver, failure) in work_db.driver_credential_failures()? {
+        if quota.probe_credentials(&driver).await {
+            changed |= work_db.clear_driver_credential_failure(&driver, &failure.generation)?;
+        }
+    }
+    Ok(changed)
+}
+
 impl ServerState {
     pub(super) fn traffic_split_event(&self) -> FrontendEvent {
         match self.work_db.driver_availability() {
@@ -168,6 +241,14 @@ impl ServerState {
                 tracing::warn!(?error, "driver availability: could not load quota health");
                 Vec::new()
             }
+        }
+    }
+
+    async fn recover_driver_credentials(self: &Arc<Self>) {
+        match recover_credential_holds(&self.work_db, &self.driver_quota).await {
+            Ok(true) => self.execution_coordinator.kick(),
+            Ok(false) => {}
+            Err(error) => tracing::error!(?error, "could not recover driver credential holds"),
         }
     }
 
@@ -204,7 +285,13 @@ impl ServerState {
         let Some(wheel) = self.timer_wheel.get() else {
             return;
         };
-        match availability.blocked.iter().map(|block| block.until_epoch_s).min() {
+        match availability
+            .blocked
+            .iter()
+            .filter(|block| !block.credentials)
+            .map(|block| block.until_epoch_s)
+            .min()
+        {
             Some(until) => {
                 let now = boss_engine_utils::epoch_time::now_epoch_secs();
                 let delay = Duration::from_secs(u64::try_from(until.saturating_sub(now).max(0)).unwrap_or(0));
@@ -256,7 +343,11 @@ impl ServerState {
                                 continue;
                             }
                         }
-                        _ = fallback.tick() => {}
+                        _ = fallback.tick() => {
+                            if let Some(state) = weak_state.upgrade() {
+                                state.recover_driver_credentials().await;
+                            }
+                        }
                     }
                     let Some(state) = weak_state.upgrade() else {
                         return;

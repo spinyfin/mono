@@ -333,6 +333,14 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             let recover_terminal = name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG
                 && !enabled
                 && should_recover_terminal_after_disabling_chat(&server_state);
+            if name == boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG {
+                if let Err(err) = server_state.work_db.set_driver_credential_availability(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             if recover_terminal && server_state.app_session.lock().await.is_some() {
                 let state = server_state.clone();
@@ -376,6 +384,14 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 source = %source,
                 "feature-flags: flag override cleared",
             );
+            if name == boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG {
+                if let Err(err) = server_state.work_db.set_driver_credential_availability(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
         }
         Err(err) => send_work_error(&sink, &request_id, &err),

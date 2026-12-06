@@ -1872,7 +1872,13 @@ impl ExecutionRunner for PaneSpawnRunner {
                     "spawn confirmation failed; reaping the worker pane",
                 );
                 spawner.reap_worker_pane(&execution.id).await;
-                return Err(err);
+                let credential = err
+                    .downcast_ref::<boss_tmux::BlockingDialogOnScreen>()
+                    .and_then(|dialog| driver.credential_failure_for_dialog(&dialog.marker));
+                return Err(match credential {
+                    Some(credential) => err.context(credential),
+                    None => err,
+                });
             }
         }
 

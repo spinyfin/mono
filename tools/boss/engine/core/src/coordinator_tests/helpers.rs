@@ -595,6 +595,7 @@ pub(super) struct FakeExecutionRunner {
     /// `BlockingDialogOnScreen` so the coordinator's spawn-failure arm
     /// can downcast it the same way a real pane-spawn refusal does.
     pub(super) fail_blocking_dialog: bool,
+    pub(super) fail_credentials: bool,
     /// Fail this many `run_execution` calls (with `fail_message`), then
     /// behave as otherwise configured. Unlike the all-or-nothing `fail`, this lets one
     /// runner model a spawn path that is broken and then recovers — the
@@ -657,6 +658,7 @@ impl Default for FakeExecutionRunner {
             fail_context: None,
             fail_source: None,
             fail_blocking_dialog: false,
+            fail_credentials: false,
             fail_remaining: std::sync::atomic::AtomicUsize::new(0),
             slot_busy: false,
             viewer_abort_failed: false,
@@ -735,6 +737,13 @@ impl ExecutionRunner for FakeExecutionRunner {
         if let Some(source) = self.fail_source.clone() {
             return Err(anyhow::Error::from(source));
         }
+        if self.fail_credentials {
+            return Err(anyhow::Error::new(crate::driver::DriverCredentialsUnavailable::new(
+                "claude",
+                "CLI requested sign-in",
+            ))
+            .context("provisioning worker home"));
+        }
         if self.fail_blocking_dialog {
             return Err(anyhow::Error::new(boss_tmux::BlockingDialogOnScreen {
                 marker: "Do you want to proceed?".into(),
@@ -747,6 +756,7 @@ impl ExecutionRunner for FakeExecutionRunner {
         }
         if self.fail_driver_wait {
             return Err(anyhow::Error::new(boss_work_db::DriverAllocationWait {
+                credentials: false,
                 drivers: vec!["claude".to_owned()],
                 until_epoch_s: boss_engine_utils::epoch_time::now_epoch_secs() + 3600,
                 split: None,

@@ -965,7 +965,11 @@ mod dispatch_review_recovery;
 #[cfg(test)]
 mod dispatch_review_recovery_tests;
 mod driver_allocation;
+mod driver_credentials;
+#[cfg(test)]
+mod driver_credentials_tests;
 mod driver_exhaustion;
+pub use driver_credentials::*;
 #[cfg(test)]
 mod driver_exhaustion_tests;
 mod driver_lookup;

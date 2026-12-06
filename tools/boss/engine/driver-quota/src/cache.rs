@@ -110,6 +110,19 @@ impl QuotaCache {
             .clone()
     }
 
+    /// Fresh authenticated provider reading, independent of cached UI figures.
+    /// Unknown, failed, or timed-out probes cannot restore dispatch.
+    pub async fn probe_credentials(&self, driver: &str) -> bool {
+        let Some(probe) = self.probes.iter().find(|probe| probe.driver() == driver) else {
+            return false;
+        };
+        let _cycle = self.locks.cycle.lock().await;
+        matches!(
+            tokio::time::timeout(self.probe_timeout, probe.probe()).await,
+            Ok(DriverQuotaOutcome::Reading(_))
+        )
+    }
+
     /// Override the timing policy. Tests use this to avoid sleeping.
     #[cfg(test)]
     pub fn with_policy(mut self, ttl: Duration, min_refresh_interval: Duration, probe_timeout: Duration) -> Self {
@@ -313,6 +326,43 @@ mod tests {
     use async_trait::async_trait;
     use boss_protocol::{DriverQuotaReading, DriverQuotaWindow};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CredentialProbe(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl DriverQuotaProbe for CredentialProbe {
+        fn driver(&self) -> &'static str {
+            "agy"
+        }
+        async fn probe(&self) -> DriverQuotaOutcome {
+            if self.0.load(Ordering::SeqCst) {
+                CountingProbe::new("agy", 100.0).probe().await
+            } else {
+                DriverQuotaOutcome::Unavailable {
+                    kind: DriverQuotaFailureKind::NotAuthenticated,
+                    reason: "sign in".into(),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_recovery_requires_a_fresh_success_even_with_a_cached_reading() {
+        let probe = Arc::new(CredentialProbe(std::sync::atomic::AtomicBool::new(true)));
+        let cache = QuotaCache::new(vec![probe.clone()]);
+        assert!(matches!(
+            cache.snapshot(false).await.entries[0].outcome,
+            DriverQuotaOutcome::Reading(_)
+        ));
+        probe.0.store(false, Ordering::SeqCst);
+        assert!(!cache.probe_credentials("agy").await);
+        assert!(!cache.probe_credentials("unknown").await);
+        probe.0.store(true, Ordering::SeqCst);
+        assert!(
+            cache.probe_credentials("agy").await,
+            "authenticated even when quota is exhausted"
+        );
+    }
 
     struct CountingProbe {
         driver: &'static str,

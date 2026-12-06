@@ -16,6 +16,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use crate::DriverCredentialsUnavailable;
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 
@@ -91,17 +92,22 @@ fn owner_failure(status: std::process::ExitStatus) -> String {
 
 /// Inspect only the bridge, never the contents or items in the keychain.
 pub(super) fn validate_bridge(home: &Path, source: Option<&Path>) -> anyhow::Result<()> {
-    let source = source.with_context(|| format!("{ERROR_PREFIX}: host login keychain is missing"))?;
+    let source = source.ok_or_else(|| DriverCredentialsUnavailable::new("agy", "host login keychain is missing"))?;
     let bridge = home.join(LOGIN_KEYCHAIN_LEAF);
     let target = fs::read_link(&bridge)
         .with_context(|| format!("{ERROR_PREFIX}: login keychain bridge is missing or is not a symlink"))?;
     if target != source {
         bail!("{ERROR_PREFIX}: login keychain bridge points to a different host store");
     }
-    let metadata = fs::metadata(&bridge)
-        .with_context(|| format!("{ERROR_PREFIX}: login keychain bridge target is unavailable"))?;
+    let metadata = fs::metadata(&bridge).context(DriverCredentialsUnavailable::new(
+        "agy",
+        "login keychain bridge target is unavailable",
+    ))?;
     if !metadata.is_file() || metadata.len() == 0 {
-        bail!("{ERROR_PREFIX}: login keychain bridge target is not a nonempty regular file");
+        bail!(DriverCredentialsUnavailable::new(
+            "agy",
+            "login keychain bridge target is not a nonempty regular file"
+        ));
     }
     Ok(())
 }
@@ -109,12 +115,16 @@ pub(super) fn validate_bridge(home: &Path, source: Option<&Path>) -> anyhow::Res
 /// The CLI's log is the evidence; never include raw probe output in an error.
 pub(super) fn verify_probe(status: std::process::ExitStatus, log: &str) -> anyhow::Result<()> {
     if !status.success() {
-        bail!("{ERROR_PREFIX}: agy models authentication check failed ({status}); see control/agy-models-probe.log");
+        bail!(DriverCredentialsUnavailable::new(
+            "agy",
+            format!("agy models authentication check failed ({status}); see control/agy-models-probe.log")
+        ));
     }
     if !log.lines().any(|line| line.contains(AUTHENTICATED)) {
-        bail!(
-            "{ERROR_PREFIX}: agy models exited successfully without authentication evidence; see control/agy-models-probe.log"
-        );
+        bail!(DriverCredentialsUnavailable::new(
+            "agy",
+            "agy models exited successfully without authentication evidence; see control/agy-models-probe.log"
+        ));
     }
     Ok(())
 }

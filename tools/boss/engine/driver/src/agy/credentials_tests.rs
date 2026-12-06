@@ -91,6 +91,21 @@ fn owner_exit_codes_name_the_failure_stage_without_secrets() {
 }
 
 #[test]
+fn sign_in_dialog_is_typed_but_approval_dialogs_are_not_credentials() {
+    use crate::AgentDriver;
+    let driver = crate::AgyDriver::default();
+    let error = driver.credential_failure_for_dialog("Select login method:").unwrap();
+    assert_eq!(error.driver, "agy");
+    assert!(error.reason.contains("sign-in"));
+    assert!(driver.credential_failure_for_dialog("Run this command?").is_none());
+    assert!(
+        driver
+            .credential_failure_for_dialog("Do you trust the contents of this project?")
+            .is_none()
+    );
+}
+
+#[test]
 fn bridge_follows_atomic_replacement_and_rejects_missing_empty_or_wrong_store() {
     let tmp = tempfile::tempdir().unwrap();
     let host = tmp.path().join("host-keychain");
@@ -135,7 +150,10 @@ fn probe_requires_success_and_authentication_without_echoing_output() {
     let authenticated = format!("{AUTHENTICATED} keyring\n");
     verify_probe(success, &authenticated).unwrap();
     for (status, log) in [(failed, authenticated.as_str()), (success, "secret sentinel")] {
-        let error = verify_probe(status, log).unwrap_err().to_string();
+        let error = verify_probe(status, log).unwrap_err().context("live posture probe");
+        assert!(error.is::<crate::DriverCredentialsUnavailable>());
+        let error = format!("{error:#}");
+        let error = error.strip_prefix("live posture probe: ").unwrap();
         assert!(error.starts_with(ERROR_PREFIX), "{error}");
         assert!(!error.contains("secret sentinel"));
     }
@@ -186,6 +204,7 @@ fn failed_provisioning_keeps_probe_log_and_fallback_metadata_without_echoing_sec
         let workspace = tmp.path().join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         let error = super::super::home::provision_agy_home(&workspace, "brief", &run).unwrap_err();
+        assert!(error.is::<crate::DriverCredentialsUnavailable>());
         let error = format!("{error:#}");
         assert!(error.contains(ERROR_PREFIX), "{error}");
         assert!(!error.contains("secret sentinel"));

@@ -71,12 +71,14 @@ impl DriverExhaustion {
 
 /// One driver currently withheld from allocated work, matching
 /// [`available_drivers`] with no probe owner.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct ActiveDriverBlock {
     pub driver: String,
     pub provider_message: String,
     pub until_epoch_s: i64,
     pub probing: bool,
+    pub credentials: bool,
     /// `until_epoch_s` is the provider's reported reset, not a fallback
     /// re-probe time.
     pub reset_reported: bool,
@@ -109,9 +111,17 @@ pub struct DriverAllocationWait {
     pub drivers: Vec<String>,
     pub until_epoch_s: i64,
     pub split: Option<boss_protocol::DriverTrafficSplit>,
+    pub credentials: bool,
 }
 impl std::fmt::Display for DriverAllocationWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.credentials {
+            return write!(
+                f,
+                "Waiting for {} credentials; sign in on the host. Authentication is checked automatically.",
+                self.drivers.join(", ")
+            );
+        }
         write!(
             f,
             "Waiting for {} quota reset at {}",
@@ -398,18 +408,29 @@ pub(crate) fn available_drivers<'a>(
 ) -> Result<AvailableDrivers<'a>> {
     let entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let credentials = super::driver_credentials::active(conn)?;
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers
         .iter()
         .copied()
-        .partition(|driver| driver_blocking_until(&entries, driver, probe, now).is_none());
+        .partition(|driver| {
+            !credentials.contains_key(*driver)
+                && driver_blocking_until(&entries, driver, probe, now).is_none()
+        });
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
         return Err(DriverAllocationWait {
             drivers: drivers.iter().map(|s| (*s).to_owned()).collect(),
             split: None,
+            credentials: drivers.iter().any(|driver| credentials.contains_key(*driver)),
             until_epoch_s: drivers
                 .iter()
-                .filter_map(|d| driver_blocking_until(&entries, d, probe, now))
+                .filter_map(|d| {
+                    if credentials.contains_key(*d) {
+                        Some(now + 60)
+                    } else {
+                        driver_blocking_until(&entries, d, probe, now)
+                    }
+                })
                 .min()
                 .unwrap_or(now),
         }
@@ -429,18 +450,29 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     }
     let entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let credentials = super::driver_credentials::active(conn)?;
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers
         .iter()
         .copied()
-        .partition(|driver| driver_refusal_blocking_until(&entries, driver, probe, now).is_none());
+        .partition(|driver| {
+            !credentials.contains_key(*driver)
+                && driver_refusal_blocking_until(&entries, driver, probe, now).is_none()
+        });
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
         return Err(DriverAllocationWait {
             drivers: drivers.iter().map(|s| (*s).to_owned()).collect(),
             split: None,
+            credentials: drivers.iter().any(|driver| credentials.contains_key(*driver)),
             until_epoch_s: drivers
                 .iter()
-                .filter_map(|d| driver_refusal_blocking_until(&entries, d, probe, now))
+                .filter_map(|d| {
+                    if credentials.contains_key(*d) {
+                        Some(now + 60)
+                    } else {
+                        driver_refusal_blocking_until(&entries, d, probe, now)
+                    }
+                })
                 .min()
                 .unwrap_or(now),
         }
@@ -655,13 +687,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         if let Some(entry) = entries.get(driver)
             && entry.until_epoch_s > now
         {
-            blocked.push(ActiveDriverBlock {
-                driver: driver.to_owned(),
-                provider_message: entry.provider_message.clone(),
-                until_epoch_s: entry.until_epoch_s,
-                probing: entry.probe_execution_id.is_some(),
-                reset_reported: entry.reset_reported,
-            });
+            blocked.push(ActiveDriverBlock::builder().driver(driver).provider_message(entry.provider_message.clone()).until_epoch_s(entry.until_epoch_s).probing(entry.probe_execution_id.is_some()).credentials(false).reset_reported(entry.reset_reported).build());
         }
         let Some(block) = binding_blocking_allowance(&entries, driver, None, now) else {
             available.push(driver);
@@ -687,6 +713,22 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
             )
         });
     }
+    for (driver, failure) in super::driver_credentials::active(conn)? {
+        available.retain(|candidate| *candidate != driver);
+        blocked.retain(|block| block.driver != driver);
+        exclusions.push(format!("{driver} excluded: credentials missing; sign in on the host"));
+        blocked.push(
+            ActiveDriverBlock::builder()
+                .driver(driver)
+                .provider_message(failure.reason)
+                .until_epoch_s(now + 60)
+                .probing(false)
+                .credentials(true)
+                .reset_reported(false)
+                .build(),
+        );
+    }
+
     let (effective, all_unavailable) = match configured.renormalised_over(&available) {
         Ok(split) => (Some(split), false),
         Err(_) => (None, true),
@@ -985,7 +1027,7 @@ impl WorkDb {
 
 /// Only quota-owned ready rows may lose their deadline. Reuse allocation so
 /// explicit pins, pool drivers, capability gates and the split remain authoritative.
-fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEvents) -> Result<()> {
+pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEvents) -> Result<()> {
     let ids = {
         let mut stmt = conn.prepare(
             "SELECT id FROM work_executions

@@ -265,6 +265,11 @@ impl AgentDriver for AgyDriver {
         })
     }
 
+    fn credential_failure_for_dialog(&self, marker: &str) -> Option<crate::DriverCredentialsUnavailable> {
+        (marker == "Select login method:")
+            .then(|| crate::DriverCredentialsUnavailable::new("agy", "CLI requested sign-in"))
+    }
+
     fn launcher_starting_markers(&self) -> Vec<String> {
         vec![
             "Welcome to Antigravity CLI!".into(),
