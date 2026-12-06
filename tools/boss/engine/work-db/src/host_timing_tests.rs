@@ -275,7 +275,27 @@ fn live_execution_ids_for_host_skips_terminal_rows() {
     let queued = crate::test_support::create_ready_chore_execution(&db, &task.id);
     db.mark_execution_orphaned(&queued.id, "historical").unwrap();
     let ids = db.live_execution_ids_for_host(LOCAL_HOST_ID).unwrap();
-    assert_eq!(ids, vec![live.id]);
+    assert_eq!(ids, vec![live.id.clone()]);
+    let session = open_session(&db, sample("boot-1", BASE_WALL_MS, 1_000, 1_000));
+    let missing = db
+        .live_execution_ids_missing_start_samples(LOCAL_HOST_ID, &session.session.id)
+        .unwrap();
+    assert_eq!(missing, vec![live.id.clone()]);
+
+    db.persist_host_timing_step(
+        PersistHostTimingStep::builder()
+            .session_id(session.session.id.clone())
+            .sample(sample("boot-1", BASE_WALL_MS, 1_000, 1_000))
+            .trigger(HostClockSampleTrigger::ExecutionStart)
+            .execution_id(live.id.clone())
+            .build(),
+    )
+    .unwrap();
+    assert!(
+        db.live_execution_ids_missing_start_samples(LOCAL_HOST_ID, &session.session.id)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

@@ -71,7 +71,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             read_uncertainty_ns INTEGER NOT NULL,
             trigger TEXT NOT NULL CHECK (trigger IN (
                 'startup', 'periodic', 'shutdown', 'execution_start', 'execution_end',
-                'recovery', 'execution_recovery'
+                'recovery', 'execution_recovery', 'execution_uncertain'
             )),
             execution_id TEXT
         );
@@ -168,6 +168,10 @@ pub enum HostClockSampleTrigger {
     /// Fresh clock reading taken on restart for an execution that is still live
     /// (`execution_id` is `Some(...)`).
     ExecutionRecovery,
+    /// Fresh clock reading stored because this process observed a live execution
+    /// with no `execution_start` or `execution_recovery` sample. The wall time
+    /// is the observation, not a reconstructed start boundary.
+    ExecutionUncertain,
 }
 
 impl HostClockSampleTrigger {
@@ -180,6 +184,7 @@ impl HostClockSampleTrigger {
             Self::ExecutionEnd => "execution_end",
             Self::Recovery => "recovery",
             Self::ExecutionRecovery => "execution_recovery",
+            Self::ExecutionUncertain => "execution_uncertain",
         }
     }
 }
@@ -202,6 +207,7 @@ impl FromStr for HostClockSampleTrigger {
             "execution_end" => Ok(Self::ExecutionEnd),
             "recovery" => Ok(Self::Recovery),
             "execution_recovery" => Ok(Self::ExecutionRecovery),
+            "execution_uncertain" => Ok(Self::ExecutionUncertain),
             other => bail!("unknown host clock sample trigger: {other}"),
         }
     }
@@ -1295,6 +1301,29 @@ impl WorkDb {
         )?;
         let rows = stmt
             .query_map(params![host_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Non-terminal executions on `host_id` that have no start-boundary
+    /// evidence (`execution_start`, `execution_recovery`, or
+    /// `execution_uncertain`) in `session_id`.
+    pub fn live_execution_ids_missing_start_samples(&self, host_id: &str, session_id: &str) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT we.id FROM work_executions we
+             WHERE COALESCE(we.host_id, 'local') = ?1
+               AND we.status IN ('running', 'waiting_human')
+               AND NOT EXISTS (
+                   SELECT 1 FROM host_clock_samples s
+                    WHERE s.execution_id = we.id
+                      AND s.session_id = ?2
+                      AND s.trigger IN ('execution_start', 'execution_recovery', 'execution_uncertain')
+               )
+             ORDER BY we.started_at ASC, we.id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![host_id, session_id], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }

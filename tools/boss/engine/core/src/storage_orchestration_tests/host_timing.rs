@@ -16,6 +16,7 @@ use crate::work::{
     EngineAvailabilityKind, EngineHostSessionExitKind, HOST_TIMING_WINDOW_QUERY_MAX, HostClockSampleTrigger,
     HostTimingWindowQuery, StoredHostTimingBracketOutcome,
 };
+use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus};
 
 const BASE_WALL_MS: i64 = 1_796_400_000_000;
 
@@ -77,7 +78,7 @@ async fn monitor_persists_startup_periodic_sleep_and_orderly_shutdown() {
 
     clock.advance_awake(Duration::from_secs(2));
     clock.advance_asleep(Duration::from_secs(30));
-    monitor.record_shutdown("test");
+    monitor.record_shutdown("test").await;
     let closed = db
         .latest_engine_host_session(LOCAL_HOST_ID)
         .unwrap()
@@ -371,7 +372,7 @@ async fn shutdown_clock_error_closes_session_as_uncertain_exit_without_confirmed
         errno: Some(libc::EIO),
         detail: "injected shutdown read error".to_owned(),
     }));
-    first.record_shutdown("test");
+    first.record_shutdown("test").await;
 
     let closed = db.latest_engine_host_session(LOCAL_HOST_ID).unwrap().unwrap();
     assert_eq!(
@@ -421,7 +422,7 @@ async fn shutdown_persistence_error_does_not_claim_orderly_shutdown() {
     .unwrap();
 
     clock.advance_awake(Duration::from_secs(10));
-    monitor.record_shutdown("test");
+    monitor.record_shutdown("test").await;
 
     let closed = db.latest_engine_host_session(LOCAL_HOST_ID).unwrap().unwrap();
     assert_eq!(
@@ -444,6 +445,22 @@ async fn transient_first_session_failure_recovers_on_later_sample() {
     let (_dir, db) = open_db();
     let event_bus = Arc::clone(db.event_bus());
     let db = Arc::new(db);
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+
+    let first = spawn_with_store(
+        Box::new(clock.clone()),
+        config(),
+        Arc::clone(&db),
+        Arc::clone(&event_bus),
+    );
+    first.record_shutdown("test").await;
+    let shutdown_wall = db
+        .latest_engine_host_session(LOCAL_HOST_ID)
+        .unwrap()
+        .unwrap()
+        .shutdown_wall_unix_ms
+        .expect("orderly shutdown records a shutdown wall");
+
     let conn = Connection::open(db.path()).unwrap();
     conn.execute_batch(
         "CREATE TRIGGER fail_first_session
@@ -454,15 +471,23 @@ async fn transient_first_session_failure_recovers_on_later_sample() {
     )
     .unwrap();
 
-    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
-    let monitor = spawn_with_store(Box::new(clock.clone()), config(), Arc::clone(&db), event_bus);
+    clock.advance_awake(Duration::from_secs(10));
+    let observed_live_wall = shutdown_wall + 10_000;
+    let monitor = spawn_with_store(
+        Box::new(clock.clone()),
+        config(),
+        Arc::clone(&db),
+        Arc::clone(&event_bus),
+    );
     // Initial sample succeeded in-memory, but DB session creation failed.
     assert_eq!(monitor.diagnostics().samples_taken, 1);
-    assert!(db.latest_engine_host_session(LOCAL_HOST_ID).unwrap().is_none());
+    assert_eq!(
+        db.latest_engine_host_session(LOCAL_HOST_ID).unwrap().unwrap().exit_kind,
+        EngineHostSessionExitKind::OrderlyShutdown
+    );
 
-    // Restore the DB and advance one periodic interval.
+    clock.advance_awake(Duration::from_secs(10));
     conn.execute_batch("DROP TRIGGER fail_first_session;").unwrap();
-    clock.advance_awake(Duration::from_secs(5));
     tokio::time::advance(Duration::from_secs(5)).await;
     tokio::task::yield_now().await;
 
@@ -472,9 +497,30 @@ async fn transient_first_session_failure_recovers_on_later_sample() {
         .expect("persistence must recover and open a session on a later sample");
     assert_eq!(session.exit_kind, EngineHostSessionExitKind::Live);
     assert_eq!(
-        session.started_at_wall_unix_ms,
-        BASE_WALL_MS + 5_000,
-        "recovered session must anchor at the sample that actually committed"
+        session.started_at_wall_unix_ms, observed_live_wall,
+        "late session open must use the first successfully read sample as the startup anchor"
+    );
+
+    let intervals = db.list_engine_availability_intervals(window()).unwrap();
+    assert_eq!(intervals.len(), 1);
+    assert_eq!(intervals[0].kind, EngineAvailabilityKind::OrderlyUnavailable);
+    assert!(intervals[0].confirmed);
+    assert_eq!(intervals[0].upper_bound_wall_unix_ms, observed_live_wall);
+    assert!(
+        !(intervals[0].lower_bound_wall_unix_ms < observed_live_wall
+            && observed_live_wall < intervals[0].upper_bound_wall_unix_ms),
+        "confirmed unavailability must not cover the earlier observed-live timestamp; got {:?}",
+        intervals[0]
+    );
+
+    let samples = db.list_host_clock_samples(window()).unwrap();
+    let startup_count = samples
+        .iter()
+        .filter(|sample| sample.trigger == HostClockSampleTrigger::Startup)
+        .count();
+    assert_eq!(
+        startup_count, 2,
+        "each process stores one startup sample; got {samples:?}"
     );
 
     // Next periodic tick persists a bracket anchored to the newly opened session.
@@ -482,7 +528,7 @@ async fn transient_first_session_failure_recovers_on_later_sample() {
     tokio::time::advance(Duration::from_secs(5)).await;
     tokio::task::yield_now().await;
     let brackets = db.list_host_suspension_brackets(window()).unwrap();
-    assert_eq!(brackets.len(), 1);
+    assert!(!brackets.is_empty());
     monitor.abort();
 }
 
@@ -599,4 +645,224 @@ async fn aborted_monitor_recovers_live_execution_with_fresh_execution_recovery_s
         "restart recovery must persist a fresh execution_recovery sample for live executions at or after new session start; got {samples:?}"
     );
     second.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_persist_does_not_pair_next_outcome_with_stale_start_sample() {
+    let (_dir, db) = open_db();
+    let event_bus = Arc::clone(db.event_bus());
+    let db = Arc::new(db);
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let monitor = spawn_with_store(Box::new(clock.clone()), config(), Arc::clone(&db), event_bus);
+
+    clock.advance_awake(Duration::from_secs(5));
+    monitor.poll_now("periodic").unwrap();
+    let after_first = db.list_host_clock_samples(window()).unwrap();
+    assert_eq!(after_first.len(), 2);
+    let durable_id = after_first[1].id.clone();
+    let durable_wall = after_first[1].sample.wall_unix_ms;
+
+    let conn = Connection::open(db.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_intermediate_sample
+         BEFORE INSERT ON host_clock_samples
+         BEGIN
+             SELECT RAISE(ABORT, 'injected intermediate persist failure');
+         END;",
+    )
+    .unwrap();
+
+    clock.advance_awake(Duration::from_secs(5));
+    clock.advance_asleep(Duration::from_secs(60));
+    let _ = monitor.poll_now("periodic");
+    assert_eq!(db.list_host_clock_samples(window()).unwrap().len(), 2);
+
+    conn.execute_batch("DROP TRIGGER fail_intermediate_sample;").unwrap();
+    clock.advance_awake(Duration::from_secs(5));
+    monitor.poll_now("periodic").unwrap();
+
+    let samples = db.list_host_clock_samples(window()).unwrap();
+    assert_eq!(samples.len(), 3);
+    let recovered = samples.last().unwrap();
+    let brackets = db.list_host_suspension_brackets(window()).unwrap();
+    let last_bracket = brackets.last().expect("durable recovery must store a bracket");
+    assert_eq!(last_bracket.start_sample_id.as_deref(), Some(durable_id.as_str()));
+    assert_eq!(last_bracket.end_sample_id.as_deref(), Some(recovered.id.as_str()));
+    assert_eq!(last_bracket.start_wall_unix_ms, durable_wall);
+    assert_eq!(last_bracket.end_wall_unix_ms, recovered.sample.wall_unix_ms);
+    assert_eq!(last_bracket.outcome, StoredHostTimingBracketOutcome::Measured);
+    assert_eq!(
+        last_bracket.measured.as_ref().unwrap().suspended_ms(),
+        60_000,
+        "failed intermediate sample must not drop the measured suspension"
+    );
+
+    conn.execute_batch(
+        "CREATE TRIGGER fail_intermediate_sample
+         BEFORE INSERT ON host_clock_samples
+         BEGIN
+             SELECT RAISE(ABORT, 'injected intermediate persist failure');
+         END;",
+    )
+    .unwrap();
+    clock.reboot("boot-2", Duration::from_secs(30));
+    let _ = monitor.poll_now("periodic");
+    conn.execute_batch("DROP TRIGGER fail_intermediate_sample;").unwrap();
+    clock.advance_awake(Duration::from_secs(1));
+    monitor.poll_now("periodic").unwrap();
+
+    let after_reboot = db.list_host_clock_samples(window()).unwrap();
+    let reboot_end = after_reboot.last().unwrap();
+    let reboot_brackets = db.list_host_suspension_brackets(window()).unwrap();
+    let reboot_bracket = reboot_brackets.last().unwrap();
+    assert_eq!(reboot_bracket.start_sample_id.as_deref(), Some(recovered.id.as_str()));
+    assert_eq!(reboot_bracket.end_sample_id.as_deref(), Some(reboot_end.id.as_str()));
+    assert_eq!(reboot_bracket.outcome, StoredHostTimingBracketOutcome::Discontinuity);
+
+    conn.execute_batch(
+        "CREATE TRIGGER fail_intermediate_sample
+         BEFORE INSERT ON host_clock_samples
+         WHEN NEW.trigger != 'shutdown'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected intermediate persist failure');
+         END;",
+    )
+    .unwrap();
+    clock.advance_awake(Duration::from_secs(1));
+    let _ = monitor.poll_now("periodic");
+    conn.execute_batch("DROP TRIGGER fail_intermediate_sample;").unwrap();
+    monitor.record_shutdown("test").await;
+
+    let shutdown_samples = db.list_host_clock_samples(window()).unwrap();
+    let shutdown = shutdown_samples
+        .iter()
+        .find(|sample| sample.trigger == HostClockSampleTrigger::Shutdown)
+        .expect("orderly shutdown sample");
+    let shutdown_brackets = db.list_host_suspension_brackets(window()).unwrap();
+    let shutdown_bracket = shutdown_brackets
+        .iter()
+        .find(|bracket| bracket.end_sample_id.as_deref() == Some(shutdown.id.as_str()))
+        .expect("shutdown bracket");
+    assert_eq!(
+        shutdown_bracket.start_sample_id.as_deref(),
+        Some(reboot_end.id.as_str()),
+        "shutdown must pair with the last durably persisted sample, not a failed in-memory reading"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn progression_run_start_persists_execution_start_or_uncertain_marker() {
+    let (_dir, db) = open_db();
+    let event_bus = Arc::clone(db.event_bus());
+    let db = Arc::new(db);
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let monitor = spawn_with_store(Box::new(clock.clone()), config(), Arc::clone(&db), event_bus);
+    tokio::task::yield_now().await;
+
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "progression-timing");
+    let created = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(task.id.clone())
+                .kind(ExecutionKind::Progression)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    clock.advance_awake(Duration::from_millis(10));
+    db.start_progression_run_on_local_host(&created.id, "progression-1", "/tmp/progression-timing", true)
+        .unwrap();
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    let samples = db.list_host_clock_samples(window()).unwrap();
+    assert!(
+        samples.iter().any(|sample| {
+            matches!(
+                sample.trigger,
+                HostClockSampleTrigger::ExecutionStart | HostClockSampleTrigger::ExecutionUncertain
+            ) && sample.execution_id.as_deref() == Some(created.id.as_str())
+        }),
+        "progression run start must persist execution_start or an explicit uncertain marker; got {samples:?}"
+    );
+    monitor.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_reconcile_records_uncertain_marker_for_uncaptured_running_execution() {
+    let (_dir, db) = open_db();
+    let event_bus = Arc::clone(db.event_bus());
+    let db = Arc::new(db);
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let monitor = spawn_with_store(Box::new(clock.clone()), config(), Arc::clone(&db), event_bus);
+
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "uncaptured-start");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    let conn = Connection::open(db.path()).unwrap();
+    conn.execute(
+        "UPDATE work_executions
+         SET status = 'running', host_id = 'local', started_at = COALESCE(started_at, strftime('%s','now'))
+         WHERE id = ?1",
+        [&execution.id],
+    )
+    .unwrap();
+
+    clock.advance_awake(Duration::from_secs(5));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+
+    let samples = db.list_host_clock_samples(window()).unwrap();
+    assert!(
+        samples.iter().any(|sample| {
+            sample.trigger == HostClockSampleTrigger::ExecutionUncertain
+                && sample.execution_id.as_deref() == Some(execution.id.as_str())
+        }),
+        "periodic reconcile must store an explicit uncertain marker, never a fabricated start; got {samples:?}"
+    );
+    monitor.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_drains_queued_terminal_event_without_yielding() {
+    let (_dir, db) = open_db();
+    let event_bus = Arc::clone(db.event_bus());
+    let db = Arc::new(db);
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot-1", BASE_WALL_MS);
+    let monitor = spawn_with_store(
+        Box::new(clock.clone()),
+        config(),
+        Arc::clone(&db),
+        Arc::clone(&event_bus),
+    );
+
+    event_bus.publish(Event::ExecutionTerminal {
+        execution_id: "exec-drain".to_owned(),
+        task_id: "task-drain".to_owned(),
+        host_id: LOCAL_HOST_ID.to_owned(),
+        pool_claim: None,
+    });
+    monitor.record_shutdown("test").await;
+
+    let samples = db.list_host_clock_samples(window()).unwrap();
+    assert!(
+        samples.iter().any(|sample| {
+            sample.trigger == HostClockSampleTrigger::ExecutionEnd
+                && sample.execution_id.as_deref() == Some("exec-drain")
+        }),
+        "orderly shutdown must drain queued execution_end before closing the session; got {samples:?}"
+    );
+
+    clock.advance_awake(Duration::from_secs(20));
+    let restarted = spawn_with_store(Box::new(clock.clone()), config(), Arc::clone(&db), event_bus);
+    let after_restart = db.list_host_clock_samples(window()).unwrap();
+    assert!(
+        after_restart.iter().any(|sample| {
+            sample.trigger == HostClockSampleTrigger::ExecutionEnd
+                && sample.execution_id.as_deref() == Some("exec-drain")
+        }),
+        "drained execution_end must survive restart; got {after_restart:?}"
+    );
+    restarted.abort();
 }

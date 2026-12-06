@@ -2807,9 +2807,11 @@ async fn serve_scoped(
             signal = graceful_shutdown_signal() => {
                 tracing::info!(signal, "shutdown signal received; preserving workers");
                 boss_engine_runtime::audit::record_shutdown(format!("signal:{signal}"));
+                host_timing_monitor
+                    .record_shutdown(&format!("signal:{signal}"))
+                    .await;
                 boss_task_scope::shutdown().await;
                 server_state.shutdown_bg_coordinator().await;
-                host_timing_monitor.record_shutdown(&format!("signal:{signal}"));
                 server_state.shutdown_coordinator_chat().await;
                 boss_engine_runtime::ladder_lease_registry::release_all_on_shutdown(server_state.cube_client.as_ref()).await;
                 server_state
@@ -2831,9 +2833,9 @@ async fn serve_scoped(
             _ = shutdown_trigger_for_loop.notified() => {
                 tracing::info!("shutdown rpc accepted; preserving workers");
                 boss_engine_runtime::audit::record_shutdown("rpc");
+                host_timing_monitor.record_shutdown("rpc").await;
                 boss_task_scope::shutdown().await;
                 server_state.shutdown_bg_coordinator().await;
-                host_timing_monitor.record_shutdown("rpc");
                 server_state.shutdown_coordinator_chat().await;
                 boss_engine_runtime::ladder_lease_registry::release_all_on_shutdown(server_state.cube_client.as_ref()).await;
                 server_state
@@ -2850,7 +2852,7 @@ async fn serve_scoped(
             _ = orphan_trigger_for_loop.notified() => {
                 tracing::info!("orphan shutdown: test-fixture parent is gone; exiting");
                 boss_engine_runtime::audit::record_shutdown("orphan");
-                host_timing_monitor.record_shutdown("orphan");
+                host_timing_monitor.record_shutdown("orphan").await;
                 return Ok(());
             }
             accept = listener.accept() => {
