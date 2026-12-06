@@ -10,6 +10,7 @@ final class RefreshBannerGateTests: XCTestCase {
     private final class LayoutState: ObservableObject {
         @Published var refreshing = false
         var frame: CGRect?
+        var bannerSize: CGSize = .zero
     }
 
     func testRefreshOverlayKeepsContentFrameWhenIndicatorToggles() throws {
@@ -29,10 +30,20 @@ final class RefreshBannerGateTests: XCTestCase {
         let initial = try XCTUnwrap(state.frame)
         XCTAssertGreaterThan(initial.width, 0)
         XCTAssertGreaterThan(initial.height, 0)
+        XCTAssertEqual(state.bannerSize, .zero, "indicator must start hidden")
         for refreshing in [true, false, true, false] {
             state.refreshing = refreshing
             settle()
             XCTAssertEqual(try XCTUnwrap(state.frame), initial)
+            if refreshing {
+                XCTAssertGreaterThan(state.bannerSize.height, 0, "indicator must appear while refreshing")
+                XCTAssertGreaterThan(state.bannerSize.width, 0, "indicator must appear while refreshing")
+                XCTAssertLessThan(
+                    state.bannerSize.width, initial.width,
+                    "indicator must size to its content instead of spanning the board")
+            } else {
+                XCTAssertEqual(state.bannerSize.height, 0, "indicator must hide when refresh ends")
+            }
         }
         XCTAssertFalse(window.isVisible)
     }
@@ -55,6 +66,14 @@ final class RefreshBannerGateTests: XCTestCase {
                     isRefreshing: state.refreshing,
                     since: Date(timeIntervalSinceNow: -10),
                     progress: nil, failed: false, isConnected: true, retry: {})
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.onAppear { state.bannerSize = proxy.size }
+                                .onChange(of: proxy.size) { _, size in
+                                    state.bannerSize = size
+                                }
+                        }
+                    }
             }
         }
     }

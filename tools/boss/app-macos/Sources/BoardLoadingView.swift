@@ -70,7 +70,7 @@ struct BoardRefreshBanner: View {
     let retry: () -> Void
 
     var body: some View {
-        HStack {
+        HStack(spacing: 8) {
             if failed {
                 Text("Couldn’t refresh the board")
                 Button("Retry", action: retry).disabled(!isConnected)
@@ -83,11 +83,12 @@ struct BoardRefreshBanner: View {
                         .monospacedDigit()
                 }
             }
-            Spacer()
         }
         .font(.callout)
-        .padding(10)
-        .background(.regularMaterial)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .padding(12)
         .accessibilityIdentifier("board-refreshing")
     }
 }
@@ -235,12 +236,13 @@ struct DelayedBoardRefreshBanner: View {
     }
 }
 
-/// Refresh status floats above the loaded board without changing its proposal.
+/// Refresh status floats as a compact pill at the bottom-trailing corner so it
+/// takes no layout space and does not cover navigator chrome or column titles.
 struct BoardRefreshOverlay<Content: View, Banner: View>: View {
     @ViewBuilder let content: () -> Content
     @ViewBuilder let banner: () -> Banner
 
     var body: some View {
-        content().overlay(alignment: .top) { banner() }
+        content().overlay(alignment: .bottomTrailing) { banner().fixedSize() }
     }
 }
