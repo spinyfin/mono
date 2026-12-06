@@ -385,6 +385,19 @@ fn taxonomy_denial_fixtures() -> Vec<(&'static str, WorkerTierDenialReason, Opti
     ]
 }
 
+/// Verbs that require the human even for coordinator sessions (`RpcTier::BossOnly`).
+fn coordinator_human_only_fixtures() -> Vec<FrontendRequest> {
+    vec![
+        req(json!({"type": "set_feature_flag", "name": "ci_fix_standard_tier", "enabled": false})),
+        req(json!({"type": "unset_feature_flag", "name": "ci_fix_standard_tier_ab_split"})),
+        req(json!({
+            "type": "set_driver_traffic_split",
+            "split": {"claude": 25, "codex": 25, "grok": 25, "agy": 25},
+        })),
+        req(json!({"type": "set_codex_sol_percentage", "percentage": 50})),
+    ]
+}
+
 #[test]
 fn every_frontend_request_variant_has_an_explicit_decision_for_both_tiers() {
     let classified = classified_verbs();
@@ -401,7 +414,9 @@ fn every_frontend_request_variant_has_an_explicit_decision_for_both_tiers() {
     let progression_allowed: BTreeSet<String> = progression_allowed_fixtures().iter().map(variant_name).collect();
     let sanctioned: BTreeSet<String> = sanctioned_write_fixtures().iter().map(variant_name).collect();
     let worker_allowed: BTreeSet<String> = progression_allowed.union(&sanctioned).cloned().collect();
-    for verb in worker_allowed.iter() {
+    let coordinator_human_only: BTreeSet<String> = coordinator_human_only_fixtures().iter().map(variant_name).collect();
+    assert_eq!(coordinator_human_only.len(), 4);
+    for verb in worker_allowed.iter().chain(coordinator_human_only.iter()) {
         assert!(
             classified.contains(verb),
             "{verb} is not a classified FrontendRequest verb"
@@ -449,8 +464,22 @@ fn every_frontend_request_variant_has_an_explicit_decision_for_both_tiers() {
             let denial = progression.denial().expect("denied");
             assert_eq!(denial.reason, WorkerTierDenialReason::ProgressionScope, "{verb}");
         }
-        for tier in [RpcTier::User, RpcTier::AppOrBoss, RpcTier::BossOnly] {
+        for tier in [RpcTier::User, RpcTier::AppOrBoss] {
             assert!(verb_decision(tier, &request).is_allowed(), "{verb} / {tier:?}");
+        }
+        let boss_only = verb_decision(RpcTier::BossOnly, &request);
+        assert_eq!(
+            !boss_only.is_allowed(),
+            coordinator_human_only.contains(verb),
+            "{verb} / BossOnly"
+        );
+        if let Some(denial) = boss_only.denial() {
+            assert_eq!(denial.reason, WorkerTierDenialReason::HumanOnly, "{verb} / BossOnly");
+            assert_eq!(
+                denial.message, "This action requires the human; coordinator sessions cannot authorize it.",
+                "{verb} / BossOnly message"
+            );
+            assert_eq!(denial.use_instead, None, "{verb} / BossOnly redirect");
         }
         fixtures.insert(verb.clone());
     }
@@ -470,11 +499,24 @@ fn other_classes_are_denied_to_both_agent_tiers() {
 }
 
 #[test]
-fn trusted_tiers_allow_everything() {
-    for tier in [RpcTier::User, RpcTier::AppOrBoss, RpcTier::BossOnly] {
-        for request in denied_for_both_fixtures() {
+fn trusted_tiers_allow_everything_except_human_only_on_boss_only() {
+    for tier in [RpcTier::User, RpcTier::AppOrBoss] {
+        for request in denied_for_both_fixtures()
+            .into_iter()
+            .chain(coordinator_human_only_fixtures())
+        {
             assert!(verb_decision(tier, &request).is_allowed());
         }
+    }
+    for request in denied_for_both_fixtures() {
+        assert!(verb_decision(RpcTier::BossOnly, &request).is_allowed());
+    }
+    for request in coordinator_human_only_fixtures() {
+        let denial = verb_decision(RpcTier::BossOnly, &request)
+            .denial()
+            .cloned()
+            .expect("coordinator must be denied human-only verb");
+        assert_eq!(denial.reason, WorkerTierDenialReason::HumanOnly);
     }
 }
 

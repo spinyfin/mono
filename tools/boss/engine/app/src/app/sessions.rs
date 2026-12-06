@@ -89,6 +89,13 @@ pub(super) async fn handle_register_app_session(ctx: Dispatch, req: FrontendRequ
             && prior != observed
         {
             server_state.set_app_pid(observed);
+            boss_engine_runtime::audit::record_event(
+                "app_session_reattached",
+                &serde_json::json!({
+                    "prior_app_pid": prior,
+                    "app_pid": observed,
+                }),
+            );
             tracing::info!(
                 prior_app_pid = prior,
                 new_app_pid = observed,
@@ -336,6 +343,7 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
                 .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
                 .design_docs(&server_state.design_docs)
                 .maybe_engine_socket_path(server_state.coordinator_engine_socket())
+                .maybe_app_pid(server_state.current_app_pid())
                 .experiment_arms(experiment_arms.as_str())
                 .backend(desired_backend)
                 .chat(&chat_ctx)
@@ -1293,6 +1301,7 @@ impl CoordinatorReset {
                     .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
                     .design_docs(&server_state.design_docs)
                     .maybe_engine_socket_path(server_state.coordinator_engine_socket())
+                    .maybe_app_pid(server_state.current_app_pid())
                     .experiment_arms(experiment_arms.as_str())
                     .backend(desired_backend)
                     .chat(&chat_ctx)

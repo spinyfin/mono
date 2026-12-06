@@ -148,6 +148,15 @@ fn for_legacy_label_server_with_runner_refuses_the_real_runner() {
         error.to_string().contains("refusing to construct a legacy"),
         "error was: {error:#}"
     );
+    let stripped_error = Tmux::for_legacy_label_server_with_runner(
+        "/opt/homebrew/bin/tmux",
+        Arc::new(RealCommandRunner::without_boss_env()),
+    )
+    .unwrap_err();
+    assert!(
+        stripped_error.to_string().contains("refusing to construct a legacy"),
+        "error was: {stripped_error:#}"
+    );
 }
 
 /// A fake/stub runner can never reach a live server no matter what it is
@@ -339,6 +348,65 @@ async fn start_server_with_options_emits_bare_start_server_for_no_settings() {
     let (tmux, runner) = tmux([success("")]);
     tmux.start_server_with_options(&[]).await.unwrap();
     assert_eq!(runner.calls(), vec![vec!["-S", TEST_SOCKET_PATH, "start-server"]]);
+}
+
+#[tokio::test]
+async fn start_private_server_scrubs_per_launch_boss_env_from_global_table() {
+    let (tmux, runner) = tmux([success("")]);
+    tmux.start_private_server().await.unwrap();
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0]
+            .windows(4)
+            .any(|w| w == ["set-environment", "-gu", "BOSS_APP_PID", ";"]
+                || calls[0].ends_with(&[
+                    "set-environment".to_owned(),
+                    "-gu".to_owned(),
+                    "BOSS_APP_PID".to_owned()
+                ]))
+    );
+    for name in PER_LAUNCH_GLOBAL_ENV_UNSETS {
+        assert!(
+            calls[0].windows(3).any(|w| w == ["set-environment", "-gu", name]),
+            "missing global unset for {name} in {:?}",
+            calls[0]
+        );
+    }
+}
+
+#[tokio::test]
+async fn set_environment_sets_and_unsets_session_variable() {
+    let (tmux, runner) = tmux([success(""), success("")]);
+    tmux.set_environment("boss-coordinator", "BOSS_APP_PID", Some("96758"))
+        .await
+        .unwrap();
+    tmux.set_environment("boss-coordinator", "BOSS_APP_PID", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        runner.calls(),
+        vec![
+            vec![
+                "-S",
+                TEST_SOCKET_PATH,
+                "set-environment",
+                "-t",
+                "boss-coordinator",
+                "BOSS_APP_PID",
+                "96758",
+            ],
+            vec![
+                "-S",
+                TEST_SOCKET_PATH,
+                "set-environment",
+                "-t",
+                "boss-coordinator",
+                "-u",
+                "BOSS_APP_PID",
+            ],
+        ]
+    );
 }
 
 #[test]

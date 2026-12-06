@@ -27,8 +27,7 @@ fn current_spawn_token(work_db: &WorkDb) -> Result<Option<String>, String> {
 }
 
 fn coordinator_peer(state: &ServerState, peer: Option<libc::pid_t>) -> bool {
-    matches!(state.classify_peer(peer), PeerClass::Other)
-        && matches!((peer, state.current_boss_pid()), (Some(peer), Some(root)) if is_descendant_of_any(peer, &[root]))
+    state.classify_peer(peer).is_interactive_coordinator()
 }
 
 pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendRequest) {

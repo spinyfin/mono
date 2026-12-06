@@ -14,7 +14,8 @@
 use crate::RpcTier;
 
 use boss_protocol::{
-    FrontendRequest, ProgressionAccess, WorkerAccess, WorkerTierDenial, WorkerTierDenialReason, request_contract,
+    CoordinatorAccess, FrontendRequest, ProgressionAccess, WorkerAccess, WorkerTierDenial, WorkerTierDenialReason,
+    request_contract,
 };
 
 /// Whether a worker-tier connection may execute a given verb.
@@ -90,9 +91,19 @@ pub fn worker_verb_decision(request: &FrontendRequest) -> WorkerVerbDecision {
 /// never reads a tier out of the RPC payload.
 pub fn verb_decision(tier: RpcTier, request: &FrontendRequest) -> WorkerVerbDecision {
     match tier {
-        RpcTier::User | RpcTier::AppOrBoss | RpcTier::BossOnly => WorkerVerbDecision::Allow,
+        RpcTier::User | RpcTier::AppOrBoss => WorkerVerbDecision::Allow,
+        RpcTier::BossOnly => coordinator_from_contract(request),
         RpcTier::Worker => worker_from_contract(request),
         RpcTier::Progression => progression_from_contract(request),
+    }
+}
+
+fn coordinator_from_contract(request: &FrontendRequest) -> WorkerVerbDecision {
+    match request_contract(request).coordinator {
+        CoordinatorAccess::Allow => WorkerVerbDecision::Allow,
+        CoordinatorAccess::HumanOnly => {
+            WorkerVerbDecision::Deny(Box::new(WorkerTierDenial::human_only(variant_name(request))))
+        }
     }
 }
 

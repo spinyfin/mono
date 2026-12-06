@@ -36,6 +36,7 @@ pub const COORDINATOR_SESSION_NAME: &str = "boss-coordinator";
 const SPAWN_TOKEN_ENV: &str = "BOSS_SPAWN_TOKEN";
 const FRONTEND_SOCKET_ENV: &str = "BOSS_SOCKET_PATH";
 const SESSION_SCHEMA_ENV: &str = "BOSS_SESSION_SCHEMA";
+const APP_PID_ENV: &str = "BOSS_APP_PID";
 const SPAWN_TOKEN_OPTION: &str = "@boss_spawn_token";
 
 /// Filename of the coordinator's rendered instructions, written into
@@ -110,6 +111,10 @@ pub struct CoordinatorSpawn<'a> {
     pub(crate) backend: CoordinatorBackend,
     /// Chat backend configuration and optional live [`ChatService`] handle.
     pub(crate) chat: Option<&'a chat_backend::ChatLaunchContext>,
+    /// Live macOS app PID (`ServerState::current_app_pid`), exported per spawn
+    /// and refreshed on re-attach so coordinator sessions never inherit a stale
+    /// PID from the long-lived tmux server.
+    pub(crate) app_pid: Option<libc::pid_t>,
 }
 
 /// A completed spawn carries the exact command line that tmux received. It
@@ -827,6 +832,13 @@ async fn reconcile_existing(
         confirm_existing_intent(spawn.work_db, spawn.tmux, &record).await?;
         record.spawn_state = "created".to_owned();
     }
+    if let Some(app_pid) = spawn.app_pid {
+        spawn
+            .tmux
+            .set_environment(&record.session_name, APP_PID_ENV, Some(&app_pid.to_string()))
+            .await
+            .context("refreshing coordinator BOSS_APP_PID on app attach")?;
+    }
     record_live_pane_observation(spawn, &mut record).await;
     seed_claude_version_baseline_if_missing(spawn.work_db, &mut record, spawn.version_probe).await;
     maybe_nudge_prompt_change_with_chat(
@@ -1236,6 +1248,9 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
     }
     if let Some(socket) = engine_socket_path {
         environment.insert(FRONTEND_SOCKET_ENV.to_owned(), socket.display().to_string());
+    }
+    if let Some(app_pid) = spawn.app_pid {
+        environment.insert(APP_PID_ENV.to_owned(), app_pid.to_string());
     }
     insert_color_environment(&mut environment);
 
@@ -1896,9 +1911,11 @@ mod tests {
                     }
                     (true, String::new(), String::new())
                 }
-                Some("start-server") | Some("new-session") | Some("detach-client") | Some("if-shell") => {
-                    (true, String::new(), String::new())
-                }
+                Some("start-server")
+                | Some("new-session")
+                | Some("detach-client")
+                | Some("if-shell")
+                | Some("set-environment") => (true, String::new(), String::new()),
                 Some("send-keys") if self.send_keys_fails => (
                     false,
                     String::new(),
@@ -1941,6 +1958,7 @@ mod tests {
             experiment_arms: None,
             backend: CoordinatorBackend::Terminal,
             chat: None,
+            app_pid: None,
         }
     }
 

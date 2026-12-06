@@ -214,6 +214,25 @@ async fn interactive_coordinator_cannot_change_flags_or_allocation_but_human_can
         json!({"type": "set_codex_sol_percentage", "percentage": 100}),
     ];
     state.set_boss_pid(pid());
+    assert_eq!(state.classify_peer(Some(pid())), PeerClass::Coordinator);
+    for value in &requests {
+        let parsed: FrontendRequest = serde_json::from_value(value.clone()).unwrap();
+        let denial = state
+            .worker_tier_denial(&PeerClass::Coordinator, &parsed)
+            .expect("request_contract + worker_tier_denial must refuse coordinator human-only verbs");
+        assert_eq!(denial.reason, WorkerTierDenialReason::HumanOnly);
+        assert!(
+            state
+                .coordinator_denial(&PeerClass::Coordinator, Some(pid()), &parsed)
+                .is_none(),
+            "background_confinement must not duplicate interactive coordinator policy"
+        );
+    }
+    assert!(
+        state
+            .worker_tier_denial(&PeerClass::Coordinator, &FrontendRequest::ListFeatureFlags)
+            .is_none()
+    );
     let before = snapshot(&state);
     for reply in child_requests(state.clone(), &requests).await {
         assert_eq!(reply["payload"]["denial"]["reason"], "human_only", "{reply}");
@@ -221,6 +240,7 @@ async fn interactive_coordinator_cannot_change_flags_or_allocation_but_human_can
     assert_eq!(snapshot(&state), before);
     assert!(!state.feature_flags.is_enabled("background_coordinator"));
     state.clear_boss_pid();
+    assert_eq!(state.classify_peer(Some(pid())), PeerClass::Other);
     let replies = child_requests(state.clone(), &requests).await;
     for (reply, expected) in replies.iter().zip([
         "feature_flag_set",
@@ -229,6 +249,23 @@ async fn interactive_coordinator_cannot_change_flags_or_allocation_but_human_can
         "codex_sol_percentage",
     ]) {
         assert_eq!(reply["payload"]["type"], expected, "{reply}");
+    }
+
+    // Workers remain governed by `WorkerAccess::Runtime` (flagged by `worker_rpc_tier`),
+    // even when spawned underneath a coordinator ancestor.
+    state.set_boss_pid(pid());
+    let worker_peer = PeerClass::Worker {
+        run_id: "exec_worker".to_owned(),
+    };
+    for value in &requests {
+        let parsed: FrontendRequest = serde_json::from_value(value.clone()).unwrap();
+        state.feature_flags.set("worker_rpc_tier", false).unwrap();
+        assert!(state.worker_tier_denial(&worker_peer, &parsed).is_none());
+        state.feature_flags.set("worker_rpc_tier", true).unwrap();
+        let denial = state
+            .worker_tier_denial(&worker_peer, &parsed)
+            .expect("worker_rpc_tier must deny runtime-isolated flag/split mutations");
+        assert_eq!(denial.reason, WorkerTierDenialReason::RuntimeIsolation);
     }
 }
 

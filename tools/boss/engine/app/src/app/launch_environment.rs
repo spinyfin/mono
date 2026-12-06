@@ -22,9 +22,9 @@
 pub(super) fn log_launch_environment() {
     let locale = boss_command_runner::LocaleDiagnostics::probe();
     // `BOSS_APP_PID` is set by the macOS app when it spawns the engine and
-    // by nothing else, so its presence is the launch-path discriminator —
-    // the same signal `app_pid_from_env` trusts to pin the app trust root.
-    let app_spawned = std::env::var_os("BOSS_APP_PID").is_some();
+    // by nothing else, so a live `app_pid_from_env` is the launch-path
+    // discriminator — ignoring stale values from an exited app.
+    let app_spawned = boss_engine_runtime::audit::app_pid_from_env().is_some();
     tracing::info!(
         launched_by = if app_spawned { "app" } else { "standalone" },
         locale_inherited = %locale.inherited_summary(),

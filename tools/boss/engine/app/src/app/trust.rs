@@ -32,14 +32,17 @@ pub enum PeerClass {
     /// Descendant of the engine-owned unattended coordinator root. Worker and
     /// progression registrations take precedence, regardless of feature flags.
     BackgroundCoordinator,
-    /// Everything else: the macOS app, the Boss pane, a plain terminal, a
-    /// connection with no local peer pid at all.
+    /// Descendant of the interactive Boss coordinator pane shell
+    /// ([`ServerState::current_boss_pid`]). Worker, progression, and background
+    /// coordinator registrations take precedence.
+    Coordinator,
+    /// Everything else: the macOS app, a plain terminal, a connection with no
+    /// local peer pid at all.
     ///
     /// Note the asymmetry this implies, which the design accepts: a worker
     /// whose lineage to its pane shell has been broken (double-fork,
     /// reparenting) classifies here and keeps the old unconstrained `User`
-    /// tier, because nothing distinguishes it from the coordinator's own
-    /// shell. Closing *that* would require rejecting the coordinator too.
+    /// tier, because nothing distinguishes it from a plain human shell.
     /// What the design's "strictly closed" lean governs is the case where a
     /// peer *is* classified as a worker but resolution then fails — that
     /// path refuses rather than falling back (see `app::proposals`).
@@ -51,7 +54,7 @@ impl PeerClass {
     pub fn worker_run_id(&self) -> Option<&str> {
         match self {
             PeerClass::Worker { run_id } | PeerClass::Progression { run_id } => Some(run_id),
-            PeerClass::BackgroundCoordinator | PeerClass::Other => None,
+            PeerClass::BackgroundCoordinator | PeerClass::Coordinator | PeerClass::Other => None,
         }
     }
 
@@ -61,6 +64,10 @@ impl PeerClass {
 
     pub fn is_worker(&self) -> bool {
         matches!(self, PeerClass::Worker { .. })
+    }
+
+    pub fn is_interactive_coordinator(&self) -> bool {
+        matches!(self, PeerClass::Coordinator)
     }
 
     /// Any agent session the engine spawned and confines: an ordinary
@@ -82,7 +89,9 @@ impl ServerState {
     ) -> Option<WorkerTierDenial> {
         let permitted = match peer_class {
             PeerClass::Progression { run_id } => self.work_db.check_progression_scope(run_id, target).is_ok(),
-            PeerClass::Worker { .. } | PeerClass::BackgroundCoordinator | PeerClass::Other => false,
+            PeerClass::Worker { .. } | PeerClass::BackgroundCoordinator | PeerClass::Coordinator | PeerClass::Other => {
+                false
+            }
         };
         if permitted {
             return None;
@@ -262,6 +271,12 @@ impl ServerState {
             {
                 PeerClass::BackgroundCoordinator
             }
+            None if self
+                .current_boss_pid()
+                .is_some_and(|pid| is_descendant_of_any(peer_pid, &[pid])) =>
+            {
+                PeerClass::Coordinator
+            }
             None => PeerClass::Other,
         }
     }
@@ -274,10 +289,9 @@ impl ServerState {
     /// 1. **The flag.** While `worker_rpc_tier` is off, ordinary workers
     ///    keep the historical unconditional `RpcTier::User` behaviour, so a
     ///    rollback is a flag flip rather than a redeploy.
-    /// 2. **The classification.** Progression always enforces both policies;
-    ///    the app, the Boss pane, and plain terminals are
-    ///    untouched, which is the "a human/coordinator shell not descended
-    ///    from a worker pid is unaffected" property.
+    /// 2. **The classification.** Progression and coordinator (`RpcTier::BossOnly`)
+    ///    always enforce [`boss_protocol::request_contract`]; the macOS app and
+    ///    plain human terminals (`PeerClass::Other`) are untouched.
     pub(super) fn worker_tier_denial(
         &self,
         peer_class: &PeerClass,
@@ -286,7 +300,8 @@ impl ServerState {
         let tier = match peer_class {
             PeerClass::Progression { .. } => RpcTier::Progression,
             PeerClass::Worker { .. } if self.feature_flags.is_enabled("worker_rpc_tier") => RpcTier::Worker,
-            PeerClass::Worker { .. } | PeerClass::BackgroundCoordinator | PeerClass::Other => return None,
+            PeerClass::Coordinator | PeerClass::BackgroundCoordinator => RpcTier::BossOnly,
+            PeerClass::Worker { .. } | PeerClass::Other => return None,
         };
         boss_engine_worker_policy::verb_decision(tier, request)
             .denial()
@@ -309,6 +324,36 @@ impl ServerState {
                     None
                 }
             })
+    }
+
+    /// Per-request tier check on a socket connection, extending
+    /// [`Self::worker_tier_denial`] with two `PeerClass::Other` fallbacks:
+    /// a connection with no kernel peer pid while a background coordinator is
+    /// live, and a connection opened before [`Self::set_boss_pid`] registered
+    /// the coordinator root (checked only on `CoordinatorAccess::HumanOnly`
+    /// verbs so ordinary macOS app traffic pays zero ancestry syscalls).
+    pub(super) fn worker_tier_denial_for_peer(
+        &self,
+        peer_class: &PeerClass,
+        peer_pid: Option<libc::pid_t>,
+        request: &FrontendRequest,
+    ) -> Option<WorkerTierDenial> {
+        if let Some(denial) = self.worker_tier_denial(peer_class, request) {
+            return Some(denial);
+        }
+        if matches!(peer_class, PeerClass::Other) {
+            let unverified_bg = peer_pid.is_none() && self.current_bg_coordinator_pid().is_some();
+            let late_bound_coordinator = boss_protocol::request_contract(request).coordinator
+                == boss_protocol::CoordinatorAccess::HumanOnly
+                && self
+                    .current_boss_pid()
+                    .zip(peer_pid)
+                    .is_some_and(|(root, pid)| is_descendant_of_any(pid, &[root]));
+            if unverified_bg || late_bound_coordinator {
+                return self.worker_tier_denial(&PeerClass::Coordinator, request);
+            }
+        }
+        None
     }
 
     /// Per-row scoping for the two verbs the tier policy allows but

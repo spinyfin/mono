@@ -153,6 +153,17 @@ impl WorkerTierDenial {
             use_instead,
         }
     }
+
+    /// A refusal for a coordinator session (interactive or unattended) when a
+    /// verb requires the human directly.
+    pub fn human_only(verb: impl Into<String>) -> Self {
+        Self {
+            verb: verb.into(),
+            reason: WorkerTierDenialReason::HumanOnly,
+            message: "This action requires the human; coordinator sessions cannot authorize it.".to_owned(),
+            use_instead: None,
+        }
+    }
 }
 
 impl WorkerTierDenialReason {

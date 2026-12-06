@@ -35,106 +35,87 @@ impl ServerState {
         // do not let that session fall through to the legacy human surface.
         let background = matches!(peer, PeerClass::BackgroundCoordinator)
             || (peer_pid.is_none() && self.current_bg_coordinator_pid().is_some());
-        let human_only = matches!(
-            request,
-            R::FeatureFlagCleanup { .. }
-                | R::SetFeatureFlag { .. }
-                | R::SetExperimentState { .. }
-                | R::UnsetFeatureFlag { .. }
-                | R::SetDriverTrafficSplit { .. }
-                | R::SetCodexSolPercentage { .. }
-        );
-        let interactive = human_only
-            && self
-                .current_boss_pid()
-                .zip(peer_pid)
-                .is_some_and(|(root, pid)| is_descendant_of_any(pid, &[root]));
-        let reason = if human_only && (background || interactive) {
-            WorkerTierDenialReason::HumanOnly
-        } else if background {
-            if matches!(request, R::ReadCiJobLog { .. } | R::RetryCiJob { .. })
-                && !self
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::BG_COORDINATOR_CI_VERBS_FLAG)
-            {
-                return Some(WorkerTierDenial {
-                    verb: variant_name(request),
-                    reason: WorkerTierDenialReason::HumanOnly,
-                    message: "Background coordinator CI verbs are disabled (`bg_coordinator_ci_verbs` is off)."
-                        .to_owned(),
-                    use_instead: None,
-                });
-            }
-            if matches!(request, R::TriageFollowupProposal { .. })
-                && !self
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG)
-            {
-                return Some(WorkerTierDenial {
-                    verb: variant_name(request),
-                    reason: WorkerTierDenialReason::HumanOnly,
-                    message:
-                        "Background coordinator follow-up triage is disabled (`bg_coordinator_followup_triage` is off)."
-                            .to_owned(),
-                    use_instead: None,
-                });
-            }
-            if background_read(request) {
-                return None;
-            }
-            if matches!(peer, PeerClass::BackgroundCoordinator)
-                && (matches!(request, R::ResolveGatekeeperEvent { .. })
-                    || (gatekeeper::is_event_mutation(request)
-                        && self
-                            .background
-                            .bg_coordinator_event
-                            .lock()
-                            .expect("background event mutex poisoned")
-                            .is_some()
-                        && !critical_write(request)
-                        && !matches!(
-                            request,
-                            R::RequestExecution { input } if input.force || input.bypass_dispatch_pause
-                        )))
-            {
-                return None;
-            }
-            // These human-only boundaries remain closed for background sessions.
-            // Pending questions are resolved via ResolveGatekeeperEvent, never
-            // AnswerOperatorQuestion.
-            if critical_write(request)
-                || matches!(
-                    request,
-                    R::MergeWhenReady { .. }
-                        | R::SetDispatchPaused { .. }
-                        | R::Shutdown { .. }
-                        | R::UnpopulateProject { .. }
-                        | R::CreateProject { .. }
-                        | R::RegisterAppSession
-                        | R::RecreateCoordinator { .. }
-                        | R::CoordinatorChat { .. }
-                        | R::SetCoordinatorHandoff { .. }
-                        | R::AnswerOperatorQuestion { .. }
-                        | R::RequestExecution {
-                            input: boss_protocol::RequestExecutionInput {
-                                bypass_dispatch_pause: true,
-                                ..
-                            }
-                        }
-                        | R::RequestExecution {
-                            input: boss_protocol::RequestExecutionInput { force: true, .. }
-                        }
-                )
-            {
-                WorkerTierDenialReason::HumanOnly
-            } else {
-                // Deny by default, including generic patches, bulk creation,
-                // ordinary worker control and every future RPC. No mutation is
-                // safe until an active-event transaction records its audit action.
-                WorkerTierDenialReason::BackgroundEventRequired
-            }
-        } else {
+        if !background {
             return None;
+        }
+        if boss_protocol::request_contract(request).coordinator == boss_protocol::CoordinatorAccess::HumanOnly {
+            return Some(WorkerTierDenial::human_only(variant_name(request)));
+        }
+        if matches!(request, R::ReadCiJobLog { .. } | R::RetryCiJob { .. })
+            && !self
+                .feature_flags
+                .is_enabled(boss_feature_flags::BG_COORDINATOR_CI_VERBS_FLAG)
+        {
+            return Some(WorkerTierDenial {
+                verb: variant_name(request),
+                reason: WorkerTierDenialReason::HumanOnly,
+                message: "Background coordinator CI verbs are disabled (`bg_coordinator_ci_verbs` is off).".to_owned(),
+                use_instead: None,
+            });
+        }
+        if matches!(request, R::TriageFollowupProposal { .. })
+            && !self
+                .feature_flags
+                .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG)
+        {
+            return Some(WorkerTierDenial {
+                verb: variant_name(request),
+                reason: WorkerTierDenialReason::HumanOnly,
+                message:
+                    "Background coordinator follow-up triage is disabled (`bg_coordinator_followup_triage` is off)."
+                        .to_owned(),
+                use_instead: None,
+            });
+        }
+        if background_read(request) {
+            return None;
+        }
+        if matches!(peer, PeerClass::BackgroundCoordinator)
+            && (matches!(request, R::ResolveGatekeeperEvent { .. })
+                || (gatekeeper::is_event_mutation(request)
+                    && self
+                        .background
+                        .bg_coordinator_event
+                        .lock()
+                        .expect("background event mutex poisoned")
+                        .is_some()
+                    && !critical_write(request)
+                    && !matches!(request, R::RequestExecution { input } if input.force || input.bypass_dispatch_pause)))
+        {
+            return None;
+        }
+        // These human-only boundaries remain closed for background sessions.
+        // Pending questions are resolved via ResolveGatekeeperEvent, never
+        // AnswerOperatorQuestion.
+        let reason = if critical_write(request)
+            || matches!(
+                request,
+                R::MergeWhenReady { .. }
+                    | R::SetDispatchPaused { .. }
+                    | R::Shutdown { .. }
+                    | R::UnpopulateProject { .. }
+                    | R::CreateProject { .. }
+                    | R::RegisterAppSession
+                    | R::RecreateCoordinator { .. }
+                    | R::CoordinatorChat { .. }
+                    | R::SetCoordinatorHandoff { .. }
+                    | R::AnswerOperatorQuestion { .. }
+                    | R::RequestExecution {
+                        input: boss_protocol::RequestExecutionInput {
+                            bypass_dispatch_pause: true,
+                            ..
+                        }
+                    }
+                    | R::RequestExecution {
+                        input: boss_protocol::RequestExecutionInput { force: true, .. }
+                    }
+            ) {
+            WorkerTierDenialReason::HumanOnly
+        } else {
+            // Deny by default, including generic patches, bulk creation,
+            // ordinary worker control and every future RPC. No mutation is
+            // safe until an active-event transaction records its audit action.
+            WorkerTierDenialReason::BackgroundEventRequired
         };
         Some(WorkerTierDenial {
             verb: variant_name(request),
