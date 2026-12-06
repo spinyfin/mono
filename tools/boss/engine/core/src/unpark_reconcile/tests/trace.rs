@@ -330,12 +330,12 @@ async fn the_sequence_is_idempotent() {
     let second = reconcile_unparked_item(&f.env, &chore, GithubAccess::Allowed).await;
 
     assert_eq!(first.get(Step::AiReview).unwrap().code, "scheduled");
-    assert_eq!(second.get(Step::AiReview).unwrap().code, "scheduled");
-    assert_eq!(after_first.len(), 1);
+    assert_eq!(second.get(Step::AiReview).unwrap().code, "in_flight");
+    assert_eq!(after_first.len(), 2, "the first run queued the batch's reviewers");
     assert_eq!(
         reviews(&f),
         after_first,
-        "the second run reuses the queued review instead of adding one"
+        "the second run reuses the queued batch instead of adding reviewers"
     );
     assert_eq!(f.task(&chore).status, TaskStatus::InReview);
     assert!(f.db.progression_grace_waived_at(&chore).unwrap().is_some());

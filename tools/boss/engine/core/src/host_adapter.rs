@@ -1108,7 +1108,7 @@ impl HostAdapter for SshHostAdapter {
             // Editorial controls and every worker-proposal-seam prompt gate
             // default OFF on the remote path: SshHostAdapter does not hold a
             // FeatureFlagsStore (its `cfg` is "not yet read"; see struct
-            // docs), so every seam flag and `review_batch_fanout_enabled` is
+            // docs), so every seam flag is
             // left unset here, and the builder's `#[builder(default)]`
             // `false` applies — regardless of the engine's own (local) read
             // of `worker_signal_proposals_seam` /
@@ -1122,12 +1122,11 @@ impl HostAdapter for SshHostAdapter {
             // an exit criterion. Wire feature flags into the remote path
             // alongside the cross-host config work (PR3/PR4).
             //
-            // `review_batch_fanout_enabled` defaults `false` for the same
-            // reason: the remote path cannot read the flag, so a
-            // remote-spawned `pr_review` execution never gets the
-            // fail-closed check — it keeps today's legacy-pool-fallback
-            // behavior rather than gaining it, matching every other flag on
-            // this path.
+            // The spawn-builder field `review_batch_fanout_enabled` likewise
+            // defaults `false` here: the remote path cannot read the flag, so
+            // a remote-spawned `pr_review` execution does not get the
+            // fail-closed check. Automatic batch admission itself is
+            // unconditional and unaffected.
             //
             // `run_done_proposals_seam` is the one seam where this hardcode
             // is not merely a lost optimisation. The others degrade to "the

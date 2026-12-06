@@ -301,7 +301,7 @@ async fn a_clean_open_pr_is_left_alone_and_gets_an_ai_review_it_missed() {
             .into_iter()
             .filter(|e| e.kind == boss_protocol::ExecutionKind::PrReview && !e.status.is_terminal())
             .collect();
-    assert_eq!(reviews.len(), 1, "one review of the current head is queued");
+    assert_eq!(reviews.len(), 2, "the review batch of the current head is queued");
     assert_eq!(f.task(&chore).status, TaskStatus::InReview);
 }
 
@@ -913,25 +913,11 @@ async fn a_reviewer_still_running_at_un_park_is_recorded_as_in_flight() {
     let chore = f.chore_in_review("reviewer-running", pr);
     f.probe
         .set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "base-1", "head-1");
-    let execution =
-        f.db.create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(chore.clone())
-                .kind(boss_protocol::ExecutionKind::PrReview)
-                .status(ExecutionStatus::Ready)
-                .repo_remote_url("git@github.com:foo/bar.git")
-                .build(),
-        )
-        .unwrap();
-    f.db.start_execution_run(
-        &execution.id,
-        "agent-1",
-        "repo-1",
-        "lease-1",
-        "ws-1",
-        "/workspaces/ws-1",
-    )
-    .unwrap();
+    // The first un-park admits a review batch; parking does not stop it, so
+    // the second finds it still running.
+    f.park(&chore);
+    let first = f.unpark_and_reconcile(&chore).await;
+    assert_eq!(first.get(Step::AiReview).unwrap().code, "scheduled");
     f.park(&chore);
 
     let outcome = f.unpark_and_reconcile(&chore).await;

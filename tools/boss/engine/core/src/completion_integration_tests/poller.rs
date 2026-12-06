@@ -415,7 +415,6 @@ async fn run_one_pass_uses_injected_enqueuer_for_pending_review() {
         dir.path().join("flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("review_batch_fanout", true).unwrap();
     let enqueuer = Arc::new(DeferredEnqueuer::default());
     // Arc forwarding is the same path used by the production scheduling loop.
     let handler = Arc::new(

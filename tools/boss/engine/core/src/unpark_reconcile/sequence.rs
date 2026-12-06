@@ -171,6 +171,22 @@ pub struct UnparkEnv {
     /// The engine's `max_review_cycles`: an item whose PR has already used its
     /// automated review cycles is not given another by an un-park.
     pub max_review_cycles: usize,
+    /// Fetches the PR metadata review admission reads. Production uses `gh`;
+    /// tests substitute a canned response.
+    #[builder(default = default_pr_metadata_fetcher())]
+    pub pr_metadata_fetcher: PrMetadataFetcher,
+}
+
+/// Async PR-metadata fetch used by un-park review admission.
+pub type PrMetadataFetcher = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<serde_json::Value>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// The production fetcher: `gh pr view` through the shared admission helper.
+pub fn default_pr_metadata_fetcher() -> PrMetadataFetcher {
+    Arc::new(|url| Box::pin(boss_engine_completion::review_admission::fetch_review_admission_metadata(url)))
 }
 
 /// Emit one `unpark_reconcile` dispatch event, keyed by the work item (or, for
@@ -664,13 +680,8 @@ fn refresh_record(sweep: &SweepOutcome, observed_open: bool, after: Option<&Task
 /// Step 4's AI review: schedule one if no review has covered the PR's current
 /// head, through the admission `bossctl review start` uses.
 async fn ai_review_step(env: &UnparkEnv, task: &Task, pr_url: &str) -> StepRecord {
-    ai_review_step_with(
-        env,
-        task,
-        pr_url,
-        boss_engine_completion::review_admission::fetch_review_admission_metadata,
-    )
-    .await
+    let fetcher = env.pr_metadata_fetcher.clone();
+    ai_review_step_with(env, task, pr_url, move |url| fetcher(url)).await
 }
 
 /// [`ai_review_step`] with the PR-metadata fetch injected, so the admission
@@ -714,44 +725,23 @@ where
         );
     }
     use boss_engine_completion::review_admission::{ReviewAdmission, admit_review_with_mode};
-    let pool = env
-        .completion
-        .review_batch_fanout_enabled()
-        .then_some(env.completion.review_pool_size());
-    let decision = if pool.is_some() {
-        env.completion.delta_rereview_decision(&env.work_db, &task.id)
-    } else {
-        boss_observation_contracts::DeltaRereviewDecision::default()
-    };
-    // Parking does not stop a reviewer that was already running. The legacy
-    // admission refuses to start a second execution on the item, which would
-    // read as a failed step; batch admission reports this case itself.
-    if pool.is_none() && matches!(env.work_db.get_live_execution_for_work_item(&task.id, ""), Ok(Some(_))) {
-        return StepRecord::ok(
-            Step::AiReview,
-            "in_flight",
-            "a worker is already running for this item, so no second review is started",
-        );
-    }
+    let decision = env.completion.delta_rereview_decision(&env.work_db, &task.id);
     match admit_review_with_mode(
         &env.work_db,
         &task.id,
         Some(pr_url),
-        pool,
+        Some(env.completion.review_pool_size()),
         decision,
         &StaticPrStateChecker(PrOpenState::Open),
         fetch_metadata,
     )
     .await
     {
-        Ok(ReviewAdmission::Legacy(execution)) => {
-            env.coordinator.kick();
-            StepRecord::ok(
-                Step::AiReview,
-                "scheduled",
-                format!("scheduled an automated review (execution {})", execution.id),
-            )
-        }
+        Ok(ReviewAdmission::Legacy(execution)) => StepRecord::error(
+            Step::AiReview,
+            "admission_refused",
+            anyhow::anyhow!("unexpected single-reviewer admission (execution {})", execution.id),
+        ),
         Ok(ReviewAdmission::Batch(dispatch)) => match *dispatch {
             crate::work::ReviewBatchDispatch::Created { batch, .. } => {
                 env.coordinator.kick();
