@@ -36,6 +36,10 @@ import UpdateCore
 /// --capture-reveal-state=coordinator-chat and coordinator-chat-failed render
 /// the native coordinator chat panel from fixture state
 /// (`BossCoordinatorChatCapture`).
+///
+/// `--capture-reveal-state=feature-flags-filter` renders the Settings
+/// Feature Flags pane with the `"ci fix"` text filter applied
+/// (`BossFeatureFlagsCapture`).
 @MainActor
 enum BossRevealCapture {
     private static var window: NSWindow?
@@ -161,6 +165,10 @@ enum BossRevealCapture {
         }
         if state == "driver-quota" {
             BossDriverQuotaCapture.start(path: path)
+            return
+        }
+        if state == "feature-flags-filter" {
+            BossFeatureFlagsCapture.start(path: path)
             return
         }
         if state == "markdown-list-rhythm" {

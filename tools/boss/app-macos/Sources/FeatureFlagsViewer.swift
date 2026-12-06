@@ -15,15 +15,37 @@ import SwiftUI
 /// `work_error` channel.
 struct FeatureFlagsViewer: View {
     @EnvironmentObject private var chatModel: ChatViewModel
+    @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store)
+    private var stallMonitoring: Bool = false
+    @FocusState private var searchFocused: Bool
+    @State private var query: FeatureFlagFilter.Query
+    private let refreshOnAppear: Bool
+
+    init(
+        initialQuery: FeatureFlagFilter.Query = FeatureFlagFilter.Query(),
+        refreshOnAppear: Bool = true
+    ) {
+        self.refreshOnAppear = refreshOnAppear
+        _query = State(initialValue: initialQuery)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             header
+            filterBar
             Divider()
             content
         }
+        .background {
+            Button("Find flags") { searchFocused = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .hidden()
+                .accessibilityHidden(true)
+        }
         .onAppear {
-            chatModel.refreshFeatureFlags()
+            if refreshOnAppear {
+                chatModel.refreshFeatureFlags()
+            }
         }
     }
 
@@ -32,7 +54,7 @@ struct FeatureFlagsViewer: View {
             Text("Feature Flags")
                 .font(.headline)
             Spacer()
-            Text("\(chatModel.featureFlags.count) flag\(chatModel.featureFlags.count == 1 ? "" : "s")")
+            Text(countLabel)
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Button(action: { chatModel.refreshFeatureFlags() }) {
@@ -45,13 +67,47 @@ struct FeatureFlagsViewer: View {
         .padding(.vertical, 10)
     }
 
+    private var filterBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Filter flags", text: $query.text)
+                    .textFieldStyle(.plain)
+                    .focused($searchFocused)
+                    .onExitCommand { query.text = "" }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.gray.opacity(0.12))
+            )
+
+            filterChip("Overridden", isOn: $query.overriddenOnly)
+            filterChip("Experiments", isOn: $query.experimentsOnly)
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 10)
+    }
+
+    private func filterChip(_ title: String, isOn: Binding<Bool>) -> some View {
+        Toggle(title, isOn: isOn)
+            .toggleStyle(.button)
+            .controlSize(.small)
+    }
+
     @ViewBuilder
     private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                AppFeatureFlagsSection()
-                if chatModel.featureFlags.isEmpty {
+                if showAppLocalSection {
+                    AppFeatureFlagsSection()
+                }
+                if chatModel.featureFlags.isEmpty && !query.isActive {
                     emptyEngineState
+                } else if groupedFlags.isEmpty && !showAppLocalSection {
+                    emptyFilterState
                 } else {
                     ForEach(groupedFlags, id: \.0) { (category, flagsInCategory) in
                         FeatureFlagSection(
@@ -68,20 +124,36 @@ struct FeatureFlagsViewer: View {
         }
     }
 
-    /// Flags grouped by category, preserving registry order within
-    /// each group and category-first-seen order across groups.
+    /// Flags grouped by category after the live filter. Order is the
+    /// registry's first-seen category order, unchanged by refresh.
     private var groupedFlags: [(String, [FeatureFlag])] {
-        var seenCategoriesInOrder: [String] = []
-        var byCategory: [String: [FeatureFlag]] = [:]
-        for flag in chatModel.featureFlags {
-            if byCategory[flag.category] == nil {
-                seenCategoriesInOrder.append(flag.category)
-            }
-            byCategory[flag.category, default: []].append(flag)
-        }
-        return seenCategoriesInOrder.map { category in
-            (category, byCategory[category] ?? [])
-        }
+        FeatureFlagFilter.grouped(chatModel.featureFlags, query: query)
+    }
+
+    private var matchedEngineCount: Int {
+        FeatureFlagFilter.matching(chatModel.featureFlags, query: query).count
+    }
+
+    private var countLabel: String {
+        FeatureFlagFilter.countLabel(
+            matched: matchedEngineCount,
+            total: chatModel.featureFlags.count,
+            filterActive: query.isActive
+        )
+    }
+
+    private var showAppLocalSection: Bool {
+        FeatureFlagFilter.matches(appLocalCandidate, query: query)
+    }
+
+    private var appLocalCandidate: FeatureFlagFilter.Candidate {
+        FeatureFlagFilter.Candidate(
+            name: MainThreadStallMonitor.enabledKey,
+            description: AppFeatureFlagsSection.flagDescription,
+            category: "app (local)",
+            defaultEnabled: false,
+            enabled: stallMonitoring
+        )
     }
 
     private var emptyEngineState: some View {
@@ -89,6 +161,19 @@ struct FeatureFlagsViewer: View {
             Text("No engine feature flags registered")
                 .font(.headline)
             Text("The engine returned an empty flag set. This is unexpected — the registry should contain at least one entry. Try Refresh, or check the engine log.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: 420)
+        }
+        .padding()
+        .frame(maxWidth: .infinity)
+    }
+
+    private var emptyFilterState: some View {
+        VStack(spacing: 10) {
+            Text("No flags match this filter")
+                .font(.headline)
+            Text("Try a different name, or clear the search and quick filters. Refresh keeps the filter in place.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 420)
@@ -106,6 +191,9 @@ private struct AppFeatureFlagsSection: View {
     /// AppDelegate's UserDefaults observer — no relaunch required.
     @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store) private var stallMonitoring: Bool = false
 
+    static let flagDescription =
+        "Main-thread hang watchdog. When ON, samples heartbeats and records stalls with backtraces (UI Stalls window, Cmd-Shift-U). Default OFF: no timers and no watchdog queue."
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("APP (LOCAL)")
@@ -115,7 +203,7 @@ private struct AppFeatureFlagsSection: View {
             VStack(spacing: 0) {
                 appFlagRow(
                     name: MainThreadStallMonitor.enabledKey,
-                    description: "Main-thread hang watchdog. When ON, samples heartbeats and records stalls with backtraces (UI Stalls window, Cmd-Shift-U). Default OFF: no timers and no watchdog queue.",
+                    description: Self.flagDescription,
                     defaultEnabled: false,
                     isOn: $stallMonitoring
                 )
