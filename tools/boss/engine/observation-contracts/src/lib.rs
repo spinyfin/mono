@@ -115,6 +115,10 @@ pub struct PrLifecycleProbe {
     /// check run on this PR head, regardless of conclusion. Used to derive the
     /// Trunk web app's queue URL (`https://app.trunk.io/<org>/merge-queue/<queue-uuid>`).
     pub trunk_queue_details_url: Option<String>,
+    /// Branch parsed from that `"Trunk Merge Queue (<branch>)"` check name.
+    /// The merge poller records and attaches the URL only when this matches
+    /// the PR's current `base_ref_name`.
+    pub trunk_queue_check_branch: Option<String>,
     /// GitHub's `mergeCommit.oid` — the SHA of the actual merge commit
     /// landed on the base branch, distinct from `head_ref_oid` (the PR
     /// branch's own tip) for a real merge or squash commit. `None` while

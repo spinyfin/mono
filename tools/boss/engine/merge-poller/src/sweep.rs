@@ -2276,7 +2276,19 @@ pub async fn update_pr_poll_state(
 
     if preserve_trunk_merge_queue_state {
         let repo = boss_github::pr_url::repo_from_pr_url(&candidate.pr_url);
-        if let Some(details_url) = probe.trunk_queue_details_url.as_deref()
+        let check_branch_matches_base = match (
+            probe
+                .trunk_queue_check_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            probe.base_ref_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (Some(check_branch), Some(base_branch)) => check_branch == base_branch,
+            _ => false,
+        };
+        if check_branch_matches_base
+            && let Some(details_url) = probe.trunk_queue_details_url.as_deref()
             && let Some(queue_url) = crate::merge_queue::trunk_merge_queue_url_from_details_url(details_url)
         {
             if let (Some(repo), Some(branch)) = (repo, probe.base_ref_name.as_deref()) {
@@ -2289,6 +2301,7 @@ pub async fn update_pr_poll_state(
                 &candidate.work_item_id,
                 &candidate.pr_url,
                 &queue_url,
+                (repo, probe.base_ref_name.as_deref()),
             )
             .await;
         } else if let Some(resolved_url) = crate::trunk_merge::resolve_trunk_queue_url(
@@ -2304,6 +2317,17 @@ pub async fn update_pr_poll_state(
                 &candidate.work_item_id,
                 &candidate.pr_url,
                 &resolved_url,
+                (repo, probe.base_ref_name.as_deref()),
+            )
+            .await;
+        } else {
+            drop_unverified_trunk_queue_url(
+                work_db,
+                publisher,
+                &candidate.product_id,
+                &candidate.work_item_id,
+                repo,
+                probe.base_ref_name.as_deref(),
             )
             .await;
         }
@@ -2313,7 +2337,25 @@ pub async fn update_pr_poll_state(
             Ok(None)
         );
         if no_trunk_intent && no_local_intent {
-            let _ = work_db.clear_minimal_trunk_pending_merge_queue_detail(&candidate.work_item_id);
+            match work_db.clear_minimal_trunk_pending_merge_queue_detail(&candidate.work_item_id) {
+                Ok(true) => {
+                    publisher
+                        .publish_work_item_runtime_changed(
+                            &candidate.product_id,
+                            &candidate.work_item_id,
+                            "trunk_queue_url_cleared",
+                        )
+                        .await;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        work_item_id = %candidate.work_item_id,
+                        ?err,
+                        "merge poller: failed to clear minimal trunk pending merge queue detail",
+                    );
+                }
+            }
         }
     }
 

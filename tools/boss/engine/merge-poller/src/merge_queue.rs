@@ -840,6 +840,19 @@ pub(crate) async fn attach_github_queue_url(
     }
 }
 
+fn insert_trunk_queue_identity(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    repo: Option<&str>,
+    target_branch: Option<&str>,
+) {
+    if let Some(repo) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("repo".to_owned(), serde_json::Value::String(repo.to_owned()));
+    }
+    if let Some(branch) = target_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("target_branch".to_owned(), serde_json::Value::String(branch.to_owned()));
+    }
+}
+
 pub(crate) async fn attach_trunk_queue_url(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -847,7 +860,9 @@ pub(crate) async fn attach_trunk_queue_url(
     work_item_id: &str,
     pr_url: &str,
     queue_url: &str,
+    queue_identity: (Option<&str>, Option<&str>),
 ) {
+    let (repo, target_branch) = queue_identity;
     if !crate::trunk_merge::is_specific_trunk_queue_url(queue_url) {
         return;
     }
@@ -863,14 +878,8 @@ pub(crate) async fn attach_trunk_queue_url(
             if existing == Some(queue_url) {
                 return;
             }
-            // Never replace a specific `/merge-queue/<uuid>` URL with a
-            // different non-specific value (callers already skip those).
-            if existing.is_some_and(crate::trunk_merge::is_specific_trunk_queue_url)
-                && !crate::trunk_merge::is_specific_trunk_queue_url(queue_url)
-            {
-                return;
-            }
             obj.insert("queue_url".to_owned(), serde_json::Value::String(queue_url.to_owned()));
+            insert_trunk_queue_identity(&mut obj, repo, target_branch);
             let Ok(updated) = serde_json::to_string(&obj) else {
                 return;
             };
@@ -891,11 +900,13 @@ pub(crate) async fn attach_trunk_queue_url(
             if !has_active_request {
                 return;
             }
-            let updated = serde_json::json!({
-                "source": "trunk",
-                "queue_url": queue_url,
-            })
-            .to_string();
+            let mut obj = serde_json::Map::new();
+            obj.insert("source".to_owned(), serde_json::Value::String("trunk".to_owned()));
+            obj.insert("queue_url".to_owned(), serde_json::Value::String(queue_url.to_owned()));
+            insert_trunk_queue_identity(&mut obj, repo, target_branch);
+            let Ok(updated) = serde_json::to_string(&obj) else {
+                return;
+            };
             if matches!(
                 work_db.update_task_pending_merge_queue_detail(work_item_id, &updated),
                 Ok(true)
@@ -906,5 +917,70 @@ pub(crate) async fn attach_trunk_queue_url(
             }
         }
         Err(_) => {}
+    }
+}
+
+/// Remove a stored Trunk `queue_url` that is not verified for the current
+/// `(repo, target_branch)` identity — a retarget with a cache miss must not
+/// keep opening the previous branch's queue.
+pub(crate) async fn drop_unverified_trunk_queue_url(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    product_id: &str,
+    work_item_id: &str,
+    repo: Option<&str>,
+    target_branch: Option<&str>,
+) {
+    let Ok(Some(raw)) = work_db.get_task_merge_queue_detail(work_item_id) else {
+        return;
+    };
+    let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else {
+        return;
+    };
+    if obj.get("source").and_then(|v| v.as_str()) != Some("trunk") {
+        return;
+    }
+    let Some(existing) = obj
+        .get("queue_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    if !crate::trunk_merge::is_specific_trunk_queue_url(existing) {
+        return;
+    }
+    let blob_repo = obj.get("repo").and_then(|v| v.as_str());
+    let blob_branch = obj.get("target_branch").and_then(|v| v.as_str());
+    let identity_matches = match (
+        repo.map(str::trim).filter(|s| !s.is_empty()),
+        target_branch.map(str::trim).filter(|s| !s.is_empty()),
+        blob_repo,
+        blob_branch,
+    ) {
+        (Some(want_repo), Some(want_branch), Some(have_repo), Some(have_branch)) => {
+            want_repo.eq_ignore_ascii_case(have_repo) && want_branch == have_branch
+        }
+        _ => false,
+    };
+    if identity_matches {
+        return;
+    }
+    obj.remove("queue_url");
+    insert_trunk_queue_identity(&mut obj, repo, target_branch);
+    let Ok(updated) = serde_json::to_string(&obj) else {
+        return;
+    };
+    match work_db.update_task_pending_merge_queue_detail(work_item_id, &updated) {
+        Ok(true) => {
+            publisher
+                .publish_work_item_runtime_changed(product_id, work_item_id, "trunk_queue_url_cleared")
+                .await;
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(work_item_id, ?err, "merge poller: failed to drop stale trunk queue_url");
+        }
     }
 }

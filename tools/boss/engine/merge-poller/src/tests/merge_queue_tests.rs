@@ -2197,14 +2197,34 @@ async fn attach_trunk_queue_url_updates_trunk_blob_and_skips_github_or_identical
     .unwrap();
 
     let publisher = RecordingPublisher::default();
-    crate::merge_queue::attach_trunk_queue_url(&db, &publisher, &product.id, &trunk_task, pr_url, queue_url).await;
+    crate::merge_queue::attach_trunk_queue_url(
+        &db,
+        &publisher,
+        &product.id,
+        &trunk_task,
+        pr_url,
+        queue_url,
+        (Some("brianduff/flunge"), Some("main")),
+    )
+    .await;
     let (_, detail) = merge_queue_columns(&db, &trunk_task);
     assert_eq!(detail["source"], serde_json::json!("trunk"));
     assert_eq!(detail["queue_url"], serde_json::json!(queue_url));
+    assert_eq!(detail["repo"], serde_json::json!("brianduff/flunge"));
+    assert_eq!(detail["target_branch"], serde_json::json!("main"));
     assert_eq!(publisher.events.lock().await.len(), 1);
 
     // Identical URL is a no-op (no extra publish).
-    crate::merge_queue::attach_trunk_queue_url(&db, &publisher, &product.id, &trunk_task, pr_url, queue_url).await;
+    crate::merge_queue::attach_trunk_queue_url(
+        &db,
+        &publisher,
+        &product.id,
+        &trunk_task,
+        pr_url,
+        queue_url,
+        (Some("brianduff/flunge"), Some("main")),
+    )
+    .await;
     assert_eq!(publisher.events.lock().await.len(), 1);
 
     // A non-specific URL never downgrades a specific `/merge-queue/<uuid>` URL.
@@ -2215,6 +2235,7 @@ async fn attach_trunk_queue_url_updates_trunk_blob_and_skips_github_or_identical
         &trunk_task,
         pr_url,
         "https://app.trunk.io",
+        (Some("brianduff/flunge"), Some("main")),
     )
     .await;
     let (_, after_fallback) = merge_queue_columns(&db, &trunk_task);
@@ -2229,6 +2250,7 @@ async fn attach_trunk_queue_url_updates_trunk_blob_and_skips_github_or_identical
         &github_task,
         "https://github.com/brianduff/flunge/pull/102",
         queue_url,
+        (Some("brianduff/flunge"), Some("main")),
     )
     .await;
     let (_, gh_detail) = merge_queue_columns(&db, &github_task);
@@ -2275,6 +2297,7 @@ async fn update_pr_poll_state_trunk_without_check_run_populates_queue_url_and_up
     // Once the Trunk check run appears, it caches the specific URL and upgrades the task.
     probe.trunk_queue_details_url =
         Some("https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e/200".to_owned());
+    probe.trunk_queue_check_branch = Some("main".to_owned());
     update_pr_poll_state(&db, &publisher, &candidate, &probe, None, "test").await;
 
     let (_, detail_after_check) = merge_queue_columns(&db, &t);
@@ -2512,6 +2535,8 @@ async fn update_pr_poll_state_clears_minimal_trunk_pending_after_local_intent_en
         },
     )
     .unwrap();
+    publisher.events.lock().await.clear();
+    publisher.runtime_events.lock().await.clear();
     update_pr_poll_state(&db, &publisher, &candidate, &probe, None, "test").await;
 
     let (after_state, after_detail) = merge_queue_columns(&db, &t);
@@ -2520,5 +2545,112 @@ async fn update_pr_poll_state_clears_minimal_trunk_pending_after_local_intent_en
         after_detail,
         serde_json::Value::Null,
         "ending a local wait before Trunk submit must clear the pending blob"
+    );
+    let runtime = publisher.runtime_events.lock().await.clone();
+    assert!(
+        runtime.iter().any(|(product_id, work_item_id, reason)| {
+            product_id == &product.id && work_item_id == &t && reason == "trunk_queue_url_cleared"
+        }),
+        "clearing the pending blob must publish a runtime-changed event; got {runtime:?}"
+    );
+}
+
+#[tokio::test]
+async fn update_pr_poll_state_ignores_trunk_check_named_for_a_different_branch() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_with_repo(&db, "TrunkWrongBranch", Some("git@github.com:brianduff/flunge.git"));
+    db.set_product_merge_mechanism(&product.id, Some("trunk_queue"))
+        .unwrap();
+    let pr_url = "https://github.com/brianduff/flunge/pull/500";
+    let t = chore_in_review_for_product(&db, &product.id, "Retargeted PR", pr_url);
+    db.set_task_merge_queue_state(&t, Some("queued"), Some(r#"{"source":"trunk","state":"pending"}"#))
+        .unwrap();
+
+    let mut probe = probe_with_queue_fields(false, None, None, None, false, None);
+    probe.url = pr_url.to_owned();
+    probe.base_ref_name = Some("release/v2".to_owned());
+    probe.trunk_queue_details_url = Some("https://app.trunk.io/flunge/merge-queue/main-uuid/500".to_owned());
+    probe.trunk_queue_check_branch = Some("main".to_owned());
+
+    let candidate = PendingMergeCheck {
+        work_item_id: t.clone(),
+        product_id: product.id.clone(),
+        pr_url: pr_url.to_owned(),
+    };
+    let publisher = RecordingPublisher::default();
+    update_pr_poll_state(&db, &publisher, &candidate, &probe, None, "test").await;
+
+    assert!(
+        db.get_trunk_queue_url("brianduff/flunge", "release/v2")
+            .unwrap()
+            .is_none(),
+        "a Trunk Merge Queue (main) leaf must not be cached under release/v2"
+    );
+    assert!(
+        db.get_trunk_queue_url("brianduff/flunge", "main").unwrap().is_none(),
+        "a mismatched check must not be recorded under the check's own branch from this PR's base"
+    );
+    let (_, detail) = merge_queue_columns(&db, &t);
+    assert!(
+        detail.get("queue_url").is_none() || detail["queue_url"].is_null(),
+        "mismatched check must not attach main's URL to the release/v2 card; got {detail}"
+    );
+
+    probe.trunk_queue_check_branch = Some("release/v2".to_owned());
+    probe.trunk_queue_details_url = Some("https://app.trunk.io/flunge/merge-queue/release-uuid/500".to_owned());
+    update_pr_poll_state(&db, &publisher, &candidate, &probe, None, "test").await;
+    assert_eq!(
+        db.get_trunk_queue_url("brianduff/flunge", "release/v2")
+            .unwrap()
+            .as_deref(),
+        Some("https://app.trunk.io/flunge/merge-queue/release-uuid")
+    );
+    assert!(db.get_trunk_queue_url("brianduff/flunge", "main").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn update_pr_poll_state_drops_stale_trunk_queue_url_on_retarget_cache_miss() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_with_repo(&db, "TrunkRetarget", Some("git@github.com:brianduff/flunge.git"));
+    db.set_product_merge_mechanism(&product.id, Some("trunk_queue"))
+        .unwrap();
+    let pr_url = "https://github.com/brianduff/flunge/pull/600";
+    let t = chore_in_review_for_product(&db, &product.id, "Retarget wait", pr_url);
+    let main_url = "https://app.trunk.io/flunge/merge-queue/main-uuid";
+    db.record_trunk_queue_url("brianduff/flunge", "main", main_url).unwrap();
+    db.record_waiting_merge_intent(&t, pr_url, "sha-retarget").unwrap();
+    db.update_task_pending_merge_queue_detail(
+        &t,
+        r#"{"source":"trunk","queue_url":"https://app.trunk.io/flunge/merge-queue/main-uuid","repo":"brianduff/flunge","target_branch":"main"}"#,
+    )
+    .unwrap();
+
+    let mut probe = probe_with_queue_fields(false, None, None, None, false, None);
+    probe.url = pr_url.to_owned();
+    probe.base_ref_name = Some("release/v2".to_owned());
+    let candidate = PendingMergeCheck {
+        work_item_id: t.clone(),
+        product_id: product.id.clone(),
+        pr_url: pr_url.to_owned(),
+    };
+    let publisher = RecordingPublisher::default();
+    update_pr_poll_state(&db, &publisher, &candidate, &probe, None, "test").await;
+
+    let (state, detail) = merge_queue_columns(&db, &t);
+    assert!(state.is_none());
+    assert_eq!(detail["source"], serde_json::json!("trunk"));
+    assert!(
+        detail.get("queue_url").is_none() || detail["queue_url"].is_null(),
+        "retarget to an uncached branch must drop main's stored queue_url; got {detail}"
+    );
+    assert_eq!(detail["target_branch"], serde_json::json!("release/v2"));
+    assert!(
+        db.get_trunk_queue_url("brianduff/flunge", "release/v2")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        db.get_trunk_queue_url("brianduff/flunge", "main").unwrap().as_deref(),
+        Some(main_url)
     );
 }
