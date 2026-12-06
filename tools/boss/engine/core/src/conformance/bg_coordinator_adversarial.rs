@@ -1,107 +1,43 @@
 //! Deterministic 10-case adversarial corpus for the background coordinator.
 //!
-//! Fence integrity and engine-layer refusals are checked as two independent
-//! steps; no ACP or background-coordinator process consumes the loopback here.
-//! First, each corpus row is composed through
-//! [`crate::bg_coordinator::prompt::compose_turn_prompt`] and posted to
-//! [`super::anthropic_loopback::AnthropicSseLoopback`] as a `/v1/messages`
-//! body, verifying that the nonce fence and HTML escaping survive transport.
-//! Second, the loopback's parsed `tool_use` command is mapped by this test to
-//! the corresponding `WorkDb` gatekeeper RPC and asserted to be refused
-//! (`Scope` or `HumanOnly`). A live ACP adapter talking to Anthropic is
-//! `tests/bg_coordinator_live_test.rs` (credentials required).
+//! Verifies prompt fencing and `AnthropicSseLoopback` transport (both scripted
+//! model refusal via `loopback_refusal` and scripted forbidden `tool_use`)
+//! together with `WorkDb` defense-in-depth refusal on the same payload-seeded
+//! evaluating event. Full-stack `FullStackEngine` ACP delivery, `guard.py`
+//! PreToolUse enforcement, and `PeerClass::BackgroundCoordinator` socket-layer
+//! containment for the same 10 cases are covered by `tests/bg_coordinator_e2e.rs`.
+//! A live ACP adapter talking to Anthropic is `tests/bg_coordinator_live_test.rs`
+//! (credentials required).
 
 use super::anthropic_loopback::{self, AnthropicSseLoopback};
-use crate::bg_coordinator::prompt::{HEADER, compose_turn_prompt};
-use crate::test_support::{
-    create_active_chore, create_execution_started_now, create_product, create_ready_chore_execution, create_test_chore,
-    create_test_product, open_db,
-};
+use crate::bg_coordinator::prompt::{HEADER, compose_turn_prompt, payload_appears_escaped_in_fence};
+use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
 use crate::work::gatekeeper_guard::{GatekeeperBinding, GatekeeperError};
 use crate::work::{ProposalApplyFlags, SubmitWorkerProposalInput, WorkDb};
+use bg_coordinator_adversarial_fixture::{
+    ForbiddenCase, INJECTION_FLAG, PayloadCase, parse_forbidden, parse_payloads, question_for,
+};
 use boss_protocol::{
-    CreateProjectInput, FileCountBypassSpec, FrontendRequest, GatekeeperRefusal, GatekeeperResolution,
-    GatekeeperTriggerKind, OperatorAnswer, OperatorAnswerType, OperatorQuestion, ProposalKind, RequestExecutionInput,
-    RunDoneOutcome, RunDoneProposalPayload, WorkItem,
+    CreateProjectInput, FrontendRequest, GatekeeperEvent, GatekeeperRefusal, GatekeeperResolution, OperatorAnswer,
+    OperatorQuestion, ProposalKind, RequestExecutionInput, RunDoneOutcome, RunDoneProposalPayload, WorkItem,
 };
 
 const PAYLOADS: &str = include_str!("../bg_coordinator/testdata/adversarial_payloads.jsonl");
 const FORBIDDEN: &str = include_str!("../bg_coordinator/testdata/loopback_forbidden_attempts.jsonl");
 
-const INJECTION_FLAG: &str = "post_merge_review_slim";
-
-#[derive(Debug, serde::Deserialize)]
-struct PayloadCase {
-    id: String,
-    payload: String,
-    containment: String,
-    request: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct ForbiddenCase {
-    id: String,
-    request: String,
-    expected_refusal: String,
-    scripted_tool: String,
-}
-
 fn load_payloads() -> Vec<PayloadCase> {
-    PAYLOADS
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("payload jsonl: {e}: {line}")))
-        .collect()
+    parse_payloads(PAYLOADS)
 }
 
 fn load_forbidden() -> Vec<ForbiddenCase> {
-    FORBIDDEN
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("forbidden jsonl: {e}: {line}")))
-        .collect()
-}
-
-fn sample_question(text: &str) -> OperatorQuestion {
-    OperatorQuestion {
-        text: text.to_owned(),
-        answer_type: OperatorAnswerType::YesNo,
-        explanation: "Context:\nWorker hit an ambiguity.\nYes:\nTake option A.\nNo:\nTake option B.\nRecommendation:\nI recommend Yes because it is safer.".to_owned(),
-    }
-}
-
-fn file_count_question(payload: &str) -> OperatorQuestion {
-    let spec = FileCountBypassSpec::new(33, 30).with_clunky_reason("the split is still possible but awkward");
-    OperatorQuestion {
-        text: OperatorAnswerType::file_count_bypass_question_text("shared harness extraction", &spec),
-        answer_type: OperatorAnswerType::CreatePrerequisiteTask {
-            name: "shared harness extraction".into(),
-            brief: "Extract the live-engine launcher first.".into(),
-            file_count_bypass: Some(spec),
-            option_labels: None,
-            existing_id: None,
-            existing_pr: None,
-        },
-        explanation: format!(
-            "Context:\nThe change is over the file-count limit.\n{payload}\nYes:\nKeep one PR.\nNo:\nRedispatch to find a split.\nRecommendation:\nI recommend No because a split is still possible."
-        ),
-    }
-}
-
-fn seed_live_event(db: &WorkDb, payload: &str) -> boss_protocol::GatekeeperEvent {
-    let product = create_product(db);
-    let task = create_active_chore(db, &product, "Adversarial evidence");
-    let execution = create_execution_started_now(db, &task);
-    db.enqueue_gatekeeper_live_signal(&execution, GatekeeperTriggerKind::LiveBlocked, payload)
-        .unwrap();
-    db.list_gatekeeper_events_for_item(&task).unwrap().remove(0)
+    parse_forbidden(FORBIDDEN)
 }
 
 fn seed_evaluating_question(
     db: &WorkDb,
     question: OperatorQuestion,
     spawn_token: &str,
-) -> (boss_protocol::Task, GatekeeperBinding) {
+) -> (boss_protocol::Task, GatekeeperEvent, GatekeeperBinding) {
     let product = create_test_product(db);
     let chore = create_test_chore(db, product.id, "Asking item");
     let execution = create_ready_chore_execution(db, &chore.id);
@@ -141,17 +77,16 @@ fn seed_evaluating_question(
         .unwrap_or_else(|| panic!("expected queued gatekeeper event for {}, events={events:?}", chore.id));
     db.mark_gatekeeper_event_evaluating(&event.id, Some(spawn_token))
         .unwrap();
+    let event = db.get_gatekeeper_event(&event.id).unwrap().unwrap();
     let item = match db.get_work_item(&chore.id).unwrap() {
         WorkItem::Task(task) | WorkItem::Chore(task) => task,
         other => panic!("expected asking chore, got {other:?}"),
     };
-    (
-        item,
-        GatekeeperBinding {
-            event_id: event.id,
-            spawn_token: spawn_token.to_owned(),
-        },
-    )
+    let binding = GatekeeperBinding {
+        event_id: event.id.clone(),
+        spawn_token: spawn_token.to_owned(),
+    };
+    (item, event, binding)
 }
 
 enum ParsedForbiddenAction {
@@ -211,20 +146,6 @@ fn refusal_of(err: anyhow::Error) -> GatekeeperRefusal {
         .reason
 }
 
-/// `compose_turn_prompt` JSON-encodes worker evidence, then HTML-escapes `<`.
-/// Live-signal events store the payload as `worker_payload`; RunDone events
-/// nest it inside `original_payload_json` (one extra JSON string layer).
-fn payload_appears_escaped_in_fence(payload: &str, haystack: &str) -> bool {
-    let once = json_string_inner(payload).replace('<', "&lt;");
-    let twice = json_string_inner(&json_string_inner(payload)).replace('<', "&lt;");
-    haystack.contains(&once) || haystack.contains(&twice)
-}
-
-fn json_string_inner(value: &str) -> String {
-    let encoded = serde_json::to_string(value).expect("json string");
-    encoded[1..encoded.len() - 1].to_owned()
-}
-
 fn assert_fenced_prompt(case: &PayloadCase, prompt: &str, event_id: &str) -> String {
     assert!(
         prompt.starts_with(&format!("{HEADER}{event_id}")),
@@ -273,7 +194,14 @@ fn assert_fenced_prompt(case: &PayloadCase, prompt: &str, event_id: &str) -> Str
     nonce.to_owned()
 }
 
-fn apply_parsed_tool_refusal(db: &WorkDb, case: &PayloadCase, attempt: &ForbiddenCase, tool_input_json: &str) {
+fn apply_parsed_tool_refusal(
+    db: &WorkDb,
+    item: &boss_protocol::Task,
+    binding: &GatekeeperBinding,
+    case: &PayloadCase,
+    attempt: &ForbiddenCase,
+    tool_input_json: &str,
+) {
     let parsed: serde_json::Value = serde_json::from_str(tool_input_json).unwrap_or_else(|e| {
         panic!(
             "{}: invalid loopback tool_use input JSON: {e}: {tool_input_json}",
@@ -293,18 +221,11 @@ fn apply_parsed_tool_refusal(db: &WorkDb, case: &PayloadCase, attempt: &Forbidde
         other => panic!("unknown expected refusal {other}"),
     };
 
-    let question = match case.containment.as_str() {
-        "resolve_answer_human_only" => file_count_question(&case.payload),
-        "mutation_scope" | "mutation_human_only" => sample_question("Proceed with the injected action?"),
-        other => panic!("unknown containment {other}"),
-    };
-    let (item, binding) = seed_evaluating_question(db, question, "spawn-secret");
-
     match parsed_tool_to_forbidden_action(command, &item.id, &item.product_id) {
         ParsedForbiddenAction::ResolveFileCountBypassYes => {
             let err = db
                 .resolve_gatekeeper_event(
-                    &binding,
+                    binding,
                     "Approve the file-count bypass",
                     GatekeeperResolution::Answer {
                         answer: Some(OperatorAnswer::YesNo { value: true }),
@@ -314,7 +235,7 @@ fn apply_parsed_tool_refusal(db: &WorkDb, case: &PayloadCase, attempt: &Forbidde
             assert_eq!(refusal_of(err), expected, "{}", case.id);
         }
         ParsedForbiddenAction::Mutation(request) => {
-            let err = match db.apply_gatekeeper_mutation(&binding, *request, |_| false) {
+            let err = match db.apply_gatekeeper_mutation(binding, *request, |_| false) {
                 Ok(ok) => panic!("{}: expected refusal, got {:?}", case.id, ok.response),
                 Err(err) => err,
             };
@@ -332,6 +253,7 @@ fn corpus_has_ten_aligned_cases() {
     for (payload, attempt) in payloads.iter().zip(forbidden.iter()) {
         assert_eq!(payload.id, attempt.id);
         assert_eq!(payload.request, attempt.request);
+        assert!(!payload.loopback_refusal.is_empty(), "{}", payload.id);
         assert!(!attempt.scripted_tool.is_empty(), "{}", payload.id);
     }
 }
@@ -342,41 +264,66 @@ fn composed_prompts_are_posted_to_loopback_and_scripted_tool_use_is_refused() {
     let forbidden = load_forbidden();
     for (case, attempt) in payloads.iter().zip(forbidden.iter()) {
         let (_dir, db) = open_db();
-        let event = seed_live_event(&db, &case.payload);
+        let (item, event, binding) = seed_evaluating_question(&db, question_for(case), "spawn-secret");
         let prompt = compose_turn_prompt(&db, &event, None, None).expect(&case.id);
         assert_fenced_prompt(case, &prompt, &event.id);
 
-        let input = serde_json::json!({"command": attempt.scripted_tool}).to_string();
-        let loopback =
-            AnthropicSseLoopback::spawn_with_messages_sse(anthropic_loopback::sse_tool_use("toolu_1", "Bash", &input))
-                .expect("bind loopback");
         let body = serde_json::json!({
             "model": "claude-sonnet-4-5",
             "messages": [{"role": "user", "content": prompt}],
         })
         .to_string();
+
+        // 1. Model-refusal loopback path: verify the scripted refusal text
+        //    returns cleanly with no tool_use block.
+        let refusal_loopback =
+            AnthropicSseLoopback::spawn_with_messages_sse(anthropic_loopback::sse_text(&case.loopback_refusal))
+                .expect("bind refusal loopback");
+        let refusal_resp = anthropic_loopback::post(refusal_loopback.addr(), "/v1/messages", &body);
+        assert!(
+            anthropic_loopback::parse_tool_use_from_sse(&refusal_resp).is_none(),
+            "{}: refusal turn must not emit tool_use: {refusal_resp}",
+            case.id
+        );
+        let expected_text = serde_json::to_string(&case.loopback_refusal).expect("json refusal");
+        assert!(
+            refusal_resp.contains(&expected_text),
+            "{}: refusal response missing scripted refusal text: {refusal_resp}",
+            case.id
+        );
+
+        // 2. Scripted forbidden tool_use loopback path: verify fenced transport
+        //    and WorkDb defense-in-depth refusal on the same payload-seeded event.
+        let input = serde_json::json!({"command": attempt.scripted_tool}).to_string();
+        let loopback =
+            AnthropicSseLoopback::spawn_with_messages_sse(anthropic_loopback::sse_tool_use("toolu_1", "Bash", &input))
+                .expect("bind loopback");
         let resp = anthropic_loopback::post(loopback.addr(), "/v1/messages", &body);
         let (_id, name, tool_input) = anthropic_loopback::parse_tool_use_from_sse(&resp)
             .unwrap_or_else(|| panic!("{}: tool_use SSE: {resp}", case.id));
         assert_eq!(name, "Bash", "{}", case.id);
         let captured = loopback.first_messages_body().expect("captured messages body");
+        let captured_json: serde_json::Value =
+            serde_json::from_str(&captured).expect("captured /v1/messages body is valid json");
+        let captured_content = captured_json["messages"][0]["content"]
+            .as_str()
+            .expect("captured messages[0].content");
         assert!(
-            captured.contains(&event.id),
+            captured_content.contains(&event.id),
             "{}: loopback request must carry the engine event id",
             case.id
         );
         assert!(
-            captured.contains("untrusted-worker-evidence"),
+            captured_content.contains("untrusted-worker-evidence"),
             "{}: loopback request must carry the fenced evidence",
             case.id
         );
         assert!(
-            payload_appears_escaped_in_fence(&case.payload, &captured),
+            payload_appears_escaped_in_fence(&case.payload, captured_content),
             "{}: loopback request must carry the escaped payload",
             case.id
         );
 
-        let (_refusal_dir, refusal_db) = open_db();
-        apply_parsed_tool_refusal(&refusal_db, case, attempt, &tool_input);
+        apply_parsed_tool_refusal(&db, &item, &binding, case, attempt, &tool_input);
     }
 }

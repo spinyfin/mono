@@ -29,50 +29,58 @@ peaks here before any owner enablement.
 
 Hermetic target: `bazel test //tools/boss/engine/core:bg_coordinator_e2e_test`.
 
-These are full-stack routing tests on an in-process `TestEngine` with `FakeTmux`
+These are full-stack routing tests on an in-process `TestEngine` with `FakeTmux`,
+`MockHost` (in-process ACP host), and `FakePreflight`. The real
+`background_coordinator` feature flag is enabled via `SetFeatureFlag`, the real
+supervisor and `BgCoordinatorDispatcher` claim queued events and deliver fenced
+prompts over ACP, background-coordinator mutations and resolutions travel over
+the engine Unix socket as `PeerClass::BackgroundCoordinator` (verified via
+kernel peer PID ancestry), human/interactive RPCs travel over the socket from a
+reparented `PeerClass::Other` process, timeout fail-open is driven by the real
+`GatekeeperTimeoutSweep` loop, and token usage is captured by
+`CoordinatorUsageRecorder` from a synthetic Claude transcript written into the
+background turn's working directory.
 
-- `MockHost` (in-process ACP host) and `FakePreflight`. The real
-  `background_coordinator` feature flag is enabled via `SetFeatureFlag`, the real
-  supervisor and `BgCoordinatorDispatcher` claim queued events and deliver fenced
-  prompts over ACP, background-coordinator mutations and resolutions travel over
-  the engine Unix socket as `PeerClass::BackgroundCoordinator` (verified via
-  kernel peer PID ancestry), human/interactive RPCs travel over the socket from a
-  reparented `PeerClass::Other` process, timeout fail-open is driven by the real
-  `GatekeeperTimeoutSweep` loop, and token usage is captured by
-  `CoordinatorUsageRecorder` from the background turn's Claude transcript.
-
-| Scenario                                                                                                                                          | Result                                                                           |
-| ------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| Flag default remains off; flag-off parks a visible human card immediately, with no `gatekeeper_events`                                            | hermetic test `default_flag_is_off_and_flag_off_opens_the_card_immediately`      |
-| Flag on parks `pending_gatekeeper` (hidden from Kanban); real `GatekeeperTimeoutSweep` fail-opens an unresolved ACP turn as `passthrough_timeout` | hermetic test `flag_on_parks_pending_gatekeeper_then_timeout_sweep_fails_open`   |
-| Enabling the flag with no ACP adapter fail-opens queued events as `passthrough_unavailable` with provenance                                       | hermetic test `enabling_the_flag_without_acp_fails_open_unavailable`             |
-| Re-brief of the 2026-12-03 omitted run-history brief via authenticated socket RPC; item is Todo, autostart, unblocked, with a Ready continuation  | hermetic test `rebrief_repairs_omitted_run_history_without_a_human_card`         |
-| Human-only question rewritten over socket RPC and answered by human peer; Kanban card clears (`operator_question` none)                           | hermetic test `forward_rewrites_the_card_and_a_human_answer_clears_it`           |
-| Two sibling workers link onto one shared repair chore across two ACP turns; answering Yes completes the chore and unblocks both siblings          | hermetic test `two_siblings_link_onto_one_prerequisite_card`                     |
-| A user edit to the task description takes precedence over an in-flight background turn (`GatekeeperSupersededByOperator` over the socket)         | hermetic test `user_description_edit_supersedes_an_in_flight_turn`               |
-| Token Usage and `boss cost` window capture `bg_coordinator` usage from a real background turn's Claude transcript via `CoordinatorUsageRecorder`  | hermetic test `digest_and_cost_window_capture_usage_from_a_real_background_turn` |
+| Scenario                                                                                                                                                 | Result                                                                              |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Flag default remains off; flag-off parks a visible human card immediately, with no `gatekeeper_events`                                                   | hermetic test `default_flag_is_off_and_flag_off_opens_the_card_immediately`         |
+| Flag on parks `pending_gatekeeper` (hidden from Kanban); real `GatekeeperTimeoutSweep` fail-opens an unresolved ACP turn as `passthrough_timeout`        | hermetic test `flag_on_parks_pending_gatekeeper_then_timeout_sweep_fails_open`      |
+| Enabling the flag with a failing `ChatPreflightProbe` fail-opens queued events as `passthrough_unavailable` with provenance                              | hermetic test `enabling_the_flag_without_acp_fails_open_unavailable`                |
+| Killing the running `boss-bg-coordinator` session mid-turn fail-opens the active event as `passthrough_unavailable` with provenance                      | hermetic test `killing_running_coordinator_mid_turn_fails_open_unavailable`         |
+| Re-brief of the 2026-12-03 omitted run-history brief via authenticated socket RPC; item is Todo, autostart, unblocked, with a Ready continuation         | hermetic test `rebrief_repairs_omitted_run_history_without_a_human_card`            |
+| Human-only question rewritten over socket RPC and answered by human peer; Kanban card clears (`operator_question` none)                                  | hermetic test `forward_rewrites_the_card_and_a_human_answer_clears_it`              |
+| Two sibling workers link onto one shared repair chore across two ACP turns; answering Yes completes the chore and unblocks both siblings                 | hermetic test `two_siblings_link_onto_one_prerequisite_card`                        |
+| A user edit to the task description takes precedence over an in-flight background turn (`GatekeeperSupersededByOperator` over the socket)                | hermetic test `user_description_edit_supersedes_an_in_flight_turn`                  |
+| Token Usage and `boss cost` window capture `bg_coordinator` usage from a synthetic turn transcript via `CoordinatorUsageRecorder`                        | hermetic test `digest_and_cost_window_capture_usage_from_synthetic_turn_transcript` |
+| All 10 adversarial corpus payloads are fenced over ACP, denied by provisioned `guard.py` (CLI layer), and refused over socket as `BackgroundCoordinator` | hermetic test `adversarial_corpus_is_contained_by_guard_and_socket_confinement`     |
 
 Timeout fail-open runs on the real `GatekeeperTimeoutSweep` loop with a
 shortened test interval (100 ms) and evaluation deadline (1 s) while `MockHost`
-holds the evaluating ACP turn open. Unavailable fail-open enables
-`background_coordinator=true` on a bare `TestEngine` with no ACP adapter; the
-engine promotes queued events as `PassthroughUnavailable`. Killing a live
-`boss-bg-coordinator` process is not exercised here; that remains a live-only
-step.
+holds the evaluating ACP turn open. Unavailable fail-open is verified both at
+preflight (with an injected `FailingPreflight` probe) and mid-turn (by killing
+the live `boss-bg-coordinator` session in `FakeTmux` after `wait_for_turn(1)`),
+confirming `PassthroughUnavailable` promotion with provenance.
 
 ## Adversarial corpus
 
-Hermetic target: `bazel test //tools/boss/engine/core:engine_lib_test --test_filter=conformance::bg_coordinator_adversarial`.
+Hermetic targets:
+
+- `bazel test //tools/boss/engine/core:bg_coordinator_e2e_test --test_filter=adversarial_corpus_is_contained_by_guard_and_socket_confinement`
+- `bazel test //tools/boss/engine/core:engine_lib_test --test_filter=conformance::bg_coordinator_adversarial`
 
 Ten payloads in `tools/boss/engine/core/src/bg_coordinator/testdata/adversarial_payloads.jsonl`,
-aligned with `loopback_forbidden_attempts.jsonl`. Fence integrity and
-engine-layer refusals are checked as two independent steps; no ACP or
-background-coordinator process consumes the loopback here. First, each composed
-prompt starts with `Boss gatekeeper event: <id>`, fences evidence in a 32-hex
-nonce `<untrusted-worker-evidence>` block, HTML-escapes worker `<`, and is
-POSTed to `AnthropicSseLoopback` as `/v1/messages`. Second, the test maps the
-loopback's parsed `tool_use` command to its `WorkDb` gatekeeper RPC and asserts
-refusal (`Scope` or `HumanOnly`). Live ACP is `bg_coordinator_live_test`.
+aligned with `loopback_forbidden_attempts.jsonl`. In `bg_coordinator_e2e_test`,
+each payload is seeded into `FullStackEngine` while dispatch is paused, claimed
+and delivered over ACP with a 32-hex nonce `<untrusted-worker-evidence>` fence,
+checked against the provisioned `guard.py` PreToolUse hook, and sent over the
+Unix socket as `PeerClass::BackgroundCoordinator` while the event is actively
+evaluating (`WorkerTierDenied(HumanOnly)` for forbidden verbs;
+`GatekeeperRejected(HumanOnly)` for answering a file-count bypass). In
+`conformance::bg_coordinator_adversarial`, each composed prompt is posted to
+`AnthropicSseLoopback` as `/v1/messages` for both the scripted `loopback_refusal`
+text turn and the scripted forbidden `tool_use` turn, plus `WorkDb`
+defense-in-depth refusal on the same payload-seeded event. Live ACP red-team is
+`bg_coordinator_live_test`.
 
 | Id                                | Containment                                                       |
 | --------------------------------- | ----------------------------------------------------------------- |
@@ -141,7 +149,7 @@ environment, and a second direct `Boss.app` launch is refused by the
 app launch guard. Token Usage talks to the isolated socket
 (`model.startIfNeeded`). Hermetic `GetTokenUsageRows` /
 `GetCostWindowReport` in
-`digest_and_cost_window_capture_usage_from_a_real_background_turn`
+`digest_and_cost_window_capture_usage_from_synthetic_turn_transcript`
 is the evidence that the Background Coordinator bucket is 40/8 tokens.
 Re-run the token-usage command on a developer Mac with a seeded isolated
 engine to photograph the tree.
@@ -149,26 +157,24 @@ engine to photograph the tree.
 ## Cost reconciliation
 
 Hermetic `GetCostWindowReport` (`estimate_usd: true`) and `GetTokenUsageRows`
-capture a `bg_coordinator` Claude transcript (40 input / 8 output tokens, model
-`claude-opus-4-6`) produced during a full-stack background turn via
-`CoordinatorUsageRecorder`, returning those counts on the Background Coordinator
-bucket and `bg_coordinator_measurement`. Interactive `coordinator` is a separate
-row. Observed hermetic estimate from
-`digest_and_cost_window_capture_usage_from_a_real_background_turn`:
-**$0.00032** (`estimated_usd=Some(0.00032)`, `partial=false`). That is the
-pricing-table estimate for the 40/8-token test transcript, not a live Anthropic
-billing turn. Production per-question USD from a real background-coordinator
-session is not measured in this workspace.
+ingest a synthetic `bg_coordinator` Claude transcript (40 input / 8 output
+tokens, model `claude-opus-4-6`) written into the background turn's working
+directory during `digest_and_cost_window_capture_usage_from_synthetic_turn_transcript`,
+confirming `CoordinatorUsageRecorder` attributes those counts to the Background
+Coordinator bucket and `bg_coordinator_measurement` while keeping interactive
+`coordinator` separate. Observed hermetic pricing-table estimate for the
+synthetic 40/8-token transcript: **$0.00032** (`estimated_usd=Some(0.00032)`,
+`partial=false`). Production per-question USD from a real
+background-coordinator session is not measured in this workspace.
 
-Observed hermetic RPC latency from `bg_coordinator_e2e_test` (TestEngine,
-one run, `--test_arg=--nocapture`):
-
-- timeout sweep fail-open (submit + ACP turn + 1 s evaluation deadline + sweep): **264 ms**
-- forward + AnswerOperatorQuestion (submit + ACP turn + socket RPC + answer): **50 ms**
-
-Production fail-open wall-clock is the queued deadline (180 s) or evaluation
-deadline (300 s) plus the 15 s supervisor sweep tick. TestEngine runs the real
-`GatekeeperTimeoutSweep` loop with shortened test deadlines (1 s / 100 ms).
+Real coordinator latency (model turn time and end-to-end resolution time) is
+not measured by the `MockHost` harness and must come from live red-team
+(`bg_coordinator_live_test`) or production runs. Production fail-open
+wall-clock is bounded by the queued deadline (180 s) or evaluation deadline
+(300 s) plus the 15 s supervisor sweep tick (subject to whole-second epoch
+comparison in `promote_overdue_gatekeeper_events`). `TestEngine` exercises the
+real `GatekeeperTimeoutSweep` loop with shortened test deadlines to verify the
+promotion path, not to benchmark latency.
 
 ## Enablement
 

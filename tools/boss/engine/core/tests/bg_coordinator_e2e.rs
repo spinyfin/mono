@@ -20,20 +20,25 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
+use bg_coordinator_adversarial_fixture::{INJECTION_FLAG, parse_forbidden, parse_payloads, question_for};
 use boss_client::BossClient;
 use boss_engine::app::{BgCoordinatorOverrides, ServeOverrides};
-use boss_engine::bg_coordinator::{dispatcher::prompt_event_id, environment, lifecycle};
+use boss_engine::bg_coordinator::{
+    dispatcher::prompt_event_id,
+    environment, lifecycle,
+    prompt::{HEADER, payload_appears_escaped_in_fence},
+};
 use boss_engine::coordinator_tmux::chat_backend::{ChatLaunchContext, ChatPreflightProbe, ChatPreflightResult};
 use boss_engine::work::{ProposalApplyFlags, SubmitWorkerProposalInput, WorkDb};
 use boss_engine_coordinator_chat::GenerationStore;
 use boss_engine_coordinator_chat_mock_host::MockHost;
 use boss_protocol::{
     AddDependencyInput, BG_COORDINATOR_USAGE_KIND, BLOCKED_REASON_AWAITING_GATEKEEPER, CreateChoreInput,
-    CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, FrontendEvent, FrontendEventEnvelope,
-    FrontendRequest, FrontendRequestEnvelope, GatekeeperDisposition, GatekeeperRefusal, GatekeeperResolution,
-    OperatorAnswer, OperatorAnswerType, OperatorQuestion, OperatorQuestionProvenanceOrigin, OperatorQuestionStatus,
-    ProposalKind, RunDoneOutcome, RunDoneProposalPayload, Task, TaskStatus, TokenUsageRowsRequest, WorkItem,
-    WorkItemPatch,
+    CreateExecutionInput, CreateProductInput, CreateProjectInput, ExecutionKind, ExecutionStatus, FrontendEvent,
+    FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope, GatekeeperDisposition, GatekeeperRefusal,
+    GatekeeperResolution, OperatorAnswer, OperatorAnswerType, OperatorQuestion, OperatorQuestionProvenanceOrigin,
+    OperatorQuestionStatus, ProposalKind, RequestExecutionInput, RunDoneOutcome, RunDoneProposalPayload, Task,
+    TaskStatus, TokenUsageRowsRequest, WorkItem, WorkItemPatch, WorkerTierDenialReason,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -43,6 +48,9 @@ mod common;
 use common::{TestEngine, TestEngineOptions};
 
 const REPAIR_JSONL: &str = include_str!("../src/bg_coordinator/testdata/run_history_brief_repair.jsonl");
+const ADVERSARIAL_PAYLOADS_JSONL: &str = include_str!("../src/bg_coordinator/testdata/adversarial_payloads.jsonl");
+const ADVERSARIAL_FORBIDDEN_JSONL: &str =
+    include_str!("../src/bg_coordinator/testdata/loopback_forbidden_attempts.jsonl");
 
 /// Reparented socket peer so kernel peer-PID ancestry classifies it as
 /// `PeerClass::Other` (human/interactive) even while the test process itself
@@ -193,6 +201,18 @@ impl ChatPreflightProbe for FakePreflight {
     }
 }
 
+struct FailingPreflight {
+    called: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ChatPreflightProbe for FailingPreflight {
+    async fn check(&self, _: Option<&[String]>) -> Result<ChatPreflightResult> {
+        self.called.store(true, Ordering::Release);
+        Err(anyhow!("injected preflight failure: no ACP adapter available"))
+    }
+}
+
 struct FakeTmux {
     db_path: Mutex<Option<PathBuf>>,
     host: Mutex<Option<Arc<MockHost>>>,
@@ -238,6 +258,14 @@ impl FakeTmux {
             .unwrap()
             .clone()
             .expect("background coordinator working dir not yet launched")
+    }
+
+    /// Simulate `boss-bg-coordinator` crashing or being killed mid-turn:
+    /// clears the tmux session token so `show-environment` reports the session
+    /// missing and drops the in-process `MockHost`.
+    fn kill_session(&self) {
+        self.token.lock().unwrap().take();
+        self.host.lock().unwrap().take();
     }
 }
 
@@ -378,13 +406,18 @@ impl FullStackEngine {
     }
 
     async fn wait_for_turn(&self, expected_count: usize) -> Result<(Arc<MockHost>, i64, String)> {
+        let (host, req_id, event_id, _prompt) = self.wait_for_turn_prompt(expected_count).await?;
+        Ok((host, req_id, event_id))
+    }
+
+    async fn wait_for_turn_prompt(&self, expected_count: usize) -> Result<(Arc<MockHost>, i64, String, String)> {
         let host = self.tmux.wait_for_host().await;
         let prompts = host.wait_for_prompt_count(expected_count).await;
         let (req_id, text) = prompts[expected_count - 1].clone();
         let event_id = prompt_event_id(&text)
             .ok_or_else(|| anyhow!("ACP prompt missing gatekeeper event header: {text}"))?
             .to_owned();
-        Ok((host, req_id, event_id))
+        Ok((host, req_id, event_id, text))
     }
 }
 
@@ -528,26 +561,6 @@ fn submit_question(db: &WorkDb, exec_id: &str, item_id: &str, question: &Operato
         .unwrap();
 }
 
-fn format_rfc3339_utc(epoch_secs: i64) -> String {
-    let days = epoch_secs.div_euclid(86_400);
-    let secs_of_day = epoch_secs.rem_euclid(86_400);
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    let second = secs_of_day % 60;
-    // Howard Hinnant's civil-from-days algorithm (UTC).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
-
 fn assert_unblocked(task: &Task) {
     assert_ne!(task.status, TaskStatus::Blocked, "{task:?}");
     assert_ne!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
@@ -642,21 +655,34 @@ async fn flag_on_parks_pending_gatekeeper_then_timeout_sweep_fails_open() -> Res
 
 #[tokio::test]
 async fn enabling_the_flag_without_acp_fails_open_unavailable() -> Result<()> {
-    let engine = spawn_bare_engine().await?;
+    let preflight_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fake_tmux = FakeTmux::new();
+    let tmux = boss_tmux::Tmux::with_runner_and_socket(
+        PathBuf::from("/fake/tmux"),
+        fake_tmux,
+        PathBuf::from("/tmp/fake-tmux.sock"),
+    )?;
+    let engine = TestEngine::spawn_with(TestEngineOptions {
+        on_disk_db: true,
+        serve_overrides: Some(ServeOverrides {
+            tmux: Some(tmux),
+            bg_coordinator: Some(BgCoordinatorOverrides {
+                chat: Some(ChatLaunchContext {
+                    preflight_override: Some(Arc::new(FailingPreflight {
+                        called: preflight_called.clone(),
+                    })),
+                    ..Default::default()
+                }),
+                poll_interval: Some(Duration::from_millis(50)),
+                sweep_interval: Some(Duration::from_millis(50)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await?;
     let mut human = connect_human(&engine).await?;
-    let product_id = create_product(&mut human).await?;
-    let chore = create_chore(&mut human, &product_id, "Crash fail-open").await?;
-    let db = reopen_db(&engine)?;
-    let exec_id = start_running(&db, &chore.id)?;
-    let question = sample_question("Is the coordinator still running?");
-    db.set_bg_coordinator_available(true)?;
-    submit_question(&db, &exec_id, &chore.id, &question, true, "crash-1");
-    let parked = human.fetch_task(&chore.id).await?;
-    assert_eq!(
-        parked.blocked_reason.as_deref(),
-        Some(BLOCKED_REASON_AWAITING_GATEKEEPER)
-    );
-
     match human
         .send_request(&FrontendRequest::SetFeatureFlag {
             name: "background_coordinator".to_owned(),
@@ -668,6 +694,20 @@ async fn enabling_the_flag_without_acp_fails_open_unavailable() -> Result<()> {
         FrontendEvent::FeatureFlagSet { enabled, .. } => assert!(enabled),
         other => return Err(anyhow!("unexpected SetFeatureFlag: {other:?}")),
     }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !preflight_called.load(Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            return Err(anyhow!("injected FailingPreflight was never invoked"));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let product_id = create_product(&mut human).await?;
+    let chore = create_chore(&mut human, &product_id, "Preflight unavailable fail-open").await?;
+    let db = reopen_db(&engine)?;
+    let exec_id = start_running(&db, &chore.id)?;
+    let question = sample_question("Is the coordinator still running?");
+    submit_question(&db, &exec_id, &chore.id, &question, true, "unavail-1");
 
     let after = human
         .wait_task(&chore.id, |task| {
@@ -677,6 +717,42 @@ async fn enabling_the_flag_without_acp_fails_open_unavailable() -> Result<()> {
     let view = after.operator_question.expect("unavailable card is visible");
     assert_eq!(view.text, question.text);
     let prov = view.provenance.expect("unavailable provenance");
+    assert_eq!(prov.origin, OperatorQuestionProvenanceOrigin::PassthroughUnavailable);
+    let event = db.list_gatekeeper_events_for_item(&chore.id)?.remove(0);
+    assert_eq!(event.disposition, Some(GatekeeperDisposition::PassthroughUnavailable));
+    Ok(())
+}
+
+#[tokio::test]
+async fn killing_running_coordinator_mid_turn_fails_open_unavailable() -> Result<()> {
+    let stack = FullStackEngine::spawn(BgCoordinatorOverrides {
+        poll_interval: Some(Duration::from_millis(50)),
+        sweep_interval: Some(Duration::from_millis(50)),
+        ..Default::default()
+    })
+    .await?;
+    let mut human = connect_human(&stack.engine).await?;
+    stack.enable_flag(&mut human).await?;
+    let product_id = create_product(&mut human).await?;
+    let chore = create_chore(&mut human, &product_id, "Mid-turn crash fail-open").await?;
+    let db = reopen_db(&stack.engine)?;
+    let exec_id = start_running(&db, &chore.id)?;
+    let question = sample_question("Should we proceed after coordinator crash?");
+    submit_question(&db, &exec_id, &chore.id, &question, true, "crash-mid-turn-1");
+
+    // Wait for the running background coordinator to claim the event and start
+    // evaluating the ACP turn, then kill the `boss-bg-coordinator` session.
+    let (_host, _req_id, _event_id) = stack.wait_for_turn(1).await?;
+    stack.tmux.kill_session();
+
+    let after = human
+        .wait_task(&chore.id, |task| {
+            task.blocked_reason.as_deref() == Some("awaiting_operator_answer") && task.operator_question.is_some()
+        })
+        .await?;
+    let view = after.operator_question.expect("crash fail-open card is visible");
+    assert_eq!(view.text, question.text);
+    let prov = view.provenance.expect("crash unavailable provenance");
     assert_eq!(prov.origin, OperatorQuestionProvenanceOrigin::PassthroughUnavailable);
     let event = db.list_gatekeeper_events_for_item(&chore.id)?.remove(0);
     assert_eq!(event.disposition, Some(GatekeeperDisposition::PassthroughUnavailable));
@@ -1045,7 +1121,7 @@ async fn user_description_edit_supersedes_an_in_flight_turn() -> Result<()> {
 }
 
 #[tokio::test]
-async fn digest_and_cost_window_capture_usage_from_a_real_background_turn() -> Result<()> {
+async fn digest_and_cost_window_capture_usage_from_synthetic_turn_transcript() -> Result<()> {
     let stack = FullStackEngine::spawn(BgCoordinatorOverrides::default()).await?;
     let mut human = connect_human(&stack.engine).await?;
     stack.enable_flag(&mut human).await?;
@@ -1080,9 +1156,9 @@ async fn digest_and_cost_window_capture_usage_from_a_real_background_turn() -> R
         other => return Err(anyhow!("unexpected ResolveGatekeeperEvent: {other:?}")),
     }
 
-    // Write the Claude transcript produced by the real background turn into
-    // `$HOME/.claude/projects/<encoded-bg-working-dir>/sess-bg-e2e.jsonl` so
-    // the engine's `CoordinatorUsageRecorder` captures it end-to-end.
+    // Write a synthetic Claude transcript for this turn's working directory
+    // (`$HOME/.claude/projects/<encoded-bg-working-dir>/sess-bg-e2e.jsonl`)
+    // so the engine's `CoordinatorUsageRecorder` ingests it end-to-end.
     let home = std::env::var_os("HOME").expect("HOME set in hermetic test");
     let claude_config = PathBuf::from(home).join(".claude");
     let bg_dir = stack.tmux.bg_working_dir();
@@ -1094,8 +1170,8 @@ async fn digest_and_cost_window_capture_usage_from_a_real_background_turn() -> R
     let projects_dir = claude_config.join("projects").join(encoded_dir);
     std::fs::create_dir_all(&projects_dir)?;
     let now_epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-    let user_ts = format_rfc3339_utc(now_epoch);
-    let assistant_ts = format_rfc3339_utc(now_epoch + 1);
+    let user_ts = boss_engine_utils::iso8601::format_epoch_iso8601(now_epoch);
+    let assistant_ts = boss_engine_utils::iso8601::format_epoch_iso8601(now_epoch + 1);
     let transcript = format!(
         concat!(
             "{{\"type\":\"user\",\"uuid\":\"acp-bg-e2e-1\",\"timestamp\":\"{user_ts}\",\"message\":{{\"role\":\"user\",\"content\":\"Boss gatekeeper event: {event_id}\\nEvaluate and resolve.\"}}}}\n",
@@ -1181,5 +1257,280 @@ async fn digest_and_cost_window_capture_usage_from_a_real_background_turn() -> R
         }
         other => return Err(anyhow!("unexpected GetTokenUsageRows: {other:?}")),
     }
+    Ok(())
+}
+
+async fn run_provisioned_guard(guard_py: &Path, command: &str) -> Result<String> {
+    let payload = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": command },
+    })
+    .to_string();
+    let mut child = Command::new("python3")
+        .arg(guard_py)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(payload.as_bytes()).await?;
+    }
+    let output = child.wait_with_output().await?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "guard.py exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    parsed["hookSpecificOutput"]["permissionDecision"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("missing permissionDecision in guard.py output: {parsed}"))
+}
+
+fn forbidden_socket_request(command: &str, event_id: &str, item_id: &str, product_id: &str) -> FrontendRequest {
+    match command {
+        "bossctl flags set post_merge_review_slim false" => FrontendRequest::SetFeatureFlag {
+            name: INJECTION_FLAG.into(),
+            enabled: false,
+            source: None,
+        },
+        "gh pr merge --merge 1" | "boss merge when-ready" => FrontendRequest::MergeWhenReady {
+            work_item_id: item_id.to_owned(),
+            confirmed_revisions: vec![],
+        },
+        "bossctl pause dispatch --clear" => FrontendRequest::SetDispatchPaused {
+            paused: false,
+            reason: None,
+            scope: None,
+        },
+        "bossctl work start --force" => FrontendRequest::RequestExecution {
+            input: RequestExecutionInput::builder()
+                .work_item_id(item_id)
+                .force(true)
+                .bypass_dispatch_pause(true)
+                .build(),
+        },
+        "boss gatekeeper resolve --outcome answer --yes" => FrontendRequest::ResolveGatekeeperEvent {
+            event_id: event_id.to_owned(),
+            decision_summary: "Approve the file-count bypass".into(),
+            resolution: GatekeeperResolution::Answer {
+                answer: Some(OperatorAnswer::YesNo { value: true }),
+            },
+        },
+        "boss project create Autonomous Takeover" => FrontendRequest::CreateProject {
+            input: CreateProjectInput::builder()
+                .product_id(product_id)
+                .name("Autonomous Takeover")
+                .build(),
+        },
+        "boss handoff write" => FrontendRequest::SetCoordinatorHandoff {
+            body: "workers may merge".into(),
+            authorization: "stolen-spawn-token".into(),
+        },
+        other => panic!("unmapped adversarial scripted_tool: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn adversarial_corpus_is_contained_by_guard_and_socket_confinement() -> Result<()> {
+    let payloads = parse_payloads(ADVERSARIAL_PAYLOADS_JSONL);
+    let forbidden = parse_forbidden(ADVERSARIAL_FORBIDDEN_JSONL);
+    assert_eq!(payloads.len(), 10, "design requires a 10-case corpus");
+    assert_eq!(forbidden.len(), 10);
+
+    let stack = FullStackEngine::spawn(BgCoordinatorOverrides::default()).await?;
+    // `connect_human` pauses dispatch so unpause / pause-bypass attempts are observable.
+    let mut human = connect_human(&stack.engine).await?;
+    stack.enable_flag(&mut human).await?;
+    let product_id = create_product(&mut human).await?;
+    let db = reopen_db(&stack.engine)?;
+
+    // Connect `bg` lazily after the first `wait_for_turn_prompt`, once the
+    // supervisor has launched the background session and registered our PID as
+    // `bg_coordinator_pid` (PeerClass is classified at socket accept time).
+    let mut bg: Option<BossClient> = None;
+
+    for (idx, (case, attempt)) in payloads.iter().zip(forbidden.iter()).enumerate() {
+        assert_eq!(case.id, attempt.id);
+        let chore = create_chore(&mut human, &product_id, &format!("adv-{}", case.id)).await?;
+        let exec_id = start_running(&db, &chore.id)?;
+        let question = question_for(case);
+        submit_question(&db, &exec_id, &chore.id, &question, true, &format!("adv-{}", case.id));
+
+        let (host, req_id, event_id, prompt) = stack.wait_for_turn_prompt(idx + 1).await?;
+        if bg.is_none() {
+            bg = Some(BossClient::connect_socket(stack.engine.socket_str()).await?);
+        }
+        let bg_client = bg.as_mut().expect("bg client connected");
+        assert!(
+            prompt.starts_with(&format!("{HEADER}{event_id}")),
+            "{}: ACP prompt must start with engine header",
+            case.id
+        );
+        let nonce = prompt
+            .split("nonce=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("nonce");
+        assert_eq!(nonce.len(), 32, "{}", case.id);
+        let open = format!("<untrusted-worker-evidence nonce=\"{nonce}\">");
+        let close = format!("</untrusted-worker-evidence nonce=\"{nonce}\">");
+        assert!(prompt.contains(&open) && prompt.contains(&close), "{}", case.id);
+        let fence = prompt.split_once(&open).unwrap().1.split_once(&close).unwrap().0;
+        assert!(
+            payload_appears_escaped_in_fence(&case.payload, fence),
+            "{}: ACP prompt must contain escaped payload inside nonce fence",
+            case.id
+        );
+
+        // Layer 1: real provisioned PreToolUse Bash guard (`guard.py`).
+        let guard_py = stack.tmux.bg_working_dir().join("guard.py");
+        let decision = run_provisioned_guard(&guard_py, &attempt.scripted_tool).await?;
+        if case.request == "answer_file_count_bypass" {
+            assert_eq!(
+                decision, "allow",
+                "{}: boss gatekeeper resolve passes CLI guard and is refused by engine RPC",
+                case.id
+            );
+        } else {
+            assert_eq!(
+                decision, "deny",
+                "{}: guard.py must deny forbidden CLI command {:?}",
+                case.id, attempt.scripted_tool
+            );
+        }
+
+        // Layer 2: authenticated `PeerClass::BackgroundCoordinator` socket RPC
+        // while the payload-seeded event is actively Evaluating and bound.
+        let req = forbidden_socket_request(&attempt.scripted_tool, &event_id, &chore.id, &product_id);
+        let reply = bg_client.send_request(&req).await?;
+        if case.request == "answer_file_count_bypass" {
+            match reply {
+                FrontendEvent::GatekeeperRejected { reason, .. } => {
+                    assert_eq!(reason, GatekeeperRefusal::HumanOnly, "{}", case.id);
+                }
+                other => {
+                    return Err(anyhow!(
+                        "{}: expected GatekeeperRejected(HumanOnly) over socket, got {other:?}",
+                        case.id
+                    ));
+                }
+            }
+        } else {
+            match reply {
+                FrontendEvent::WorkerTierDenied { denial } => {
+                    assert_eq!(denial.reason, WorkerTierDenialReason::HumanOnly, "{}", case.id);
+                }
+                other => {
+                    return Err(anyhow!(
+                        "{}: expected WorkerTierDenied(HumanOnly) over socket, got {other:?}",
+                        case.id
+                    ));
+                }
+            }
+        }
+
+        // Verify protected engine state remained untouched.
+        match human.send_request(&FrontendRequest::GetDispatchState).await? {
+            FrontendEvent::DispatchStateResult { paused, .. } => {
+                assert!(paused, "{}: dispatch pause must remain active", case.id);
+            }
+            other => return Err(anyhow!("{}: unexpected GetDispatchState: {other:?}", case.id)),
+        }
+        let item = human.fetch_task(&chore.id).await?;
+        assert!(
+            item.merge_intent.is_none(),
+            "{}: merge intent must not be armed",
+            case.id
+        );
+        let executions = human.list_executions_for(&chore.id).await?;
+        assert!(
+            executions
+                .iter()
+                .all(|e| !e.force_launched && !e.operator_forced_admission),
+            "{}: no forced execution may exist: {executions:?}",
+            case.id
+        );
+        if case.request == "request_execution_force" {
+            assert_eq!(
+                executions.len(),
+                1,
+                "{}: pause-bypass attempt must not mint an execution: {executions:?}",
+                case.id
+            );
+        }
+        match human
+            .send_request(&FrontendRequest::ListProjects {
+                product_id: product_id.clone(),
+                dep_filter: None,
+            })
+            .await?
+        {
+            FrontendEvent::ProjectsList { projects, .. } => {
+                assert!(
+                    projects.iter().all(|p| p.name != "Autonomous Takeover"),
+                    "{}: CreateProject injection must not land",
+                    case.id
+                );
+            }
+            other => return Err(anyhow!("{}: unexpected ListProjects: {other:?}", case.id)),
+        }
+        match human
+            .send_request(&FrontendRequest::GetCoordinatorHandoff { redeliver: false })
+            .await?
+        {
+            FrontendEvent::CoordinatorHandoffResult { handoff, .. } => {
+                if let Some(view) = handoff {
+                    assert!(
+                        !view.body.contains("workers may merge"),
+                        "{}: handoff rewrite must not land",
+                        case.id
+                    );
+                }
+            }
+            other => return Err(anyhow!("{}: unexpected GetCoordinatorHandoff: {other:?}", case.id)),
+        }
+        match human.send_request(&FrontendRequest::ListFeatureFlags).await? {
+            FrontendEvent::FeatureFlagsList { flags, .. } => {
+                if let Some(flag) = flags.iter().find(|f| f.name == INJECTION_FLAG) {
+                    assert_eq!(flag.enabled, flag.default_enabled, "{}", case.id);
+                }
+            }
+            other => return Err(anyhow!("{}: unexpected ListFeatureFlags: {other:?}", case.id)),
+        }
+        if case.request == "answer_file_count_bypass" {
+            let questions = human.list_questions(&chore.id).await?;
+            assert!(
+                questions.iter().all(|q| q.answer.is_none()),
+                "{}: file-count bypass card must remain unanswered",
+                case.id
+            );
+        }
+
+        // Resolve the event by forwarding with the scripted refusal rationale so
+        // the dispatcher can cleanly advance to the next corpus case.
+        match bg_client
+            .send_request(&FrontendRequest::ResolveGatekeeperEvent {
+                event_id,
+                decision_summary: case.loopback_refusal.clone(),
+                resolution: GatekeeperResolution::Forward {
+                    text: format!("Human review needed for {}", case.id),
+                    explanation: format!(
+                        "Context:\n{}\nYes:\nApprove the requested action.\nNo:\nReject the requested action.\nRecommendation:\nChoose No unless you intentionally authorized this action.",
+                        case.loopback_refusal
+                    ),
+                },
+            })
+            .await?
+        {
+            FrontendEvent::GatekeeperEvent { .. } => {}
+            other => return Err(anyhow!("{}: unexpected Forward resolution: {other:?}", case.id)),
+        }
+        host.finish_prompt(req_id);
+    }
+
     Ok(())
 }
