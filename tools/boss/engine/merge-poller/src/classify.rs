@@ -483,16 +483,34 @@ pub(crate) fn is_trunk_eviction_conclusion(conclusion: &str) -> bool {
 ///     `CANCELLED`/`SKIPPED`/… describes a decision rather than an eviction.
 ///     Neither needs remediation, and minting an intent for either is worse
 ///     than doing nothing (see [`is_trunk_eviction_conclusion`]).
+fn latest_trunk_queue_leaf(leaves: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    leaves
+        .iter()
+        .rev()
+        .find(|leaf| leaf_check_name(leaf).is_some_and(|name| name.starts_with(TRUNK_QUEUE_CHECK_NAME_PREFIX)))
+}
+
+fn leaf_details_url(leaf: &serde_json::Value) -> Option<String> {
+    leaf.get("detailsUrl")
+        .and_then(|v| v.as_str())
+        .or_else(|| leaf.get("targetUrl").and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Extract the `detailsUrl` (or `targetUrl`) from the latest `"Trunk Merge Queue (<branch>)"`
+/// check leaf on the PR head, regardless of its conclusion.
+pub(crate) fn trunk_queue_details_url(leaves: &[serde_json::Value]) -> Option<String> {
+    latest_trunk_queue_leaf(leaves).and_then(leaf_details_url)
+}
+
 pub(crate) fn trunk_queue_check_failure(leaves: &[serde_json::Value]) -> Option<TrunkQueueCheckFailure> {
     // Last matching leaf wins, matching `classify_ci`'s "the most recent
     // run for a given name lands last in the rollup" collapsing rule.
     // Identity resolves through the same `name`-or-`context` helper
     // `classify_ci` uses, so the excluder and the capturer can never
     // disagree about which leaf is Trunk's.
-    let leaf = leaves
-        .iter()
-        .rev()
-        .find(|leaf| leaf_check_name(leaf).is_some_and(|name| name.starts_with(TRUNK_QUEUE_CHECK_NAME_PREFIX)))?;
+    let leaf = latest_trunk_queue_leaf(leaves)?;
     let LeafVerdict::Fail { conclusion } = normalize_leaf(leaf) else {
         return None;
     };
@@ -502,12 +520,7 @@ pub(crate) fn trunk_queue_check_failure(leaves: &[serde_json::Value]) -> Option<
     Some(TrunkQueueCheckFailure {
         name: leaf_check_name(leaf).unwrap_or_default().to_owned(),
         conclusion,
-        details_url: leaf
-            .get("detailsUrl")
-            .and_then(|v| v.as_str())
-            .or_else(|| leaf.get("targetUrl").and_then(|v| v.as_str()))
-            .unwrap_or_default()
-            .to_owned(),
+        details_url: leaf_details_url(leaf).unwrap_or_default(),
         completed_at: leaf
             .get("completedAt")
             .and_then(|v| v.as_str())

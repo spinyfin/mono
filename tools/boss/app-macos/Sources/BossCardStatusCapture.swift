@@ -207,6 +207,18 @@ enum BossCardStatusCapture {
             return task
         }
 
+        // 0. GitHub merge-queue PR with position, local queued time, and Open merge queue link.
+        var queued = baseTask(id: "mp-0", name: "Queued in GitHub merge queue", number: 4210)
+        queued.aiReviewState = "reviewed_all_clear"
+        queued.aiReviewBadge = AIReviewBadgePresentation(
+            label: "AI review: clean", systemImage: "checkmark.seal.fill",
+            tooltip: "AI review passed for the current PR head."
+        )
+        queued.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "41f6cda123456")
+        queued.mergeQueueState = "queued"
+        let recentEnqueue = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-12 * 60))
+        queued.mergeQueueDetail = #"{"source":"github","position":7,"state":"QUEUED","enqueued_at":"\#(recentEnqueue)","queue_url":"https://github.com/spinyfin/mono/queue/main"}"#
+
         // 1. Dequeued on conflict with 6 findings addressed by R1 and clean approved head (#4215 shape).
         var addressed = baseTask(id: "mp-1", name: "Dequeued after conflict with R1 finished", number: 4215)
         addressed.prMergeableState = "conflicting"
@@ -299,6 +311,7 @@ enum BossCardStatusCapture {
             column: .review, projectName: "Boss", showsTerminalButton: true, showsMergeWhenReady: true
         )
         return [
+            ("0. In GitHub merge queue", WorkCardSnapshot.build(task: queued, context: defaultContext)),
             ("1. Findings addressed by R1 (clean head)", WorkCardSnapshot.build(task: addressed, context: addressedContext)),
             ("2. Clean review on current head", WorkCardSnapshot.build(task: clean, context: defaultContext)),
             ("3. Stale review (older head)", WorkCardSnapshot.build(task: stale, context: defaultContext)),

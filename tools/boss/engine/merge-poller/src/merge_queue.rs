@@ -577,6 +577,34 @@ pub use boss_engine_storage_values::merge_queue_section::QUEUED_NO_POSITION_SECT
 /// Merging section.
 pub(crate) const MERGE_WHEN_READY_UNKNOWN_ENABLED_AT_SECTION_ORDER: i64 = i64::MAX;
 
+/// Build the GitHub merge-queue web URL for a PR (`https://github.com/<owner>/<repo>/queue/<base-branch>`).
+/// Returns `None` when `pr_url` is not a canonical GitHub PR URL or `base_branch` is missing/empty.
+pub(crate) fn github_merge_queue_url(pr_url: &str, base_branch: Option<&str>) -> Option<String> {
+    let base = base_branch.map(str::trim).filter(|s| !s.is_empty())?;
+    let (owner, repo, _) = boss_github::pr_url::parse_pr_url_parts(pr_url)?;
+    Some(format!("https://github.com/{owner}/{repo}/queue/{base}"))
+}
+
+/// Derive the Trunk merge-queue page URL from a `"Trunk Merge Queue (<branch>)"`
+/// check run's `detailsUrl` (`https://app.trunk.io/<org>/merge-queue/<queue-uuid>/<pr-number>`),
+/// stripping the trailing PR number segment when present.
+pub(crate) fn trunk_merge_queue_url_from_details_url(details_url: &str) -> Option<String> {
+    let trimmed = details_url.trim().trim_end_matches('/');
+    if !trimmed.starts_with("https://app.trunk.io/") && !trimmed.starts_with("http://app.trunk.io/") {
+        return None;
+    }
+    if !trimmed.contains("/merge-queue/") {
+        return None;
+    }
+    if let Some((prefix, last)) = trimmed.rsplit_once('/')
+        && !last.is_empty()
+        && last.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(prefix.to_owned());
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Build the `merge_queue_detail` JSON blob (`{"position", "state",
 /// "enqueued_at", "section_order"}`) from a probe's merge-queue and
 /// auto-merge sub-state. Returns `None` when the probe is in neither state
@@ -603,11 +631,14 @@ pub(crate) fn merge_queue_detail_json(probe: &PrLifecycleProbe) -> Option<String
     } else {
         return None;
     };
+    let queue_url = github_merge_queue_url(&probe.url, probe.base_ref_name.as_deref());
     serde_json::to_string(&serde_json::json!({
+        "source": "github",
         "position": probe.merge_queue_position,
         "state": probe.merge_queue_entry_state,
         "enqueued_at": probe.merge_queue_enqueued_at,
         "section_order": section_order,
+        "queue_url": queue_url,
     }))
     .ok()
 }
@@ -644,14 +675,21 @@ pub(crate) fn is_trunk_queue_product(work_db: &WorkDb, product_id: &str) -> bool
 /// by [`renumber_merge_queue`] to re-sort and rebuild the blob for every
 /// currently queued member of a product.
 pub(crate) struct StoredMergeQueueDetail {
+    source: Option<String>,
     state: Option<String>,
     enqueued_at: Option<String>,
     position: Option<i64>,
+    queue_url: Option<String>,
 }
 
 pub(crate) fn parse_stored_merge_queue_detail(json: Option<&str>) -> StoredMergeQueueDetail {
     let parsed: Option<serde_json::Value> = json.and_then(|s| serde_json::from_str(s).ok());
     StoredMergeQueueDetail {
+        source: parsed
+            .as_ref()
+            .and_then(|v| v.get("source"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
         state: parsed
             .as_ref()
             .and_then(|v| v.get("state"))
@@ -663,6 +701,11 @@ pub(crate) fn parse_stored_merge_queue_detail(json: Option<&str>) -> StoredMerge
             .and_then(|v| v.as_str())
             .map(str::to_owned),
         position: parsed.as_ref().and_then(|v| v.get("position")).and_then(|v| v.as_i64()),
+        queue_url: parsed
+            .as_ref()
+            .and_then(|v| v.get("queue_url"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
     }
 }
 
@@ -741,10 +784,12 @@ pub(crate) async fn renumber_merge_queue(work_db: &WorkDb, publisher: &dyn Execu
         |detail, position| detail.position == Some(position),
         |detail, position| {
             serde_json::to_string(&serde_json::json!({
+                "source": detail.source.as_deref().unwrap_or("github"),
                 "position": position,
                 "state": detail.state,
                 "enqueued_at": detail.enqueued_at,
                 "section_order": position,
+                "queue_url": detail.queue_url,
             }))
             .ok()
         },

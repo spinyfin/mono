@@ -111,6 +111,10 @@ pub struct PrLifecycleProbe {
     /// not initiate. `None` on every non-Trunk repo, and on a Trunk repo
     /// whose PR has no live or concluded-badly episode.
     pub trunk_queue_check_failure: Option<TrunkQueueCheckFailure>,
+    /// `detailsUrl` (or `targetUrl`) from the latest `"Trunk Merge Queue (<branch>)"`
+    /// check run on this PR head, regardless of conclusion. Used to derive the
+    /// Trunk web app's queue URL (`https://app.trunk.io/<org>/merge-queue/<queue-uuid>`).
+    pub trunk_queue_details_url: Option<String>,
     /// GitHub's `mergeCommit.oid` — the SHA of the actual merge commit
     /// landed on the base branch, distinct from `head_ref_oid` (the PR
     /// branch's own tip) for a real merge or squash commit. `None` while

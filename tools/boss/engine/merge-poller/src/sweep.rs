@@ -2228,6 +2228,20 @@ pub async fn update_pr_poll_state(
         );
     }
 
+    if preserve_trunk_merge_queue_state
+        && let Some(details_url) = probe.trunk_queue_details_url.as_deref()
+        && let Some(queue_url) = crate::merge_queue::trunk_merge_queue_url_from_details_url(details_url)
+    {
+        attach_trunk_queue_url(
+            work_db,
+            publisher,
+            &candidate.product_id,
+            &candidate.work_item_id,
+            &queue_url,
+        )
+        .await;
+    }
+
     // Every Merging-lane transition is INFO in both directions. The normal
     // sweep-changed trace is DEBUG and is not emitted in production, so it
     // cannot diagnose a `Some → None` bounce that is visible on the board.
@@ -2829,6 +2843,36 @@ fn has_nonterminal_pr_review(work_db: &WorkDb, task_id: &str, cycle_root_id: &st
             .unwrap_or(false)
     };
     is_live_review(task_id) || (cycle_root_id != task_id && is_live_review(cycle_root_id))
+}
+
+async fn attach_trunk_queue_url(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    product_id: &str,
+    work_item_id: &str,
+    queue_url: &str,
+) {
+    let Ok(Some(raw)) = work_db.get_task_merge_queue_detail(work_item_id) else {
+        return;
+    };
+    let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else {
+        return;
+    };
+    if obj.get("source").and_then(|v| v.as_str()) != Some("trunk") {
+        return;
+    }
+    if obj.get("queue_url").and_then(|v| v.as_str()) == Some(queue_url) {
+        return;
+    }
+    obj.insert("queue_url".to_owned(), serde_json::Value::String(queue_url.to_owned()));
+    let Ok(updated) = serde_json::to_string(&obj) else {
+        return;
+    };
+    if matches!(work_db.update_task_merge_queue_detail(work_item_id, &updated), Ok(true)) {
+        publisher
+            .publish_work_item_runtime_changed(product_id, work_item_id, "trunk_queue_url_updated")
+            .await;
+    }
 }
 
 pub(crate) fn sample_review_pool_gauges(work_db: &WorkDb, outcome: &mut SweepOutcome) {

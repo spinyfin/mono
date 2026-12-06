@@ -674,10 +674,12 @@ fn merge_queue_detail_json_builds_blob_when_queued_with_sub_state() {
     assert_eq!(
         parsed,
         serde_json::json!({
+            "source": "github",
             "position": 1,
             "state": "AWAITING_CHECKS",
             "enqueued_at": "2026-07-10T11:54:54Z",
             "section_order": 1,
+            "queue_url": null,
         })
     );
 }
@@ -701,10 +703,12 @@ fn merge_queue_detail_json_uses_position_sentinel_when_queued_but_no_sub_state_r
     assert_eq!(
         parsed,
         serde_json::json!({
+            "source": "github",
             "position": null,
             "state": null,
             "enqueued_at": null,
             "section_order": QUEUED_NO_POSITION_SECTION_ORDER,
+            "queue_url": null,
         })
     );
 }
@@ -717,11 +721,74 @@ fn merge_queue_detail_json_builds_blob_when_auto_merge_enabled_not_queued() {
     assert_eq!(
         parsed,
         serde_json::json!({
+            "source": "github",
             "position": null,
             "state": null,
             "enqueued_at": null,
             "section_order": 1_783_684_494i64,
+            "queue_url": null,
         })
+    );
+}
+
+#[test]
+fn github_merge_queue_url_derives_repo_queue_page() {
+    assert_eq!(
+        crate::merge_queue::github_merge_queue_url("https://github.com/spinyfin/mono/pull/4160", Some("main"))
+            .as_deref(),
+        Some("https://github.com/spinyfin/mono/queue/main"),
+    );
+    assert_eq!(
+        crate::merge_queue::github_merge_queue_url("https://github.com/spinyfin/mono/pull/4160", Some("release/v2"))
+            .as_deref(),
+        Some("https://github.com/spinyfin/mono/queue/release/v2"),
+    );
+    assert_eq!(
+        crate::merge_queue::github_merge_queue_url("https://github.com/spinyfin/mono/pull/4160", None),
+        None,
+    );
+    assert_eq!(
+        crate::merge_queue::github_merge_queue_url("https://github.com/spinyfin/mono/pull/4160", Some("")),
+        None,
+    );
+    assert_eq!(
+        crate::merge_queue::github_merge_queue_url("not-a-pr-url", Some("main")),
+        None,
+    );
+}
+
+#[test]
+fn trunk_merge_queue_url_strips_pr_number_from_details_url() {
+    assert_eq!(
+        crate::merge_queue::trunk_merge_queue_url_from_details_url(
+            "https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e/1156"
+        )
+        .as_deref(),
+        Some("https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e"),
+    );
+    assert_eq!(
+        crate::merge_queue::trunk_merge_queue_url_from_details_url(
+            "https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e"
+        )
+        .as_deref(),
+        Some("https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e"),
+    );
+    assert_eq!(
+        crate::merge_queue::trunk_merge_queue_url_from_details_url("https://github.com/spinyfin/mono/runs/123"),
+        None,
+    );
+}
+
+#[test]
+fn merge_queue_detail_json_includes_github_queue_url_when_base_branch_present() {
+    let mut probe = probe_with_queue_fields(true, Some("AWAITING_CHECKS"), Some(2), None, false, None);
+    probe.base_ref_name = Some("main".to_owned());
+    let json = merge_queue_detail_json(&probe).expect("queued → Some");
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+    assert_eq!(parsed["source"], serde_json::json!("github"));
+    assert_eq!(
+        parsed["queue_url"],
+        serde_json::json!("https://github.com/foo/bar/queue/main")
     );
 }
 
