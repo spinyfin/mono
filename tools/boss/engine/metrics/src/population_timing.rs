@@ -142,6 +142,8 @@ pub mod segment {
     pub const DB_TASK_RUNTIMES_ANNOTATION_HOLDS: &str = "db.task_runtimes.annotation.holds";
     /// Batched family/input reads and Navigator classification.
     pub const DB_NAVIGATOR: &str = "db.navigator";
+    /// Dependency and revision status summaries, including their gating reads.
+    pub const DB_STATUS_REASON: &str = "db.status_reason";
     /// `SELECT` for the product's cross-item dependencies.
     pub const DB_DEPENDENCIES: &str = "db.dependencies";
     /// Batched `IN (...)` query for the "AI reviewing" badge.

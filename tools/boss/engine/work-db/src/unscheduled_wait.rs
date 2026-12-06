@@ -567,37 +567,55 @@ fn abandoned_never_started_among(conn: &Connection, ids: &[&str]) -> Result<Hash
     Ok(found)
 }
 
-/// Title of the capacity-full admission-deferred attention item. Other
-/// deferral titles (focus, dispatch pause) must not claim the pool is full.
-const REVIEW_POOL_SLOT_ATTENTION_TITLE: &str = "Automated reviewer: waiting for a review-pool slot";
-
-/// Members of `ids` whose open admission-deferred attention records that the
-/// review-pool reservation capacity is full.
-fn review_pool_capacity_deferred_among(conn: &Connection, ids: &[&str]) -> Result<HashSet<String>> {
+/// Human-cycle holds on a card or owner, and capacity deferrals anywhere in
+/// its review family, including the producing revision. Read both in one batch.
+pub(crate) fn review_attention_holds_among(
+    conn: &Connection,
+    ids: &[&str],
+    roots: &HashMap<String, String>,
+) -> Result<(HashSet<String>, HashSet<String>)> {
+    let mut human = HashSet::new();
+    let mut capacity = HashSet::new();
     if ids.is_empty() {
-        return Ok(HashSet::new());
+        return Ok((human, capacity));
     }
-    let mut stmt = conn.prepare(
-        "SELECT item.value FROM json_each(?1) item
-         WHERE EXISTS(
-             SELECT 1 FROM work_attention_items a
-              WHERE a.work_item_id = item.value
-                AND a.status = 'open'
-                AND a.kind = ?2
-                AND (a.title = ?3 OR instr(a.body_markdown, 'review-pool reservation capacity is full') > 0)
-         )",
+    let pairs: Vec<_> = ids.iter().map(|id| (*id, roots[*id].as_str())).collect();
+    let family = format!(
+        "WITH RECURSIVE owners(card, id) AS (
+         SELECT value ->> 0, value ->> 1 FROM json_each(?1)), {}",
+        super::review_badge::family_recursive_sql!()
+    );
+    let mut stmt = conn.prepare(&format!(
+        "{family} SELECT o.card, a.kind, a.title, a.work_item_id IN (o.card, o.id)
+         FROM owners o CROSS JOIN family f ON f.root = o.id
+         CROSS JOIN work_attention_items a INDEXED BY work_attention_items_work_item_idx ON a.work_item_id = f.id
+         WHERE a.status = 'open' AND a.kind IN ('pr_review_cycle_bound', ?2)"
+    ))?;
+    let rows = stmt.query_map(
+        params![
+            serde_json::to_string(&pairs)?,
+            PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND
+        ],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        },
     )?;
-    let found = stmt
-        .query_map(
-            params![
-                id_array(ids),
-                PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
-                REVIEW_POOL_SLOT_ATTENTION_TITLE
-            ],
-            |row| row.get::<_, String>(0),
-        )?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(found)
+    for row in rows {
+        let (card, kind, title, own) = row?;
+        if kind == "pr_review_cycle_bound" && own {
+            human.insert(card);
+        } else if kind == PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND
+            && title == super::review_batches::REVIEW_POOL_SLOT_ATTENTION_TITLE
+        {
+            capacity.insert(card);
+        }
+    }
+    Ok((human, capacity))
 }
 
 /// The members of `ids` with an open attention item of one of `kinds`.
@@ -868,13 +886,9 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
 
     // The PR owner is the chain root; a human may be asked for on either row.
     let roots = chain_roots(conn, &ids_of(&rest))?;
-    let mut asked: Vec<&str> = ids_of(&rest);
-    asked.extend(roots.values().map(String::as_str));
-    asked.sort_unstable();
-    asked.dedup();
-    let human = open_attention_among(conn, &asked, &["pr_review_cycle_bound"])?;
+    let (human, pool_full) = review_attention_holds_among(conn, &ids_of(&rest), &roots)?;
     rest.retain(|task| {
-        let human = human.contains(&task.id) || human.contains(&roots[&task.id]);
+        let human = human.contains(&task.id);
         if human {
             name(waits, task, HUMAN_REVIEW);
         }
@@ -1036,12 +1050,10 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
             .into_iter()
             .map(|candidate| candidate.task_id)
             .collect();
-    let reserved_ids: Vec<&str> = reserved.iter().map(String::as_str).collect();
-    let pool_full = review_pool_capacity_deferred_among(conn, &reserved_ids)?;
     let mut merging = Vec::new();
     for task in undecided {
         let state = task.review_required_state.as_deref();
-        if reserved.contains(&task.id) {
+        if reserved.contains(&task.id) || pool_full.contains(&task.id) {
             waits.insert(
                 task.id.clone(),
                 DispatchWait {

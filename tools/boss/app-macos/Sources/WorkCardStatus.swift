@@ -216,8 +216,7 @@ struct WorkCardStatus: Equatable, Identifiable {
     }
 
     /// Engine wait codes that explain why an unreviewed or queued PR's AI review
-    /// has not started or finished yet. Must match
-    /// `REVIEW_SURFACE_WAIT_CODES` in `tools/boss/engine/storage-values/src/dispatch_wait.rs`.
+    /// has not started or finished yet. This list controls the review surfaces.
     /// Rendered from the engine's `dispatchWaitLabel` so card line, AI review
     /// popover, and Merge popover carry the same specific reason.
     private static let reviewWaitReasons: Set<String> = [

@@ -41,9 +41,6 @@ pub const MERGE_BLOCKING_KIND_MERGE_BLOCKED: &str = "merge_blocked";
 /// `tasks.blocked_reason` stamped when worker recovery gave up and parked the
 /// item for a person.
 pub const BLOCKED_REASON_EXECUTION_RECOVERY_FAILED: &str = "execution_recovery_failed";
-/// `tasks.blocked_reason` stamped when the engine cannot bind the item to an
-/// open pull request.
-pub const BLOCKED_REASON_PR_BINDING_UNRESOLVED: &str = "pr_binding_unresolved";
 
 /// Engine-derived merge-blocking state for a PR card (conflicts, merge-queue
 /// rejection/eviction, or blocked merge intent). Clients render this directly

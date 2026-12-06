@@ -327,28 +327,6 @@ pub const DISPATCH_WAIT_REASON_CODES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Wait codes that replace the generic AI-review summary (`queued` / stale /
-/// not reviewed) with the engine's `dispatch_wait_label`.
-///
-/// The macOS app's `reviewWaitReasons` set must stay in lockstep with this
-/// list. A new review-hold code added to [`DISPATCH_WAIT_REASON_CODES`]
-/// without landing here falls back to `"AI review: queued"` on cards.
-pub const REVIEW_SURFACE_WAIT_CODES: &[&str] = &[
-    DISPATCH_WAIT_REASON_REVIEW_RESERVATION,
-    DISPATCH_WAIT_REASON_DRIVER_QUOTA,
-    DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
-    DISPATCH_WAIT_REASON_FOCUS_MODE,
-    DISPATCH_WAIT_REASON_DISPATCH_PAUSED,
-    DISPATCH_WAIT_REASON_REVIEW_BATCH,
-    DISPATCH_WAIT_REASON_UNCLASSIFIED,
-];
-
-/// Whether `reason` should replace the AI-review summary on unreviewed,
-/// queued, or stale pull requests.
-pub fn is_review_surface_wait(reason: &str) -> bool {
-    REVIEW_SURFACE_WAIT_CODES.contains(&reason)
-}
-
 /// Suffix appended to [`DISPATCH_WAIT_REASON_REVIEW_RESERVATION`] only when
 /// a recorded capacity deferral (or equivalent authoritative capacity
 /// state) says the review pool is full.
@@ -555,18 +533,6 @@ mod tests {
             review_reservation_wait_label(true),
             "waiting for a review reservation (review pool full)"
         );
-    }
-
-    #[test]
-    fn review_surface_wait_codes_are_registered_wait_codes() {
-        let registered: std::collections::HashSet<&str> =
-            DISPATCH_WAIT_REASON_CODES.iter().map(|(code, _)| *code).collect();
-        for code in REVIEW_SURFACE_WAIT_CODES {
-            assert!(registered.contains(code), "{code} is not in DISPATCH_WAIT_REASON_CODES");
-            assert!(is_review_surface_wait(code), "{code}");
-        }
-        assert!(!is_review_surface_wait(DISPATCH_WAIT_REASON_AWAITING_MERGE));
-        assert!(!is_review_surface_wait(DISPATCH_WAIT_REASON_WAITING_DEPENDENCY));
     }
 
     #[test]

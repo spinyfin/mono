@@ -18,11 +18,10 @@ use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_UNCLASSIFIED, DISPATCH_WAIT_REASON_WAITING_DEPENDENCY,
 };
 use boss_github::pr_url::repo_pr_label;
-use boss_metrics::population_timing::{PopulationTrace, elapsed_ms};
+use boss_metrics::population_timing::{PopulationTrace, elapsed_ms, segment};
 use boss_protocol::{
     BLOCKED_REASON_AWAITING_GATEKEEPER, BLOCKED_REASON_CI_FLAKY_RETRIGGERED, BLOCKED_REASON_EXECUTION_RECOVERY_FAILED,
-    BLOCKED_REASON_PR_BINDING_UNRESOLVED, DispatchWaitBlocker, ExecutionStatus, StatusReasonSummary, Task, TaskKind,
-    TaskRuntime, TaskStatus, WaitBlockerRef,
+    DispatchWaitBlocker, ExecutionStatus, StatusReasonSummary, Task, TaskKind, TaskRuntime, TaskStatus, WaitBlockerRef,
 };
 
 use super::*;
@@ -276,13 +275,10 @@ fn capitalize_wait(text: String) -> String {
 
 /// Shared waiting-dependency sentence used by blocked summaries and
 /// `waiting_dependency` runtime labels.
-fn waiting_dependency_phrase(pr_label: Option<&str>, title: &str, state: &str, in_review: bool) -> String {
+fn waiting_dependency_phrase(pr_label: Option<&str>, title: &str, state: &str) -> String {
     if let Some(pr) = pr_label.filter(|s| !s.is_empty()) {
-        if in_review {
-            format!("waiting for {pr} to merge (dependency)")
-        } else {
-            format!("waiting for {pr} ({state}, dependency)")
-        }
+        let merge = if state == "in review" { " to merge" } else { "" };
+        format!("waiting for {title} — {pr}{merge} ({state}, dependency)")
     } else {
         format!("waiting for \"{title}\" ({state}, dependency)")
     }
@@ -305,7 +301,6 @@ pub(crate) fn waiting_dependency_wait_label(blocker: &DispatchWaitBlocker) -> Op
         pr_label,
         title.unwrap_or("dependency"),
         state,
-        state == "in review",
     ))
 }
 
@@ -357,12 +352,7 @@ fn format_dependency_summary(
     let summary = if blockers.len() == 1 {
         let b = &blockers[0];
         let state = b.state_label.as_deref().unwrap_or(&b.status);
-        capitalize_wait(waiting_dependency_phrase(
-            b.pr_label.as_deref(),
-            &b.title,
-            state,
-            b.status == "in_review",
-        ))
+        capitalize_wait(waiting_dependency_phrase(b.pr_label.as_deref(), &b.title, state))
     } else {
         let first = &blockers[0];
         let first_name = first
@@ -704,7 +694,7 @@ fn summarize_open_revisions(
 /// on a blocker. Otherwise each dependency-blocked (or waiting-dependency)
 /// item still resolves gating via `deps::gating_prereqs_for` (several point
 /// queries per item), then blocker metadata is loaded in one batched query.
-/// Statement counts are recorded on `assemble.status_reason` when `trace`
+/// Statement counts are recorded on `db.status_reason` when `trace`
 /// is provided.
 pub(crate) fn attach(
     conn: &Connection,
@@ -783,7 +773,7 @@ pub(crate) fn attach(
     };
     if needs_lookups && let Some(trace) = trace.as_mut() {
         trace.record_nplus1(
-            "assemble.status_reason",
+            segment::DB_STATUS_REASON,
             elapsed_ms(started),
             dep_item_ids.len(),
             query_count,
@@ -975,7 +965,10 @@ mod tests {
             .as_ref()
             .expect("parent must carry engine-authored revision status");
         assert_eq!(rev_status.tone, "pending");
-        assert_eq!(rev_status.summary, "Waiting for isse#259 to merge (dependency)");
+        assert_eq!(
+            rev_status.summary,
+            "Waiting for Add parser support — isse#259 to merge (in review, dependency)"
+        );
         assert!(!rev_status.reason_unknown);
         assert!(
             rev_status
@@ -997,7 +990,10 @@ mod tests {
         // The revision itself also carries the same concrete blocked summary.
         let rev_card = tree.tasks.iter().find(|t| t.id == rev.id).unwrap();
         let blocked = rev_card.blocked_status_summary.as_ref().unwrap();
-        assert_eq!(blocked.summary, "Waiting for isse#259 to merge (dependency)");
+        assert_eq!(
+            blocked.summary,
+            "Waiting for Add parser support — isse#259 to merge (in review, dependency)"
+        );
         assert_eq!(blocked.blockers.len(), 1);
 
         // Single-item get_work_item must agree with the board tree.
@@ -1010,7 +1006,7 @@ mod tests {
                 .in_progress_revision_status
                 .as_ref()
                 .map(|s| s.summary.as_str()),
-            Some("Waiting for isse#259 to merge (dependency)")
+            Some("Waiting for Add parser support — isse#259 to merge (in review, dependency)")
         );
     }
 
@@ -1095,6 +1091,7 @@ mod tests {
 
     #[test]
     fn review_reservation_wait_surfaces_capacity_suffix_only_when_deferred() {
+        use boss_protocol::{DispatchFocus, DispatchFocusTargetKind};
         let db = WorkDb::open_in_memory().unwrap();
         let product = make_product(&db, "Mono");
         let full = make_chore(&db, &product.id, "Awaiting review pool");
@@ -1111,20 +1108,28 @@ mod tests {
                 [&eligible.id],
             )
             .unwrap();
-            conn.execute(
-                "INSERT INTO work_attention_items (id, work_item_id, kind, status, title, body_markdown, created_at)
-                 VALUES ('att_res_901', ?1, 'pr_review_admission_deferred', 'open', 'Automated reviewer: waiting for a review-pool slot', 'the review-pool reservation capacity is full', '2026-12-04T00:00:00Z')",
-                [&full.id],
+        }
+        let revision = make_revision(&db, &full.id, "Review-producing revision");
+        db.file_admission_deferred_attention(&revision.id, "https://github.com/spinyfin/mono/pull/901")
+            .unwrap();
+        let mut focus = DispatchFocus::default();
+        focus.insert(DispatchFocusTargetKind::Product, "another-product".to_owned());
+        db.save_dispatch_focus(&focus).unwrap();
+        db.file_admission_deferred_attention(&eligible.id, "https://github.com/spinyfin/mono/pull/902")
+            .unwrap();
+        db.save_dispatch_focus(&DispatchFocus::default()).unwrap();
+        {
+            let conn = db.connect().unwrap();
+            // A revision-filed capacity marker must classify both the root and revision.
+            let (_, held) = super::super::unscheduled_wait::review_attention_holds_among(
+                &conn,
+                &[&full.id, &revision.id, &eligible.id],
+                &chain_roots(&conn, &[&full.id, &revision.id, &eligible.id]).unwrap(),
             )
             .unwrap();
-            // Eligible is still an admission candidate (open deferred attention)
-            // but the deferral is not a capacity-full record.
-            conn.execute(
-                "INSERT INTO work_attention_items (id, work_item_id, kind, status, title, body_markdown, created_at)
-                 VALUES ('att_res_902', ?1, 'pr_review_admission_deferred', 'open', 'Automated reviewer: waiting for focus', 'held outside the dispatch focus set', '2026-12-04T00:00:00Z')",
-                [&eligible.id],
-            )
-            .unwrap();
+            assert_eq!(held, HashSet::from([full.id.clone(), revision.id.clone()]));
+            conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&revision.id])
+                .unwrap();
         }
 
         let tree = db.get_work_tree(&product.id).unwrap();
@@ -1172,7 +1177,7 @@ mod tests {
         {
             let conn = db.connect().unwrap();
             conn.execute(
-                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/brianduff/isse/pull/259' WHERE id = ?1",
+                "UPDATE tasks SET status = 'in_review', ci_required_state = 'in_progress', pr_url = 'https://github.com/brianduff/isse/pull/259' WHERE id = ?1",
                 [&prereq.id],
             )
             .unwrap();
@@ -1205,12 +1210,59 @@ mod tests {
         assert_eq!(rt.dispatch_wait_reason.as_deref(), Some("waiting_dependency"));
         assert_eq!(
             rt.dispatch_wait_label.as_deref(),
-            Some("waiting for isse#259 to merge (dependency)")
+            Some("waiting for Add parser support — isse#259 (CI running, dependency)")
         );
         let blocker = rt.dispatch_wait_blocker.as_ref().expect("blocker");
         assert_eq!(blocker.title.as_deref(), Some("Add parser support"));
         assert_eq!(blocker.pr_label.as_deref(), Some("isse#259"));
-        assert_eq!(blocker.state_label.as_deref(), Some("in review"));
+        assert_eq!(blocker.state_label.as_deref(), Some("CI running"));
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency' WHERE id = ?1",
+                [&dependent.id],
+            )
+            .unwrap();
+        }
+        let blocked_tree = db.get_work_tree(&product.id).unwrap();
+        let blocked_card = blocked_tree.chores.iter().find(|c| c.id == dependent.id).unwrap();
+        assert_eq!(
+            blocked_card.blocked_status_summary.as_ref().unwrap().summary,
+            "Waiting for Add parser support — isse#259 (CI running, dependency)"
+        );
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET merge_queue_state = 'queued', merge_queue_detail = '{\"position\": 3}' WHERE id = ?1",
+                [&prereq.id],
+            )
+            .unwrap();
+        }
+        let queued_tree = db.get_work_tree(&product.id).unwrap();
+        let queued_card = queued_tree.chores.iter().find(|c| c.id == dependent.id).unwrap();
+        assert_eq!(
+            queued_card.blocked_status_summary.as_ref().unwrap().summary,
+            "Waiting for Add parser support — isse#259 (in merge queue, position 3, dependency)"
+        );
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'todo', blocked_reason = NULL WHERE id = ?1",
+                [&dependent.id],
+            )
+            .unwrap();
+        }
+        db.reconcile_product_executions(&product.id).unwrap();
+        let waiting_tree = db.get_work_tree(&product.id).unwrap();
+        let waiting = waiting_tree
+            .task_runtimes
+            .iter()
+            .find(|r| r.work_item_id == dependent.id)
+            .unwrap();
+        assert_eq!(
+            waiting.dispatch_wait_label.as_deref(),
+            Some("waiting for Add parser support — isse#259 (in merge queue, position 3, dependency)")
+        );
         let card = tree.chores.iter().find(|c| c.id == dependent.id).unwrap();
         assert_ne!(card.status, TaskStatus::Blocked);
     }
