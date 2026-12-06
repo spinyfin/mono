@@ -2,8 +2,9 @@
 //! so one query GitHub rejects or never answers costs only its own PRs.
 //!
 //! Every test drives `CommandMergeProbe` through its `gh` seam against a
-//! fake GitHub that answers aliased queries. Time is tokio's virtual clock:
-//! "GitHub is slow" is a runner that sleeps.
+//! fake GitHub that answers aliased queries. Time is tokio's virtual clock
+//! ("GitHub is slow" is a runner that sleeps) plus a pinned Unix epoch for
+//! dormancy, so a fixture `updatedAt` cannot age out against the wall clock.
 
 use super::*;
 use crate::probe::{FULL_PROBE_CHUNK_SIZE, PR_PROBE_FIELDS, PR_SHALLOW_FIELDS, ProbeDepth, SHALLOW_PROBE_CHUNK_SIZE};
@@ -62,19 +63,18 @@ fn answer(query: &str, node: impl Fn(u64) -> serde_json::Value) -> serde_json::V
     serde_json::json!({"data": {"repo0": nodes}})
 }
 
+/// Frozen GitHub `updatedAt` for open fixtures. Compared to the wall clock
+/// this date ages past [`crate::probe_tier::DORMANT_AFTER_SECS`] and later
+/// passes full-probe only blocked rows; the incident-shaped pass pins
+/// [`PassState`]'s dormancy epoch to the same instant so that cannot happen.
+const OPEN_UPDATED_AT: &str = "2026-11-21T00:00:00Z";
+
 /// An open PR with a populated CI rollup, which needs no REST status call.
-///
-/// `updatedAt` is wall-clock now so the node stays inside the 14-day dormant
-/// threshold. A hardcoded date ages out: after the first observation, later
-/// passes drop the PR to the shallow tier, and the incident-shaped pass then
-/// full-probes only the blocked rows.
 fn open_node(number: u64) -> serde_json::Value {
     serde_json::json!({
         "state": "OPEN",
         "headRefOid": format!("head-{number}"),
-        "updatedAt": boss_engine_utils::iso8601::format_epoch_iso8601(
-            boss_engine_utils::epoch_time::now_epoch_secs(),
-        ),
+        "updatedAt": OPEN_UPDATED_AT,
         "commits": {"nodes": [{"commit": {
             "oid": format!("head-{number}"),
             "statusCheckRollup": {"contexts": {"nodes": [
@@ -549,6 +549,7 @@ async fn an_incident_shaped_pass_probes_eighty_prs_in_full_and_the_rest_cheaply(
     }));
     let state = PassState::default();
     state.set_active_products(Some([mono.clone()].into_iter().collect()));
+    state.set_epoch_now(boss_engine_utils::iso8601::parse_iso8601_lenient(OPEN_UPDATED_AT).expect("fixture updatedAt"));
     let all: Vec<String> = (1..=121).map(|n| format!("{PR_BASE}/{n}")).collect();
 
     // Before: the whole set in one query, halved on failure, all inside one
