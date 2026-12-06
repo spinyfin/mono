@@ -21,7 +21,7 @@ impl DriverQuotaProbe for AgyQuotaProbe {
     async fn probe_admission(&self, model: &str) -> boss_engine_driver_quota::admission::AdmissionReport {
         use boss_engine_driver_quota::admission::{AdmissionFailure, AdmissionOutcome, AdmissionReport};
         let started = std::time::Instant::now();
-        if !model.starts_with("gemini-") {
+        if !(model.starts_with("gemini-") || model.starts_with("claude-")) {
             return AdmissionReport::new(AdmissionOutcome::Failed(AdmissionFailure::UnsupportedModel), 0, started);
         }
         let outcome = admission_from_usage_result(
@@ -228,7 +228,7 @@ mod admission_tests {
 
     #[tokio::test]
     async fn unsupported_model_does_not_spawn_and_join_failure_is_unknown() {
-        let report = AgyQuotaProbe.probe_admission("claude-opus").await;
+        let report = AgyQuotaProbe.probe_admission("gpt-oss-120b-medium").await;
         assert_eq!(report.requests, 0);
         assert_eq!(
             report.outcome,

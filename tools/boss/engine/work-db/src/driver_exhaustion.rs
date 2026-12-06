@@ -309,9 +309,11 @@ pub(crate) struct AvailableDrivers<'a> {
     pub exhausted: Vec<String>,
 }
 
-/// Interim conservative quota gate for `agy-3p`: until quiet-account bracketed
-/// verification rules out auxiliary Gemini consumption (and quota fan-out lands),
-/// `agy-3p` inherits any `agy` exhaustion or probe hold in addition to its own.
+/// Conservative quota gate for `agy-3p`: until quiet-account bracketed
+/// verification rules out auxiliary Gemini consumption, `agy-3p` inherits
+/// any `agy` exhaustion or probe hold in addition to its own. Fan-out still
+/// records `3p-*` windows on the `agy-3p` entry; this overlay covers Gemini
+/// and failed-run holds that remain on `agy`.
 fn applicable_allowances(driver: &str) -> impl Iterator<Item = &str> {
     let inherited = (driver == boss_protocol::DRIVER_SLUG_AGY_3P).then_some(boss_protocol::DRIVER_SLUG_AGY);
     std::iter::once(driver).chain(inherited)
@@ -804,19 +806,6 @@ impl WorkDb {
                 now,
                 reading.windows.iter().filter(|w| w.applies_to_dispatch),
             );
-            // Interim conservative gate: also mirror `3p-*` windows from the
-            // Antigravity `/usage` reading into an `agy-3p` quota hold so
-            // exhausted third-party windows proactively withhold `agy-3p`
-            // without blocking `agy`.
-            if entry.driver == boss_protocol::DRIVER_SLUG_AGY {
-                apply_quota_windows(
-                    &mut entries,
-                    boss_protocol::DRIVER_SLUG_AGY_3P,
-                    entry.observed_at_epoch_s,
-                    now,
-                    reading.windows.iter().filter(|w| w.id.starts_with("3p-")),
-                );
-            }
         }
         let changed = before != entries;
         let mut pending = PendingEvents::new();

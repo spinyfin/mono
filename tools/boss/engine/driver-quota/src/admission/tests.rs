@@ -49,9 +49,11 @@ fn agy_requires_session_and_weekly_and_preserves_reset() {
     let fixture: Value = serde_json::from_str(include_str!("../agy_usage_fixture.json")).unwrap();
     assert_eq!(agy(&fixture.to_string(), "gemini-3-pro"), AdmissionOutcome::Verified);
     assert_eq!(
-        agy(&fixture.to_string(), "claude-opus"),
+        agy(&fixture.to_string(), "gpt-oss-120b-medium"),
         AdmissionOutcome::Failed(AdmissionFailure::UnsupportedModel)
     );
+    // Captured fixture has no `3p-5h` bucket; an absent window cannot verify.
+    assert_eq!(agy(&fixture.to_string(), "claude-sonnet-5-5-medium"), unknown());
     for index in 0..2 {
         let mut value = fixture.clone();
         value["command"]["data"]["groups"][0]["buckets"]
@@ -73,6 +75,29 @@ fn agy_requires_session_and_weekly_and_preserves_reset() {
             resets_at_epoch_s: Some(1795232069)
         }
     );
+}
+
+#[test]
+fn agy_claude_admission_uses_third_party_windows() {
+    let fixture: Value = serde_json::from_str(include_str!("../agy_usage_all_groups_fixture.json")).unwrap();
+    assert_eq!(
+        agy(&fixture.to_string(), "claude-sonnet-5-5-medium"),
+        AdmissionOutcome::Verified
+    );
+    assert_eq!(agy(&fixture.to_string(), "gemini-3-pro"), AdmissionOutcome::Verified);
+    let mut value = fixture;
+    value["command"]["data"]["groups"][1]["buckets"][1]["remaining_fraction"] = json!(0);
+    assert_eq!(
+        agy(&value.to_string(), "claude-opus-5-5-high"),
+        AdmissionOutcome::Exhausted {
+            resets_at_epoch_s: Some(
+                chrono::DateTime::parse_from_rfc3339("2026-11-21T08:43:49Z")
+                    .unwrap()
+                    .timestamp()
+            )
+        }
+    );
+    assert_eq!(agy(&value.to_string(), "gemini-3-pro"), AdmissionOutcome::Verified);
 }
 
 #[test]

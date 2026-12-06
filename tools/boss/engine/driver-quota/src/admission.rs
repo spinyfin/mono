@@ -143,24 +143,36 @@ pub fn codex(value: &Value, model: &str) -> AdmissionOutcome {
     complete(&selected, &required.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
-/// Gemini admission uses the shared provider window parser.
+/// Antigravity admission uses the shared provider window parser.
+/// Gemini ids check `gemini-*` windows; Claude ids check `3p-*` windows.
 pub fn agy(stdout: &str, model: &str) -> AdmissionOutcome {
-    if !model.starts_with("gemini-") {
+    let expected: [(&str, boss_protocol::DriverQuotaWindow); 2] = if model.starts_with("gemini-") {
+        [
+            ("gemini-5h", boss_protocol::DriverQuotaWindow::from_minutes(300)),
+            ("gemini-weekly", boss_protocol::DriverQuotaWindow::Weekly),
+        ]
+    } else if model.starts_with("claude-") {
+        [
+            ("3p-5h", boss_protocol::DriverQuotaWindow::from_minutes(300)),
+            ("3p-weekly", boss_protocol::DriverQuotaWindow::Weekly),
+        ]
+    } else {
         return AdmissionOutcome::Failed(AdmissionFailure::UnsupportedModel);
-    }
+    };
     let boss_protocol::DriverQuotaOutcome::Reading(reading) = crate::agy::parse_usage_json(stdout) else {
         return unknown();
     };
-    let limits: Vec<_> = reading.windows.into_iter().filter(|w| w.applies_to_dispatch).collect();
-    let expected = [
-        ("gemini-5h", boss_protocol::DriverQuotaWindow::from_minutes(300)),
-        ("gemini-weekly", boss_protocol::DriverQuotaWindow::Weekly),
-    ];
+    let required: Vec<&str> = expected.iter().map(|(id, _)| *id).collect();
+    let limits: Vec<_> = reading
+        .windows
+        .into_iter()
+        .filter(|w| required.iter().any(|id| w.id == *id))
+        .collect();
     let valid = expected.iter().all(|(id, duration)| {
         let matches: Vec<_> = limits.iter().filter(|w| w.id == *id).collect();
         matches.len() == 1 && matches[0].window == *duration
     });
-    let result = complete(&limits, &["gemini-weekly", "gemini-5h"]);
+    let result = complete(&limits, &required);
     if !valid && result == AdmissionOutcome::Verified {
         unknown()
     } else {

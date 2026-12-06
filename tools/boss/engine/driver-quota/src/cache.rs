@@ -136,7 +136,7 @@ impl QuotaCache {
         // anything; a joined in-flight cycle reports its remaining drivers.
         if should_probe {
             snapshot.pending_drivers = if state.pending.is_empty() {
-                self.probes.iter().map(|probe| probe.driver().to_owned()).collect()
+                pending_slugs(self.probes.iter().map(|probe| probe.driver()))
             } else {
                 state.pending.clone()
             };
@@ -183,7 +183,7 @@ impl QuotaCache {
                 state.snapshot.refresh_throttled = false;
                 return state.snapshot.clone();
             }
-            state.pending = self.probes.iter().map(|probe| probe.driver().to_owned()).collect();
+            state.pending = pending_slugs(self.probes.iter().map(|probe| probe.driver()));
         }
         let new_snapshot = self.run_cycle(&progress).await;
         let mut state = self.locks.state.lock().await;
@@ -218,8 +218,9 @@ impl QuotaCache {
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok(entry) => {
-                    let partial = self.record_landed(&entry).await;
-                    entries.push(entry);
+                    let expanded = crate::agy::fanout_entry(entry);
+                    let partial = self.record_landed(&expanded).await;
+                    entries.extend(expanded);
                     progress(partial);
                 }
                 // A panicking probe must not take the whole cycle down; it
@@ -256,22 +257,32 @@ impl QuotaCache {
         }
     }
 
-    /// Fold one landed probe into the running cycle's state and return the
+    /// Fold landed probe entries into the running cycle's state and return the
     /// partial snapshot to publish.
-    async fn record_landed(&self, entry: &DriverQuotaEntry) -> DriverQuotaSnapshot {
+    async fn record_landed(&self, landed: &[DriverQuotaEntry]) -> DriverQuotaSnapshot {
         let mut state = self.locks.state.lock().await;
-        let entries = &mut state.snapshot.entries;
-        match entries.iter_mut().find(|existing| existing.driver == entry.driver) {
-            Some(existing) => *existing = entry.clone(),
-            None => entries.push(entry.clone()),
+        for entry in landed {
+            match state
+                .snapshot
+                .entries
+                .iter_mut()
+                .find(|existing| existing.driver == entry.driver)
+            {
+                Some(existing) => *existing = entry.clone(),
+                None => state.snapshot.entries.push(entry.clone()),
+            }
+            state.pending.retain(|driver| *driver != entry.driver);
         }
-        sort_for_display(entries);
-        state.pending.retain(|driver| *driver != entry.driver);
+        sort_for_display(&mut state.snapshot.entries);
         let mut partial = state.snapshot.clone();
         partial.refresh_throttled = false;
         partial.pending_drivers = state.pending.clone();
         partial
     }
+}
+
+fn pending_slugs<'a>(drivers: impl Iterator<Item = &'a str>) -> Vec<String> {
+    drivers.flat_map(crate::agy::snapshot_slugs_for_probe).collect()
 }
 
 /// Stable presentation order regardless of which probe answered first.
@@ -448,6 +459,45 @@ mod tests {
         let snapshot = cache.snapshot(false).await;
         let order: Vec<&str> = snapshot.entries.iter().map(|e| e.driver.as_str()).collect();
         assert_eq!(order, DRIVER_QUOTA_ORDER.to_vec());
+    }
+
+    struct FailingAgyProbe;
+
+    #[async_trait]
+    impl DriverQuotaProbe for FailingAgyProbe {
+        fn driver(&self) -> &'static str {
+            "agy"
+        }
+        async fn probe(&self) -> DriverQuotaOutcome {
+            DriverQuotaOutcome::Unavailable {
+                kind: DriverQuotaFailureKind::ProbeFailed,
+                reason: "agy could not report quota".to_owned(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_agy_probe_marks_both_group_entries() {
+        let cache = QuotaCache::new(vec![Arc::new(FailingAgyProbe)]);
+        let snapshot = cache.snapshot(false).await;
+        assert_eq!(
+            snapshot.entries.iter().map(|e| e.driver.as_str()).collect::<Vec<_>>(),
+            vec!["agy", "agy-3p"]
+        );
+        for entry in &snapshot.entries {
+            assert_eq!(kind_of(entry), Some(DriverQuotaFailureKind::ProbeFailed));
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_lists_agy_3p_as_pending_with_the_agy_probe() {
+        let cache = QuotaCache::new(vec![CountingProbe::new("agy", 1.0)]);
+        let lookup = cache.lookup(false).await;
+        assert!(lookup.should_probe);
+        assert_eq!(
+            lookup.snapshot.pending_drivers,
+            vec!["agy".to_owned(), "agy-3p".to_owned()]
+        );
     }
 
     #[tokio::test]

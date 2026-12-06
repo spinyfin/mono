@@ -26,6 +26,52 @@ pub(super) fn now() -> i64 {
     boss_engine_utils::epoch_time::now_epoch_secs()
 }
 
+fn agy_limit(id: &str, group: &str, used: f64, reset: i64, applies: bool) -> boss_protocol::DriverQuotaLimit {
+    let five_hour = id.ends_with("-5h");
+    boss_protocol::DriverQuotaLimit::builder()
+        .id(id)
+        .label(if five_hour { "5h" } else { "weekly" })
+        .model_group(group)
+        .applies_to_dispatch(applies)
+        .used_percent(used)
+        .window(if five_hour {
+            boss_protocol::DriverQuotaWindow::from_minutes(300)
+        } else {
+            boss_protocol::DriverQuotaWindow::Weekly
+        })
+        .resets_at_epoch_s(reset)
+        .source("agy --print /usage")
+        .build()
+}
+
+fn agy_fanout_snapshot(
+    observed: i64,
+    gemini: Vec<boss_protocol::DriverQuotaLimit>,
+    third_party: Vec<boss_protocol::DriverQuotaLimit>,
+) -> boss_protocol::DriverQuotaSnapshot {
+    boss_protocol::DriverQuotaSnapshot {
+        entries: vec![
+            boss_protocol::DriverQuotaEntry {
+                driver: boss_protocol::DRIVER_SLUG_AGY.into(),
+                observed_at_epoch_s: observed,
+                outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                    gemini, 0,
+                )),
+            },
+            boss_protocol::DriverQuotaEntry {
+                driver: boss_protocol::DRIVER_SLUG_AGY_3P.into(),
+                observed_at_epoch_s: observed,
+                outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                    third_party,
+                    0,
+                )),
+            },
+        ],
+        generated_at_epoch_s: Some(observed),
+        ..Default::default()
+    }
+}
+
 pub(super) fn quota_snapshot(
     observed: i64,
     windows: &[(f64, Option<i64>, bool)],
@@ -1992,39 +2038,11 @@ fn agy_usage_3p_window_exhaustion_withholds_agy_3p_without_blocking_agy() {
     let (_dir, db) = open_db();
     let observed = now();
     let reset = observed + 1800;
-    let snapshot = boss_protocol::DriverQuotaSnapshot {
-        entries: vec![boss_protocol::DriverQuotaEntry {
-            driver: boss_protocol::DRIVER_SLUG_AGY.into(),
-            observed_at_epoch_s: observed,
-            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
-                vec![
-                    boss_protocol::DriverQuotaLimit::builder()
-                        .id("gemini-weekly")
-                        .label("weekly")
-                        .model_group("Gemini Models")
-                        .applies_to_dispatch(true)
-                        .used_percent(10.0)
-                        .window(boss_protocol::DriverQuotaWindow::Weekly)
-                        .resets_at_epoch_s(reset)
-                        .source("agy --print /usage")
-                        .build(),
-                    boss_protocol::DriverQuotaLimit::builder()
-                        .id("3p-5h")
-                        .label("5h")
-                        .model_group("Claude and GPT models")
-                        .applies_to_dispatch(false)
-                        .used_percent(100.0)
-                        .window(boss_protocol::DriverQuotaWindow::from_minutes(300))
-                        .resets_at_epoch_s(reset)
-                        .source("agy --print /usage")
-                        .build(),
-                ],
-                0,
-            )),
-        }],
-        generated_at_epoch_s: Some(observed),
-        ..Default::default()
-    };
+    let snapshot = agy_fanout_snapshot(
+        observed,
+        vec![agy_limit("gemini-weekly", "Gemini Models", 10.0, reset, true)],
+        vec![agy_limit("3p-5h", "Claude and GPT models", 100.0, reset, true)],
+    );
     assert!(db.record_quota_snapshot(&snapshot, observed).unwrap());
 
     let entries = db.list_driver_exhaustion().unwrap();
@@ -2043,40 +2061,18 @@ fn agy_usage_3p_window_exhaustion_withholds_agy_3p_without_blocking_agy() {
         assert_eq!(err.downcast_ref::<DriverAllocationWait>().unwrap().until_epoch_s, reset);
     }
 
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::with_agy_3p(0, 0, 0, 50, 50))
+        .unwrap();
+    let availability = db.driver_availability().unwrap();
+    assert_eq!(availability.effective.unwrap().agy, 100);
+    assert_eq!(availability.effective.unwrap().agy_3p, 0);
+
     let recovered = observed + 10;
-    let healthy = boss_protocol::DriverQuotaSnapshot {
-        entries: vec![boss_protocol::DriverQuotaEntry {
-            driver: boss_protocol::DRIVER_SLUG_AGY.into(),
-            observed_at_epoch_s: recovered,
-            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
-                vec![
-                    boss_protocol::DriverQuotaLimit::builder()
-                        .id("gemini-weekly")
-                        .label("weekly")
-                        .model_group("Gemini Models")
-                        .applies_to_dispatch(true)
-                        .used_percent(10.0)
-                        .window(boss_protocol::DriverQuotaWindow::Weekly)
-                        .resets_at_epoch_s(reset)
-                        .source("agy --print /usage")
-                        .build(),
-                    boss_protocol::DriverQuotaLimit::builder()
-                        .id("3p-5h")
-                        .label("5h")
-                        .model_group("Claude and GPT models")
-                        .applies_to_dispatch(false)
-                        .used_percent(25.0)
-                        .window(boss_protocol::DriverQuotaWindow::from_minutes(300))
-                        .resets_at_epoch_s(reset)
-                        .source("agy --print /usage")
-                        .build(),
-                ],
-                0,
-            )),
-        }],
-        generated_at_epoch_s: Some(recovered),
-        ..Default::default()
-    };
+    let healthy = agy_fanout_snapshot(
+        recovered,
+        vec![agy_limit("gemini-weekly", "Gemini Models", 10.0, reset, true)],
+        vec![agy_limit("3p-5h", "Claude and GPT models", 25.0, reset, true)],
+    );
     assert!(db.record_quota_snapshot(&healthy, recovered).unwrap());
     let conn = db.connect().unwrap();
     assert_eq!(
@@ -2085,6 +2081,76 @@ fn agy_usage_3p_window_exhaustion_withholds_agy_3p_without_blocking_agy() {
             .available,
         vec![boss_protocol::DRIVER_SLUG_AGY_3P],
     );
+}
+
+#[test]
+fn gemini_exhaustion_does_not_write_an_agy_3p_quota_read_hold() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    let reset = observed + 3600;
+    let snapshot = agy_fanout_snapshot(
+        observed,
+        vec![agy_limit("gemini-weekly", "Gemini Models", 100.0, reset, true)],
+        vec![agy_limit("3p-weekly", "Claude and GPT models", 10.0, reset, true)],
+    );
+    assert!(db.record_quota_snapshot(&snapshot, observed).unwrap());
+    let entries = db.list_driver_exhaustion().unwrap();
+    assert_eq!(entries[boss_protocol::DRIVER_SLUG_AGY].until_epoch_s, reset);
+    assert!(
+        !entries.contains_key(boss_protocol::DRIVER_SLUG_AGY_3P),
+        "gemini windows must not create an agy-3p quota-read hold"
+    );
+    let conn = db.connect().unwrap();
+    let err = available_drivers(&conn, &[boss_protocol::DRIVER_SLUG_AGY_3P], None).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<DriverAllocationWait>().unwrap().until_epoch_s,
+        reset,
+        "conservative overlay still withholds agy-3p while agy is held"
+    );
+}
+
+#[test]
+fn healthy_read_clears_only_its_own_slug_quota_read_hold() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    let reset = observed + 7200;
+    let both_exhausted = agy_fanout_snapshot(
+        observed,
+        vec![agy_limit("gemini-weekly", "Gemini Models", 100.0, reset, true)],
+        vec![agy_limit("3p-weekly", "Claude and GPT models", 100.0, reset, true)],
+    );
+    assert!(db.record_quota_snapshot(&both_exhausted, observed).unwrap());
+    assert_eq!(
+        db.list_driver_exhaustion().unwrap()[boss_protocol::DRIVER_SLUG_AGY].until_epoch_s,
+        reset
+    );
+    assert_eq!(
+        db.list_driver_exhaustion().unwrap()[boss_protocol::DRIVER_SLUG_AGY_3P].until_epoch_s,
+        reset
+    );
+
+    let recovered = observed + 10;
+    let healthy_agy = agy_fanout_snapshot(
+        recovered,
+        vec![agy_limit("gemini-weekly", "Gemini Models", 12.0, reset, true)],
+        vec![agy_limit("3p-weekly", "Claude and GPT models", 100.0, reset, true)],
+    );
+    assert!(db.record_quota_snapshot(&healthy_agy, recovered).unwrap());
+    let entries = db.list_driver_exhaustion().unwrap();
+    assert!(
+        !entries.contains_key(boss_protocol::DRIVER_SLUG_AGY),
+        "healthy agy windows clear only the agy quota-read hold"
+    );
+    assert_eq!(entries[boss_protocol::DRIVER_SLUG_AGY_3P].until_epoch_s, reset);
+
+    let later = recovered + 10;
+    let healthy_third_party = agy_fanout_snapshot(
+        later,
+        vec![agy_limit("gemini-weekly", "Gemini Models", 12.0, reset, true)],
+        vec![agy_limit("3p-weekly", "Claude and GPT models", 8.0, reset, true)],
+    );
+    assert!(db.record_quota_snapshot(&healthy_third_party, later).unwrap());
+    assert!(db.list_driver_exhaustion().unwrap().is_empty());
 }
 
 #[test]

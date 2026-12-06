@@ -32,23 +32,29 @@ enum BossDriverQuotaCapture {
     }
 
     static func snapshot(now: Int) -> DriverQuotaSnapshot {
-        let windows = [
+        let gemini = [
             limit("gemini-weekly", group: "Gemini Models", used: 26.3, minutes: 10080, reset: now + 604800),
             limit("gemini-5h", group: "Gemini Models", used: 100, minutes: 300, reset: now + 6662),
+        ]
+        let thirdParty = [
             limit("3p-weekly", group: "Claude and GPT models", used: 0, minutes: 10080, reset: now + 604800),
             limit("3p-5h", group: "Claude and GPT models", used: 0, minutes: 300, reset: now + 18000),
         ]
         return DriverQuotaSnapshot(entries: [
             DriverQuotaEntry(driver: "agy", observedAtEpochS: now, outcome: .reading(DriverQuotaReading(
                 usedPercent: 26.3, window: .weekly, resetsAtEpochS: now + 604800,
-                source: "agy --print /usage", windows: windows
+                source: "agy --print /usage", windows: gemini
+            ))),
+            DriverQuotaEntry(driver: "agy-3p", observedAtEpochS: now, outcome: .reading(DriverQuotaReading(
+                usedPercent: 0, window: .weekly, resetsAtEpochS: now + 604800,
+                source: "agy --print /usage", windows: thirdParty
             ))),
         ], generatedAtEpochS: now, pendingDrivers: ["claude", "codex", "grok"])
     }
 
     private static func limit(_ id: String, group: String, used: Double, minutes: Int, reset: Int) -> DriverQuotaLimit {
         DriverQuotaLimit(id: id, label: minutes == 300 ? "5h" : "weekly",
-            modelGroup: group, appliesToDispatch: id.hasPrefix("gemini-"),
+            modelGroup: group, appliesToDispatch: true,
             reading: DriverQuotaReading(usedPercent: used,
                 window: minutes == 10080 ? .weekly : .other(minutes: minutes),
                 resetsAtEpochS: reset, source: "agy --print /usage"))

@@ -8,6 +8,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     compile_data = [
         "src/agy_usage_fixture.json",
+        "src/agy_usage_all_groups_fixture.json",
         "src/claude_admission_auth.jsonl",
         "src/claude_admission_exhausted.jsonl",
         "src/claude_admission_throttle.jsonl",
@@ -36,6 +37,7 @@ rust_test(
     size = "small",
     compile_data = [
         "src/agy_usage_fixture.json",
+        "src/agy_usage_all_groups_fixture.json",
         "src/claude_admission_auth.jsonl",
         "src/claude_admission_exhausted.jsonl",
         "src/claude_admission_throttle.jsonl",
