@@ -67,7 +67,19 @@ struct OperatorQuestionBody: View {
             if let subject = question.subject {
                 OperatorQuestionSubjectHeader(subject: subject, onOpenWorkItem: onOpenWorkItem)
             }
-            if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices) {
+            if let explanation = FindingDecisionExplanation(question.explanation, choices: question.choices) {
+                Text(question.text)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(OperatorQuestionPresentation.inlineLineLimit)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(question.text)
+                    .accessibilityIdentifier("operator-question-text")
+                FindingDecisionContent(explanation: explanation)
+            } else if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices) {
                 OperatorQuestionDecisionContent(question: question.text, explanation: explanation)
             } else {
                 // Three lines inline; the whole text is in the tooltip and the
@@ -93,6 +105,12 @@ struct OperatorQuestionBody: View {
                     .accessibilityIdentifier("operator-question-provenance")
             }
 
+            if question.preparing {
+                Text("Preparing a plain-language explanation and recommendation…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("operator-question-preparing")
+            }
             answerControls
 
             if let error = question.errorMessage {
@@ -116,11 +134,12 @@ struct OperatorQuestionBody: View {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(question.choiceItems, id: \.id) { item in
                     VStack(alignment: .leading, spacing: 4) {
-                        OperatorQuestionItemRow(item: item, subject: question.subject)
+                        OperatorQuestionItemRow(item: item, subject: question.subject, choices: question.choices)
                         OperatorQuestionItemChoiceButtons(
                             itemID: item.id,
                             choices: question.choices,
-                            selection: itemAnswers.selections[item.id]
+                            selection: itemAnswers.selections[item.id],
+                            recommendation: FindingDecisionExplanation(item.detail ?? "", choices: question.choices)
                         ) { choice in
                             itemAnswers.select(item.id, choice: choice, question: question, onAnswer: onAnswer)
                         }
@@ -169,10 +188,7 @@ struct OperatorQuestionBody: View {
                     Button {
                         onAnswer?(.multipleChoice(choice))
                     } label: {
-                        Text(choice)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        FindingRecommendationLabel(choice: choice, recommendation: FindingDecisionExplanation(question.explanation, choices: question.choices))
                     }
                     .help(choice)
                     .accessibilityIdentifier("operator-question-choice-\(index)")
@@ -216,7 +232,10 @@ struct OperatorQuestionDetailPopover: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices) {
+                if let explanation = FindingDecisionExplanation(question.explanation, choices: question.choices) {
+                    section("Question", question.text)
+                    FindingDecisionContent(explanation: explanation)
+                } else if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices) {
                     OperatorQuestionDecisionContent(question: question.text, explanation: explanation)
                 } else {
                     section("Question", question.text)
